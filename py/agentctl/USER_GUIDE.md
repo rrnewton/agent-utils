@@ -1978,6 +1978,18 @@ takes as the coordinator's. `adopt
 same step, and `coordinator clear` removes the designation. `watch-agents` and
 `restore` use it when they are given no coordinator of their own.
 
+`coordinator set` also refreshes this host's coordinator index
+(`$AGENTCTL_COORDINATOR_INDEX_DIR` when set, else
+`$XDG_STATE_HOME/agentctl/coordinators`, else
+`~/.local/state/agentctl/coordinators`), one discovery entry per designated
+registry, so an entry is left behind when its registry is deleted.
+`agentctl coordinator prune-index` previews those stale entries and changes
+nothing; `--apply` deletes only proved v1 entries whose registry no longer
+exists, re-proving each one first. Everything else is named and kept: live
+registries (a designation gone is still live), unproved registries and
+entries, future schemas, and non-entry names. It is host-wide, so
+`--registry` is ignored and no Herdr is needed.
+
 Agents and their tabs order by one owner policy everywhere agentctl lists
 them (`list`, the `tabs` listing, the control tree, team reports and the
 chat bridge's `!who` siblings) and wherever

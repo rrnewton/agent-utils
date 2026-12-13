@@ -11,6 +11,8 @@
 //! record answers to (the agent was stopped, or its name reused) is a stale edge, which control
 //! decisions skip.
 
+use std::os::unix::ffi::OsStrExt;
+
 use agent_queue::identity::Ancestry;
 
 use super::*;
@@ -221,6 +223,12 @@ pub(crate) struct Designation {
     pub(crate) unknown: crate::forward_compat::KeptKeys,
 }
 
+/// Schema of one per-host coordinator index entry.
+const HOST_INDEX_SCHEMA: &str = "agentctl-coordinator-index/v1";
+/// Schema of the `coordinator prune-index` report (#724
+/// agentctl-test-host-index).
+const HOST_INDEX_PRUNE_SCHEMA: &str = "agentctl-coordinator-index-prune/v1";
+
 /// The per-host coordinator index (schema `agentctl-coordinator-index/v1`):
 /// directory holding one index file per designated registry, under the
 /// host state home (`$XDG_STATE_HOME/agentctl/coordinators`, else
@@ -228,7 +236,6 @@ pub(crate) struct Designation {
 /// overrides). Per-host state, never under a synced config directory: it
 /// lets other tools on this machine (`agent-teams coordinators`) discover
 /// who coordinates what, where, without scanning every harness.
-#[cfg(not(test))]
 pub(crate) fn host_index_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("AGENTCTL_COORDINATOR_INDEX_DIR") {
         return PathBuf::from(dir);
@@ -247,6 +254,265 @@ pub(crate) fn host_index_path(directory: &Path, registry: &str) -> PathBuf {
     let digest = sha2::Sha256::digest(registry.as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     directory.join(format!("{hex}.json"))
+}
+
+/// One proved host-index entry whose registry no longer exists.
+struct HostIndexCandidate {
+    path: PathBuf,
+    registry: String,
+}
+
+/// What one scan of the host index proved, in path order. Scan and removal
+/// are separate steps, so removal can re-prove each candidate and a test
+/// can change the index between the two.
+#[derive(Default)]
+struct HostIndexScan {
+    candidates: Vec<HostIndexCandidate>,
+    kept: Vec<(PathBuf, Value)>,
+    ignored: Vec<PathBuf>,
+}
+
+/// How one `.json` file in the host index classifies.
+enum HostIndexClassification {
+    /// A proved entry whose registry is gone, by that registry.
+    Gone(String),
+    /// Everything else, as its report row.
+    Kept(Value),
+}
+
+/// A kept row. The registry is named only for a proved entry: an unproved
+/// entry's text is untrusted, and no row ever carries an entry's token.
+fn host_index_kept(path: &Path, registry: Option<&str>, reason: &str) -> Value {
+    let mut row = json!({"path": path.display().to_string(), "reason": reason});
+    if let Some(registry) = registry {
+        row["registry"] = json!(registry);
+    }
+    row
+}
+
+/// The registry `path` proves, or `None`. Proved means a regular file this
+/// user owns, read without following a link, of exactly the v1 index
+/// schema, naming a nonempty absolute registry, under the file name that
+/// registry hashes to. Other fields are ignored, so a v1 field addition
+/// never strands an entry, and a future schema is kept, never deleted.
+fn proved_host_index_registry(directory: &Path, path: &Path) -> Option<String> {
+    let entry = agent_queue::fsio::read_json(path).ok()?;
+    if entry.get("schema")?.as_str()? != HOST_INDEX_SCHEMA {
+        return None;
+    }
+    let registry = entry.get("registry")?.as_str()?;
+    if registry.is_empty() || !Path::new(registry).is_absolute() {
+        return None;
+    }
+    if path.file_name() != host_index_path(directory, registry).file_name() {
+        return None;
+    }
+    Some(registry.to_owned())
+}
+
+/// Classify one index entry. A registry is gone only when looking at the
+/// path itself reports it not found: a directory there (a link to one
+/// counts) exists, and a file, a broken link, a path under a file, or a
+/// permission error proves neither, so the entry is kept. A registry
+/// directory whose designation is gone exists too; readers already hide
+/// it, and this cleanup deletes only entries whose registry is gone.
+fn classify_host_index_entry(directory: &Path, path: &Path) -> HostIndexClassification {
+    let Some(registry) = proved_host_index_registry(directory, path) else {
+        return HostIndexClassification::Kept(host_index_kept(path, None, "unproved-entry"));
+    };
+    match fs::symlink_metadata(&registry) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            HostIndexClassification::Gone(registry)
+        }
+        Ok(_) if fs::metadata(&registry).is_ok_and(|metadata| metadata.is_dir()) => {
+            HostIndexClassification::Kept(host_index_kept(path, Some(&registry), "registry-exists"))
+        }
+        _ => HostIndexClassification::Kept(host_index_kept(
+            path,
+            Some(&registry),
+            "unproved-registry",
+        )),
+    }
+}
+
+/// Scan `directory` in path order. An absent index is an empty scan and is
+/// never created; any other listing error fails the whole run before any
+/// deletion, so a partial scan never reports a complete cleanup. Only a
+/// name ending in exactly `.json` is an entry candidate; everything else,
+/// atomic-write temporaries included, is ignored and untouched.
+fn scan_host_index(directory: &Path) -> Result<HostIndexScan> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(HostIndexScan::default());
+        }
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot read coordinator index {}: {error}",
+                directory.display()
+            )));
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            fail(format!(
+                "cannot read coordinator index {}: {error}",
+                directory.display()
+            ))
+        })?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+    let mut scan = HostIndexScan::default();
+    for path in paths {
+        if !path
+            .file_name()
+            .is_some_and(|name| name.as_bytes().ends_with(b".json"))
+        {
+            scan.ignored.push(path);
+            continue;
+        }
+        match classify_host_index_entry(directory, &path) {
+            HostIndexClassification::Gone(registry) => {
+                scan.candidates.push(HostIndexCandidate { path, registry });
+            }
+            HostIndexClassification::Kept(row) => scan.kept.push((path, row)),
+        }
+    }
+    Ok(scan)
+}
+
+/// The report row of one candidate, removed or to be removed.
+fn host_index_candidate_row(candidate: &HostIndexCandidate) -> Value {
+    json!({
+        "path": candidate.path.display().to_string(),
+        "registry": candidate.registry,
+    })
+}
+
+/// The one JSON document a prune prints: `would_remove` for a preview,
+/// `removed` for an apply, and every kept, failed, and ignored path.
+fn host_index_prune_report(
+    directory: &Path,
+    apply: bool,
+    changed: Vec<Value>,
+    mut kept: Vec<(PathBuf, Value)>,
+    failed: Vec<Value>,
+    ignored: Vec<PathBuf>,
+) -> Value {
+    kept.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut report = json!({
+        "schema": HOST_INDEX_PRUNE_SCHEMA,
+        "index": directory.display().to_string(),
+        "apply": apply,
+        "kept": kept.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+        "failed": failed,
+        "ignored": ignored
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>(),
+    });
+    report[if apply { "removed" } else { "would_remove" }] = json!(changed);
+    report
+}
+
+/// Delete the candidates `scan` proved, re-proving each one immediately
+/// before its unlink: only the same proved registry, still gone, is
+/// deleted. A registry recreated, an entry rewritten, or a now-unproved
+/// entry is kept with its new reason, and an entry already vanished counts
+/// removed. A failed unlink is recorded and the rest still run; the index
+/// directory is synced once when anything was unlinked, and a sync error
+/// is a failed row naming the index, never a lost report.
+///
+/// No index lock exists and older writers would not take a new one, so one
+/// race remains: a registry recreated and designated between the recheck
+/// and the unlink can lose its entry until the next `coordinator set`. The
+/// designation file stays the authority and no registry state is touched.
+fn apply_host_index_prune(directory: &Path, scan: HostIndexScan) -> Value {
+    let HostIndexScan {
+        candidates,
+        mut kept,
+        ignored,
+    } = scan;
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    let mut unlinked = false;
+    for candidate in candidates {
+        if matches!(
+            fs::symlink_metadata(&candidate.path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ) {
+            removed.push(host_index_candidate_row(&candidate));
+            continue;
+        }
+        match classify_host_index_entry(directory, &candidate.path) {
+            HostIndexClassification::Gone(registry) if registry == candidate.registry => {
+                match fs::remove_file(&candidate.path) {
+                    Ok(()) => {
+                        unlinked = true;
+                        removed.push(host_index_candidate_row(&candidate));
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        removed.push(host_index_candidate_row(&candidate));
+                    }
+                    Err(error) => failed.push(json!({
+                        "path": candidate.path.display().to_string(),
+                        "error": error.to_string(),
+                    })),
+                }
+            }
+            HostIndexClassification::Gone(registry) => kept.push((
+                candidate.path.clone(),
+                host_index_kept(&candidate.path, Some(&registry), "entry-changed"),
+            )),
+            HostIndexClassification::Kept(row) => kept.push((candidate.path, row)),
+        }
+    }
+    if unlinked {
+        if let Err(error) = agent::sync_directory(directory) {
+            failed.push(json!({
+                "path": directory.display().to_string(),
+                "error": error.to_string(),
+            }));
+        }
+    }
+    host_index_prune_report(directory, true, removed, kept, failed, ignored)
+}
+
+/// Preview or carry out a prune of the index at `directory`.
+fn prune_host_index_in(directory: &Path, apply: bool) -> Result<Value> {
+    let scan = scan_host_index(directory)?;
+    if apply {
+        return Ok(apply_host_index_prune(directory, scan));
+    }
+    let would_remove = scan
+        .candidates
+        .iter()
+        .map(host_index_candidate_row)
+        .collect();
+    Ok(host_index_prune_report(
+        directory,
+        false,
+        would_remove,
+        scan.kept,
+        Vec::new(),
+        scan.ignored,
+    ))
+}
+
+/// `coordinator prune-index` (#724 agentctl-test-host-index): preview,
+/// or with `apply` delete, the proved entries of this host's coordinator
+/// index whose registry no longer exists. Host-wide and registry-free: it
+/// reads no registry and needs no Herdr, because the registries in
+/// question are gone.
+///
+/// # Errors
+///
+/// The index directory exists but cannot be listed, so no complete scan
+/// can be reported and nothing is deleted.
+pub(crate) fn prune_host_index(apply: bool) -> Result<Value> {
+    prune_host_index_in(&host_index_dir(), apply)
 }
 
 /// The `origin` URL from a git config file's first `[remote "origin"]`
@@ -3080,7 +3346,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map(|parent| parent.to_string_lossy().into_owned())
             .unwrap_or_default();
         let entry = json!({
-            "schema": "agentctl-coordinator-index/v1",
+            "schema": HOST_INDEX_SCHEMA,
             "registry": registry,
             "name": record.name,
             "token": designation.token,
@@ -4913,6 +5179,7 @@ pub fn render_tree(tree: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn edge(agent: &str, token: &str) -> Option<Edge> {
         Some(Edge {
@@ -5045,6 +5312,329 @@ mod tests {
             tree_order(&nodes, registry, Some("coord"), &names),
             ["coord", "b-unmanaged", "lieutenant", "a-worker", "z-deep"]
         );
+    }
+
+    static INDEX_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    /// A scratch host index and the registries its entries name. Unit tests
+    /// call only the directory-taking prune, never the real default.
+    struct IndexScratch {
+        root: PathBuf,
+    }
+
+    impl IndexScratch {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "agentctl-coordinator-index-{label}-{}-{}",
+                std::process::id(),
+                INDEX_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            fs::create_dir(root.join("index")).unwrap();
+            Self { root }
+        }
+
+        fn index(&self) -> PathBuf {
+            self.root.join("index")
+        }
+
+        fn registry(&self, name: &str) -> String {
+            self.root.join(name).display().to_string()
+        }
+
+        /// One index entry as `coordinator set` writes it, plus a field a
+        /// later v1 writer might add.
+        fn write(&self, path: &Path, schema: &str, registry: &str, token: &str) {
+            let entry = json!({
+                "schema": schema,
+                "registry": registry,
+                "name": "coordinator",
+                "token": token,
+                "future_field": true,
+            });
+            fs::write(path, entry.to_string()).unwrap();
+        }
+
+        /// A proved v1 entry for `registry`, under its hash name.
+        fn entry(&self, registry: &str) -> PathBuf {
+            let path = host_index_path(&self.index(), registry);
+            self.write(&path, HOST_INDEX_SCHEMA, registry, "fixture-token");
+            path
+        }
+    }
+
+    impl Drop for IndexScratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn index_snapshot(directory: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    fn assert_index_kept(report: &Value, path: &Path, reason: &str, registry: Option<&str>) {
+        let path = path.display().to_string();
+        let row = report["kept"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"].as_str() == Some(path.as_str()))
+            .unwrap_or_else(|| panic!("no kept row for {path}: {report}"));
+        assert_eq!(row["reason"].as_str(), Some(reason), "{row}");
+        assert_eq!(
+            row.get("registry").and_then(Value::as_str),
+            registry,
+            "{row}"
+        );
+    }
+
+    fn index_row_paths(rows: &Value) -> Vec<String> {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["path"].as_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn coordinator_prune_index_deletes_only_a_proved_entry_whose_registry_is_gone() {
+        let scratch = IndexScratch::new("table");
+        let index = scratch.index();
+        // The one candidate: proved, its registry never created.
+        let gone = scratch.registry("gone");
+        let gone_path = host_index_path(&index, &gone);
+        scratch.write(&gone_path, HOST_INDEX_SCHEMA, &gone, "SENTINEL-TOKEN-724");
+        // Registries that exist: designated, designation gone, and a link
+        // to a directory.
+        let live = scratch.registry("live");
+        fs::create_dir(&live).unwrap();
+        fs::write(Path::new(&live).join("coordinator.json"), "{}").unwrap();
+        let live_path = scratch.entry(&live);
+        let undesignated = scratch.registry("undesignated");
+        fs::create_dir(&undesignated).unwrap();
+        let undesignated_path = scratch.entry(&undesignated);
+        let linked = scratch.registry("linked");
+        std::os::unix::fs::symlink(&live, &linked).unwrap();
+        let linked_path = scratch.entry(&linked);
+        // Registries neither proved gone nor directories: a file, a broken
+        // link, and a path under a file.
+        let file = scratch.registry("registry-file");
+        fs::write(&file, "not a directory").unwrap();
+        let file_path = scratch.entry(&file);
+        let broken = scratch.registry("broken");
+        std::os::unix::fs::symlink(scratch.root.join("no-target"), &broken).unwrap();
+        let broken_path = scratch.entry(&broken);
+        let under_file = format!("{file}/child");
+        let under_file_path = scratch.entry(&under_file);
+        // Entries that prove nothing: malformed, a future schema, a wrong
+        // hash name, a relative registry, a link, and a directory.
+        let malformed_path = index.join("malformed.json");
+        fs::write(&malformed_path, "{").unwrap();
+        let future = scratch.registry("future-gone");
+        let future_path = host_index_path(&index, &future);
+        scratch.write(
+            &future_path,
+            "agentctl-coordinator-index/v2",
+            &future,
+            "fixture-token",
+        );
+        let mismatched = scratch.registry("mismatched-gone");
+        let mismatched_path = index.join("not-the-hash.json");
+        scratch.write(
+            &mismatched_path,
+            HOST_INDEX_SCHEMA,
+            &mismatched,
+            "fixture-token",
+        );
+        let relative_path = host_index_path(&index, "relative/registry");
+        scratch.write(
+            &relative_path,
+            HOST_INDEX_SCHEMA,
+            "relative/registry",
+            "fixture-token",
+        );
+        let symlinked = scratch.registry("symlinked-gone");
+        let symlinked_path = host_index_path(&index, &symlinked);
+        let target = scratch.root.join("symlink-target.json");
+        scratch.write(&target, HOST_INDEX_SCHEMA, &symlinked, "fixture-token");
+        std::os::unix::fs::symlink(&target, &symlinked_path).unwrap();
+        let directory_path = index.join("directory.json");
+        fs::create_dir(&directory_path).unwrap();
+        // Names that are not entries at all.
+        let temporary = index.join(".message.1.0");
+        fs::write(&temporary, "{}").unwrap();
+        let uppercase = index.join("upper.JSON");
+        fs::write(&uppercase, "{}").unwrap();
+        let before = index_snapshot(&index);
+
+        let preview = prune_host_index_in(&index, false).unwrap();
+        assert_eq!(preview["schema"], json!(HOST_INDEX_PRUNE_SCHEMA));
+        assert_eq!(preview["index"], json!(index.display().to_string()));
+        assert_eq!(preview["apply"], json!(false));
+        assert_eq!(
+            preview["would_remove"],
+            json!([{"path": gone_path.display().to_string(), "registry": gone}])
+        );
+        assert!(preview.get("removed").is_none(), "{preview}");
+        assert_eq!(preview["failed"], json!([]));
+        assert_eq!(
+            preview["ignored"],
+            json!([
+                temporary.display().to_string(),
+                uppercase.display().to_string()
+            ])
+        );
+        assert_eq!(preview["kept"].as_array().unwrap().len(), 12, "{preview}");
+        for (path, registry) in [
+            (&live_path, &live),
+            (&undesignated_path, &undesignated),
+            (&linked_path, &linked),
+        ] {
+            assert_index_kept(&preview, path, "registry-exists", Some(registry));
+        }
+        for (path, registry) in [
+            (&file_path, &file),
+            (&broken_path, &broken),
+            (&under_file_path, &under_file),
+        ] {
+            assert_index_kept(&preview, path, "unproved-registry", Some(registry));
+        }
+        for path in [
+            &malformed_path,
+            &future_path,
+            &mismatched_path,
+            &relative_path,
+            &symlinked_path,
+            &directory_path,
+        ] {
+            assert_index_kept(&preview, path, "unproved-entry", None);
+        }
+        let rendered = preview.to_string();
+        assert!(!rendered.contains("SENTINEL-TOKEN-724"), "{rendered}");
+        assert!(!rendered.contains("fixture-token"), "{rendered}");
+        assert!(!rendered.contains(&future), "{rendered}");
+        assert_eq!(index_snapshot(&index), before, "a preview changes nothing");
+
+        let applied = prune_host_index_in(&index, true).unwrap();
+        assert_eq!(applied["apply"], json!(true));
+        assert_eq!(
+            applied["removed"],
+            json!([{"path": gone_path.display().to_string(), "registry": gone}])
+        );
+        assert!(applied.get("would_remove").is_none(), "{applied}");
+        assert_eq!(applied["failed"], json!([]));
+        assert_eq!(applied["kept"], preview["kept"]);
+        assert_eq!(applied["ignored"], preview["ignored"]);
+        let mut after = before;
+        after.remove(gone_path.file_name().unwrap().to_str().unwrap());
+        assert_eq!(index_snapshot(&index), after, "only the gone entry went");
+
+        let again = prune_host_index_in(&index, true).unwrap();
+        assert_eq!(again["removed"], json!([]));
+        assert_eq!(again["failed"], json!([]));
+        assert_eq!(again["kept"], preview["kept"]);
+        assert_eq!(index_snapshot(&index), after, "a rerun removes nothing");
+    }
+
+    #[test]
+    fn coordinator_prune_index_reproves_each_candidate_before_deleting_it() {
+        let scratch = IndexScratch::new("race");
+        let index = scratch.index();
+        let recreated = scratch.registry("recreated");
+        let recreated_path = scratch.entry(&recreated);
+        let rewritten = scratch.registry("rewritten");
+        let rewritten_path = scratch.entry(&rewritten);
+        let gone = scratch.registry("gone");
+        let gone_path = scratch.entry(&gone);
+        let vanished = scratch.registry("vanished");
+        let vanished_path = scratch.entry(&vanished);
+
+        let scan = scan_host_index(&index).unwrap();
+        assert_eq!(scan.candidates.len(), 4);
+        // Between the scan and the removal: one registry comes back, one
+        // entry is rewritten malformed, and one entry vanishes.
+        fs::create_dir(&recreated).unwrap();
+        fs::write(&rewritten_path, "{").unwrap();
+        fs::remove_file(&vanished_path).unwrap();
+
+        let report = apply_host_index_prune(&index, scan);
+        assert_eq!(report["failed"], json!([]), "{report}");
+        let mut removed = index_row_paths(&report["removed"]);
+        removed.sort();
+        let mut expected = vec![
+            gone_path.display().to_string(),
+            vanished_path.display().to_string(),
+        ];
+        expected.sort();
+        assert_eq!(removed, expected, "{report}");
+        assert_index_kept(
+            &report,
+            &recreated_path,
+            "registry-exists",
+            Some(&recreated),
+        );
+        assert_index_kept(&report, &rewritten_path, "unproved-entry", None);
+        assert!(recreated_path.is_file());
+        assert_eq!(fs::read(&rewritten_path).unwrap(), b"{");
+        assert!(fs::symlink_metadata(&gone_path).is_err());
+    }
+
+    #[test]
+    fn coordinator_prune_index_absent_unreadable_and_read_only() {
+        let scratch = IndexScratch::new("edges");
+        let absent = scratch.root.join("absent-index");
+        for apply in [false, true] {
+            let report = prune_host_index_in(&absent, apply).unwrap();
+            assert_eq!(report["schema"], json!(HOST_INDEX_PRUNE_SCHEMA));
+            assert_eq!(report["apply"], json!(apply));
+            assert_eq!(
+                report[if apply { "removed" } else { "would_remove" }],
+                json!([])
+            );
+            assert_eq!(report["kept"], json!([]));
+            assert_eq!(report["failed"], json!([]));
+            assert_eq!(report["ignored"], json!([]));
+            assert!(
+                fs::symlink_metadata(&absent).is_err(),
+                "an absent index is never created"
+            );
+        }
+        // An index that exists but cannot be listed fails whole, exit 75.
+        let file = scratch.root.join("index-file");
+        fs::write(&file, "not a directory").unwrap();
+        let error = prune_host_index_in(&file, true).unwrap_err();
+        assert_eq!(error.exit_code(), 75, "{error}");
+
+        // A read-only index: the deletion fails by name and the entry stays.
+        let index = scratch.index();
+        let gone = scratch.registry("gone");
+        let gone_path = scratch.entry(&gone);
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o500)).unwrap();
+        let report = prune_host_index_in(&index, true).unwrap();
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(report["removed"], json!([]), "{report}");
+        assert_eq!(
+            index_row_paths(&report["failed"]),
+            [gone_path.display().to_string()],
+            "{report}"
+        );
+        assert!(
+            report["failed"][0]["error"]
+                .as_str()
+                .is_some_and(|error| !error.is_empty()),
+            "{report}"
+        );
+        assert!(gone_path.is_file());
     }
 }
 

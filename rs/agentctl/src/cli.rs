@@ -115,9 +115,9 @@ enum Commands {
         after_help = "Examples:\n  herdr pane list\n  herdr pane get w1:p2\n  herdr workspace get w1\n  agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --registry /work/project/.agentctl status reviewer\n  tmux list-panes -a -F '#{pane_id} #{session_name} #{pane_current_path}'\n  agentctl --registry /work/project/.agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude\n\nThe first three Herdr commands are read-only discovery for an existing tab. `herdr pane list` lists every pane with its pane_id, tab_id and workspace_id; a tab can hold several panes, so --pane takes the exact agent pane's pane_id, never the tab_id or a tab or pane title. `herdr pane get w1:p2` confirms that pane and reports its workspace_id, tab_id, cwd, and agent (the harness kind) and agent_session when Herdr knows them. `herdr workspace get w1` takes that backend workspace ID and reports its label: adopt --workspace takes the label (project above), not the workspace ID (w1). Assert --cwd as pane get reports it and --harness as its agent when one is reported (the --harness help covers a pane with no recognised agent), and give --session only an ID that exact pane already reports; omit it when pane get reports no native session. For tmux, list-panes reports the exact pane_id, the session_name that is the --workspace label, and the pane path.\n\nNAME (reviewer above) is a new local registry name you choose, not a name the backend already has. Adoption renames nothing in the backend: not the tab, pane, workspace, agent or process, and it restarts nothing. Use the same --registry for adopt and every later command for the agent (status, send, goal, stop), as above, or the later command looks in another registry.\n\nDirect reports (#3015): adopt warns instead of refusing when the adopted agent leaves its manager at 6 or more effective direct reports or over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off), because adoption is often recovery of a live pane; the warnings print on standard error and as direct_report_warnings in the JSON."
     )]
     Adopt(Adopt),
-    /// Show, set, or clear this registry's designated coordinator: the root of the control tree, the agent watch-agents and restore notify when no nearer manager is recorded
+    /// Show, set, or clear this registry's designated coordinator, or prune the host coordinator index: the designation is the root of the control tree, the agent watch-agents and restore notify when no nearer manager is recorded
     #[command(
-        after_help = "Examples:\n  agentctl coordinator set coordinator\n  agentctl coordinator show\n  agentctl coordinator clear\n\nThe designation is REGISTRY/coordinator.json (schema agentctl-coordinator/v1: name, token, set_at,\nset_by). It names one agent generation by its token, so it follows the agent through rename and revive;\nshow reports coordinator-stopped once that agent is stopped, and harness_pid, the pinned harness\nprocess a slot manager can take as the coordinator's process. adopt --as-coordinator and\nattach-self --as-coordinator set it in the same step. watch-agents and restore use it when no\nexplicit coordinator is given."
+        after_help = "Examples:\n  agentctl coordinator set coordinator\n  agentctl coordinator show\n  agentctl coordinator clear\n  agentctl coordinator prune-index\n\nThe designation is REGISTRY/coordinator.json (schema agentctl-coordinator/v1: name, token, set_at,\nset_by). It names one agent generation by its token, so it follows the agent through rename and revive;\nshow reports coordinator-stopped once that agent is stopped, and harness_pid, the pinned harness\nprocess a slot manager can take as the coordinator's process. adopt --as-coordinator and\nattach-self --as-coordinator set it in the same step. watch-agents and restore use it when no\nexplicit coordinator is given. prune-index is the one host-wide verb: it previews or deletes\nproved entries of this host's coordinator index whose registry no longer exists, ignores\n--registry, and needs no Herdr; see `agentctl coordinator prune-index --help`."
     )]
     Coordinator(Coordinator),
     /// Change which agent controls a registered agent: the calling agent (proved by process ancestry), a named agent, or none
@@ -551,6 +551,18 @@ enum CoordinatorCommand {
     Show,
     /// Remove the designation
     Clear,
+    /// Preview or delete proved entries of this host's coordinator index whose registry no longer exists. Host-wide: --registry is ignored and no Herdr is needed. Changes nothing without --apply
+    #[command(
+        after_help = "Examples:\n  agentctl coordinator prune-index\n  agentctl coordinator prune-index --apply\n\nThe index is $AGENTCTL_COORDINATOR_INDEX_DIR when set, else $XDG_STATE_HOME/agentctl/coordinators,\nelse ~/.local/state/agentctl/coordinators; an absent index is an empty report and is never created.\n`coordinator set` writes one entry per designated registry (schema agentctl-coordinator-index/v1),\nand an entry is left behind when its registry is deleted. An entry is proved only when it is a\nregular file this user owns, read without following a link, of exactly that schema, naming a\nnonempty absolute registry, under the file name that registry hashes to; it is deleted only when\nthe registry path itself is not found. Everything else is named and kept: registry-exists (a\nregistry directory, a link to one, or one whose designation is gone), unproved-registry (a file, a\nbroken link, a path under a file, or a permission error), unproved-entry (malformed, another\nschema, a wrong hash name, a relative registry, a link, a directory, or another user's file),\nentry-changed when --apply finds a different proved registry, and ignored names not ending in\nexactly .json, atomic-write temporaries included. No entry token is ever printed. --apply\nre-proves each candidate immediately before deleting it, records a failed deletion and runs the\nrest, and counts an entry already vanished as removed. Prints one JSON document (schema\nagentctl-coordinator-index-prune/v1: index, apply, would_remove or removed, kept, failed,\nignored). Exit 0 when the preview or deletion was carried out, kept rows included; 1 when a\ndeletion or the directory sync failed; 2 for a usage error; 75 when the index cannot be listed,\nso nothing is deleted."
+    )]
+    PruneIndex(PruneIndex),
+}
+
+#[derive(Args)]
+struct PruneIndex {
+    /// Delete the proved entries whose registry no longer exists, re-proving each one first (default: only report what would be removed)
+    #[arg(long)]
+    apply: bool,
 }
 
 #[derive(Args)]
@@ -5450,7 +5462,12 @@ fn writes_registry(command: &Commands) -> bool {
         Commands::Revive(value) => !value.dry_run,
         Commands::Delegate(value) => !value.dry_run,
         Commands::RetireStaleRegistration(value) => !value.dry_run,
-        Commands::Coordinator(value) => !matches!(value.command, CoordinatorCommand::Show),
+        // prune-index is host-wide, like services prune: preview or apply,
+        // it must not auto-migrate the caller's registry as a side effect.
+        Commands::Coordinator(value) => matches!(
+            value.command,
+            CoordinatorCommand::Set(_) | CoordinatorCommand::Clear
+        ),
         Commands::Alias(value) => matches!(value.command, AliasCommand::Rm(_)),
         Commands::Team(value) => !matches!(
             value.command,
@@ -5759,6 +5776,19 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     .as_array()
                     .is_some_and(|conflicts| !conflicts.is_empty());
             return Ok(i32::from(unsettled));
+        }
+        Commands::Coordinator(Coordinator {
+            command: CoordinatorCommand::PruneIndex(value),
+        }) => {
+            // Host-wide, before backend selection and any manager: the
+            // registries in question are gone, and the caller may have no
+            // registry or Herdr (#724 agentctl-test-host-index).
+            let report = crate::subagents::prune_host_index(value.apply)?;
+            write_json(&report).map_err(Failure::Output)?;
+            let failed = report["failed"]
+                .as_array()
+                .is_some_and(|failed| !failed.is_empty());
+            return Ok(i32::from(failed));
         }
         Commands::Capabilities => {
             let (selected, _explicit) = crate::term::select_backend(
@@ -7678,6 +7708,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 return Ok(if shown["designated"] == true { 0 } else { 1 });
             }
             CoordinatorCommand::Clear => manager.coordinator_clear()?,
+            // Dispatched host-wide above, before backend selection and the
+            // manager, so it never reaches a registry.
+            CoordinatorCommand::PruneIndex(_) => {
+                unreachable!("coordinator prune-index is dispatched before the manager")
+            }
         },
         Commands::Set(value) => {
             let allow_coordinator = value.allow_coordinator;
@@ -13654,6 +13689,81 @@ fn direct_report_delegate_and_takes_reports_parse_and_help() {
                 flat.contains(needle),
                 "{command} help lacks {needle}: {flat}"
             );
+        }
+    }
+}
+
+#[test]
+fn coordinator_prune_index_parses_writes_no_registry_and_documents_its_proof() {
+    fn coordinator(command: CoordinatorCommand) -> Commands {
+        Commands::Coordinator(Coordinator { command })
+    }
+    // Only set and clear write the caller's registry: prune-index is
+    // host-wide, so neither mode may auto-migrate it (#724).
+    assert!(writes_registry(&coordinator(CoordinatorCommand::Set(
+        Named {
+            name: "coordinator".to_owned(),
+        }
+    ))));
+    assert!(writes_registry(&coordinator(CoordinatorCommand::Clear)));
+    assert!(!writes_registry(&coordinator(CoordinatorCommand::Show)));
+    for apply in [false, true] {
+        assert!(!writes_registry(&coordinator(
+            CoordinatorCommand::PruneIndex(PruneIndex { apply })
+        )));
+    }
+    let preview = Cli::try_parse_from(["agentctl", "coordinator", "prune-index"]).unwrap();
+    assert!(matches!(
+        preview.command,
+        Some(Commands::Coordinator(Coordinator {
+            command: CoordinatorCommand::PruneIndex(PruneIndex { apply: false }),
+        }))
+    ));
+    let applied =
+        Cli::try_parse_from(["agentctl", "coordinator", "prune-index", "--apply"]).unwrap();
+    assert!(matches!(
+        applied.command,
+        Some(Commands::Coordinator(Coordinator {
+            command: CoordinatorCommand::PruneIndex(PruneIndex { apply: true }),
+        }))
+    ));
+    for (arguments, needles) in [
+        (
+            &["agentctl", "coordinator", "--help"][..],
+            &[
+                "prune-index is the one host-wide verb",
+                "ignores --registry",
+                "needs no Herdr",
+            ][..],
+        ),
+        (
+            &["agentctl", "coordinator", "prune-index", "--help"][..],
+            &[
+                "agentctl coordinator prune-index --apply",
+                "--registry is ignored",
+                "$AGENTCTL_COORDINATOR_INDEX_DIR",
+                "$XDG_STATE_HOME/agentctl/coordinators",
+                "~/.local/state/agentctl/coordinators",
+                "agentctl-coordinator-index/v1",
+                "agentctl-coordinator-index-prune/v1",
+                "registry-exists",
+                "unproved-registry",
+                "unproved-entry",
+                "ignored",
+                "Exit 0",
+                "1 when a deletion or the directory sync failed",
+                "2 for a usage error",
+                "75 when the index cannot be listed",
+            ][..],
+        ),
+    ] {
+        let help = Cli::try_parse_from(arguments.iter().copied())
+            .err()
+            .unwrap()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+            assert!(flat.contains(needle), "help lacks {needle}: {flat}");
         }
     }
 }
