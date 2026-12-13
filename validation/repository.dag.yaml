@@ -260,9 +260,16 @@ steps:
     timeout: 480
     cpu_timeout: 60
     hint:
-      est_duration_s: 2
+      est_duration_s: 25
       classification: light
-      rss_baseline_bytes: 268435456
+      # Measured, not copied from client-names: this checker SHA-256-hashes every token of
+      # every tracked and untracked-unignored file. Across 35 profile rows it ran 19.0-27.9s
+      # with step-cgroup peaks of 167-320 MiB, then OOM-killed at the old 320 MiB cap
+      # (256 MiB baseline x 1.25) that a fresh worktree derives from this hint alone. The
+      # cgroup peak counts reclaimable page cache beside anon (235 MiB sampled in that run),
+      # so a cold checkout charges much of the tree here on top of anon. 512 MiB (640 MiB cap)
+      # clears anon plus that cold-cache charge with headroom.
+      rss_baseline_bytes: 536870912
 
   - group: hygiene
     job: issue-numbers-self-test
