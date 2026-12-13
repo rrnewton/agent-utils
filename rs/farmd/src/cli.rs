@@ -31,12 +31,13 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   wait         poll until terminal (exit 0 only on succeeded)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
+  health       bounded read-only health JSON for a tray poll (exit 0/2/3)
   governor     probe|status for a governed worker config
   htcondor     wrapper|attrs: execute-box provisioning (not a job verb)
   unit-templates  print-only systemd user units (server, tunnel, worker)
   --version    version, and the source commit when the build named one
 
-Client options on submit/status/queue/cancel/wait/collect: either
+Client options on submit/status/queue/cancel/wait/collect/health: either
   --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
 or the reference server's (ping and worker take these only):
   --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
@@ -68,6 +69,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
         "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
+        "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required)}. See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json (sibling container\n  or host), and leaves one result, log, and upload bundle.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmProfiles/FarmLabels attributes.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [], upload_quota_bytes,\n  upload_quota_files, log_cap_bytes 8388608, command_timeout_secs 60}.\n  Quota is explicit policy. See common/docs/farmd/HTCONDOR.md.\n",
@@ -135,12 +137,22 @@ fn client(o: &Opts) -> Result<(String, String, String), String> {
     ))
 }
 
-/// The scheduler backend the client verbs run against: the reference
-/// queue server, or HTCondor behind the same trait.
-/// Client commands see only `dyn Scheduler`, never a wire verb.
-fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
-    // One config file names the backend, never a per-command flag a
-    // script could disagree on; reference options beside it refuse.
+enum BackendChoice {
+    HtCondor(htcondor::CondorConfig),
+    // The token file unread yet: health reports a bad one as an
+    // unavailable snapshot, not a usage error.
+    Reference {
+        addr: String,
+        token_file: String,
+        key: String,
+    },
+}
+
+/// The one backend selection, shared by the job verbs and health so
+/// the refusal cannot drift: one config file names the backend,
+/// never a per-command flag a script could disagree on; reference
+/// options beside it refuse.
+fn backend_choice(o: &Opts) -> Result<BackendChoice, String> {
     if let Some(f) = o.get("backend-config") {
         if o.get("server").is_some()
             || o.get("token-file").is_some()
@@ -151,12 +163,33 @@ fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
                     .into(),
             );
         }
-        return Ok(Box::new(htcondor::HtCondorScheduler::new(
-            htcondor::load_config(Path::new(f))?,
-        )));
+        return Ok(BackendChoice::HtCondor(htcondor::load_config(Path::new(
+            f,
+        ))?));
     }
-    let (addr, token, key) = client(o)?;
-    Ok(Box::new(ReferenceScheduler::new(addr, token, key)))
+    Ok(BackendChoice::Reference {
+        addr: o.get("server").unwrap_or("127.0.0.1:7411").into(),
+        token_file: o.req("token-file")?.into(),
+        key: o.req("server-key")?.into(),
+    })
+}
+
+/// The scheduler backend the client verbs run against: the reference
+/// queue server, or HTCondor behind the same trait.
+/// Client commands see only `dyn Scheduler`, never a wire verb.
+fn backend(o: &Opts) -> Result<Box<dyn Scheduler>, String> {
+    Ok(match backend_choice(o)? {
+        BackendChoice::HtCondor(cfg) => Box::new(htcondor::HtCondorScheduler::new(cfg)),
+        BackendChoice::Reference {
+            addr,
+            token_file,
+            key,
+        } => Box::new(ReferenceScheduler::new(
+            addr,
+            read_token_file(Path::new(&token_file))?,
+            key,
+        )),
+    })
 }
 
 fn print(v: &serde_json::Value) {
@@ -166,7 +199,7 @@ fn print(v: &serde_json::Value) {
 /// Entry point; returns the process exit code.
 pub fn main(args: Vec<String>) -> i32 {
     match run(&args) {
-        Ok(()) => 0,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("farmd: {e}");
             1
@@ -174,7 +207,18 @@ pub fn main(args: Vec<String>) -> i32 {
     }
 }
 
-fn run(args: &[String]) -> Result<(), String> {
+/// `health` alone carries a verdict in its exit code (0/2/3, usage
+/// still an error); every other command is success or an error.
+fn run(args: &[String]) -> Result<i32, String> {
+    if args.first().map(|s| s.as_str()) == Some("health")
+        && !args[1..].iter().any(|a| a == "--help" || a == "-h")
+    {
+        return health_cli(&args[1..]);
+    }
+    run_rest(args).map(|()| 0)
+}
+
+fn run_rest(args: &[String]) -> Result<(), String> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else {
         print!("{USAGE}");
         return Ok(());
@@ -528,6 +572,76 @@ fn collect(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `farmd health`: diagnosis outside the `Scheduler` trait. Usage
+/// (flags, format, timeout range, backend selection, an unreadable
+/// `--config`/`--backend-config`) is an error with no JSON; a failed
+/// backend fetch is an unavailable snapshot, never a propagated raw
+/// error.
+fn health_cli(rest: &[String]) -> Result<i32, String> {
+    let o = parse_opts(
+        rest,
+        &[
+            CLIENT[0],
+            CLIENT[1],
+            CLIENT[2],
+            CLIENT[3],
+            "format",
+            "timeout-ms",
+            "config",
+        ],
+        &[],
+    )?;
+    if o.get("format").unwrap_or("json") != "json" {
+        return Err(format!(
+            "bad-format: {:?} (json only; the JSON carries tray.summary)",
+            o.get("format").unwrap()
+        ));
+    }
+    let timeout = o.num("timeout-ms", 2000)?;
+    if !(100..=10_000).contains(&timeout) {
+        return Err(format!("bad-timeout-ms: {timeout} (100..=10000)"));
+    }
+    let cfg = o
+        .get("config")
+        .map(|f| worker::load_config(Path::new(f)))
+        .transpose()?;
+    let choice = backend_choice(&o)?;
+    let (now, deadline) = (now_ms(), Instant::now() + Duration::from_millis(timeout));
+    let local = health::local_snapshot(cfg.as_ref(), now)?;
+    let (kind, sections) = match choice {
+        BackendChoice::HtCondor(cfg) => (
+            "htcondor",
+            htcondor::HtCondorScheduler::new(cfg).health_snapshot(deadline, now),
+        ),
+        BackendChoice::Reference {
+            addr,
+            token_file,
+            key,
+        } => (
+            "reference",
+            read_token_file(Path::new(&token_file)).and_then(|token| {
+                let left = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                    .ok_or("overall deadline before connect")?;
+                let (v, _) = request_with_deadline(
+                    &addr,
+                    &key,
+                    Some(&token),
+                    "health",
+                    json!({}),
+                    &[],
+                    left,
+                )?;
+                serde_json::from_value(v).map_err(|e| format!("malformed-health-response: {e}"))
+            }),
+        ),
+    };
+    let (snapshot, code) = health::snapshot(now, kind, sections, local);
+    println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());
+    Ok(code)
+}
+
 fn governor_cli(rest: &[String]) -> Result<(), String> {
     let o = parse_opts(rest.get(1..).unwrap_or(&[]), &["config"], &[])?;
     let cfg = worker::load_config(Path::new(o.req("config")?))?;
@@ -553,7 +667,7 @@ fn governor_cli(rest: &[String]) -> Result<(), String> {
             .map_err(|e| format!("governor status: {e}"))?;
             let age = now_ms().saturating_sub(v["published_ms"].as_u64().unwrap_or(0));
             v["age_ms"] = json!(age);
-            v["stale"] = json!(age > r.poll_ms * 3 + 1000);
+            v["stale"] = json!(health::governor_stale(age, r.poll_ms));
             print(&v);
             Ok(())
         }

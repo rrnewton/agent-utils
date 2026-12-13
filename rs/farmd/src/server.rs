@@ -292,36 +292,41 @@ fn parse<T: serde::de::DeserializeOwned>(body: Value, verb: &str) -> Result<T, S
     serde_json::from_value(body).map_err(|e| format!("malformed-{verb}: {e}"))
 }
 
+/// Where an expired running job lands, with its wall bound: one
+/// definition for the sweep (which writes it) and health (which
+/// counts it at that effective state and writes nothing).
+fn expired_state(cfg: &ServerConfig, j: &Job, now: u64) -> Option<(&'static str, u64)> {
+    let a = j.attempts.last().filter(|_| j.state == "running")?;
+    let wall = a
+        .started_ms
+        .saturating_add(j.spec.timeout_secs.saturating_mul(1000))
+        .saturating_add(cfg.attempt_grace_ms);
+    (a.lease_expires_ms <= now || wall <= now).then_some((
+        if j.cancel_requested {
+            "aborted"
+        } else if j.consumed_attempts() < j.spec.max_attempts {
+            "queued"
+        } else {
+            "could_not_run"
+        },
+        wall,
+    ))
+}
+
 /// Lease expiry is not proof of death; fencing, not the sweep, keeps a stale
 /// attempt from overwriting the current one.
 fn sweep(cfg: &ServerConfig, all: &mut [Job], now: u64) -> Result<(), String> {
     let state = &cfg.state;
-    for j in all.iter_mut().filter(|j| j.state == "running") {
-        let wall = j.attempts.last().map(|a| {
-            a.started_ms
-                .saturating_add(j.spec.timeout_secs.saturating_mul(1000))
-                .saturating_add(cfg.attempt_grace_ms)
-        });
-        if j.attempts.last().is_some_and(|a| a.lease_expires_ms <= now)
-            || wall.is_some_and(|t| t <= now)
-        {
+    for j in all.iter_mut() {
+        if let Some((landed, wall)) = expired_state(cfg, j, now) {
             let a = j.attempts.last_mut().unwrap();
             a.outcome = Some("lease_expired".into());
             a.reason = Some(if a.lease_expires_ms <= now {
                 format!("lease expired at {} (now {now})", a.lease_expires_ms)
             } else {
-                format!(
-                    "attempt wall time past timeout+grace at {:?} (now {now})",
-                    wall
-                )
+                format!("attempt wall time past timeout+grace at {wall} (now {now})")
             });
-            j.state = if j.cancel_requested {
-                "aborted".into()
-            } else if j.consumed_attempts() < j.spec.max_attempts {
-                "queued".into()
-            } else {
-                "could_not_run".into()
-            };
+            j.state = landed.into();
             if j.terminal() {
                 j.result_reason = Some(format!(
                     "{} after {} attempt(s): lease expired",
@@ -894,8 +899,89 @@ impl Outgoing {
     }
 }
 
+/// The reference health sections, from the records this transaction
+/// already loaded. Jobs scoped exactly as `queue`; storage and
+/// limits admin-only. Writes no record, log, blob, or temp: the
+/// caller skipped sweep and retention for this verb alone, and an
+/// expired lease is counted where the sweep would land it.
+fn health_sections(
+    cfg: &ServerConfig,
+    who: &TokenRecord,
+    all: &[Job],
+    workers: &[WorkerRecord],
+    now: u64,
+) -> Result<health::BackendSections, String> {
+    let admin = who.role == "admin";
+    let visible: Vec<&Job> = all
+        .iter()
+        .filter(|j| admin || j.submitter == who.id)
+        .collect();
+    let rows: Vec<(&Job, &str)> = visible
+        .iter()
+        .map(|j| {
+            (
+                *j,
+                expired_state(cfg, j, now).map_or(j.state.as_str(), |(s, _)| s),
+            )
+        })
+        .collect();
+    Ok(health::BackendSections {
+        backend: health::Backend {
+            kind: "reference".into(),
+            reachable: true,
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            wire: Some(WIRE.into()),
+            started_ms: Some(cfg.started_ms),
+            uptime_ms: Some(u64::try_from(cfg.started.elapsed().as_millis()).unwrap_or(u64::MAX)),
+            scope: Some(who.role.clone()),
+            snapshot: Some("transaction-lock".into()),
+            jobs_freshness: Some("effective".into()),
+        },
+        jobs: health::jobs_rollup(
+            &rows,
+            now,
+            Some(
+                rows.iter()
+                    .filter(|(j, s)| *s == "queued" && protected(cfg, j, now))
+                    .count() as u64,
+            ),
+            Some(
+                visible
+                    .iter()
+                    .filter(|j| expired_state(cfg, j, now).is_some())
+                    .count() as u64,
+            ),
+            None,
+        ),
+        workers: health::workers_rollup(workers, now, |w| fresh(cfg, w, now)),
+        storage: if admin {
+            health::storage_scan(
+                "reference-blobs",
+                &cfg.state.join("blobs"),
+                &cfg.state.join("logs"),
+                Some(cfg.max_state_bytes),
+                "opportunistic-in-transactions",
+            )?
+        } else {
+            health::storage_admin_only()
+        },
+        limits: admin.then_some(health::Limits {
+            lease_ms: Some(cfg.lease_ms),
+            worker_stale_ms: Some(cfg.worker_stale_ms),
+            protected_after_ms: Some(cfg.protected_after_ms),
+            max_queued_jobs: Some(cfg.max_queued_jobs),
+            max_active_per_submitter: Some(cfg.max_active_per_submitter),
+            retain_terminal_jobs: Some(cfg.retain_terminal_jobs),
+            log_cap_bytes: Some(cfg.log_cap),
+            artifact_cap_bytes: Some(cfg.artifact_cap),
+            upload_quota_files: None,
+        }),
+    })
+}
+
 /// One locked transaction (caller re-authenticated inside): sweep
-/// expired leases, then run the verb.
+/// expired leases, then run the verb. `health` alone skips sweep and
+/// retention, so a tray poll mutates no domain state.
 fn handle(
     cfg: &ServerConfig,
     req: Request,
@@ -908,8 +994,10 @@ fn handle(
     let who = authenticate(&cfg.state, &req.token)?;
     let now = now_ms();
     let mut all = jobs(&cfg.state)?;
-    sweep(cfg, &mut all, now)?;
-    retain(cfg, &mut all)?;
+    if req.verb != "health" {
+        sweep(cfg, &mut all, now)?;
+        retain(cfg, &mut all)?;
+    }
     let workers = worker_records(&cfg.state)?;
     let state = &cfg.state;
     match req.verb.as_str() {
@@ -919,6 +1007,17 @@ fn handle(
             json!({"id": who.id, "role": who.role, "version": env!("CARGO_PKG_VERSION"), "wire": WIRE}),
             no_blob(),
         )),
+        // Diagnostics beside ping, not a Scheduler verb (see health).
+        "health" => {
+            role(&who, "health", &["submitter", "admin"])?;
+            if req.body.as_object().is_none_or(|o| !o.is_empty()) {
+                return Err("malformed-health: want {}".into());
+            }
+            Ok((
+                serde_json::to_value(health_sections(cfg, &who, &all, &workers, now)?).unwrap(),
+                no_blob(),
+            ))
+        }
         // Reference-wire have/want, inside `Scheduler::submit`, not a
         // client verb: does this caller already have this input stored?
         "have-blob" => {
@@ -1555,7 +1654,7 @@ fn verb_caps(cfg: &ServerConfig, verb: &str) -> Option<(&'static [&'static str],
         "append-log" => (&["worker"], LOG_CHUNK_CAP),
         "upload" => (&["worker"], cfg.artifact_cap),
         "claim" | "renew" | "report" => (&["worker"], 0),
-        "cancel" | "queue" | "have-blob" => (&["submitter", "admin"], 0),
+        "cancel" | "queue" | "have-blob" | "health" => (&["submitter", "admin"], 0),
         "status" | "get-log" | "get-blob" | "ping" => (&["submitter", "worker", "admin"], 0),
         _ => return None,
     })
@@ -1723,8 +1822,17 @@ fn connection(
             (Instant::now() + Duration::from_millis(preauth_ms))
                 .min(started + Duration::from_secs(8))
         });
-        let wait = verb_deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.connection_deadline_ms));
+        // A tray poll must never park behind bulk work: health pool
+        // and transaction-lock waits shed within 500 ms, its body
+        // likewise (the scan under the lock stays uncancellable).
+        let phase_ms = if h.verb == "health" {
+            response_ms = cfg.connection_deadline_ms.min(500);
+            response_ms
+        } else {
+            cfg.connection_deadline_ms
+        };
+        let wait =
+            verb_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(phase_ms));
         permit = Some(if bulk {
             acquire_until(&pools.bulk, 2, 8, wait)?
         } else if matches!(h.verb.as_str(), "renew" | "report") {
@@ -1732,8 +1840,8 @@ fn connection(
         } else {
             acquire_until(&pools.small, 32, 64, wait)?
         });
-        r.get_mut().deadline = verb_deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_millis(cfg.connection_deadline_ms));
+        r.get_mut().deadline =
+            verb_deadline.unwrap_or_else(|| Instant::now() + Duration::from_millis(phase_ms));
         let body: Value = serde_json::from_slice(&read_exact_chunked(&mut r, h.body_len)?)
             .map_err(|e| format!("malformed-body: {e}"))?;
         let bytes = read_blob_cap(&mut r, h.blob_len, &h.blob_sha256, blob_cap)?;
@@ -1756,7 +1864,7 @@ fn connection(
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
                 .ok_or("busy: lease-verb deadline spent before the transaction")?,
-            None => Duration::from_millis(cfg.connection_deadline_ms),
+            None => Duration::from_millis(phase_ms),
         };
         let (body, out) = handle(cfg, req, blob, lock_wait)?;
         Ok((body, out.materialize()?))
@@ -1849,7 +1957,7 @@ fn claim_unix_path(path: &Path) -> Result<std::fs::File, String> {
 
 /// Refuse a corrupt live record by name, hold the one-server lock, then serve
 /// a loopback listener forever. Prints one JSON line naming the address.
-pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
+pub fn serve(mut cfg: ServerConfig, listen: &str) -> Result<(), String> {
     cfg.validate()?;
     let unix = listen.strip_prefix("unix:").map(PathBuf::from);
     let addr: Option<SocketAddr> = match &unix {
@@ -1917,6 +2025,8 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
         }
         _ => unreachable!(),
     };
+    cfg.started = Instant::now();
+    cfg.started_ms = now_ms();
     println!(
         "{}",
         json!({"listening": shown, "state": cfg.state.display().to_string(), "server_key": hex(key.verifying_key().as_bytes())})

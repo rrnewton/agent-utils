@@ -106,6 +106,13 @@ a manifest beside them. Input bundles are CAS objects too, transferred
 natively and hash/HEAD/tree-verified on the box. `collect` hash-checks
 every artifact it writes.
 
+`farmd health --backend-config FILE` is the read-only tray snapshot
+(USER_GUIDE.md, Health and tray polling): coordinator records as last
+reconciled, with no lock taken and nothing created, a capped CAS and log
+scan (spool excluded), then one `condor_status` given only the remaining
+health deadline. It never calls `condor_q`, reconciles, or promotes an
+upload, and it degrades by name while any job is non-terminal.
+
 ## Gaps, in the order they will bite
 
 1. **Intended network unproven.** Loopback only; CCB is connection
@@ -127,7 +134,9 @@ every artifact it writes.
    periodically evaluated `periodic_remove`, is the `max_attempts` bound
    (an extra start runs nothing), but a could-not-run result is terminal,
    where the reference retries. An unconfirmed submission is not adopted
-   back by `FarmdJobId` query yet; the operator reconciles it. Held jobs wait for an operator. Queue-depth quotas, retention
+   back by `FarmdJobId` query yet; the operator reconciles it, and health
+   therefore reports `last-reconciled` jobs until a batched live query is
+   proven against a real pool. Held jobs wait for an operator. Queue-depth quotas, retention
    and pruning (records, spool, `leave_in_queue` jobs), and aged-job
    protection are the schedd's or nobody's.
 5. **One submitter per coordinator**, no enrollment automation: keys,

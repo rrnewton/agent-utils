@@ -57,12 +57,18 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Bounded read-only health snapshot (`farmd/health/v1`).
+pub(crate) mod health;
+
 /// Wire schema name. v2 breaks v1 on purpose: millicores, network
 /// modes, governor advertisements, and admission-refusal reports are
 /// strict-schema fields a v1 peer cannot parse, so a mixed pair must
 /// refuse by schema rather than regrant work it cannot read. Stored
 /// job records stay readable, and default fields skip serializing, so
 /// a retained v1 idempotency key still hashes its identical body.
+/// The added `health` diagnostics verb stays v2: it breaks no old
+/// client, and a new client against an old server gets
+/// `unknown-verb`, reported as `backend-health-unsupported`.
 pub const WIRE: &str = "farmd/wire/v2";
 /// Smallest ext4 image the hard disk quota can mount, bytes. One
 /// constant for submit fit, local admission, and the mount itself.
@@ -820,6 +826,11 @@ pub struct ServerConfig {
     pub retain_terminal_jobs: u64,
     /// Grace past a job's timeout before the server ends the attempt.
     pub attempt_grace_ms: u64,
+    /// Process start, monotonic (health uptime); reset by `serve`
+    /// after bind, so config assembly is not counted as serving.
+    pub started: Instant,
+    /// The same start, epoch milliseconds.
+    pub started_ms: u64,
 }
 
 impl ServerConfig {
@@ -848,6 +859,8 @@ impl ServerConfig {
             max_state_bytes: 64 << 30,
             retain_terminal_jobs: 1_000,
             attempt_grace_ms: 3_600_000,
+            started: Instant::now(),
+            started_ms: now_ms(),
         }
     }
 
@@ -1247,6 +1260,9 @@ fn response_caps(verb: &str) -> (u64, u64) {
         "get-blob" => (HEADER_CAP, BLOB_CAP),
         "get-log" => (HEADER_CAP, 65 << 20),
         "status" | "submit" | "claim" | "cancel" | "report" | "upload" => (4 << 20, 0),
+        // 64 capped worker items fit easily; the cap is a refusal,
+        // not a truncation.
+        "health" => (256 * 1024, 0),
         _ => (HEADER_CAP, 0),
     }
 }

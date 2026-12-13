@@ -16,7 +16,9 @@
 //! `token`/`identity`/`doctor`/`ping`/`governor`/`unit-templates` start,
 //! provision, or diagnose the reference backend (`ping` answers any role
 //! and reads no job; the governor is worker-local admission, advertised
-//! in the worker record, not a client verb), where HTCondor has its own
+//! in the worker record, not a client verb), and `health` is diagnosis
+//! beside them, not a seventh verb — uptime, storage, and freshness
+//! legitimately differ by backend — where HTCondor has its own
 //! daemons, IDTOKENS, and enrollment. Pretending
 //! those are one interface would hide the real operational difference.
 //! Worker-internal verbs (`claim`, `renew`, `report`, log and blob

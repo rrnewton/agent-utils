@@ -70,6 +70,8 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         // Any-role connectivity, worker-local governor, print-only units:
         // provisioning/diagnosis of the reference, never a job verb.
         "ping",
+        // Bounded health snapshot: diagnosis, not a seventh verb.
+        "health",
         "governor",
         "unit-templates",
         // Execute-box wrapper and startd attributes: provisioning.

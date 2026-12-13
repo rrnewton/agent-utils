@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- `farmd health`: one bounded, read-only `farmd/health/v1` JSON snapshot
+  for a tray poll on either backend (exit 0 ok, 2 degraded, 3 unavailable,
+  1 usage), with named problems, a tray derivation, and the local governor
+  from `--config` even while the server is down. The reference verb skips
+  sweep and retention and counts expired leases at their effective state;
+  HTCondor reads records as last reconciled plus one deadline-bounded
+  `condor_status`. No doctor, probe, image presence, or mutating action.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

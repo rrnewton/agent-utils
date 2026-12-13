@@ -488,6 +488,80 @@ without claiming, `token list|revoke` operate under the transaction lock
 `unit-templates` prints systemd user units without installing anything.
 Claim errors back off to 30 s with one log line per streak.
 
+## Health and tray polling
+
+`farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]`,
+plus either `--backend-config FILE` or the reference
+`--server/--server-key/--token-file`, prints one `farmd/health/v1` JSON
+snapshot. `--format` is `json` only, and `--timeout-ms` (100..=10000) is
+the overall bound. Exit 0 is ok, 2 degraded, and 3 unavailable, with JSON
+on stdout in all three; exit 1 is usage only (bad flags, format, timeout
+range, backend selection, or an unreadable `--config`/`--backend-config`),
+on stderr with no JSON, so a tray treats it as its own bug. There is no
+separate `stats` and no text renderer: `queue` remains the human view and
+the JSON carries `tray.summary`. Health is diagnosis outside the six
+scheduler verbs, because uptime, storage, and freshness differ by backend.
+
+Every key is always present: `schema`, `generated_ms`, `status`
+(`ok|degraded|unavailable`), `problems`, `client`, `backend`, `jobs`,
+`workers`, `storage`, `limits`, `local`, `tray`. Times are epoch
+milliseconds or `_ms` durations, sizes `_bytes`, CPU millicores. Absence
+of knowledge is `null`, with a named reason where the schema has one,
+never a missing key or a zero. V1 consumers must ignore unknown fields;
+farmd may add fields and `problems[].code` values, but never remove,
+rename, or retype a field or change a unit — that is `farmd/health/v2`.
+Problems are `{code, severity, detail}` with farmd-authored counts only.
+No token, key, address, path, schedd name, job id, label, idempotency
+key, submitter, profile, image, cgroup path, probe argv, or raw tool
+stderr appears. An unavailable fetch nulls the backend sections and names
+one code (`backend-unreachable`, `backend-timeout`, `backend-busy`,
+`backend-auth`, `backend-health-unsupported`, `backend-corrupt`,
+`scheduler-unreachable`, `scheduler-timeout`, `scheduler-protocol`,
+`state-absent`, or `backend-error`), while `local` is still filled when
+`--config` was given, so a donor tray shows its governor while the server
+is down.
+
+`jobs` carries all seven states, all four classes (active counts),
+oldest queued age, and backend-honest extras. `workers` carries
+total/fresh/stale, fresh-only claimable/vetoed/governed/frozen/reported
+running counts and capacity, and at most 64 items (fresh first, then id)
+with `items_omitted`. `storage` scans flat objects and logs, capped at
+50,000 entries per section (past it, unavailable as `storage-scan-cap`,
+never a truncated count); the HTCondor spool is excluded, being
+quarantine in flight rather than the store. Degraded codes name no fresh
+workers, queued work no fresh worker can claim, protected jobs waiting,
+storage near its byte cap or past its scan cap, unreconciled or unconfirmed HTCondor
+jobs, and a stale, missing, corrupt, or memory-shedding local governor.
+Stale records beside a fresh worker, vetoed or frozen workers, retained
+failed history, admin-only storage, and unwired image GC are not
+problems: intentional or permanent states would pin a tray amber forever.
+`tray` is one consistent derivation — `down|degraded|busy|idle`, a
+template summary, and read-only action ids (`refresh`, `view-queue`,
+plus `run-doctor` with `--config`); no argv, paths, or mutating action.
+
+The reference verb is submitter-or-admin, jobs scoped exactly as `queue`,
+workers as `queue` already shows them, storage and limits admin-only.
+It alone skips sweep and retention: an expired lease is counted at its
+effective state (`unreconciled_expired`) and no record, log, blob, or
+temp is written. Pool and transaction-lock waits each shed within 500 ms.
+The residual, plainly: the server reloads all records per transaction
+and health scans bulk directory entries under the transaction lock, so it
+is O(records + capped entries) with no explanation or paging — cheap at
+the default quotas, not free at configured maxima, and a client timeout
+does not cancel a server-side scan already holding the lock. HTCondor
+takes no lock, creates nothing, calls no `condor_q`, and gives one
+`condor_status` only the remaining deadline; its worker freshness bound
+is 300000 ms over `LastHeardFrom`, an operator view, not matchmaking's
+input. Tray contract: poll no oftener than every 5 s, never overlap
+polls, and back off on `backend-busy`/`backend-timeout`.
+
+Health does not prove a job can run. It runs no doctor, presence probe,
+or runtime call; image presence is `not-probed`, image GC `unwired`, GC
+last-run `null` (no such timestamps exist), and worker-process liveness
+`unknown` (a fresh `governor.json` proves a recent governor publish
+only). HTCondor jobs are as last reconciled, degraded by name while any
+is non-terminal, with no daemon version or uptime invented.
+
 ## HTCondor backend
 
 `submit/status/queue/cancel/wait/collect` take either the reference
@@ -516,7 +590,8 @@ most 100 rows and 8 MiB of serialized rows per page; the CLI follows
 sequence/worker cursors (a raw `offset` page remains), so a maximal record
 cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
-`cancel`, `status`, `queue`, `ping`, and `have-blob` (reference-wire
+`cancel`, `status`, `queue`, `ping`, `health` (the read-only snapshot
+above; an old server answers `unknown-verb`), and `have-blob` (reference-wire
 submit have/want: own stored inputs only, hash re-proved server-side). Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
 Malformed, oversize, or hash-mismatched input is refused before its

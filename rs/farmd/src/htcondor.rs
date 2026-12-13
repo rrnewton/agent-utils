@@ -210,6 +210,12 @@ impl HtCondorScheduler {
     }
     fn records(&self) -> Result<Vec<Record>, String> {
         self.dirs()?;
+        self.records_in()
+    }
+    /// Records without creating anything: health takes no lock and
+    /// makes no directory (records are atomic renames, so each is
+    /// whole though the set is not one transaction).
+    fn records_in(&self) -> Result<Vec<Record>, String> {
         let mut out = Vec::new();
         let dir = self.cfg.state_dir.join("records");
         let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -278,6 +284,20 @@ impl HtCondorScheduler {
         args: &[String],
         cwd: Option<&Path>,
     ) -> Result<(bool, String, String), String> {
+        self.tool_within(
+            name,
+            args,
+            cwd,
+            Duration::from_secs(self.cfg.command_timeout_secs),
+        )
+    }
+    fn tool_within(
+        &self,
+        name: &str,
+        args: &[String],
+        cwd: Option<&Path>,
+        bound: Duration,
+    ) -> Result<(bool, String, String), String> {
         use std::os::unix::process::CommandExt;
         let bin = self
             .cfg
@@ -338,7 +358,7 @@ impl HtCondorScheduler {
             })
         })
         .collect();
-        let deadline = Instant::now() + Duration::from_secs(self.cfg.command_timeout_secs);
+        let deadline = Instant::now() + bound;
         let status = loop {
             match child.try_wait() {
                 Ok(Some(s)) => break s,
@@ -349,8 +369,8 @@ impl HtCondorScheduler {
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(format!(
-                        "scheduler-timeout: {name} past {}s",
-                        self.cfg.command_timeout_secs
+                        "scheduler-timeout: {name} past {}ms",
+                        bound.as_millis()
                     ));
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
@@ -372,7 +392,19 @@ impl HtCondorScheduler {
             .unwrap_or_default()
     }
     fn tool_json(&self, name: &str, args: &[String]) -> Result<Vec<Value>, String> {
-        let (ok, stdout, stderr) = self.tool(name, args, None)?;
+        self.tool_json_within(
+            name,
+            args,
+            Duration::from_secs(self.cfg.command_timeout_secs),
+        )
+    }
+    fn tool_json_within(
+        &self,
+        name: &str,
+        args: &[String],
+        bound: Duration,
+    ) -> Result<Vec<Value>, String> {
+        let (ok, stdout, stderr) = self.tool_within(name, args, None, bound)?;
         if !ok {
             return Err(format!(
                 "scheduler-unreachable: {name}: {}",
@@ -406,13 +438,17 @@ impl HtCondorScheduler {
     /// ad, free from the largest unclaimed one, running from claimed
     /// dynamic slots — an operator view, not matchmaking's input.
     fn workers(&self) -> Result<Vec<WorkerRecord>, String> {
-        let ads = self.tool_json(
+        self.workers_within(Duration::from_secs(self.cfg.command_timeout_secs))
+    }
+    fn workers_within(&self, bound: Duration) -> Result<Vec<WorkerRecord>, String> {
+        let ads = self.tool_json_within(
             "condor_status",
             &[
                 "-json".into(),
                 "-attributes".into(),
                 "Name,FarmNode,FarmProfiles,FarmLabels,Cpus,TotalCpus,Memory,TotalMemory,Disk,TotalDisk,State,LastHeardFrom".into(),
             ],
+            bound,
         )?;
         let mut nodes: Vec<String> = Vec::new();
         for ad in &ads {
@@ -515,6 +551,87 @@ impl HtCondorScheduler {
             }
         }
         Ok(out)
+    }
+
+    /// Health sections, read-only: records as last reconciled (no
+    /// lock, no `condor_q`, no reconcile or promotion — no batched
+    /// live query is proven in this tree), the CAS scan, then one
+    /// `condor_status` given only the time remaining. An absent state
+    /// is named, never created. Only counts leave `Record`.
+    pub(crate) fn health_snapshot(
+        &self,
+        deadline: Instant,
+        now: u64,
+    ) -> Result<health::BackendSections, String> {
+        let state = &self.cfg.state_dir;
+        if !state.join("records").is_dir()
+            || !state.join("cas/objects").is_dir()
+            || !state.join("logs").is_dir()
+        {
+            return Err("state-absent: coordinator state is not there".into());
+        }
+        let remaining = |what: &str| {
+            deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| format!("scheduler-timeout: health deadline spent {what}"))
+        };
+        let records: Vec<Record> = self
+            .records_in()?
+            .into_iter()
+            .filter(|r| r.job.submitter == self.cfg.submitter)
+            .collect();
+        remaining("reading records")?;
+        // Spool excluded: quarantine in flight, not the store.
+        let storage = health::storage_scan(
+            "htcondor-cas",
+            &state.join("cas/objects"),
+            &state.join("logs"),
+            None,
+            "none",
+        )?;
+        let workers = self.workers_within(remaining("before condor_status")?)?;
+        let rows: Vec<(&Job, &str)> = records
+            .iter()
+            .map(|r| (&r.job, r.job.state.as_str()))
+            .collect();
+        Ok(health::BackendSections {
+            backend: health::Backend {
+                kind: "htcondor".into(),
+                reachable: true,
+                // No daemon version or start time is read, and no
+                // extra tool call is spent on a poll.
+                version: None,
+                wire: None,
+                started_ms: None,
+                uptime_ms: None,
+                scope: Some("coordinator".into()),
+                snapshot: Some("per-record-atomic".into()),
+                jobs_freshness: Some("last-reconciled".into()),
+            },
+            jobs: health::jobs_rollup(
+                &rows,
+                now,
+                None,
+                None,
+                Some(
+                    records
+                        .iter()
+                        .filter(|r| !r.job.terminal() && r.cluster.is_none())
+                        .count() as u64,
+                ),
+            ),
+            workers: health::workers_rollup(&workers, now, |w| {
+                w.last_seen_ms <= now && now - w.last_seen_ms <= health::HTCONDOR_WORKER_STALE_MS
+            }),
+            storage,
+            limits: Some(health::Limits {
+                log_cap_bytes: Some(self.cfg.log_cap_bytes),
+                artifact_cap_bytes: Some(self.cfg.upload_quota_bytes),
+                upload_quota_files: Some(u64::from(self.cfg.upload_quota_files)),
+                ..Default::default()
+            }),
+        })
     }
 
     fn submit_text(&self, job: &Job, input_bytes: u64) -> String {

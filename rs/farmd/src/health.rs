@@ -1,0 +1,1021 @@
+//! `farmd health`: one bounded, read-only diagnostics snapshot for a
+//! tray or status poll (#3008 job-farm-prototype). Diagnosis, not a
+//! seventh [`crate::scheduler::Scheduler`] verb: backends legitimately
+//! differ here (uptime, storage, governor), and neither backend may
+//! answer by aggregating the mutating, unbounded job verbs — the
+//! reference sweeps and retains before every ordinary verb and
+//! HTCondor reconciles per record, so each backend aggregates counts
+//! at the source instead.
+//!
+//! The typed structs below are the contract (`farmd/health/v1`):
+//! every key is always serialized, unknown knowledge is `null` with a
+//! named reason where the schema has one, and nothing here is a job,
+//! config, token, address, or path. V1 may gain fields and problem
+//! codes; removing, renaming, retyping, or changing a unit is v2.
+
+use crate::worker::WorkerConfig;
+use crate::*;
+use std::collections::BTreeSet;
+
+pub(crate) const HEALTH_SCHEMA: &str = "farmd/health/v1";
+/// HTCondor tray freshness bound over `LastHeardFrom`, milliseconds.
+/// An operator-view bound only, explicitly not matchmaking's input.
+pub(crate) const HTCONDOR_WORKER_STALE_MS: u64 = 300_000;
+const WORKER_ITEMS_CAP: usize = 64;
+const STORAGE_SCAN_CAP: u64 = 50_000;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Health {
+    pub(crate) schema: String,
+    pub(crate) generated_ms: u64,
+    pub(crate) status: String,
+    pub(crate) problems: Vec<Problem>,
+    pub(crate) client: Client,
+    pub(crate) backend: Backend,
+    pub(crate) jobs: Option<Jobs>,
+    pub(crate) workers: Option<Workers>,
+    pub(crate) storage: Option<Storage>,
+    pub(crate) limits: Option<Limits>,
+    pub(crate) local: Local,
+    pub(crate) tray: Tray,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Problem {
+    pub(crate) code: String,
+    pub(crate) severity: String,
+    /// At most 160 chars, farmd-authored, counts only: a raw error
+    /// (which routinely embeds paths or tool stderr) goes nowhere.
+    pub(crate) detail: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Client {
+    pub(crate) version: String,
+    pub(crate) commit: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Backend {
+    pub(crate) kind: String,
+    pub(crate) reachable: bool,
+    pub(crate) version: Option<String>,
+    pub(crate) wire: Option<String>,
+    pub(crate) started_ms: Option<u64>,
+    pub(crate) uptime_ms: Option<u64>,
+    pub(crate) scope: Option<String>,
+    pub(crate) snapshot: Option<String>,
+    pub(crate) jobs_freshness: Option<String>,
+}
+
+/// The backend's half of a snapshot: the reference wire reply, and
+/// what the HTCondor coordinator reads in-process. Counts only.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct BackendSections {
+    pub(crate) backend: Backend,
+    pub(crate) jobs: Jobs,
+    pub(crate) workers: Workers,
+    pub(crate) storage: Storage,
+    pub(crate) limits: Option<Limits>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct ByState {
+    pub(crate) queued: u64,
+    pub(crate) running: u64,
+    pub(crate) succeeded: u64,
+    pub(crate) failed: u64,
+    pub(crate) could_not_run: u64,
+    pub(crate) cancelled: u64,
+    pub(crate) aborted: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct ClassCounts {
+    pub(crate) queued: u64,
+    pub(crate) running: u64,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct ByClass {
+    pub(crate) ci: ClassCounts,
+    pub(crate) benchmark: ClassCounts,
+    pub(crate) batch: ClassCounts,
+    pub(crate) backfill: ClassCounts,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Jobs {
+    pub(crate) total: u64,
+    pub(crate) by_state: ByState,
+    pub(crate) by_class: ByClass,
+    pub(crate) oldest_queued_age_ms: Option<u64>,
+    pub(crate) protected_queued: Option<u64>,
+    pub(crate) unreconciled_expired: Option<u64>,
+    pub(crate) unconfirmed: Option<u64>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Capacity {
+    pub(crate) slots: u64,
+    pub(crate) cpu_millicores: u64,
+    pub(crate) free_cpu_millicores: u64,
+    pub(crate) memory_bytes: u64,
+    pub(crate) free_memory_bytes: u64,
+    pub(crate) disk_bytes: u64,
+    pub(crate) free_disk_bytes: u64,
+}
+
+/// A worker governor as advertised, minus its probe `source`.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GovernorLevel {
+    pub(crate) profile: String,
+    pub(crate) state: String,
+    pub(crate) presence: String,
+    pub(crate) cpu_percent: u64,
+    pub(crate) memory_percent: u64,
+    pub(crate) envelope_cpu_millicores: u64,
+    pub(crate) envelope_memory_bytes: u64,
+    pub(crate) frozen: bool,
+    pub(crate) memory_shedding: bool,
+    pub(crate) external_cpu_percent: u64,
+    pub(crate) disk_quota: String,
+    pub(crate) reason: String,
+}
+
+/// One worker, derived from its record only: deliberately no
+/// profiles, labels, or allowed submitters.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WorkerItem {
+    pub(crate) id: String,
+    pub(crate) age_ms: u64,
+    pub(crate) stale: bool,
+    pub(crate) can_claim: bool,
+    pub(crate) vetoed: bool,
+    pub(crate) slots: u64,
+    pub(crate) running: u64,
+    pub(crate) cpu_millicores: u64,
+    pub(crate) free_cpu_millicores: u64,
+    pub(crate) memory_bytes: u64,
+    pub(crate) free_memory_bytes: u64,
+    pub(crate) disk_bytes: u64,
+    pub(crate) free_disk_bytes: u64,
+    pub(crate) governor: Option<GovernorLevel>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Workers {
+    pub(crate) total: u64,
+    pub(crate) fresh: u64,
+    pub(crate) stale: u64,
+    /// `can_claim`..`running_reported` count fresh workers only: a
+    /// stale advertisement is a record, not current capacity, and
+    /// must not mask `queued-no-claimable-worker`.
+    pub(crate) can_claim: u64,
+    pub(crate) vetoed: u64,
+    pub(crate) governed: u64,
+    pub(crate) frozen: u64,
+    /// The fresh advertisements' own sum, which may disagree with
+    /// `jobs.by_state.running`; `_reported` is the honesty.
+    pub(crate) running_reported: u64,
+    pub(crate) capacity_fresh: Capacity,
+    pub(crate) items: Vec<WorkerItem>,
+    pub(crate) items_omitted: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Storage {
+    pub(crate) status: String,
+    pub(crate) kind: String,
+    pub(crate) object_count: Option<u64>,
+    pub(crate) object_bytes: Option<u64>,
+    pub(crate) log_bytes: Option<u64>,
+    pub(crate) bulk_bytes: Option<u64>,
+    pub(crate) cap_bytes: Option<u64>,
+    pub(crate) gc_mode: String,
+    /// No GC timestamps exist in either backend; never invented.
+    pub(crate) gc_last_run_ms: Option<u64>,
+    pub(crate) reason: Option<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub(crate) struct Limits {
+    pub(crate) lease_ms: Option<u64>,
+    pub(crate) worker_stale_ms: Option<u64>,
+    pub(crate) protected_after_ms: Option<u64>,
+    pub(crate) max_queued_jobs: Option<u64>,
+    pub(crate) max_active_per_submitter: Option<u64>,
+    pub(crate) retain_terminal_jobs: Option<u64>,
+    pub(crate) log_cap_bytes: Option<u64>,
+    pub(crate) artifact_cap_bytes: Option<u64>,
+    pub(crate) upload_quota_files: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Images {
+    pub(crate) pinned_profiles: Option<u64>,
+    /// `not-probed`: presence is `doctor`'s per-profile job, and a
+    /// runtime-wide listing is what the image seam forbids.
+    pub(crate) presence: String,
+    /// `unwired`: no runtime adapter calls image GC yet.
+    pub(crate) gc: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct GovernorLimits {
+    pub(crate) cpu_floor_percent: u64,
+    pub(crate) cpu_ceiling_percent: u64,
+    pub(crate) memory_floor_percent: u64,
+    pub(crate) memory_ceiling_percent: u64,
+    pub(crate) idle_after_secs: u64,
+    pub(crate) poll_ms: u64,
+    pub(crate) pids_per_job: u64,
+}
+
+/// The configured local governor: config limits always, published
+/// fields only when `governor.json` was readable (else `null`, with
+/// `status` naming why). Cgroup paths never leave that file.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LocalGovernor {
+    pub(crate) configured: bool,
+    pub(crate) status: String,
+    pub(crate) age_ms: Option<u64>,
+    pub(crate) stale: Option<bool>,
+    pub(crate) profile: String,
+    pub(crate) state: Option<String>,
+    pub(crate) presence: Option<String>,
+    pub(crate) cpu_percent: Option<u64>,
+    pub(crate) memory_percent: Option<u64>,
+    pub(crate) envelope_cpu_millicores: Option<u64>,
+    pub(crate) envelope_memory_bytes: Option<u64>,
+    pub(crate) frozen: Option<bool>,
+    pub(crate) memory_shedding: Option<bool>,
+    pub(crate) external_cpu_percent: Option<u64>,
+    pub(crate) disk_quota: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) limits: GovernorLimits,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Local {
+    pub(crate) status: String,
+    pub(crate) vetoed: Option<bool>,
+    /// `unknown`: nothing publishes worker-process liveness; a fresh
+    /// governor file proves a recent governor publish only.
+    pub(crate) worker_process: String,
+    pub(crate) profiles: Option<u64>,
+    pub(crate) executor_kinds: Vec<String>,
+    pub(crate) images: Images,
+    pub(crate) governor: Option<LocalGovernor>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Tray {
+    pub(crate) icon: String,
+    pub(crate) summary: String,
+    /// Read-only ids only, no argv or paths: the tray maps them to
+    /// its own configured commands.
+    pub(crate) actions: Vec<String>,
+}
+
+/// Job counts at each job's effective state (the caller decides what
+/// effective means; the reference counts an expired lease where the
+/// sweep would put it, without writing it).
+pub(crate) fn jobs_rollup(
+    rows: &[(&Job, &str)],
+    now: u64,
+    protected_queued: Option<u64>,
+    unreconciled_expired: Option<u64>,
+    unconfirmed: Option<u64>,
+) -> Jobs {
+    let mut j = Jobs {
+        total: rows.len() as u64,
+        by_state: ByState::default(),
+        by_class: ByClass::default(),
+        oldest_queued_age_ms: None,
+        protected_queued,
+        unreconciled_expired,
+        unconfirmed,
+    };
+    for (job, state) in rows {
+        match *state {
+            "queued" => j.by_state.queued += 1,
+            "running" => j.by_state.running += 1,
+            "succeeded" => j.by_state.succeeded += 1,
+            "failed" => j.by_state.failed += 1,
+            "could_not_run" => j.by_state.could_not_run += 1,
+            "cancelled" => j.by_state.cancelled += 1,
+            _ => j.by_state.aborted += 1,
+        }
+        let class = match job.spec.class.as_str() {
+            "ci" => &mut j.by_class.ci,
+            "benchmark" => &mut j.by_class.benchmark,
+            "batch" => &mut j.by_class.batch,
+            _ => &mut j.by_class.backfill,
+        };
+        match *state {
+            "queued" => {
+                class.queued += 1;
+                let age = now.saturating_sub(job.submitted_ms);
+                j.oldest_queued_age_ms = Some(j.oldest_queued_age_ms.unwrap_or(0).max(age));
+            }
+            "running" => class.running += 1,
+            _ => {}
+        }
+    }
+    j
+}
+
+fn level(g: &GovernorAd) -> GovernorLevel {
+    GovernorLevel {
+        profile: g.profile.clone(),
+        state: g.state.clone(),
+        presence: g.presence.clone(),
+        cpu_percent: g.cpu_percent,
+        memory_percent: g.memory_percent,
+        envelope_cpu_millicores: g.envelope_cpu_millicores,
+        envelope_memory_bytes: g.envelope_memory_bytes,
+        frozen: g.frozen,
+        memory_shedding: g.memory_shedding,
+        external_cpu_percent: g.external_cpu_percent,
+        disk_quota: g.disk_quota.clone(),
+        reason: truncate_str(&clean_text(&g.reason), 160),
+    }
+}
+
+/// Worker counts and capped items, shared by both backends so they
+/// cannot drift. Items are fresh first, then id.
+pub(crate) fn workers_rollup(
+    records: &[WorkerRecord],
+    now: u64,
+    fresh: impl Fn(&WorkerRecord) -> bool,
+) -> Workers {
+    let mut w = Workers {
+        total: records.len() as u64,
+        fresh: 0,
+        stale: 0,
+        can_claim: 0,
+        vetoed: 0,
+        governed: 0,
+        frozen: 0,
+        running_reported: 0,
+        capacity_fresh: Capacity::default(),
+        items: Vec::new(),
+        items_omitted: 0,
+    };
+    let mut rows: Vec<(&WorkerRecord, bool)> = records.iter().map(|r| (r, fresh(r))).collect();
+    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.id.cmp(&b.0.id)));
+    for (r, is_fresh) in &rows {
+        let ad = &r.ad;
+        if *is_fresh {
+            w.fresh += 1;
+            w.can_claim += u64::from(ad.can_claim);
+            w.vetoed += u64::from(ad.vetoed);
+            w.governed += u64::from(ad.governor.is_some());
+            w.frozen += u64::from(ad.governor.as_ref().is_some_and(|g| g.frozen));
+            w.running_reported = w.running_reported.saturating_add(ad.running);
+            let c = &mut w.capacity_fresh;
+            c.slots = c.slots.saturating_add(ad.slots);
+            c.cpu_millicores = c.cpu_millicores.saturating_add(ad.millicores());
+            c.free_cpu_millicores = c.free_cpu_millicores.saturating_add(ad.free_millicores());
+            c.memory_bytes = c.memory_bytes.saturating_add(ad.memory_bytes);
+            c.free_memory_bytes = c.free_memory_bytes.saturating_add(ad.free_memory_bytes);
+            c.disk_bytes = c.disk_bytes.saturating_add(ad.disk_bytes);
+            c.free_disk_bytes = c.free_disk_bytes.saturating_add(ad.free_disk_bytes);
+        } else {
+            w.stale += 1;
+        }
+    }
+    w.items_omitted = (rows.len().saturating_sub(WORKER_ITEMS_CAP)) as u64;
+    w.items = rows
+        .iter()
+        .take(WORKER_ITEMS_CAP)
+        .map(|(r, is_fresh)| WorkerItem {
+            id: r.id.clone(),
+            age_ms: now.saturating_sub(r.last_seen_ms),
+            stale: !is_fresh,
+            can_claim: r.ad.can_claim,
+            vetoed: r.ad.vetoed,
+            slots: r.ad.slots,
+            running: r.ad.running,
+            cpu_millicores: r.ad.millicores(),
+            free_cpu_millicores: r.ad.free_millicores(),
+            memory_bytes: r.ad.memory_bytes,
+            free_memory_bytes: r.ad.free_memory_bytes,
+            disk_bytes: r.ad.disk_bytes,
+            free_disk_bytes: r.ad.free_disk_bytes,
+            governor: r.ad.governor.as_ref().map(level),
+        })
+        .collect();
+    w
+}
+
+fn storage_unavailable(kind: &str, cap: Option<u64>, gc: &str, reason: &str) -> Storage {
+    Storage {
+        status: "unavailable".into(),
+        kind: kind.into(),
+        object_count: None,
+        object_bytes: None,
+        log_bytes: None,
+        bulk_bytes: None,
+        cap_bytes: cap,
+        gc_mode: gc.into(),
+        gc_last_run_ms: None,
+        reason: Some(reason.into()),
+    }
+}
+
+/// Storage a submitter may not see; expected, so `finish` names no
+/// problem for it.
+pub(crate) fn storage_admin_only() -> Storage {
+    storage_unavailable(
+        "reference-blobs",
+        None,
+        "opportunistic-in-transactions",
+        "admin-only",
+    )
+}
+
+/// Flat directory scan, entry-capped per section: past the cap the
+/// section is unavailable by name, never a truncated count presented
+/// as whole. Regular files only (orphans and crash temps included —
+/// they hold quota until a transaction collects them).
+pub(crate) fn storage_scan(
+    kind: &str,
+    objects: &Path,
+    logs: &Path,
+    cap_bytes: Option<u64>,
+    gc_mode: &str,
+) -> Result<Storage, String> {
+    storage_scan_capped(kind, objects, logs, cap_bytes, gc_mode, STORAGE_SCAN_CAP)
+}
+
+fn storage_scan_capped(
+    kind: &str,
+    objects: &Path,
+    logs: &Path,
+    cap_bytes: Option<u64>,
+    gc_mode: &str,
+    cap: u64,
+) -> Result<Storage, String> {
+    let mut sections = Vec::new();
+    for dir in [objects, logs] {
+        let (mut entries, mut files, mut bytes) = (0u64, 0u64, 0u64);
+        for e in std::fs::read_dir(dir).map_err(|e| format!("storage-scan: {e}"))? {
+            let e = e.map_err(|e| format!("storage-scan: {e}"))?;
+            entries += 1;
+            if entries > cap {
+                return Ok(storage_unavailable(
+                    kind,
+                    cap_bytes,
+                    gc_mode,
+                    "storage-scan-cap",
+                ));
+            }
+            // A file unlinked between listing and stat (HTCondor
+            // takes no lock) is simply not in this snapshot.
+            if let Ok(m) = e.metadata() {
+                if m.is_file() {
+                    files += 1;
+                    bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+        sections.push((files, bytes));
+    }
+    let ((object_count, object_bytes), (_, log_bytes)) = (sections[0], sections[1]);
+    Ok(Storage {
+        status: "ok".into(),
+        kind: kind.into(),
+        object_count: Some(object_count),
+        object_bytes: Some(object_bytes),
+        log_bytes: Some(log_bytes),
+        bulk_bytes: Some(object_bytes.saturating_add(log_bytes)),
+        cap_bytes,
+        gc_mode: gc_mode.into(),
+        gc_last_run_ms: None,
+        reason: None,
+    })
+}
+
+/// Governor publish staleness, one rule for `governor status` and
+/// health: three missed polls plus a second of slack.
+pub(crate) fn governor_stale(age_ms: u64, poll_ms: u64) -> bool {
+    age_ms > poll_ms.saturating_mul(3).saturating_add(1000)
+}
+
+/// `governor.json` as published. Unknown fields (cgroup paths, bases)
+/// are dropped here, never carried through.
+#[derive(Deserialize)]
+struct Published {
+    profile: String,
+    state: String,
+    presence: String,
+    source: String,
+    cpu_percent: u64,
+    memory_percent: u64,
+    envelope_cpu_millicores: u64,
+    envelope_memory_bytes: u64,
+    frozen: bool,
+    memory_shedding: bool,
+    external_cpu_percent: u64,
+    disk_quota: String,
+    reason: String,
+    published_ms: u64,
+}
+
+fn local_governor(cfg: &WorkerConfig, now: u64) -> Result<Option<LocalGovernor>, String> {
+    let Some(g) = &cfg.governor else {
+        return Ok(None);
+    };
+    let r = g.resolve()?;
+    let mut out = LocalGovernor {
+        configured: true,
+        status: "missing".into(),
+        age_ms: None,
+        stale: None,
+        profile: r.profile.clone(),
+        state: None,
+        presence: None,
+        cpu_percent: None,
+        memory_percent: None,
+        envelope_cpu_millicores: None,
+        envelope_memory_bytes: None,
+        frozen: None,
+        memory_shedding: None,
+        external_cpu_percent: None,
+        disk_quota: None,
+        reason: None,
+        limits: GovernorLimits {
+            cpu_floor_percent: r.cpu_floor,
+            cpu_ceiling_percent: r.cpu_ceiling,
+            memory_floor_percent: r.memory_floor,
+            memory_ceiling_percent: r.memory_ceiling,
+            idle_after_secs: r.idle_after_secs,
+            poll_ms: r.poll_ms,
+            pids_per_job: r.pids_per_job,
+        },
+    };
+    // Only the already-published file: never a presence probe and
+    // never doctor, either of which may shell out on a poll.
+    let mut bytes = Vec::new();
+    match std::fs::File::open(cfg.state_dir.join("governor.json")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(out)),
+        Err(_) => {
+            out.status = "corrupt".into();
+            return Ok(Some(out));
+        }
+        Ok(f) => {
+            if f.take(64 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 64 * 1024 {
+                out.status = "corrupt".into();
+                return Ok(Some(out));
+            }
+        }
+    }
+    let published: Option<Published> =
+        serde_json::from_slice(&bytes).ok().filter(|p: &Published| {
+            p.profile == r.profile
+                && p.published_ms > 0
+                && p.cpu_percent <= 100
+                && p.memory_percent <= 100
+                && p.external_cpu_percent <= 100
+                && matches!(p.disk_quota.as_str(), "none" | "ext4-image")
+                && bounded(&p.state, 64)
+                && bounded(&p.presence, 64)
+                && bounded(&p.source, 64)
+                && bounded(&p.reason, 512)
+        });
+    let Some(p) = published else {
+        out.status = "corrupt".into();
+        return Ok(Some(out));
+    };
+    let age = now.saturating_sub(p.published_ms);
+    let stale = governor_stale(age, r.poll_ms);
+    out.status = if stale { "stale" } else { "ok" }.into();
+    out.age_ms = Some(age);
+    out.stale = Some(stale);
+    out.state = Some(p.state);
+    out.presence = Some(p.presence);
+    out.cpu_percent = Some(p.cpu_percent);
+    out.memory_percent = Some(p.memory_percent);
+    out.envelope_cpu_millicores = Some(p.envelope_cpu_millicores);
+    out.envelope_memory_bytes = Some(p.envelope_memory_bytes);
+    out.frozen = Some(p.frozen);
+    out.memory_shedding = Some(p.memory_shedding);
+    out.external_cpu_percent = Some(p.external_cpu_percent);
+    out.disk_quota = Some(p.disk_quota);
+    out.reason = Some(truncate_str(&clean_text(&p.reason), 160));
+    Ok(Some(out))
+}
+
+/// The local half: two small file reads, no subprocess. Without a
+/// config, exactly `not-configured` and no problem.
+pub(crate) fn local_snapshot(cfg: Option<&WorkerConfig>, now: u64) -> Result<Local, String> {
+    let images = |pinned| Images {
+        pinned_profiles: pinned,
+        presence: "not-probed".into(),
+        gc: "unwired".into(),
+    };
+    let Some(cfg) = cfg else {
+        return Ok(Local {
+            status: "not-configured".into(),
+            vetoed: None,
+            worker_process: "unknown".into(),
+            profiles: None,
+            executor_kinds: Vec::new(),
+            images: images(None),
+            governor: None,
+        });
+    };
+    let governor = local_governor(cfg, now)?;
+    let degraded = governor
+        .as_ref()
+        .is_some_and(|g| g.status != "ok" || g.memory_shedding == Some(true));
+    Ok(Local {
+        status: if degraded { "degraded" } else { "ok" }.into(),
+        vetoed: Some(cfg.veto_file.as_ref().is_some_and(|p| p.exists())),
+        worker_process: "unknown".into(),
+        profiles: Some(cfg.profiles.len() as u64),
+        executor_kinds: cfg
+            .profiles
+            .values()
+            .map(|p| p.executor.kind.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        images: images(Some(
+            cfg.profiles
+                .values()
+                .filter(|p| p.executor.image.is_some())
+                .count() as u64,
+        )),
+        governor,
+    })
+}
+
+/// One named code for a failed backend fetch, from the error's
+/// farmd-authored prefix only; the raw text is dropped.
+pub(crate) fn error_code(e: &str) -> &'static str {
+    let has = |ps: &[&str]| ps.iter().any(|p| e.starts_with(p));
+    if e.starts_with("unknown-verb: health") {
+        "backend-health-unsupported"
+    } else if has(&["scheduler-timeout"]) {
+        "scheduler-timeout"
+    } else if has(&["scheduler-protocol"]) {
+        "scheduler-protocol"
+    } else if has(&["scheduler-unreachable", "scheduler-unavailable"]) {
+        "scheduler-unreachable"
+    } else if has(&["state-absent"]) {
+        "state-absent"
+    } else if has(&["busy:", "transaction-lock-timeout"]) {
+        "backend-busy"
+    } else if has(&["corrupt-record"]) {
+        "backend-corrupt"
+    } else if has(&[
+        "bad-token",
+        "missing-token",
+        "wrong-role",
+        "server-auth",
+        "token-file",
+        "token file",
+    ]) {
+        "backend-auth"
+    } else if e.contains("overall deadline")
+        || e.contains("connect deadline")
+        || e.contains("timed out")
+        || e.contains("Timed out")
+    {
+        "backend-timeout"
+    } else if has(&["connect", "empty connection", "unix-socket"]) {
+        "backend-unreachable"
+    } else {
+        "backend-error"
+    }
+}
+
+/// Assemble one snapshot and its exit code (0 ok, 2 degraded, 3
+/// unavailable). A failed fetch keeps every key, nulls the backend
+/// sections, and still carries `local`, so a donor tray shows its
+/// governor while the server is down.
+pub(crate) fn snapshot(
+    now: u64,
+    kind: &str,
+    sections: Result<BackendSections, String>,
+    local: Local,
+) -> (Health, i32) {
+    let (backend, jobs, workers, storage, limits, problems) = match sections {
+        Ok(s) => (
+            s.backend,
+            Some(s.jobs),
+            Some(s.workers),
+            Some(s.storage),
+            s.limits,
+            Vec::new(),
+        ),
+        Err(e) => {
+            let code = error_code(&e);
+            (
+                Backend {
+                    kind: kind.into(),
+                    reachable: false,
+                    version: None,
+                    wire: None,
+                    started_ms: None,
+                    uptime_ms: None,
+                    scope: None,
+                    snapshot: None,
+                    jobs_freshness: None,
+                },
+                None,
+                None,
+                None,
+                None,
+                vec![Problem {
+                    code: code.into(),
+                    severity: "unavailable".into(),
+                    detail: format!("backend snapshot unavailable: {code}"),
+                }],
+            )
+        }
+    };
+    let mut h = Health {
+        schema: HEALTH_SCHEMA.into(),
+        generated_ms: now,
+        status: String::new(),
+        problems,
+        client: Client {
+            version: env!("CARGO_PKG_VERSION").into(),
+            commit: option_env!("FARMD_SOURCE_COMMIT")
+                .filter(|c| !c.is_empty())
+                .map(str::to_string),
+        },
+        backend,
+        jobs,
+        workers,
+        storage,
+        limits,
+        local,
+        tray: Tray {
+            icon: String::new(),
+            summary: String::new(),
+            actions: Vec::new(),
+        },
+    };
+    let code = finish(&mut h);
+    (h, code)
+}
+
+/// Problems, status, tray, and exit code in one place, so two trays
+/// cannot disagree. Intentional or permanent states are not problems
+/// (they would pin the tray amber forever): stale records beside a
+/// fresh worker, vetoed or frozen workers, retained failed history,
+/// admin-only storage, unwired image GC, terminal-only HTCondor
+/// records.
+fn finish(h: &mut Health) -> i32 {
+    let mut add = |code: &str, severity: &str, detail: String| {
+        h.problems.push(Problem {
+            code: code.into(),
+            severity: severity.into(),
+            detail: truncate_str(&detail, 160),
+        });
+    };
+    if let (Some(j), Some(w)) = (&h.jobs, &h.workers) {
+        let (queued, running) = (j.by_state.queued, j.by_state.running);
+        if w.fresh == 0 {
+            add(
+                "no-fresh-workers",
+                "degraded",
+                format!("0 of {} workers fresh", w.total),
+            );
+        } else if queued > 0 && w.can_claim == 0 {
+            add(
+                "queued-no-claimable-worker",
+                "degraded",
+                format!("{queued} queued, 0 of {} fresh workers can claim", w.fresh),
+            );
+        }
+        if j.protected_queued.is_some_and(|n| n > 0) {
+            add(
+                "protected-jobs-waiting",
+                "degraded",
+                format!("{} protected jobs queued", j.protected_queued.unwrap()),
+            );
+        }
+        if let Some(s) = &h.storage {
+            if let (Some(bulk), Some(cap)) = (s.bulk_bytes, s.cap_bytes) {
+                if cap > 0 && u128::from(bulk) * 100 >= u128::from(cap) * 90 {
+                    add(
+                        "storage-near-cap",
+                        "degraded",
+                        format!("storage {bulk} of {cap} bytes"),
+                    );
+                }
+            }
+            if s.reason.as_deref() == Some("storage-scan-cap") {
+                add(
+                    "storage-scan-cap",
+                    "degraded",
+                    format!("storage scan past {STORAGE_SCAN_CAP} entries in a section"),
+                );
+            }
+        }
+        if h.backend.kind == "htcondor" && queued + running > 0 {
+            add(
+                "jobs-not-reconciled",
+                "degraded",
+                format!("{} non-terminal jobs as last reconciled", queued + running),
+            );
+        }
+        if j.unconfirmed.is_some_and(|n| n > 0) {
+            add(
+                "unconfirmed-submissions",
+                "degraded",
+                format!("{} submissions unconfirmed", j.unconfirmed.unwrap()),
+            );
+        }
+    }
+    if let Some(g) = &h.local.governor {
+        match g.status.as_str() {
+            "stale" | "missing" | "corrupt" => add(
+                &format!("local-governor-{}", g.status),
+                "degraded",
+                format!("configured local governor is {}", g.status),
+            ),
+            _ => {}
+        }
+        if g.memory_shedding == Some(true) {
+            add(
+                "local-memory-shedding",
+                "degraded",
+                "local governor is shedding memory".into(),
+            );
+        }
+    }
+    if h.workers.as_ref().is_some_and(|w| w.items_omitted > 0) {
+        let n = h.workers.as_ref().unwrap().items_omitted;
+        add(
+            "workers-truncated",
+            "info",
+            format!("{n} worker items omitted past {WORKER_ITEMS_CAP}"),
+        );
+    }
+    let severity = |s: &str| h.problems.iter().find(|p| p.severity == s);
+    h.status = if severity("unavailable").is_some() {
+        "unavailable"
+    } else if severity("degraded").is_some() {
+        "degraded"
+    } else {
+        "ok"
+    }
+    .into();
+    let mut actions = vec!["refresh".to_string(), "view-queue".to_string()];
+    if h.local.status != "not-configured" {
+        actions.push("run-doctor".into());
+    }
+    h.tray = if h.status == "unavailable" {
+        Tray {
+            icon: "down".into(),
+            summary: format!("farmd: {}", severity("unavailable").unwrap().code),
+            actions,
+        }
+    } else {
+        let (j, w) = (h.jobs.as_ref().unwrap(), h.workers.as_ref().unwrap());
+        let (queued, running) = (j.by_state.queued, j.by_state.running);
+        let busy = queued + running > 0;
+        let mut summary = if busy {
+            format!(
+                "farmd: {running} running, {queued} queued, {}/{} workers fresh",
+                w.fresh, w.total
+            )
+        } else {
+            format!("farmd: idle, {}/{} workers fresh", w.fresh, w.total)
+        };
+        if let Some(p) = severity("degraded") {
+            summary.push_str(&format!("; {}", p.code));
+        }
+        Tray {
+            icon: if h.status == "degraded" {
+                "degraded"
+            } else if busy {
+                "busy"
+            } else {
+                "idle"
+            }
+            .into(),
+            summary,
+            actions,
+        }
+    };
+    match h.status.as_str() {
+        "unavailable" => 3,
+        "degraded" => 2,
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn worker(id: &str, last_seen_ms: u64, can_claim: bool) -> WorkerRecord {
+        WorkerRecord {
+            id: id.into(),
+            last_seen_ms,
+            ad: Advertisement {
+                labels: vec![],
+                profiles: vec![ProfileAd {
+                    name: "p".into(),
+                    classes: vec!["ci".into()],
+                    network: "none".into(),
+                }],
+                allowed_submitters: vec![],
+                slots: 1,
+                cpus: 2,
+                memory_bytes: 10,
+                disk_bytes: 20,
+                free_cpus: 2,
+                free_memory_bytes: 10,
+                free_disk_bytes: 20,
+                running: 0,
+                vetoed: false,
+                can_claim,
+                cpu_millicores: 0,
+                free_cpu_millicores: 0,
+                governor: None,
+            },
+        }
+    }
+
+    #[test]
+    fn error_codes_drop_the_raw_text() {
+        for (raw, code) in [
+            ("unknown-verb: health", "backend-health-unsupported"),
+            ("busy: connection pool full", "backend-busy"),
+            ("transaction-lock-timeout: x", "backend-busy"),
+            ("wrong-role: w is worker", "backend-auth"),
+            ("token-file-mode: /secret 644", "backend-auth"),
+            ("token file /secret: nope", "backend-auth"),
+            ("server-auth: bad proof", "backend-auth"),
+            ("corrupt-record: /state/x", "backend-corrupt"),
+            ("connect 127.0.0.1:1: refused", "backend-unreachable"),
+            ("read header: overall deadline", "backend-timeout"),
+            ("connect x: Connection timed out", "backend-timeout"),
+            ("scheduler-timeout: condor_status", "scheduler-timeout"),
+            ("scheduler-unavailable: condor_q", "scheduler-unreachable"),
+            ("scheduler-protocol: JSON", "scheduler-protocol"),
+            ("state-absent: x", "state-absent"),
+            ("malformed response: /path", "backend-error"),
+        ] {
+            assert_eq!(error_code(raw), code, "{raw}");
+        }
+    }
+
+    #[test]
+    fn workers_cap_and_fresh_only_counts() {
+        let mut records: Vec<_> = (0..65)
+            .map(|i| worker(&format!("w{i:02}"), 1000, true))
+            .collect();
+        // A stale claimable ad is a record, not capacity.
+        records[0].last_seen_ms = 0;
+        let w = workers_rollup(&records, 1000, |r| r.last_seen_ms == 1000);
+        assert_eq!((w.total, w.fresh, w.stale, w.can_claim), (65, 64, 1, 64));
+        assert_eq!((w.items.len(), w.items_omitted), (64, 1));
+        assert!(w.items.iter().all(|i| !i.stale), "fresh first");
+        assert_eq!(w.capacity_fresh.cpu_millicores, 64 * 2000);
+    }
+
+    #[test]
+    fn storage_scan_cap_is_named_not_truncated() {
+        let dir = std::env::temp_dir().join(format!("farmd-health-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["objects", "logs"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for i in 0..3 {
+            std::fs::write(dir.join("objects").join(format!("o{i}")), b"xx").unwrap();
+        }
+        let ok = storage_scan_capped(
+            "k",
+            &dir.join("objects"),
+            &dir.join("logs"),
+            Some(100),
+            "none",
+            3,
+        )
+        .unwrap();
+        assert_eq!((ok.object_count, ok.bulk_bytes), (Some(3), Some(6)));
+        let capped = storage_scan_capped(
+            "k",
+            &dir.join("objects"),
+            &dir.join("logs"),
+            Some(100),
+            "none",
+            2,
+        )
+        .unwrap();
+        assert_eq!(capped.status, "unavailable");
+        assert_eq!(capped.reason.as_deref(), Some("storage-scan-cap"));
+        assert_eq!((capped.object_count, capped.bulk_bytes), (None, None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
