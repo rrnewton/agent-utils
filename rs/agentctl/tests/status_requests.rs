@@ -1,6 +1,7 @@
 //! `agentctl send` from the designated coordinator ends with the status-file requests still
 //! waiting for it, by name, and `agentctl requests` prints the same list (#862
-//! watch-status-requests).
+//! watch-status-requests). A partial scan names the agent it could not read beside the known
+//! and failed rows, and the send still delivers (#3042 status-request-state-failures).
 //!
 //! This drives the real binary against a scratch registry and scratch home directories, with a
 //! stand-in `herdr` that answers nothing, so nothing live is touched: every send here only queues.
@@ -237,5 +238,120 @@ fn requests_prints_the_same_list_one_line_per_request() {
         text(&broken.stderr).contains("{agent}"),
         "{}",
         text(&broken.stderr)
+    );
+}
+
+#[test]
+fn a_partial_scan_names_the_unknown_agent_and_keeps_known_and_failed_rows() {
+    let scratch = Scratch::new("partial");
+    let designated = scratch.agentctl("coordinator", &["coordinator", "set", "coordinator"]);
+    assert!(designated.status.success(), "{}", text(&designated.stderr));
+    scratch.configure();
+    scratch.status("lane-a", "# land A0 COORDINATOR_RESPOND_PLEASE\n");
+    std::os::unix::fs::symlink(
+        scratch.root.join("gone.md"),
+        scratch.root.join("temp/lane-b-status.md"),
+    )
+    .expect("dangling status file");
+    // One failed-queue row beside the requests, as a drain left it.
+    let failed = scratch.root.join("registry/agents/lane-a/queue/failed");
+    fs::create_dir_all(&failed).expect("failed directory");
+    for (name, document) in [
+        (
+            "msg-1.json",
+            serde_json::json!({
+                "id": "msg-1",
+                "text": "parked prompt",
+                "sender_agent": "coordinator",
+                "queued_at": 1_793_806_000.0,
+            }),
+        ),
+        (
+            "msg-1.json.error",
+            serde_json::json!({
+                "artifact": "msg-1.json",
+                "outcome": "possibly_submitted",
+                "error": "cancelled",
+                "failed_at": 1_793_806_010.0,
+            }),
+        ),
+    ] {
+        let path = failed.join(name);
+        fs::write(&path, document.to_string()).expect("failed entry");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("failed mode");
+    }
+
+    let listed = scratch.agentctl("coordinator", &["requests"]);
+    assert_eq!(listed.status.code(), Some(1), "{}", text(&listed.stderr));
+    let stdout = text(&listed.stdout);
+    assert!(
+        stdout.starts_with("incomplete: 1 waiting: lane-a "),
+        "{stdout}"
+    );
+    assert!(stdout.contains("lane-b could not be read"), "{stdout}");
+    assert!(stdout.contains("error: lane-b: "), "{stdout}");
+    assert!(stdout.contains("land A0"), "{stdout}");
+    assert!(stdout.contains("msg-1"), "{stdout}");
+    assert!(stdout.contains("parked prompt"), "{stdout}");
+
+    let listed = scratch.agentctl("coordinator", &["requests", "--json"]);
+    assert_eq!(listed.status.code(), Some(1), "{}", text(&listed.stderr));
+    let document: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    assert_eq!(document["requests"][0]["agent"], "lane-a", "{document}");
+    assert_eq!(document["errors"][0]["agent"], "lane-b", "{document}");
+    assert_eq!(document["failed_queue"][0]["id"], "msg-1", "{document}");
+    assert!(
+        document["waiting"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("incomplete:"),
+        "{document}"
+    );
+
+    // The send still delivers; only its list says it is incomplete.
+    let sent = scratch.agentctl("coordinator", &["send", "lane-a", "--queue-only", "landed"]);
+    assert!(sent.status.success(), "{}", text(&sent.stderr));
+    let stderr = text(&sent.stderr);
+    let last = stderr.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with("agentctl send: incomplete: 1 more waiting: lane-a "),
+        "{stderr}"
+    );
+    assert!(last.contains("lane-b could not be read"), "{last}");
+    let document: serde_json::Value = serde_json::from_slice(&sent.stdout).expect("send JSON");
+    assert_eq!(
+        document["waiting_requests"]["requests"][0]["agent"], "lane-a",
+        "{document}"
+    );
+    assert_eq!(
+        document["waiting_requests"]["errors"][0]["agent"], "lane-b",
+        "{document}"
+    );
+
+    // A whole failure keeps the failed rows beside its error.
+    fs::remove_file(scratch.root.join("registry/status-requests.json")).expect("configuration");
+    std::os::unix::fs::symlink(
+        scratch.root.join("gone.json"),
+        scratch.root.join("registry/status-requests.json"),
+    )
+    .expect("dangling configuration");
+    let listed = scratch.agentctl("coordinator", &["requests", "--json"]);
+    assert_eq!(listed.status.code(), Some(1));
+    let document: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    assert!(document["error"].is_string(), "{document}");
+    assert_eq!(document["failed_queue"][0]["id"], "msg-1", "{document}");
+    let listed = scratch.agentctl("coordinator", &["requests"]);
+    assert_eq!(listed.status.code(), Some(1));
+    assert!(
+        text(&listed.stdout).contains("msg-1"),
+        "{}",
+        text(&listed.stdout)
+    );
+    let sent = scratch.agentctl("coordinator", &["send", "lane-a", "--queue-only", "again"]);
+    assert!(sent.status.success(), "{}", text(&sent.stderr));
+    assert!(
+        text(&sent.stderr).contains("status requests unreadable:"),
+        "{}",
+        text(&sent.stderr)
     );
 }

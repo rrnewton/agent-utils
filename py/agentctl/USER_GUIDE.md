@@ -2910,14 +2910,29 @@ read these requests:
   `status_pages` in the watcher's state, so editing a heading makes it a new
   request, and answering it drops the record. The pass JSON summarises them
   under `status_requests`, naming the digest or that a page is waiting.
+  A delete or a move away wakes the directory watch too, a directory
+  replaced at the same path is watched afresh by its device and inode,
+  and gathering one save stops at the caller's deadline, on a stop, or
+  one second after the first change, so steady writes hold nobody; a
+  `chmod` alone waits for the next pass. An agent a scan cannot read
+  keeps its page records, pending pages and digest records and is named
+  under `errors`, while known agents still page and close normally, and
+  a configuration or listing error drops or withdraws none of it
+  (#3042 status-request-state-failures).
 - `agentctl send` run by the designated coordinator ends, on standard error,
   with the requests still waiting, one entry per agent: `agentctl send: 2 more
   waiting: lane-a 12m (land A0), lane-b 4m (decide B)`, or `agentctl send: 0
-  waiting`. Its JSON carries the same list as `waiting_requests`.
+  waiting`. Its JSON carries the same list as `waiting_requests`. A partial
+  scan says `incomplete:` and names each agent that could not be read,
+  never a plain `0 waiting`, and its JSON is `{"requests": [...],
+  "errors": [...]}`; the send itself still delivers.
 - `agentctl requests` prints the list's first line and then one line per
   request (agent, age, status file and line, heading); `--json` prints it as
-  one document. Exit 1 when the registry has no configuration or it cannot be
-  read.
+  one document. A partial scan keeps the known requests and failed-queue
+  rows, names each unknown agent in an `incomplete:` first line and an
+  `error:` line (`errors` in JSON), and exits 1. Exit 1 too when the
+  registry has no configuration, or it or the registry cannot be read,
+  with `error` beside `failed_queue` in JSON.
 
 Turn it on with `REGISTRY/status-requests.json`; every field but the first is
 optional:
@@ -2965,7 +2980,22 @@ How a request is read:
   minutes in the future is treated as a misreading, and the request is aged
   from the file instead.
 - Only agents whose record is not stopped, and that have a pane or a working
-  directory, are read. The designated coordinator's own file is skipped.
+  directory, are read. The designated coordinator is skipped after
+  enumeration, before its directory is resolved or its record read, and a
+  stopped or unplaced agent's status file is not read. Agents come
+  first by their oldest request, ties by name, and each agent's
+  requests oldest first, ties by section, all on
+  the exact stamps; the minutes shown are display only.
+- A scan says what it could not read. A registry that cannot be listed
+  errors whole, because the agent set is unknown. A layout conflict, a
+  record that is not a private JSON object under the canonical record
+  policy, or an unreadable status file makes only that agent unknown.
+  The configuration and each status file are regular-file snapshots read
+  through one descriptor, links followed and no cap, owner or mode rule:
+  a pipe or a dangling link errors promptly, a missing file stays
+  missing, exactly the opened length is read, and the write time comes
+  from that descriptor. A huge regular document stays uncapped, and a
+  same-length rewrite in place can tear.
 
 #### Large registries
 

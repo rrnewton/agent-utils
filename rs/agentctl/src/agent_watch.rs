@@ -1832,8 +1832,10 @@ pub trait Probe {
     }
     /// The registry's status-request configuration and the open requests in the status files
     /// of every live agent not in `skip` (#862 watch-status-requests), or `None` when the
-    /// registry has no configuration. An error means the configuration cannot be read. The
-    /// default has none.
+    /// registry has no configuration. One problem names each agent the scan could not prove
+    /// (#3042 status-request-state-failures). An error means the configuration cannot be
+    /// read or the registry cannot be listed, so no paging state may move. The default has
+    /// none.
     fn status_requests(
         &mut self,
         _skip: &BTreeSet<String>,
@@ -1863,6 +1865,9 @@ pub struct StatusRequests {
     pub config: status_requests::StatusConfig,
     /// The open requests, agents with the oldest first.
     pub open: Vec<status_requests::OpenRequest>,
+    /// The agents the scan could not prove, each named once; their
+    /// paging, pending and digest state stands.
+    pub problems: Vec<status_requests::ScanProblem>,
 }
 
 /// Where notices go; the production sink queues one message for the coordinator.
@@ -4830,8 +4835,13 @@ fn finish_status_rows(report: &mut Value, sent: &[SentDigest]) {
 /// digest is queued, its identity names the request and how many pages
 /// it had, and a repage waits while the last digest is proved still
 /// queued, so one live copy per request waits anywhere. With nobody
-/// unjammed to tell, the owner's alarm stays direct. Returns the report
-/// row, or null without a configuration.
+/// unjammed to tell, the owner's alarm stays direct. An agent the scan
+/// could not prove keeps its page records, pending pages and digest
+/// records, and the row names it under `errors`, while known agents
+/// still page and close normally; a configuration or listing error
+/// leaves all of that state untouched (#3042
+/// status-request-state-failures). Returns the report row, or null
+/// without a configuration.
 fn report_status_requests(
     probe: &mut dyn Probe,
     notifier: &mut dyn Notifier,
@@ -4859,13 +4869,26 @@ fn report_status_requests(
             return Value::Null;
         }
         Err(error) => {
+            // No configuration or agent set was proved, so proved
+            // paging state is not this pass's to move.
             log(format_args!("status requests: {error}"));
             return json!({"error": error});
         }
     };
+    let unknown: BTreeSet<String> = found
+        .problems
+        .iter()
+        .map(|problem| problem.agent.clone())
+        .collect();
     let repage = found.config.repage_minutes as f64 * 60.0;
-    let due =
-        status_requests::due_pages(&found.open, &mut state.status_pages, now, repage, went_idle);
+    let due = status_requests::due_pages(
+        &found.open,
+        &unknown,
+        &mut state.status_pages,
+        now,
+        repage,
+        went_idle,
+    );
     // Agents this pass found jammed: a delivery lock waited on too long, or a stale queue held
     // by a refusal.
     let jammed: BTreeSet<String> = state
@@ -4875,18 +4898,20 @@ fn report_status_requests(
         .cloned()
         .collect();
     // An answered or edited request owes nothing, even in a failed batch:
-    // the batch sends what beside it is still true.
+    // the batch sends what beside it is still true. An unknown agent's
+    // page and digest stand: their absence proved no answer.
     let open: BTreeSet<String> = found
         .open
         .iter()
         .map(status_requests::OpenRequest::key)
         .collect();
     digest_ledger::withdraw_pages(state, "status-request-closed", now, options, |page| {
-        !open.contains(&page.request)
+        !open.contains(&page.request) && !unknown.contains(&page.agent)
     });
-    state
-        .status_digests
-        .retain(|request, _| open.contains(request));
+    state.status_digests.retain(|request, _| {
+        open.contains(request)
+            || status_requests::key_agent(request).is_some_and(|agent| unknown.contains(agent))
+    });
     let batched = batched_keys(state);
     if !options.check_only {
         // Whom a waiting page goes to is decided again each pass, as an
@@ -5004,11 +5029,15 @@ fn report_status_requests(
         }
         pages.push(row);
     }
-    json!({
+    let mut row = json!({
         "open": found.open.len(),
-        "waiting": status_requests::waiting_line(&found.open, false),
+        "waiting": status_requests::scan_waiting_line(&found.open, &found.problems, false),
         "pages": pages,
-    })
+    });
+    if !found.problems.is_empty() {
+        row["errors"] = json!(found.problems);
+    }
+    row
 }
 
 /// Raise the one owner alarm for a notice no agent can be told, logging it either way, and
@@ -9559,19 +9588,19 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             self.status_watch = None;
             return Ok(None);
         };
-        // Watch the directory the configuration names now; one created since, or a changed
-        // configuration, is picked up here.
+        // Watch the directory the configuration names now, before the
+        // scan, so a change during it is queued rather than missed; one
+        // created since, a changed configuration, or a directory
+        // replaced at the same path is picked up here.
         let directory = config.directory(&self.registry);
-        if self
-            .status_watch
-            .as_ref()
-            .is_none_or(|watch| watch.directory() != directory)
-        {
-            self.status_watch = status_requests::DirectoryWatch::new(&directory).ok();
-        }
+        status_requests::DirectoryWatch::refresh(&mut self.status_watch, &directory);
         let now = UNIX_EPOCH + Duration::from_secs_f64(now.max(0.0));
-        let open = status_requests::scan(&self.registry, &config, skip, now);
-        Ok(Some(StatusRequests { config, open }))
+        let scan = status_requests::scan(&self.registry, &config, skip, now)?;
+        Ok(Some(StatusRequests {
+            config,
+            open: scan.open,
+            problems: scan.problems,
+        }))
     }
 
     fn wait_for_status_change(&mut self, clock: &dyn Clock, duration: Duration) -> bool {
@@ -18554,6 +18583,10 @@ mod tests {
         skipped: Vec<BTreeSet<String>>,
         /// Agents whose delivery lock has been waited on for 700 s.
         jammed: Vec<String>,
+        /// Agents the scan could not prove (#3042).
+        problems: Vec<status_requests::ScanProblem>,
+        /// A whole configuration or listing failure, when one stands.
+        failure: Option<String>,
     }
 
     impl StatusProbe {
@@ -18565,6 +18598,8 @@ mod tests {
                 changes: 0,
                 skipped: Vec::new(),
                 jammed: Vec::new(),
+                problems: Vec::new(),
+                failure: None,
             }
         }
     }
@@ -18597,10 +18632,14 @@ mod tests {
             _now: f64,
         ) -> std::result::Result<Option<StatusRequests>, String> {
             self.skipped.push(skip.clone());
+            if let Some(error) = &self.failure {
+                return Err(error.clone());
+            }
             Ok(Some(StatusRequests {
                 config: serde_json::from_str(r#"{"status_files": "temp/{agent}-status.md"}"#)
                     .expect("config"),
                 open: self.open.clone(),
+                problems: self.problems.clone(),
             }))
         }
 
@@ -18636,6 +18675,126 @@ mod tests {
             .filter(|(_, text, _)| text.contains("Status request waiting for you"))
             .cloned()
             .collect()
+    }
+
+    #[test]
+    fn an_unknown_agent_keeps_its_paging_state_while_known_agents_page_and_close() {
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let lane = status_request("lane", "lane ask COORDINATOR_RESPOND_PLEASE");
+        let closed = status_request("other", "other ask COORDINATOR_RESPOND_PLEASE");
+        let fresh = status_request("fresh", "fresh ask COORDINATOR_RESPOND_PLEASE");
+        for request in [&lane, &closed] {
+            status_requests::record_page(&mut state.status_pages, request, 1_000.0);
+            state.pending_status.push(PendingStatusPage {
+                request: request.key(),
+                agent: request.agent.clone(),
+                heading: request.heading.clone(),
+                detail: format!(
+                    "Status request waiting for you (still open): {} asks: {}",
+                    request.agent, request.heading
+                ),
+                pages_before: 1,
+                due_at: 1_000.0,
+                recipient: None,
+                redirected: false,
+            });
+            state.status_digests.insert(
+                request.key(),
+                StatusDigest {
+                    recipient: "coordinator".to_owned(),
+                    message_id: format!("digest-{}", request.agent),
+                },
+            );
+        }
+        let mut probe = StatusProbe::new(vec![fresh.clone()]);
+        probe.problems = vec![status_requests::ScanProblem {
+            agent: "lane".to_owned(),
+            error: "cannot read /team/temp/lane-status.md: Permission denied".to_owned(),
+        }];
+        // A whole failure first: no configuration or agent set was
+        // proved, so nothing moves at all.
+        probe.failure = Some("cannot list registry/agents: Permission denied".to_owned());
+        let row = report_status_requests(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            &BTreeSet::new(),
+            2_000.0,
+            &options,
+        );
+        assert_eq!(
+            row,
+            json!({"error": "cannot list registry/agents: Permission denied"})
+        );
+        assert_eq!(state.status_pages.len(), 2);
+        assert_eq!(state.pending_status.len(), 2);
+        assert_eq!(state.status_digests.len(), 2);
+        assert!(notifier.sent.is_empty());
+
+        // Partial: the unknown agent keeps its record, pending page and
+        // digest, the known closure loses all three, and the known new
+        // request is owed its page.
+        probe.failure = None;
+        let row = report_status_requests(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            &BTreeSet::new(),
+            2_000.0,
+            &options,
+        );
+        assert_eq!(row["errors"][0]["agent"], "lane", "{row}");
+        assert!(
+            row["waiting"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("incomplete: 1 waiting: fresh"),
+            "{row}"
+        );
+        assert_eq!(row["pages"][0]["agent"], "fresh", "{row}");
+        assert!(state.status_pages.contains_key(&lane.key()));
+        assert!(!state.status_pages.contains_key(&closed.key()));
+        let pending: Vec<&str> = state
+            .pending_status
+            .iter()
+            .map(|page| page.agent.as_str())
+            .collect();
+        assert!(pending.contains(&"lane"), "{pending:?}");
+        assert!(pending.contains(&"fresh"), "{pending:?}");
+        assert!(!pending.contains(&"other"), "{pending:?}");
+        assert!(state.status_digests.contains_key(&lane.key()));
+        assert!(!state.status_digests.contains_key(&closed.key()));
+        // And the known page really goes when the pass flushes.
+        flush_notices(&mut state, &mut notifier, 2_000.0, &options);
+        assert!(
+            notifier
+                .sent
+                .iter()
+                .any(|(_, text, _)| text.contains("fresh ask")),
+            "{:?}",
+            notifier.sent
+        );
+        assert!(
+            !notifier
+                .sent
+                .iter()
+                .any(|(_, text, _)| text.contains("other ask")),
+            "{:?}",
+            notifier.sent
+        );
+        // A complete scan carries no `errors` at all.
+        probe.problems.clear();
+        let row = report_status_requests(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            &BTreeSet::new(),
+            2_100.0,
+            &options,
+        );
+        assert!(row.get("errors").is_none(), "{row}");
     }
 
     #[test]

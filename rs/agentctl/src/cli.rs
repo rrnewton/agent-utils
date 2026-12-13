@@ -219,7 +219,7 @@ enum Commands {
     Health(Health),
     /// List the requests agents raised in their status files that wait for the coordinator: each agent's oldest open request, how long it has waited, and its heading
     #[command(
-        after_help = "Examples:\n  agentctl requests\n  agentctl requests --json\n\nTurned on by REGISTRY/status-requests.json, for example\n  {\"status_files\": \"temp/{agent}-status.md\"}\nwhere the path is relative to the directory holding the registry. A request is a `#` or `##`\nheading among the newest of an agent's status file whose heading or text carries the marker\n(default COORDINATOR_RESPOND_PLEASE); it is answered once its heading starts with ANSWERED,\nLANDED or another answered word, or carries [answered: ...]. The first line is the list\n`agentctl send` from the designated coordinator ends with: `0 waiting`, or `N waiting: A 12m\n(heading), B 4m (heading)`; one line per request follows, with its status file and line. Stopped\nagents and the coordinator are not read. See `agentctl userguide` for every rule and setting.\nExit 0, or 1 when the registry has no status-requests.json or it cannot be read."
+        after_help = "Examples:\n  agentctl requests\n  agentctl requests --json\n\nTurned on by REGISTRY/status-requests.json, for example\n  {\"status_files\": \"temp/{agent}-status.md\"}\nwhere the path is relative to the directory holding the registry. A request is a `#` or `##`\nheading among the newest of an agent's status file whose heading or text carries the marker\n(default COORDINATOR_RESPOND_PLEASE); it is answered once its heading starts with ANSWERED,\nLANDED or another answered word, or carries [answered: ...]. The first line is the list\n`agentctl send` from the designated coordinator ends with: `0 waiting`, or `N waiting: A 12m\n(heading), B 4m (heading)`; one line per request follows, with its status file and line. Stopped\nagents and the coordinator are not read. Agents come first by their oldest request, on\nexact stamps. An agent whose layout, record or status file cannot be read is named in an\n`incomplete:` first line and an `error:` line (--json: `errors`), beside the requests and\nfailed-queue rows that were read, never an empty list. See `agentctl userguide` for every\nrule and setting. Exit 0, or 1 when the registry has no status-requests.json, it or the\nregistry cannot be read (--json: `error` beside `failed_queue`), or the scan is partial."
     )]
     Requests(Requests),
     /// Record that an agent lands after another (the landing queue), list the queue, or drop a hold. `watch-agents` reads it: when OTHER finishes its turn with a verdict that does not start with BLOCKED, OTHER's child-done notice to the coordinator says NAME is next, and once that notice is queued the hold is marked released. Nothing is ever sent to NAME
@@ -8972,26 +8972,41 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
 /// as a JSON list and the line `send` ends with (`0 waiting`, or `N more waiting: A 12m (...),
 /// ...`); `None` when the registry has no status-requests.json. A configuration that cannot be
 /// read is said in the line, so the coordinator learns the list is missing rather than empty.
+/// A partial scan (#3042 status-request-state-failures) is
+/// `{"requests": [...], "errors": [...]}` and an `incomplete:` line naming each agent that
+/// could not be read, never a plain `0 waiting`; the send itself still delivers, because a
+/// damaged status file is no reason to hold a message.
 fn waiting_requests(registry: &Path, name: &str) -> Option<(Value, String)> {
+    let unreadable = |error: String| {
+        Some((
+            json!({"error": error}),
+            format!("status requests unreadable: {error}"),
+        ))
+    };
     match crate::status_requests::StatusConfig::load(registry) {
         Ok(None) => None,
         Ok(Some(config)) => {
             let skip = std::collections::BTreeSet::from([name.to_owned()]);
-            let open = crate::status_requests::scan(
+            match crate::status_requests::scan(
                 registry,
                 &config,
                 &skip,
                 std::time::SystemTime::now(),
-            );
-            Some((
-                json!(open),
-                crate::status_requests::waiting_line(&open, true),
-            ))
+            ) {
+                Ok(scan) => {
+                    let line =
+                        crate::status_requests::scan_waiting_line(&scan.open, &scan.problems, true);
+                    let value = if scan.problems.is_empty() {
+                        json!(scan.open)
+                    } else {
+                        json!({"requests": scan.open, "errors": scan.problems})
+                    };
+                    Some((value, line))
+                }
+                Err(error) => unreadable(error),
+            }
         }
-        Err(error) => Some((
-            json!({"error": error}),
-            format!("status requests unreadable: {error}"),
-        )),
+        Err(error) => unreadable(error),
     }
 }
 
@@ -9046,60 +9061,9 @@ fn failed_queue_rows(registry: &Path) -> Vec<Value> {
     rows
 }
 
-fn run_requests(registry: &Path, coordinator: Option<&str>, as_json: bool) -> Result<i32, Failure> {
-    // Failed-queue entries are listed whether or not status-file requests
-    // are configured (#903): a parked possibly_submitted message must not
-    // stay invisible because a team never turned status files on.
-    let failed = failed_queue_rows(registry);
-    let config = match crate::status_requests::StatusConfig::load(registry) {
-        Ok(Some(config)) => config,
-        Ok(None) => {
-            eprintln!(
-                "agentctl requests: status requests are not configured: {} is missing",
-                registry.join(crate::status_requests::CONFIG_FILE).display()
-            );
-            if as_json {
-                write_json(&json!({"failed_queue": failed})).map_err(Failure::Output)?;
-            } else {
-                for row in &failed {
-                    println!(
-                        "{} {}: {} {} {}",
-                        row["agent"].as_str().unwrap_or("?"),
-                        row["label"].as_str().unwrap_or("?"),
-                        row["id"].as_str().unwrap_or("?"),
-                        row["sender"].as_str().unwrap_or("?"),
-                        row["first_line"].as_str().unwrap_or("")
-                    );
-                }
-            }
-            return Ok(1);
-        }
-        Err(error) => {
-            eprintln!("agentctl requests: {error}");
-            return Ok(1);
-        }
-    };
-    let skip: std::collections::BTreeSet<String> =
-        coordinator.map(str::to_owned).into_iter().collect();
-    let open = crate::status_requests::scan(registry, &config, &skip, std::time::SystemTime::now());
-    let line = crate::status_requests::waiting_line(&open, false);
-    if as_json {
-        write_json(&json!({"waiting": line, "requests": open, "failed_queue": failed}))
-            .map_err(Failure::Output)?;
-        return Ok(0);
-    }
-    let mut text = format!("{line}\n");
-    for request in &open {
-        text.push_str(&format!(
-            "{} {}m {}:{} {}\n",
-            request.agent,
-            request.age_minutes,
-            request.path.display(),
-            request.line,
-            request.heading
-        ));
-    }
-    for row in &failed {
+fn failed_queue_text(failed: &[Value]) -> String {
+    let mut text = String::new();
+    for row in failed {
         text.push_str(&format!(
             "{} {}: {} {} {}\n",
             row["agent"].as_str().unwrap_or("?"),
@@ -9109,8 +9073,81 @@ fn run_requests(registry: &Path, coordinator: Option<&str>, as_json: bool) -> Re
             row["first_line"].as_str().unwrap_or("")
         ));
     }
+    text
+}
+
+/// A whole `requests` failure (#3042 status-request-state-failures):
+/// the error by name, the failed-queue rows that were still read beside
+/// it, and exit 1.
+fn requests_failure(error: &str, failed: &[Value], as_json: bool) -> Result<i32, Failure> {
+    eprintln!("agentctl requests: {error}");
+    if as_json {
+        write_json(&json!({"error": error, "failed_queue": failed})).map_err(Failure::Output)?;
+    } else {
+        print!("{}", failed_queue_text(failed));
+    }
+    Ok(1)
+}
+
+fn run_requests(registry: &Path, coordinator: Option<&str>, as_json: bool) -> Result<i32, Failure> {
+    // Failed-queue entries are listed whether or not status-file requests
+    // are configured (#903): a parked possibly_submitted message must not
+    // stay invisible because a team never turned status files on.
+    let failed = failed_queue_rows(registry);
+    let config = match crate::status_requests::StatusConfig::load(registry) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            return requests_failure(
+                &format!(
+                    "status requests are not configured: {} is missing",
+                    registry.join(crate::status_requests::CONFIG_FILE).display()
+                ),
+                &failed,
+                as_json,
+            );
+        }
+        Err(error) => return requests_failure(&error, &failed, as_json),
+    };
+    let skip: std::collections::BTreeSet<String> =
+        coordinator.map(str::to_owned).into_iter().collect();
+    let scan = match crate::status_requests::scan(
+        registry,
+        &config,
+        &skip,
+        std::time::SystemTime::now(),
+    ) {
+        Ok(scan) => scan,
+        Err(error) => return requests_failure(&error, &failed, as_json),
+    };
+    // A partial scan still lists what was proved, names each agent it
+    // could not read, and exits 1: an incomplete list is not a clean one.
+    let line = crate::status_requests::scan_waiting_line(&scan.open, &scan.problems, false);
+    let incomplete = !scan.problems.is_empty();
+    if as_json {
+        let mut document = json!({"waiting": line, "requests": scan.open, "failed_queue": failed});
+        if incomplete {
+            document["errors"] = json!(scan.problems);
+        }
+        write_json(&document).map_err(Failure::Output)?;
+        return Ok(i32::from(incomplete));
+    }
+    let mut text = format!("{line}\n");
+    for request in &scan.open {
+        text.push_str(&format!(
+            "{} {}m {}:{} {}\n",
+            request.agent,
+            request.age_minutes,
+            request.path.display(),
+            request.line,
+            request.heading
+        ));
+    }
+    for problem in &scan.problems {
+        text.push_str(&format!("error: {}: {}\n", problem.agent, problem.error));
+    }
+    text.push_str(&failed_queue_text(&failed));
     print!("{text}");
-    Ok(0)
+    Ok(i32::from(incomplete))
 }
 
 /// Refuse an interactive prompt too large to type, or warn about one that harnesses show

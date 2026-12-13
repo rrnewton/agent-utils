@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.27] - 2026-12-13
+
+### Fixed
+
+- Status-file requests are read only on state a scan can prove (#3042
+  status-request-state-failures, the #862 watch-status-requests reader).
+  Agents come first by their oldest request on exact stamps, ties by
+  name and section, never interleaved or reversed inside one displayed
+  minute. A registry that cannot be listed errors whole; a layout
+  conflict, a record that is not a private JSON object, or an
+  unreadable status file makes only that agent unknown, named once
+  beside the agents that were read. Skipped, stopped and unplaced
+  agents' files are not read, and the configuration and each status
+  file are regular-file snapshots through one descriptor, links
+  followed, so a pipe cannot hang a scan or a coordinator send, a
+  dangling link is not missing, and the write time is the bytes' own.
+  The watcher keeps an unknown agent's page records, pending pages and
+  digest records and names it under `errors`, with a configuration or
+  listing error dropping or withdrawing none of it; `requests` keeps
+  known and failed-queue rows and exits 1 for a partial or whole
+  failure, and a coordinator send still delivers with an
+  `incomplete:` line, never a plain `0 waiting`. The directory watch
+  wakes for a delete or a move away, rewatches a directory replaced at
+  the same path by device and inode, and settling stops at the caller
+  deadline, on a stop, or one second after the first change.
+
 ## [0.3.26] - 2026-12-13
 
 ### Fixed

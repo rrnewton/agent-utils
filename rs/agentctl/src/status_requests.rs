@@ -25,9 +25,19 @@
 //!   grow downward. A request is aged from its heading's time when one parses (Eastern, Central,
 //!   Pacific and UTC spellings), else from the file's last write; a time with no date is placed
 //!   on the latest day that does not put it after that write.
+//!
+//! A scan says what it could not read (#3042 status-request-state-failures). An agent whose
+//! layout, record or status file cannot be proved is unknown, named beside the agents that
+//! were read, never empty, so a caller keeps the paging state it already proved for that
+//! agent and a list is never plainly `0 waiting` on damaged evidence. A registry that cannot
+//! be listed is an error whole, because the agent set itself is unknown. Configuration and
+//! status files are regular-file snapshots read through one descriptor, links followed, so a
+//! pipe cannot hang a scan and a dangling link is not a missing file.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -110,7 +120,8 @@ const fn default_repage_minutes() -> u64 {
 }
 
 impl StatusConfig {
-    /// The registry's configuration, or `None` when it has no `status-requests.json`.
+    /// The registry's configuration, or `None` when it has no `status-requests.json`. A
+    /// dangling link is a configuration that cannot be read, not none.
     ///
     /// # Errors
     ///
@@ -118,11 +129,11 @@ impl StatusConfig {
     /// way that cannot be followed.
     pub fn load(registry: &Path) -> Result<Option<Self>, String> {
         let path = registry.join(CONFIG_FILE);
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        let Some((bytes, _)) = read_snapshot(&path)? else {
+            return Ok(None);
         };
+        let text = String::from_utf8(bytes)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         let config: Self = serde_json::from_str(&text)
             .map_err(|error| format!("{} is not a valid configuration: {error}", path.display()))?;
         config
@@ -182,6 +193,69 @@ fn base(registry: &Path) -> PathBuf {
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
 }
 
+/// The user document at `path` -- a configuration or a status file -- as
+/// the bytes it held when opened and that descriptor's metadata, or
+/// `None` when nothing is there (#3042 status-request-state-failures).
+/// Links are followed and no cap, owner or mode is imposed: these are
+/// documents with no bounded writer, and a linked status file is
+/// ordinary. The open never blocks and the descriptor must name a
+/// regular file, so a pipe, a directory or a device is an error rather
+/// than a hang; `NotFound` is missing only when the path itself is gone,
+/// so a dangling link errors. Exactly the opened length is read:
+/// shrinkage errors, and an append after the snapshot waits for the
+/// next scan. A same-length rewrite in place can still tear, as any
+/// read of a file its writer does not replace can.
+fn read_snapshot(path: &Path) -> Result<Option<(Vec<u8>, fs::Metadata)>, String> {
+    let Some((mut file, metadata)) = open_snapshot(path)? else {
+        return Ok(None);
+    };
+    let bytes = snapshot_bytes(&mut file, &metadata, path)?;
+    Ok(Some((bytes, metadata)))
+}
+
+fn open_snapshot(path: &Path) -> Result<Option<(fs::File, fs::Metadata)>, String> {
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                // Something stands at the path -- a dangling link, most
+                // often -- or it cannot even be inspected: either way
+                // the document is unknown, not missing.
+                _ => Err(format!("cannot read {}: {error}", path.display())),
+            };
+        }
+        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "cannot read {}: not a regular file",
+            path.display()
+        ));
+    }
+    Ok(Some((file, metadata)))
+}
+
+fn snapshot_bytes(
+    file: &mut fs::File,
+    metadata: &fs::Metadata,
+    path: &Path,
+) -> Result<Vec<u8>, String> {
+    let length = usize::try_from(metadata.len())
+        .map_err(|_| format!("cannot read {}: the file is too large", path.display()))?;
+    let mut bytes = vec![0_u8; length];
+    file.read_exact(&mut bytes)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    Ok(bytes)
+}
+
 /// One open request in an agent's status file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct OpenRequest {
@@ -210,103 +284,189 @@ impl OpenRequest {
     }
 }
 
-/// The open requests in every live agent's status file, each agent's oldest first, agents with
-/// the oldest request first. `skip` names agents not read, such as the coordinator itself.
-#[must_use]
+/// The agent an [`OpenRequest::key`] names, for state kept by key alone.
+/// An agent name carries no space, so the first one ends it.
+pub(crate) fn key_agent(key: &str) -> Option<&str> {
+    key.split_once(' ').map(|(agent, _)| agent)
+}
+
+/// One agent a scan could not prove (#3042
+/// status-request-state-failures): the agent is unknown, not empty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScanProblem {
+    /// The agent whose layout, record or status file could not be read.
+    pub agent: String,
+    /// Why it could not be read, naming the path.
+    pub error: String,
+}
+
+/// What one scan proved: the requests open in the agents it could read,
+/// and one problem per agent it could not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// The open requests, agents with the oldest request first and each
+    /// agent's own oldest first.
+    pub open: Vec<OpenRequest>,
+    /// The unknown agents, in name order, each named once.
+    pub problems: Vec<ScanProblem>,
+}
+
+/// One open request with the exact stamp it was aged from, which the
+/// display age truncates to minutes, and its section's place in the
+/// file. Order is judged on these, never on `age_minutes`.
+struct StampedRequest {
+    stamp: i64,
+    section: usize,
+    request: OpenRequest,
+}
+
+/// The open requests in every live agent's status file (#3042
+/// status-request-state-failures): agents come first by their oldest
+/// request, ties by name, and each agent's requests oldest first, ties
+/// by section, all on the exact stamps. `skip` names agents not read,
+/// such as the coordinator itself; a skipped name is removed after
+/// enumeration, before its directory is resolved or its record read,
+/// so a pipe standing where its record should be cannot hang a scan
+/// that should never read it. An agent whose layout conflicts, whose
+/// record cannot be proved, or whose status file cannot be read is one
+/// problem and no requests,
+/// beside the agents that were read; a stopped or unplaced agent is
+/// known-empty and its status file is not read.
+///
+/// # Errors
+///
+/// The registry cannot be listed, so the agent set itself is unknown
+/// and no part of the answer can be trusted.
 pub fn scan(
     registry: &Path,
     config: &StatusConfig,
     skip: &BTreeSet<String>,
     now: SystemTime,
-) -> Vec<OpenRequest> {
-    let mut found = Vec::new();
-    for agent in live_agents(registry) {
+) -> Result<Scan, String> {
+    let names = agent_queue::registry::names(registry).map_err(|error| error.to_string())?;
+    let mut groups: Vec<(String, Vec<StampedRequest>)> = Vec::new();
+    let mut problems = Vec::new();
+    for agent in names {
         if skip.contains(&agent) {
             continue;
         }
-        let path = config.status_file(registry, &agent);
-        found.extend(requests_in(&agent, &path, config, now));
+        match scan_agent(registry, config, &agent, now) {
+            Ok(requests) if !requests.is_empty() => groups.push((agent, requests)),
+            Ok(_) => {}
+            Err(error) => problems.push(ScanProblem { agent, error }),
+        }
     }
-    found.sort_by(|left, right| {
-        right
-            .age_minutes
-            .cmp(&left.age_minutes)
-            .then_with(|| left.agent.cmp(&right.agent))
-            .then_with(|| left.line.cmp(&right.line))
+    groups.sort_by(|(left, left_requests), (right, right_requests)| {
+        left_requests[0]
+            .stamp
+            .cmp(&right_requests[0].stamp)
+            .then_with(|| left.cmp(right))
     });
-    found
+    Ok(Scan {
+        open: groups
+            .into_iter()
+            .flat_map(|(_, requests)| requests.into_iter().map(|stamped| stamped.request))
+            .collect(),
+        problems,
+    })
 }
 
-/// Agents with a record in the registry whose lifecycle is not `stopped`, and that have a pane or
-/// a working directory.
-fn live_agents(registry: &Path) -> Vec<String> {
-    let Ok(names) = agent_queue::registry::names(registry) else {
-        return Vec::new();
-    };
-    names
-        .into_iter()
-        .filter(|name| {
-            let Ok(directory) = agent_queue::registry::directory(registry, name) else {
-                return false;
-            };
-            let Ok(text) = fs::read_to_string(directory.join("agent.json")) else {
-                return false;
-            };
-            let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) else {
-                return false;
-            };
-            // An agent with neither a pane nor a working directory has nowhere to work from.
-            let placed = record["pane_id"]
-                .as_str()
-                .is_some_and(|pane| !pane.is_empty())
-                || record["cwd"]
-                    .as_str()
-                    .is_some_and(|cwd| Path::new(cwd).is_dir());
-            record["lifecycle"] != "stopped" && placed
-        })
-        .collect()
+/// `agent`'s open requests, or none when its record proves it stopped
+/// or unplaced. The record is read under the canonical private-JSON
+/// policy -- no link followed, never blocking, a regular file owned by
+/// the caller and private to them -- and must be an object; no fuller
+/// validation belongs here, because lifecycle and place are all this
+/// reader judges.
+fn scan_agent(
+    registry: &Path,
+    config: &StatusConfig,
+    agent: &str,
+    now: SystemTime,
+) -> Result<Vec<StampedRequest>, String> {
+    let directory =
+        agent_queue::registry::directory(registry, agent).map_err(|error| error.to_string())?;
+    let path = directory.join("agent.json");
+    let record = agent_queue::fsio::read_private_json(&path).map_err(|error| error.to_string())?;
+    if !record.is_object() {
+        return Err(format!("{} is not a JSON object", path.display()));
+    }
+    // An agent with neither a pane nor a working directory has nowhere to work from.
+    let placed = record["pane_id"]
+        .as_str()
+        .is_some_and(|pane| !pane.is_empty())
+        || record["cwd"]
+            .as_str()
+            .is_some_and(|cwd| Path::new(cwd).is_dir());
+    if record["lifecycle"] == "stopped" || !placed {
+        return Ok(Vec::new());
+    }
+    stamped_requests_in(agent, &config.status_file(registry, agent), config, now)
 }
 
-/// The open requests in `agent`'s status file at `path`, oldest first; none when it is missing.
-#[must_use]
+/// The open requests in `agent`'s status file at `path`, oldest first;
+/// none when it is missing.
+///
+/// # Errors
+///
+/// The file stands there but cannot be read as a regular-file snapshot:
+/// a pipe, a directory, a dangling link, no permission, or shrinkage
+/// while it was read.
 pub fn requests_in(
     agent: &str,
     path: &Path,
     config: &StatusConfig,
     now: SystemTime,
-) -> Vec<OpenRequest> {
-    let Ok(metadata) = fs::metadata(path) else {
-        return Vec::new();
+) -> Result<Vec<OpenRequest>, String> {
+    Ok(stamped_requests_in(agent, path, config, now)?
+        .into_iter()
+        .map(|stamped| stamped.request)
+        .collect())
+}
+
+fn stamped_requests_in(
+    agent: &str,
+    path: &Path,
+    config: &StatusConfig,
+    now: SystemTime,
+) -> Result<Vec<StampedRequest>, String> {
+    let Some((text, metadata)) = read_snapshot(path)? else {
+        return Ok(Vec::new());
     };
-    let Ok(text) = fs::read(path) else {
-        return Vec::new();
-    };
-    let written = metadata.modified().map_or(0, unix_seconds);
+    // The write time of the descriptor the bytes came from, so a
+    // replacement between two path reads can never age one file's
+    // requests from another file's clock.
+    let written = metadata
+        .modified()
+        .map(unix_seconds)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
     let now = unix_seconds(now);
     let text = String::from_utf8_lossy(&text);
     let found = sections(&text);
-    let mut aged: Vec<(i64, &'static str, &Section)> = open_requests(&found, written, config)
+    let mut stamped: Vec<StampedRequest> = open_requests(&found, written, config)
         .into_iter()
-        .map(|(section, stamp)| match stamp {
-            Some(stamp) if stamp <= now + FUTURE_SLACK_SECONDS => (stamp, "heading", section),
-            _ => (written, "mtime", section),
-        })
-        .collect();
-    aged.sort_by_key(|(stamp, _, section)| (*stamp, section.index));
-    aged.into_iter()
-        .map(|(stamp, source, section)| {
+        .map(|(section, stamp)| {
+            let (stamp, source) = match stamp {
+                Some(stamp) if stamp <= now + FUTURE_SLACK_SECONDS => (stamp, "heading"),
+                _ => (written, "mtime"),
+            };
             let heading = clean(&section.heading);
-            OpenRequest {
-                agent: agent.to_owned(),
-                path: path.to_owned(),
-                heading_hash: digest(&section.heading),
-                heading: truncate(&heading, HEADING_CHARS),
-                line: section.line,
-                age_minutes: u64::try_from((now - stamp).max(0) / 60).unwrap_or(0),
-                age_source: source,
+            StampedRequest {
+                stamp,
+                section: section.index,
+                request: OpenRequest {
+                    agent: agent.to_owned(),
+                    path: path.to_owned(),
+                    heading_hash: digest(&section.heading),
+                    heading: truncate(&heading, HEADING_CHARS),
+                    line: section.line,
+                    age_minutes: u64::try_from((now - stamp).max(0) / 60).unwrap_or(0),
+                    age_source: source,
+                },
             }
         })
-        .collect()
+        .collect();
+    stamped.sort_by_key(|stamped| (stamped.stamp, stamped.section));
+    Ok(stamped)
 }
 
 /// The waiting list as one line: `0 waiting`, or `N waiting: A 12m (heading), B 4m (heading)`,
@@ -349,6 +509,24 @@ pub fn waiting_line(requests: &[OpenRequest], more: bool) -> String {
         if more { "more " } else { "" },
         entries.join(", ")
     )
+}
+
+/// [`waiting_line`] for a scan that may be partial (#3042
+/// status-request-state-failures): with problems the line opens
+/// `incomplete:` and names every agent that could not be read, so
+/// damaged evidence is never a plain `0 waiting` and the requests
+/// that were proved still stand beside it.
+#[must_use]
+pub fn scan_waiting_line(requests: &[OpenRequest], problems: &[ScanProblem], more: bool) -> String {
+    let line = waiting_line(requests, more);
+    if problems.is_empty() {
+        return line;
+    }
+    let names: Vec<&str> = problems
+        .iter()
+        .map(|problem| problem.agent.as_str())
+        .collect();
+    format!("incomplete: {line}; {} could not be read", names.join(", "))
 }
 
 /// One page the watcher sent about a request, as its state records it.
@@ -395,18 +573,22 @@ pub const IDLE_PAGE_FLOOR_SECONDS: f64 = 120.0;
 
 /// The requests in `open` to page about at `now`: each never paged, each last paged
 /// `repage_seconds` or longer ago, and each of an agent in `went_idle` last paged at least
-/// [`IDLE_PAGE_FLOOR_SECONDS`] ago. Records of requests no longer open, answered or edited, are
-/// dropped from `records`, so their paging stops.
+/// [`IDLE_PAGE_FLOOR_SECONDS`] ago. Records of requests a scan proved no longer open, answered
+/// or edited, are dropped from `records`, so their paging stops; a record of an agent in
+/// `unknown` stands (#3042 status-request-state-failures), because absence from a scan that
+/// could not read that agent proves no answer, and dropping it would page the request again
+/// as new when the file returns.
 #[must_use]
 pub fn due_pages(
     open: &[OpenRequest],
+    unknown: &BTreeSet<String>,
     records: &mut BTreeMap<String, PageRecord>,
     now: f64,
     repage_seconds: f64,
     went_idle: &BTreeSet<String>,
 ) -> Vec<(OpenRequest, PageReason)> {
     let keys: BTreeSet<String> = open.iter().map(OpenRequest::key).collect();
-    records.retain(|key, _| keys.contains(key));
+    records.retain(|key, record| keys.contains(key) || unknown.contains(&record.agent));
     let mut due = Vec::new();
     let mut seen = BTreeSet::new();
     for request in open {
@@ -1242,6 +1424,11 @@ fn digest(text: &str) -> String {
 pub struct DirectoryWatch {
     fd: std::os::fd::OwnedFd,
     directory: PathBuf,
+    /// The watched directory's device and inode when the watch was
+    /// added: inotify follows the inode, so the path text alone cannot
+    /// say whether this still watches the directory that path names.
+    device: u64,
+    inode: u64,
 }
 
 /// How long a wait for a status file change sleeps between looks at whether the watcher was
@@ -1250,16 +1437,25 @@ const WATCH_SLICE: std::time::Duration = std::time::Duration::from_millis(100);
 /// After a change, how long further changes are gathered, so one save that writes a file in
 /// several steps is read once, complete.
 const WATCH_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
+/// The longest settling may run after the first change, however steadily
+/// writes keep coming, so a busy directory can never hold a wait past it.
+const WATCH_SETTLE_CAP: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl DirectoryWatch {
-    /// Watch `directory` for files written, created or moved in.
+    /// Watch `directory` for files written, created, moved in, deleted
+    /// or moved away, and for the directory itself being deleted or
+    /// moved, so an answered-by-removal request and a replaced
+    /// directory wake the waiter too. An attribute change alone, a
+    /// `chmod`, waits for the next pass.
     ///
     /// # Errors
     ///
-    /// The directory does not exist, or the kernel refused the watch.
+    /// The directory does not exist, changed while the watch was being
+    /// added, or the kernel refused the watch.
     pub fn new(directory: &Path) -> std::io::Result<Self> {
         use std::os::fd::FromRawFd;
         use std::os::unix::ffi::OsStrExt;
+        let before = fs::metadata(directory)?;
         let path = std::ffi::CString::new(directory.as_os_str().as_bytes())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
         // SAFETY: inotify_init1 takes flags only.
@@ -1269,7 +1465,14 @@ impl DirectoryWatch {
         }
         // SAFETY: `raw` is a new descriptor that nothing else owns.
         let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
-        let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ONLYDIR;
+        let mask = libc::IN_CLOSE_WRITE
+            | libc::IN_MOVED_TO
+            | libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MOVED_FROM
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF
+            | libc::IN_ONLYDIR;
         // SAFETY: the descriptor is open and the path is a NUL-terminated string.
         let added = unsafe {
             libc::inotify_add_watch(std::os::fd::AsRawFd::as_raw_fd(&fd), path.as_ptr(), mask)
@@ -1277,10 +1480,44 @@ impl DirectoryWatch {
         if added < 0 {
             return Err(std::io::Error::last_os_error());
         }
+        // Replaced between the look and the watch: which inode the
+        // kernel took is unsure, so no watch is claimed and the next
+        // refresh tries again.
+        let after = fs::metadata(directory)?;
+        if (after.dev(), after.ino()) != (before.dev(), before.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} changed while it was being watched", directory.display()),
+            ));
+        }
         Ok(Self {
             fd,
             directory: directory.to_owned(),
+            device: before.dev(),
+            inode: before.ino(),
         })
+    }
+
+    /// Whether the path still names the directory this watch was added
+    /// to, by device and inode.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        fs::metadata(&self.directory).is_ok_and(|metadata| {
+            metadata.is_dir() && (metadata.dev(), metadata.ino()) == (self.device, self.inode)
+        })
+    }
+
+    /// Keep `current` watching the directory `directory` names now: one
+    /// created since, a changed configuration, or a directory replaced
+    /// at the same path is watched afresh, and a directory that cannot
+    /// be watched leaves none, for the next refresh to retry.
+    pub(crate) fn refresh(current: &mut Option<Self>, directory: &Path) {
+        if current
+            .as_ref()
+            .is_none_or(|watch| watch.directory() != directory || !watch.is_current())
+        {
+            *current = Self::new(directory).ok();
+        }
     }
 
     /// The directory watched.
@@ -1290,7 +1527,11 @@ impl DirectoryWatch {
     }
 
     /// Wait up to `timeout` for a change; `true` when one came. The wait ends early, `false`,
-    /// once `stop` says so.
+    /// once `stop` says so, settling included. After the first change, further changes are
+    /// gathered until the directory has been quiet for the settle rule, the caller's deadline,
+    /// a stop, or one second after that first change, whichever comes first (#3042
+    /// status-request-state-failures), so steady writes can hold neither the caller nor a
+    /// shutdown.
     pub fn wait(&self, timeout: std::time::Duration, stop: &dyn Fn() -> bool) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -1302,9 +1543,26 @@ impl DirectoryWatch {
                 return false;
             }
             if self.poll(left.min(WATCH_SLICE)) && self.drain() {
-                // Gather the rest of the save before anyone reads the file.
-                while self.poll(WATCH_SETTLE) && self.drain() {}
-                return true;
+                // Gather the rest of the save before anyone reads the
+                // file, in slices, so a stop is seen while it settles.
+                let first = std::time::Instant::now();
+                let settle_deadline = deadline.min(first + WATCH_SETTLE_CAP);
+                let mut last = first;
+                loop {
+                    if stop() {
+                        return false;
+                    }
+                    let now = std::time::Instant::now();
+                    let left = settle_deadline
+                        .saturating_duration_since(now)
+                        .min((last + WATCH_SETTLE).saturating_duration_since(now));
+                    if left.is_zero() {
+                        return true;
+                    }
+                    if self.poll(left.min(WATCH_SLICE)) && self.drain() {
+                        last = std::time::Instant::now();
+                    }
+                }
             }
         }
     }
@@ -1345,6 +1603,78 @@ impl DirectoryWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    /// A scratch root with a registry and a status directory, and the
+    /// registry in it.
+    fn scratch(label: &str) -> (PathBuf, PathBuf) {
+        let root =
+            std::env::temp_dir().join(format!("status-requests-{label}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let registry = root.join("registry");
+        fs::create_dir_all(registry.join("agents")).expect("registry");
+        fs::create_dir_all(root.join("temp")).expect("status directory");
+        (root, registry)
+    }
+
+    fn register(registry: &Path, agent: &str, record: &str) -> PathBuf {
+        let directory = registry.join("agents").join(agent);
+        fs::create_dir_all(&directory).expect("agent directory");
+        let path = directory.join("agent.json");
+        fs::write(&path, record).expect("record");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("record mode");
+        path
+    }
+
+    fn live(registry: &Path, agent: &str) -> PathBuf {
+        register(
+            registry,
+            agent,
+            r#"{"lifecycle": "running", "pane_id": "w:p"}"#,
+        )
+    }
+
+    fn status(root: &Path, agent: &str, text: &str) -> PathBuf {
+        let path = root.join(format!("temp/{agent}-status.md"));
+        fs::write(&path, text).expect("status file");
+        path
+    }
+
+    fn mkfifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        // SAFETY: the path is a NUL-terminated string.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    fn set_mtime(path: &Path, seconds: i64) {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("path");
+        let stamp = libc::timespec {
+            tv_sec: seconds,
+            tv_nsec: 0,
+        };
+        // SAFETY: the path is NUL-terminated and the two stamps are valid.
+        assert_eq!(
+            unsafe { libc::utimensat(libc::AT_FDCWD, name.as_ptr(), [stamp, stamp].as_ptr(), 0) },
+            0
+        );
+    }
+
+    /// `work` on its own thread, which must answer promptly: a pipe a
+    /// reader blocks on fails here instead of hanging the suite.
+    fn promptly<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sent, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sent.send(work());
+        });
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("a prompt answer")
+    }
 
     fn config() -> StatusConfig {
         serde_json::from_str(r#"{"status_files": "temp/{agent}-status.md"}"#).expect("config")
@@ -1610,7 +1940,7 @@ mod tests {
         )
         .expect("status file");
         let now = UNIX_EPOCH + std::time::Duration::from_secs(utc("2026-11-05 06:30") as u64);
-        let found = requests_in("lane", &path, &config, now);
+        let found = requests_in("lane", &path, &config, now).expect("requests");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].age_minutes, 30);
         assert_eq!(found[0].age_source, "heading");
@@ -1632,25 +1962,25 @@ mod tests {
         let open = vec![request.clone()];
         let mut records = BTreeMap::new();
         let none = BTreeSet::new();
-        let due = due_pages(&open, &mut records, 1000.0, 1800.0, &none);
+        let due = due_pages(&open, &none, &mut records, 1000.0, 1800.0, &none);
         assert_eq!(due, [(request.clone(), PageReason::New)]);
         record_page(&mut records, &request, 1000.0);
         // The same request again, read twice in a row, is not paged twice.
-        assert!(due_pages(&open, &mut records, 1001.0, 1800.0, &none).is_empty());
-        assert!(due_pages(&open, &mut records, 2799.0, 1800.0, &none).is_empty());
+        assert!(due_pages(&open, &none, &mut records, 1001.0, 1800.0, &none).is_empty());
+        assert!(due_pages(&open, &none, &mut records, 2799.0, 1800.0, &none).is_empty());
         assert_eq!(
-            due_pages(&open, &mut records, 2800.0, 1800.0, &none),
+            due_pages(&open, &none, &mut records, 2800.0, 1800.0, &none),
             [(request.clone(), PageReason::Repage)]
         );
         // The agent going idle pages at once, but not right after a page.
         let idle = BTreeSet::from(["lane".to_owned()]);
-        assert!(due_pages(&open, &mut records, 1050.0, 1800.0, &idle).is_empty());
+        assert!(due_pages(&open, &none, &mut records, 1050.0, 1800.0, &idle).is_empty());
         assert_eq!(
-            due_pages(&open, &mut records, 1200.0, 1800.0, &idle),
+            due_pages(&open, &none, &mut records, 1200.0, 1800.0, &idle),
             [(request.clone(), PageReason::Idle)]
         );
         // Answered: the request leaves the open list, and its record goes with it.
-        assert!(due_pages(&[], &mut records, 5000.0, 1800.0, &idle).is_empty());
+        assert!(due_pages(&[], &none, &mut records, 5000.0, 1800.0, &idle).is_empty());
         assert!(records.is_empty());
     }
 
@@ -1689,5 +2019,482 @@ mod tests {
         )
         .is_err());
         config().validate().expect("valid");
+    }
+
+    #[test]
+    fn a_scan_groups_agents_by_their_oldest_exact_stamp() {
+        let (root, registry) = scratch("order");
+        for agent in ["ahead", "lane-a", "lane-b"] {
+            live(&registry, agent);
+        }
+        let config = config();
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(utc("2026-11-05 12:00") as u64);
+        let found = || scan(&registry, &config, &BTreeSet::new(), now).expect("scan");
+        let named = |scan: &Scan| {
+            scan.open
+                .iter()
+                .map(|request| {
+                    (
+                        request.agent.clone(),
+                        request.age_minutes,
+                        request
+                            .heading
+                            .rsplit(' ')
+                            .nth(1)
+                            .unwrap_or_default()
+                            .to_owned(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        // 100, 50 and 10 minutes: one agent's requests stand together
+        // behind its oldest, never interleaved by age.
+        status(
+            &root,
+            "lane-a",
+            "# 2026-11-05 11:50 UTC newer-a COORDINATOR_RESPOND_PLEASE\n\
+             # 2026-11-05 10:20 UTC older-a COORDINATOR_RESPOND_PLEASE\n",
+        );
+        status(
+            &root,
+            "lane-b",
+            "# 2026-11-05 11:10 UTC lane-b COORDINATOR_RESPOND_PLEASE\n",
+        );
+        assert_eq!(
+            named(&found()),
+            [
+                ("lane-a".to_owned(), 100, "older-a".to_owned()),
+                ("lane-a".to_owned(), 10, "newer-a".to_owned()),
+                ("lane-b".to_owned(), 50, "lane-b".to_owned()),
+            ]
+        );
+        // Inside one displayed minute the exact stamp still decides.
+        status(
+            &root,
+            "lane-a",
+            "# 2026-11-05 11:00:50 UTC newer-a COORDINATOR_RESPOND_PLEASE\n",
+        );
+        status(
+            &root,
+            "lane-b",
+            "# 2026-11-05 11:00:10 UTC older-b COORDINATOR_RESPOND_PLEASE\n",
+        );
+        assert_eq!(
+            named(&found()),
+            [
+                ("lane-b".to_owned(), 59, "older-b".to_owned()),
+                ("lane-a".to_owned(), 59, "newer-a".to_owned()),
+            ]
+        );
+        // Ties: agents by name, one agent's sections in file order.
+        status(
+            &root,
+            "lane-a",
+            "# 2026-11-05 11:00 UTC first-a COORDINATOR_RESPOND_PLEASE\n\
+             # 2026-11-05 11:00 UTC second-a COORDINATOR_RESPOND_PLEASE\n",
+        );
+        status(
+            &root,
+            "lane-b",
+            "# 2026-11-05 11:00 UTC lane-b COORDINATOR_RESPOND_PLEASE\n",
+        );
+        assert_eq!(
+            named(&found())
+                .iter()
+                .map(|(_, _, heading)| heading.as_str())
+                .collect::<Vec<_>>(),
+            ["first-a", "second-a", "lane-b"]
+        );
+        // A future write time is the newest stamp there is, whatever
+        // the truncated age and the agent's name say.
+        status(
+            &root,
+            "lane-a",
+            "# 2026-11-05 11:59:30 UTC recent-a COORDINATOR_RESPOND_PLEASE\n",
+        );
+        fs::remove_file(root.join("temp/lane-b-status.md")).expect("remove");
+        let future = status(&root, "ahead", "# future COORDINATOR_RESPOND_PLEASE\n");
+        set_mtime(&future, utc("2026-11-05 13:00"));
+        let scan = found();
+        assert_eq!(
+            named(&scan),
+            [
+                ("lane-a".to_owned(), 0, "recent-a".to_owned()),
+                ("ahead".to_owned(), 0, "future".to_owned()),
+            ]
+        );
+        assert_eq!(scan.open[1].age_source, "mtime");
+        assert!(scan.problems.is_empty(), "{:?}", scan.problems);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_damaged_neighbour_is_named_once_and_the_good_requests_stand() {
+        let (root, registry) = scratch("neighbours");
+        let config = config();
+        let now = UNIX_EPOCH + std::time::Duration::from_secs(utc("2026-11-05 12:00") as u64);
+        live(&registry, "good");
+        status(
+            &root,
+            "good",
+            "# 2026-11-05 11:00 UTC good COORDINATOR_RESPOND_PLEASE\n",
+        );
+        // A linked status file is an ordinary user document.
+        live(&registry, "linked");
+        let real = root.join("elsewhere.md");
+        fs::write(
+            &real,
+            "# 2026-11-05 11:30 UTC linked COORDINATOR_RESPOND_PLEASE\n",
+        )
+        .expect("linked file");
+        std::os::unix::fs::symlink(&real, root.join("temp/linked-status.md")).expect("link");
+        live(&registry, "unreadable");
+        let sealed = status(&root, "unreadable", "# ask COORDINATOR_RESPOND_PLEASE\n");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("seal status");
+        live(&registry, "directory");
+        fs::create_dir(root.join("temp/directory-status.md")).expect("status directory");
+        live(&registry, "dangling");
+        std::os::unix::fs::symlink(root.join("gone.md"), root.join("temp/dangling-status.md"))
+            .expect("dangling link");
+        register(&registry, "corrupt", "{");
+        let public = live(&registry, "public");
+        fs::set_permissions(&public, fs::Permissions::from_mode(0o644)).expect("public record");
+        register(&registry, "array", "[]");
+        let sealed_record = live(&registry, "sealed");
+        fs::set_permissions(&sealed_record, fs::Permissions::from_mode(0o000))
+            .expect("seal record");
+        live(&registry, "both");
+        let legacy = registry.join("both");
+        fs::create_dir(&legacy).expect("legacy directory");
+        fs::write(
+            legacy.join("agent.json"),
+            r#"{"lifecycle": "running", "pane_id": "w:p"}"#,
+        )
+        .expect("legacy record");
+        fs::set_permissions(legacy.join("agent.json"), fs::Permissions::from_mode(0o600))
+            .expect("legacy mode");
+
+        let scan = scan(&registry, &config, &BTreeSet::new(), now).expect("scan");
+        assert_eq!(
+            scan.open
+                .iter()
+                .map(|request| request.agent.as_str())
+                .collect::<Vec<_>>(),
+            ["good", "linked"]
+        );
+        assert_eq!(
+            scan.problems
+                .iter()
+                .map(|problem| problem.agent.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "array",
+                "both",
+                "corrupt",
+                "dangling",
+                "directory",
+                "public",
+                "sealed",
+                "unreadable"
+            ],
+            "{:?}",
+            scan.problems
+        );
+        assert!(scan
+            .problems
+            .iter()
+            .all(|problem| !problem.error.is_empty()));
+        assert!(scan.problems[0].error.contains("not a JSON object"));
+        assert!(scan.problems[1].error.contains("both registry layouts"));
+        let line = scan_waiting_line(&scan.open, &scan.problems, false);
+        assert!(line.starts_with("incomplete: 2 waiting:"), "{line}");
+        assert!(line.contains("unreadable could not be read"), "{line}");
+        assert_eq!(
+            scan_waiting_line(&[], &scan.problems[..1], true),
+            "incomplete: 0 waiting; array could not be read"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn pipes_answer_promptly_and_missing_stays_missing() {
+        let (root, registry) = scratch("pipes");
+        let config = config();
+        let now = SystemTime::now();
+        assert_eq!(StatusConfig::load(&registry).expect("missing"), None);
+        mkfifo(&registry.join(CONFIG_FILE));
+        let loaded = {
+            let registry = registry.clone();
+            promptly(move || StatusConfig::load(&registry))
+        };
+        let error = loaded.expect_err("a pipe");
+        assert!(error.contains("not a regular file"), "{error}");
+        fs::remove_file(registry.join(CONFIG_FILE)).expect("remove pipe");
+        std::os::unix::fs::symlink(root.join("gone.json"), registry.join(CONFIG_FILE))
+            .expect("dangling configuration");
+        assert!(
+            StatusConfig::load(&registry).is_err(),
+            "dangling is not missing"
+        );
+        fs::remove_file(registry.join(CONFIG_FILE)).expect("remove link");
+        // A valid link is followed, as a status file's is.
+        fs::write(
+            root.join("real.json"),
+            r#"{"status_files": "temp/{agent}-status.md"}"#,
+        )
+        .expect("real configuration");
+        std::os::unix::fs::symlink(root.join("real.json"), registry.join(CONFIG_FILE))
+            .expect("linked configuration");
+        assert!(StatusConfig::load(&registry).expect("linked").is_some());
+        fs::remove_file(registry.join(CONFIG_FILE)).expect("remove link");
+
+        live(&registry, "good");
+        status(&root, "good", "# good COORDINATOR_RESPOND_PLEASE\n");
+        live(&registry, "missing");
+        live(&registry, "piped");
+        mkfifo(&root.join("temp/piped-status.md"));
+        // A skipped record, a stopped agent's file and an unplaced
+        // agent's file are never read at all.
+        let coordinator = registry.join("agents/coordinator");
+        fs::create_dir(&coordinator).expect("coordinator directory");
+        mkfifo(&coordinator.join("agent.json"));
+        register(
+            &registry,
+            "stopped",
+            r#"{"lifecycle": "stopped", "pane_id": "w:p"}"#,
+        );
+        mkfifo(&root.join("temp/stopped-status.md"));
+        register(&registry, "unplaced", r#"{"lifecycle": "running"}"#);
+        mkfifo(&root.join("temp/unplaced-status.md"));
+        let found = promptly({
+            let registry = registry.clone();
+            let config = config.clone();
+            move || {
+                scan(
+                    &registry,
+                    &config,
+                    &BTreeSet::from(["coordinator".to_owned()]),
+                    now,
+                )
+            }
+        })
+        .expect("scan");
+        assert_eq!(
+            found
+                .open
+                .iter()
+                .map(|request| request.agent.as_str())
+                .collect::<Vec<_>>(),
+            ["good"]
+        );
+        assert_eq!(
+            found
+                .problems
+                .iter()
+                .map(|problem| problem.agent.as_str())
+                .collect::<Vec<_>>(),
+            ["piped"],
+            "{:?}",
+            found.problems
+        );
+
+        // A sealed status parent is unknown, not empty.
+        fs::set_permissions(root.join("temp"), fs::Permissions::from_mode(0o000))
+            .expect("seal parent");
+        let sealed = scan(
+            &registry,
+            &config,
+            &BTreeSet::from(["coordinator".to_owned()]),
+            now,
+        )
+        .expect("sealed scan");
+        fs::set_permissions(root.join("temp"), fs::Permissions::from_mode(0o700))
+            .expect("open parent");
+        assert!(sealed.open.is_empty());
+        assert!(
+            sealed
+                .problems
+                .iter()
+                .any(|problem| problem.agent == "good"),
+            "{:?}",
+            sealed.problems
+        );
+
+        // A registry that cannot be listed errors whole.
+        fs::set_permissions(registry.join("agents"), fs::Permissions::from_mode(0o000))
+            .expect("seal agents");
+        let whole = scan(&registry, &config, &BTreeSet::new(), now);
+        fs::set_permissions(registry.join("agents"), fs::Permissions::from_mode(0o700))
+            .expect("open agents");
+        assert!(whole.is_err(), "{whole:?}");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_snapshot_reads_the_opened_length_and_errors_on_shrinkage() {
+        let (root, _) = scratch("snapshot");
+        let path = root.join("document.md");
+        fs::write(&path, "hello").expect("document");
+        let (mut file, metadata) = open_snapshot(&path).expect("open").expect("present");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .expect("append")
+            .write_all(b" world")
+            .expect("append bytes");
+        assert_eq!(
+            snapshot_bytes(&mut file, &metadata, &path).expect("snapshot"),
+            b"hello",
+            "an append waits for the next scan"
+        );
+        let (mut file, metadata) = open_snapshot(&path).expect("open").expect("present");
+        fs::write(&path, "hi").expect("shrink");
+        assert!(snapshot_bytes(&mut file, &metadata, &path).is_err());
+        assert!(read_snapshot(&root.join("missing.md"))
+            .expect("missing")
+            .is_none());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn an_unknown_agent_keeps_its_page_record_and_a_known_closure_drops_its_own() {
+        let request = |agent: &str| OpenRequest {
+            agent: agent.to_owned(),
+            path: PathBuf::from(format!("temp/{agent}-status.md")),
+            heading: "ask COORDINATOR_RESPOND_PLEASE".to_owned(),
+            heading_hash: digest(agent),
+            line: 1,
+            age_minutes: 0,
+            age_source: "heading",
+        };
+        let lane = request("lane");
+        assert_eq!(key_agent(&lane.key()), Some("lane"));
+        let other = request("other");
+        let mut records = BTreeMap::new();
+        record_page(&mut records, &lane, 1_000.0);
+        record_page(&mut records, &other, 1_000.0);
+        let unknown = BTreeSet::from(["lane".to_owned()]);
+        // Neither request is in the scan: the unknown agent's record
+        // stands, the known closure's goes.
+        assert!(due_pages(
+            &[],
+            &unknown,
+            &mut records,
+            1_100.0,
+            1_800.0,
+            &BTreeSet::new()
+        )
+        .is_empty());
+        assert_eq!(records.keys().collect::<Vec<_>>(), [&lane.key()]);
+        // Readable again inside the interval, it is not paged as new.
+        assert!(due_pages(
+            std::slice::from_ref(&lane),
+            &BTreeSet::new(),
+            &mut records,
+            1_200.0,
+            1_800.0,
+            &BTreeSet::new()
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn a_watch_wakes_for_a_delete_and_a_move_away_and_rewatches_a_replacement() {
+        let (root, _) = scratch("watch-replaced");
+        let directory = root.join("temp");
+        fs::write(directory.join("lane-status.md"), "# lane\n").expect("lane");
+        fs::write(directory.join("other-status.md"), "# other\n").expect("other");
+        let mut current = Some(DirectoryWatch::new(&directory).expect("watch"));
+        let wait =
+            |watch: &DirectoryWatch| watch.wait(std::time::Duration::from_secs(5), &|| false);
+        fs::remove_file(directory.join("lane-status.md")).expect("delete");
+        assert!(wait(current.as_ref().expect("watch")), "a delete wakes");
+        fs::rename(
+            directory.join("other-status.md"),
+            root.join("away-status.md"),
+        )
+        .expect("move away");
+        assert!(wait(current.as_ref().expect("watch")), "a move away wakes");
+        // The same path, another directory: inotify still holds the old
+        // inode, so only the identity can say the watch is stale.
+        fs::rename(&directory, root.join("old")).expect("replace");
+        assert!(
+            wait(current.as_ref().expect("watch")),
+            "the directory moving wakes"
+        );
+        fs::create_dir(&directory).expect("new directory");
+        assert!(!current.as_ref().expect("watch").is_current());
+        DirectoryWatch::refresh(&mut current, &directory);
+        let watch = current.as_ref().expect("rewatched");
+        assert!(watch.is_current());
+        fs::write(directory.join("new-status.md"), "# new\n").expect("new file");
+        assert!(wait(watch), "the replacement is watched");
+        let empty = root.join("empty");
+        fs::create_dir(&empty).expect("empty directory");
+        let watch = DirectoryWatch::new(&empty).expect("watch");
+        fs::remove_dir(&empty).expect("delete directory");
+        assert!(wait(&watch), "the directory going wakes");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Steady writes to `path` until told to stop or four seconds pass,
+    /// so a wait that ignores its bound returns late instead of never.
+    fn steady_writes(path: PathBuf) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let told = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut count = 0_u64;
+            while !told.load(Ordering::Relaxed)
+                && started.elapsed() < std::time::Duration::from_secs(4)
+            {
+                count += 1;
+                let _ = fs::write(&path, format!("# {count}\n"));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        (stop, writer)
+    }
+
+    #[test]
+    fn steady_writes_return_by_the_settle_cap_and_the_caller_deadline_wins() {
+        for (label, timeout, bound) in [
+            (
+                "watch-cap",
+                std::time::Duration::from_secs(10),
+                std::time::Duration::from_millis(2_500),
+            ),
+            (
+                "watch-deadline",
+                std::time::Duration::from_millis(300),
+                std::time::Duration::from_secs(2),
+            ),
+        ] {
+            let (root, _) = scratch(label);
+            let watch = DirectoryWatch::new(&root.join("temp")).expect("watch");
+            let (stop, writer) = steady_writes(root.join("temp/lane-status.md"));
+            let started = std::time::Instant::now();
+            let changed = watch.wait(timeout, &|| false);
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::Relaxed);
+            writer.join().expect("writer");
+            assert!(changed, "{label}");
+            assert!(elapsed < bound, "{label}: {elapsed:?}");
+            fs::remove_dir_all(root).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn a_stop_during_settling_ends_the_wait() {
+        let (root, _) = scratch("watch-stop");
+        let watch = DirectoryWatch::new(&root.join("temp")).expect("watch");
+        fs::write(root.join("temp/lane-status.md"), "# lane\n").expect("write");
+        // The stop falls inside the settle rule, so only seeing it
+        // while settling can answer `false`.
+        let started = std::time::Instant::now();
+        assert!(!watch.wait(std::time::Duration::from_secs(10), &|| {
+            started.elapsed() >= std::time::Duration::from_millis(50)
+        }));
+        fs::remove_dir_all(root).expect("cleanup");
     }
 }
