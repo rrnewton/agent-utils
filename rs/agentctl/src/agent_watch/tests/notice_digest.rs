@@ -8,7 +8,7 @@ use super::*;
 fn ended(name: &str, status: &str, screen: &str, end: f64) -> Observation {
     let mut observation = observation(name, status, Some(screen));
     observation.transcript = Some(Activity {
-        turn_ends: vec![crate::idle::TurnEnd {
+        turn_ends: vec![crate::harness::transcript::TurnEnd {
             at: end,
             outcome: "completed".to_owned(),
         }],
@@ -228,6 +228,48 @@ fn blocked_is_urgent_by_its_marker_only() {
     assert!(!notice_urgent(&finish("HALT: a decision"), &custom));
     custom.markers.push("BLOCKED:".to_owned());
     assert!(notice_urgent(&finish("BLOCKED: a decision"), &custom));
+    // A longer configured marker that also opens the verdict does not
+    // take the exact `BLOCKED:` marker out of the set.
+    custom.markers.push("BLOCKED: urgent".to_owned());
+    assert!(notice_urgent(&finish("BLOCKED: urgent decision"), &custom));
+    assert!(notice_urgent(
+        &finish("turn 3: BLOCKED: urgent decision"),
+        &custom
+    ));
+}
+
+#[test]
+fn a_headless_blocked_verdict_names_no_landing_holder() {
+    let directory = landing_directory("headless-blocked");
+    let queue = crate::landing_queue::path(&directory);
+    crate::landing_queue::hold(&queue, "second", "lane", "gate green", 0.0).unwrap();
+    let mut options = options();
+    options.landing_queue = Some(queue);
+    assert!(waiting_holders(&options, "lane", "turn 3: BLOCKED: a decision").is_empty());
+    assert_eq!(
+        waiting_holders(&options, "lane", "turn 3: DONE: BLOCKED: none").len(),
+        1
+    );
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn zero_interval_sends_even_when_the_last_digest_is_in_the_future() {
+    let mut options = options();
+    options.min_notice_interval = Duration::ZERO;
+    let mut state = WatchState {
+        last_notice_at: Some(2_000.0),
+        pending: vec![digest_notice(
+            "lane",
+            EpisodeKind::ChildDone,
+            "DONE: quiet work",
+            1_000.0,
+        )],
+        ..WatchState::default()
+    };
+    let mut notifier = RecordingNotifier::default();
+    flush_notices(&mut state, &mut notifier, 1_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "zero is one digest per pass");
 }
 
 #[test]
@@ -453,7 +495,7 @@ fn a_model_error_after_a_finish_still_notices() {
     let mut failed = observation("lane", "idle", Some("❯ \n"));
     failed.harness = Some("muse".to_owned());
     let mut activity = failed_turn(Some(503), "overloaded_error", END);
-    activity.turn_ends = vec![crate::idle::TurnEnd {
+    activity.turn_ends = vec![crate::harness::transcript::TurnEnd {
         at: END,
         outcome: "failed".to_owned(),
     }];
@@ -553,4 +595,122 @@ fn a_status_request_inside_the_interval_waits_with_the_routine_lines() {
     assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
     assert!(notifier.sent[0].1.contains("- routine:"));
     assert!(notifier.sent[0].1.contains("- lane: Status request"));
+}
+
+#[test]
+fn a_blocked_verdict_after_a_notified_idle_turn_still_bypasses() {
+    const END: f64 = 10_000.0;
+    const BLOCKED_SCREEN: &str = "◆ stopped\nBLOCKED: a decision is needed\n❯\n";
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+        vec![ended("lane", "idle", BLOCKED_SCREEN, END)],
+        vec![ended("lane", "idle", BLOCKED_SCREEN, END)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, END + 900.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "the idle threshold");
+    // The verdict stops being missed one pass later, well inside the
+    // interval and at the same escalation level. Urgency is new
+    // information the idle line never carried, so it is not deduped
+    // away until the 4-hour level.
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 1_000.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert!(
+        notifier.sent[1].1.contains("BLOCKED: a decision"),
+        "{}",
+        notifier.sent[1].1
+    );
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 1_100.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 2, "and it is told once");
+}
+
+#[test]
+fn a_finish_first_read_after_idle_carries_its_holders_at_the_next_level() {
+    const END: f64 = 10_000.0;
+    let directory = landing_directory("idle-first");
+    let queue = crate::landing_queue::path(&directory);
+    crate::landing_queue::hold(&queue, "second", "lane", "gate green", 0.0).unwrap();
+    let mut options = options();
+    options.landing_queue = Some(queue.clone());
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, END + 900.0, &options);
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 1_000.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 1, "once per level");
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 14_400.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert!(
+        notifier.sent[1]
+            .1
+            .contains("Landing queue: second (gate green) waited on lane"),
+        "the first finish line names the holder: {}",
+        notifier.sent[1].1
+    );
+    assert!(crate::landing_queue::load(&queue).unwrap().holds[0]
+        .released_by
+        .is_some());
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn an_endless_finish_is_not_credited_with_an_older_turns_level() {
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(DONE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 14_400.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "the old turn's 4-hour level");
+    // A turn the watcher never saw working finishes at the threshold.
+    // Crediting it with the older level would silence its own 4-hour
+    // warning when the verdict stops being recognised.
+    pass(&mut probe, &mut notifier, &mut state, 14_500.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    pass(&mut probe, &mut notifier, &mut state, 14_560.0, &options);
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        14_560.0 + 14_400.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 3, "{:?}", notifier.sent);
 }

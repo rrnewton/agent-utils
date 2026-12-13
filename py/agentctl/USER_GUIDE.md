@@ -2823,6 +2823,10 @@ failed filing, team health, and owner alarms.
 
 A finish is once per turn and escalation level between `child-done` and
 idle without a verdict, whichever kind is read later for the same turn end.
+The one exception is a `BLOCKED:` verdict first read after that turn was
+told as idle: the idle line never carried it, so it bypasses at once
+instead of waiting for the next level. A routine finish first read after
+idle carries its landing holders at that next level.
 Without a turn end, a notified finish suppresses the idle threshold until
 the agent is seen working or a new turn is proved. A finish still waiting
 for its digest and then read as idle keeps its verdict line. A

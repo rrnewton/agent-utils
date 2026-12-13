@@ -33,7 +33,7 @@ record="$STATE/last-message-id"
 
 if [ -s "$record" ]; then
     id=$(cat "$record")
-    "$AU/agentctl" receipt "$AGENT" "$id" >/dev/null 2>&1
+    receipt=$("$AU/agentctl" receipt "$AGENT" "$id")
     rc=$?
     case "$rc" in
         75)
@@ -42,8 +42,20 @@ if [ -s "$record" ]; then
             "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
             exit 0
             ;;
-        0|1|65|76)
-            # Delivered, unknown, cancelled, or failed: nothing live waits.
+        1)
+            # Unknown and a refused receipt both exit 1. Only the unknown
+            # document proves nothing live waits; an error (no such agent,
+            # an unreadable record) must spend no cadence.
+            case "$receipt" in
+                *'"state": "unknown"'*) rm -f "$record" ;;
+                *)
+                    echo "agentctl receipt failed (exit $rc); tick not run" >&2
+                    exit "$rc"
+                    ;;
+            esac
+            ;;
+        0|65|76)
+            # Delivered, cancelled, or failed: nothing live waits.
             rm -f "$record"
             ;;
         *)
@@ -89,5 +101,13 @@ printf '%s\n' "$id" > "$record.$$" && mv "$record.$$" "$record"
     --message-id "$id" --ttl 3600 \
     --supersede-key "tick-hub:$(basename "$H"):$AGENT"
 rc=$?
-[ "$rc" -eq 75 ] && exit 0      # queued; a drain delivers it
+case "$rc" in
+    0|75)
+        # Queued. Drain in this run, so an idle recipient is not left
+        # waiting for the next timer; the record stands either way, and
+        # the next receipt says where it ended.
+        "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
+        exit 0
+        ;;
+esac
 exit "$rc"

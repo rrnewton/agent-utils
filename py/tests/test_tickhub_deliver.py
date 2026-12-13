@@ -24,7 +24,14 @@ _TEMPLATE = (
 _AGENTCTL = """#!/bin/sh
 printf 'agentctl %s\\n' "$*" >> "$FAKE_LOG"
 case "$1" in
-  receipt) exit "${FAKE_RECEIPT:-1}" ;;
+  receipt)
+    if [ -n "${FAKE_RECEIPT_ERROR:-}" ]; then
+      echo "agentctl: no such agent" >&2; exit 1
+    fi
+    if [ "${FAKE_RECEIPT:-1}" = 1 ]; then
+      printf '{"state": "unknown"}\n'
+    fi
+    exit "${FAKE_RECEIPT:-1}" ;;
   drain) exit 0 ;;
   send)
     while [ "$#" -gt 0 ]; do
@@ -43,9 +50,9 @@ cat "$FAKE_TICK_OUTPUT"
 """
 
 _TICK = """\
-HEALTH: gate fresh 1m old
-HEALTH: build stale 2h old
-HEALTH: probe missing no file matched
+HEALTH: gate ok age_secs=60 threshold_secs=3600 detail=""
+HEALTH: build stale age_secs=7200 threshold_secs=3600 detail=""
+HEALTH: probe missing age_secs=NA threshold_secs=3600 detail=""
 NOTE: ops-state: ok (fresh)
 [tick-hub: sweep · every 30m]
 NOTE: sweep: nothing else
@@ -54,6 +61,7 @@ ACTION: then report
 [tick-hub: quiet · every tick]
 NOTE: quiet: nothing due
 SUPPRESSED: quiet: held by a flag
+CLEAN: quiet ran and found nothing to report
 [tick-hub: gate · every tick]
 ERROR: gate: probe failed
 NO_RESULT: gate: no verdict
@@ -77,7 +85,7 @@ class Harness:
         self.output = root / "tick-output.txt"
         self.output.write_text(_TICK)
 
-    def run(self, *args: str, receipt: int | None = None) -> subprocess.CompletedProcess[str]:
+    def run(self, *args: str, receipt: int | None = None, receipt_error: bool = False) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
             "FAKE_LOG": str(self.log),
@@ -86,6 +94,8 @@ class Harness:
         }
         if receipt is not None:
             env["FAKE_RECEIPT"] = str(receipt)
+        if receipt_error:
+            env["FAKE_RECEIPT_ERROR"] = "1"
         return subprocess.run(
             [str(self.root / "bin/tick-deliver"), *args],
             env=env,
@@ -117,7 +127,7 @@ def test_only_actionable_lines_are_delivered_under_their_headers(harness: Harnes
         "SKIPPED: gate: a prerequisite is absent",
     ):
         assert line in sent
-    for absent in ("fresh", "NOTE:", "SUPPRESSED:", "quiet"):
+    for absent in ("gate ok", "NOTE:", "SUPPRESSED:", "CLEAN:", "quiet"):
         assert absent not in sent
     assert sent.count("[tick-hub: sweep") == 1
     assert sent.count("[tick-hub: gate") == 1
@@ -162,7 +172,7 @@ def test_an_error_alone_delivers_and_a_quiet_tick_sends_nothing(harness: Harness
     assert "ERROR: gate: probe failed" in harness.sent.read_text()
 
     quiet = Harness(harness.root.parent / "quiet-harness")
-    quiet.output.write_text("HEALTH: gate fresh 1m old\nNOTE: nothing due\n")
+    quiet.output.write_text("HEALTH: gate ok age_secs=60 threshold_secs=3600 detail=\"\"\nNOTE: nothing due\n")
     assert quiet.run().returncode == 0
     assert "agentctl send" not in quiet.calls()
     assert not (quiet.root / ".tick-hub/last-message-id").exists()
@@ -177,3 +187,23 @@ def test_each_manager_gets_its_own_config_state_and_recipient(harness: Harness) 
     assert "agentctl send manager" in calls
     assert "--supersede-key tick-hub:harness:manager" in calls
     assert (harness.root / ".tick-manager/last-message-id").exists()
+
+
+def test_a_receipt_error_is_not_an_unknown_receipt(harness: Harness) -> None:
+    state = harness.root / ".tick-hub"
+    state.mkdir()
+    (state / "last-message-id").write_text("tick-hub-old\n")
+    # Unknown and a refused receipt both exit 1; only the unknown JSON
+    # proves nothing live waits. An error must spend no cadence.
+    result = harness.run(receipt_error=True)
+    assert result.returncode != 0
+    assert "tick-hub tick" not in harness.calls()
+    assert (state / "last-message-id").read_text() == "tick-hub-old\n"
+
+
+def test_a_queued_tick_is_drained_in_the_same_run(harness: Harness) -> None:
+    result = harness.run()
+    assert result.returncode == 0, result.stderr
+    calls = harness.calls().splitlines()
+    send = next(i for i, line in enumerate(calls) if line.startswith("agentctl send"))
+    assert any(line.startswith("agentctl drain") for line in calls[send + 1 :]), calls

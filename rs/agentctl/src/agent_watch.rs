@@ -2922,28 +2922,31 @@ fn pending_finish_same_turn(notice: &PendingNotice, turn_end: Option<f64>) -> bo
     }
 }
 
-/// The configured marker a verdict opens with (#3014), never free text
-/// after it: `DONE: BLOCKED: none` is a `DONE:` verdict. A headless
-/// finish names its turn first (`turn 3: BLOCKED: ...`), so that exact
-/// prefix is read through when no marker opens the line itself. The
-/// longest matching marker wins, so a custom set is judged by the marker
-/// that actually matched.
-fn verdict_marker<'a>(detail: &str, options: &'a WatchAgentsOptions) -> Option<&'a str> {
-    let matching = |text: &str| {
-        options
-            .markers
-            .iter()
-            .map(String::as_str)
-            .filter(|marker| !marker.is_empty() && text.starts_with(marker))
-            .max_by_key(|marker| marker.len())
-    };
-    matching(detail).or_else(|| {
-        let rest = detail.strip_prefix("turn ")?;
-        let (turn, rest) = rest.split_once(": ")?;
-        (!turn.is_empty() && turn.bytes().all(|byte| byte.is_ascii_digit()))
-            .then(|| matching(rest))
-            .flatten()
-    })
+/// The verdict itself in a finish detail (#3014). A headless finish
+/// names its turn first (`turn 3: BLOCKED: ...`), so that exact prefix
+/// is read through when no configured marker opens the line itself.
+fn verdict_text<'a>(detail: &'a str, options: &WatchAgentsOptions) -> &'a str {
+    if options
+        .markers
+        .iter()
+        .any(|marker| !marker.is_empty() && detail.starts_with(marker.as_str()))
+    {
+        return detail;
+    }
+    detail
+        .strip_prefix("turn ")
+        .and_then(|rest| rest.split_once(": "))
+        .filter(|(turn, _)| !turn.is_empty() && turn.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(detail, |(_, rest)| rest)
+}
+
+/// Whether a verdict is `BLOCKED:` by its marker (#3014), never by free
+/// text after another marker: `DONE: BLOCKED: none` is a `DONE:` verdict.
+/// The exact marker must be in the configured set, and a longer marker
+/// that also opens the verdict does not take it out of the set.
+fn blocked_verdict(detail: &str, options: &WatchAgentsOptions) -> bool {
+    options.markers.iter().any(|marker| marker == "BLOCKED:")
+        && verdict_text(detail, options).starts_with("BLOCKED:")
 }
 
 /// Whether a notice is urgent (#3014): a blocked agent, a `BLOCKED:`
@@ -2955,8 +2958,7 @@ fn notice_urgent(notice: &PendingNotice, options: &WatchAgentsOptions) -> bool {
     notice.kind.is_blocked()
         || notice.kind == EpisodeKind::Dead
         || notice.idle_level.is_some_and(|level| level >= 3)
-        || (notice.kind == EpisodeKind::ChildDone
-            && verdict_marker(&notice.detail, options) == Some("BLOCKED:"))
+        || (notice.kind == EpisodeKind::ChildDone && blocked_verdict(&notice.detail, options))
 }
 
 /// Whether an urgent notice may bypass the interval now. A blocked agent
@@ -3051,13 +3053,18 @@ fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
         let finish = notice.kind == EpisodeKind::ChildDone;
         // Merge only a proved same turn: an end materially after an
         // end-less notice, or a notice with no end after a known one, is
-        // not credited with the older turn's level.
+        // not credited with the older turn's level. Nor is an ambiguous
+        // notice below that level: same-turn levels only rise, so one
+        // that fired below it is a turn the watcher never saw working,
+        // and crediting it would silence its own warnings.
         let old =
             remembered_turn_notice(memory).filter(|old| match (old.turn_end_at, turn_end_at) {
                 (Some(left), Some(right)) => left == right,
-                (None, Some(end)) => end <= old.notified_at + CLOCK_SLACK_SECONDS,
+                (None, Some(end)) => {
+                    end <= old.notified_at + CLOCK_SLACK_SECONDS && level >= old.notified_level
+                }
                 (Some(_), None) => false,
-                (None, None) => true,
+                (None, None) => level >= old.notified_level,
             });
         memory.turn_notice = Some(match old {
             Some(old) => TurnNotice {
@@ -3116,7 +3123,7 @@ fn waiting_holders(options: &WatchAgentsOptions, agent: &str, verdict: &str) -> 
     let Some(path) = options.landing_queue.as_deref() else {
         return Vec::new();
     };
-    if verdict.starts_with("BLOCKED") {
+    if verdict_text(verdict, options).starts_with("BLOCKED") {
         return Vec::new();
     }
     match crate::landing_queue::waiting_on(path, agent) {
@@ -3797,12 +3804,19 @@ fn update_episode(
         .idle_escalation()
         .then(|| crate::idle::due_level(age, window))
         .flatten();
+    // The first finish reading of a turn already told as idle (#3014).
+    // A routine verdict still waits for the next level, and carries its
+    // landing holders then; a `BLOCKED:` verdict is urgent information
+    // the idle line never carried, so it owes a notice at this level
+    // instead of waiting hours for the next one.
+    let first_finish =
+        kind == EpisodeKind::ChildDone && turn_notice.as_ref().is_some_and(|notice| !notice.finish);
     let notice_due = !pending_finish
-        && if kind.idle_escalation() {
+        && (if kind.idle_escalation() {
             idle_level.is_some_and(|level| notified_level.is_none_or(|old| level > old))
         } else {
             due && !notified
-        };
+        } || (first_finish && idle_level.is_some() && blocked_verdict(&detail, options)));
     // A check-only pass reports what is due without consuming the episode's one
     // report: nothing is queued and `notified` is left alone. The episode owes at most one
     // notice at a time, whatever its clock has done since that notice was made: `notified` is
@@ -3814,8 +3828,10 @@ fn update_episode(
             kind,
             since,
             // Landing holders ride the finish's first notice, at whatever
-            // level it was first seen; an escalation does not name them again.
-            next: if turn.is_some() && !notified {
+            // level it was first seen, a finish first read after its turn
+            // was told as idle included; a later escalation of a finish
+            // already told does not name them again.
+            next: if turn.is_some() && (!notified || first_finish) {
                 waiting_holders(options, &observation.name, &detail)
             } else {
                 Vec::new()
@@ -3982,13 +3998,18 @@ fn flush_notices(
     (first, sent)
 }
 
-/// The rate limit for `recipient` (`None`, the coordinator) still holds at `now`.
+/// The rate limit for `recipient` (`None`, the coordinator) still holds
+/// at `now`. Zero never holds, even when the clock moved back past the
+/// last digest: it means one digest per pass.
 fn rate_limited(
     state: &WatchState,
     recipient: Option<&str>,
     now: f64,
     options: &WatchAgentsOptions,
 ) -> bool {
+    if options.min_notice_interval.is_zero() {
+        return false;
+    }
     let last = match recipient {
         None => state.last_notice_at,
         Some(recipient) => state.last_notice_by.get(recipient).copied(),
@@ -4478,13 +4499,14 @@ fn status_recipient(
         .agents
         .get(agent)
         .and_then(|memory| memory.route.clone());
-    manager
+    let recipient = manager
         .as_deref()
         .into_iter()
         .chain([coordinator])
         .chain(options.notice_fallback.iter().map(String::as_str))
         .find(|candidate| *candidate != agent && !jammed.contains(*candidate))
-        .map(|recipient| (recipient != options.coordinator).then(|| recipient.to_owned()))
+        .map(|recipient| (recipient != options.coordinator).then(|| recipient.to_owned()));
+    recipient
 }
 
 /// The unbatched episode notice a status request rides beside, if any.

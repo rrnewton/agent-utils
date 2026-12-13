@@ -1219,7 +1219,8 @@ routine digests keep `--min-notice-interval` (default 600 seconds), and a
 blocked agent, a `BLOCKED:` verdict by its exact configured marker, a dead
 agent, or a red alert bypasses it with the pending routine lines. One turn
 notices once per escalation level between a finish and idle without a
-verdict; a model-provider error stays distinct. Safety side notices and
+verdict, except a `BLOCKED:` verdict first read after idle was told,
+which bypasses at once; a model-provider error stays distinct. Safety side notices and
 owner alarms stay direct. State additions are optional fields, with no new
 episode kind, so the previous build reads them. As a recipient, a headless
 coordinator gets the digest at watcher rank (above); interactive, unknown
