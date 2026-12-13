@@ -3,8 +3,8 @@
 Design for #3008 job-farm-prototype, 2026-12-13, recording two owner
 decisions. The hand-rolled farm may exist **only behind the exact farmd
 trait and CLI that HTCondor would answer**, as a dumb reference scheduler;
-and **untrusted workers never write the CAS** — one presigned quarantine
-upload or a coordinator stream, trusted direct CAS only. This slice lands
+and **untrusted workers never write the CAS** — one upload capability per
+attempt, under a single-upload quota, trusted direct CAS only. This slice lands
 the trait with the reference backend behind it (`rs/farmd/src/scheduler.rs`,
 the CLI rerouted through it, same commands, flags, records, and refusals; a client command now reads its token once rather than per request), the pure
 upload contract (`rs/farmd/src/quarantine.rs`), and this note, beside the
@@ -103,69 +103,118 @@ slice is judged by running the reference acceptance suite against it
 unchanged — same CLI, same records, same refusals — plus the spike's open
 gates; a backend that needs its own friendlier tests has failed the trait.
 
-## Uploads: trusted direct CAS, everyone else quarantined
+## Uploads: trusted direct CAS, everyone else one quarantined upload
 
 Trust comes from the credential and enrollment record, never a payload.
-Before any grant, the worker declares one output's exact whole-content
-SHA-256 and size (`UploadIntent`, bound to job, fenced generation, worker,
-declared path); the declaration and its ceiling are checked first, so a
-grant binds exact content rather than a ceiling to explore.
 
 - **Trusted, direct CAS.** Scoped grants per job, generation, and declared
   output — chunk keys derived from the declared manifest — never a standing
   bucket credential, and every chunk hash-checked on write. Dedup is a
   trusted-worker privilege.
-- **Untrusted, one presigned quarantine upload.** Short-lived (an hour at
-  most, shorter when size allows), one PUT, one coordinator-chosen key
+- **Untrusted, one capability for one upload.** Before anything is minted
+  the worker declares the attempt's *complete* produced-output set, large
+  and inline (`OneUploadIntent`: job, fenced generation, worker, every file's path,
+  exact SHA-256, size, and execute bit, plus the exact bundle carrying
+  them). The coordinator checks the declarations and their per-file
+  ceilings, then `UploadLedger::issue` — the capability's only constructor,
+  so issuing and spending the attempt are one act — grants at most one
+  capability per (job, generation). The bundle then travels by one
+  presigned PUT to one coordinator-chosen quarantine key
   `quarantine/<job>/<generation>/<random upload id>` — never the content
-  hash (a dedup existence oracle and squatting target) and never the path —
-  no read, list, or delete. Where the store supports signing content length
-  or checksum and a create-only condition, the minting slice signs them;
-  the contract does not depend on them.
-- **Untrusted, coordinator stream.** The coordinator reads, caps at the
-  declared size, and hashes as it goes. The fallback when there is no
-  object store, the output is too slow for a grant, or it exceeds a single
-  PUT; inline outputs always take this route, whoever ran them.
+  hash (a dedup existence oracle and squatting target), never a path, no
+  read, list, delete, second key, or multipart initiation — or streams
+  through the coordinator, which caps and hashes as it reads. Inline
+  outputs ride the same bundle, each still capped at `BLOB_CAP` even with
+  no ceiling declared: a per-file inline stream beside it would be a
+  replayable route around the quota. Logs are not outputs and keep their
+  own fenced, capped route. An untrusted output has no per-file route at
+  all, which is what stops repeated grants from adding up to no quota.
+
+**The single-upload quota** (`UploadQuota`) is explicit coordinator policy
+with no default to inherit: most files, and most bytes bounding the bundle
+as received *and* the extracted files in total, each — framing cannot
+smuggle bytes past a files-only cap, compression cannot expand past a
+bundle-only one, and policy sizes the cap with framing included. Per-file
+declaration ceilings apply underneath, and a file with none declared is
+still bounded by the quota. Whether a required output may be missing from
+the declared set is the result manifest's judgement; the capability only
+promises the set cannot grow afterwards.
+
+**Expiry** is a deadline for the completed arrival, not for verification:
+at most an hour for a presigned URL (shorter when size allows; a bundle too
+slow for it streams), the attempt lease's deadline for the authenticated
+stream. The coordinator records when the PUT or stream completed, so an
+on-time bundle verified late still counts and a late one — at or after
+expiry — is refused however promptly it is checked.
+
+**Replay** is refused at both points it can be attempted. "One upload" is
+not a URL property: most presigned URLs can be presented again until
+expiry. The ledger is keyed by (job, generation) alone, so a fresh upload
+id, a route switch, or another identity reopens nothing, and an issued
+capability spends the attempt even if it expires or is rejected — the
+remedy is a new attempt generation, not a remint a worker can ask for
+until one succeeds. `QuarantineUpload` then accepts exactly one arrival:
+`issued`, then `verified` or terminally `rejected`, then `promoted` once.
+A refused *declaration* spends nothing, because no capability existed to
+replay.
+
+**Quarantine promotion** is the coordinator's, from bytes it observed: it
+hashes and counts the bundle, unpacks it, and compares every entry —
+extra, repeated, altered, or mode-changed files reject the whole upload,
+as do a stale generation and a bundle that is not the declared one. Only a
+verified upload constructs a `Promotion`, carrying the bundle hash
+promotion re-checks as it chunks large files into the CAS and copies
+inline ones to coordinator blobs, records the artifacts, and deletes the
+quarantine object.
+
+The seams the CAS slice must not weaken, because the pure contract cannot
+enforce them itself: presigning only where the store enforces the signed
+exact content length, a create-only condition, and a single PUT, and can
+attest when it completed — post-hoc rejection is not a quota, since the bytes have already landed, so a store
+that cannot enforce those gets the coordinator stream; the ledger entry
+persisted under the coordinator's lock before the capability is revealed
+and kept as a tombstone until the job's retention ends, so a crash or a
+concurrent request cannot mint a second; unpacking that caps extracted
+bytes per file and in total as it reads, reports every entry, and refuses
+non-regular entries and traversal. Persisted grants are the coordinator's
+own record, revalidated against the manifest on restore; plans and
+capabilities are not serialisable, so a worker-supplied one cannot be
+deserialised into existence.
 
 Why not direct CAS with hash-checked writes for everyone? Content
 addressing then stops wrong bytes under a hash, but the writer still learns
 what the store already has, can fill it with valid chunks no job declared,
 and must hold a store credential on a box we do not trust. Quarantine costs
-untrusted dedup and a coordinator copy on promotion; that is the boundary's
-price, not a bug to optimise around with a HEAD endpoint.
-
-"One upload" is a state machine, not a URL property: most presigned URLs
-can be presented again until expiry. `QuarantineUpload` is `issued`, then
-exactly one arrival — hashed and counted by the coordinator, checked
-against the current fenced generation and the declared hash and size — is
-`verified` or terminally `rejected`, and a verified upload is `promoted`
-once, the coordinator chunking or copying it into the CAS and deleting the
-quarantine object. A replay, even of identical bytes, refuses; a new grant
-is a coordinator decision under fencing, not a worker retry. Plans are
-constructed only by `plan_upload` and are not serialisable, so an untrusted
-direct-CAS plan cannot be built or deserialised, only refused; a persisted
-grant rebuilds through the same function against its issue time.
+untrusted dedup, a coordinator copy on promotion, bundling outputs that a
+trusted worker would chunk in place, and a whole attempt when an upload
+fails late; that is the boundary's price, not a bug to optimise around with
+a HEAD endpoint or a friendly remint.
 
 What quarantine does not prove: that an untrusted worker computed the bytes
-honestly, ran the profile, or is one machine rather than a Sybil farm. It
-proves the bytes received are the bytes claimed, bounded and fenced. Result
-trust remains the manifest note's separate problem (signed results, a real
-majority rule, one vote per enrolled host), and its trusted-worker quorum
-function must still not be reused for untrusted capacity. Downloads are
-likewise not settled here: an untrusted worker fetching inputs needs
-scoped, per-job read grants with no listing, in the CAS slice.
+honestly, ran the profile, or is one machine rather than a Sybil farm. The
+quota bounds one attempt, not a worker or a farm — how many attempts an
+untrusted identity may burn is admission policy, and result trust remains
+the manifest note's separate problem (signed results, a real majority
+rule, one vote per enrolled host), whose trusted-worker quorum function
+must still not be reused for untrusted capacity. Downloads are likewise
+not settled here: an untrusted worker fetching inputs needs scoped,
+per-job read grants with no listing, in the CAS slice.
 
 ## Slices
 
 1. This contract: trait, reference behind it, quarantine types and tests.
 2. Chunked CAS for trusted workers (scoped grants, artifact manifests,
    mark-sweep GC), `collect` streaming, per-job input read grants.
-3. Quarantine wiring: presigned minting against the chosen store (single
-   PUT limits and create-only support measured, not assumed), coordinator
-   stream, promotion, sweep of expired and rejected objects, persisted
-   grants. Acceptance: replayed URL refused, wrong bytes rejected and never
-   in the CAS, stale generation refused, no untrusted credential can list
-   or read the store.
+3. Quarantine wiring: the bundle format and its unpacking caps, presigned
+   minting against the chosen store (exact-length, create-only, and
+   single-PUT enforcement measured, not assumed, or stream-only),
+   coordinator stream, promotion, sweep of expired and rejected objects,
+   the persisted ledger and grants, and the quota policy that sizes
+   `UploadQuota` per class or job. Acceptance: replayed URL and remint
+   refused across a coordinator restart, an over-quota or over-length PUT
+   stopped by the store rather than rejected after landing, a late arrival
+   refused, wrong or extra bytes rejected and never in the CAS, stale
+   generation refused, no untrusted credential can list or read the store.
 4. HTCondor backend behind the trait, judged by the unchanged acceptance
    suite plus the spike gates (intended-network CCB, wrapper
    suspend/cancel, plugin credential isolation, enrollment and revocation,
@@ -173,8 +222,10 @@ scoped, per-job read grants with no listing, in the CAS slice.
 
 ## Decisions needing the owner
 
-1. Which store presigns (and therefore single-PUT ceiling, create-only and
-   checksum signing), or coordinator-stream only until a store exists?
+1. Which store presigns (and therefore single-PUT ceiling, and whether it
+   enforces exact length and create-only at all), or coordinator-stream
+   only until a store exists? And the quota numbers: what files and bytes
+   one untrusted attempt may upload, per class or per job?
 2. Backend selection surface when HTCondor lands: a config file naming the
    backend, proposed, over a per-command flag a script could disagree on.
 3. Untrusted result trust (quorum, Sybil, public-work-only) before any

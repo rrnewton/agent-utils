@@ -27,7 +27,7 @@ pub mod executor;
 pub mod governor;
 /// Canonical hash-addressed job, profile, and result manifests.
 pub mod manifest;
-/// Untrusted uploads: one presigned quarantine object or a coordinator stream.
+/// Untrusted uploads: one quota-bounded capability per attempt, quarantined.
 pub mod quarantine;
 /// The client scheduler trait and the dumb reference backend behind it.
 pub mod scheduler;

@@ -8,8 +8,8 @@ design studied separately (coordinator mints scoped grants, manifest hash
 plus sizes in the record, mark-sweep GC), with the owner-decided boundary
 in [2026-12-13-farmd-scheduler-trait-quarantine.md](2026-12-13-farmd-scheduler-trait-quarantine.md):
 trusted workers and collectors move chunks directly, untrusted workers
-get one presigned quarantine upload or a coordinator stream and never
-write the CAS. This note says how identity meets that store, and does
+get one quota-bounded upload capability per attempt into quarantine
+(presigned or coordinator-streamed) and never write the CAS. This note says how identity meets that store, and does
 not restate it. Scheduling likewise sits behind that note's one trait —
 the hand-rolled farm only as the dumb reference backend, HTCondor
 answering the same CLI — so manifests, cache, and quorum are shared
