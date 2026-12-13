@@ -5,6 +5,29 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.18] - 2026-12-13
+
+### Fixed
+
+- `queue retire` lists in the queue order a drain takes and never
+  calls incomplete or unreadable evidence settled (#3032
+  queue-retire-state-failures). Untimed items come first and the exact
+  fractional `queued_at` orders the rest by file name and lane, one
+  row for an identifier in both lanes, so two prompts queued in one
+  second no longer list backwards. A lane or root that is a link, not
+  a directory or unlistable is an error by name instead of a shorter
+  listing, and a pipe, link, directory or corrupt item lists untimed
+  through the checked reader, so an unrelated pipe can no longer hang
+  the cleanup tool. One strict inspection of an identifier's own
+  artifacts stands behind a dry run and a whole-run preflight:
+  inflight dry-runs inflight, a sole corrupt artifact and a damaged
+  pending copy error dry and real, and a target the inspection
+  refuses changes nothing rather than being found after a good item
+  moved, while a failure after preflight names what already
+  completed.
+  Empty `--all-pending` is an empty answer. `pending_entries` returns
+  a `Result`.
+
 ## [0.3.17] - 2026-12-13
 
 ### Fixed

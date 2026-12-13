@@ -20887,7 +20887,7 @@ its drain would also type, so it was not queued",
     ) -> Result<Vec<crate::queue_retire::PendingEntry>> {
         let record = self.load(agent_name)?;
         let queue = self.queue(&record.name)?;
-        Ok(crate::queue_retire::pending_entries(&queue))
+        crate::queue_retire::pending_entries(&queue).map_err(fail)
     }
 
     /// One registered agent's failed queue entries (`agentctl failed list`).
