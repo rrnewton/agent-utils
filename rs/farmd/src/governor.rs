@@ -941,17 +941,24 @@ pub fn base(cfg_milli: u64, cfg_memory: u64, from: &Path) -> (u64, u64, Vec<Stri
     (milli, memory, notes)
 }
 
-/// Controllers a governed scope must carry. `cpuset` included: a job
-/// without its set sees the host width under its quota (see `cpuset`),
-/// so a delegation without it refuses by name like any other missing
-/// controller, never a silently wider job.
-const CONTROLLERS: [&str; 4] = ["cpuset", "cpu", "memory", "pids"];
-fn enable_controllers(dir: &Path) -> Result<(), String> {
-    for c in CONTROLLERS {
+/// Controllers a governed scope must carry. `cpuset` only where a
+/// profile opted in (see `cpuset`): then a delegation without it
+/// refuses by name like any other missing controller, never a
+/// silently unpinned job — and where nobody asked, the default
+/// quota needs no cpuset controller at all.
+fn controllers(cpuset: bool) -> &'static [&'static str] {
+    if cpuset {
+        &["cpuset", "cpu", "memory", "pids"]
+    } else {
+        &["cpu", "memory", "pids"]
+    }
+}
+fn enable_controllers(dir: &Path, cpuset: bool) -> Result<(), String> {
+    for c in controllers(cpuset) {
         cg_write(&dir.join("cgroup.subtree_control"), &format!("+{c}"))?;
     }
     let got = cg_read(&dir.join("cgroup.subtree_control"));
-    if CONTROLLERS
+    if controllers(cpuset)
         .iter()
         .all(|c| got.split_whitespace().any(|x| x == *c))
     {
@@ -997,6 +1004,9 @@ pub struct Runtime {
     /// `memory.max` write, so a shed and an admission cannot interleave
     /// into a cap below a declaration.
     declared: Mutex<BTreeMap<(String, u64), (u64, u64)>>,
+    /// Some profile opted into a cpuset, so the scope carries the
+    /// controller; jobs that did not still write no set.
+    cpuset: bool,
     _lock: std::fs::File,
 }
 
@@ -1304,16 +1314,21 @@ impl Drop for JobCgroup {
 
 impl Runtime {
     /// Create and cap a job cgroup before spawn, from its declaration
-    /// and the CPU set admission allocated it.
+    /// and the CPU set admission allocated where the profile opted
+    /// in (`None`, the default, writes no set: quota only here, the
+    /// thread caps at spawn).
     pub fn create_job(
         self: &Arc<Self>,
         job_id: &str,
         generation: u64,
         res: &Resources,
-        cpus: &[u32],
+        cpus: Option<&[u32]>,
     ) -> Result<JobCgroup, String> {
-        if cpus.is_empty() {
+        if cpus.is_some_and(<[u32]>::is_empty) {
             return Err("cpuset-unavailable: governed job allocated no CPUs".into());
+        }
+        if cpus.is_some() && !self.cpuset {
+            return Err("cpuset-unavailable: scope started without the cpuset controller".into());
         }
         let root = self.jobs.join(format!("job-{job_id}-g{generation}"));
         let leaf = root.join("supervisor");
@@ -1321,24 +1336,28 @@ impl Runtime {
         std::fs::create_dir(&root)
             .map_err(|e| format!("governor-cgroup: {}: {e}", root.display()))?;
         let setup = (|| -> Result<(), String> {
-            enable_controllers(&root)?;
+            enable_controllers(&root, self.cpuset)?;
             std::fs::create_dir(&leaf).map_err(|e| e.to_string())?;
             std::fs::create_dir(&storage).map_err(|e| e.to_string())?;
             cg_write_readback(&root.join("cpu.max"), &cpu_max(res.millicores()))?;
-            // The visible width beside the quota, on the root so the
-            // payload, nested delegated runs, and the storage daemon
-            // share it as they share every other declared cap.
-            // Effective readback, parsed rather than string-compared
-            // (the kernel renders ranges): a set an ancestor has
-            // since narrowed away must refuse, not run trimmed.
-            cg_write(&root.join("cpuset.cpus"), &cpuset::render(cpus))?;
-            let effective = cpuset::parse(&cg_read(&root.join("cpuset.cpus.effective")));
-            if effective.as_deref() != Some(cpus) {
-                return Err(format!(
-                    "governor-cgroup: cpuset.cpus.effective {:?}, allocated {}",
-                    cg_read(&root.join("cpuset.cpus.effective")),
-                    cpuset::render(cpus)
-                ));
+            // The opt-in visible width beside the quota, on the
+            // root so the payload, nested delegated runs, and the
+            // storage daemon share it as they share every other
+            // declared cap. Effective readback, parsed rather than
+            // string-compared (the kernel renders ranges): a set an
+            // ancestor has since narrowed away must refuse, not run
+            // trimmed. No set writes nothing, even where a pinned
+            // neighbour made the controller available.
+            if let Some(cpus) = cpus {
+                cg_write(&root.join("cpuset.cpus"), &cpuset::render(cpus))?;
+                let effective = cpuset::parse(&cg_read(&root.join("cpuset.cpus.effective")));
+                if effective.as_deref() != Some(cpus) {
+                    return Err(format!(
+                        "governor-cgroup: cpuset.cpus.effective {:?}, allocated {}",
+                        cg_read(&root.join("cpuset.cpus.effective")),
+                        cpuset::render(cpus)
+                    ));
+                }
             }
             cg_write(
                 &root.join("memory.max"),
@@ -1465,6 +1484,7 @@ pub fn start(
     state_dir: &Path,
     cfg_milli: u64,
     cfg_memory: u64,
+    cpuset: bool,
 ) -> Result<Arc<Runtime>, String> {
     let promised = std::env::var("FARMD_GOVERNOR_SCOPE")
         .map_err(|_| "governor-scope-unavailable: worker not in a delegated scope (start it via farmd worker)".to_string())?;
@@ -1485,13 +1505,14 @@ pub fn start(
             scope.display()
         ));
     }
-    let controllers = cg_read(&scope.join("cgroup.controllers"));
-    if !CONTROLLERS
+    let carried = cg_read(&scope.join("cgroup.controllers"));
+    if !controllers(cpuset)
         .iter()
-        .all(|c| controllers.split_whitespace().any(|x| x == *c))
+        .all(|c| carried.split_whitespace().any(|x| x == *c))
     {
         return Err(format!(
-            "governor-scope-unavailable: controllers {controllers:?}"
+            "governor-scope-unavailable: controllers {carried:?}, want {:?}",
+            controllers(cpuset)
         ));
     }
     if cfg_milli == 0 || cfg_memory == 0 {
@@ -1536,8 +1557,8 @@ pub fn start(
     for pid in cg_read(&scope.join("cgroup.procs")).lines() {
         let _ = cg_write(&supervisor.join("cgroup.procs"), pid);
     }
-    enable_controllers(&scope)?;
-    enable_controllers(&jobs)?;
+    enable_controllers(&scope, cpuset)?;
+    enable_controllers(&jobs, cpuset)?;
     let (base_milli, base_memory, _) =
         base(cfg_milli, cfg_memory, scope.parent().unwrap_or(&scope));
     if base_milli * r.cpu_ceiling / 100 < 10
@@ -1580,6 +1601,7 @@ pub fn start(
         state_dir: state_dir.to_path_buf(),
         registered: Mutex::new(vec![]),
         declared: Mutex::new(BTreeMap::new()),
+        cpuset,
         _lock: lock,
     });
     rt.apply_caps(rt.r.cpu_floor, rt.r.memory_floor)?;
@@ -1829,7 +1851,12 @@ pub fn ensure_scope(state_dir: &Path, args: &[String]) -> Result<(), String> {
 }
 
 /// Doctor lines without creating a scope.
-pub fn doctor_lines(r: &Resolved, cfg_milli: u64, cfg_memory: u64) -> (Vec<String>, bool) {
+pub fn doctor_lines(
+    r: &Resolved,
+    cfg_milli: u64,
+    cfg_memory: u64,
+    cpuset: bool,
+) -> (Vec<String>, bool) {
     let own = own_cgroup().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup"));
     let (milli, memory, notes) = base(cfg_milli, cfg_memory, &own);
     let help = run_capped(
@@ -1838,7 +1865,7 @@ pub fn doctor_lines(r: &Resolved, cfg_milli: u64, cfg_memory: u64) -> (Vec<Strin
     )
     .unwrap_or_default();
     let scope_ok = help.contains("--slice-inherit");
-    let controllers = cg_read(&own.join("cgroup.controllers"));
+    let carried = cg_read(&own.join("cgroup.controllers"));
     let quota_ok = r.disk_quota == "none" || disk_tools().is_ok();
     let o = probe(r);
     (vec![
@@ -1846,11 +1873,11 @@ pub fn doctor_lines(r: &Resolved, cfg_milli: u64, cfg_memory: u64) -> (Vec<Strin
             r.profile, r.cpu_floor, r.cpu_ceiling, r.memory_floor, r.memory_ceiling,
             r.idle_after_secs, r.ramp_step, r.ramp_interval_secs, r.poll_ms, r.external_block, r.reserve_percent),
         format!("  base {milli} millicores {memory} bytes (configured {cfg_milli}/{cfg_memory}); {}", notes.join("; ")),
-        format!("  scope: systemd-run slice-inherit={scope_ok} controllers={controllers:?}"),
+        format!("  scope: systemd-run slice-inherit={scope_ok} controllers={carried:?} cpuset={}", if cpuset { "opted in" } else { "off (quota+thread-cap env; nproc may report the host)" }),
         format!("  probe {}: {} idle_secs={:?} {}", r.probe.kind, o.state, o.idle_secs, o.reason),
         format!("  disk_quota {} (tools ok={quota_ok}); host profiles only, setup/checkout outside caps", r.disk_quota),
     ], scope_ok && quota_ok
-        && CONTROLLERS.iter().all(|c| controllers.split_whitespace().any(|x| x == *c)))
+        && controllers(cpuset).iter().all(|c| carried.split_whitespace().any(|x| x == *c)))
 }
 
 fn disk_tools() -> Result<(String, String, String), String> {

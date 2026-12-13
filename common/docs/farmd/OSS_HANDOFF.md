@@ -54,9 +54,10 @@ no provenance input arrived) in fresh networkless digest-pinned
 containers and produced the byte-identical `.deb`, with zero
 container/volume/mount/process residue across success, failure, and
 cancel, and retention reclaim proven. The same run confirmed container
-disk unenforced and `nproc` at the host width under a 2-CPU quota (the
-width since fixed: a per-job cpuset of `ceil(millicores/1000)` beside
-the quota, real container `nproc` 1 at 500 millicores and 2 at 1500). See
+disk unenforced and `nproc` at the host width under a 2-CPU quota (since
+then: quota plus thread-cap environment at `ceil(millicores/1000)` by
+default — affinity may still show the host — and a per-profile opt-in
+cpuset, real container `nproc` 1 at 500 millicores and 2 at 1500). See
 [the reproducible-build measurement](../../../ai_docs/reports/measurements/2026-12-13-farmd-reproducible-build.md).
 
 ## Missing for OSS

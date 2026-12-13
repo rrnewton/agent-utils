@@ -46,6 +46,13 @@ pub struct Profile {
     /// grant `host`; a job merely declares what it needs.
     #[serde(default = "network_default")]
     pub network: String,
+    /// Pin each job to `ceil(millicores / 1000)` distinct CPUs
+    /// (default false: quota plus thread-cap environment, and
+    /// `nproc` may still report the host — see `cpuset`). Only an
+    /// enforced profile can honour it: a container, or a governed
+    /// host profile.
+    #[serde(default)]
+    pub cpuset: bool,
 }
 
 /// Strict worker configuration; unknown fields refuse.
@@ -96,6 +103,12 @@ impl WorkerConfig {
     pub fn millicores(&self) -> u64 {
         self.cpu_millicores
             .unwrap_or_else(|| self.cpus.saturating_mul(1000))
+    }
+    /// Whether any profile opted into a cpuset — what a governed
+    /// scope must carry the `cpuset` controller for. No profile
+    /// asking means no delegation is refused for lacking it.
+    pub fn cpuset_wanted(&self) -> bool {
+        self.profiles.values().any(|p| p.cpuset)
     }
 }
 
@@ -165,6 +178,19 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
                 p.network, p.executor.kind
             ));
         }
+        // An opt-in nothing can honour refuses the config, never a
+        // silently unpinned job: an ungoverned host profile has no
+        // cgroup to pin, and an oci-runner's limits are unenforced.
+        if p.cpuset
+            && (p.executor.kind == "oci-runner"
+                || (p.executor.kind == "host" && cfg.governor.is_none()))
+        {
+            return Err(format!(
+                "cpuset-unenforceable: profile {name} executor {} {} (cpuset needs a container or a governed host profile)",
+                p.executor.kind,
+                if cfg.governor.is_some() { "governed" } else { "ungoverned" }
+            ));
+        }
     }
     if let Some(g) = &cfg.governor {
         g.resolve()?;
@@ -228,15 +254,15 @@ impl Ctx {
     }
 }
 
-/// One admitted attempt's accounting: its declaration and the CPU
-/// set allocated with it (empty for an ungoverned host profile, whose
-/// limits nothing enforces). Removed only with the accounting, so
-/// unproven custody keeps its CPUs as it keeps its slot.
+/// One admitted attempt's accounting: its declaration and, only
+/// where the profile opted in, the CPU set allocated with it.
+/// Removed only with the accounting, so unproven custody keeps its
+/// CPUs as it keeps its slot.
 #[derive(Clone)]
 struct RunningJob {
     key: (String, u64),
     res: Resources,
-    cpus: Vec<u32>,
+    cpus: Option<Vec<u32>>,
 }
 type Running = Vec<RunningJob>;
 
@@ -329,8 +355,8 @@ fn lease_deadline(lease_ms: u64) -> Duration {
 }
 
 enum Admission {
-    /// The profile and the CPU set allocated with the accounting.
-    Admitted(Profile, Vec<u32>),
+    /// The profile and the opt-in CPU set allocated with the accounting.
+    Admitted(Profile, Option<Vec<u32>>),
     /// This job id is already running here: drop the copy silently. A
     /// report against it could finish the legitimate attempt server-side.
     Duplicate,
@@ -341,7 +367,7 @@ enum Admission {
 /// lock, inserting the accounting only on admission: duplicate job id
 /// (any generation), veto, slots, profile/class, submitter, labels,
 /// CPU/memory/disk against all running work, exclusivity, and the
-/// CPU set an enforced job is pinned to. A refused
+/// CPU set a profile that opted in is pinned to. A refused
 /// or duplicate copy therefore has no accounting to erase, no attempt
 /// directory, and no lease thread.
 fn admit(
@@ -441,25 +467,30 @@ fn admit(
         Some(e) => Admission::Refused(e),
         None => {
             let profile = profile.unwrap().clone();
-            // An enforced job — governed host, or any container —
-            // takes its CPU set here, against the sets running jobs
+            // Default is no set at all: the quota plus the
+            // thread-cap environment at spawn, the scheduler free
+            // to use whichever CPUs are idle. A profile that opted
+            // in takes its set here, against the sets pinned jobs
             // hold and under the same lock, so two admissions cannot
-            // both be handed the last unheld CPUs. An ungoverned host
-            // profile enforces no quota either, and reserving CPUs
-            // nothing pins it to would only mislead the allocator.
-            let cpus = if gov.is_some() || profile.executor.kind != "host" {
+            // both be handed the last unheld CPUs. Config already
+            // refused an opt-in nothing enforces; rechecked here so
+            // no construction path pins by accident or drops a
+            // requested set silently.
+            if profile.cpuset && gov.is_none() && profile.executor.kind == "host" {
+                return Admission::Refused("cpuset-unenforceable: ungoverned host profile".into());
+            }
+            let cpus = if profile.cpuset {
                 let pool = match cpuset::allowed() {
                     Ok(p) => p,
                     Err(e) => return Admission::Refused(e),
                 };
                 let held: Vec<(u64, &[u32])> = running
                     .iter()
-                    .filter(|j| !j.cpus.is_empty())
-                    .map(|j| (j.res.millicores(), &j.cpus[..]))
+                    .filter_map(|j| j.cpus.as_ref().map(|c| (j.res.millicores(), &c[..])))
                     .collect();
-                cpuset::allocate(&pool, &held, r.millicores())
+                Some(cpuset::allocate(&pool, &held, r.millicores()))
             } else {
-                vec![]
+                None
             };
             // The declaration is the aggregate memory floor from this
             // moment — setup and a shed included — or no admission.
@@ -524,6 +555,7 @@ pub fn run(
             &cfg.state_dir,
             cfg.millicores(),
             cfg.memory_bytes,
+            cfg.cpuset_wanted(),
         )?),
         None => None,
     };
@@ -1320,7 +1352,7 @@ fn execute(
     job: &Job,
     grant: Grant,
     profile: &Profile,
-    cpus: &[u32],
+    cpus: &Option<Vec<u32>>,
     unproven: &AtomicBool,
 ) {
     let generation = grant.generation;
@@ -1366,7 +1398,7 @@ fn execute(
     // cgroup guard kills what remains, on every exit path, after
     // artifacts are collected.
     let job_cg = match &ctx.governor {
-        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources, cpus) {
+        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources, cpus.as_deref()) {
             Ok(c) => Some(c),
             Err(e) => return fail_setup(&mut log, e),
         },
@@ -1442,7 +1474,7 @@ fn execute(
             checkout: &checkout,
         },
         &profile.network,
-        cpus,
+        cpus.as_deref(),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -1497,6 +1529,13 @@ fn execute(
                     .arg(&cg.root);
             }
             c.arg("--").args(&argv);
+            // A governed payload gets the thread caps its quota
+            // implies (a container's are in its plan); an
+            // ungoverned host profile enforces no quota either, so
+            // its environment stays the worker's own.
+            if job_cg.is_some() {
+                c.envs(cpuset::thread_env(job.spec.resources.millicores()));
+            }
             c
         }
         None => plan.program,

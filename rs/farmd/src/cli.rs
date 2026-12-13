@@ -53,7 +53,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\n  Prints a 256-bit token once; only its SHA-256 is stored under DIR/tokens/.\n  Save it mode 600:  (umask 077; farmd token mint ... > w1.token)\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token.\n",
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback or unix:/abs/path only: anything else refuses by name. Port 0\n  picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
-        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}, network none|egress|host}}. Containers:\n  the profile network (none by default), no runtime socket, only /work (rw)\n  and /checkout (ro), declared CPU quota+cpuset/memory; farmd never pulls.\n  An optional governor block (see farmd governor --help) makes host profiles\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
+        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}, network none|egress|host, cpuset false}}.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, only /work (rw)\n  and /checkout (ro), declared CPU/memory; farmd never pulls.\n  An optional governor block (see farmd governor --help) makes host profiles\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
         "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and every missing capability by name. Without one, host\n  plus podman/docker on PATH. Docker is unproven live in this tree; an\n  oci-runner's jobs refuse (limits unenforced). Exits nonzero when any\n  report cannot run jobs.\n",
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
         "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
@@ -287,11 +287,11 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "doctor" => {
             let o = parse_opts(rest, &["config"], &[])?;
-            let reports: Vec<(String, executor::Executor, String)> = match o.get("config") {
+            let reports: Vec<(String, executor::Executor, String, bool)> = match o.get("config") {
                 Some(f) => worker::load_config(Path::new(f))?
                     .profiles
                     .into_iter()
-                    .map(|(n, p)| (format!("profile {n}"), p.executor, p.network))
+                    .map(|(n, p)| (format!("profile {n}"), p.executor, p.network, p.cpuset))
                     .collect(),
                 // Host plus the runtimes actually on PATH, as the help
                 // says: probing an absent runtime made a healthy
@@ -308,6 +308,7 @@ fn run(args: &[String]) -> Result<(), String> {
                                 ..Default::default()
                             },
                             "none".into(),
+                            false,
                         )
                     })
                     .collect(),
@@ -316,16 +317,20 @@ fn run(args: &[String]) -> Result<(), String> {
             if let Some(f) = o.get("config") {
                 let cfg = worker::load_config(Path::new(f))?;
                 if let Some(g) = &cfg.governor {
-                    let (lines, ok) =
-                        governor::doctor_lines(&g.resolve()?, cfg.millicores(), cfg.memory_bytes);
+                    let (lines, ok) = governor::doctor_lines(
+                        &g.resolve()?,
+                        cfg.millicores(),
+                        cfg.memory_bytes,
+                        cfg.cpuset_wanted(),
+                    );
                     healthy &= ok;
                     for line in lines {
                         println!("{line}");
                     }
                 }
             }
-            for (label, ex, network) in reports {
-                let (lines, ok) = ex.doctor(&label, &network);
+            for (label, ex, network, cpuset) in reports {
+                let (lines, ok) = ex.doctor(&label, &network, cpuset);
                 healthy &= ok;
                 for line in lines {
                     println!("{line}");

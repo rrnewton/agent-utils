@@ -19,7 +19,7 @@
 
 /// Command-line interface.
 pub mod cli;
-/// Per-job CPU sets beside the CPU quota.
+/// Per-job CPU width: thread caps by default, opt-in CPU sets.
 pub mod cpuset;
 /// Host and per-job container executors.
 pub mod executor;

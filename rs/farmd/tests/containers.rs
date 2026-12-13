@@ -153,6 +153,13 @@ impl Farm {
         }
         // Ambient runtime env is a test's explicit subject or absent.
         clean_env(&mut c);
+        // A proxy environment the worker must never pass to a job:
+        // Podman copies it in by default, networkless included.
+        for k in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+            c.env(k, "http://user:secret@proxy.invalid:8080");
+        }
+        c.env("NO_PROXY", "internal.invalid")
+            .env("no_proxy", "internal.invalid");
         c.spawn().unwrap()
     }
     fn submit(&self, key: &str, profile: &str, timeout: u64) -> String {
@@ -193,12 +200,17 @@ impl Farm {
 fn profile(argv: Vec<String>, executor: Value) -> Value {
     json!({"argv": argv, "classes": ["ci"], "executor": executor})
 }
+fn pinned(mut p: Value) -> Value {
+    p["cpuset"] = json!(true);
+    p
+}
 fn run(cmd: &mut Command) -> std::process::Output {
     clean_env(cmd).output().unwrap()
 }
 
 const GUEST: &str = r#"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <net/if.h>
@@ -229,7 +241,18 @@ int main(int argc, char **argv) {
         char probe[640]; snprintf(probe, sizeof probe, "%s/cpu.max", dir);
         if (access(probe, R_OK)) strcpy(dir, "/sys/fs/cgroup");
         FILE *f = fopen("/work/out.txt", "w");
-        dump(f, dir, "cpu.max"); dump(f, dir, "cpuset.cpus.effective");
+        dump(f, dir, "cpu.max"); dump(f, dir, "cpuset.cpus");
+        dump(f, dir, "cpuset.cpus.effective");
+        fprintf(f, "OMP_NUM_THREADS=%s\nRAYON_NUM_THREADS=%s\n"
+                   "TOKIO_WORKER_THREADS=%s\nCARGO_BUILD_JOBS=%s\nMAKEFLAGS=%s\n",
+            getenv("OMP_NUM_THREADS") ?: "unset", getenv("RAYON_NUM_THREADS") ?: "unset",
+            getenv("TOKIO_WORKER_THREADS") ?: "unset", getenv("CARGO_BUILD_JOBS") ?: "unset",
+            getenv("MAKEFLAGS") ?: "unset");
+        fprintf(f, "proxy=%s\nhosts=%d\n",
+            (getenv("http_proxy") || getenv("HTTP_PROXY") || getenv("https_proxy") ||
+             getenv("HTTPS_PROXY") || getenv("NO_PROXY") || getenv("no_proxy"))
+                ? "set" : "unset",
+            access("/etc/hosts", F_OK) == 0);
         fputs("nproc=", f); fflush(f);
         if (!fork()) { dup2(fileno(f), 1); execl("/nproc", "nproc", (char *)0); _exit(127); }
         int st = 0; wait(&st); fclose(f);
@@ -380,6 +403,7 @@ fn podman_job_custody_and_negatives() {
         "boxed": profile(argv("quick"), ex(&image)),
         "long": profile(argv("long"), ex(&image)),
         "nproc": profile(argv("nproc"), ex(&image)),
+        "nproc-pinned": pinned(profile(argv("nproc"), ex(&image))),
         "missing": profile(argv("quick"), ex(&missing)),
         "absent": profile(argv("quick"), json!({"kind": "podman", "image": image,
             "binary": "/nonexistent/podman", "storage_root": storage})),
@@ -417,24 +441,28 @@ fn podman_job_custody_and_negatives() {
     );
     assert_eq!(containers_left(&storage), "");
 
-    // Fractional CPU inside a real container: the quota bounds CPU
-    // time and the cpuset makes the host's own nproc report the ceil
-    // width, not this box. 1500 millicores needs two allowed CPUs to
-    // mean anything; 500 proves a fraction never reports zero or two.
+    // Fractional CPU inside a real container. Default: the quota
+    // bounds CPU time and the thread caps name the ceil width, while
+    // nproc is free to report the host (printed, not asserted: an
+    // ancestor set may already be narrow). Opted in, the cpuset
+    // makes the host's own nproc report that width, not this box.
+    // 1500 millicores needs two allowed CPUs to mean anything; 500
+    // proves a fraction never reports zero or two.
     if host_nproc().is_some() {
         let pool = farmd::cpuset::allowed().unwrap().len();
-        let mut cases = vec![(500u64, 1usize)];
+        let mut cases = vec![("nproc-pinned", 500u64, 1usize)];
         if pool >= 2 {
-            cases.push((1500, 2));
+            cases.push(("nproc", 1500, 2));
+            cases.push(("nproc-pinned", 1500, 2));
         } else {
             eprintln!("SKIP container nproc 1500: only {pool} allowed CPU");
         }
-        for (milli, width) in cases {
-            let id = farm.submit_milli(&format!("nproc{milli}"), "nproc", 60, milli);
+        for (prof, milli, width) in cases {
+            let id = farm.submit_milli(&format!("{prof}{milli}"), prof, 60, milli);
             let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
             assert_eq!(s["job"]["state"], "succeeded", "{milli}: {s}");
             let text = farm.out_text(&id, &s);
-            println!("MEASURED container {milli} millicores: {text:?}");
+            println!("MEASURED container {prof} {milli} millicores: {text:?}");
             let field = |k: &str| {
                 text.lines()
                     .find_map(|l| l.strip_prefix(k))
@@ -442,10 +470,31 @@ fn podman_job_custody_and_negatives() {
                     .trim()
                     .to_string()
             };
-            assert_eq!(field("nproc="), width.to_string(), "{milli}: {text}");
-            let set = farmd::cpuset::parse(&field("cpuset.cpus.effective="))
-                .unwrap_or_else(|| panic!("cpuset in {text:?}"));
-            assert_eq!(set.len(), width, "{milli}: {text}");
+            for k in [
+                "OMP_NUM_THREADS=",
+                "RAYON_NUM_THREADS=",
+                "TOKIO_WORKER_THREADS=",
+                "CARGO_BUILD_JOBS=",
+            ] {
+                assert_eq!(field(k), width.to_string(), "{prof} {milli} {k}: {text}");
+            }
+            assert_eq!(
+                field("MAKEFLAGS="),
+                format!("-j{width}"),
+                "{prof} {milli}: {text}"
+            );
+            // The worker ran under a credential-bearing proxy env
+            // (see spawn_worker); a networkless job sees none of it
+            // and no copied host /etc/hosts (the scratch image
+            // carries none of its own).
+            assert_eq!(field("proxy="), "unset", "{prof} {milli}: {text}");
+            assert_eq!(field("hosts="), "0", "{prof} {milli}: {text}");
+            if prof == "nproc-pinned" {
+                assert_eq!(field("nproc="), width.to_string(), "{milli}: {text}");
+                let set = farmd::cpuset::parse(&field("cpuset.cpus.effective="))
+                    .unwrap_or_else(|| panic!("cpuset in {text:?}"));
+                assert_eq!(set.len(), width, "{milli}: {text}");
+            }
             let quota: Vec<u64> = field("cpu.max=")
                 .split_whitespace()
                 .map(|v| v.parse().unwrap_or_else(|_| panic!("cpu.max in {text:?}")))
@@ -611,6 +660,8 @@ fn docker_fake_cli_contract_and_doctor() {
     let profiles = json!({
         "boxed": profile(vec!["/guest".into(), "{work}".into(), "{checkout}".into()],
             json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy(), "pids": 64})),
+        "pinned": pinned(profile(vec!["/guest".into()],
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy(), "pids": 64}))),
         "rootful": profile(vec!["/guest".into()],
             json!({"kind": "docker", "image": image, "binary": rootful.to_string_lossy()})),
         "plain": profile(vec!["/bin/true".into()], json!({"kind": "host"})),
@@ -639,12 +690,12 @@ fn docker_fake_cli_contract_and_doctor() {
     let id = farm.submit_milli("boxed", "boxed", 60, 1500);
     let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
     assert_eq!(s["job"]["state"], "succeeded", "{s}");
-    let calls: Vec<Vec<String>> = std::fs::read_to_string(&log)
+    let seen: Vec<Vec<String>> = std::fs::read_to_string(&log)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    let run = calls.iter().find(|c| c[0] == "run").expect("run call");
+    let run = seen.iter().find(|c| c[0] == "run").expect("run call");
     let joined = run.join(" ");
     for want in [
         "--pull=never",
@@ -664,17 +715,31 @@ fn docker_fake_cli_contract_and_doctor() {
     ] {
         assert!(joined.contains(want), "run argv missing {want:?}: {joined}");
     }
-    // The set beside the quota: ceil(1500/1000) CPUs, or the whole
-    // allowed pool on a one-CPU host.
-    let set = run
-        .iter()
-        .find_map(|a| a.strip_prefix("--cpuset-cpus="))
-        .unwrap_or_else(|| panic!("no --cpuset-cpus in {joined}"));
-    assert_eq!(
-        farmd::cpuset::parse(set).unwrap().len(),
-        2.min(farmd::cpuset::allowed().unwrap().len()),
+    // Default off: no set at all beside the quota, and the thread
+    // caps at ceil(1500/1000) instead.
+    assert!(
+        !joined.contains("--cpuset-cpus"),
+        "default pinned: {joined}"
+    );
+    // Podman's flags are not Docker's.
+    assert!(
+        !joined.contains("--http-proxy") && !joined.contains("--no-hosts"),
         "{joined}"
     );
+    for want in [
+        "--env OMP_NUM_THREADS=2",
+        "--env OPENBLAS_NUM_THREADS=2",
+        "--env MKL_NUM_THREADS=2",
+        "--env RAYON_NUM_THREADS=2",
+        "--env TOKIO_WORKER_THREADS=2",
+        "--env CARGO_BUILD_JOBS=2",
+        "--env RUST_TEST_THREADS=2",
+        "--env CMAKE_BUILD_PARALLEL_LEVEL=2",
+        "--env GOMAXPROCS=2",
+        "--env MAKEFLAGS=-j2",
+    ] {
+        assert!(joined.contains(want), "run argv missing {want:?}: {joined}");
+    }
     for banned in [
         "sock",
         "--privileged",
@@ -688,10 +753,30 @@ fn docker_fake_cli_contract_and_doctor() {
         );
     }
     assert!(
-        calls
-            .iter()
+        seen.iter()
             .any(|c| c[0] == "rm" && c.contains(&"-v".to_string()) && c.contains(&"c".repeat(64))),
-        "recorded ID never removed: {calls:?}"
+        "recorded ID never removed: {seen:?}"
+    );
+    // Opted in: the set beside the same quota and caps,
+    // ceil(1500/1000) CPUs or the whole allowed pool on a one-CPU host.
+    let id = farm.submit_milli("pinned", "pinned", 60, 1500);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let joined = runs[1].join(" ");
+    let set = runs[1]
+        .iter()
+        .find_map(|a| a.strip_prefix("--cpuset-cpus="))
+        .unwrap_or_else(|| panic!("no --cpuset-cpus in {joined}"));
+    assert_eq!(
+        farmd::cpuset::parse(set).unwrap().len(),
+        2.min(farmd::cpuset::allowed().unwrap().len()),
+        "{joined}"
+    );
+    assert!(
+        joined.contains("--cpus=1.500") && joined.contains("--env MAKEFLAGS=-j2"),
+        "{joined}"
     );
     let id = farm.submit("rootful", "rootful", 60);
     let s = farm.wait_state(&id, &["could_not_run", "succeeded"]);
@@ -752,14 +837,36 @@ fn container_config_refusals() {
         let e = farmd::worker::load_config(&f).unwrap_err();
         assert!(e.contains(why), "{name}: {e} want {why}");
     }
-    // The old config shape (no executor) still loads as host.
+    // The old config shape (no executor) still loads as host, and
+    // a cpuset nobody asked for is off.
     let f = farm.config(json!({"p": {"argv": ["/bin/true"], "classes": ["ci"]}}));
-    assert_eq!(
-        farmd::worker::load_config(&f).unwrap().profiles["p"]
-            .executor
-            .kind,
-        "host"
-    );
+    let cfg = farmd::worker::load_config(&f).unwrap();
+    assert_eq!(cfg.profiles["p"].executor.kind, "host");
+    assert!(!cfg.profiles["p"].cpuset && !cfg.cpuset_wanted());
+    // An opt-in nothing can honour refuses the config by name; a
+    // container opt-in loads.
+    for (name, p) in [
+        (
+            "ungoverned host",
+            json!({"argv": ["/bin/true"], "classes": ["ci"], "cpuset": true}),
+        ),
+        (
+            "oci-runner",
+            pinned(profile(
+                vec!["/g".into()],
+                json!({"kind": "oci-runner", "image": format!("localhost/x@sha256:{d}"),
+                       "binary": "/bin/true"}),
+            )),
+        ),
+    ] {
+        let f = farm.config(json!({"p": p}));
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(e.contains("cpuset-unenforceable"), "{name}: {e}");
+    }
+    let f = farm.config(json!({"p": pinned(profile(vec!["/g".into()],
+        json!({"kind": "podman", "image": format!("localhost/x@sha256:{d}")})))}));
+    let cfg = farmd::worker::load_config(&f).unwrap();
+    assert!(cfg.profiles["p"].cpuset && cfg.cpuset_wanted());
 }
 
 fn amd64() -> bool {
@@ -789,10 +896,18 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
     ] {
         let (bin, log) = fake_cli(&farm.dir, name, name, &image);
         logs.push(log);
-        profiles[name] = profile(
+        let p = profile(
             vec!["/guest".into()],
             json!({"kind": kind, "image": image, "binary": bin.to_string_lossy()}),
         );
+        // The no-cpuset runtime carries both shapes: only the
+        // profile that asked for a set may refuse over it.
+        if name == "podman-no-cpuset" {
+            profiles["podman-no-cpuset-default"] = p.clone();
+            profiles[name] = pinned(p);
+        } else {
+            profiles[name] = p;
+        }
     }
     farm.worker(profiles);
     for (key, why) in [
@@ -815,6 +930,25 @@ fn volumes_rootless_substring_and_weak_cgroups_refuse_before_run() {
             calls(log)
         );
     }
+    // Same runtime, no opt-in: the quota needs no cpuset controller,
+    // so the job runs, unpinned, with its thread caps.
+    let id = farm.submit_milli("no-cpuset-default", "podman-no-cpuset-default", 60, 500);
+    let s = farm.wait_state(&id, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(s["job"]["state"], "succeeded", "{s}");
+    let run = calls(logs.last().unwrap())
+        .into_iter()
+        .find(|c| c[0] == "run")
+        .expect("default job never ran")
+        .join(" ");
+    assert!(
+        run.contains("--cpus=0.500")
+            && !run.contains("--cpuset-cpus")
+            && run.contains("--env OMP_NUM_THREADS=1")
+            && run.contains("--env MAKEFLAGS=-j1")
+            && run.contains("--http-proxy=false")
+            && run.contains("--no-hosts"),
+        "{run}"
+    );
 }
 
 #[test]
@@ -931,7 +1065,7 @@ fn relative_state_dir_mounts_absolute_and_call_is_bounded() {
         ..Default::default()
     };
     let t = Instant::now();
-    let (lines, healthy) = ex.doctor("helper", "none");
+    let (lines, healthy) = ex.doctor("helper", "none", false);
     assert!(healthy, "{lines:?}");
     assert!(
         t.elapsed() < Duration::from_secs(4),
@@ -1221,11 +1355,12 @@ fn bare_doctor_reports_only_runtimes_on_path() {
     let farm = Farm::new("bare-doctor");
     let bin = farm.dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    // A healthy Podman, plus a non-executable docker that is not on
+    // A healthy Podman (no cpuset controller: bare doctor asks for
+    // no set, so that alone cannot fail it), plus a non-executable docker that is not on
     // PATH in any sense exec would recognise.
     std::fs::write(
         bin.join("podman"),
-        "#!/bin/sh\necho '{\"version\":{\"Version\":\"0-fake\"},\"host\":{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[\"cpuset\",\"cpu\",\"memory\",\"pids\"],\"security\":{\"rootless\":true}},\"store\":{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}'\n",
+        "#!/bin/sh\necho '{\"version\":{\"Version\":\"0-fake\"},\"host\":{\"arch\":\"amd64\",\"cgroupVersion\":\"v2\",\"cgroupControllers\":[\"cpu\",\"memory\",\"pids\"],\"security\":{\"rootless\":true}},\"store\":{\"graphRoot\":\"/fake\",\"graphDriverName\":\"overlay\"}}'\n",
     )
     .unwrap();
     std::fs::set_permissions(bin.join("podman"), std::fs::Permissions::from_mode(0o755)).unwrap();

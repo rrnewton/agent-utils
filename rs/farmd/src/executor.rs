@@ -422,10 +422,13 @@ pub struct RuntimeInfo {
 }
 
 impl RuntimeInfo {
-    /// Why declared CPU (quota and set)/memory/pids limits would not
-    /// be enforced, if so: rootless cgroup v1 has no CPU limit, and a
-    /// controller the runtime does not carry cannot bound anything.
-    fn limits_error(&self, kind: &str) -> Option<String> {
+    /// Why declared CPU/memory/pids limits would not be enforced,
+    /// if so: rootless cgroup v1 has no CPU limit, and a controller
+    /// the runtime does not carry cannot bound anything. `cpuset`
+    /// counts only where the profile opted in: the default quota
+    /// needs no cpuset controller, and a runtime without one is not
+    /// refused for a set nobody asked for.
+    fn limits_error(&self, kind: &str, cpuset: bool) -> Option<String> {
         if !matches!(self.cgroup_version.as_str(), "v2" | "2") {
             return Some(format!(
                 "runtime-cgroup-unsupported: {kind} cgroup version {:?}, want v2 (rootless v1 does not enforce CPU limits)",
@@ -433,8 +436,14 @@ impl RuntimeInfo {
             ));
         }
         if kind == "podman" {
-            let missing: Vec<&str> = ["cpuset", "cpu", "memory", "pids"]
-                .into_iter()
+            let want: &[&str] = if cpuset {
+                &["cpuset", "cpu", "memory", "pids"]
+            } else {
+                &["cpu", "memory", "pids"]
+            };
+            let missing: Vec<&str> = want
+                .iter()
+                .copied()
                 .filter(|c| !self.cgroup_controllers.iter().any(|x| x == c))
                 .collect();
             if !missing.is_empty() {
@@ -571,9 +580,10 @@ impl Executor {
         ))
     }
     /// Preflight one container attempt: present, rootless, pinned image
-    /// present for this architecture. Failure is could-not-run by name,
+    /// present for this architecture, the `cpuset` controller too
+    /// where the profile opted in. Failure is could-not-run by name,
     /// never a pull, a tag, or a host fallback.
-    pub fn preflight(&self) -> Result<RuntimeInfo, String> {
+    pub fn preflight(&self, cpuset: bool) -> Result<RuntimeInfo, String> {
         if self.kind == "oci-runner" {
             return Err("oci-runner-unenforced-limits: its memory setting does not enforce a bound, its CPU count is a presented shape, and it has no pids limit; jobs refuse until an outer cgroup enforces declared resources".into());
         }
@@ -584,7 +594,7 @@ impl Executor {
                 self.kind
             ));
         }
-        if let Some(e) = info.limits_error(&self.kind) {
+        if let Some(e) = info.limits_error(&self.kind, cpuset) {
             return Err(e);
         }
         self.image_present(&info)?;
@@ -594,17 +604,18 @@ impl Executor {
     /// (the CLI exits nonzero when any report is unhealthy). Runs no
     /// job, pulls nothing, starts no container; every missing
     /// capability is a named line.
-    pub fn doctor(&self, label: &str, network: &str) -> (Vec<String>, bool) {
+    pub fn doctor(&self, label: &str, network: &str, cpuset: bool) -> (Vec<String>, bool) {
         let mut healthy = self.kind == "host";
         let mut lines = vec![format!("{label}: executor {}", self.kind)];
         match self.kind.as_str() {
             "host" => lines.push(format!(
-                "  host processes, proven process group; {}; accident boundary, trusted code only",
+                "  host processes, proven process group; {}; cpuset {}; accident boundary, trusted code only",
                 if network == "host" {
                     "host network (administrator-configured)"
                 } else {
                     "Unix sockets only (seccomp)"
-                }
+                },
+                if cpuset { "opted in" } else { "off" }
             )),
             "oci-runner" => {
                 let image = self.image.clone().unwrap_or_default();
@@ -660,11 +671,16 @@ impl Executor {
                         // Limits are claimed only where the cgroup
                         // carries them; Docker info lists no
                         // controllers, said rather than assumed.
-                        match info.limits_error(&self.kind) {
+                        match info.limits_error(&self.kind, cpuset) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: {}, read-only root, cap-drop ALL, CPU quota+cpuset/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
+                                "  capabilities: {}, read-only root, cap-drop ALL, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
                                 network_capability(network),
+                                if cpuset {
+                                    "+cpuset"
+                                } else {
+                                    " (no cpuset: nproc may report the host)"
+                                },
                                 if self.kind == "docker" {
                                     " (cgroup v2; controllers unreported by docker info)"
                                 } else {
@@ -672,8 +688,9 @@ impl Executor {
                                 }
                             )),
                         }
-                        healthy =
-                            info.rootless && image_ok && info.limits_error(&self.kind).is_none();
+                        healthy = info.rootless
+                            && image_ok
+                            && info.limits_error(&self.kind, cpuset).is_none();
                     }
                 }
             }
@@ -962,6 +979,34 @@ fn network_capability(network: &str) -> &'static str {
     }
 }
 
+/// Podman arguments that keep the worker's ambient network identity
+/// out of a job. `--http-proxy=false` unconditionally: Podman
+/// defaults it true, so without this an ambient proxy environment
+/// — credential-bearing URL and `NO_PROXY` names included — is
+/// copied into even a networkless container, and farmd runs no
+/// proxy of its own. (Docker has no such run flag; a daemon-level
+/// proxy is the operator's, said in the guide.)
+///
+/// Hosts, deliberately split rather than flipped for all: a `none`
+/// job gets `--no-hosts`, the image's own `/etc/hosts` if it carries
+/// one, so host and internal names do not leak into work that cannot
+/// network anyway (an image whose jobs need `localhost` to resolve
+/// must carry it). `egress` and `host` keep the runtime-generated
+/// file — `localhost`, the container and host entries a networked
+/// profile may rely on — because the administrator configured that
+/// network; the host entries it copies are the named cost, and a
+/// profile-level choice is future work, not a silent default.
+fn podman_isolation_args(kind: &str, network: &str) -> Vec<String> {
+    if kind != "podman" {
+        return vec![];
+    }
+    let mut args = vec!["--http-proxy=false".to_string()];
+    if network == "none" {
+        args.push("--no-hosts".into());
+    }
+    args
+}
+
 /// One attempt's directories.
 pub struct AttemptDirs<'a> {
     /// Attempt root (custody records).
@@ -975,15 +1020,16 @@ pub struct AttemptDirs<'a> {
 /// Build the spawn plan for one attempt, preflighting a container
 /// profile. `argv` is the profile template; placeholders expand to host
 /// paths for `host` and to `/work` and `/checkout` in a container.
-/// `cpus` is the set admission allocated an enforced job (empty only
-/// for an ungoverned host profile, whose limits nothing enforces).
+/// `cpus` is the set admission allocated where the profile opted
+/// into a cpuset; `None` (the default) is quota plus the thread-cap
+/// environment, no `--cpuset-cpus` at all.
 pub fn plan(
     ex: &Executor,
     argv: &[String],
     job: &Job,
     dirs: &AttemptDirs,
     network: &str,
-    cpus: &[u32],
+    cpus: Option<&[u32]>,
 ) -> Result<Plan, String> {
     let (attempt, work, checkout) = (dirs.attempt, dirs.work, dirs.checkout);
     let expand = |w: &str, c: &str| -> Vec<String> {
@@ -1006,7 +1052,7 @@ pub fn plan(
         });
     }
     let r = &job.spec.resources;
-    if cpus.is_empty() {
+    if cpus.is_some_and(<[u32]>::is_empty) {
         return Err("cpuset-unavailable: container job allocated no CPUs".into());
     }
     if r.millicores() == 0 || r.memory_bytes < 8 * 1024 * 1024 {
@@ -1030,7 +1076,7 @@ pub fn plan(
         &ex.kind,
         std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty()),
     )?;
-    ex.preflight()?;
+    ex.preflight(cpus.is_some())?;
     if let Some(e) = ex.ambient_error() {
         return Err(e);
     }
@@ -1076,15 +1122,13 @@ pub fn plan(
     .map(String::from)
     .into();
     args.push(network_arg);
+    args.extend(podman_isolation_args(&ex.kind, network));
     args.extend([
-        // Quota and visible width together: --cpus alone bounds CPU
-        // time while nproc still reports the host (see `cpuset`).
         format!(
             "--cpus={}.{:03}",
             r.millicores() / 1000,
             r.millicores() % 1000
         ),
-        format!("--cpuset-cpus={}", cpuset::render(cpus)),
         format!("--memory={}", r.memory_bytes),
         // Memory plus swap equals declared memory: no swap on top.
         format!("--memory-swap={}", r.memory_bytes),
@@ -1099,6 +1143,16 @@ pub fn plan(
         "--workdir".into(),
         "/work".into(),
     ]);
+    // Quota above, width here: the thread caps every enforced job
+    // gets, and the visible set only where the profile opted in
+    // (--cpus alone bounds CPU time while affinity still reports
+    // the host; see `cpuset`).
+    if let Some(cpus) = cpus {
+        args.push(format!("--cpuset-cpus={}", cpuset::render(cpus)));
+    }
+    for (k, v) in cpuset::thread_env(r.millicores()) {
+        args.extend(["--env".into(), format!("{k}={v}")]);
+    }
     if ex.kind == "podman" {
         // The work directory stays owned by the worker's user.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
@@ -1159,6 +1213,26 @@ mod tests {
         assert!(network_capability("egress").contains("pasta"));
         assert!(network_capability("host").contains("host network"));
         assert_eq!(network_capability("none"), "no network");
+    }
+
+    #[test]
+    fn podman_proxy_never_hosts_only_when_networked() {
+        for network in ["none", "egress", "host"] {
+            let a = podman_isolation_args("podman", network);
+            assert!(
+                a.contains(&"--http-proxy=false".to_string()),
+                "{network}: {a:?}"
+            );
+            assert_eq!(
+                a.contains(&"--no-hosts".to_string()),
+                network == "none",
+                "{network}: {a:?}"
+            );
+        }
+        // Docker has no such run flag; nothing is invented for it.
+        for network in ["none", "host"] {
+            assert!(podman_isolation_args("docker", network).is_empty());
+        }
     }
 
     #[test]

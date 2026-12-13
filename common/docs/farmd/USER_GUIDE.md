@@ -75,7 +75,8 @@ Run `farmd help <command>` for each command's exact options.
   submitter), `poll_ms` (500), `renew_ms`
   (5000, clamped to a third of the granted lease), `setup_timeout_secs`
   (600), and `profiles` mapping a
-  name to `argv` and allowed `classes`. Placeholders are `{checkout}`,
+  name to `argv`, allowed `classes`, and optionally `executor`,
+  `network`, and `cpuset` (false; see fractional CPU below). Placeholders are `{checkout}`,
   `{work}`, `{job_id}` only. The worker polls and advertises itself even
   when vetoed or full — so `queue --explain` can say so — but claims only
   with a free slot, no exclusive job running, and no veto file — and veto
@@ -246,31 +247,64 @@ CPU is millicores everywhere admission decides: a job declares
 records mean `cpus * 1000`), a worker may configure `cpu_millicores`, and
 container `--cpus` carries the fraction.
 
-Quota is not width: under `cpu.max` alone `nproc` reports the host
-(measured 316 at 1.5 cores), so fractional work spawns host-many
-threads and throttles itself. Every enforced job — a container, or a
-governed host job — therefore also gets `ceil(millicores / 1000)`
-distinct CPUs (500 millicores one, 1500 two), as `--cpuset-cpus` or the
-job cgroup's `cpuset.cpus` (effective set read back; payload, nested
-delegated runs, and storage daemon share it), quota unchanged. One
-allocator per worker decides at admission under the accounting lock,
-from the worker's affinity narrowed by its cgroup's effective cpuset —
-the allowed pool, not the configured core count, which is a millicore
-quota — and the set is held until the accounting is released, unproven
-custody included. Unheld CPUs win first, so sets are disjoint whenever
-the pool has room at admission; past that a job shares the least-loaded
-CPUs (holders' millicores spread over their sets) rather than refusing
+Quota is not width: under `cpu.max` alone affinity reports the host
+(measured 316 at 1.5 cores), so tools that size themselves that way
+spawn host-many threads. **A cpuset is opt-in, default off.** By
+default an enforced job — a container, or a governed host job — gets
+the quota plus thread-cap environment derived from its shape,
+`ceil(millicores / 1000)` (500 millicores one, 1500 two), and the
+scheduler stays free to put it on whichever CPUs are idle:
+`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
+`BLIS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `NUMBA_NUM_THREADS`,
+`RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`, `CARGO_BUILD_JOBS`,
+`RUST_TEST_THREADS`, `NEXTEST_TEST_THREADS`,
+`CMAKE_BUILD_PARALLEL_LEVEL`, `GOMAXPROCS`, `JULIA_NUM_THREADS`,
+`POLARS_MAX_THREADS`, `PYTEST_XDIST_AUTO_NUM_WORKERS`,
+`TF_NUM_INTRAOP_THREADS`, `TF_NUM_INTEROP_THREADS`, and `MAKEFLAGS`
+as `-j<width>`. They replace whatever the worker or image carried
+(`MAKEFLAGS` replaced, not merged), and they are advisory: an
+explicit flag in the profile argv or the payload re-exporting a
+variable wins, I/O pools such as `UV_THREADPOOL_SIZE` are not CPU
+width and are left alone, and a tool that reads none of them still
+sees the host affinity. **`nproc` may show the host** — GNU `nproc`
+honours `OMP_NUM_THREADS` (measured 2 below), but `nproc --all`,
+`sched_getaffinity`, and any probe that ignores the environment do
+not. An ungoverned host profile enforces no quota either, so it
+gets no caps and its environment stays the worker's own.
+
+A profile that needs the visible width itself — a benchmark, a tool
+that only probes affinity — sets `"cpuset": true` beside its `argv`,
+`classes`, and `executor`, and also gets that many distinct CPUs, as
+`--cpuset-cpus` or the job cgroup's `cpuset.cpus` (effective set
+read back; payload, nested delegated runs, and storage daemon share
+it), quota and thread caps unchanged. Only an enforced profile can
+honour it: `cpuset: true` on an ungoverned host or `oci-runner`
+profile refuses the config as `cpuset-unenforceable`. One allocator
+per worker decides the opt-in sets at admission under the accounting
+lock, from the worker's affinity narrowed by its cgroup's effective
+cpuset — the allowed pool, not the configured core count, which is a
+millicore quota — and a set is held until the accounting is released,
+unproven custody included; an unpinned job holds and reserves none.
+Unheld CPUs win first, so pinned sets are disjoint whenever the pool
+has room at admission; past that a job shares the least-loaded CPUs
+(holders' millicores spread over their sets) rather than refusing
 work the quota fits, and a declaration wider than the pool takes the
-whole pool. Measured in a real container: 500 millicores `cpu.max`
-`50000 100000`, one effective CPU, `nproc` 1; 1500, `150000 100000`,
-two, `nproc` 2. A delegation without the `cpuset` controller refuses
-by name (`runtime-controllers-missing`, `governor-scope-unavailable`),
-never a silently host-wide job; Docker reports no controllers, so its
-set is the daemon's to enforce or refuse. Named limits: no migration
-to defragment, no SMT/NUMA awareness, nothing reserves these CPUs from
-the rest of the host, another worker on the box allocates blind to
-this one, and an ungoverned host profile — no quota either — gets no
-set and reserves none.
+whole pool. Measured in a real container at 1500 millicores: default
+`cpu.max` `150000 100000`, `cpuset.cpus` empty with effective
+`0-315`, caps and GNU `nproc` 2, `MAKEFLAGS=-j2`; opted in, effective
+`0-1`, `nproc` 2 (500 millicores: `50000 100000`, one CPU, caps 1).
+Governed, the same shape side by side: default affinity 316 CPUs and
+no set, pinned `[0, 1]`, both `150000 100000` with caps at two. The
+`cpuset` controller is required only where a profile opted in — then
+a delegation without it refuses by name
+(`runtime-controllers-missing`, `governor-scope-unavailable`), never
+a silently unpinned job, while a default worker runs without it;
+Docker reports no controllers, so an opted-in set is the daemon's to
+enforce or refuse. `doctor` says which shape each profile is in.
+Named limits of a set: no migration to defragment, no SMT/NUMA
+awareness, nothing reserves these CPUs from the rest of the host or
+from unpinned neighbours, and another worker on the box allocates
+blind to this one.
 
 An optional `governor` block in the worker config makes the box foreground-aware; absence preserves the
 ungoverned behaviour above.
@@ -388,6 +422,22 @@ together. It also refuses while `CONTAINER_HOST` is set: the
 `pasta_options` pin configures only the client, not a running podman
 service. Other executors refuse by name. `host` is the host network,
 admin-only.
+
+No ambient network identity rides into a Podman job: farmd passes
+`--http-proxy=false` unconditionally, because Podman defaults it true
+and would otherwise copy the worker's proxy environment — a
+credential-bearing URL and `NO_PROXY` names included — into even a
+networkless container. Farmd configures no proxy of its own, so
+`egress` is direct TCP/UDP plus DNS with no proxy identity, and image
+provisioning stays the operator's; Docker has no such run flag, so a
+daemon-level Docker proxy is the operator's to keep off farmd boxes.
+Hosts are split deliberately, not flipped for all: a Podman `none`
+job gets `--no-hosts` (the image's own `/etc/hosts` if it carries one,
+so an image whose jobs need `localhost` to resolve must carry it),
+while `egress` and `host` keep the runtime-generated file —
+`localhost` and the container/host entries an administrator-configured
+network may rely on — at the named cost of the host entries it copies.
+A profile-level hosts choice is future work.
 
 Transport may be loopback TCP or `unix:/abs/path` (own mode-700 parent,
 own socket, the path itself locked and probed so a live server is never

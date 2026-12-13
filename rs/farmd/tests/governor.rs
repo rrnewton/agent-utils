@@ -226,9 +226,10 @@ fn measure(cg: &str, label: &str) -> f64 {
     );
     cores
 }
-fn scope_available() -> bool {
-    // Delegation must carry every controller the governor requires,
-    // cpuset included, or this host is the environment, not a failure.
+fn scope_available(cpuset: bool) -> bool {
+    // Delegation must carry every controller this test requires --
+    // cpuset only where a profile opts in -- or this host is the
+    // environment, not a failure.
     let scope = Command::new("systemd-run")
         .args([
             "--user",
@@ -248,11 +249,14 @@ fn scope_available() -> bool {
         .output();
     let ok = scope.is_ok_and(|o| {
         o.status.success()
-            && ["cpuset", "cpu", "memory", "pids"].iter().all(|c| {
-                String::from_utf8_lossy(&o.stdout)
-                    .split_whitespace()
-                    .any(|x| x == *c)
-            })
+            && ["cpu", "memory", "pids"]
+                .iter()
+                .chain(cpuset.then_some(&"cpuset"))
+                .all(|c| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split_whitespace()
+                        .any(|x| x == *c)
+                })
     });
     // The expectations are for a 4-core / 512 MiB base with a disk
     // mechanism: an ancestor cap below that, or no FUSE tools, is the
@@ -299,12 +303,13 @@ time.sleep(60)
 #[test]
 fn governed_present_idle_return_measured() {
     let _serial = serial();
-    if !scope_available() {
+    if !scope_available(true) {
         return;
     }
     let mut f = Farm::new("ramp", false);
     let s = script(&f, "spin.py", SPIN);
-    let profiles = json!({"spin": {"argv": ["python3", s], "classes": ["ci"]}});
+    let profiles = json!({"spin": {"argv": ["python3", s], "classes": ["ci"]},
+        "spin-pinned": {"argv": ["python3", s], "classes": ["ci"], "cpuset": true}});
     f.start_worker(governed_cfg(
         &f,
         "devserver",
@@ -326,7 +331,7 @@ fn governed_present_idle_return_measured() {
         .call(
             &f.me.clone(),
             "submit",
-            spec("b", "spin", 1500, 192 << 20, 32 << 20),
+            spec("b", "spin-pinned", 1500, 192 << 20, 32 << 20),
         )
         .unwrap()
         .0["job"]["id"]
@@ -366,11 +371,12 @@ fn governed_present_idle_return_measured() {
     );
     let idle = measure(&cg, "idle 100% two 1.5-core jobs");
     assert!(idle <= 3.35, "idle {idle}");
-    // Each 1.5-core job: its quota, two visible CPUs, disjoint from
-    // the other job (the base proven above has four), and the payload
-    // itself allowed exactly that set — what nproc would report.
-    let mut sets = Vec::new();
-    for id in [&a, &b] {
+    // Same shape, two widths. Both 1.5-core jobs carry their quota
+    // and the thread caps at two; the default job wrote no set even
+    // though its pinned neighbour made the controller available
+    // (nproc there may report the host), and the opted-in job sees
+    // two CPUs, its payload allowed exactly that set.
+    let payload = |id: &str| {
         let root = format!("{cg}/job-{id}-g1");
         assert_eq!(
             std::fs::read_to_string(format!("{root}/cpu.max"))
@@ -378,17 +384,29 @@ fn governed_present_idle_return_measured() {
                 .trim(),
             "150000 100000"
         );
-        let set = farmd::cpuset::parse(
-            &std::fs::read_to_string(format!("{root}/cpuset.cpus.effective")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(set.len(), 2, "{id}: {set:?}");
         let pid = std::fs::read_to_string(format!("{root}/supervisor/cgroup.procs"))
             .unwrap()
             .lines()
             .next()
             .unwrap()
             .to_string();
+        let env: Vec<String> = std::fs::read(format!("/proc/{pid}/environ"))
+            .unwrap()
+            .split(|b| *b == 0)
+            .map(|v| String::from_utf8_lossy(v).into_owned())
+            .collect();
+        for want in [
+            "OMP_NUM_THREADS=2",
+            "RAYON_NUM_THREADS=2",
+            "TOKIO_WORKER_THREADS=2",
+            "CARGO_BUILD_JOBS=2",
+            "MAKEFLAGS=-j2",
+        ] {
+            assert!(
+                env.iter().any(|v| v == want),
+                "{id} missing {want}: {env:?}"
+            );
+        }
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
         let allowed = farmd::cpuset::parse(
             status
@@ -397,14 +415,27 @@ fn governed_present_idle_return_measured() {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(allowed, set, "{id} payload affinity");
-        sets.push(set);
-    }
-    assert!(
-        sets[0].iter().all(|c| !sets[1].contains(c)),
-        "disjoint cpusets: {sets:?}"
+        (root, allowed)
+    };
+    let (root_a, allowed_a) = payload(&a);
+    assert_eq!(
+        std::fs::read_to_string(format!("{root_a}/cpuset.cpus"))
+            .unwrap()
+            .trim(),
+        "",
+        "default job was pinned"
     );
-    println!("MEASURED governed cpusets: {sets:?} at 1500 millicores each");
+    let (root_b, allowed_b) = payload(&b);
+    let set = farmd::cpuset::parse(
+        &std::fs::read_to_string(format!("{root_b}/cpuset.cpus.effective")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(set.len(), 2, "{b}: {set:?}");
+    assert_eq!(allowed_b, set, "{b} payload affinity");
+    println!(
+        "MEASURED governed 1500 millicores: default affinity {} CPUs no set, pinned {set:?}",
+        allowed_a.len()
+    );
     f.presence(r#"{"state":"present"}"#);
     wait_until("shed", || (f.governor()["cpu_percent"] == 50).then_some(()));
     std::thread::sleep(Duration::from_millis(500));
@@ -437,7 +468,7 @@ fn governed_present_idle_return_measured() {
 #[test]
 fn governed_memory_oom_and_disk_image() {
     let _serial = serial();
-    if !scope_available() {
+    if !scope_available(false) {
         return;
     }
     let mut f = Farm::new("memdisk", false);
@@ -512,7 +543,7 @@ fn governed_memory_oom_and_disk_image() {
 #[test]
 fn desktop_freeze_and_frozen_cancel() {
     let _serial = serial();
-    if !scope_available() {
+    if !scope_available(false) {
         return;
     }
     let mut f = Farm::new("desktop", false);
@@ -701,7 +732,7 @@ fn unix_ping_tokens_units_and_network() {
 #[test]
 fn memory_grows_inside_declaration_after_shed() {
     let _serial = serial();
-    if !scope_available() {
+    if !scope_available(false) {
         return;
     }
     let mut f = Farm::new("grow", false);
@@ -771,7 +802,7 @@ fn memory_grows_inside_declaration_after_shed() {
 #[test]
 fn killed_worker_disk_job_successor_claims() {
     let _serial = serial();
-    if !scope_available() {
+    if !scope_available(false) {
         return;
     }
     let mut f = Farm::new("successor", false);
@@ -945,6 +976,14 @@ fn governed_config_refusals() {
         json!({"profile": "desktop", "disk_quota": "ext4-image"})
     ))
     .is_ok());
+    // A governed host profile may opt into a cpuset; without the
+    // opt-in no scope is asked for the controller.
+    let cfg = load(base(
+        json!({"c": {"argv": ["/bin/true"], "classes": ["ci"], "cpuset": true}}),
+        json!({"profile": "desktop", "disk_quota": "ext4-image"}),
+    ))
+    .unwrap();
+    assert!(cfg.profiles["c"].cpuset && cfg.cpuset_wanted());
     // Unit templates: a custom socket's own parent, values quoted.
     let out = Command::new(BIN)
         .args([

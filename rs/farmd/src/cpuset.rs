@@ -1,19 +1,31 @@
-//! Per-job CPU sets (#3008 job-farm-prototype): the width a job can
-//! *see*, beside the quota that bounds how much it can use.
+//! Per-job CPU width (#3008 job-farm-prototype): thread-cap
+//! environment by default, a CPU set only where a profile opts in,
+//! beside the quota that bounds how much a job can use.
 //!
 //! A `cpu.max` / `--cpus` quota alone leaves `nproc` and every
 //! parallelism probe built on affinity at the host width (measured:
-//! 316 under a 1.5-core quota), so a fractional job spawns host-many
-//! threads and throttles itself. An enforced job therefore also gets
-//! `ceil(millicores / 1000)` distinct CPUs — 500 millicores one, 1500
-//! two — as a container `--cpuset-cpus` or a governed job cgroup's
-//! `cpuset.cpus`, with the quota unchanged: the set bounds which CPUs
-//! and how many are visible, never how much CPU time is granted.
+//! 316 under a 1.5-core quota), so tools that size themselves that
+//! way spawn host-many threads. Pinning by default would fix the
+//! probe at the cost of the scheduler's freedom to put quota-fitting
+//! work on whichever CPUs are idle, so the default is quota plus
+//! [`thread_env`]: the standard thread- and job-count variables set
+//! to `ceil(millicores / 1000)` (500 millicores one, 1500 two).
+//! That is advisory — a tool that reads none of them still sees
+//! the host affinity (`nproc` may too: GNU `nproc` honours
+//! `OMP_NUM_THREADS`, `nproc --all` and `sched_getaffinity` do
+//! not). A profile that needs the visible
+//! width itself sets `"cpuset": true` and also gets that many
+//! distinct CPUs, as a container `--cpuset-cpus` or a governed job
+//! cgroup's `cpuset.cpus`, with the quota unchanged: the set bounds
+//! which CPUs and how many are visible, never how much CPU time is
+//! granted.
 //!
-//! One allocator per worker, decided at admission under the accounting
-//! lock and held until that accounting is released (unproven custody
-//! included, so a maybe-live container's CPUs are never reissued).
-//! CPUs no running job holds win first, so sets are disjoint whenever
+//! One allocator per worker for the opt-in sets, decided at admission
+//! under the accounting lock and held until that accounting is
+//! released (unproven custody included, so a maybe-live container's
+//! CPUs are never reissued); an unpinned job holds and reserves
+//! none, so it never narrows a pinned neighbour's choice.
+//! CPUs no pinned job holds win first, so sets are disjoint whenever
 //! the allowed pool has room at admission; past that — eight 500-
 //! millicore jobs on four CPUs — a job takes the least-loaded CPUs
 //! rather than refusing work admission already fits by quota. Running
@@ -24,6 +36,55 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+/// The whole-CPU width a declaration presents: `ceil(millicores /
+/// 1000)`, at least one. The one derivation behind both the
+/// thread-cap environment and an opt-in set's size, so the two can
+/// never disagree about a shape.
+pub fn width(millicores: u64) -> u64 {
+    millicores.div_ceil(1000).max(1)
+}
+
+/// Thread- and job-count environment for one enforced job, every
+/// value [`width`] of its declaration (`MAKEFLAGS` as `-j<width>`).
+///
+/// The variables common runtimes and build tools actually read,
+/// set over whatever the worker or image carried — an ambient
+/// host-wide value is exactly what they replace, `MAKEFLAGS`
+/// included (replaced, not merged). Advisory by nature: an
+/// explicit flag in the profile argv, or the payload re-exporting
+/// a variable, wins, and a tool that reads none of these or probes
+/// affinity still sees the host unless the profile opted
+/// into a cpuset. I/O pools (`UV_THREADPOOL_SIZE`) are deliberately
+/// absent: they are not CPU width.
+pub fn thread_env(millicores: u64) -> Vec<(&'static str, String)> {
+    let n = width(millicores);
+    let mut env: Vec<(&'static str, String)> = [
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "RAYON_NUM_THREADS",
+        "TOKIO_WORKER_THREADS",
+        "CARGO_BUILD_JOBS",
+        "RUST_TEST_THREADS",
+        "NEXTEST_TEST_THREADS",
+        "CMAKE_BUILD_PARALLEL_LEVEL",
+        "GOMAXPROCS",
+        "JULIA_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS",
+        "TF_NUM_INTRAOP_THREADS",
+        "TF_NUM_INTEROP_THREADS",
+    ]
+    .into_iter()
+    .map(|k| (k, n.to_string()))
+    .collect();
+    env.push(("MAKEFLAGS", format!("-j{n}")));
+    env
+}
 
 /// Parse a kernel CPU list (`0-3,8,10-11`) into sorted, distinct CPUs.
 /// `None` on anything else, reversed or absurdly wide ranges included.
@@ -137,7 +198,7 @@ pub fn allocate(pool: &[u32], held: &[(u64, &[u32])], millicores: u64) -> Vec<u3
     }
     let mut ranked: Vec<(u64, u32)> = load.into_iter().map(|(c, l)| (l, c)).collect();
     ranked.sort_unstable();
-    let width = (millicores.div_ceil(1000).max(1) as usize).min(pool.len());
+    let width = (width(millicores) as usize).min(pool.len());
     let mut cpus: Vec<u32> = ranked.into_iter().take(width).map(|(_, c)| c).collect();
     cpus.sort_unstable();
     cpus
@@ -189,6 +250,45 @@ mod tests {
         assert_eq!(allocate(&[2, 3], &[], 8000), [2, 3]);
         // A held CPU the pool no longer names scores nothing.
         assert_eq!(allocate(&[0, 1], &[(1000, &[7])], 500), [0]);
+    }
+
+    #[test]
+    fn thread_env_is_the_declared_width() {
+        // Same ceil as a set: a fraction one thread, never zero or
+        // the host; an exact core no spare.
+        for (milli, n) in [(1, 1), (500, 1), (1000, 1), (1001, 2), (1500, 2), (8000, 8)] {
+            let env = thread_env(milli);
+            let get = |k: &str| {
+                env.iter()
+                    .find(|(x, _)| *x == k)
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or_else(|| panic!("{k} missing at {milli}"))
+            };
+            for k in [
+                "OMP_NUM_THREADS",
+                "OPENBLAS_NUM_THREADS",
+                "MKL_NUM_THREADS",
+                "RAYON_NUM_THREADS",
+                "TOKIO_WORKER_THREADS",
+                "CARGO_BUILD_JOBS",
+                "RUST_TEST_THREADS",
+                "CMAKE_BUILD_PARALLEL_LEVEL",
+                "GOMAXPROCS",
+            ] {
+                assert_eq!(get(k), n.to_string(), "{k} at {milli}");
+            }
+            assert_eq!(get("MAKEFLAGS"), format!("-j{n}"), "at {milli}");
+            // No duplicates (a runtime would take one silently), and
+            // every plain count is the width, none left host-wide.
+            let mut keys: Vec<&str> = env.iter().map(|(k, _)| *k).collect();
+            keys.sort_unstable();
+            keys.dedup();
+            assert_eq!(keys.len(), env.len());
+            assert!(env
+                .iter()
+                .all(|(k, v)| *k == "MAKEFLAGS" || *v == n.to_string()));
+            assert_eq!(width(milli), n);
+        }
     }
 
     #[test]
