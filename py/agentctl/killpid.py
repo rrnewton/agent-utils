@@ -290,16 +290,12 @@ def load_owned_units(registry: Path) -> frozenset[str]:
             continue
         if not isinstance(document, dict):
             continue
-        units: object = document.get("units")
-        if isinstance(units, list):
-            for item in units:
-                if isinstance(item, str) and item:
-                    owned.add(item)
-        bridges: object = document.get("bridges")
-        if isinstance(bridges, list):
-            for item in bridges:
-                if isinstance(item, str) and item:
-                    owned.add(item)
+        for key in ("early_units", "units", "bridges"):
+            units: object = document.get(key)
+            if isinstance(units, list):
+                for item in units:
+                    if isinstance(item, str) and item:
+                        owned.add(item)
     return frozenset(owned)
 
 

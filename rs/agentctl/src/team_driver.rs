@@ -2031,9 +2031,10 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
         let mut missing = !desired.undecidable.is_empty()
             || rows.iter().any(|row| row["status"] == "fail")
             || self.client.panes().is_err();
+        let configured = self.config.configured_units();
         let pins = crate::team_verify::read_pins(
             &self.registry,
-            &self.config.units,
+            &configured,
             self.verify_options.state_dir.as_deref(),
         )
         .unwrap_or_default();
@@ -2042,7 +2043,7 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
             .filter(|row| row["status"] == "fail")
             .filter_map(|row| row["evidence"].as_str().map(str::to_owned))
             .collect();
-        for unit in &self.config.units {
+        for unit in &configured {
             if pins.reason_for(unit).is_some() {
                 continue;
             }
@@ -2270,12 +2271,13 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
             }
             TeamAction::StartUnit { unit } | TeamAction::ResetUnit { unit } => {
                 let reset = matches!(action, TeamAction::ResetUnit { .. });
-                if !self.config.units.iter().any(|found| found == unit) {
+                let configured = self.config.configured_units();
+                if !configured.iter().any(|found| found == unit) {
                     return Ok(refused("unit is not configured for this team"));
                 }
                 let pins = match crate::team_verify::read_pins(
                     &self.registry,
-                    &self.config.units,
+                    &configured,
                     self.verify_options.state_dir.as_deref(),
                 ) {
                     Ok(pins) => pins,
@@ -3401,6 +3403,93 @@ mod tests {
         fn in_initial_pid_namespace(&self) -> bool {
             self.initial_namespace
         }
+    }
+
+    #[test]
+    fn production_act_starts_an_early_unit_and_keeps_the_bridge_proof() {
+        // #1975: an early-only unit is configured for the driver, an
+        // unconfigured one still refuses, and a bridge still needs
+        // its live coordinator proof.
+        struct UnitHost {
+            calls: RefCell<Vec<Vec<String>>>,
+        }
+        impl Host for UnitHost {
+            fn boot_id(&self) -> crate::agent::AgentResult<String> {
+                Ok("boot-a".to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn now(&self) -> f64 {
+                100.0
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn run(
+                &self,
+                argv: &[String],
+                _cwd: Option<&Path>,
+                _timeout: Duration,
+            ) -> CommandOutcome {
+                self.calls.borrow_mut().push(argv.to_vec());
+                CommandOutcome {
+                    status: Some(0),
+                    ..CommandOutcome::default()
+                }
+            }
+        }
+        let root = temp_root("early-unit");
+        let registry = root.join("registry");
+        fs::write(
+            registry.join("restore.json"),
+            r#"{"schema": "agentctl-restore/v1", "early_units": ["early.service", "agentctl-bridge-chat.service"]}"#,
+        )
+        .unwrap();
+        let client =
+            crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
+                .unwrap();
+        let host = UnitHost {
+            calls: RefCell::new(Vec::new()),
+        };
+        let mut effects = ProductionEffects {
+            client: &client,
+            registry: registry.clone(),
+            host: &host,
+            config: crate::restore::RestoreConfig::load(&registry).unwrap(),
+            startup_timeout: Duration::from_secs(30),
+            wrkslots: None,
+            herdr_bin: PathBuf::from("/bin/herdr"),
+            verify_options: crate::team_verify::VerifyOptions {
+                state_dir: Some(root.join("state")),
+                ..crate::team_verify::VerifyOptions::default()
+            },
+            escalation: crate::team_escalate::EscalationConfig::default(),
+            hostname: "host-a".to_owned(),
+        };
+        let record = DriverRecord::new(&registry, &epoch("boot-a", None), 100.0);
+        let requester = RequesterRecord {
+            kind: "agent".to_owned(),
+            label: "test".to_owned(),
+            proof: "claimed".to_owned(),
+        };
+        let mut act = |unit: &str| {
+            effects
+                .act(
+                    &record,
+                    &TeamAction::StartUnit {
+                        unit: unit.to_owned(),
+                    },
+                    &json!({}),
+                    &requester,
+                )
+                .unwrap()
+        };
+        assert_eq!(act("early.service").status, "done");
+        assert_eq!(act("other.service").status, "refused");
+        let bridge = act("agentctl-bridge-chat.service");
+        assert_eq!(bridge.status, "refused");
+        assert_eq!(bridge.detail, "bridge target not live");
+        assert_eq!(host.calls.borrow().len(), 1, "{:?}", host.calls.borrow());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[derive(Default)]

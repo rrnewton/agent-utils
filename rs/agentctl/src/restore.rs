@@ -434,6 +434,11 @@ pub struct RestoreConfig {
     /// Other registries that name the coordinator.
     #[serde(default)]
     pub also_registered: Vec<AlsoRegistered>,
+    /// User units to reset and start right after the Herdr wait (and any
+    /// `herdr_unit` start), before any agent revive (#1975). A unit named
+    /// here must tolerate dead lanes; restore cannot prove that.
+    #[serde(default)]
+    pub early_units: Vec<String>,
     /// User units to reset and start after the agents, for example the chat bridge.
     #[serde(default)]
     pub units: Vec<String>,
@@ -506,6 +511,21 @@ pub struct RestoreConfig {
 }
 
 impl RestoreConfig {
+    /// Every configured team unit, early units first and a name kept
+    /// only once (#1975). Restore starts each list as written; every
+    /// other reader (watch repair, verify, manifest, driver) uses
+    /// this set, so an early-only unit keeps its configured facts.
+    #[must_use]
+    pub fn configured_units(&self) -> Vec<String> {
+        let mut units = Vec::new();
+        for unit in self.early_units.iter().chain(&self.units) {
+            if !units.contains(unit) {
+                units.push(unit.clone());
+            }
+        }
+        units
+    }
+
     /// Read and validate `<registry>/restore.json`; an absent file is an empty configuration.
     pub fn load(registry: &Path) -> Result<Self> {
         Self::load_inner(registry, true)
@@ -779,6 +799,7 @@ impl RestoreConfig {
             schema: CONFIG_SCHEMA.to_owned(),
             coordinator: None,
             also_registered: Vec::new(),
+            early_units: Vec::new(),
             units: Vec::new(),
             exclude: Vec::new(),
             agents: None,
@@ -834,8 +855,9 @@ impl RestoreConfig {
             ));
         }
         if self
-            .units
+            .early_units
             .iter()
+            .chain(&self.units)
             .chain(self.herdr_unit.iter())
             .chain(self.timers.iter().map(|timer| &timer.unit))
             .any(|unit| !unit_name(unit))
@@ -4226,6 +4248,28 @@ fn systemctl(host: &dyn Host, verb: &str, unit: &str) -> CommandOutcome {
     )
 }
 
+/// Reset and start one configured unit list as written (#1975): the
+/// early and late lists share these rows exactly. A failed start is a
+/// `failed` row with stderr; it changes neither completion nor the
+/// exit class, and no turnover pin gates a restore boot start.
+fn start_units(host: &dyn Host, units: &[String], dry_run: bool) -> Vec<Value> {
+    let mut rows = Vec::new();
+    for unit in units {
+        if dry_run {
+            rows.push(json!({"unit": unit, "action": "start", "dry_run": true}));
+            continue;
+        }
+        let _ = systemctl(host, "reset-failed", unit);
+        let started = systemctl(host, "start", unit);
+        rows.push(json!({
+            "unit": unit,
+            "action": if started.status == Some(0) { "started" } else { "failed" },
+            "detail": if started.status == Some(0) { Value::Null } else { json!(started.stderr.trim()) },
+        }));
+    }
+    rows
+}
+
 /// The registered names, in either registry layout, sorted; restore's own files never look like
 /// names.
 pub(crate) fn registered_names(registry: &Path) -> Result<Vec<String>> {
@@ -4345,8 +4389,9 @@ fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
             row["reason"].as_str().unwrap_or("no reason recorded")
         )
     };
-    let units = rows("units")
-        .iter()
+    let units = rows("early_units")
+        .into_iter()
+        .chain(rows("units"))
         .map(|row| {
             format!(
                 "{} {}",
@@ -4863,8 +4908,9 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
     rows
 }
 
-/// Repair whatever differs from the desired state: revive the coordinator, then the
-/// agents, then start the units, and write the per-boot report.
+/// Repair whatever differs from the desired state: start the early units,
+/// revive the coordinator, then the agents, then start the late units,
+/// and write the per-boot report.
 pub fn restore<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
@@ -5202,6 +5248,14 @@ pub fn restore<A: ManagedApi + ?Sized>(
             return Err(error);
         }
     };
+    // Early units (#1975), right after the Herdr wait and any
+    // `herdr_unit` start and before every revive, so an owner-facing
+    // bridge does not wait for each serial lane. Not gated on
+    // `herdr_ready`: late units start when Herdr or the certificate
+    // failed, and an early unit keeps that attempt. A manager
+    // failure above still starts nothing, as does a replay.
+    report["early_units"] = json!(start_units(host, &config.early_units, options.dry_run));
+    write_progress(&report);
     let mut coordinator_ok = config.coordinator.is_none();
     if herdr_ready {
         if let Some(name) = config.coordinator.as_deref() {
@@ -5975,21 +6029,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
         }
         report["tidy"] = json!(tidy);
     }
-    let mut units = Vec::new();
-    for unit in &config.units {
-        if options.dry_run {
-            units.push(json!({"unit": unit, "action": "start", "dry_run": true}));
-            continue;
-        }
-        let _ = systemctl(host, "reset-failed", unit);
-        let started = systemctl(host, "start", unit);
-        units.push(json!({
-            "unit": unit,
-            "action": if started.status == Some(0) { "started" } else { "failed" },
-            "detail": if started.status == Some(0) { Value::Null } else { json!(started.stderr.trim()) },
-        }));
-    }
-    report["units"] = json!(units);
+    report["units"] = json!(start_units(host, &config.units, options.dry_run));
     // One tab-hygiene run at the end of restore (#1971): canonical order
     // and bare-shell cultivation must not wait for a watch daemon that
     // may not be running. It shares the standalone grace clocks with
@@ -6775,7 +6815,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
     if !duties.unit_repair {
         findings.push(skipped("unit_repair"));
     } else {
-        for unit in &config.units {
+        for unit in &config.configured_units() {
             let state = match active_state(host, unit) {
                 Err(reason) => {
                     findings.push(unchecked("unit", unit, reason, Value::Null));
@@ -12585,6 +12625,51 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("line 2"), "{error}");
+        fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn early_units_load_validate_and_join_the_configured_set_once() {
+        // #1975 restore-boot-recovery.
+        let directory =
+            std::env::temp_dir().join(format!("restore-early-units-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(CONFIG_FILE);
+        let load = |text: &str| {
+            fs::write(&path, text).unwrap();
+            RestoreConfig::load(&directory)
+        };
+        let config = load(
+            r#"{"schema": "agentctl-restore/v1", "early_units": ["bridge.service", "watch.service"], "units": ["bridge.service", "late.service"]}"#,
+        )
+        .unwrap();
+        assert_eq!(config.early_units, ["bridge.service", "watch.service"]);
+        assert_eq!(
+            config.configured_units(),
+            ["bridge.service", "watch.service", "late.service"]
+        );
+        assert!(config.unknown_paths().is_empty());
+        for refused in [
+            r#"{"schema": "agentctl-restore/v1", "early_units": ["--now"]}"#,
+            r#"{"schema": "agentctl-restore/v1", "early_units": "bridge.service"}"#,
+            r#"{"schema": "agentctl-restore/v1", "early_units": ["a.service"], "early_units": ["b.service"]}"#,
+        ] {
+            assert!(load(refused).is_err(), "{refused}");
+        }
+        let notice = notice_text(
+            &json!({
+                "boot_id": "boot-a",
+                "early_units": [{"unit": "bridge.service", "action": "started"}],
+                "units": [{"unit": "late.service", "action": "failed"}],
+            }),
+            None,
+            Path::new("/reports/boot-a.json"),
+        );
+        assert!(
+            notice.contains("Units: bridge.service started; late.service failed."),
+            "{notice}"
+        );
         fs::remove_dir_all(&directory).unwrap();
     }
 

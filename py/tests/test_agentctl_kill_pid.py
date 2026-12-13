@@ -105,6 +105,16 @@ def test_owned_unit_main_pid_is_signalled(registry: Path) -> None:
     assert killer.sent == [(4242, int(signal.SIGTERM))]
 
 
+def test_early_unit_main_pid_is_signalled(registry: Path) -> None:
+    (registry / "restore.json").write_text(
+        json.dumps({"early_units": ["chat-bridge.service"]}), encoding="utf-8")
+    view = FakeProc({4242: proc(4242, ("agentctl", "chat", "run"), 111, "/elsewhere")})
+    units = FakeUnits((UnitInfo(name="chat-bridge.service", main_pid=4242),))
+    killer = FakeKiller()
+    kill(registry, view, units, killer, 4242, "agentctl chat run", 111)
+    assert killer.sent == [(4242, int(signal.SIGTERM))]
+
+
 @pytest.mark.parametrize(("info", "units", "expect", "start", "reason"), [
     (proc(4242, ("/usr/lib/systemd/systemd", "--user"), 111, "/team"),
      (), "systemd --user", 111, "user-manager"),

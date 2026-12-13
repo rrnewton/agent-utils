@@ -315,7 +315,7 @@ def _valid_resume_brief(value: object) -> bool:
 def _valid_restore(document: _ConfigObject) -> bool:
     """Mirror RestoreConfig::load plus validate, field by field."""
     known = {
-        "schema", "coordinator", "also_registered", "units", "exclude",
+        "schema", "coordinator", "also_registered", "early_units", "units", "exclude",
         "agents", "certificate_file", "certificate_fetch",
         "certificate_wait_seconds", "herdr_version", "startup_delay_seconds",
         "herdr_wait_seconds", "report_dir", "herdr_unit", "timers",
@@ -353,6 +353,11 @@ def _valid_restore(document: _ConfigObject) -> bool:
             return False
         if not _agent_name(entry.get("name")):
             return False
+    early_units = document.get("early_units", [])
+    if not _is_str_list(early_units) or any(
+        not _unit_name(unit) for unit in early_units
+    ):
+        return False
     units = document.get("units", [])
     if not _is_str_list(units) or any(not _unit_name(unit) for unit in units):
         return False
@@ -523,9 +528,10 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
     _ok, restore_document = _read_json(registry / "restore.json")
     restore_units: list[str] = []
     if isinstance(restore_document, dict):
-        units = restore_document.get("units")
-        if isinstance(units, list):
-            restore_units = [unit for unit in units if isinstance(unit, str)]
+        for key in ("early_units", "units"):
+            units = restore_document.get(key)
+            if isinstance(units, list):
+                restore_units.extend(unit for unit in units if isinstance(unit, str))
     keeper_serves: bool | None = None
     keeper_state_dir: str | None = None
     # The keeper's ExecStart is read while it runs and while it is

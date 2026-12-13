@@ -1434,14 +1434,16 @@ In order, it:
    fail, and that down Herdr is not probed again for the headless viewers,
    which read `unproven` with the sampled detail. Planning against a live
    Herdr queries it more, as it must;
-6. revives the coordinator (`coordinator` in `restore.json`, else the registry's
+6. runs `systemctl --user reset-failed` and `start` for each `early_units`
+   entry, before any revive, and records the rows under `early_units`;
+7. revives the coordinator (`coordinator` in `restore.json`, else the registry's
    designated coordinator; when the two disagree, or the designation cannot be
    read, it keeps `restore.json`'s and records `designation_problem` in the
    report) from its launch spec, then makes every registry in
    `also_registered` name its new pane: the same pane has its anchors replaced,
    and an adopted record left on the old pane is retired (bound to its exact
    token and bytes) and the live pane adopted under the same name;
-7. revives every other dead agent one at a time, managers before the agents
+8. revives every other dead agent one at a time, managers before the agents
    they manage at every depth of the control tree, waiting
    `startup_delay_seconds` (default 20) after each launch, promotes each live
    `launch_failed` record, and records every refusal with its reason; a live
@@ -1471,8 +1473,8 @@ In order, it:
    resolved again: a harness already gone is reported `died-after-launch`
    and the boot stays incomplete, so a retry attempts it again instead of
    a rerun reading already-restored;
-8. runs `systemctl --user reset-failed` and `start` for each of `units`;
-9. queues one recovery notice for the coordinator (message ID
+9. runs `systemctl --user reset-failed` and `start` for each of `units`;
+10. queues one recovery notice for the coordinator (message ID
    `restore-` and the first 8 characters of the boot ID, so it is sent once per
    boot): what was revived and where, what started fresh and why, what was
    promoted or refused and why, the units, the slot images, and the report path.
@@ -1542,7 +1544,8 @@ a newer `agentctl` does not stop an older one:
   "schema": "agentctl-restore/v1",
   "coordinator": "coordinator",
   "also_registered": [{"registry": "/home/me/.local/state/bridge/registry", "name": "coordinator"}],
-  "units": ["chat-bridge.service"],
+  "early_units": ["chat-bridge.service"],
+  "units": ["agent-watch.service"],
   "exclude": ["stale-record"],
   "startup_delay_seconds": 20,
   "herdr_wait_seconds": 300,
@@ -1555,6 +1558,19 @@ a newer `agentctl` does not stop an older one:
   "scheduled": [{"name": "nightly-backup", "on_calendar": "daily", "command": ["/home/me/bin/backup", "--quiet"]}]
 }
 ```
+
+`early_units` is for a unit that must not wait for each serial revive, such
+as an owner-facing bridge; name only a unit that tolerates dead lanes,
+because restore proves only whether systemd accepted the start, and a hung
+start can delay revives by its 90-second `systemctl` bound. Early units are
+attempted even when Herdr or the certificate failed, as late units are, and
+no turnover pin gates either restore start. A failed start is a report row
+only; it stops no revive and changes neither completion nor the exit class.
+A dry run records both lists and runs no unit command, and a completed-epoch
+replay starts nothing. A name in both lists gets an attempt in both, while
+watch repair, team verify, the manifest and the driver check it once. An
+older agentctl warns about and ignores `early_units`, so it does not start an
+early-only unit at all.
 
 The report records its epoch under `epoch` (`boot_id` plus the user manager's
 identity, also shown by a replay as `replayed_epoch` beside `replayed_report`).
@@ -1848,7 +1864,7 @@ checks and repairs:
 | check | repair |
 |---|---|
 | the Herdr server answers | `systemctl --user start` the `herdr_unit` |
-| each of `units` is active | `reset-failed`, then `start`, unless a turnover pin holds it |
+| each early or late unit is active, once each | `reset-failed`, then `start`, unless a turnover pin holds it |
 | each of `timers` is active, will fire again (a timer whose service is running, `SubState=running`, has no next elapse until it stops, and passes), and fired within `max_age_seconds` | `restart` the timer; if it still never fires, start the service it triggers once, which gives a timer that counts from its service's last run a base again. A timer an operator stopped (`ActiveState=inactive`) is never started: it is reported once per stop as stopped by the operator, unless its entry sets `"repair_stopped": true`. Turnover pins hold timers and the services they trigger, below |
 | the service each timer triggers did not fail on its last run (`Result=`, which honours `SuccessExitStatus=`) | none: restarting cannot fix a service that fails on every run, so this is only reported |
 | slot images are mounted (first pass, then every tenth) | `wrkslots image status` |
@@ -1915,7 +1931,7 @@ Watch settings read on every pass live in `REGISTRY/watch.json` (schema
 true). The same keys in `restore.json` still work as a fallback with a
 warning naming `watch.json`; a key set in both files is refused naming both
 paths. `restore.json` is read once per boot by `restore`, which ignores
-`watch.json`; it still gives watch its `coordinator` and `units`. Each duty
+`watch.json`; it still gives watch its `coordinator`, `early_units` and `units`. Each duty
 — `notify`, `status_requests`, `tab_hygiene`, `unit_repair`, `herdr`,
 `slot_images`, `restore_check`, `queue_drain` — defaults on, exactly as
 before duties existed. An off duty is `skipped-by-config` in every pass

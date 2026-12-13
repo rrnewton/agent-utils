@@ -4,7 +4,8 @@ Use this guide when an agentctl team has stopped working: the coordinator doesn'
 are missing from Herdr, or the chat bridge restart-loops. A **team** is one registry directory
 (`<team>/.agentctl`) holding agent records, launch profiles and `restore.json`. Its **lead** is the
 designated coordinator. Its **units** are its systemd user services (Herdr server, chat bridge,
-watcher). The [`team-restore` skill](../../../skills/team-restore/SKILL.md) holds the same protocol
+watcher): `early_units` in `restore.json` start right after the Herdr wait, before any revive,
+and `units` start after the agents. The [`team-restore` skill](../../../skills/team-restore/SKILL.md) holds the same protocol
 for an agent to follow.
 
 Every command below takes the registry as `--registry R`. Run them from the host's own PID

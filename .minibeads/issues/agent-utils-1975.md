@@ -8,7 +8,7 @@ labels:
 - restore
 - wrkslots
 created_at: 2026-11-20T13:51:20-05:00
-updated_at: 2026-11-20T13:51:20-05:00
+updated_at: 2026-12-13T05:05:39-08:00
 ---
 
 # Description
@@ -44,3 +44,7 @@ Related: #1934 agentctl-restore-muse-sessions-and-timeout (session capture at la
 Follow-up: a hung (not dead) FUSE mount can still block `statvfs` uninterruptibly in-process in both editions (the bounded child probe was not reused: slotimage cannot import cli, the Rust core injects facts); the fast ENOTCONN crash from the 2026-11-20 boot is covered.
 
 Item (6) decision (2026-11-20, design priced and approved): option (a) — `write-handoff --supersede-own-checkpoint --reason TEXT`, an owner-authenticated generation bump gated on the existing sidecar being completed, never read into the retirement queue, and never under an in-effect owner release. The immutability line becomes "immutable once read or released", stated in the verb help and the USER_GUIDE. Persisted: the row's existing `generation` field +1 and one `active-state-recorded` event with `action = "handoff-checkpoint-superseded"` (reported to the lead coordinator before landing so the pinned older reader's team can clear the string); no sidecar schema change. Superseded checkpoint sidecars stay on disk as audit evidence — teaching archive/cleanup to retire superseded generations is a follow-up, not part of this change. Interim path until it lands: the coordinator recipe (read-handoff, supersede-handoff, write-handoff) written into the wrkslots skill. Compatibility is tested against the consumer's pinned older wrkslots reader, not only this lane's base.
+
+Early units (2026-12-13, [spacecraft-preview]): done, and this issue stays open for the rest. Optional top-level `restore.json:early_units[]` is reset and started right after the Herdr wait and any `herdr_unit` start, after manager creation and before every revive; late `units` still start after every lane. The report gains additive `early_units` rows, progress is written after them, and `restore --write-agents --apply` preserves the key. Early starts keep today's rules: attempted when Herdr or the certificate failed, no turnover-pin gate, a failure is a row only, a dry run runs no unit command, and a completed-epoch replay starts nothing. A name in both lists gets an attempt in both; watch repair, team verify, the manifest, the driver, tabs boot presence and removal, and kill-pid see the configured set once. An older agentctl warns about and ignores the key, so it does not start an early-only unit. Restore cannot prove an early unit tolerates dead lanes; the operator names it early, a hung start can delay revives by the 90-second `systemctl` bound, and the report shows only whether systemd accepted the start.
+
+Still open: priority-agent order, parallel revives, the per-boot log and recovery tab, the revive-session and stopping remainders, and the restore timeout conflict. This slice does not settle the timeout: this issue asks for 7200 seconds, while the shipped units and team-restore skill treat 1800 seconds as a per-attempt watchdog and say not to raise it.

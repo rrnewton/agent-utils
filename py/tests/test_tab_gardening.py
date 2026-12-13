@@ -273,6 +273,8 @@ def test_invalid_configs_the_rust_loader_rejects_are_unknown(
         ("watch.json", {"duties": {"tab_hygiene": True}}),
         ("restore.json", {"schema": "agentctl-restore/v1", "units": "agent-watch.service"}),
         ("restore.json", {"schema": "agentctl-restore/v1", "units": ["not a unit"]}),
+        ("restore.json", {"schema": "agentctl-restore/v1", "early_units": "x.service"}),
+        ("restore.json", {"schema": "agentctl-restore/v1", "early_units": ["not a unit"]}),
         ("restore.json", {"schema": "agentctl-restore/v1", "coordinator": "Bad Name"}),
         ("restore.json", {"units": []}),
     ]
@@ -447,3 +449,24 @@ def test_scheduled_c1_controls_are_rejected_like_rust(
     status = tab_hygiene_status(registry)
     assert status["state"] == "unknown", status
     assert status["duty_tab_hygiene"] is None
+
+
+def test_early_keeper_is_boot_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #1975: the Python mirror validates early_units and reads it
+    # for boot presence, as the Rust detection does.
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, timer=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot=_boot(), checked_at=time.time())
+    (registry / "restore.json").write_text(json.dumps({
+        "schema": "agentctl-restore/v1",
+        "early_units": ["agent-watch.service"],
+    }))
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on", status
+    assert status["via"] == "timer"
+    assert "enabled for boot" in str(status["detail"])
+    assert status["fix"] == "agentctl tabs enable --timer"
+    assert status["duty_tab_hygiene"] is True

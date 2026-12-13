@@ -967,9 +967,9 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
             )
         })
         .collect();
-    let pins = read_pins(registry, &config.units, options.state_dir.as_deref());
-    let unit_outcomes: Vec<(String, CommandOutcome)> = config
-        .units
+    let configured = config.configured_units();
+    let pins = read_pins(registry, &configured, options.state_dir.as_deref());
+    let unit_outcomes: Vec<(String, CommandOutcome)> = configured
         .iter()
         .map(|unit| {
             let outcome = host.run(
@@ -1052,7 +1052,7 @@ pub(crate) fn verify_team_from_snapshot<A: ManagedApi + ?Sized>(
             None,
         ));
     }
-    if config.units.is_empty() {
+    if config.configured_units().is_empty() {
         checks.push(row(
             "units-bridges",
             "skipped",
@@ -1746,6 +1746,63 @@ mod tests {
             .collect();
         assert_eq!(unit_rows.len(), 2, "{report}");
         assert!(unit_rows.iter().all(|row| row["status"] == "pass"));
+        let _ = fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn snapshot_checks_early_units_once_with_their_pins() {
+        // #1975: manifest reuses this snapshot, so an early-only
+        // unit keeps its verify and manifest facts.
+        let registry = temp_registry("snapshot-early-units");
+        let found = config(
+            &registry,
+            r#"{"schema": "agentctl-restore/v1", "early_units": ["a.service"], "units": ["a.service", "b.service"]}"#,
+        );
+        fs::create_dir_all(registry.join("turnover-pins")).unwrap();
+        fs::write(registry.join("turnover-pins/a.service.pin"), "window\n").unwrap();
+        let options = VerifyOptions {
+            state_dir: Some(registry.join("state")),
+            ack_timeout_seconds: 1800,
+            dismiss_allowlisted: false,
+            tab_socket: None,
+        };
+        let client =
+            crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
+                .unwrap();
+        let host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let snapshot =
+            collect_team_probe_snapshot(&client, &registry, &host, &found, &options).unwrap();
+        assert_eq!(
+            snapshot
+                .unit_outcomes
+                .iter()
+                .map(|(unit, _)| unit.as_str())
+                .collect::<Vec<_>>(),
+            ["a.service", "b.service"]
+        );
+        let report =
+            verify_team_from_snapshot(&client, &registry, &found, &options, &snapshot).unwrap();
+        let checks = report["checks"].as_array().unwrap();
+        let early: Vec<&Value> = checks
+            .iter()
+            .filter(|row| row["name"] == "units-bridges" && row["subject"] == "a.service")
+            .collect();
+        assert_eq!(early.len(), 1, "{report}");
+        assert!(
+            early[0]["evidence"]
+                .as_str()
+                .unwrap()
+                .contains("pinned: window"),
+            "{report}"
+        );
+        assert!(
+            checks
+                .iter()
+                .all(|row| row["evidence"] != "no units configured"),
+            "{report}"
+        );
         let _ = fs::remove_dir_all(&registry);
     }
 

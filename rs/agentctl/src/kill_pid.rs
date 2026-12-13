@@ -385,7 +385,7 @@ pub fn load_owned_units(registry: &Path) -> BTreeSet<String> {
         let Ok(document) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
-        for key in ["units", "bridges"] {
+        for key in ["early_units", "units", "bridges"] {
             if let Some(items) = document.get(key).and_then(Value::as_array) {
                 for item in items {
                     if let Some(name) = item.as_str().filter(|name| !name.is_empty()) {
@@ -867,6 +867,38 @@ mod tests {
         let log = fs::read_to_string(registry.join(LOG_NAME)).expect("log");
         assert!(log.contains("\"pid\":4242"), "{log}");
         assert!(log.contains("agentctl-kill-pid/v2"), "{log}");
+    }
+
+    #[test]
+    fn early_unit_main_pid_is_owned() {
+        // #1975: early_units carries the same ownership fact as units.
+        let (_dir, registry) = temp_registry();
+        fs::write(
+            registry.join("restore.json"),
+            r#"{"early_units": ["chat-bridge.service"]}"#,
+        )
+        .unwrap();
+        let proc = FakeProc {
+            processes: RefCell::new(BTreeMap::from([(
+                4242,
+                process(4242, &["agentctl", "chat", "run"], 111, Some("/elsewhere")),
+            )])),
+        };
+        let killer = FakeKiller::default();
+        run(
+            &registry,
+            &proc,
+            vec![UnitInfo {
+                name: "chat-bridge.service".to_owned(),
+                main_pid: 4242,
+            }],
+            &killer,
+            4242,
+            "agentctl chat run",
+            111,
+        )
+        .expect("early unit main pid must be owned");
+        assert_eq!(killer.sent.borrow().as_slice(), [(4242, libc::SIGTERM)]);
     }
 
     #[test]

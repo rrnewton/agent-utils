@@ -18,6 +18,7 @@ struct ScriptedHost {
     calls: RefCell<Vec<Vec<String>>>,
     cwds: RefCell<Vec<Option<PathBuf>>>,
     timeouts: RefCell<Vec<Duration>>,
+    calls_at: RefCell<Vec<f64>>,
     answers: RefCell<Vec<(String, Option<String>, CommandOutcome)>>,
 }
 
@@ -31,6 +32,7 @@ impl ScriptedHost {
             calls: RefCell::new(Vec::new()),
             cwds: RefCell::new(Vec::new()),
             timeouts: RefCell::new(Vec::new()),
+            calls_at: RefCell::new(Vec::new()),
             answers: RefCell::new(Vec::new()),
         }
     }
@@ -108,6 +110,14 @@ impl ScriptedHost {
     fn timeouts(&self) -> Vec<Duration> {
         self.timeouts.borrow().clone()
     }
+
+    /// Every recorded call with the scripted clock at that call.
+    fn commands_at(&self) -> Vec<(String, f64)> {
+        self.commands()
+            .into_iter()
+            .zip(self.calls_at.borrow().iter().copied())
+            .collect()
+    }
 }
 
 impl Host for ScriptedHost {
@@ -157,6 +167,7 @@ impl ScriptedHost {
         self.calls.borrow_mut().push(argv.to_vec());
         self.cwds.borrow_mut().push(cwd.map(Path::to_path_buf));
         self.timeouts.borrow_mut().push(timeout);
+        self.calls_at.borrow_mut().push(self.now.get());
         let joined = argv.join(" ");
         let cwd_text = cwd.map_or_else(String::new, |path| path.display().to_string());
         let mut answers = self.answers.borrow_mut();
@@ -352,6 +363,195 @@ fn restore_remounts_first_revives_then_starts_units_and_is_idempotent() {
     )
     .unwrap();
     assert_eq!(forced["agents"][0]["action"], "skipped", "{forced}");
+}
+
+#[test]
+fn restore_starts_early_units_before_revives_and_late_units_after() {
+    // #1975 restore-boot-recovery: an early bridge does not wait for
+    // each serial lane. The scripted clock moves only for the lane's
+    // 7-second startup delay, so early calls at the first clock and
+    // late calls after it prove the order around the revive.
+    let fixture = Fixture::new();
+    dead_named(&fixture, "lead");
+    dead_named(&fixture, "alpha");
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        early_units: vec!["bridge.service".to_owned()],
+        units: vec!["late.service".to_owned()],
+        ..config(&fixture, Some("lead"))
+    };
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert_eq!(report["coordinator"]["action"], "revived", "{report}");
+    assert_eq!(agent_row(&report, "alpha")["action"], "revived", "{report}");
+    assert_eq!(report["early_units"][0]["unit"], "bridge.service");
+    assert_eq!(report["early_units"][0]["action"], "started", "{report}");
+    assert_eq!(report["units"][0]["unit"], "late.service");
+    assert_eq!(report["units"][0]["action"], "started", "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+    let systemctl: Vec<(String, f64)> = host
+        .commands_at()
+        .into_iter()
+        .filter(|(command, _)| command.contains("systemctl --user"))
+        .collect();
+    assert_eq!(
+        systemctl,
+        [
+            (
+                "systemctl --user reset-failed bridge.service".to_owned(),
+                2_000_000_000.0
+            ),
+            (
+                "systemctl --user start bridge.service".to_owned(),
+                2_000_000_000.0
+            ),
+            (
+                "systemctl --user reset-failed late.service".to_owned(),
+                2_000_000_007.0
+            ),
+            (
+                "systemctl --user start late.service".to_owned(),
+                2_000_000_007.0
+            ),
+        ]
+    );
+    let calls = host.commands().len();
+    let again = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert_eq!(again["action"], "already-restored", "{again}");
+    assert_eq!(again["early_units"], report["early_units"], "{again}");
+    assert_eq!(
+        host.commands().len(),
+        calls,
+        "a replay starts no unit again"
+    );
+}
+
+#[test]
+fn early_unit_failure_dry_run_and_certificate_gate_keep_todays_rules() {
+    // #1975: a failed early start is a row only, a dry run starts
+    // nothing, and a failed certificate still gets both attempts.
+    let fixture = Fixture::new();
+    dead_agent(&fixture);
+    let host = ScriptedHost::new();
+    host.answer("start bridge.service", 1, "", "bridge refused\n");
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        early_units: vec!["bridge.service".to_owned()],
+        units: vec!["late.service".to_owned()],
+        ..config(&fixture, None)
+    };
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert_eq!(report["early_units"][0]["action"], "failed", "{report}");
+    assert_eq!(report["early_units"][0]["detail"], "bridge refused");
+    assert_eq!(agent_row(&report, "lane")["action"], "revived", "{report}");
+    assert_eq!(report["units"][0]["action"], "started", "{report}");
+    assert_eq!(report["complete"], true, "{report}");
+    assert_eq!(restore_exit_code(&report, false), 0, "{report}");
+
+    let fixture = Fixture::new();
+    dead_agent(&fixture);
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        early_units: vec!["bridge.service".to_owned()],
+        units: vec!["bridge.service".to_owned(), "late.service".to_owned()],
+        ..config(&fixture, None)
+    };
+    let dry = restore(
+        &fixture.client,
+        &registry,
+        &host,
+        &config,
+        &RestoreOptions {
+            dry_run: true,
+            ..options(None)
+        },
+    )
+    .unwrap();
+    // A name in both lists is attempted in both: restore does not
+    // deduplicate its start lists.
+    assert_eq!(
+        dry["early_units"],
+        json!([{"unit": "bridge.service", "action": "start", "dry_run": true}])
+    );
+    assert_eq!(dry["units"][0]["unit"], "bridge.service", "{dry}");
+    assert_eq!(dry["units"][1]["unit"], "late.service", "{dry}");
+    assert!(dry["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["action"] == "start" && row["dry_run"] == true));
+    assert!(
+        host.commands()
+            .iter()
+            .all(|command| !command.contains("systemctl")),
+        "{:?}",
+        host.commands()
+    );
+
+    let fixture = Fixture::new();
+    dead_agent(&fixture);
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = RestoreConfig {
+        early_units: vec!["bridge.service".to_owned()],
+        units: vec!["late.service".to_owned()],
+        certificate_file: Some(fixture.root.join("missing-cert.pem")),
+        certificate_wait_seconds: Some(0),
+        ..config(&fixture, None)
+    };
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert_eq!(report["certificate"]["present"], false, "{report}");
+    assert!(report["agents"]
+        .as_array()
+        .is_none_or(|rows| rows.is_empty()));
+    assert_eq!(report["early_units"][0]["action"], "started", "{report}");
+    assert_eq!(report["units"][0]["action"], "started", "{report}");
+    assert_eq!(report["complete"], false, "{report}");
+}
+
+#[test]
+fn write_agents_apply_preserves_early_units() {
+    let fixture = Fixture::new();
+    dead_agent(&fixture);
+    let registry = fixture.root.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(
+        registry.join("restore.json"),
+        json!({
+            "schema": "agentctl-restore/v1",
+            "early_units": ["bridge.service"],
+            "units": ["late.service"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let written = crate::restore::spec_write_agents(&fixture.client, &registry, true).unwrap();
+    assert_eq!(written["action"], "written", "{written}");
+    let loaded = RestoreConfig::load(&registry).unwrap();
+    assert_eq!(loaded.early_units, ["bridge.service"]);
+    assert_eq!(loaded.units, ["late.service"]);
+}
+
+#[test]
+fn watch_checks_an_early_unit_once() {
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = RestoreConfig {
+        early_units: vec!["bridge.service".to_owned()],
+        units: vec!["bridge.service".to_owned()],
+        ..config(&fixture, None)
+    };
+    script_unit_states(&host, "bridge.service", &["active"]);
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let units: Vec<&Value> = findings
+        .iter()
+        .filter(|row| row["check"] == "unit")
+        .collect();
+    assert_eq!(units.len(), 1, "{findings:?}");
+    assert_eq!(units[0]["subject"], "bridge.service");
+    assert_eq!(units[0]["ok"], true, "{units:?}");
 }
 
 #[test]

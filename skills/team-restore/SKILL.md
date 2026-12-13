@@ -7,8 +7,9 @@ description: Bring an agent team back after an outage (reboot, a restart of the 
 
 A **team** is a directory with one agentctl registry (`<team>/.agentctl`): the agent records, launch
 profiles and `restore.json`. The team is the unit of restore. Its **lead** is its designated coordinator.
-Its **units** are its systemd user services (chat bridge, watcher), started after the agents. Restore
-brings back every agent whose record says it was running at shutdown, then the units.
+Its **units** are its systemd user services (chat bridge, watcher). Restore starts
+`early_units` right after the Herdr wait, brings back every agent whose record says it was
+running at shutdown, then starts the late `units`.
 
 The installed command is the authority for flags and exit codes: `agentctl restore --help`,
 `agentctl team --help`. This skill is the protocol around it. The same protocol, written for a

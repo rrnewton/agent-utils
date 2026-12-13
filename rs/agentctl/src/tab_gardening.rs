@@ -215,7 +215,8 @@ pub fn set_tab_hygiene_duty(registry: &Path, on: bool) -> Result<bool> {
 }
 
 /// Record `unit` in `restore.json` units so the next boot restore
-/// starts the runner. Returns whether anything was written.
+/// starts the runner, unless either unit list already names it
+/// (#1975). Returns whether anything was written.
 ///
 /// # Errors
 ///
@@ -227,6 +228,14 @@ pub fn record_restore_unit(registry: &Path, unit: &str) -> Result<bool> {
     let object = doc
         .as_object_mut()
         .ok_or_else(|| fail(format!("{} is not a JSON object", path.display())))?;
+    if let Some(early) = object.get("early_units") {
+        let early = early
+            .as_array()
+            .ok_or_else(|| fail(format!("{} early_units is not an array", path.display())))?;
+        if early.iter().any(|entry| entry.as_str() == Some(unit)) {
+            return Ok(false);
+        }
+    }
     let units = object
         .entry("units".to_owned())
         .or_insert_with(|| json!([]));
@@ -251,9 +260,9 @@ pub fn record_restore_unit(registry: &Path, unit: &str) -> Result<bool> {
     Ok(true)
 }
 
-/// Remove `units` from `restore.json` units so the next boot restore
-/// no longer starts them (#2878 M3). Returns whether anything was
-/// written.
+/// Remove `units` from both `restore.json` unit lists so the next
+/// boot restore no longer starts them (#2878 M3, #1975). Returns
+/// whether anything was written.
 ///
 /// # Errors
 ///
@@ -266,23 +275,30 @@ pub fn remove_restore_units(registry: &Path, units: &[&str]) -> Result<bool> {
     let object = doc
         .as_object_mut()
         .ok_or_else(|| fail(format!("{} is not a JSON object", path.display())))?;
-    let Some(entries) = object.get_mut("units") else {
-        return Ok(false);
-    };
-    let entries = entries
-        .as_array_mut()
-        .ok_or_else(|| fail(format!("{} units is not an array", path.display())))?;
-    let before = entries.len();
-    entries.retain(|entry| !units.iter().any(|unit| entry.as_str() == Some(unit)));
-    if entries.len() == before {
+    let mut changed = false;
+    for key in ["early_units", "units"] {
+        let Some(entries) = object.get_mut(key) else {
+            continue;
+        };
+        let entries = entries
+            .as_array_mut()
+            .ok_or_else(|| fail(format!("{} {key} is not an array", path.display())))?;
+        let before = entries.len();
+        entries.retain(|entry| !units.iter().any(|unit| entry.as_str() == Some(unit)));
+        changed |= entries.len() != before;
+    }
+    if !changed {
         return Ok(false);
     }
     write_json_atomic(&path, &doc)?;
-    let loaded = RestoreConfig::load(registry)?.units;
-    if units
-        .iter()
-        .any(|unit| loaded.iter().any(|entry| entry == unit))
-    {
+    let loaded = RestoreConfig::load(registry)?;
+    if units.iter().any(|unit| {
+        loaded
+            .early_units
+            .iter()
+            .chain(&loaded.units)
+            .any(|entry| entry == unit)
+    }) {
         return Err(fail(format!(
             "{} did not reload without units {}",
             path.display(),
@@ -533,10 +549,15 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
     let restore_units = read_json_opt(&registry.join(crate::restore::CONFIG_FILE))
         .ok()
         .flatten()
-        .and_then(|doc| doc.get("units").and_then(Value::as_array).cloned())
-        .map(|units| {
-            units
-                .iter()
+        .map(|doc| {
+            ["early_units", "units"]
+                .into_iter()
+                .flat_map(|key| {
+                    doc.get(key)
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default()
+                })
                 .filter_map(|unit| unit.as_str().map(str::to_owned))
                 .collect()
         })
@@ -614,7 +635,7 @@ fn health_problem(facts: &RunnerFacts) -> Option<String> {
 
 /// Whether the keeper will start at boot for this registry: systemd-
 /// enabled with an `ExecStart` serving it, or listed in this
-/// registry's `restore.json` units without serving another registry.
+/// registry's `restore.json` unit lists without serving another registry.
 fn keeper_boot_present(facts: &RunnerFacts) -> bool {
     (facts.keeper_enabled == Some(true) && facts.keeper_serves == Some(true))
         || (facts.restore_units.iter().any(|unit| unit == KEEPER_UNIT)
@@ -622,7 +643,7 @@ fn keeper_boot_present(facts: &RunnerFacts) -> bool {
 }
 
 /// Whether the timer will start at boot: systemd-enabled, or listed
-/// in `restore.json` units. The timer unit name is per-registry, so
+/// in a `restore.json` unit list. The timer unit name is per-registry, so
 /// either presence is this registry's.
 fn timer_boot_present(facts: &RunnerFacts, registry: &Path) -> bool {
     facts.timer_enabled == Some(true)
@@ -1983,7 +2004,7 @@ fn state_command(registry: &Path) -> String {
 }
 
 /// Clear the other runner's boot presence (#2878 M3): systemd-disable
-/// it and remove it from `restore.json` units, so enabling one runner
+/// it and remove it from both `restore.json` unit lists, so enabling one runner
 /// never leaves both to start at boot. The active-other case refuses
 /// earlier; a keeper serving another registry is never disabled
 /// (only this registry's restore listing is dropped). An unprovable
@@ -2042,7 +2063,7 @@ fn clear_other_runner(
                 (
                     format!("removing {KEEPER_UNIT} from restore.json units failed: {error}"),
                     format!(
-                        "remove {KEEPER_UNIT} from restore.json units in the registry, \
+                        "remove {KEEPER_UNIT} from restore.json units and early_units in the registry, \
                          fixing restore.json if it cannot be read or written, \
                          then rerun agentctl tabs enable --timer"
                     ),
@@ -2082,7 +2103,7 @@ fn clear_other_runner(
                 (
                     format!("removing {timer} from restore.json units failed: {error}"),
                     format!(
-                        "remove {timer} and {service} from restore.json units in the registry, \
+                        "remove {timer} and {service} from restore.json units and early_units in the registry, \
                          fixing restore.json if it cannot be read or written, \
                          then rerun agentctl tabs enable"
                     ),
@@ -3847,6 +3868,44 @@ mod tests {
         );
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(root2);
+    }
+
+    #[test]
+    fn early_runner_is_boot_present_recorded_once_and_removed_from_both_lists() {
+        // #1975: a hand-edited early keeper must not vanish from
+        // detection or resurrect after a runner switch.
+        let (root, registry) = scratch("early-runner");
+        fs::write(
+            registry.join("restore.json"),
+            json!({
+                "schema": "agentctl-restore/v1",
+                "early_units": [KEEPER_UNIT],
+                "units": [KEEPER_UNIT, "late.service"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let facts = detect_runner(&registry, &host, Some(&host.health_path));
+        assert!(keeper_boot_present(&facts), "{facts:?}");
+        assert!(!record_restore_unit(&registry, KEEPER_UNIT).unwrap());
+        assert!(remove_restore_units(&registry, &[KEEPER_UNIT]).unwrap());
+        let loaded = RestoreConfig::load(&registry).unwrap();
+        assert!(loaded.early_units.is_empty(), "{loaded:?}");
+        assert_eq!(loaded.units, ["late.service"]);
+        assert!(!remove_restore_units(&registry, &[KEEPER_UNIT]).unwrap());
+        // An early-only listing is still boot presence, and recording
+        // it writes nothing late.
+        fs::write(
+            registry.join("restore.json"),
+            json!({"schema": "agentctl-restore/v1", "early_units": [KEEPER_UNIT]}).to_string(),
+        )
+        .unwrap();
+        let facts = detect_runner(&registry, &host, Some(&host.health_path));
+        assert!(keeper_boot_present(&facts), "{facts:?}");
+        assert!(!record_restore_unit(&registry, KEEPER_UNIT).unwrap());
+        assert!(RestoreConfig::load(&registry).unwrap().units.is_empty());
+        let _ = fs::remove_dir_all(root);
     }
 
     fn enable_options(root: &Path, timer: bool) -> EnableOptions {

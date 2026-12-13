@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.0] - 2026-12-13
+
+### Added
+
+- `restore.json` `early_units`: optional user units restore resets and
+  starts right after the Herdr wait, before any revive, recorded under
+  `early_units` in the report (#1975 restore-boot-recovery). Late `units`
+  are unchanged, and an early unit remains a configured team unit for watch
+  repair, team verify, the manifest, the driver, tabs and kill-pid. An older
+  agentctl ignores the key and does not start an early-only unit.
+
 ## [0.2.2] - 2026-12-13
 
 ### Fixed
