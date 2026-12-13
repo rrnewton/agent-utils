@@ -279,20 +279,12 @@ fn slot_boxed_shell(state: &PaneProcessState) -> bool {
             .is_ok_and(|cgroup| cgroup.contains("wrkslots"))
 }
 
-/// The shell PID's mount table covers every masked path (#2163): a mount
-/// point names the path exactly (mountinfo field 5, escaped spaces).
-fn masked_mounts_cover(shell_pid: u64, masked_paths: &[String]) -> bool {
-    let Ok(mounts) = fs::read_to_string(format!("/proc/{shell_pid}/mountinfo")) else {
-        return false;
-    };
-    masked_paths.iter().all(|path| {
-        let escaped = path.replace(' ', "\\040");
-        mounts.lines().any(|line| {
-            line.split(' ')
-                .nth(4)
-                .is_some_and(|mount_point| mount_point == escaped)
-        })
-    })
+/// The shell PID's mount table covers every prepared masked path
+/// (#2163, #3036 masked-paths-fail-closed): the topmost mount at each
+/// point is read-only, by the parser in `crate::masked`.
+fn masked_mounts_cover(shell_pid: u64, prepared: &[String]) -> bool {
+    fs::read_to_string(format!("/proc/{shell_pid}/mountinfo"))
+        .is_ok_and(|mounts| crate::masked::mountinfo_covers(&mounts, prepared))
 }
 
 /// The pane's own shell is its only foreground process: it is back at its prompt.
@@ -3300,9 +3292,15 @@ impl HerdrClient {
     }
 
     /// Replace a fresh pane's shell with a shell inside the mask
-    /// namespace (#2163) and prove it from the kernel: the shell is alone
-    /// in the foreground and its mount table covers every masked path.
-    /// Any failure refuses the launch; nothing runs unmasked.
+    /// namespace (#2163) and prove it from the kernel (#3036
+    /// masked-paths-fail-closed): the masks are prepared before anything
+    /// is typed, the pane process state and the shell's mount-namespace
+    /// identity are read before the line, and afterwards the same shell
+    /// PID must be alone in the foreground in a different mount
+    /// namespace whose topmost mount at every prepared path is
+    /// read-only -- a mount that was already there, under a line that
+    /// never ran, proves nothing. Any failure refuses the launch;
+    /// nothing runs unmasked.
     pub fn enter_masked_namespace(
         &self,
         pane_id: &str,
@@ -3319,8 +3317,23 @@ impl HerdrClient {
                 "masked namespace entry needs at least one masked path",
             ));
         }
+        let prepared =
+            crate::masked::prepare_masked_paths(masked_paths).map_err(AdapterError::unavailable)?;
+        let before = self
+            .pane_process_state(pane_id, &|| false)
+            .map_err(|error| {
+                AdapterError::unavailable(format!(
+                "cannot read pane {pane_id} process state before masked namespace entry: {error}"
+            ))
+            })?;
+        let before_namespace =
+            fs::read_link(format!("/proc/{}/ns/mnt", before.shell_pid)).map_err(|error| {
+                AdapterError::unavailable(format!(
+                    "cannot read pane {pane_id} shell mount namespace before masked namespace entry: {error}"
+                ))
+            })?;
         let (uid, gid) = crate::masked::real_ids();
-        let line = crate::masked::masked_shell_line(masked_paths, uid, gid);
+        let line = crate::masked::masked_shell_line(&prepared, uid, gid);
         self.call_ok(
             &[
                 "pane".to_owned(),
@@ -3333,8 +3346,11 @@ impl HerdrClient {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Ok(state) = self.pane_process_state(pane_id, &|| false) {
-                if shell_alone_in_foreground(&state)
-                    && masked_mounts_cover(state.shell_pid, masked_paths)
+                if state.shell_pid == before.shell_pid
+                    && shell_alone_in_foreground(&state)
+                    && fs::read_link(format!("/proc/{}/ns/mnt", state.shell_pid))
+                        .is_ok_and(|namespace| namespace != before_namespace)
+                    && masked_mounts_cover(state.shell_pid, &prepared)
                 {
                     thread::sleep(Duration::from_millis(300));
                     return Ok(());

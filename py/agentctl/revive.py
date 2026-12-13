@@ -567,6 +567,36 @@ def _refuse_rust_only_launch(record: AgentRecord, selected: LaunchProfile) -> No
             f"recorded launch profile {record.profile!r} declares no-MCP or coordinator-lean rendering, "
             "which only the Rust edition of agentctl renders; relaunch it with the Rust agentctl"
         )
+    # #3036: masks a profile gained since launch, unless the record's
+    # override already decides (its empty form is the recorded unmask).
+    if selected.masked_paths and record.masked_paths_override is None:
+        raise AgentDeliveryError(
+            f"recorded launch profile {record.profile!r} declares masked_paths, "
+            "which only the Rust edition of agentctl implements; relaunch it with the Rust agentctl "
+            "rather than launching unmasked"
+        )
+
+
+def _refuse_masked_record(record: AgentRecord) -> None:
+    """A masked record refuses by name before any profile work (#3036).
+
+    Start already refused the key here, but a Rust-launched masked agent
+    revived, restarted -- its own pane included, which this edition
+    cannot prove still masked -- or swept by revive-all got no namespace
+    at all. An explicit override decides; ``[]`` is the recorded unmask.
+    """
+    if record.masked_paths_override is not None:
+        if not record.masked_paths_override:
+            return
+        declared = "a masked_paths override"
+    elif record.masked_paths:
+        declared = "masked_paths"
+    else:
+        return
+    raise AgentDeliveryError(
+        f"agent {record.name!r} records {declared}, which only the Rust edition of agentctl "
+        "implements; relaunch it with the Rust agentctl rather than launching unmasked"
+    )
 
 
 def _profile_refresh(
@@ -700,6 +730,7 @@ def _policy(
             or record.adapter not in ("herdr", "herdr-pane", "herdr-relay", "herdr-foreign")
             or record.harness not in ("claude", "codex", "muse")):
         raise AgentDeliveryError("revive requires a running Claude, Codex, or Muse interactive Herdr record")
+    _refuse_masked_record(record)
     # New plans only (#1603 agentctl-orphaned-harness): a pending journal
     # never reaches _policy, and this precedes any profile refresh.
     _refuse_native_session_disagreement(record)

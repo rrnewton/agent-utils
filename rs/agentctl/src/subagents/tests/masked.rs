@@ -6,7 +6,13 @@
 
 use super::*;
 
-fn write_masked_profile(fixture: &Fixture) {
+fn write_masked_profile(fixture: &Fixture) -> PathBuf {
+    // A real directory (#3036): a real backend prepares its masks and
+    // refuses a missing one by name before typing, so this fixture
+    // names a mask preparation accepts and the refusal below stays the
+    // backend's own.
+    let secret = fixture.root.join("secret");
+    fs::create_dir_all(&secret).unwrap();
     assert!(std::process::Command::new("/usr/bin/git")
         .args(["init", "-q"])
         .arg(&fixture.root)
@@ -25,12 +31,13 @@ fn write_masked_profile(fixture: &Fixture) {
                 "mode": "interactive",
                 "reasoning_effort": "high",
                 "argv": ["--yolo"],
-                "masked_paths": ["/off/limits"],
+                "masked_paths": [secret.display().to_string()],
                 "unset_env": ["EXAMPLE_ROOT"],
             }},
         }),
     )
     .unwrap();
+    secret
 }
 
 #[test]
@@ -54,15 +61,17 @@ fn masked_start_refuses_when_the_namespace_cannot_be_entered() {
         )
         .unwrap_err();
     assert!(
-        error.to_string().contains("masked"),
-        "launch refused for the mask, got: {error}"
+        error
+            .to_string()
+            .contains("masked-path namespace entry is unavailable on this terminal backend"),
+        "launch refused by the backend, got: {error}"
     );
 }
 
 #[test]
 fn record_override_wins_and_status_names_declared_and_effective() {
     let fixture = Fixture::new();
-    write_masked_profile(&fixture);
+    let secret = write_masked_profile(&fixture);
     let manager = fixture.manager();
     manager
         .start_headless(
@@ -74,7 +83,7 @@ fn record_override_wins_and_status_names_declared_and_effective() {
                 reasoning_effort: Some("high".to_owned()),
                 launch: false,
                 profile: Some("masked".to_owned()),
-                masked_paths: vec!["/off/limits".to_owned()],
+                masked_paths: vec![secret.display().to_string()],
                 masked_paths_override: Some(vec!["/agent/only".to_owned()]),
                 ..HeadlessStart::default()
             },
@@ -91,7 +100,10 @@ fn record_override_wins_and_status_names_declared_and_effective() {
         .iter()
         .find(|row| row["name"] == "lead")
         .expect("headless row listed");
-    assert_eq!(row["declared_masked_paths"], json!(["/off/limits"]));
+    assert_eq!(
+        row["declared_masked_paths"],
+        json!([secret.display().to_string()])
+    );
     assert_eq!(row["effective_masked_paths"], json!(["/agent/only"]));
     assert_eq!(row["masked_paths_source"], "record");
 }

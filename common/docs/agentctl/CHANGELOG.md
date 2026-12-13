@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.22] - 2026-12-13
+
+### Fixed
+
+- Masked paths fail closed on the ordinary paths that used to launch
+  unmasked or refuse opaquely (#3036 masked-paths-fail-closed, under
+  #2163 agentctl-profile-masked-paths). A shell or headless command
+  whose working directory is inside a mask refuses by name in the
+  namespace script itself, where a bind mount left the existing cwd
+  dentry readable, and the Python edition refuses a masked record,
+  override or newly masked profile on revive, restart and revive-all,
+  not only at start, with a recorded empty override still the unmask.
+  At a Rust launch masks are prepared before anything is typed or a
+  wrapper spawns: existing directories other than `/`, canonicalized,
+  aliases deduplicated, a child under its parent dropped and ASCII
+  controls refused, while declared spellings stay in profiles, records
+  and status, so a symlink, trailing slash or nested list no longer
+  depends on spelling, order or a full timeout. The pane proof binds
+  to the namespace -- the same shell, a changed mount-namespace
+  identity and a read-only topmost mount at every prepared path -- and
+  the empty source is one explicit `/tmp` directory removed after
+  mounting, so `$TMPDIR` decides nothing and nothing leaks.
+  Supplementary groups are not carried into the namespace, now
+  documented in the harness matrix.
+
 ## [0.3.21] - 2026-12-13
 
 ### Fixed

@@ -1514,8 +1514,21 @@ launch wiring in `Subagents::launch` and the headless wrapper
 (`rs/agentctl/src/subagents.rs`, `rs/agentctl/src/subagents/headless.rs`);
 status shows declared and effective masks. The Python edition refuses
 the key explicitly rather than launching unmasked
-(`py/agentctl/profiles.py`, `py/agentctl/cli.py`). The key is opt-in
-per profile until every harness passes.
+(`py/agentctl/profiles.py`, `py/agentctl/cli.py`), and refuses a masked
+record, override or newly masked profile on revive, restart and
+revive-all as well as at start (`py/agentctl/revive.py`; a recorded
+empty override is the unmask). At a Rust launch each mask must be an
+existing directory other than `/` and is canonicalized, with aliases
+deduplicated and a child under its parent dropped, while profiles,
+records and status keep the declared spellings; a working directory
+inside a mask refuses, because a bind mount does not move an existing
+cwd dentry, and the pane proof requires the same shell in a changed
+mount namespace with a read-only topmost mount at every mask (#3036
+masked-paths-fail-closed). Supplementary groups are not carried into
+the namespace -- only the real uid and primary gid are mapped -- so
+group-readable workspaces or credentials can fail inside a mask where
+they worked outside. The key is opt-in per profile until every harness
+passes.
 
 Throwaway trials on one host (2026-11-23, temporary directory as the
 masked path):

@@ -3277,6 +3277,46 @@ def test_revive_without_a_launch_spec_still_refuses_a_changed_profile(
     assert len(fake.launched) == 1 and fake.closed == []
 
 
+def test_revive_refuses_masked_records_and_profiles_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3036: start already refused masks here, but every relaunch through
+    # _policy (revive, restart, revive-all) dropped them. The record, a
+    # lone override and a profile that gained masks since launch -- on the
+    # refresh and the legacy branch alike -- refuse by name, while the
+    # recorded empty override is the unmask and still plans.
+    from agentctl import revive as recovery
+    from .test_agentctl_sessions import _write_profiles
+    profile: dict[str, object] = {"harness": "claude", "mode": "interactive",
+        "argv": ["--dangerously-skip-permissions"]}
+    _write_profiles(tmp_path, {"owner-policy": profile})
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="claude",
+        profile="owner-policy", harness_args=("--dangerously-skip-permissions",))
+    old.masked_paths = ["/off/limits"]
+    with pytest.raises(AgentDeliveryError, match="masked_paths.*Rust edition"):
+        recovery._policy(manager, old)
+    old.masked_paths, old.masked_paths_override = [], ["/agent/only"]
+    with pytest.raises(AgentDeliveryError, match="masked_paths.*Rust edition"):
+        recovery._policy(manager, old)
+    old.masked_paths, old.masked_paths_override = ["/off/limits"], []
+    assert "--dangerously-skip-permissions" in recovery._policy(manager, old).arguments
+    old.masked_paths, old.masked_paths_override = [], None
+    profile["masked_paths"] = ["/off/limits"]
+    agent._atomic_json(str(tmp_path / ".agentctl" / "profiles.json"),
+                       {"schema": "agentctl-profiles/v1", "profiles": {"owner-policy": profile}})
+    with pytest.raises(AgentDeliveryError, match="masked_paths.*Rust edition"):
+        recovery._policy(manager, old)
+    old.masked_paths_override = []
+    assert "--dangerously-skip-permissions" in recovery._policy(manager, old).arguments
+    old.set_launch_spec(None)
+    old.masked_paths_override = None
+    with pytest.raises(AgentDeliveryError, match="masked_paths.*Rust edition"):
+        recovery._policy(manager, old)
+    old.masked_paths_override = []
+    assert "--dangerously-skip-permissions" in recovery._policy(manager, old).arguments
+    assert len(fake.launched) == 1 and fake.closed == []
+
+
 def test_revive_literal_environment_without_profile_is_unrecoverable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

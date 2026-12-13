@@ -1234,6 +1234,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let masked = self.effective_masked_paths(&record);
         record.masked_paths = masked.clone();
         if !masked.is_empty() {
+            // #3036: the record keeps the declared spellings; a missing,
+            // file or root mask refuses by name before a wrapper spawns.
+            let prepared = crate::masked::prepare_masked_paths(&masked).map_err(fail)?;
             // Muse's launcher dies setting its effective UID to root in a
             // namespace with no inner root (#2163, as in a slot box): run
             // its runtime directly; the mask is the sandbox.
@@ -1246,7 +1249,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         crate::harness::muse::boxed_arguments(config.arguments.clone());
                 }
             }
-            config.command = crate::masked::wrap_command(&masked, config.command);
+            config.command = crate::masked::wrap_command(&prepared, config.command);
         }
         config.unset_env = self.profile_unset_env(&record);
         // #1822 (coordb): a wrapper (re)launch — run-headless, restart,
