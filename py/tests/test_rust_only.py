@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 
@@ -11,7 +12,7 @@ AU_ROOT = Path(__file__).resolve().parents[2]
 
 def test_rust_only_self_test_passes() -> None:
     result = subprocess.run(
-        ["python3", "scripts/check_rust_only.py", "--self-test"],
+        [sys.executable, "scripts/check_rust_only.py", "--self-test"],
         cwd=AU_ROOT,
         capture_output=True,
         text=True,
