@@ -357,7 +357,9 @@ _HOOKS_TRUST_OPTIONS = (
     "continue without trusting",
 )
 _HOOKS_TRUST_COUNT = re.compile(r"(\d+) new or changed hooks need your trust")
-_HOOKS_TRUST_COUNT_LINE = re.compile(r"\d+ new or changed hooks need your trust\.?")
+# The strict count line (#1949): ASCII digits only, as in the Rust
+# edition -- `\d` would also take Unicode digits.
+_HOOKS_TRUST_COUNT_LINE = re.compile(r"([0-9]+) new or changed hooks need your trust\.?")
 _HOOKS_TRUST_MARKERS = ("❯", "›", "⟩")
 _HOOKS_TRUST_BODY = (
     "hooks run commands on your machine when their event matches.",
@@ -368,16 +370,36 @@ _HOOKS_TRUST_BODY = (
 _HOOKS_TRUST_TURN_MARKERS = ("❯", "›", "⟩", "◆", "◇")
 
 
-def _hooks_trust_block(screen: str) -> tuple[int | None, int] | None:
+def _hooks_trust_count_line(text: str) -> int | None:
+    """The count on one ASCII-lowered hook-count line, or None (#1949).
+
+    Mirrors the Rust edition's `u32` parse: a value over `u32` is no
+    count line at all, while zero and leading zeros stay accepted.
+    Normalizing first keeps a screenful of digits from reaching
+    `int()` and its digit limit.
+    """
+    match = _HOOKS_TRUST_COUNT_LINE.fullmatch(text)
+    if match is None:
+        return None
+    normalized = match.group(1).lstrip("0") or "0"
+    if len(normalized) > 10 or int(normalized) > 4294967295:
+        return None
+    return int(normalized)
+
+
+def _hooks_trust_block(screen: str) -> tuple[int, int] | None:
     """Parse Muse's plugin-hooks trust dialog anchored at the screen bottom.
 
     Returns (hook count, selected option index), or None (#1932). The
     choose/confirm footer must be the last nonblank line, the three
     option rows contiguous directly above it with exactly one cursor
-    (`❯` or `›`) on one of them, and the "Review plugin hooks" title
-    within the block above. A composer frame anywhere on screen vetoes
-    the match, so a working lane whose transcript quotes the dialog
-    (which always has its composer below) never matches.
+    (`❯` or `›`) on one of them, the "Review plugin hooks" title
+    within the block above, and exactly one hook-count line between
+    the title and the options -- real Muse always draws it, so a
+    shortened form without it is never answered (#1949). A composer
+    frame anywhere on screen vetoes the match, so a working lane
+    whose transcript quotes the dialog (which always has its composer
+    below) never matches.
     """
     if muse_verified_process_composer(screen) or muse_screen_has_composer(screen):
         return None
@@ -412,17 +434,26 @@ def _hooks_trust_block(screen: str) -> tuple[int | None, int] | None:
     if selected is None:
         return None
     # Search for the title up to the top of the screen (the gap grows
-    # with pane height): only blank lines and the dialog's own body
-    # lines may sit between the title and the options.
+    # with pane height): only blank lines, the dialog's own body
+    # lines, and its one hook-count line may sit between the title
+    # and the options. The count is parsed here, in the gap, never
+    # searched for on the screen afterwards (#1949). ASCII lowering,
+    # as in Rust: `str.lower` would fold the Kelvin sign to `k`.
     title = None
+    count: int | None = None
     for index in range(first_option - 1, -1, -1):
-        text = lines[index].strip().lower()
+        text = _ascii_lower(lines[index].strip())
         if text == "review plugin hooks":
             title = index
             break
-        if text and text not in _HOOKS_TRUST_BODY and not _HOOKS_TRUST_COUNT_LINE.fullmatch(text):
+        shown = _hooks_trust_count_line(text)
+        if shown is not None:
+            if count is not None:
+                return None
+            count = shown
+        elif text and text not in _HOOKS_TRUST_BODY:
             return None
-    if title is None:
+    if title is None or count is None:
         return None
     # A turn marker above the title means the text is a quote inside a
     # conversation (a scrolled working lane), not Muse's own dialog.
@@ -431,8 +462,7 @@ def _hooks_trust_block(screen: str) -> tuple[int | None, int] | None:
         for index in range(title)
     ):
         return None
-    match = _HOOKS_TRUST_COUNT.search("\n".join(lines[title:footer]).lower())
-    return (int(match.group(1)) if match else None, selected)
+    return (count, selected)
 
 
 def muse_hooks_trust_dialog(screen: str) -> bool:
@@ -2796,7 +2826,7 @@ class HerdrClient:
 
     def answer_hooks_trust_dialog(
         self, pane_id: str, decision: str, *, deadline: float,
-    ) -> tuple[bool, int | None]:
+    ) -> int | None:
         """Answer Muse's plugin-hooks trust dialog in this exact pane (#1932).
 
         `decision` is the caller's policy: "decline" selects option 3
@@ -2804,36 +2834,36 @@ class HerdrClient:
         continue"). The option is selected explicitly (Down, then Enter;
         Esc is never the answer). The screen is re-read and the strict
         dialog re-verified right before every keypress, so a stale or
-        changed screen is never answered. Returns (answered, hook count):
-        (False, ...) means the pane no longer shows the exact dialog and
-        nothing was confirmed.
+        changed screen is never answered. Returns the hook count from
+        the final re-read before Enter, or None when nothing was
+        confirmed; the strict dialog always shows a count (#1949).
         """
         if decision not in ("decline", "trust"):
             raise ValueError(f"unknown hooks-trust decision {decision!r}")
         target = 2 if decision == "decline" else 1
 
-        def fresh() -> tuple[int | None, int] | None:
+        def fresh() -> tuple[int, int] | None:
             return _hooks_trust_block(self.read(pane_id, source="visible", lines=200))
 
         parsed = fresh()
         if parsed is None:
-            return (False, None)
-        count, selected = parsed
+            return None
+        selected = parsed[1]
         if selected > target:
             # The cursor sits past the policy's option; never guess a
             # wrap-around, and never confirm the wrong option.
-            return (False, count)
+            return None
         while selected < target:
             # Re-read and re-verify right before this key: a dialog that
             # changed or went away stops the answer with no further keys.
             parsed = fresh()
             if parsed is None:
-                return (False, count)
-            count, now_selected = parsed
+                return None
+            now_selected = parsed[1]
             if now_selected != selected:
                 selected = now_selected
                 if selected > target:
-                    return (False, count)
+                    return None
                 continue
             self.send_keys(pane_id, "Down")
             # Wait until the cursor visibly advances one option; a
@@ -2843,29 +2873,30 @@ class HerdrClient:
             while time.monotonic() < deadline:
                 parsed = fresh()
                 if parsed is None:
-                    return (False, count)
+                    return None
                 if parsed[1] == selected + 1:
-                    count, selected = parsed
+                    selected = parsed[1]
                     moved = True
                     break
                 if parsed[1] != selected:
-                    return (False, count)
+                    return None
                 self._sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             if not moved:
-                return (False, count)
+                return None
         # Re-read right before confirming: the cursor must sit exactly
-        # on the policy's option in the dialog's own rows.
+        # on the policy's option in the dialog's own rows, and the
+        # logged count is this final read's (#1949).
         parsed = fresh()
         if parsed is None or parsed[1] != target:
-            return (False, count)
+            return None
         self.send_keys(pane_id, "Enter")
-        return (True, count)
+        return parsed[0]
 
     def start_relay_agent(
         self, kind: str, pane_id: str, command_line: str, *, timeout: float = 30.0,
         on_observed: Callable[[CustomProcessIdentity], None] | None = None,
         hooks_trust: str | None = None,
-        on_hooks_trust: Callable[[str, int | None], None] | None = None,
+        on_hooks_trust: Callable[[str, int], None] | None = None,
         on_hooks_trust_refused: Callable[[], None] | None = None,
     ) -> CustomProcessIdentity:
         """Run a slot-boxed harness behind a root relay in a fresh pane and prove it ready.
@@ -2926,10 +2957,10 @@ class HerdrClient:
             if kind == "muse" and hooks_trust is not None:
                 if muse_hooks_trust_dialog(plain):
                     if not hooks_answered:
-                        answered, count = self.answer_hooks_trust_dialog(
+                        count = self.answer_hooks_trust_dialog(
                             pane_id, hooks_trust, deadline=deadline,
                         )
-                        if answered:
+                        if count is not None:
                             hooks_answered = True
                             if on_hooks_trust is not None:
                                 on_hooks_trust(hooks_trust, count)
@@ -2978,7 +3009,7 @@ class HerdrClient:
         on_observed: Callable[[CustomProcessIdentity], None] | None = None,
         boxed: bool = False,
         hooks_trust: str | None = None,
-        on_hooks_trust: Callable[[str, int | None], None] | None = None,
+        on_hooks_trust: Callable[[str, int], None] | None = None,
         on_hooks_trust_refused: Callable[[], None] | None = None,
     ) -> CustomProcessIdentity:
         """Launch and verify a custom TUI through one exact Herdr pane.
@@ -3062,10 +3093,10 @@ class HerdrClient:
             if kind == "muse" and hooks_trust is not None:
                 if muse_hooks_trust_dialog(screen):
                     if not hooks_answered:
-                        answered, count = self.answer_hooks_trust_dialog(
+                        count = self.answer_hooks_trust_dialog(
                             pane_id, hooks_trust, deadline=deadline,
                         )
-                        if answered:
+                        if count is not None:
                             hooks_answered = True
                             if on_hooks_trust is not None:
                                 on_hooks_trust(hooks_trust, count)
@@ -3102,7 +3133,7 @@ class HerdrClient:
         *, timeout: float = 30.0,
         on_observed: Callable[[CustomProcessIdentity], None] | None = None,
         hooks_trust: str | None = None,
-        on_hooks_trust: Callable[[str, int | None], None] | None = None,
+        on_hooks_trust: Callable[[str, int], None] | None = None,
         on_hooks_trust_refused: Callable[[], None] | None = None,
     ) -> CustomProcessIdentity:
         """[`start_pane_agent`] inside a slot box (the box is the sandbox)."""

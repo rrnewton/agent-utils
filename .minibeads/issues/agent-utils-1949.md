@@ -1,6 +1,6 @@
 ---
 title: 'hooks-dialog-require-count-line: shortened dialog forms without the hook-count line are accepted'
-status: open
+status: closed
 priority: 2
 issue_type: task
 labels:
@@ -25,3 +25,5 @@ updated_at: 2026-11-20T00:00:00+00:00
 # Notes
 
 Follow-up to #1932 agentctl-muse-hooks-trust-auto-decline; not a landing blocker for it (review verdict SAFE).
+
+[spacecraft-preview] Closed. Both strict parsers require exactly one ASCII hook-count line, parsed in the gap between the title and the options (zero, leading zeros and u32-max accepted; duplicate, Unicode-digit, Kelvin-sign, over-u32, singular and malformed forms rejected), on the same named scenario table in both editions; the count-less dialog is not answered and the real 1.4.25 capture still is. Correction to the design: no non-answering surface logged a count, so there was no "hook count not shown" path to keep — all six such branches were answered logs and are deleted, with the count typed through the answer and its callbacks. Status naming keeps the loose recognizer. Identity is claimed for that table only; wider strip and marker Unicode differences stay with #1951 hooks-dialog-shell-prompt-veto.

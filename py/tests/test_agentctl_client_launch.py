@@ -1349,11 +1349,51 @@ def test_hooks_trust_dialog_recognition_is_strict() -> None:
     assert not muse_hooks_trust_dialog(HOOKS_TRUST_DIALOG.replace("Continue without trusting", "Continue without trust"))
     assert not muse_hooks_trust_dialog("Do you want to proceed?\n❯ Yes\n  No\n")
     assert muse_hooks_trust_count("Review plugin hooks\nContinue without trusting\n") is None
+    # The shared hook-count table (#1949): same screens and case
+    # names in the Rust edition's hooks_trust_recognition_is_strict.
+    # Exactly one count line must sit between the title and the
+    # options; the body lines stay optional.
+    count_line = "39 new or changed hooks need your trust\n"
+    options = "❯ Review hooks\n  Trust all and continue\n  Continue without trusting\n"
+    footer = "Up/Down to choose, Enter to confirm. Esc continues without trusting.\n"
+    count_less = HOOKS_TRUST_DIALOG.replace(count_line, "")
+    accepted = [
+        ("real-capture-23-period", HOOKS_TRUST_DIALOG_REAL, (23, 0)),
+        ("39-without-period", HOOKS_TRUST_DIALOG, (39, 0)),
+        ("count-only-gap", f"Review plugin hooks\n{count_line}{options}{footer}", (39, 0)),
+        ("zero", HOOKS_TRUST_DIALOG.replace(count_line, "0 new or changed hooks need your trust\n"), (0, 0)),
+        ("leading-zeros", HOOKS_TRUST_DIALOG.replace(count_line, "007 new or changed hooks need your trust\n"), (7, 0)),
+        ("u32-max", HOOKS_TRUST_DIALOG.replace(count_line, "4294967295 new or changed hooks need your trust\n"), (4294967295, 0)),
+        ("uppercase-count", HOOKS_TRUST_DIALOG.replace(count_line, "39 NEW OR CHANGED HOOKS NEED YOUR TRUST\n"), (39, 0)),
+        ("cursor-on-second", HOOKS_TRUST_DIALOG.replace("❯ Review hooks", "  Review hooks").replace("  Trust all", "❯ Trust all"), (39, 1)),
+    ]
+    rejected = [
+        ("body-without-count", count_less),
+        ("bare-title", f"Review plugin hooks\n{options}{footer}"),
+        ("count-above-title", count_line + count_less),
+        ("count-only-in-footer", count_less.replace(footer, f"39 new or changed hooks need your trust. {footer}")),
+        ("two-count-lines-same", HOOKS_TRUST_DIALOG.replace(count_line, count_line + count_line)),
+        ("two-count-lines-different", HOOKS_TRUST_DIALOG.replace(count_line, count_line + "40 new or changed hooks need your trust\n")),
+        ("unicode-digits", HOOKS_TRUST_DIALOG.replace(count_line, "٣٩ new or changed hooks need your trust\n")),
+        ("kelvin-sign-hooks", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or changed hoo\u212as need your trust\n")),
+        ("over-u32", HOOKS_TRUST_DIALOG.replace(count_line, "4294967296 new or changed hooks need your trust\n")),
+        ("singular-hook", HOOKS_TRUST_DIALOG.replace(count_line, "1 new or changed hook needs your trust.\n")),
+        ("double-period", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or changed hooks need your trust..\n")),
+        ("trailing-words", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or changed hooks need your trust today\n")),
+        ("internal-tab", HOOKS_TRUST_DIALOG.replace(count_line, "39 new or\tchanged hooks need your trust\n")),
+    ]
+    for name, screen, expected in accepted:
+        assert client_module._hooks_trust_block(screen) == expected, name
+    for name, screen in rejected:
+        assert client_module._hooks_trust_block(screen) is None, name
+    # The loose recognizer still names a count-less dialog, so status
+    # and the launch refusal keep working (#1949).
+    assert muse_hooks_trust_prompt(count_less)
 
 
 def test_custom_muse_launch_declines_hook_trust_and_reaches_the_composer() -> None:
     fake = _DialogRunner(HOOKS_TRUST_DIALOG)
-    seen: list[tuple[str, int | None]] = []
+    seen: list[tuple[str, int]] = []
     fake.client().start_pane_agent(
         "worker", "muse", "p1", (), timeout=5,
         hooks_trust="decline",
@@ -1369,7 +1409,7 @@ def test_custom_muse_launch_declines_hook_trust_and_reaches_the_composer() -> No
 
 def test_custom_muse_launch_trusts_only_when_policy_says_trust() -> None:
     fake = _DialogRunner(HOOKS_TRUST_DIALOG)
-    seen: list[tuple[str, int | None]] = []
+    seen: list[tuple[str, int]] = []
     fake.client().start_pane_agent(
         "worker", "muse", "p1", (), timeout=5,
         hooks_trust="trust",
@@ -1384,6 +1424,9 @@ def test_custom_muse_launch_trusts_only_when_policy_says_trust() -> None:
     # Loose family match (title + option 3) but option 2 reworded away:
     # refused and reported, never answered.
     HOOKS_TRUST_DIALOG.replace("Trust all and continue", "Trust everything"),
+    # Body lines but no hook-count line: real Muse always draws the
+    # count, so the shortened form is named and refused (#1949).
+    HOOKS_TRUST_DIALOG.replace("39 new or changed hooks need your trust\n", ""),
     # A different trust dialog and a permission prompt are not the dialog.
     "Do you trust this workspace?\n❯ Yes\n  No\n",
     "Do you want to proceed?\n❯ Yes\n  No\n",
@@ -1436,7 +1479,7 @@ def test_custom_muse_launch_never_confirms_without_a_cursor() -> None:
 
 def test_custom_muse_launch_declines_from_the_second_option() -> None:
     fake = _DialogRunner(HOOKS_TRUST_DIALOG, selection=1)
-    seen: list[tuple[str, int | None]] = []
+    seen: list[tuple[str, int]] = []
     fake.client().start_pane_agent(
         "worker", "muse", "p1", (), timeout=5,
         hooks_trust="decline",
@@ -1449,7 +1492,7 @@ def test_custom_muse_launch_declines_from_the_second_option() -> None:
 
 def test_custom_muse_launch_stops_when_the_dialog_vanishes_mid_answer() -> None:
     fake = _DialogRunner(HOOKS_TRUST_DIALOG, vanish=True)
-    seen: list[tuple[str, int | None]] = []
+    seen: list[tuple[str, int]] = []
     fake.client().start_pane_agent(
         "worker", "muse", "p1", (), timeout=5,
         hooks_trust="decline",
@@ -1469,7 +1512,7 @@ def test_the_real_muse_dialog_is_recognised_and_answered() -> None:
             ("decline", ["Down", "Down", "Enter"], 2),
             ("trust", ["Down", "Enter"], 1)):
         fake = _DialogRunner(HOOKS_TRUST_DIALOG_REAL)
-        seen: list[tuple[str, int | None]] = []
+        seen: list[tuple[str, int]] = []
         fake.client().start_pane_agent(
             "worker", "muse", "p1", (), timeout=5, hooks_trust=decision,
             on_hooks_trust=lambda d, count: seen.append((d, count)))

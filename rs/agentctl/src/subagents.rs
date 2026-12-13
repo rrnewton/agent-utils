@@ -1953,8 +1953,8 @@ pub trait ManagedApi: AgentApi {
         &self,
         _pane: &str,
         _decision: &str,
-    ) -> crate::error::Result<(bool, Option<u32>)> {
-        Ok((false, None))
+    ) -> crate::error::Result<Option<u32>> {
+        Ok(None)
     }
     /// Run one literal executable in a fresh shell pane and pin it as the foreground process.
     fn start_pane_command(
@@ -2499,7 +2499,7 @@ impl ManagedApi for HerdrClient {
         &self,
         pane: &str,
         decision: &str,
-    ) -> crate::error::Result<(bool, Option<u32>)> {
+    ) -> crate::error::Result<Option<u32>> {
         HerdrClient::answer_hooks_trust_dialog(
             self,
             pane,
@@ -15472,17 +15472,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let mut hooks_answered = {
             let name = hooks_name.clone();
             let source = hooks_source.clone();
-            move |decision: &str, count: Option<u32>| {
+            move |decision: &str, count: u32| {
                 let verb = if decision == "trust" {
                     "trusted all hooks"
                 } else {
                     "declined hook trust"
                 };
-                let shown = count.map_or_else(
-                    || "hook count not shown".to_owned(),
-                    |n| format!("{n} hooks"),
-                );
-                eprintln!("agentctl: {name}: {verb} ({shown}) per {source}");
+                eprintln!("agentctl: {name}: {verb} ({count} hooks) per {source}");
             }
         };
         let mut hooks_refused = {
@@ -18509,12 +18505,11 @@ its drain would also type, so it was not queued",
             &self.registry,
             record.profile.as_deref(),
         )?;
-        let (answered, count) = self.client.answer_hooks_trust_dialog(&pane_id, &decision)?;
-        if !answered {
+        let Some(count) = self.client.answer_hooks_trust_dialog(&pane_id, &decision)? else {
             return Err(fail(format!(
                 "agent {agent_name}'s hooks dialog changed before it could be answered; nothing was confirmed"
             )));
-        }
+        };
         // Verify the dialog is gone before calling it answered.
         let after = self.client.read(&pane_id, "visible", Some(200))?;
         if crate::client::muse_hooks_trust_dialog(&after) {
@@ -18527,11 +18522,9 @@ its drain would also type, so it was not queued",
         } else {
             "declined hook trust"
         };
-        let shown = count.map_or_else(
-            || "hook count not shown".to_owned(),
-            |n| format!("{n} hooks"),
-        );
-        Ok(Some(format!("{agent_name}: {verb} ({shown}) per {source}")))
+        Ok(Some(format!(
+            "{agent_name}: {verb} ({count} hooks) per {source}"
+        )))
     }
 
     /// Force a redraw of `agent_name`'s TUI (recovery ladder step 2):
@@ -18732,17 +18725,13 @@ its drain would also type, so it was not queued",
         let mut hooks_answered = {
             let name = agent_name.to_owned();
             let source = hooks_source.clone();
-            move |decision: &str, count: Option<u32>| {
+            move |decision: &str, count: u32| {
                 let verb = if decision == "trust" {
                     "trusted all hooks"
                 } else {
                     "declined hook trust"
                 };
-                let shown = count.map_or_else(
-                    || "hook count not shown".to_owned(),
-                    |n| format!("{n} hooks"),
-                );
-                eprintln!("agentctl: {name}: {verb} ({shown}) per {source}");
+                eprintln!("agentctl: {name}: {verb} ({count} hooks) per {source}");
             }
         };
         let mut hooks_refused = {
@@ -26551,7 +26540,7 @@ pub(crate) mod tests {
             &self,
             pane: &str,
             decision: &str,
-        ) -> AdapterResult<(bool, Option<u32>)> {
+        ) -> AdapterResult<Option<u32>> {
             // The fake dialog clears to a composer on a confirmed answer.
             let mut screen = self.screen.lock().unwrap();
             if screen
@@ -26567,9 +26556,9 @@ pub(crate) mod tests {
                      kiki · xhigh · /work · YOLO\n"
                         .to_owned(),
                 );
-                return Ok((true, Some(39)));
+                return Ok(Some(39));
             }
-            Ok((false, None))
+            Ok(None)
         }
         fn start_pane_agent(
             &self,

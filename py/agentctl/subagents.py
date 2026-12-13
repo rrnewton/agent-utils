@@ -6210,11 +6210,10 @@ class ManagedAgents:
             )
 
 
-        def note_hooks_trust(decision: str, count: int | None) -> None:
+        def note_hooks_trust(decision: str, count: int) -> None:
             verb = "trusted all hooks" if decision == "trust" else "declined hook trust"
-            shown = f"{count} hooks" if count is not None else "hook count not shown"
             print(
-                f"agentctl: {name}: {verb} ({shown}) per {hooks_source}",
+                f"agentctl: {name}: {verb} ({count} hooks) per {hooks_source}",
                 file=sys.stderr,
             )
 

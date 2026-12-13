@@ -72,7 +72,7 @@ class FakeManagedClient:
         #: Muse plugin-hooks trust dialog simulation (#1932): when set, a
         #: muse launch sits at the dialog until the launch answers it.
         self.hooks_dialog = False
-        self.hooks_answers: list[tuple[str, int | None]] = []
+        self.hooks_answers: list[tuple[str, int]] = []
         #: Hook pre-trust simulation (#1972): a successful pre-trust means
         #: the launch never sits at the dialog at all.
         self.pretrust_calls: list[tuple[str, ...]] = []
@@ -390,13 +390,13 @@ class FakeManagedClient:
 
     def answer_hooks_trust_dialog(
         self, pane_id: str, decision: str, *, deadline: float,
-    ) -> tuple[bool, int | None]:
+    ) -> int | None:
         assert pane_id in self.infos and decision in ("decline", "trust")
         if pane_id not in self.dialog_panes:
-            return (False, None)
+            return None
         self.dialog_panes.discard(pane_id)
         self.hooks_answers.append((decision, 39))
-        return (True, 39)
+        return 39
 
     def read_scrollback(self, pane_id: str) -> str:
         assert pane_id in self.infos

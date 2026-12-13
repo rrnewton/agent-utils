@@ -666,8 +666,10 @@ managed send checks for it before typing into an idle pane.
   it shows and names it (`waiting: hooks trust`) instead of timing out
   as a missing idle composer, and status reports the same
   (`muse_hooks_trust_prompt` in `rs/agentctl/src/client.rs`,
-  `py/agentctl/client.py`). Since #1932 the exact dialog (title plus
-  all three option texts, `muse_hooks_trust_dialog`) is also answered
+  `py/agentctl/client.py`). Since #1932 the exact dialog (title, the
+  one hook-count line between the title and the options since #1949
+  hooks-dialog-require-count-line, and all three option texts,
+  `muse_hooks_trust_dialog`) is also answered
   automatically: a launch (`start`, `revive`, `restart`, `restore`,
   including a revive candidate already parked at it) and the watchers
   (`watch-agents`, `watch`) select an option explicitly and confirm,

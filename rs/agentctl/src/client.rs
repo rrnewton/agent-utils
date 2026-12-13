@@ -927,29 +927,35 @@ const HOOKS_TRUST_BODY: [&str; 2] = [
 /// means the dialog text is quoted in a conversation, not drawn by Muse.
 const HOOKS_TRUST_TURN_MARKERS: [char; 5] = ['❯', '›', '⟩', '◆', '◇'];
 
-/// Whether `line` is the dialog's hook-count line.
-fn hooks_trust_count_line(line: &str) -> bool {
+/// The count on one ASCII-lowered hook-count line (#1949): ASCII
+/// digits only, and a value over `u32` is no count line at all,
+/// while zero and leading zeros stay accepted.
+fn hooks_trust_count_line(line: &str) -> Option<u32> {
     let line = line.strip_suffix('.').unwrap_or(line);
-    let Some(numbers) = line.strip_suffix(" new or changed hooks need your trust") else {
-        return false;
-    };
-    !numbers.is_empty() && numbers.bytes().all(|byte| byte.is_ascii_digit())
+    let numbers = line.strip_suffix(" new or changed hooks need your trust")?;
+    if numbers.is_empty() || !numbers.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    numbers.parse().ok()
 }
 
 /// Muse's plugin-hooks trust dialog parsed at the screen's bottom:
-/// the chosen hook count and the selected option index.
+/// the shown hook count and the selected option index.
 struct HooksTrustBlock {
-    count: Option<u32>,
+    count: u32,
     selected: usize,
 }
 
 /// Parse the dialog anchored at the screen bottom (#1932): the
 /// choose/confirm footer must be the last nonblank line, the three
 /// option rows contiguous directly above it with exactly one cursor
-/// (`❯` or `›`) on one of them, and the "Review plugin hooks" title
-/// within the block above. A composer frame anywhere vetoes the
-/// match, so a working lane whose transcript quotes the dialog (which
-/// always has its composer below) never matches.
+/// (`❯` or `›`) on one of them, the "Review plugin hooks" title
+/// within the block above, and exactly one hook-count line between
+/// the title and the options -- real Muse always draws it, so a
+/// shortened form without it is never answered (#1949). A composer
+/// frame anywhere vetoes the match, so a working lane whose
+/// transcript quotes the dialog (which always has its composer
+/// below) never matches.
 fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
     if muse_verified_process_composer(screen) || muse_screen_has_composer(screen) {
         return None;
@@ -995,23 +1001,29 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
     }
     let selected = selected?;
     // Search for the title up to the top of the screen (the gap grows
-    // with pane height): only blank lines and the dialog's own body
-    // lines may sit between the title and the options.
+    // with pane height): only blank lines, the dialog's own body
+    // lines, and its one hook-count line may sit between the title
+    // and the options. The count is parsed here, in the gap, never
+    // searched for on the screen afterwards (#1949).
     let mut title = None;
+    let mut count = None;
     for index in (0..first_option).rev() {
         let text = lines[index].trim().to_ascii_lowercase();
         if text == "review plugin hooks" {
             title = Some(index);
             break;
         }
-        if !text.is_empty()
-            && !HOOKS_TRUST_BODY.contains(&text.as_str())
-            && !hooks_trust_count_line(&text)
-        {
+        if let Some(shown) = hooks_trust_count_line(&text) {
+            if count.is_some() {
+                return None;
+            }
+            count = Some(shown);
+        } else if !text.is_empty() && !HOOKS_TRUST_BODY.contains(&text.as_str()) {
             return None;
         }
     }
     let title = title?;
+    let count = count?;
     // A turn marker above the title means the text is a quote inside a
     // conversation (a scrolled working lane), not Muse's own dialog.
     if lines[..title].iter().any(|line| {
@@ -1022,11 +1034,7 @@ fn hooks_trust_block(screen: &str) -> Option<HooksTrustBlock> {
     }) {
         return None;
     }
-    let block = lines[title..footer].join("\n").to_ascii_lowercase();
-    Some(HooksTrustBlock {
-        count: muse_hooks_trust_count(&block),
-        selected,
-    })
+    Some(HooksTrustBlock { count, selected })
 }
 
 /// Whether `screen` is exactly Muse's plugin-hooks trust dialog.
@@ -1040,21 +1048,6 @@ pub(crate) fn muse_hooks_trust_dialog(screen: &str) -> bool {
     hooks_trust_block(screen).is_some()
 }
 
-/// The hook count the dialog shows ("N new or changed hooks"), if any.
-pub(crate) fn muse_hooks_trust_count(screen: &str) -> Option<u32> {
-    let lowered = screen.to_ascii_lowercase();
-    let start = lowered.find(" new or changed hooks need your trust")?;
-    let digits: String = lowered[..start]
-        .chars()
-        .rev()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
-    digits.parse().ok()
-}
-
 /// A launch's plugin-hooks trust answer (#1932): the policy decision and
 /// the two outcomes the launch layer logs. "decline" selects option 3
 /// ("Continue without trusting"), "trust" option 2 ("Trust all and
@@ -1063,7 +1056,7 @@ pub struct HooksTrustAnswer<'a> {
     /// The policy decision: "decline" or "trust".
     pub decision: &'a str,
     /// Called with the decision and shown hook count after confirming.
-    pub answered: &'a mut dyn FnMut(&str, Option<u32>),
+    pub answered: &'a mut dyn FnMut(&str, u32),
     /// Called once when a near-miss dialog is seen and not answered.
     pub refused: &'a mut dyn FnMut(),
 }
@@ -2859,14 +2852,15 @@ impl HerdrClient {
     /// continue"). The option is selected explicitly (Down, then Enter;
     /// Esc is never the answer). The screen is re-read and the strict
     /// dialog re-verified right before every keypress, so a stale or
-    /// changed screen is never answered. `(false, ..)` means the pane no
-    /// longer shows the exact dialog and nothing was confirmed.
+    /// changed screen is never answered. Returns the hook count from
+    /// the final re-read before Enter, or `None` when nothing was
+    /// confirmed; the strict dialog always shows a count (#1949).
     pub fn answer_hooks_trust_dialog(
         &self,
         pane_id: &str,
         decision: &str,
         deadline: Instant,
-    ) -> Result<(bool, Option<u32>)> {
+    ) -> Result<Option<u32>> {
         if decision != "decline" && decision != "trust" {
             return Err(AdapterError::unavailable(format!(
                 "unknown hooks-trust decision {decision:?}"
@@ -2881,26 +2875,24 @@ impl HerdrClient {
             )?))
         };
         let Some(block) = fresh(self)? else {
-            return Ok((false, None));
+            return Ok(None);
         };
-        let mut count = block.count;
         let mut selected = block.selected;
         if selected > target {
             // The cursor sits past the policy's option; never guess a
             // wrap-around, and never confirm the wrong option.
-            return Ok((false, count));
+            return Ok(None);
         }
         while selected < target {
             // Re-read and re-verify right before this key: a dialog
             // that changed or went away stops with no further keys.
             let Some(block) = fresh(self)? else {
-                return Ok((false, count));
+                return Ok(None);
             };
-            count = block.count;
             if block.selected != selected {
                 selected = block.selected;
                 if selected > target {
-                    return Ok((false, count));
+                    return Ok(None);
                 }
                 continue;
             }
@@ -2911,16 +2903,15 @@ impl HerdrClient {
             let mut moved = false;
             while Instant::now() < deadline {
                 let Some(block) = fresh(self)? else {
-                    return Ok((false, count));
+                    return Ok(None);
                 };
                 if block.selected == selected + 1 {
-                    count = block.count;
                     selected = block.selected;
                     moved = true;
                     break;
                 }
                 if block.selected != selected {
-                    return Ok((false, count));
+                    return Ok(None);
                 }
                 thread::sleep(
                     Duration::from_millis(50)
@@ -2928,19 +2919,20 @@ impl HerdrClient {
                 );
             }
             if !moved {
-                return Ok((false, count));
+                return Ok(None);
             }
         }
         // Re-read right before confirming: the cursor must sit exactly
-        // on the policy's option in the dialog's own rows.
+        // on the policy's option in the dialog's own rows, and the
+        // logged count is this final read's (#1949).
         let Some(block) = fresh(self)? else {
-            return Ok((false, count));
+            return Ok(None);
         };
         if block.selected != target {
-            return Ok((false, count));
+            return Ok(None);
         }
         self.send_keys(pane_id, "Enter")?;
-        Ok((true, count))
+        Ok(Some(block.count))
     }
 
     /// Launch an otherwise unsupported TUI through one exact pane.
@@ -3107,9 +3099,9 @@ impl HerdrClient {
                 if let Some(hooks) = hooks_trust.as_mut() {
                     if muse_hooks_trust_dialog(&screen) {
                         if !hooks_answered {
-                            let (answered, count) =
-                                self.answer_hooks_trust_dialog(pane_id, hooks.decision, deadline)?;
-                            if answered {
+                            if let Some(count) =
+                                self.answer_hooks_trust_dialog(pane_id, hooks.decision, deadline)?
+                            {
                                 hooks_answered = true;
                                 (hooks.answered)(hooks.decision, count);
                                 continue;
@@ -3581,9 +3573,9 @@ impl HerdrClient {
                 if let Some(hooks) = hooks_trust.as_mut() {
                     if muse_hooks_trust_dialog(&plain) {
                         if !hooks_answered {
-                            let (answered, count) =
-                                self.answer_hooks_trust_dialog(pane_id, hooks.decision, deadline)?;
-                            if answered {
+                            if let Some(count) =
+                                self.answer_hooks_trust_dialog(pane_id, hooks.decision, deadline)?
+                            {
                                 hooks_answered = true;
                                 (hooks.answered)(hooks.decision, count);
                             }
@@ -5357,10 +5349,9 @@ mod tests {
     #[test]
     fn the_real_muse_dialog_is_recognised() {
         assert!(muse_hooks_trust_dialog(HOOKS_TRUST_DIALOG_REAL));
-        assert_eq!(muse_hooks_trust_count(HOOKS_TRUST_DIALOG_REAL), Some(23));
         assert_eq!(
-            hooks_trust_block(HOOKS_TRUST_DIALOG_REAL).map(|block| block.selected),
-            Some(0)
+            hooks_trust_block(HOOKS_TRUST_DIALOG_REAL).map(|block| (block.count, block.selected)),
+            Some((23, 0))
         );
         // A2: the whole dialog quoted at the bottom of a working lane,
         // no composer visible; the quoting turn above it vetoes it.
@@ -5432,10 +5423,9 @@ mod tests {
     fn hooks_trust_recognition_is_strict() {
         // #1932: title AND all three options, or it is not answered.
         assert!(muse_hooks_trust_dialog(HOOKS_TRUST_DIALOG));
-        assert_eq!(muse_hooks_trust_count(HOOKS_TRUST_DIALOG), Some(39));
         assert_eq!(
-            hooks_trust_block(HOOKS_TRUST_DIALOG).map(|block| block.selected),
-            Some(0)
+            hooks_trust_block(HOOKS_TRUST_DIALOG).map(|block| (block.count, block.selected)),
+            Some((39, 0))
         );
         assert!(!muse_hooks_trust_dialog(
             &HOOKS_TRUST_DIALOG.replace("Review plugin hooks", "Review hooks")
@@ -5475,10 +5465,138 @@ mod tests {
             .map(|block| block.selected),
             Some(1)
         );
-        assert_eq!(
-            muse_hooks_trust_count("Review plugin hooks\nContinue without trusting\n"),
-            None
-        );
+        assert!(hooks_trust_block("Review plugin hooks\nContinue without trusting\n").is_none());
+        // The shared hook-count table (#1949): same screens and case
+        // names in the Python edition's
+        // test_hooks_trust_dialog_recognition_is_strict. Exactly one
+        // count line must sit between the title and the options; the
+        // body lines stay optional.
+        let count_line = "39 new or changed hooks need your trust\n";
+        let options = "❯ Review hooks\n  Trust all and continue\n  Continue without trusting\n";
+        let footer = "Up/Down to choose, Enter to confirm. Esc continues without trusting.\n";
+        let count_less = HOOKS_TRUST_DIALOG.replace(count_line, "");
+        let accepted = [
+            (
+                "real-capture-23-period",
+                HOOKS_TRUST_DIALOG_REAL.to_owned(),
+                (23, 0),
+            ),
+            ("39-without-period", HOOKS_TRUST_DIALOG.to_owned(), (39, 0)),
+            (
+                "count-only-gap",
+                format!("Review plugin hooks\n{count_line}{options}{footer}"),
+                (39, 0),
+            ),
+            (
+                "zero",
+                HOOKS_TRUST_DIALOG.replace(count_line, "0 new or changed hooks need your trust\n"),
+                (0, 0),
+            ),
+            (
+                "leading-zeros",
+                HOOKS_TRUST_DIALOG
+                    .replace(count_line, "007 new or changed hooks need your trust\n"),
+                (7, 0),
+            ),
+            (
+                "u32-max",
+                HOOKS_TRUST_DIALOG.replace(
+                    count_line,
+                    "4294967295 new or changed hooks need your trust\n",
+                ),
+                (4294967295, 0),
+            ),
+            (
+                "uppercase-count",
+                HOOKS_TRUST_DIALOG.replace(count_line, "39 NEW OR CHANGED HOOKS NEED YOUR TRUST\n"),
+                (39, 0),
+            ),
+            (
+                "cursor-on-second",
+                HOOKS_TRUST_DIALOG
+                    .replace("❯ Review hooks", "  Review hooks")
+                    .replace("  Trust all", "❯ Trust all"),
+                (39, 1),
+            ),
+        ];
+        let rejected = [
+            ("body-without-count", count_less.clone()),
+            (
+                "bare-title",
+                format!("Review plugin hooks\n{options}{footer}"),
+            ),
+            ("count-above-title", format!("{count_line}{count_less}")),
+            (
+                "count-only-in-footer",
+                count_less.replace(
+                    footer,
+                    &format!("39 new or changed hooks need your trust. {footer}"),
+                ),
+            ),
+            (
+                "two-count-lines-same",
+                HOOKS_TRUST_DIALOG.replace(count_line, &format!("{count_line}{count_line}")),
+            ),
+            (
+                "two-count-lines-different",
+                HOOKS_TRUST_DIALOG.replace(
+                    count_line,
+                    &format!("{count_line}40 new or changed hooks need your trust\n"),
+                ),
+            ),
+            (
+                "unicode-digits",
+                HOOKS_TRUST_DIALOG.replace(count_line, "٣٩ new or changed hooks need your trust\n"),
+            ),
+            (
+                "kelvin-sign-hooks",
+                HOOKS_TRUST_DIALOG.replace(
+                    count_line,
+                    "39 new or changed hoo\u{212a}s need your trust\n",
+                ),
+            ),
+            (
+                "over-u32",
+                HOOKS_TRUST_DIALOG.replace(
+                    count_line,
+                    "4294967296 new or changed hooks need your trust\n",
+                ),
+            ),
+            (
+                "singular-hook",
+                HOOKS_TRUST_DIALOG.replace(count_line, "1 new or changed hook needs your trust.\n"),
+            ),
+            (
+                "double-period",
+                HOOKS_TRUST_DIALOG
+                    .replace(count_line, "39 new or changed hooks need your trust..\n"),
+            ),
+            (
+                "trailing-words",
+                HOOKS_TRUST_DIALOG.replace(
+                    count_line,
+                    "39 new or changed hooks need your trust today\n",
+                ),
+            ),
+            (
+                "internal-tab",
+                HOOKS_TRUST_DIALOG
+                    .replace(count_line, "39 new or\tchanged hooks need your trust\n"),
+            ),
+        ];
+        for (name, screen, expected) in accepted {
+            assert_eq!(
+                hooks_trust_block(&screen).map(|block| (block.count, block.selected)),
+                Some(expected),
+                "{name}"
+            );
+        }
+        for (name, screen) in rejected {
+            assert!(hooks_trust_block(&screen).is_none(), "{name}");
+        }
+        // The loose recognizer still names a count-less dialog, so
+        // status and the launch refusal keep working (#1949).
+        assert!(muse_hooks_trust_prompt(&count_less));
     }
 
     /// A fake Muse herdr: the hooks dialog until Enter confirms.
@@ -5539,10 +5657,10 @@ elif args[:2] == ["pane", "send-keys"]:
             ));
             fs::create_dir(&root).unwrap();
             let client = dialog_herdr(&root);
-            let (answered, count) = client
+            let count = client
                 .answer_hooks_trust_dialog("p1", decision, Instant::now() + Duration::from_secs(30))
                 .unwrap();
-            assert_eq!((answered, count), (true, Some(39)), "{decision}");
+            assert_eq!(count, Some(39), "{decision}");
             assert_eq!(
                 fs::read_to_string(root.join("keys")).unwrap(),
                 expected_keys,
@@ -5564,10 +5682,30 @@ elif args[:2] == ["pane", "send-keys"]:
         fs::create_dir(&root).unwrap();
         fs::write(root.join("confirmed"), "x").unwrap();
         let client = dialog_herdr(&root);
-        let (answered, _) = client
+        let count = client
             .answer_hooks_trust_dialog("p1", "decline", Instant::now() + Duration::from_secs(30))
             .unwrap();
-        assert!(!answered);
+        assert_eq!(count, None);
+        assert!(!root.join("keys").exists());
+        fs::remove_dir_all(root).unwrap();
+        // Body lines but no hook-count line: real Muse always draws
+        // the count, so the shortened form is never answered (#1949).
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-hooks-answer-{}-{}-count-less",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("capture"),
+            HOOKS_TRUST_DIALOG.replace("39 new or changed hooks need your trust\n", ""),
+        )
+        .unwrap();
+        let client = dialog_herdr(&root);
+        let count = client
+            .answer_hooks_trust_dialog("p1", "decline", Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(count, None);
         assert!(!root.join("keys").exists());
         fs::remove_dir_all(root).unwrap();
     }
@@ -5598,7 +5736,7 @@ elif args[:2] == ["pane", "send-keys"]:
                         Instant::now() + Duration::from_secs(30)
                     )
                     .unwrap(),
-                (true, Some(23))
+                Some(23)
             );
             assert_eq!(fs::read_to_string(root.join("keys")).unwrap(), keys);
             assert_eq!(
@@ -5624,10 +5762,10 @@ elif args[:2] == ["pane", "send-keys"]:
         fs::create_dir(&root).unwrap();
         fs::write(root.join("state"), "1").unwrap();
         let client = dialog_herdr(&root);
-        let (answered, count) = client
+        let count = client
             .answer_hooks_trust_dialog("p1", "decline", Instant::now() + Duration::from_secs(30))
             .unwrap();
-        assert_eq!((answered, count), (true, Some(39)));
+        assert_eq!(count, Some(39));
         assert_eq!(
             fs::read_to_string(root.join("keys")).unwrap(),
             "Down\nEnter\n"
@@ -5659,10 +5797,10 @@ elif args[:2] == ["pane", "send-keys"]:
         fs::write(root.join("herdr"), script).unwrap();
         fs::set_permissions(root.join("herdr"), fs::Permissions::from_mode(0o700)).unwrap();
         let client = HerdrClient::with_executable("direct", &root.join("herdr")).unwrap();
-        let (answered, _) = client
+        let count = client
             .answer_hooks_trust_dialog("p1", "decline", Instant::now() + Duration::from_secs(30))
             .unwrap();
-        assert!(!answered);
+        assert_eq!(count, None);
         assert_eq!(fs::read_to_string(root.join("keys")).unwrap(), "Down\n");
         fs::remove_dir_all(root).unwrap();
     }

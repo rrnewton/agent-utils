@@ -1389,14 +1389,13 @@ def _answer_candidate_hooks_trust(
     if not muse_hooks_trust_dialog(screen):
         return
     decision, source = hooks_trust_policy(candidate.cwd, manager.registry, candidate.profile)
-    answered, count = answer(
+    count = answer(
         pane_id, decision, deadline=time.monotonic() + 30.0,
     )
-    if answered:
+    if count is not None:
         verb = "trusted all hooks" if decision == "trust" else "declined hook trust"
-        shown = f"{count} hooks" if count is not None else "hook count not shown"
         print(
-            f"agentctl: {candidate.name}: {verb} ({shown}) per {source}",
+            f"agentctl: {candidate.name}: {verb} ({count} hooks) per {source}",
             file=sys.stderr,
         )
 

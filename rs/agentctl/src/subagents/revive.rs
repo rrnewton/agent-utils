@@ -4097,24 +4097,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &self.registry,
             candidate.profile.as_deref(),
         )?;
-        let (answered, count) = self.client.answer_hooks_trust_dialog(pane, &decision)?;
-        if !answered {
+        let Some(count) = self.client.answer_hooks_trust_dialog(pane, &decision)? else {
             return Err(fail(format!(
                 "revive candidate {}'s hooks dialog changed before it could be answered; nothing was confirmed",
                 candidate.name
             )));
-        }
+        };
         let verb = if decision == "trust" {
             "trusted all hooks"
         } else {
             "declined hook trust"
         };
-        let shown = count.map_or_else(
-            || "hook count not shown".to_owned(),
-            |n| format!("{n} hooks"),
-        );
         eprintln!(
-            "agentctl: {}: {verb} ({shown}) per {source}",
+            "agentctl: {}: {verb} ({count} hooks) per {source}",
             candidate.name
         );
         Ok(())
