@@ -76,5 +76,6 @@ One binary, no root, no database, state under the user's directories,
 workers that only dial out (NAT-trivial, no connect-back to broker), polling
 latency in seconds beside minute-to-hour jobs, and one reachable queue host
 as a single point of scheduling, not of execution. We own lease and reaper
-correctness. The ceiling is hundreds of hosts, poll-bound — orders past the
-need, and a stated reason to revisit HTCondor if the need ever changes.
+correctness. The intended ceiling is a handful to a few dozen trusted machines. That
+range is a design target, not a load-test result. Polling, file records,
+transaction reloads, and in-RAM blobs are the first limits to measure.

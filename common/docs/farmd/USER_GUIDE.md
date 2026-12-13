@@ -1,10 +1,14 @@
 # farmd user guide
 
 `farmd` spreads whole runs over pull workers. The farm decides placement;
-the box decides admission. This is slice 1 of #3008 job-farm-prototype
-(plan: `ai_docs/plans/2026-12-12-job-farm-prototype.md`): one binary, a
-durable file-per-record queue, token authentication on a loopback-only
-listener, no root, and no second machine or real validation yet. Remote
+the box decides admission. This experimental prototype has one binary, a
+durable file-per-record queue, token authentication, loopback or Unix
+transport, no root requirement, and no second-machine proof yet
+(HTCondor has run one loopback job; HTCONDOR.md). The binary is the
+product; the Rust library may change without a stable API promise.
+Governed host jobs receive `FARMD_DELEGATED_CGROUP`;
+`DAGRUN_DELEGATED_CGROUP` carries the same value for compatibility with
+nested tools that already read it. Remote
 execution is intentional code execution. A job never carries a command,
 environment, or secret — it names a worker-configured profile. A host
 profile executes a submitted commit as the worker's user: an accident
@@ -248,7 +252,7 @@ records mean `cpus * 1000`), a worker may configure `cpu_millicores`, and
 container `--cpus` carries the fraction.
 
 Quota is not width: under `cpu.max` alone affinity reports the host
-(measured 316 at 1.5 cores), so tools that size themselves that way
+(measured at the test host's full width under a 1.5-core quota; dated measurement in OSS_HANDOFF.md), so tools that size themselves that way
 spawn host-many threads. **A cpuset is opt-in, default off.** By
 default an enforced job — a container, or a governed host job — gets
 the quota plus thread-cap environment derived from its shape,
@@ -291,9 +295,9 @@ has room at admission; past that a job shares the least-loaded CPUs
 work the quota fits, and a declaration wider than the pool takes the
 whole pool. Measured in a real container at 1500 millicores: default
 `cpu.max` `150000 100000`, `cpuset.cpus` empty with effective
-`0-315`, caps and GNU `nproc` 2, `MAKEFLAGS=-j2`; opted in, effective
+the host's full set, caps and GNU `nproc` 2, `MAKEFLAGS=-j2`; opted in, effective
 `0-1`, `nproc` 2 (500 millicores: `50000 100000`, one CPU, caps 1).
-Governed, the same shape side by side: default affinity 316 CPUs and
+Governed, the same shape side by side: default affinity the test host's full width and
 no set, pinned `[0, 1]`, both `150000 100000` with caps at two. The
 `cpuset` controller is required only where a profile opted in — then
 a delegation without it refuses by name

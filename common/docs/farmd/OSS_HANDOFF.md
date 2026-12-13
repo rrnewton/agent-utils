@@ -17,12 +17,11 @@ a handful to a few dozen trusted boxes, file-per-record state, blobs in
 RAM under caps; see RELATED_WORK.md for why this exists beside HTCondor
 and other schedulers, and when to use them instead.
 
-Trust tiers: 0 loopback/Unix on one box; 1 internal SSH (stream-local
+Trust tiers: 0 loopback/Unix on one box; 1 SSH between trusted machines (stream-local
 forwarding today, forced-command stdio designed); 2 trusted mTLS (not
 built); 3 untrusted donors — public work, quorum or a checker, never a
-green check on one result. WAN, enrollment automation, a registry, and
-OSS packaging were never specified upstream; they are decisions to make,
-not inherited requirements.
+green check on one result. Wide-area transport, enrollment, a registry,
+and release packaging are not built yet.
 
 ## Threat model
 
@@ -50,8 +49,8 @@ behaviour, FUSE performance, and pasta egress (experimental, pinned) are
 unproven live.
 
 Separately, and not governor evidence: two **ungoverned** container
-workers on one host built a substituted Ubuntu package (`ed` 1.20.1-1;
-no provenance input arrived) in fresh networkless digest-pinned
+workers on one host built a public Ubuntu package (`ed` 1.20.1-1, chosen for
+the experiment; no signed-provenance claim) in fresh networkless digest-pinned
 containers and produced the byte-identical `.deb`, with zero
 container/volume/mount/process residue across success, failure, and
 cancel, and retention reclaim proven. The same run confirmed container
@@ -69,7 +68,7 @@ an enrollment ledger and uninstall, token expiry and capacity binding,
 server-key rotation, SIGTERM drain, streamed blobs, governed containers,
 IO/GPU caps, vacate-after-freeze, Windows, high availability, NAT
 endpoints, flooding quotas beyond connection pools, and attestation.
-Operations as they exist are in OPERATIONS.md; every rule and refusal in
+Operations as they exist are in OPERATIONS.md; the detailed rules are in
 USER_GUIDE.md.
 
 On HTCondor: disposable spikes proved keyless execute boxes (advertise+read
@@ -78,8 +77,9 @@ CAS transfer plugin; the backend now behind the trait ran one real
 networkless container job on a loopback pool through the exact CLI
 (HTCONDOR.md, with digest-pinned official images and the gap list). The
 intended-network run, governor integration, and enrollment remain gates.
-The bundled reference demo was also rerun clean: 8 jobs, 2 workers x 2
-slots, 4 each, 3.6 s against 8 s of serial sleep. One real
+The bundled demo is a local host-profile check: one loopback server, two
+workers, and eight synthetic jobs. Its split and wall time are scheduling
+outcomes on that machine, not container, SSH, governor, or scale evidence. One real
 digest-pinned container job also ran through the pull-worker path
 (`rs/farmd/container-demo.sh`, rootless Podman, network none, loopback
 transport), and two jobs with the same git bundle stored one bundle

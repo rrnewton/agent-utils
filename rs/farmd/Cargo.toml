@@ -1,7 +1,7 @@
 [package]
 name = "farmd"
 version = "0.2.0"
-description = "Loopback pull-worker job farm prototype: fenced leases, worker-configured profiles, git bundles"
+description = "Trusted-machine pull-worker job farm prototype: fenced leases, worker-configured profiles, git bundles"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

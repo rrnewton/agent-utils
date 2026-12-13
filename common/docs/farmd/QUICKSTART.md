@@ -1,60 +1,82 @@
 # farmd quickstart
 
-Work stays on the box that wanted it, even when another box is idle. `farmd`
-is the slice 1 answer in miniature: a queue server plus pull workers that
-only dial out and claim a whole run only when the local box says yes, with
-fenced leases, durable logs, and declared artifacts back. It is a loopback
-prototype — no root, no second machine, no TLS — that proves
-the queue, claim, and evidence contracts before any of those are attempted.
-Jobs name a worker-configured profile, never a command, and the code they
-run is trusted: submit rights are trust in commit authors, not a sandbox.
+Work stays on the machine that wanted it, even when another machine is
+idle. `farmd` spreads whole runs over pull workers that only dial out. The
+farm decides placement. Each worker decides admission from its config,
+veto file, current accounting, and, for governed host profiles, foreground
+presence. Jobs name a worker-configured profile, never a command. Fenced
+leases, capped durable logs, and declared artifacts bring the result back.
 
-The fastest honest look is the bundled demo, which starts one server and two
-workers under a directory you name, spreads eight synthetic jobs, collects
-every output, and prints counts and wall time:
+This is an experimental trusted-machine prototype for Linux. Local queue,
+bundle, container, and governor paths have local proof, and one HTCondor
+container job has run on a loopback pool (HTCONDOR.md). There is no TLS
+and no public listener: the reference server listens on numeric loopback
+or a Unix socket only. No second machine has run the SSH socket shape in
+the records that ship with this text, so a first SSH run is a trial. A
+worker is trusted to run the job and report the result honestly. Do not
+use this for public or untrusted donors.
 
-```bash
-rs/farmd/install.sh            # or: cargo build --release -p farmd --manifest-path rs/Cargo.toml
-rs/farmd/demo.sh rs/target/release/farmd "$(mktemp -d)"
-```
+A bundle job runs one committed tree. Dirty files, submodule contents,
+and LFS objects are not fetched. The server assigns the bundle hash at
+submit; the worker checks that hash, then HEAD, tree, and cleanliness. A
+mismatch is could-not-run, not a test failure. Keep the first bundle
+small. The wire cap is 512 MiB, artifacts default to 64 MiB per job, logs
+default to 8 MiB, bulk blobs sit in RAM, and there is no streaming or
+resume. The server connection deadline bounds each ordinary transfer
+phase; it defaults to 30 seconds.
 
-By hand, the same farm is four pieces. Mint tokens (only hashes are stored;
-save each token mode 600), start the server, configure a worker, submit:
-
-```bash
-S=~/farm-state
-(umask 077; farmd token mint --state $S --id me --role submitter > me.token)
-(umask 077; farmd token mint --state $S --id w1 --role worker > w1.token)
-KEY=$(farmd identity --state $S)   # public key every client pins
-farmd serve --state $S --listen 127.0.0.1:7411
-farmd worker --config w1.json --server 127.0.0.1:7411 --server-key "$KEY" --token-file w1.token
-farmd submit --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token \
-  --idempotency-key run-1 --profile check --class ci --output out.txt
-farmd queue --explain --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token
-farmd wait --job job-000001 --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token
-farmd collect --job job-000001 --out collected \
-  --server 127.0.0.1:7411 --server-key "$KEY" --token-file me.token
-```
-
-A worker config is strict JSON. The veto file is local admission in slice 1:
-while it exists the worker claims nothing, whatever the farm wants.
-
-```json
-{"state_dir": "w1-state", "slots": 2, "cpus": 4, "memory_bytes": 8000000000,
- "disk_bytes": 20000000000, "labels": ["linux"], "veto_file": "w1.veto",
- "profiles": {"check": {"argv": ["/opt/check", "{checkout}", "{work}"],
-                        "classes": ["ci", "batch"]}}}
-```
-
-For an exact commit, add a git bundle; the worker verifies its hash, then
-HEAD, tree, and cleanliness, and a mismatch is could-not-run, never a
-failure:
+You need Linux, Git, Bash, a linker, and Rust 1.85 or newer. There is no
+crates.io package or static binary release yet. A first build needs the
+locked crates in a cache or on the network.
 
 ```bash
-git bundle create run.bundle HEAD
-farmd submit ... --bundle run.bundle \
-  --commit "$(git rev-parse HEAD)" --tree "$(git rev-parse 'HEAD^{tree}')"
+git clone https://github.com/rrnewton/agent-utils
+cd agent-utils
+FARMD_COMMIT=$(git rev-parse HEAD)
+printf 'farmd commit %s\n' "$FARMD_COMMIT"
+rs/farmd/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+farmd --version
+farmd quickstart >/dev/null
 ```
+
+Record that commit. On every other machine, check out the same commit
+before installing. The version alone does not identify the source.
+
+The bundled demo needs no container runtime. It starts one loopback server
+and two host workers, submits eight synthetic one-second jobs, collects
+each output and log, and prints the split and wall time. It proves neither
+SSH nor a container nor the governor.
+
+```bash
+"$HOME/.local/share/farmd/demo.sh" "$(command -v farmd)" "$(mktemp -d)"
+```
+
+There is deliberately no copy-and-paste manual farm here: a server, a
+worker, a strict-JSON worker config naming a real profile program, and
+tokens each live in their own terminal or unit, and no such sequence has
+been followed end to end on a second machine. OPERATIONS.md is the
+enrollment runbook, labelled as the unrun trial it is; USER_GUIDE.md has
+the config shape, whose totals are examples to lower, not detected facts.
+When you follow it, mint tokens non-destructively — a plain
+`farmd token mint ... > me.token` truncates the only copy before a rerun
+is refused:
+
+```bash
+STATE="$HOME/.local/state/farmd/server"
+mint_token() {
+  id=$1; role=$2; file=$3
+  if [ -e "$file" ]; then echo "refusing to replace $file" >&2; return 1; fi
+  tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
+  if farmd token mint --state "$STATE" --id "$id" --role "$role" >"$tmp"; then
+    chmod 600 "$tmp" && mv "$tmp" "$file"
+  else rm -f "$tmp"; return 1; fi
+}
+```
+
+If a token file is lost, the token cannot be recovered from its hash.
+Drain the worker, revoke that ID, mint a new token, and restart the client
+with the new file.
 
 The same six client verbs also run on HTCondor, picked by one config file
 (`--backend-config FILE` instead of the reference options), with the
@@ -63,27 +85,43 @@ execute box running only its own configured profiles through
 IDTOKENS pool, keyless execute box:
 
 ```bash
-rs/farmd/install.sh
 python3 rs/farmd/htcondor-demo.py ~/.local/bin/farmd "$(mktemp -d)" /path/to/condor
 ```
 
 common/docs/farmd/HTCONDOR.md has the wiring, data path, and gaps
-(intended-network CCB first).
+(intended-network CCB first). That loopback job is wide-area-shaped, not
+wide-area proof.
 
 ## What to know next
 
-- Every connection starts with the server signing a fresh client nonce;
-  the client verifies the pinned `--server-key` before sending any token,
-  so a squatted port gets neither token nor command.
-- A non-loopback, non-Unix `--listen` or `--server` refuses by name. Loopback
-  or the own mode-700 socket is the security boundary; the token proves
-  identity plumbing, not network safety.
-- Killing a worker mid-job lets its lease expire and another worker retry;
-  a report from the dead attempt's fencing generation is rejected and
-  recorded.
-- A profile may run in one ephemeral digest-pinned container per attempt
-  (`executor` in the worker config; the profile network, none by default,
-  no runtime socket, only `/work` and
-  `/checkout`); `farmd doctor --config w1.json` reports the runtime and
-  every gap without starting anything. farmd never pulls an image.
-- `farmd userguide` has every default, verb, refusal, and non-claim.
+- Every farmd connection starts with the server signing a fresh client
+  nonce. The client verifies the pinned `--server-key` before sending a
+  token. That stops a squatter acting alone. It is not channel binding:
+  an attacker who can also reach the genuine server can relay the nonce
+  and then read the plaintext connection.
+- A non-loopback, non-Unix `--listen` or `--server` refuses by name. Use
+  loopback TCP only on an effectively single-user machine. On a shared
+  machine, use a Unix socket in an own mode-700 directory, carried by SSH
+  stream-local forwarding. The SSH host key, SSH key authority, token
+  custody, and worker config are part of the boundary.
+- Tokens are 256-bit, hash-stored, and role-bound. They do not expire, bind
+  capacity, encrypt traffic, or stop a running attempt when revoked.
+- If a worker stops renewing, a later server transaction expires its lease.
+  The job requeues only while attempts remain and it was not cancelled;
+  another worker still has to fit and admit it. Logs, uploads, and reports
+  from a stale generation are refused and recorded. Lease expiry does not
+  prove every process on the old worker is dead.
+- A Podman profile runs one recorded, digest-pinned container per attempt.
+  The job must declare CPU and at least 8 MiB of memory. Network `none` is
+  the default, no runtime socket is mounted, `/work` is writable,
+  `/checkout` is read-only, the image root is read-only, and `/tmp` is a
+  bounded tmpfs. Container disk has no hard quota. Farmd never pulls an
+  image, so the operator seeds the exact digest first (image GC only
+  evicts a bounded cache it owns). Docker is unproved live, egress is
+  experimental, and governed containers do not exist yet.
+- `farmd doctor --config FILE` starts no job or container and pulls
+  nothing. It inspects configured runtimes and images and names the gaps
+  it can see. It does not prove SSH, the server, Git, a profile program,
+  or a real job.
+- `farmd userguide` has the detailed rules, defaults, limits, and
+  non-claims. `farmd help <command>` has the exact options for one command.

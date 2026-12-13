@@ -7,16 +7,16 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 const USAGE: &str = "\
-farmd -- loopback pull-worker job farm prototype (slice 1, #3008 job-farm-prototype)
+farmd -- trusted-machine pull-worker job farm prototype
 
 Whole runs spread over workers that only dial out and claim only when the
 local box says yes. Jobs name a worker-configured profile, never a command.
-Reference queue is loopback only; HTCondor is the wide-area backend
+Reference queue is loopback or Unix socket only; HTCondor is the wide-area-shaped backend
 (HTCONDOR.md). Host or pinned-container profiles.
 
 Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   first farm in a few minutes
-  userguide    every rule, default, and refusal
+  userguide    detailed rules, defaults, limits, non-claims
   token mint   mint a submitter|worker|admin token (hash stored, shown once)
   identity     print the server public key clients pin (--server-key)
   serve        queue server on a loopback listener

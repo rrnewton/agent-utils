@@ -937,6 +937,10 @@ impl HtCondorScheduler {
             );
             outcome = "could_not_run".into();
             missing = rec.job.spec.outputs.clone();
+        } else if r.generation == 0 {
+            // Wrapper could not prove its start count and ran nothing.
+            outcome = "could_not_run".into();
+            missing = rec.job.spec.outputs.clone();
         } else if r.generation != generation {
             reason = format!(
                 "{reason}; stale-generation: result for generation {}, current {generation}",
@@ -1392,15 +1396,22 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
         return Err(format!("bad-id: node {node:?} must be a safe id"));
     }
     let scratch = std::env::current_dir().map_err(|e| e.to_string())?;
+    // Fail closed (0 = unknown): the starts count IS the max_attempts
+    // bound, so a missing/malformed/zero/ambiguous .job.ad must run
+    // nothing, never default to generation 1.
     let generation = read_cap(&scratch.join(".job.ad"), 1 << 20)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
         .and_then(|t| {
-            t.lines()
-                .find_map(|l| l.strip_prefix("NumJobStarts = "))
-                .and_then(|v| v.trim().parse::<u64>().ok())
+            let mut v = t.lines().filter_map(|l| {
+                let (k, val) = l.split_once('=')?;
+                (k.trim() == "NumJobStarts").then(|| val.trim().parse::<u64>().ok())
+            });
+            match (v.next(), v.next()) {
+                (Some(Some(n)), None) if n >= 1 => Some(n),
+                _ => None,
+            }
         })
-        .unwrap_or(1)
-        .max(1);
+        .unwrap_or(0);
     let envelope = read_cap(&scratch.join("farmd-job.json"), 1 << 20)
         .filter(|b| b.len() <= 1 << 20)
         .ok_or("farmd-job.json: missing or over 1 MiB")?;
@@ -1478,6 +1489,11 @@ fn wrapper_run(
             transfer.upload_quota_bytes,
             transfer.upload_quota_files
         ));
+    }
+    if result.generation == 0 {
+        return Err(
+            "job-starts-unknown: .job.ad has no single NumJobStarts >= 1; nothing runs".into(),
+        );
     }
     if result.generation > job.spec.max_attempts {
         return Err(format!(

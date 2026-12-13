@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local slice 1 demo (#3008 job-farm-prototype): one server, two workers,
+# Local demo: one server, two workers,
 # eight synthetic jobs, collect every output. Loopback only, no root.
 #   cargo build --release -p farmd --manifest-path rs/Cargo.toml
 #   rs/farmd/demo.sh rs/target/release/farmd "$(mktemp -d)"

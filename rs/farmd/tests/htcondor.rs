@@ -157,6 +157,9 @@ impl Farm {
     /// Run the real wrapper in a fresh scratch, as the starter would,
     /// and transfer its three files back to the spool.
     fn run_wrapper(&self, id: &str, starts: u64) {
+        self.run_wrapper_ad(id, Some(&format!("NumJobStarts = {starts}\n")));
+    }
+    fn run_wrapper_ad(&self, id: &str, ad: Option<&str>) {
         let spool = self.dir.join("state/spool").join(id);
         let scratch = self.dir.join(format!("scratch-{id}"));
         std::fs::create_dir_all(&scratch).unwrap();
@@ -165,11 +168,12 @@ impl Farm {
                 std::fs::copy(spool.join(f), scratch.join(f)).unwrap();
             }
         }
-        std::fs::write(
-            scratch.join(".job.ad"),
-            format!("NumJobStarts = {starts}\n"),
-        )
-        .unwrap();
+        match ad {
+            Some(a) => std::fs::write(scratch.join(".job.ad"), a).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(scratch.join(".job.ad"));
+            }
+        }
         let out = Command::new(BIN)
             .args(["htcondor", "wrapper", "--config"])
             .arg(&self.worker)
@@ -553,4 +557,34 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
         f.ok(&["status", "--job", "job-000002"])["job"]["state"],
         "queued"
     );
+}
+
+#[test]
+fn unknown_starts_run_nothing() {
+    // B2: missing, zero, malformed or ambiguous NumJobStarts is
+    // could-not-run by name, never generation 1.
+    for (name, ad) in [
+        ("absent", None),
+        ("zero", Some("NumJobStarts = 0\n")),
+        ("junk", Some("NumJobStarts = soon\n")),
+        ("twice", Some("NumJobStarts = 1\nNumJobStarts = 1\n")),
+    ] {
+        let f = Farm::new(name);
+        f.submit(name);
+        f.run_wrapper_ad("job-000001", ad);
+        assert!(
+            !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
+            "{name}: profile ran"
+        );
+        f.schedd("job-000001", 4, 1);
+        let st = f.ok(&["status", "--job", "job-000001"]);
+        assert_eq!(st["job"]["state"], "could_not_run", "{name}: {st}");
+        assert!(
+            st["job"]["result_reason"]
+                .as_str()
+                .unwrap()
+                .contains("job-starts-unknown"),
+            "{name}: {st}"
+        );
+    }
 }
