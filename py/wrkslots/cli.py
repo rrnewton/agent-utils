@@ -685,6 +685,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "image",
         "sandbox",
         "worktrees_image",
+        "reservation_image",
         "min_wrkslots_version",
         "ignorable_keys",
         "reader_floor",
@@ -701,6 +702,7 @@ _WARNED_IGNORED_CONFIG_KEYS: set[str] = set()
 #: worktrees image: one warning per process, however often a command
 #: loads the configuration.
 _WARNED_UNMOUNTED_WORKTREES_IMAGE: set[Path] = set()
+_WARNED_UNMOUNTED_RESERVATION_IMAGE: set[Path] = set()
 #: The comment above each key of the optional ``identity`` section (#1096).
 IDENTITY_DOCS: dict[str, str] = {
     "name": "user.name for commits made in new slots.",
@@ -985,6 +987,13 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "Absent means slots live directly on the host file system (the default). "
         "Manage it with `wrkslots worktrees-image`; kernel mount only (sudo -n), "
         "because btrfs has no unprivileged FUSE fallback."
+    ),
+    "reservation_image": (
+        "One fully allocated btrfs image holding reservation slots (#2814): device "
+        "size is the project budget, simple quotas, nodiscard mount with discard "
+        "disabled at the loop queue. Absent means no reservation slots (the "
+        "default). A reader that does not know this key refuses the file; "
+        "deploy a wrkslots that knows it before adding the key."
     ),
 }
 CONFIG_HEADER = (
@@ -1904,6 +1913,16 @@ class Config:
     #: ``worktrees_image`` being None either way, and the mutation
     #: coherence reload must not see a difference here.
     worktrees_image_skipped: str | None = dataclasses.field(
+        default=None, compare=False
+    )
+    #: Opt-in reservation image (#2814): a second, budget-sized,
+    #: fully allocated btrfs image whose slots carry disk
+    #: reservations. None when absent (today's behaviour exactly).
+    #: The mount state is classified at load; reservation launches
+    #: refuse unless it is "mounted" with discard disabled.
+    reservation_image: worktreesimage.ReservationImageSettings | None = None
+    reservation_image_state: str = "disabled"
+    reservation_image_skipped: str | None = dataclasses.field(
         default=None, compare=False
     )
     #: Where ``machine`` came from: "--machine", "WRKSLOTS_MACHINE",
@@ -3620,6 +3639,7 @@ def _config_key_order(path: tuple[str, ...], keys: Iterable[str]) -> list[str]:
         ("sandbox", "limits"): sandbox.LIMIT_KEYS,
         ("image",): tuple(slotimage.IMAGE_DOCS),
         ("worktrees_image",): tuple(worktreesimage.WORKTREES_IMAGE_DOCS),
+        ("reservation_image",): tuple(worktreesimage.RESERVATION_IMAGE_DOCS),
         ("identity",): tuple(IDENTITY_DOCS),
     }
     known = tables.get(path)
@@ -3640,6 +3660,12 @@ def config_comments() -> dict[tuple[str, ...], str]:
     comments.update(
         {("worktrees_image", key): text for key, text in worktreesimage.WORKTREES_IMAGE_DOCS.items()}
     )
+    comments.update(
+        {
+            ("reservation_image", key): text
+            for key, text in worktreesimage.RESERVATION_IMAGE_DOCS.items()
+        }
+    )
     return comments
 
 
@@ -3650,7 +3676,14 @@ def render_config(payload: Mapping[str, object], fmt: str) -> str:
         return json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
     if fmt != "yaml":
         raise ValueError(f"unknown configuration format {fmt!r}")
-    absent = [key for key in CONFIG_KEY_DOCS if key not in payload and key in OPTIONAL_CONFIG_KEYS]
+    # reservation_image is excluded from the not-set footer so a
+    # key-absent rewrite stays byte-identical to before the key
+    # existed (#2814); when present it is documented by its comment.
+    absent = [
+        key
+        for key in CONFIG_KEY_DOCS
+        if key not in payload and key in OPTIONAL_CONFIG_KEYS and key != "reservation_image"
+    ]
     footer = ""
     if absent:
         footer = "Optional keys not set here (absent keeps their documented meaning): " + ", ".join(absent) + "."
@@ -5664,6 +5697,12 @@ def _forward_compatible_config(
 
     _assert_min_wrkslots_version(raw, path)
     ignorable = _config_ignorable_keys(raw)
+    if "reservation_image" in ignorable:
+        raise StateError(
+            "configuration.ignorable_keys must not list reservation_image: "
+            "the key is a storage fence (#2814), and a reader that does not "
+            "know it must refuse the file naming the key, never ignore it"
+        )
     known = REQUIRED_CONFIG_KEYS | OPTIONAL_CONFIG_KEYS
     ignored = sorted(key for key in raw if key not in known and key in ignorable)
     for key in ignored:
@@ -6420,6 +6459,7 @@ def _config_from_raw(
                 "before it loads a scratch row; set min_wrkslots_version and "
                 "upgrade every reader before setting validate_root"
             )
+    res_settings, res_skipped = _parse_reservation_image(raw, root, worktrees, machine)
     config = Config(
         root=root,
         config_path=path,
@@ -6511,6 +6551,8 @@ def _config_from_raw(
         sandbox_settings=_parse_sandbox_settings(raw),
         worktrees_image=wt_settings,
         worktrees_image_skipped=wt_skipped,
+        reservation_image=res_settings,
+        reservation_image_skipped=res_skipped,
         machine_source=machine_source,
         reader_floor=(
             1
@@ -6558,6 +6600,50 @@ def _config_from_raw(
                 reason = mount_failure or config.worktrees_image_state
                 print(
                     f"wrkslots: WARNING: worktrees image not mounted: {reason}",
+                    file=sys.stderr,
+                )
+    if config.reservation_image is not None:
+        # Re-establish the reservation image mount and its binds on
+        # every establishing load, beside the worktrees image above;
+        # a read-only/bind-free load (establish_binds=False) only
+        # classifies from the host table and runs no privileged call.
+        # Failures leave the classified state in place; reservation launches
+        # refuse on it (assert_reservation_launch_ok) and admissions
+        # refuse, so an unmounted reservation image can never turn a
+        # slot path into an unbounded host directory.
+        res_failure: str | None = None
+        if establish_binds:
+            try:
+                worktreesimage.ensure_reservation_image_mounted(
+                    config.root, config.control, config.reservation_image
+                )
+                worktreesimage.ensure_binds(
+                    config.control,
+                    worktreesimage.reservation_image_mount_dir(config.control),
+                    config.worktrees,
+                    reservation=True,
+                )
+            except worktreesimage.WorktreesImageError as exc:
+                res_failure = str(exc)
+        res_dir = worktreesimage.reservation_image_mount_dir(config.control)
+        object.__setattr__(
+            config,
+            "reservation_image_state",
+            worktreesimage.classify_mount(
+                res_dir,
+                worktreesimage.host_mount_table(),
+                slots_dir_exists=res_dir.is_dir(),
+                slots_dir_empty=(
+                    res_dir.is_dir() and next(res_dir.iterdir(), None) is None
+                ),
+            ),
+        )
+        if res_failure is not None or config.reservation_image_state != worktreesimage.MOUNTED:
+            if config.root not in _WARNED_UNMOUNTED_RESERVATION_IMAGE:
+                _WARNED_UNMOUNTED_RESERVATION_IMAGE.add(config.root)
+                print(
+                    "wrkslots: WARNING: reservation image not usable: "
+                    f"{res_failure or config.reservation_image_state}",
                     file=sys.stderr,
                 )
     _activate_representation(config, mount=mount_images)
@@ -6924,6 +7010,45 @@ def _parse_kache(raw: Mapping[str, object]) -> str:
     if text not in ("off", "opt-in"):
         raise StateError("configuration.kache must be 'off' or 'opt-in'")
     return text
+
+
+def _parse_reservation_image(
+    raw: Mapping[str, object], root: Path, worktrees: Path, machine: str
+) -> tuple[worktreesimage.ReservationImageSettings | None, str | None]:
+    """The reservation section as settings for this host, or why skipped.
+
+    Mirrors :func:`_parse_worktrees_image`: a section whose
+    ``machines`` list does not name this host returns (None, reason),
+    and every consumer keys off the None exactly as if the section
+    were absent. The key is deliberately not ignorable: a reader
+    that does not know it refuses the config naming the key.
+    """
+
+    value = raw.get("reservation_image")
+    if value is None:
+        return None, None
+    try:
+        settings = worktreesimage.reservation_settings_from_obj(
+            _as_mapping(value, "configuration.reservation_image")
+        )
+    except worktreesimage.WorktreesImageError as exc:
+        raise StateError(str(exc)) from exc
+    image_file = settings.image_file(root)
+    try:
+        image_file.resolve().relative_to(worktrees.resolve())
+    except ValueError:
+        pass
+    else:
+        raise StateError(
+            "configuration.reservation_image.path must live outside the slots directory it mounts"
+        )
+    if not settings.applies_on(machine):
+        named = ", ".join(settings.machines or ())
+        return None, (
+            f"configuration.reservation_image applies on machines [{named}] only; "
+            f"this host is {machine}"
+        )
+    return settings, None
 
 
 def _parse_sandbox_settings(raw: Mapping[str, object]) -> sandbox.SandboxSettings:
@@ -7524,21 +7649,14 @@ def _plain_absence_unproven(
 
 
 def _loop_backing_mismatch(source: str, image_file: Path, point: Path) -> str | None:
-    """None when ``source`` is a whole loop device backed by ``image_file`` (same dev+ino)."""
+    """None when ``source`` is a whole loop device backed by ``image_file``.
 
-    name = os.path.basename(source)
-    if not (source == f"/dev/{name}" and name.startswith("loop") and name[4:].isdigit()):
-        return f"the mount at {point} comes from {source}, not a loop device"
-    try:
-        backing = (slotimage.SYS_BLOCK / name / "loop" / "backing_file").read_text(
-            encoding="utf-8", errors="surrogateescape"
-        ).removesuffix("\n")
-        held, image = os.stat(backing), os.stat(image_file)
-    except OSError as exc:
-        return f"the backing file of {source} at {point} cannot be compared ({exc})"
-    if (held.st_dev, held.st_ino) != (image.st_dev, image.st_ino):
-        return f"the mount at {point} is backed by {backing}, not by {image_file}"
-    return None
+    Delegates to the one implementation in worktreesimage so the
+    slot-storage census and the reservation identity check cannot
+    drift apart (#2814).
+    """
+
+    return worktreesimage.loop_backing_mismatch(source, image_file, point)
 
 
 def _slot_storage_mismatch(
@@ -7814,7 +7932,7 @@ def _rename_slot_path(config: Config, source: Path, destination: Path) -> None:
                     once=once,
                     # Only the unit-proof fence records the underlay (seat B3);
                     # every other call is unchanged.
-                    **({"on_underlay": _capture_unit_proof_underlay} if once else {}),
+                    on_underlay=_capture_unit_proof_underlay if once else None,
                 )
         except worktreesimage.WorktreesImageBusy as exc:
             if once:

@@ -4316,6 +4316,37 @@ Conversion is not journaled: convert only idle slots, and if a conversion is int
 the slot, its image directory, and the kept copy before retrying. Converting to `worktree` discards the sandbox state
 image (the slot's private HOME layer).
 
+## The reservation image: a second, budget-sized image (S1 plumbing only)
+
+The opt-in `reservation_image` section (#2814 wrkslots-image-reservations) names a second project
+image beside the worktrees image. **Do not deploy this key anywhere yet.** S1 ships only the
+plumbing below: there is no image creation, extent attestation, admission, slot lifecycle, or quota
+enforcement (S2 and later), so a configured image is mounted and its recorded binds are checked,
+but nothing proves the file is fully allocated and no slot can be created in it.
+
+The section is exactly `{path, size_bytes, default_lane_bytes, metadata_reserve_bytes, machines?}`.
+Lane and reserve bytes are required integers with no wrkslots defaults, so an uncapped lane is not
+representable; the reserve is a byte floor for metadata and block-group pinning, never a fraction
+alone. Filesystem, mount, layout, and quota mode are not choices: btrfs, kernel binds, simple
+quotas only (a full-qgroup image refuses, with no fallback), and level-0 limits when lanes land.
+The key is a storage fence: `ignorable_keys` must not list it, and a reader that does not know it
+refuses the configuration naming the key. With the section absent, behaviour and config rendering
+are exactly as before.
+
+The image mounts at `<control>/.reservations-image` by explicit `losetup --nooverlap` attach, with
+the loop queue's `discard_max_bytes` written 0 and read back, then `nodiscard`. That queue setting
+is one-way for a loop device's lifetime, so a self-attached device is detached and removed from
+the pool (`LOOP_CTL_REMOVE`) rather than returned trim-incapable. Establishing loads re-check a
+standing mount from the host mount table and refuse by name a wrong backing, a second attachment
+or foreign mount (`reservation-image-identity-mismatch`), or a discard queue or `discard`
+superblock option (`reservation-image-discard-capable`); read-only loads only classify and run no
+privileged call. Bind records live in `<control>/reservations/bind-records.json`, separate from
+the worktrees image's, and a recorded slot launches only when its mount-table identity (filesystem
+major:minor, recorded subvolume root, inode 256, verified loop backing) matches. The Rust edition
+validates and renders the section identically and keeps its readers, but every mutating, shell,
+image, and removal verb refuses `reservation-image-rust-refused` while the image applies on this
+host or reservation records exist; Python is the only writer.
+
 ## One image for every slot: the worktrees image
 
 Instead of one image per slot, the opt-in `worktrees_image` section puts every slot of the project

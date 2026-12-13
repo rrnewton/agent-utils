@@ -33,7 +33,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 40] = [
+const OPTIONAL: [&str; 41] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -70,6 +70,7 @@ const OPTIONAL: [&str; 40] = [
     "image",
     "sandbox",
     "worktrees_image",
+    "reservation_image",
     "min_wrkslots_version",
     "ignorable_keys",
     "reader_floor",
@@ -145,6 +146,14 @@ fn forward_compatible(raw: &Map<String, Value>, path: &Path) -> Result<Map<Strin
         }
     }
     let ignorable = ignorable_keys(raw)?;
+    if ignorable.contains("reservation_image") {
+        return Err(
+            "configuration.ignorable_keys must not list reservation_image: \
+             the key is a storage fence (#2814), and a reader that does not \
+             know it must refuse the file naming the key, never ignore it"
+                .to_owned(),
+        );
+    }
     let ignored: Vec<&String> = raw
         .keys()
         .filter(|key| {
@@ -983,16 +992,25 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
         "configuration.worktrees_image.size_bytes",
         1024_i64.pow(3),
     )?;
-    let filesystem = section.get("fs").and_then(Value::as_str).unwrap_or("btrfs");
+    let filesystem = match section.get("fs") {
+        None => "btrfs",
+        Some(value) => value.as_str().ok_or_else(|| {
+            format!("configuration.worktrees_image.fs must be one of btrfs, not {value:?}")
+        })?,
+    };
     if filesystem != "btrfs" {
         return Err(format!(
             "configuration.worktrees_image.fs must be one of btrfs, not {filesystem:?}"
         ));
     }
-    let mount = section
-        .get("mount")
-        .and_then(Value::as_str)
-        .unwrap_or("kernel");
+    let mount = match section.get("mount") {
+        None => "kernel",
+        Some(value) => value.as_str().ok_or_else(|| {
+            format!(
+                "configuration.worktrees_image.mount must be one of kernel, auto, not {value:?}"
+            )
+        })?,
+    };
     if mount == "fuse" {
         return Err(
             "configuration.worktrees_image.mount 'fuse' is unavailable: btrfs has no \
@@ -1035,7 +1053,7 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
     // Validated on every host, named or not, with the Python
     // edition's exact refusal.
     let machines = match section.get("machines") {
-        None => Value::Null,
+        None | Some(Value::Null) => Value::Null,
         Some(value) => {
             let invalid = || {
                 "configuration.worktrees_image.machines must be a non-empty list of unique non-empty machine names"
@@ -1081,6 +1099,236 @@ fn worktrees_image_settings(raw: &Map<String, Value>) -> Result<Value> {
         "size_bytes": size,
         "slot_quota_bytes": quota,
     }))
+}
+
+/// Resolve symlinks in the longest existing prefix, as Python
+/// `Path.resolve` does for a not-yet-created image file.
+fn resolve_existing_prefix(path: &Path) -> PathBuf {
+    let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(resolved) = cursor.canonicalize() {
+            let mut out = resolved;
+            for part in suffix.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) => {
+                suffix.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn reservation_image_settings(
+    raw: &Map<String, Value>,
+    root: &Path,
+    worktrees: &Path,
+) -> Result<Value> {
+    // Mirrors Python `reservation_settings_from_obj` plus the
+    // slots-directory check in `_parse_reservation_image`, in that
+    // order and those words (#2814 S1): required lane/reserve bytes,
+    // no fs/mount/quota-mode choice, never ignorable. Rust writers
+    // refuse a configured or recorded reservation project at load
+    // (`reservation_writer_refusal`); Python is the only writer.
+    let Some(section) = raw.get("reservation_image") else {
+        return Ok(Value::Null);
+    };
+    if section.is_null() {
+        // Python reads null as absent (raw.get returns None).
+        return Ok(Value::Null);
+    }
+    let section = section
+        .as_object()
+        .ok_or_else(|| "configuration.reservation_image must be a JSON object".to_owned())?;
+    let mut unknown: Vec<&str> = section
+        .keys()
+        .map(String::as_str)
+        .filter(|key| {
+            !matches!(
+                *key,
+                "path"
+                    | "size_bytes"
+                    | "default_lane_bytes"
+                    | "metadata_reserve_bytes"
+                    | "machines"
+            )
+        })
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "configuration.reservation_image has unknown keys: {}",
+            unknown.join(", ")
+        ));
+    }
+    let path = section
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .ok_or_else(|| {
+            "configuration.reservation_image.path must be a non-empty string".to_owned()
+        })?;
+    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return Err(
+            "configuration.reservation_image.path must be a project-relative path without '..'"
+                .to_owned(),
+        );
+    }
+    // Python normalises through Path.as_posix (drops "." components).
+    let path: String = path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect::<Vec<_>>()
+        .join("/");
+    if path.is_empty() {
+        return Err(
+            "configuration.reservation_image.path must be a project-relative path without '..'"
+                .to_owned(),
+        );
+    }
+    let positive = |key: &str| -> Result<i64> {
+        section
+            .get(key)
+            .and_then(Value::as_i64)
+            .filter(|number| *number >= 1)
+            .ok_or_else(|| {
+                format!("configuration.reservation_image.{key} must be a positive integer")
+            })
+    };
+    let size = section
+        .get("size_bytes")
+        .and_then(Value::as_i64)
+        .filter(|number| *number >= 1024_i64.pow(3))
+        .ok_or_else(|| {
+            format!(
+                "configuration.reservation_image.size_bytes must be an integer of at least {}",
+                1024_i64.pow(3)
+            )
+        })?;
+    let lane = positive("default_lane_bytes")?;
+    let reserve = positive("metadata_reserve_bytes")?;
+    if lane.checked_add(reserve).is_none_or(|sum| sum > size) {
+        return Err(format!(
+            "configuration.reservation_image.default_lane_bytes plus metadata_reserve_bytes ({}) exceeds size_bytes ({size})",
+            i128::from(lane) + i128::from(reserve)
+        ));
+    }
+    let machines = match section.get("machines") {
+        None | Some(Value::Null) => Value::Null,
+        Some(value) => {
+            let invalid = || {
+                "configuration.reservation_image.machines must be a non-empty list of unique non-empty machine names"
+                    .to_owned()
+            };
+            let Some(names) = value.as_array() else {
+                return Err(invalid());
+            };
+            let mut parsed: Vec<String> = Vec::new();
+            for name in names {
+                let Some(name) = name.as_str() else {
+                    return Err(invalid());
+                };
+                if name.trim().is_empty() || parsed.iter().any(|seen| seen == name) {
+                    return Err(invalid());
+                }
+                parsed.push(name.to_string());
+            }
+            if parsed.is_empty() {
+                return Err(invalid());
+            }
+            json!(parsed)
+        }
+    };
+    if resolve_existing_prefix(&root.join(&path)).starts_with(resolve_existing_prefix(worktrees)) {
+        return Err(
+            "configuration.reservation_image.path must live outside the slots directory it mounts"
+                .to_owned(),
+        );
+    }
+    Ok(json!({
+        "default_lane_bytes": lane,
+        "machines": machines,
+        "metadata_reserve_bytes": reserve,
+        "path": path,
+        "size_bytes": size,
+    }))
+}
+
+thread_local! {
+    /// The mutating verb this thread is dispatching, armed by
+    /// `cli::dispatch` (and the relay host before its own config
+    /// load). `load_config_with_sha` is the one config choke point
+    /// every project verb reaches, so the reservation writer gate
+    /// lives there instead of in each writer.
+    static RESERVATION_WRITER_VERB: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn arm_reservation_writer_gate(verb: Option<&'static str>) {
+    RESERVATION_WRITER_VERB.with(|cell| cell.set(verb));
+}
+
+/// Why the reservation bind records under `control` refuse a Rust
+/// writer, or None when no slot is recorded. A malformed record
+/// file counts: unreadable reservation state is never read as none.
+fn reservation_records_detail(control: &Path) -> Option<String> {
+    let path = control.join("reservations").join("bind-records.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("{} cannot be read ({error})", path.display())),
+    };
+    let parsed: std::result::Result<Value, _> = serde_json::from_str(&text);
+    let binds = parsed
+        .as_ref()
+        .ok()
+        .and_then(|value| value.get("binds"))
+        .and_then(Value::as_object);
+    match binds {
+        Some(binds) if binds.is_empty() => None,
+        Some(binds)
+            if binds.values().all(|item| {
+                item.is_string() || item.get("subvolume").is_some_and(Value::is_string)
+            }) =>
+        {
+            let mut slots: Vec<&str> = binds.keys().map(String::as_str).collect();
+            slots.sort_unstable();
+            Some(format!(
+                "{} records reservation slot(s) {}",
+                path.display(),
+                slots.join(", ")
+            ))
+        }
+        _ => Some(format!(
+            "malformed reservation bind record: {}",
+            path.display()
+        )),
+    }
+}
+
+/// The S1 Rust writer gate (#2814): a mutating, run, shell, image,
+/// or removal verb refuses a project whose reservation image
+/// applies on this host, or which carries reservation bind records
+/// with or without the key. Readers keep working. The refusal is
+/// project-wide, not slot-scoped, until Rust writes reservations:
+/// a writer that cannot see the second image must not heal binds,
+/// reap strays, or remove rows around it.
+fn reservation_writer_refusal(configured: bool, control: &Path) -> Option<String> {
+    let verb = RESERVATION_WRITER_VERB.with(|cell| cell.get())?;
+    let detail = if configured {
+        "reservation_image is configured on this host".to_owned()
+    } else {
+        reservation_records_detail(control)?
+    };
+    Some(format!(
+        "reservation-image-rust-refused: {verb} stays with the Python edition while {detail}; \
+         state: nothing was written. remedy: run the Python wrkslots for this project"
+    ))
 }
 
 const SANDBOX_KEYS: [&str; 14] = [
@@ -2356,6 +2604,32 @@ pub(crate) fn load_config_with_sha(
             ));
         }
     }
+    let res_validated = reservation_image_settings(raw, &root, &worktrees)?;
+    let (res_value, res_skipped) = if res_validated.is_null() {
+        (Value::Null, Value::Null)
+    } else {
+        let machines: Vec<String> = res_validated
+            .get("machines")
+            .and_then(Value::as_array)
+            .map(|names| {
+                names
+                    .iter()
+                    .filter_map(|name| name.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if machines.is_empty() || machines.iter().any(|name| name == &machine) {
+            (res_validated, Value::Null)
+        } else {
+            (
+                Value::Null,
+                json!(format!(
+                    "configuration.reservation_image applies on machines [{}] only; this host is {machine}",
+                    machines.join(", ")
+                )),
+            )
+        }
+    };
     let kache_store = match raw.get("kache_store") {
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_kache_store(
@@ -2444,6 +2718,8 @@ pub(crate) fn load_config_with_sha(
         "worktrees": worktrees.to_string_lossy(),
         "worktrees_image": wt_value,
         "worktrees_image_skipped": wt_skipped,
+        "reservation_image": res_value,
+        "reservation_image_skipped": res_skipped,
     });
     if let Some(value) = eden_cap {
         payload
@@ -2510,6 +2786,14 @@ pub(crate) fn load_config_with_sha(
             .as_object_mut()
             .expect("config payload object")
             .insert("validate_root".to_owned(), value);
+    }
+    if let Some(refusal) = reservation_writer_refusal(
+        payload
+            .get("reservation_image")
+            .is_some_and(Value::is_object),
+        &control,
+    ) {
+        return Err(refusal);
     }
     Ok((payload, config_sha256))
 }

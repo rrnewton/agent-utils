@@ -2633,6 +2633,31 @@ def _cmd_box(args: argparse.Namespace) -> int:
         raise _refuse(str(exc)) from exc
 
 
+def _assert_reservation_launch(config: object, slot: str, slot_type: str) -> None:
+    """Refuse launching a reservation slot whose image identity fails (#2814).
+
+    Slots with no reservation bind record pass untouched. The check
+    runs at the two launch entries (``run`` and ``shell-command``,
+    the latter being what ``agentctl start --slot`` asks for), so a
+    pane can never start in an unmounted reservation slot path.
+    """
+
+    from wrkslots import cli
+
+    settings = getattr(config, "reservation_image", None)
+    if settings is None and not worktreesimage.record_path(
+        config.control, reservation=True  # type: ignore[attr-defined]
+    ).is_file():
+        return
+    slot_path = cli._slot_directory(config, slot, slot_type)  # type: ignore[arg-type]
+    try:
+        worktreesimage.assert_reservation_launch_ok(
+            config.control, slot, slot_path, settings, config.root  # type: ignore[attr-defined]
+        )
+    except worktreesimage.WorktreesImageError as exc:
+        raise _refuse(str(exc)) from exc
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     config = _config(args)
     git_config_policy: str | None = getattr(args, "git_config_policy", None)
@@ -2648,6 +2673,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
         expect_writable: str | None = getattr(args, "expect_writable", None)
         expect_masks: str | None = getattr(args, "expect_masks", None)
         closed_set = bool(getattr(args, "closed_set", False))
+        # Before --place-only too: a placement printed for an
+        # unmounted reservation slot invites an external launch.
+        _assert_reservation_launch(config, args.slot, args.slot_type)
         if getattr(args, "place_only", False):
             for option, given in (
                 ("--in-scope", in_scope is not None),
@@ -2882,6 +2910,7 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             raise _refuse("shell-command needs a SLOT, or --box for a coordinator box")
         state = cli._load_active(config)
         record = cli._find_record(state, args.slot)
+        _assert_reservation_launch(config, args.slot, args.slot_type)
     if not sandbox.scope_in_place_available():
         # The line must keep the pane's process ID (a multiplexer checks it); the
         # fallback that `wrkslots run` uses without D-Bus cannot.

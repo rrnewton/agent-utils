@@ -1212,7 +1212,12 @@ def test_no_unlocked_record_writer_remains() -> None:
         worktreesimage.record_bind_if_absent,
         worktreesimage.restore_bind_records,
     ):
-        assert "_update_bind_records" in inspect.getsource(function), function.__name__
+        # _update_records_for is the per-image dispatch into the same
+        # locked writer (#2814); either name proves the locked path.
+        source = inspect.getsource(function)
+        assert "_update_bind_records" in source or "_update_records_for" in source, (
+            function.__name__
+        )
     assert "forget_bind(" in inspect.getsource(worktreesimage.unbind_slot)
     assert "save_bind_records" in inspect.getsource(worktreesimage.save_binds)
     # #2238: no command saves a whole map read earlier without the lock;
@@ -4046,8 +4051,10 @@ def _race_records_writer(
         worktreesimage._update_bind_records(control, mutate)
         settled.set()
 
-    def load(control_: Path) -> dict[str, worktreesimage.BindRecord]:
-        result = real_load(control_)
+    def load(
+        control_: Path, *, reservation: bool = False
+    ) -> dict[str, worktreesimage.BindRecord]:
+        result = real_load(control_, reservation=reservation)
         if threading.current_thread() is caller and not racers:
             racer = threading.Thread(target=race)
             racers.append(racer)

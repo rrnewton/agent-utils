@@ -617,6 +617,12 @@ fn host_entry_inner() -> Result<u8> {
         return Err("relay frame verb does not match its arguments".to_string());
     }
     let (root, machine) = crate::cli::relay_command_root_machine(&command);
+    // Every relay verb writes; arm the reservation gate before this
+    // host-side config load, not only in dispatch (#2814 S1), so no
+    // relay log line is appended for a refused project either.
+    crate::config_validate::arm_reservation_writer_gate(crate::cli::reservation_writer_verb(
+        &command,
+    ));
     let (cfg, selected) = crate::active_state::load_cfg(root.as_deref(), machine.as_deref())?;
     let active = crate::hold_write::active_document(root.as_deref(), &cfg, &selected)?;
     let record = active

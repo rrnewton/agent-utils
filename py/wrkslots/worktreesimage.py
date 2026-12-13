@@ -35,6 +35,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
@@ -43,6 +44,11 @@ from pathlib import Path
 from wrkslots import privexec, slotimage, supervise
 
 SCHEMA = "wrkslots-worktrees-image/v1"
+
+#: Loop backings and queue limits are read unprivileged from
+#: ``slotimage.SYS_BLOCK`` (one constant for both editions of the
+#: backing check, so tests patch one place); writes go through
+#: ``_run(sudo=True)``.
 MIN_SIZE_BYTES = 1024**3
 FILESYSTEMS = ("btrfs",)
 MOUNTS = ("kernel", "auto")
@@ -290,6 +296,129 @@ def settings_from_obj(value: object) -> WorktreesImageSettings:
         mount_at=str(mount_at),
         quota_mode=str(quota_mode),
         eden_backing_repos=eden_backings,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class ReservationImageSettings:
+    """Configuration for the reservation image (#2814).
+
+    A second project image beside the worktrees image: device size
+    equals the project budget, fully allocated, simple quotas,
+    ``nodiscard`` with discard disabled at the loop queue. Binds
+    layout only; there is no filesystem, mount, direct-layout, or
+    quota-mode choice to spell in configuration. Lane and reserve
+    bytes are required, with no code defaults, so a configured image
+    can never imply an uncapped lane; S1 still creates no lane.
+    ``machines`` scopes the section exactly as the worktrees image's
+    does.
+    """
+
+    relative_path: str
+    size_bytes: int
+    default_lane_bytes: int
+    metadata_reserve_bytes: int
+    machines: tuple[str, ...] | None = None
+
+    def applies_on(self, machine: str) -> bool:
+        """Whether this section applies on the host named ``machine``."""
+
+        return self.machines is None or machine in self.machines
+
+    def image_file(self, root: Path) -> Path:
+        """The backing image file for a project rooted at ``root``."""
+
+        return root / self.relative_path
+
+
+#: The comment written above each ``reservation_image`` key in a
+#: literate configuration.
+RESERVATION_IMAGE_DOCS: dict[str, str] = {
+    "path": (
+        "Project-relative backing file for the reservation image. It lives "
+        "outside the mount, on the host file system, beside the worktrees "
+        "image file."
+    ),
+    "size_bytes": (
+        "Size of the reservation image in bytes: the project budget. The "
+        "file is fully allocated at creation (never sparse), so admitted "
+        "reservations are backed on the host before the first write. Grow "
+        "it with the reservation grow path; admissions refuse past it."
+    ),
+    "default_lane_bytes": (
+        "Required default level-0 qgroup limit in bytes (referenced, "
+        "post-compression) for a lane reservation. No default is supplied "
+        "by wrkslots, and an uncapped lane is not representable."
+    ),
+    "metadata_reserve_bytes": (
+        "Required integer byte reserve for btrfs metadata and block-group "
+        "pinning, counted against size_bytes before any lane is admitted. "
+        "A byte floor, never a fraction alone; size it for this image."
+    ),
+    "machines": (
+        "Optional list of machine names the reservation image applies on. "
+        "A host not listed behaves exactly as if the section were absent. "
+        "Absent means every host."
+    ),
+}
+
+
+def reservation_settings_from_obj(value: object) -> ReservationImageSettings:
+    """Validate one ``reservation_image`` section value (already a mapping)."""
+
+    label = "configuration.reservation_image"
+    if not isinstance(value, dict):
+        raise WorktreesImageError(f"{label} must be a mapping")
+    unknown = sorted(
+        set(value)
+        - {"path", "size_bytes", "default_lane_bytes", "metadata_reserve_bytes", "machines"}
+    )
+    if unknown:
+        raise WorktreesImageError(f"{label} has unknown keys: {', '.join(unknown)}")
+    raw_path = value.get("path")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise WorktreesImageError(f"{label}.path must be a non-empty string")
+    candidate = Path(raw_path)
+    if candidate.is_absolute() or ".." in candidate.parts or not candidate.parts:
+        raise WorktreesImageError(
+            f"{label}.path must be a project-relative path without '..'"
+        )
+    size = value.get("size_bytes")
+    if not isinstance(size, int) or isinstance(size, bool) or size < MIN_SIZE_BYTES:
+        raise WorktreesImageError(
+            f"{label}.size_bytes must be an integer of at least {MIN_SIZE_BYTES}"
+        )
+    lane = value.get("default_lane_bytes")
+    if not isinstance(lane, int) or isinstance(lane, bool) or lane < 1:
+        raise WorktreesImageError(f"{label}.default_lane_bytes must be a positive integer")
+    reserve = value.get("metadata_reserve_bytes")
+    if not isinstance(reserve, int) or isinstance(reserve, bool) or reserve < 1:
+        raise WorktreesImageError(
+            f"{label}.metadata_reserve_bytes must be a positive integer"
+        )
+    if lane + reserve > size:
+        raise WorktreesImageError(
+            f"{label}.default_lane_bytes plus metadata_reserve_bytes "
+            f"({lane + reserve}) exceeds size_bytes ({size})"
+        )
+    machines = value.get("machines")
+    if machines is not None:
+        if (
+            not isinstance(machines, list)
+            or not machines
+            or any(not isinstance(name, str) or not name.strip() for name in machines)
+            or len(set(machines)) != len(machines)
+        ):
+            raise WorktreesImageError(
+                f"{label}.machines must be a non-empty list of "
+                "unique non-empty machine names"
+            )
+    return ReservationImageSettings(
+        relative_path=candidate.as_posix(),
+        size_bytes=size,
+        default_lane_bytes=lane,
+        metadata_reserve_bytes=reserve,
+        machines=tuple(machines) if machines is not None else None,
     )
 
 
@@ -578,6 +707,415 @@ def ensure_image_mounted(
         apply_quota_mode(mount_dir, settings.image_file(root), settings.quota_mode)
 
 
+_LOOP_NAME_PATTERN = r"loop[0-9]+"
+
+
+def _loop_name(device: str) -> str | None:
+    """The ``loopN`` name of a whole loop device path, or None."""
+
+    name = os.path.basename(device)
+    if device != f"/dev/{name}":
+        return None
+    import re
+
+    return name if re.fullmatch(_LOOP_NAME_PATTERN, name) else None
+
+
+def loop_discard_max_bytes(name: str) -> int | None:
+    """The loop queue's discard ceiling from sysfs, or None if unreadable."""
+
+    try:
+        text = (slotimage.SYS_BLOCK / name / "queue" / "discard_max_bytes").read_text(
+            encoding="utf-8"
+        )
+        return int(text.strip())
+    except (OSError, ValueError):
+        return None
+
+
+def loop_backing_mismatch(source: str, image_file: Path, point: Path) -> str | None:
+    """None when ``source`` is a whole loop device backed by ``image_file``.
+
+    Identity is by backing (st_dev, st_ino), never by the rendered
+    sysfs path string: the rendering is namespace-relative and may
+    not resolve, while dev+ino names the file itself.
+    """
+
+    name = _loop_name(source)
+    if name is None:
+        return f"the mount at {point} comes from {source}, not a loop device"
+    try:
+        backing = (slotimage.SYS_BLOCK / name / "loop" / "backing_file").read_text(
+            encoding="utf-8", errors="surrogateescape"
+        ).removesuffix("\n")
+        held, image = os.stat(backing), os.stat(image_file)
+    except OSError as exc:
+        return f"the backing file of {source} at {point} cannot be compared ({exc})"
+    if (held.st_dev, held.st_ino) != (image.st_dev, image.st_ino):
+        return f"the mount at {point} is backed by {backing}, not by {image_file}"
+    return None
+
+
+def _detach_loop(device: str) -> None:
+    """Detach a self-attached device and remove it from the loop pool.
+
+    ``discard_max_bytes=0`` is one-way for a loop device's lifetime
+    (M0: it survives detach and rebind, and raising it is EINVAL), so
+    returning the device would silently take trim from the next ext4
+    or worktrees image handed it. The privileged helper re-checks the
+    device is unbound and discard-disabled before LOOP_CTL_REMOVE;
+    the kernel recreates a fresh device on demand.
+    """
+
+    _run(["losetup", "-d", device], sudo=True)
+    helper = Path(__file__).resolve().with_name("imagehelper.py")
+    _run(
+        [os.path.realpath(sys.executable), "-I", str(helper), "remove-loop", device],
+        sudo=True,
+    )
+
+
+def attach_loop(
+    image_file: Path, *, mount_point: Path | None = None
+) -> tuple[str, bool]:
+    """Attach ``image_file`` to a loop device with discard disabled.
+
+    Census first (``losetup -j``, matched by the kernel on backing
+    dev+ino): one unmounted attachment is reused, one mounted
+    elsewhere (not at ``mount_point``) refuses by name, more than
+    one refuses by name. Then the queue's ``discard_max_bytes`` is
+    written 0 through the privileged gateway (``tee``, never a root
+    shell) and read back unprivileged; any refusal after an attach
+    detaches the device this call selected, so no discard-capable
+    device is left behind. Returns ``(device, attached_here)``:
+    whether this call made the attachment (and therefore owns
+    detaching it on refusal).
+    """
+
+    holders = _run(["losetup", "-j", str(image_file)], sudo=True).stdout.strip()
+    # Real ``losetup -j`` output is ``/dev/loop7: [0803]:1234 (/path)``:
+    # the device field carries a trailing colon (grow_image splits on
+    # it the same way). Whitespace-splitting keeps the colon and the
+    # name check below would refuse every reuse.
+    devices = [
+        line.split(":", 1)[0].strip()
+        for line in holders.splitlines()
+        if line.split(":", 1)[0].strip()
+    ]
+    if len(devices) > 1:
+        raise WorktreesImageError(
+            f"reservation-image-identity-mismatch: {image_file} has {len(devices)} loop attachments "
+            f"({', '.join(devices)}); refusing to guess which holds it"
+        )
+    device: str
+    attached_here = False
+    if devices:
+        device = devices[0]
+        mounted_at = [
+            entry.mount_point
+            for entry in host_mount_table()
+            if entry.source == device
+        ]
+        foreign = [point for point in mounted_at if point != mount_point]
+        if foreign:
+            raise WorktreesImageError(
+                f"reservation-image-identity-mismatch: {image_file} is attached as {device} and "
+                f"mounted at {foreign[0]}, not at {mount_point}; refusing"
+            )
+    else:
+        device = _run(
+            ["losetup", "--find", "--show", "--nooverlap", str(image_file)], sudo=True
+        ).stdout.strip()
+        attached_here = True
+    name = _loop_name(device)
+    if name is None:
+        # Refuse without detaching: the name is unvalidated, so this
+        # step cannot prove the device is its own to detach.
+        raise WorktreesImageError(
+            f"losetup returned {device!r} for {image_file}, not a loop device"
+        )
+    try:
+        _run(
+            ["tee", f"/sys/block/{name}/queue/discard_max_bytes"],
+            sudo=True,
+            stdin="0",
+        )
+        if loop_discard_max_bytes(name) != 0:
+            raise WorktreesImageError(
+                f"reservation-image-discard-capable: discard_max_bytes for {device} "
+                    "did not read back 0; "
+                "refusing to mount a discard-capable reservation image"
+            )
+    except BaseException:
+        # Detach only a device this call attached. A reused device
+        # predates this call; refusing without detaching leaves it
+        # for its owner (or doctor) instead of tearing down state
+        # this step does not own.
+        if attached_here:
+            with contextlib.suppress(WorktreesImageError):
+                _detach_loop(device)
+        raise
+    return device, attached_here
+
+
+def _enable_simple_quotas(mount_dir: Path, image_file: Path) -> None:
+    """Enable simple quotas on a fresh reservation image, never full.
+
+    ``apply_quota_mode`` falls back to a plain ``quota enable``
+    (full qgroups) when ``--simple`` fails, which would persist a
+    mode this design forbids. Here: already-simple is fine, quotas
+    off gets ``--simple`` only, anything else refuses.
+    """
+
+    mode = quota_mode_at(mount_dir, image_file)
+    if mode == "simple":
+        return
+    if mode != "none":
+        raise WorktreesImageError(
+            f"reservation-image-quota-mode: quota mode is {mode}, not simple; refusing"
+        )
+    _run(["btrfs", "quota", "enable", "--simple", str(mount_dir)], sudo=True)
+    if quota_mode_at(mount_dir, image_file) != "simple":
+        raise WorktreesImageError(
+            "reservation-image-quota-mode: quota mode is not simple after enable; refusing"
+        )
+
+
+def _reservation_mount_refusal(
+    mount_dir: Path, entries: Sequence[slotimage.MountEntry], image_file: Path
+) -> str | None:
+    """Why the already-mounted reservation image must refuse, or None.
+
+    The already-mounted ensure branches verify the mount's backing
+    file and read its loop queue unprivileged: a wrong image or a
+    discard-capable standing mount is refused, so "re-applied by
+    every ensure" holds after reboots and remounts by other hands
+    alike.
+    """
+
+    top = None
+    for entry in entries:
+        if entry.mount_point == mount_dir:
+            top = entry
+    if top is None:
+        return None
+    if top.fstype != "btrfs" or top.root != "/":
+        return (
+            f"reservation-image-identity-mismatch: mount at {mount_dir} is "
+            f"{top.fstype} root {top.root}, not the btrfs image root"
+        )
+    foreign = [
+        entry.mount_point
+        for entry in entries
+        if entry.source == top.source
+        and entry.root == "/"
+        and entry.mount_point != mount_dir
+    ]
+    if foreign:
+        return (
+            f"reservation-image-identity-mismatch: image is also mounted "
+            f"at {foreign[0]}, not only at {mount_dir}; refusing"
+        )
+    name = _loop_name(top.source)
+    if name is None:
+        return f"reservation-image-identity-mismatch: mount at {mount_dir} comes from {top.source}, not a loop device"
+    mismatch = loop_backing_mismatch(top.source, image_file, mount_dir)
+    if mismatch is not None:
+        return f"reservation-image-identity-mismatch: {mismatch}"
+    # M0: the zero queue is the real FITRIM barrier, but a standing
+    # `discard` superblock option names another hand remounting it;
+    # refuse either. `nodiscard` never appears in mountinfo, so only
+    # the positive token is evidence.
+    if any(
+        token == "discard" or token.startswith("discard=")
+        for token in top.super_options.split(",")
+    ):
+        return (
+            f"reservation-image-discard-capable: image at {mount_dir} "
+            f"is mounted with discard ({top.super_options}); refusing"
+        )
+    discard = loop_discard_max_bytes(name)
+    if discard != 0:
+        return (
+            f"reservation-image-discard-capable: image at {mount_dir} "
+            f"(discard_max_bytes={discard}); refusing launches and admissions"
+        )
+    return None
+
+
+def ensure_reservation_image_mounted(
+    root: Path,
+    control: Path,
+    settings: ReservationImageSettings,
+) -> None:
+    """Mount the reservation image if needed, discard disabled throughout.
+
+    Mirrors :func:`ensure_image_mounted`'s locking discipline under
+    the reservation records lock. The image must already exist (S2
+    creates it); a missing file refuses by name. After a fresh
+    mount the quota mode must read ``simple`` or the mount is torn
+    down and refused: the reservation image never runs full
+    qgroups.
+    """
+
+    mount_dir = reservation_image_mount_dir(control)
+    image_file = settings.image_file(root)
+    if not image_file.is_file():
+        raise WorktreesImageError(
+            f"reservation image file does not exist: {image_file}; "
+            "create it before enabling reservation_image"
+        )
+    entries = host_mount_table()
+    if mount_dir.is_dir() and classify_mount(
+        mount_dir,
+        entries,
+        slots_dir_exists=True,
+        slots_dir_empty=next(mount_dir.iterdir(), None) is None,
+    ) == MOUNTED:
+        refusal = _reservation_mount_refusal(mount_dir, entries, image_file)
+        if refusal is not None:
+            raise WorktreesImageError(refusal)
+        return
+    with _records_lock(control, reservation=True):
+        mount_dir.mkdir(parents=True, exist_ok=True)
+        entries = host_mount_table()
+        state = classify_mount(
+            mount_dir,
+            entries,
+            slots_dir_exists=True,
+            slots_dir_empty=next(mount_dir.iterdir(), None) is None,
+        )
+        if state == MOUNTED:
+            refusal = _reservation_mount_refusal(mount_dir, entries, image_file)
+            if refusal is not None:
+                raise WorktreesImageError(refusal)
+            return
+        if state != NOT_MOUNTED:
+            raise WorktreesImageError(
+                f"reservation image mount point {mount_dir} is {state}; refusing"
+            )
+        device, attached_here = attach_loop(image_file, mount_point=mount_dir)
+        try:
+            _run(
+                [
+                    "mount",
+                    "-o",
+                    "compress=zstd:3,noatime,nodiscard",
+                    device,
+                    str(mount_dir),
+                ],
+                sudo=True,
+            )
+            _enable_simple_quotas(mount_dir, image_file)
+        except BaseException:
+            with contextlib.suppress(WorktreesImageError):
+                _run(["umount", str(mount_dir)], sudo=True)
+            if attached_here:
+                with contextlib.suppress(WorktreesImageError):
+                    _detach_loop(device)
+            raise
+
+
+def reservation_slot_identity(
+    slot_path: Path,
+    control: Path,
+    settings: ReservationImageSettings,
+    root: Path,
+    *,
+    entries: Sequence[slotimage.MountEntry] | None = None,
+    ino: int | None = None,
+) -> str | None:
+    """None when ``slot_path`` provably is its reservation subvolume.
+
+    Identity is the mount-table entry: the topmost mount at the
+    slot path, on the reservation image's filesystem (major:minor
+    equal to the image mount's, whose loop backing is verified by
+    dev+ino), showing the recorded subvolume as its root, at a
+    subvolume root (inode 256). ``st_dev`` is never compared: btrfs
+    gives every subvolume its own anonymous st_dev.
+    """
+
+    records = load_bind_records(control, reservation=True)
+    record = records.get(slot_path.name)
+    if record is None:
+        record = next(
+            (item for item in records.values() if item.target == str(slot_path)),
+            None,
+        )
+    if record is None:
+        return f"no reservation bind record names {slot_path}"
+    table = list(entries) if entries is not None else host_mount_table()
+    mount_dir = reservation_image_mount_dir(control)
+    image_entry = None
+    slot_entry = None
+    for entry in table:
+        if entry.mount_point == mount_dir:
+            image_entry = entry
+        if entry.mount_point == slot_path:
+            slot_entry = entry
+    if image_entry is None:
+        return f"reservation image is not mounted at {mount_dir}"
+    refusal = _reservation_mount_refusal(mount_dir, table, settings.image_file(root))
+    if refusal is not None:
+        return refusal
+    if slot_entry is None:
+        return f"reservation slot {slot_path.name} is not mounted at {slot_path}"
+    if slot_entry.device != image_entry.device:
+        return (
+            f"reservation-image-identity-mismatch: mount at {slot_path} is on device {slot_entry.device}, "
+            f"not the reservation image device {image_entry.device}"
+        )
+    wanted_root = f"/{record.subvolume}"
+    if slot_entry.root != wanted_root:
+        return (
+            f"reservation-image-identity-mismatch: mount at {slot_path} shows root {slot_entry.root}, "
+            f"not the recorded subvolume {wanted_root}"
+        )
+    actual_ino = ino
+    if actual_ino is None:
+        try:
+            actual_ino = slot_path.stat().st_ino
+        except OSError as exc:
+            return f"cannot stat reservation slot {slot_path}: {exc}"
+    if actual_ino != 256:
+        return f"reservation-image-identity-mismatch: {slot_path} is not a subvolume root (inode {actual_ino}, not 256)"
+    return None
+
+
+def assert_reservation_launch_ok(
+    control: Path,
+    slot: str,
+    slot_path: Path,
+    settings: ReservationImageSettings | None,
+    root: Path,
+) -> None:
+    """Refuse launching ``slot`` unless its reservation identity holds.
+
+    Slots with no reservation bind record are not reservation slots
+    and pass untouched. A slot WITH a record but no configured
+    reservation image refuses: records outliving their key must
+    never launch onto bare slot paths.
+    """
+
+    records = load_bind_records(control, reservation=True)
+    if slot not in records:
+        return
+    if settings is None:
+        raise WorktreesImageError(
+            f"reservation-image-not-configured: slot {slot} cannot launch: "
+            "reservations/bind-records.json "
+            "names it but reservation_image is not configured on this host; "
+            "remedy: restore the reservation_image section or retire the slot"
+        )
+    reason = reservation_slot_identity(slot_path, control, settings, root)
+    if reason is not None:
+        raise WorktreesImageError(
+            f"reservation slot {slot} cannot launch: {reason}; "
+            "remedy: mount the reservation image (any wrkslots command "
+            "re-establishes it) or repair the bind"
+        )
+
+
 #: Bound for one privileged (sudo) command. A wedged mount or
 #: umount must fail its own command, never freeze every wrkslots
 #: command behind the records lock (#2178).
@@ -653,7 +1191,11 @@ def host_mount_table() -> list[slotimage.MountEntry]:
 
 
 def _run(
-    argv: list[str], *, sudo: bool = False, timeout: float | None = None
+    argv: list[str],
+    *,
+    sudo: bool = False,
+    timeout: float | None = None,
+    stdin: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = (["sudo", "-n"] if sudo else []) + argv
     if sudo and not _in_host_mount_namespace():
@@ -678,6 +1220,14 @@ def _run(
     # of the process it starts. Messages keep naming the command as written.
     executed = command if sudo else [slotimage.admin_program(argv[0]), *argv[1:]]
     bound = timeout if timeout is not None else (_SUDO_TIMEOUT_SECONDS if sudo else None)
+    if stdin is not None and supervise.active():
+        # The supervised spawn protocol carries no stdin payload; fail
+        # closed rather than bypass supervision discipline (#2392 B6).
+        # Stdin helpers (the loop discard write) run at config load,
+        # outside removal scopes.
+        raise WorktreesImageError(
+            f"{' '.join(command)} cannot run with stdin under supervision"
+        )
     if supervise.active() and bound is not None:
         # #2392 seat B6: a killable child with a hard deadline; a timeout
         # raises supervise.Abandoned (the privileged command may still run)
@@ -697,6 +1247,7 @@ def _run(
                 text=True,
                 check=False,
                 timeout=bound,
+                input=stdin,
             )
         except subprocess.TimeoutExpired:
             raise WorktreesImageError(
@@ -1101,6 +1652,12 @@ def process_inside(path: Path) -> bool:
 IMAGE_MOUNT_NAME = ".slots-image"
 RECORD_NAME = ".worktrees-image.json"
 
+#: The reservation image mounts beside the worktrees image mount, and
+#: its bind records live in their own file under ``reservations/`` so
+#: each image's ensure pass reads only its own records (#2814).
+RESERVATION_IMAGE_MOUNT_NAME = ".reservations-image"
+RESERVATION_RECORD_RELATIVE = Path("reservations") / "bind-records.json"
+
 
 def image_mount_dir(control: Path) -> Path:
     """Where the project image is mounted: beside the control files."""
@@ -1108,9 +1665,22 @@ def image_mount_dir(control: Path) -> Path:
     return control / IMAGE_MOUNT_NAME
 
 
-def record_path(control: Path) -> Path:
-    """The durable record of slot bind mounts, beside the registry."""
+def reservation_image_mount_dir(control: Path) -> Path:
+    """Where the reservation image is mounted: beside the control files."""
 
+    return control / RESERVATION_IMAGE_MOUNT_NAME
+
+
+def record_path(control: Path, *, reservation: bool = False) -> Path:
+    """The durable record of slot bind mounts, beside the registry.
+
+    The reservation image's records live in their own file so the
+    worktrees image's ensure pass can never re-bind a reservation
+    slot from the wrong image.
+    """
+
+    if reservation:
+        return control / RESERVATION_RECORD_RELATIVE
     return control / RECORD_NAME
 
 
@@ -1136,20 +1706,26 @@ class BindRecord:
     target: str | None = None
 
 
-def load_bind_records(control: Path) -> dict[str, BindRecord]:
+def load_bind_records(
+    control: Path, *, reservation: bool = False
+) -> dict[str, BindRecord]:
     """Recorded binds with their mount identity (the earlier string form included).
 
     Lock-free: writers rename a complete file into place, so a reader
     sees the whole old record or the whole new one, never a mixture.
     """
 
-    path = record_path(control)
+    path = record_path(control, reservation=reservation)
     if not path.is_file():
         return {}
-    value = json.loads(path.read_text(encoding="utf-8"))
+    label = "reservation bind record" if reservation else "worktrees image record"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorktreesImageError(f"malformed {label}: {path} ({exc})") from exc
     binds = value.get("binds") if isinstance(value, dict) else None
     if not isinstance(binds, dict):
-        raise WorktreesImageError(f"malformed worktrees image record: {path}")
+        raise WorktreesImageError(f"malformed {label}: {path}")
     records: dict[str, BindRecord] = {}
     for slot, item in binds.items():
         if isinstance(item, str):
@@ -1163,14 +1739,47 @@ def load_bind_records(control: Path) -> dict[str, BindRecord]:
                 target=target if isinstance(target, str) else None,
             )
         else:
-            raise WorktreesImageError(f"malformed worktrees image record: {path}")
+            raise WorktreesImageError(f"malformed {label}: {path}")
     return records
 
 
-def load_binds(control: Path) -> dict[str, str]:
+def _load_records_for(control: Path, reservation: bool) -> dict[str, BindRecord]:
+    """Load bind records, calling the old-image form without keywords.
+
+    Internal callers use this dispatch so the old-image call shape
+    stays exactly as it was before the reservation parameter
+    existed (existing test fakes of ``load_bind_records`` keep
+    working untouched).
+    """
+
+    if reservation:
+        return load_bind_records(control, reservation=True)
+    return load_bind_records(control)
+
+
+def _update_records_for(
+    control: Path,
+    mutate: Callable[[dict[str, BindRecord]], dict[str, BindRecord]],
+    reservation: bool,
+) -> dict[str, BindRecord]:
+    if reservation:
+        return _update_bind_records(control, mutate, reservation=True)
+    return _update_bind_records(control, mutate)
+
+
+def _records_lock_for(control: Path, reservation: bool) -> contextlib.AbstractContextManager[None]:
+    if reservation:
+        return _records_lock(control, reservation=True)
+    return _records_lock(control)
+
+
+def load_binds(control: Path, *, reservation: bool = False) -> dict[str, str]:
     """Recorded binds: slot name to subvolume name inside the image."""
 
-    return {slot: record.subvolume for slot, record in load_bind_records(control).items()}
+    return {
+        slot: record.subvolume
+        for slot, record in _load_records_for(control, reservation).items()
+    }
 
 
 #: The flock file serialising every bind-record read-modify-write.
@@ -1251,7 +1860,7 @@ _RECORDS_HELD = threading.local()
 
 
 @contextlib.contextmanager
-def _records_lock(control: Path) -> Iterator[None]:
+def _records_lock(control: Path, *, reservation: bool = False) -> Iterator[None]:
     """Hold the one flock that serialises bind-record mutations.
 
     Every writer reads, modifies and writes under this lock, so two
@@ -1264,7 +1873,12 @@ def _records_lock(control: Path) -> Iterator[None]:
     """
 
     control.mkdir(parents=True, exist_ok=True)
-    lock_path = control / RECORD_LOCK_NAME
+    lock_path = (
+        control / RESERVATION_RECORD_RELATIVE.parent / "bind-records.json.lock"
+        if reservation
+        else control / RECORD_LOCK_NAME
+    )
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
     held: set[Path] = getattr(_RECORDS_HELD, "paths", set())
     _RECORDS_HELD.paths = held
     if lock_path in held:
@@ -1293,7 +1907,9 @@ def _records_lock(control: Path) -> Iterator[None]:
             os.close(descriptor)
 
 
-def _write_bind_records(control: Path, records: dict[str, BindRecord]) -> None:
+def _write_bind_records(
+    control: Path, records: dict[str, BindRecord], *, reservation: bool = False
+) -> None:
     """Write ``records`` durably; the caller holds the records lock.
 
     A unique temp name per writer, fsync of the file before the rename
@@ -1301,7 +1917,8 @@ def _write_bind_records(control: Path, records: dict[str, BindRecord]) -> None:
     new one, never a torn file, and never a shared temp to clobber.
     """
 
-    path = record_path(control)
+    path = record_path(control, reservation=reservation)
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "binds": {
             slot: {
@@ -1325,7 +1942,7 @@ def _write_bind_records(control: Path, records: dict[str, BindRecord]) -> None:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
-    directory = os.open(control, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         os.fsync(directory)
     finally:
@@ -1335,14 +1952,19 @@ def _write_bind_records(control: Path, records: dict[str, BindRecord]) -> None:
 def _update_bind_records(
     control: Path,
     mutate: Callable[[dict[str, BindRecord]], dict[str, BindRecord]],
+    *,
+    reservation: bool = False,
 ) -> dict[str, BindRecord]:
     """The only record-mutation path: lock, load, mutate, write if changed."""
 
-    with _records_lock(control):
-        before = load_bind_records(control)
+    with _records_lock_for(control, reservation):
+        before = _load_records_for(control, reservation)
         after = mutate(dict(before))
         if after != before:
-            _write_bind_records(control, after)
+            if reservation:
+                _write_bind_records(control, after, reservation=True)
+            else:
+                _write_bind_records(control, after)
         return after
 
 
@@ -2194,7 +2816,14 @@ def mount_id_at(mount_point: Path, mountinfo: Path | None = None) -> int | None:
     return found
 
 
-def bind_slot(control: Path, mount_dir: Path, slot: str, slot_path: Path) -> None:
+def bind_slot(
+    control: Path,
+    mount_dir: Path,
+    slot: str,
+    slot_path: Path,
+    *,
+    reservation: bool = False,
+) -> None:
     """Bind a slot's image subvolume at its original real path; record it.
 
     Crash order (mount, then record): a crash between them leaves a
@@ -2206,7 +2835,7 @@ def bind_slot(control: Path, mount_dir: Path, slot: str, slot_path: Path) -> Non
     a second bind on the first (#2178).
     """
 
-    with _records_lock(control):
+    with _records_lock_for(control, reservation):
         source = mount_dir / slot
         if not source.is_dir():
             raise WorktreesImageError(f"slot subvolume is missing: {source}")
@@ -2220,7 +2849,7 @@ def bind_slot(control: Path, mount_dir: Path, slot: str, slot_path: Path) -> Non
             )
             return records
 
-        _update_bind_records(control, record)
+        _update_records_for(control, record, reservation)
 
 
 def _identical_bind_layers(layers: Sequence[slotimage.MountEntry]) -> bool:
@@ -2481,6 +3110,7 @@ def relocate_bind(
     *,
     once: bool = False,
     on_underlay: Callable[[Path], None] | None = None,
+    reservation: bool = False,
 ) -> None:
     """Move a slot's bind from ``source`` to ``destination``; record follows.
 
@@ -2505,7 +3135,7 @@ def relocate_bind(
     guard in ``ensure_binds`` leaves the slot alone for recovery.
     """
 
-    current = load_bind_records(control).get(slot)
+    current = _load_records_for(control, reservation).get(slot)
     if current is None:
         raise WorktreesImageError(f"slot {slot} has no recorded worktrees-image bind")
     if once:
@@ -2532,10 +3162,16 @@ def relocate_bind(
         )
         return records
 
-    _update_bind_records(control, relocate)
+    _update_records_for(control, relocate, reservation)
 
 
-def forget_bind(control: Path, slot: str, *, reclaim: ReclaimMarker | None = None) -> None:
+def forget_bind(
+    control: Path,
+    slot: str,
+    *,
+    reclaim: ReclaimMarker | None = None,
+    reservation: bool = False,
+) -> None:
     """Drop a slot's bind record only; mounts are the caller's business.
 
     With ``reclaim`` (the slot's held reclaim marker, #2238) the marker
@@ -2548,8 +3184,8 @@ def forget_bind(control: Path, slot: str, *, reclaim: ReclaimMarker | None = Non
         records.pop(slot, None)
         return records
 
-    with _records_lock(control):
-        _update_bind_records(control, drop)
+    with _records_lock_for(control, reservation):
+        _update_records_for(control, drop, reservation)
         if reclaim is not None:
             reclaim.unlink()
 
@@ -2560,7 +3196,9 @@ def umount_point(path: Path) -> None:
     unmount_bind(path)
 
 
-def unbind_slot(control: Path, slot: str, slot_path: Path) -> None:
+def unbind_slot(
+    control: Path, slot: str, slot_path: Path, *, reservation: bool = False
+) -> None:
     """Unmount a slot's bind and drop its record (original stays beneath).
 
     The slot's reclaim marker is held from before the unmount until the
@@ -2577,7 +3215,10 @@ def unbind_slot(control: Path, slot: str, slot_path: Path) -> None:
 
     with hold_reclaim_marker(control, slot, writer="wrkslots unbind") as reclaim:
         unmount_bind(slot_path)
-        forget_bind(control, slot, reclaim=reclaim)
+        if reservation:
+            forget_bind(control, slot, reclaim=reclaim, reservation=True)
+        else:
+            forget_bind(control, slot, reclaim=reclaim)
 
 
 def _binds_need_locked_pass(
@@ -2630,6 +3271,8 @@ def ensure_binds(
     mount_dir: Path,
     slots_dir: Path,
     settings: WorktreesImageSettings | None = None,
+    *,
+    reservation: bool = False,
 ) -> list[str]:
     """Re-establish the image mount and every recorded bind; return actions.
 
@@ -2664,7 +3307,7 @@ def ensure_binds(
     # in place. That case is decided from an unlocked read and never
     # waits on the records lock; the lock is taken, and everything
     # re-read inside it, only when a bind or a privatise is missing.
-    unlocked_records = load_bind_records(control)
+    unlocked_records = _load_records_for(control, reservation)
     unlocked_entries = host_mount_table()
     if not _binds_need_locked_pass(
         control, mount_dir, slots_dir, unlocked_records, unlocked_entries
@@ -2682,8 +3325,8 @@ def ensure_binds(
     # marker just before this lock is never re-bound from a stale
     # list; and the reclaim-marker probe sits per slot, after this
     # pass's one mount-table snapshot, right before any bind.
-    with _records_lock(control):
-        records = load_bind_records(control)
+    with _records_lock_for(control, reservation):
+        records = _load_records_for(control, reservation)
         entries = host_mount_table()
         mounted_points = {entry.mount_point for entry in entries}
         journaled = removal_journaled_slots(control)
@@ -2716,8 +3359,12 @@ def ensure_binds(
                 # A reclaimer holds the slot (#2238): it unmounted the
                 # bind and drops the record next, under this same lock.
                 continue
-            bind_slot(control, mount_dir, slot, target)
-            actions.append(f"bound slot {slot} from the worktrees image")
+            if reservation:
+                bind_slot(control, mount_dir, slot, target, reservation=True)
+            else:
+                bind_slot(control, mount_dir, slot, target)
+            image_kind = "reservation" if reservation else "worktrees"
+            actions.append(f"bound slot {slot} from the {image_kind} image")
     return actions
 
 

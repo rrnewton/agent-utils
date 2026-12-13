@@ -49,3 +49,16 @@ Milestones, in order: M-1 deploy current main's wrkslots to the harness (closing
 # Notes
 
 Owner-requested 2026-12-05. Design iterated through seven cold-review rounds (rev 7): the design note covers the budget-sized fully allocated image and its residuals, two-images operation, serialized admission accounting, the write-ahead launch-record proof, the writers-outside closure table, the teardown-versus-hook operation table with verdicts judged only from recorded denials (the owner ask is one sanctioned observation of the hook's verdict on the production removal argv, before the first real lane), privilege boundaries, and the remaining open questions. M1 is reviewed ready; implementation follows an approved slice plan (M0 proofs under an owner root word, then M1 slices in landing order, build deployed before the config key). Related: #2790 (shared nested host slot owner; drain precondition), #2497 (validate cleanup lock churn; its S1 reap-strays prune removal and lock work are consumed here), #1578 (nested-worktree guard), #1293 (TTL teardown), #1204/#1567 (Eden in the image), #2392 (validate unit proof, closed), #1829 (cgroup liveness), #2718/#2757 (nested scan refusals; removal rules still bind), #2459/#2219 (CPU-time budgets). Both teams sharing the host consume this; the neighbouring team's evidence (statfs lag, census-delayed teardown, unbooked nightly draw, inconsistent-slot counts) is folded into the design.
+
+S1 replay note (2026-12-12, [muse]): the unlanded S1 reference was adapted to current
+establish/read-only and host-mount-table code. Config shape settled as `{path, size_bytes,
+default_lane_bytes, metadata_reserve_bytes, machines?}` — lane/reserve required even though S1
+creates no lane, so an uncapped lane is never representable and no key needs rework at S2; no
+fs/mount/quota/layout choice. M0 folds in S1: simple quotas only with no fallback, level-0 named
+for lanes, discard-capable queue or superblock refusal, and LOOP_CTL_REMOVE after detach because
+discard_max_bytes=0 is one-way. Extent attestation (FIEMAP gaps/flags plus NOCOW), admission
+arithmetic including stale-zero qgroups and unexpected subvolumes, image creation, and the
+explicit-root throwaway proof are S2; lane lifecycle and launch records are later. Rust validates
+and renders the key and refuses every mutating/shell/image/removal verb project-wide while
+configured or recorded. No config key is deployed anywhere and S1 alone must not be deployed with
+one.

@@ -170,6 +170,10 @@ class MountEntry:
     #: the same mount described by a caller compare by their mount
     #: identity fields, as before these were parsed.
     options: str = dataclasses.field(default="", compare=False)
+    #: Superblock options (mountinfo field 11: rw,compress=...,discard),
+    #: excluded from equality like ``options``. The reservation image
+    #: refuses a positive ``discard`` token here (#2814 M0).
+    super_options: str = dataclasses.field(default="", compare=False)
     #: Mount ID and parent mount ID in this namespace (fields 1 and
     #: 2), when the table line carried them. Stacked mounts at one
     #: point chain through these: each layer's parent is the layer
@@ -891,6 +895,7 @@ def _parse_mount_table(text: str) -> list[MountEntry]:
                 root=_unescape(left_fields[3]),
                 propagation=" ".join(left_fields[5:]),
                 options=left_fields[5] if len(left_fields) > 5 else "",
+                super_options=right_fields[2] if len(right_fields) > 2 else "",
                 mount_id=_mount_id_field(left_fields[0]),
                 parent_id=_mount_id_field(left_fields[1]),
             )

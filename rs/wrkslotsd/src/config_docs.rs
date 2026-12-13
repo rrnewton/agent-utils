@@ -53,6 +53,7 @@ pub(crate) const TOP_DOCS: &[(&str, &str)] = &[
     ("image", "Settings for new disk-image slots; absent keys take their defaults."),
     ("sandbox", "Defaults for the slot box (`wrkslots run`, `wrkslots shell-command`, and agent launchers). The box is the same for plain and image slots. `wrkslots sandbox show-config` prints the effective values; `wrkslots sandbox write-defaults` adds missing keys."),
     ("worktrees_image", "One sparse btrfs image holding every slot (see its mount_at key for where it mounts). Absent means slots live directly on the host file system (the default). Manage it with `wrkslots worktrees-image`; kernel mount only (sudo -n), because btrfs has no unprivileged FUSE fallback."),
+    ("reservation_image", "One fully allocated btrfs image holding reservation slots (#2814): device size is the project budget, simple quotas, nodiscard mount with discard disabled at the loop queue. Absent means no reservation slots (the default). A reader that does not know this key refuses the file; deploy a wrkslots that knows it before adding the key."),
 ];
 
 pub(crate) const SANDBOX_DOCS: &[(&str, &str)] = &[
@@ -104,6 +105,14 @@ pub(crate) const WORKTREES_IMAGE_DOCS: &[(&str, &str)] = &[
     ("mount_at", "Where the image mounts: binds (default; mounted beside the control files, one bind mount per slot) or worktrees_dir (mounted at the slots directory, slot subvolumes as its top-level entries, no binds). Change it only with `wrkslots worktrees-image migrate-layout`."),
     ("quota_mode", "Quota accounting for a new image: simple (default; btrfs simple quotas where the kernel and btrfs-progs support them, else full qgroups) or full. Mounting never changes an existing image's mode; status reports the active one."),
     ("eden_backing_repo", "Optional Eden backing repositories inside the image: one plain name, a list of names, or a map of name to relative path suffix, each under <image mount>/.eden-backing/ (its own subvolume outside every slot). When set, create --eden accepts only a configured name or its resolved in-image path and refuses anything else, so Eden metadata stays in the image. Seed each with `wrkslots worktrees-image seed-eden-backing`; absent keeps caller-supplied backing paths. The list and map forms need every wrkslots reader on the host to include #1804: older readers refuse a non-string value."),
+];
+
+pub(crate) const RESERVATION_IMAGE_DOCS: &[(&str, &str)] = &[
+    ("path", "Project-relative backing file for the reservation image. It lives outside the mount, on the host file system, beside the worktrees image file."),
+    ("size_bytes", "Size of the reservation image in bytes: the project budget. The file is fully allocated at creation (never sparse), so admitted reservations are backed on the host before the first write. Grow it with the reservation grow path; admissions refuse past it."),
+    ("default_lane_bytes", "Required default level-0 qgroup limit in bytes (referenced, post-compression) for a lane reservation. No default is supplied by wrkslots, and an uncapped lane is not representable."),
+    ("metadata_reserve_bytes", "Required integer byte reserve for btrfs metadata and block-group pinning, counted against size_bytes before any lane is admitted. A byte floor, never a fraction alone; size it for this image."),
+    ("machines", "Optional list of machine names the reservation image applies on. A host not listed behaves exactly as if the section were absent. Absent means every host."),
 ];
 
 pub(crate) const OPTIONAL_KEYS: &[&str] = &[

@@ -30,7 +30,9 @@ Operations: ``mount IMAGE MOUNT-POINT [--fresh]``, ``umount IMAGE MOUNT-POINT
 ``detach-orphan DEVICE IMAGE MOUNT-POINT`` (only for a mount whose backing
 image was deleted: the backing file must show deleted, name exactly IMAGE
 under a registry's ``slot-images/<type>/<slot>/`` tree, and DEVICE must be
-mounted exactly at MOUNT-POINT; a busy mount refuses, never lazily).
+mounted exactly at MOUNT-POINT; a busy mount refuses, never lazily),
+``remove-loop DEVICE`` (only an unbound loop device whose queue discard is
+disabled: the one-way state a reservation image leaves, #2814 M0).
 """
 
 from __future__ import annotations
@@ -54,6 +56,8 @@ _LOOP_GET_STATUS64 = 0x4C05
 _LOOP_SET_CAPACITY = 0x4C07
 _LOOP_CONFIGURE = 0x4C0A
 _LOOP_CTL_GET_FREE = 0x4C82
+_LOOP_CTL_REMOVE = 0x4C81
+_SYS_BLOCK = "/sys/block"
 _LO_FLAGS_READ_ONLY = 1
 _LO_FLAGS_AUTOCLEAR = 4
 _FITRIM = 0xC0185879
@@ -552,6 +556,46 @@ def _system_tool(name: str) -> str:
     raise HelperError(f"{name} was not found as a root-owned executable in the system directories")
 
 
+def _remove_loop_number(device: str, sys_block: str = _SYS_BLOCK) -> int:
+    """The number of an unbound, discard-disabled loop device, or refuse.
+
+    This is exactly the state a reservation detach leaves (#2814 M0:
+    ``discard_max_bytes=0`` cannot be raised again), and nothing else:
+    a bound device, a discard-capable one, or a name that is not a
+    whole ``/dev/loopN`` refuses. LOOP_CTL_REMOVE itself fails busy if
+    the device is bound between this check and the ioctl.
+    """
+
+    name = os.path.basename(device)
+    if device != f"/dev/{name}" or not name.startswith("loop") or not name[4:].isdigit():
+        raise HelperError(f"{device} is not a whole loop device")
+    if os.path.exists(f"{sys_block}/{name}/loop/backing_file"):
+        raise HelperError(f"{device} is still bound; refusing to remove it")
+    try:
+        with open(f"{sys_block}/{name}/queue/discard_max_bytes", encoding="utf-8") as handle:
+            discard = int(handle.read().strip())
+    except (OSError, ValueError) as exc:
+        raise HelperError(f"cannot read the discard queue of {device}: {exc}") from exc
+    if discard != 0:
+        raise HelperError(
+            f"{device} is discard-capable (discard_max_bytes={discard}); "
+            "only a discard-disabled device is removed"
+        )
+    return int(name[4:])
+
+
+def remove_loop(device: str) -> None:
+    """Remove one unbound discard-disabled loop device (LOOP_CTL_REMOVE)."""
+
+    _invoking_uid()
+    number = _remove_loop_number(device)
+    control = os.open("/dev/loop-control", os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(control, _LOOP_CTL_REMOVE, number)
+    finally:
+        os.close(control)
+
+
 class _Operation(Protocol):
     """One helper operation: the image, the mount point, then its own options.
 
@@ -570,11 +614,12 @@ _OPERATIONS: dict[str, tuple[_Operation, int, int]] = {
     "trim": (trim, 2, 2),
     "grow": (grow, 2, 2),
     "detach-orphan": (detach_orphan, 3, 3),  # type: ignore[dict-item]
+    "remove-loop": (remove_loop, 1, 1),  # type: ignore[dict-item]
 }
 _USAGE = (
     "usage: imagehelper.py mount IMAGE MOUNT-POINT [--fresh] | umount IMAGE MOUNT-POINT "
     "[--discard-stale-copies] | rmdir-lost-found|trim|grow IMAGE MOUNT-POINT | "
-    "detach-orphan DEVICE IMAGE MOUNT-POINT"
+    "detach-orphan DEVICE IMAGE MOUNT-POINT | remove-loop DEVICE"
 )
 
 

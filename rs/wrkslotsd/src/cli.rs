@@ -2284,7 +2284,140 @@ pub(crate) fn parse_relay_command(raw_arguments: &[String]) -> Result<Command, S
         .map_err(|error| error.to_string())
 }
 
+/// The reservation writer gate's verb for one command, or None for a
+/// reader (#2814 S1). Exhaustive on purpose: a new variant does not
+/// compile until it is classified here, so no mutating, run, shell,
+/// image, or removal verb can slip past the gate by addition.
+/// `run`, `box`, `init`, and the other Python-only spellings never
+/// reach dispatch (`PY_ONLY` refuses them by name in translation);
+/// `adopt-checkout` likewise refuses unconditionally in dispatch.
+/// `rebuild` writes only the disposable observer index named on its
+/// command line, from an explicit events directory, and loads no
+/// project configuration. Report-only forms (`freeze status`,
+/// reap/reclaim without `--apply`) stay readers.
+pub(crate) fn reservation_writer_verb(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Writers(Writers::ImageSetDefault { .. }) => Some("image-set-default"),
+        Command::Writers(Writers::ImageTrim { .. }) => Some("image-trim"),
+        Command::Writers(Writers::ImageMount { .. }) => Some("image-mount"),
+        Command::Writers(Writers::ImageUnmount { .. }) => Some("image-unmount"),
+        Command::Writers(Writers::ImageGrow { .. }) => Some("image-grow"),
+        Command::Writers(Writers::WorktreesImageCreate { .. }) => Some("worktrees-image-create"),
+        Command::Writers(Writers::WorktreesImageMount { .. }) => Some("worktrees-image-mount"),
+        Command::Writers(Writers::WorktreesImageUnmount { .. }) => Some("worktrees-image-unmount"),
+        Command::Writers(Writers::WorktreesImageGrow { .. }) => Some("worktrees-image-grow"),
+        Command::Writers(Writers::WorktreesImageTrim { .. }) => Some("worktrees-image-trim"),
+        Command::Writers(Writers::WorktreesImageMigrate { .. }) => Some("worktrees-image-migrate"),
+        Command::Writers(Writers::ImageConvert { .. }) => Some("image-convert"),
+        Command::Writers(Writers::AdoptCheckout { .. }) => Some("adopt-checkout"),
+        Command::Writers(Writers::Remove { .. }) => Some("remove"),
+        Command::Writers(Writers::SlotBlockers { .. }) => None,
+        Command::Writers(Writers::Rebuild { .. }) => None,
+        Command::Writers(Writers::Status { .. }) => None,
+        Command::Writers(Writers::Explain { .. }) => None,
+        Command::Writers(Writers::ValidateConfig { .. }) => None,
+        Command::Writers(Writers::ParseState { .. }) => None,
+        Command::Writers(Writers::ParseArchive { .. }) => None,
+        Command::Writers(Writers::ParseHandoff { .. }) => None,
+        Command::Writers(Writers::ParseHold { .. }) => None,
+        Command::Writers(Writers::ParseJournal { .. }) => None,
+        Command::Writers(Writers::ParseStates { .. }) => None,
+        Command::Writers(Writers::ParseGlobal { .. }) => None,
+        Command::Writers(Writers::ParseHolds { .. }) => None,
+        Command::Writers(Writers::ParseJournals { .. }) => None,
+        Command::Writers(Writers::StatusText { .. }) => None,
+        Command::Readers(Readers::ShellCommand { .. }) => Some("shell-command"),
+        Command::Readers(Readers::Hold { .. }) => Some("hold"),
+        Command::Readers(Readers::Unhold { .. }) => Some("unhold"),
+        Command::Readers(Readers::Heartbeat { .. }) => Some("heartbeat"),
+        Command::Readers(Readers::WriteHandoff { .. }) => Some("write-handoff"),
+        Command::Readers(Readers::Release { .. }) => Some("release"),
+        Command::Readers(Readers::DoctorText { .. }) => None,
+        Command::Readers(Readers::LimitsShow { .. }) => None,
+        Command::Readers(Readers::SandboxShowConfig { .. }) => None,
+        Command::Readers(Readers::ImageStatus { .. }) => None,
+        Command::Readers(Readers::WorktreesImageStatus { .. }) => None,
+        Command::Readers(Readers::AuditText { .. }) => None,
+        Command::Readers(Readers::ParseStatus { .. }) => None,
+        Command::Readers(Readers::ParseAudit { .. }) => None,
+        Command::Readers(Readers::Unpushed { .. }) => None,
+        Command::Readers(Readers::UnpushedText { .. }) => None,
+        Command::Readers(Readers::ParseDoctor { .. }) => None,
+        Command::Readers(Readers::ParseStorage { .. }) => None,
+        Command::Readers(Readers::ParseStorageGit { .. }) => None,
+        Command::Recovery(Recovery::ReadHandoff { .. }) => Some("read-handoff"),
+        Command::Recovery(Recovery::Adopt { .. }) => Some("adopt"),
+        Command::Recovery(Recovery::QuarantineJournal { .. }) => Some("quarantine-journal"),
+        Command::Recovery(Recovery::TransferOwner { .. }) => Some("transfer-owner"),
+        Command::Recovery(Recovery::RecoverUnboundOwner { .. }) => Some("recover-unbound-owner"),
+        Command::Recovery(Recovery::RecoverAbsentAgentRow { .. }) => {
+            Some("recover-absent-agent-row")
+        }
+        Command::Recovery(Recovery::RecoverAbsentAgentRows { .. }) => {
+            Some("recover-absent-agent-rows")
+        }
+        Command::Recovery(Recovery::RecoverAbsentValidateRows { .. }) => {
+            Some("recover-absent-validate-rows")
+        }
+        Command::Recovery(Recovery::RecoverOwnerlessAgentWorktree { .. }) => {
+            Some("recover-ownerless-agent-worktree")
+        }
+        Command::Recovery(Recovery::RecoverOwnerlessAgentClone { .. }) => {
+            Some("recover-ownerless-agent-clone")
+        }
+        Command::Recovery(Recovery::RecoverOwnerlessAgentCache { .. }) => {
+            Some("recover-ownerless-agent-cache")
+        }
+        Command::Recovery(Recovery::RecoverOwnerlessValidateBatch { .. }) => {
+            Some("recover-ownerless-validate-batch")
+        }
+        Command::Recovery(Recovery::ClassifyOwnerlessValidateBatch { .. }) => {
+            Some("classify-ownerless-validate-batch")
+        }
+        Command::Recovery(Recovery::RecoverAbsentAgentRowsText { .. }) => {
+            Some("recover-absent-agent-rows-text")
+        }
+        Command::Recovery(Recovery::RecoverAbsentValidateRowsText { .. }) => {
+            Some("recover-absent-validate-rows-text")
+        }
+        Command::Recovery(Recovery::RecoverOwnerlessValidateBatchText { .. }) => {
+            Some("recover-ownerless-validate-batch-text")
+        }
+        Command::Lifecycle(Lifecycle::ClassifyOwnerlessValidateBatchText { .. }) => {
+            Some("classify-ownerless-validate-batch-text")
+        }
+        Command::Lifecycle(Lifecycle::ReleaseFrozenIncompleteText { .. }) => {
+            Some("release-frozen-incomplete-text")
+        }
+        Command::Lifecycle(Lifecycle::Recover { .. }) => Some("recover"),
+        Command::Lifecycle(Lifecycle::Create { .. }) => Some("create"),
+        Command::Lifecycle(Lifecycle::CreateText { .. }) => Some("create-text"),
+        Command::Lifecycle(Lifecycle::Finish { .. }) => Some("finish"),
+        Command::Lifecycle(Lifecycle::EnsureStates { .. }) => Some("ensure-states"),
+        Command::Lifecycle(Lifecycle::Register { .. }) => Some("register"),
+        Command::Lifecycle(Lifecycle::SupersedeHandoff { .. }) => Some("supersede-handoff"),
+        Command::Lifecycle(Lifecycle::Freeze { action, .. }) => {
+            (action.as_str() != "status").then_some("freeze")
+        }
+        Command::Lifecycle(Lifecycle::ReapStrayWorktrees { apply_mode, .. }) => {
+            (*apply_mode).then_some("reap-stray-worktrees")
+        }
+        Command::Lifecycle(Lifecycle::ReclaimOrphanState { apply_mode, .. }) => {
+            (*apply_mode).then_some("reclaim-orphan-state")
+        }
+        Command::Lifecycle(Lifecycle::Config { action }) => {
+            action.as_ref().map(|_| "config-convert")
+        }
+        Command::Lifecycle(Lifecycle::ClassifyCreateJournals { .. }) => None,
+        Command::Lifecycle(Lifecycle::ParseConfig { .. }) => None,
+        Command::Lifecycle(Lifecycle::RetirementQueue { .. }) => None,
+        Command::Lifecycle(Lifecycle::Plan { .. }) => None,
+        Command::Lifecycle(Lifecycle::Quickstart) => None,
+    }
+}
+
 pub(crate) fn dispatch(command: Command) -> u8 {
+    crate::config_validate::arm_reservation_writer_gate(reservation_writer_verb(&command));
     let result: Result<serde_json::Value, crate::ObserverError> = match command {
         Command::Writers(inner) => match inner {
             Writers::Rebuild {

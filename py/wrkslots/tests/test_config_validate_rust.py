@@ -8,6 +8,7 @@ prints, and both must agree, including refusal messages on bad fixtures.
 from __future__ import annotations
 
 import dataclasses
+import os
 import json
 import socket
 import subprocess
@@ -123,6 +124,24 @@ def _expected(
             }
         ),
         "worktrees_image_skipped": config.worktrees_image_skipped,
+        "reservation_image": (
+            None
+            if config.reservation_image is None
+            else {
+                "default_lane_bytes": config.reservation_image.default_lane_bytes,
+                "machines": (
+                    None
+                    if config.reservation_image.machines is None
+                    else list(config.reservation_image.machines)
+                ),
+                "metadata_reserve_bytes": (
+                    config.reservation_image.metadata_reserve_bytes
+                ),
+                "path": config.reservation_image.relative_path,
+                "size_bytes": config.reservation_image.size_bytes,
+            }
+        ),
+        "reservation_image_skipped": config.reservation_image_skipped,
     }
 
 
@@ -535,6 +554,150 @@ def test_a_newer_min_wrkslots_version_refuses_naming_both_versions(tmp_path: Pat
     assert result.returncode == 1
     # The Rust edition names the same version as the Python package.
     assert message in result.stderr, result.stderr
+
+
+def test_validate_config_reservation_image_matches_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The reservation_image shape (#2814 S1): the Rust reader accepts
+    # the key and prints the same resolved settings Python does.
+    # Python's loader would try to mount the (missing) image on load;
+    # neutralise that side effect the way the worktrees-image test does.
+    from wrkslots import worktreesimage
+
+    monkeypatch.setattr(
+        worktreesimage, "ensure_reservation_image_mounted", lambda *a: None
+    )
+    monkeypatch.setattr(worktreesimage, "ensure_binds", lambda *a, **k: [])
+    root = _root(
+        tmp_path,
+        "reservation_image: {path: res.img, size_bytes: 2147483648, "
+        "default_lane_bytes: 67108864, metadata_reserve_bytes: 33554432}\n",
+    )
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == _expected(root)
+
+
+def test_validate_config_reservation_image_machines_unlisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wrkslots import worktreesimage
+
+    monkeypatch.setattr(
+        worktreesimage, "ensure_reservation_image_mounted", lambda *a: None
+    )
+    monkeypatch.setattr(worktreesimage, "ensure_binds", lambda *a, **k: [])
+    root = _root(
+        tmp_path,
+        "reservation_image: {path: res.img, size_bytes: 2147483648, "
+        "default_lane_bytes: 67108864, metadata_reserve_bytes: 33554432, "
+        "machines: [other-host]}\n",
+    )
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == _expected(root)
+
+
+_RESERVATION = (
+    "reservation_image: {path: res.img, size_bytes: 2147483648, "
+    "default_lane_bytes: 67108864, metadata_reserve_bytes: 33554432}\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("extra", "fragment"),
+    [
+        (
+            "reservation_image: {path: res.img, size_bytes: 2147483648}\n",
+            "configuration.reservation_image.default_lane_bytes must be a positive integer",
+        ),
+        (
+            "reservation_image: {path: res.img, size_bytes: 2147483648, "
+            "default_lane_bytes: 2147483648, metadata_reserve_bytes: 1}\n",
+            "exceeds size_bytes",
+        ),
+        (
+            "reservation_image: {path: res.img, size_bytes: 2147483648, "
+            "default_lane_bytes: 1, metadata_reserve_bytes: 1, fs: btrfs}\n",
+            "configuration.reservation_image has unknown keys: fs",
+        ),
+        (
+            "ignorable_keys: [reservation_image]\n" + _RESERVATION,
+            "configuration.ignorable_keys must not list reservation_image",
+        ),
+        (
+            _RESERVATION.replace("res.img", "worktrees/res.img"),
+            "must live outside the slots directory",
+        ),
+    ],
+)
+def test_reservation_config_refusals_match_python(
+    tmp_path: Path, extra: str, fragment: str
+) -> None:
+    root = _root(tmp_path, extra)
+    with pytest.raises(wrkslots_cli.StateError) as caught:
+        wrkslots_cli._load_config(str(root), None)
+    assert fragment in str(caught.value)
+    result = _rust(root)
+    assert result.returncode == 1
+    assert fragment in result.stderr
+
+
+def _rust_verb(root: Path, *argv: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(rust_wrkslotsd()), *(str(root) if a == "{root}" else a for a in argv)],
+        cwd=AU_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=900,
+        env={**os.environ, "WRKSLOTSD_FIXTURE_WRITER": "1"},
+    )
+
+
+# One verb per family; cli.rs classification is exhaustive and the
+# plumbing suite inventories every variant against it.
+_RUST_WRITER_VERBS: list[tuple[str, ...]] = [
+    ("ensure-states", "--root", "{root}"),
+    ("worktrees-image-trim", "--root", "{root}"),
+    ("worktrees-image-mount", "--root", "{root}"),
+    ("shell-command", "--root", "{root}", "lane-a"),
+    ("remove", "lane-a", "--coordinator-pid", "1", "--expected-generation", "1",
+     "--root", "{root}"),
+    ("freeze", "set", "reason", "--root", "{root}"),
+    ("config", "convert", "--to", "yaml", "--root", "{root}"),
+]
+
+
+def test_rust_writers_refuse_reservation_configured(tmp_path: Path) -> None:
+    root = _root(tmp_path, _RESERVATION)
+    before = (root / ".wrkslots.yml").read_bytes()
+    for argv in _RUST_WRITER_VERBS:
+        result = _rust_verb(root, *argv)
+        assert result.returncode != 0, argv
+        assert "reservation-image-rust-refused" in result.stderr, (argv, result.stderr)
+    assert (root / ".wrkslots.yml").read_bytes() == before
+    assert _rust(root).returncode == 0  # readers keep working
+
+
+@pytest.mark.parametrize(
+    "records",
+    ['{"binds": {"lane-a": {"subvolume": "lane-a"}}}', "{not json"],
+)
+def test_rust_writers_refuse_reservation_records_without_key(
+    tmp_path: Path, records: str
+) -> None:
+    root = _root(tmp_path)
+    path = root / "worktrees" / "reservations" / "bind-records.json"
+    # _root's nested control is worktrees/ itself.
+    path.parent.mkdir()
+    path.write_text(records, encoding="utf-8")
+    for argv in _RUST_WRITER_VERBS:
+        result = _rust_verb(root, *argv)
+        assert result.returncode != 0, argv
+        assert "reservation-image-rust-refused" in result.stderr, (argv, result.stderr)
+    assert _rust(root).returncode == 0
 
 
 def test_validate_config_worktrees_image_machines_listed(tmp_path: Path) -> None:

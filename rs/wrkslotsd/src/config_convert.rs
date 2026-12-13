@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::active_state::load_cfg;
 use crate::config_docs::{
-    HEADER_TEMPLATE, IDENTITY_DOCS, IMAGE_DOCS, LIMIT_DOCS, OPTIONAL_KEYS, SANDBOX_DOCS, TOP_DOCS,
-    WORKTREES_IMAGE_DOCS,
+    HEADER_TEMPLATE, IDENTITY_DOCS, IMAGE_DOCS, LIMIT_DOCS, OPTIONAL_KEYS, RESERVATION_IMAGE_DOCS,
+    SANDBOX_DOCS, TOP_DOCS, WORKTREES_IMAGE_DOCS,
 };
 use crate::config_validate::load_config;
 use crate::ensure_states::{atomic_write_bytes, require_fixture};
@@ -54,6 +54,12 @@ fn comments() -> HashMap<Vec<String>, String> {
             text.to_string(),
         );
     }
+    for (key, text) in RESERVATION_IMAGE_DOCS {
+        out.insert(
+            vec!["reservation_image".to_string(), key.to_string()],
+            text.to_string(),
+        );
+    }
     out
 }
 
@@ -64,6 +70,7 @@ fn order_for(path: &[String]) -> Option<&'static [(&'static str, &'static str)]>
         [sandbox, limits] if sandbox == "sandbox" && limits == "limits" => Some(LIMIT_DOCS),
         [image] if image == "image" => Some(IMAGE_DOCS),
         [image] if image == "worktrees_image" => Some(WORKTREES_IMAGE_DOCS),
+        [image] if image == "reservation_image" => Some(RESERVATION_IMAGE_DOCS),
         [identity] if identity == "identity" => Some(IDENTITY_DOCS),
         _ => None,
     }
@@ -238,4 +245,43 @@ pub(crate) fn config_convert(
         config_path.display(),
         backup.display()
     ))
+}
+
+#[cfg(test)]
+mod reservation_render_tests {
+    use super::render_config;
+    use serde_json::json;
+
+    #[test]
+    fn reservation_image_renders_documented_and_absent_stays_absent() {
+        let base = json!({"schema": 2, "machine": "node-a"});
+        let absent = render_config(&base, "yaml").expect("absent render");
+        assert!(!absent.contains("reservation_image"), "{absent}");
+        let mut present = base.clone();
+        present.as_object_mut().expect("object").insert(
+            "reservation_image".to_owned(),
+            json!({
+                "metadata_reserve_bytes": 33554432,
+                "path": "res.img",
+                "default_lane_bytes": 67108864,
+                "size_bytes": 2147483648_i64,
+            }),
+        );
+        let text = render_config(&present, "yaml").expect("present render");
+        let order: Vec<usize> = [
+            "path:",
+            "size_bytes:",
+            "default_lane_bytes:",
+            "metadata_reserve_bytes:",
+        ]
+        .iter()
+        .map(|key| text.find(key).expect(key))
+        .collect();
+        assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+        assert!(
+            text.contains("uncapped lane is not representable"),
+            "{text}"
+        );
+        assert!(text.contains("never a fraction alone"), "{text}");
+    }
 }
