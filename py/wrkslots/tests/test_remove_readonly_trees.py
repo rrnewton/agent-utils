@@ -233,6 +233,10 @@ def test_validate_remove_empties_a_read_only_tree(
         _restore_write(tmp_path)
 
 
+@pytest.mark.ordinary_environment(
+    reason="mode 0555 must actually deny Git: the namespace shards map the user to root, whose DAC override empties the tree, so no midpoint occurs (#1598)"
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="mode 0555 does not deny root")
 def test_recovery_archives_the_real_git_midpoint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

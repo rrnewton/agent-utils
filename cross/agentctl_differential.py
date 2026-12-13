@@ -5262,8 +5262,8 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         registry = root / "registry"
         template = record(root, "lead")
         for index, name in enumerate(reports):
-            document = dict(template)
-            document.update({
+            cloned = dict(template)
+            cloned.update({
                 "name": name,
                 "token": f"{name}-generation",
                 "pane_id": f"w1:p{100 + index}",
@@ -5273,12 +5273,12 @@ def _direct_reports(harness: Harness, report: Report) -> None:
                 "session_agent": None,
                 "session_value": None,
             })
-            document.pop("created_by", None)
-            document.pop("managed_by", None)
+            cloned.pop("created_by", None)
+            cloned.pop("managed_by", None)
             directory = registry / "agents" / name
             directory.mkdir(mode=0o700)
             (directory / "agent.json").write_text(
-                json.dumps(document), encoding="utf-8")
+                json.dumps(cloned), encoding="utf-8")
             os.chmod(directory / "agent.json", 0o600)
         (registry / "coordinator.json").write_text(json.dumps({
             "schema": "agentctl-coordinator/v1", "name": "lead",
