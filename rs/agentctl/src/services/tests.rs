@@ -69,6 +69,8 @@ struct Fake {
     sticky: Cell<bool>,
     /// `chat health` says DOWN.
     bridge_down: Cell<bool>,
+    /// A binary too old to know `chat health` (#766).
+    health_unsupported: RefCell<Option<PathBuf>>,
     commits: RefCell<BTreeMap<PathBuf, String>>,
     versions: RefCell<BTreeMap<PathBuf, String>>,
     discovery_calls: Cell<usize>,
@@ -154,6 +156,7 @@ impl Fake {
             environs: RefCell::default(),
             sticky: Cell::new(false),
             bridge_down: Cell::new(false),
+            health_unsupported: RefCell::new(None),
             commits: RefCell::default(),
             versions: RefCell::default(),
             discovery_calls: Cell::new(0),
@@ -675,6 +678,9 @@ impl Host for Fake {
             return Ok((0, String::new()));
         }
         assert!(args.iter().any(|arg| arg == "health"));
+        if self.health_unsupported.borrow().as_deref() == Some(_program) {
+            return Ok((2, "unknown command health".to_owned()));
+        }
         self.health_runs.set(self.health_runs.get() + 1);
         if !self.died.get() && self.health_runs.get() > self.die_after_health_runs.get() {
             self.died.set(true);
@@ -2095,6 +2101,31 @@ fn a_service_unhealthy_before_the_refresh_is_left_alone() {
 }
 
 #[test]
+fn a_bridge_whose_old_binary_lacks_chat_health_refreshes() {
+    let world = world();
+    *world.fake.health_unsupported.borrow_mut() = Some(PathBuf::from("/state/bin/agentctl-old"));
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let mut only = options(&world);
+    only.only = vec!["bridge".into()];
+    let report = refresh(&world.fake, &services, &only).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(report.document["services"][0]["action"], "refreshed");
+}
+
+#[test]
+fn a_crashing_snapshot_rolls_back_a_bridge_whose_old_binary_lacks_chat_health() {
+    let world = world();
+    *world.fake.health_unsupported.borrow_mut() = Some(PathBuf::from("/state/bin/agentctl-old"));
+    *world.fake.crashing.borrow_mut() = Some(world.snapshot.agentctl());
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let mut only = options(&world);
+    only.only = vec!["bridge".into()];
+    let report = refresh(&world.fake, &services, &only).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert_eq!(report.document["services"][0]["action"], "rolled-back");
+}
+
+#[test]
 fn an_interrupted_refresh_attempts_nothing_more() {
     let world = world();
     let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
@@ -2164,6 +2195,7 @@ fn the_bridge_must_run_with_the_snapshots_plugin_home() {
     let error = super::refresh::health(
         &world.fake,
         bridge,
+        Path::new("/state/bin/agentctl-old"),
         Path::new("/state/bin/agentctl-old"),
         &expected,
         UNIX_EPOCH,

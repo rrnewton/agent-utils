@@ -690,8 +690,10 @@ fn health_timeout(service: &Service, options: &RefreshOptions) -> Duration {
 }
 
 /// Check once that a running service is healthy before anything changes: a refresh must not be
-/// blamed for, or rolled back over, a problem the service already had.
-fn preflight(host: &dyn Host, service: &Service) -> Result<String, String> {
+/// blamed for, or rolled back over, a problem the service already had. The
+/// snapshot runs `chat health` (#766): the old binary may predate it, while
+/// the process must still be the old binary.
+fn preflight(host: &dyn Host, service: &Service, health_binary: &Path) -> Result<String, String> {
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -703,6 +705,7 @@ fn preflight(host: &dyn Host, service: &Service) -> Result<String, String> {
             host,
             service,
             &service.binary,
+            health_binary,
             &service.environment,
             UNIX_EPOCH,
             &mut first_pid,
@@ -720,10 +723,12 @@ fn preflight(host: &dyn Host, service: &Service) -> Result<String, String> {
 /// the old process was stopped; the stay-up soak and the timeout measure from
 /// `process_started`, when the new process exists — the stop in between is not
 /// stay-up time (#795).
+#[allow(clippy::too_many_arguments)]
 pub fn health(
     host: &dyn Host,
     service: &Service,
     binary: &Path,
+    health_binary: &Path,
     environment: &[(String, String)],
     started: SystemTime,
     process_started: SystemTime,
@@ -738,6 +743,7 @@ pub fn health(
             host,
             service,
             binary,
+            health_binary,
             environment,
             started,
             &mut first_pid,
@@ -864,10 +870,12 @@ fn progress_proof(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn probe(
     host: &dyn Host,
     service: &Service,
     binary: &Path,
+    health_binary: &Path,
     environment: &[(String, String)],
     started: SystemTime,
     first_pid: &mut Option<u32>,
@@ -953,7 +961,9 @@ fn probe(
                 state_dir.to_string_lossy().into_owned(),
                 "--json".to_owned(),
             ]);
-            let (code, output) = host.run(binary, &args, environment).map_err(Pending)?;
+            let (code, output) = host
+                .run(health_binary, &args, environment)
+                .map_err(Pending)?;
             let report: Value = serde_json::from_str(&output)
                 .map_err(|_| Pending(format!("chat health exited {code} without a JSON report")))?;
             let verdict = report["verdict"]
@@ -1455,7 +1465,7 @@ pub fn refresh(
                 continue;
             }
         }
-        if let Err(reason) = preflight(host, service) {
+        if let Err(reason) = preflight(host, service, &snapshot.agentctl()) {
             exit_code = exit_code.max(1);
             stopped = true;
             entry["action"] = json!("failed-unchanged");
@@ -1981,6 +1991,7 @@ fn apply(
                     service,
                     rollback,
                     original,
+                    &options.snapshot.agentctl(),
                     &old_environment,
                     timeout,
                 ),
@@ -2013,6 +2024,7 @@ fn apply(
                         host,
                         service,
                         &options.snapshot.agentctl(),
+                        &options.snapshot.agentctl(),
                         &new_environment,
                         began,
                         timeout,
@@ -2025,6 +2037,7 @@ fn apply(
                     service,
                     rollback,
                     original,
+                    &options.snapshot.agentctl(),
                     &old_environment,
                     timeout,
                 ),
@@ -2050,6 +2063,7 @@ fn apply(
                     link,
                     write,
                     reload,
+                    &options.snapshot.agentctl(),
                     &old_environment,
                     timeout,
                 )
@@ -2087,6 +2101,7 @@ fn apply(
                     health_after_stop(
                         host,
                         service,
+                        &options.snapshot.agentctl(),
                         &options.snapshot.agentctl(),
                         &new_environment,
                         began,
@@ -2203,6 +2218,7 @@ fn health_after_stop(
     host: &dyn Host,
     service: &Service,
     binary: &Path,
+    health_binary: &Path,
     environment: &[(String, String)],
     began: SystemTime,
     timeout: Duration,
@@ -2213,6 +2229,7 @@ fn health_after_stop(
         host,
         service,
         binary,
+        health_binary,
         environment,
         began,
         process_started,
@@ -2301,6 +2318,7 @@ fn restore_transient(
     service: &Service,
     rollback: &[String],
     original: &Definition,
+    health_binary: &Path,
     environment: &[(String, String)],
     timeout: Duration,
 ) -> Result<String, ReportedError> {
@@ -2335,13 +2353,20 @@ fn restore_transient(
             &actual,
         ));
     }
-    health_after_stop(host, service, &service.binary, environment, began, timeout).map_err(
-        |error| {
-            ReportedError::from(format!(
-                "restored to the old definition and binary, but {error}"
-            ))
-        },
+    health_after_stop(
+        host,
+        service,
+        &service.binary,
+        health_binary,
+        environment,
+        began,
+        timeout,
     )
+    .map_err(|error| {
+        ReportedError::from(format!(
+            "restored to the old definition and binary, but {error}"
+        ))
+    })
 }
 
 /// Put the old drop-in (only when one was written) and the services link back, reload only
@@ -2355,6 +2380,7 @@ fn restore_drop_in(
     link: &LinkSwap,
     wrote: bool,
     reload: bool,
+    health_binary: &Path,
     environment: &[(String, String)],
     timeout: Duration,
 ) -> Result<String, ReportedError> {
@@ -2364,13 +2390,20 @@ fn restore_drop_in(
         host.daemon_reload()?;
     }
     host.restart(&service.unit)?;
-    health_after_stop(host, service, &service.binary, environment, began, timeout).map_err(
-        |error| {
-            ReportedError::from(format!(
-                "restored to the old definition and binary, but {error}"
-            ))
-        },
+    health_after_stop(
+        host,
+        service,
+        &service.binary,
+        health_binary,
+        environment,
+        began,
+        timeout,
     )
+    .map_err(|error| {
+        ReportedError::from(format!(
+            "restored to the old definition and binary, but {error}"
+        ))
+    })
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
