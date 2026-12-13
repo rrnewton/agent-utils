@@ -201,7 +201,7 @@ pub struct ActionReceipt {
     pub exit_code: i32,
     /// Kernel name of the signalled process, for a kill-pid action
     /// (#2290). The evidence was always optional, so these fields
-    /// stay within v1: a legacy `matched_cmdline` is ignored on load
+    /// stay within v1: an old `matched_cmdline` is ignored on load
     /// and dropped on the next rewrite, never surfaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_comm: Option<String>,
@@ -288,7 +288,7 @@ pub struct ActionRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     /// Kernel name of the signalled process, for a kill-pid action
-    /// (#2290); a legacy `matched_cmdline` is ignored on load.
+    /// (#2290); an old `matched_cmdline` is ignored on load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_comm: Option<String>,
     /// SHA-256 of the argv the guarded kill verified, never the
@@ -2519,7 +2519,7 @@ pub fn run_driver<A: crate::subagents::ManagedApi + ?Sized>(
 /// stays in state and in its request file, because a queued request
 /// needs it later; no printed record carries it, queued or finished,
 /// so a later caller never reads another request's target command
-/// text. The legacy `matched_cmdline` evidence goes the same way if a
+/// text. The old `matched_cmdline` evidence goes the same way if a
 /// free-form field ever holds one. Everything else prints as stored.
 #[must_use]
 pub fn printed_record(record: &DriverRecord) -> Value {
