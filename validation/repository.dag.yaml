@@ -420,7 +420,13 @@ steps:
     hint:
       est_duration_s: 5
       classification: light
-      rss_baseline_bytes: 268435456
+      # Measured 2026-12-13: cgroup peak 337,809,408 bytes (322 MiB, warm caches,
+      # 48-CPU quota) running this command at this tree, and 334,917,632 bytes in
+      # the largest uncensored gate run; the old 256 MiB baseline x 1.25 capped it
+      # at 320 MiB, so it OOMed into NO_RESULT (#1763). Peak + max(25%, 512 MiB)
+      # (#818's rule) = 874,680,320 bytes; 1 GiB, the vibe-talk rustfmt baseline,
+      # x 1.25 caps it at 1.25 GiB.
+      rss_baseline_bytes: 1073741824
 
   - group: build
     job: rust-launchers
