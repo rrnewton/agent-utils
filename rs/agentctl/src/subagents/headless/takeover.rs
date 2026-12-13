@@ -447,13 +447,57 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             Ok(answer) if answer["ok"] != true => return Err(refused("status", &answer)),
             Ok(_) => {}
         }
-        // A wrapper older than holds answers "unknown op"; it is then only watched for idleness.
-        let held = ask("hold").is_ok_and(|answer| answer["ok"] == true);
-        let release = || {
+        // A release the wrapper did not take up is asked again, bounded:
+        // it was certainly not run, and deliveries must not stay held
+        // with nobody to release them (#3045). A claimed or answered one
+        // stands as it is.
+        let release_hold = |held: bool| {
             if held {
-                let _ = ask("release");
+                for _ in 0..3 {
+                    match ask("release") {
+                        Ok(answer) if answer["retryable"] == true => {}
+                        _ => break,
+                    }
+                }
             }
         };
+        // A wrapper older than holds answers "unknown op"; it is then only
+        // watched for idleness. Every other unheld answer refuses the
+        // takeover instead of proceeding beside deliveries that may start:
+        // a hold not run can be retried by the caller, and one taken up
+        // without an answer is released first, since it may stand.
+        let held = match ask("hold") {
+            Ok(answer) if answer["ok"] == true => true,
+            Ok(answer)
+                if answer["error"]
+                    .as_str()
+                    .is_some_and(|error| error.starts_with("unknown op")) =>
+            {
+                false
+            }
+            Ok(answer) => {
+                if hcontrol::may_have_applied(&answer) {
+                    release_hold(true);
+                }
+                return Err(stop_failure(
+                    false,
+                    format!(
+                        "the wrapper did not hold deliveries: {}",
+                        answer["error"].as_str().unwrap_or("no reason given")
+                    ),
+                ));
+            }
+            Err(error) => {
+                if matches!(error, hcontrol::ClientError::Unreachable(_)) {
+                    release_hold(true);
+                }
+                return Err(stop_failure(
+                    false,
+                    format!("the wrapper did not hold deliveries: {error}"),
+                ));
+            }
+        };
+        let release = || release_hold(held);
         if options.interrupt {
             let _ = ask("interrupt");
         }
@@ -781,7 +825,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         drop(lock);
         // A handback is an explicit relaunch: clear any recorded stop first, or the
         // unit-started wrapper would honor it and exit at once (#2695).
-        hcontrol::clear_stop_marker(&directory);
+        hcontrol::clear_stop_marker(&directory)
+            .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
         let unit = marker["systemd_unit"].as_str().map(str::to_owned);
         let mut unit_error = None;
         if let Some(unit) = &unit {
@@ -850,5 +895,98 @@ mod tests {
         let own = agent_queue::identity::observe(u64::from(std::process::id())).unwrap();
         let live = json!({"state": "interactive", "holder_identity": own.identity});
         assert!(!takeover_needs_handback(&live));
+    }
+    #[test]
+    fn a_hold_that_did_not_land_refuses_the_takeover() {
+        // #3045: only an older wrapper's unknown op is watched unheld. A
+        // hold not run refuses, and one taken up without an answer is
+        // released — again, where the release itself was not run — before
+        // the refusal, so deliveries never stand held or start beside it.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let manager = fixture.manager();
+        let options = TakeoverOptions {
+            workspace: None,
+            interrupt: false,
+            wait: Duration::from_secs(5),
+            claude_bin: None,
+        };
+        let serve = |label: &str, hold: Value| {
+            let directory = fixture.root.join(label);
+            fs::create_dir_all(&directory).unwrap();
+            let (sender, receiver) = hcontrol::channel();
+            hcontrol::serve(&hcontrol::socket_path(&directory), sender, |request| {
+                request
+            })
+            .unwrap();
+            let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&ops);
+            std::thread::spawn(move || {
+                let mut releases = 0;
+                for request in receiver {
+                    let op = request.body["op"].as_str().unwrap_or("").to_owned();
+                    recorded.lock().unwrap().push(op.clone());
+                    let answer = match op.as_str() {
+                        "hold" => hold.clone(),
+                        "release" => {
+                            releases += 1;
+                            if releases == 1 {
+                                json!({"ok": false, "class": "not_run", "retryable": true,
+                                       "error": "not taken up"})
+                            } else {
+                                json!({"ok": true, "held": false})
+                            }
+                        }
+                        "stop" => json!({"ok": true, "stopping": true}),
+                        _ => json!({"ok": true, "busy": false, "current": null}),
+                    };
+                    let _ = request.reply.send(answer);
+                }
+            });
+            (directory, ops)
+        };
+        let (directory, ops) = serve(
+            "not-run",
+            json!({"ok": false, "class": "not_run", "retryable": true,
+                   "error": "the wrapper did not take up the request in time; it was not run"}),
+        );
+        let failure = manager
+            .stop_wrapper_for_takeover(&directory, &options)
+            .unwrap_err();
+        assert!(
+            failure
+                .error
+                .to_string()
+                .contains("did not hold deliveries"),
+            "{}",
+            failure.error
+        );
+        assert_eq!(*ops.lock().unwrap(), ["status", "hold"]);
+        let (directory, ops) = serve(
+            "unknown",
+            json!({"ok": false, "class": "outcome_unknown", "retryable": false,
+                   "error": "it may have applied"}),
+        );
+        let failure = manager
+            .stop_wrapper_for_takeover(&directory, &options)
+            .unwrap_err();
+        assert!(
+            failure.error.to_string().contains("may have applied"),
+            "{}",
+            failure.error
+        );
+        assert_eq!(
+            *ops.lock().unwrap(),
+            ["status", "hold", "release", "release"],
+            "a release not run is asked again"
+        );
+        let (directory, ops) = serve(
+            "older",
+            json!({"ok": false, "error": "unknown op \"hold\""}),
+        );
+        assert!(matches!(
+            manager.stop_wrapper_for_takeover(&directory, &options),
+            Ok(true)
+        ));
+        assert_eq!(*ops.lock().unwrap(), ["status", "hold", "status", "stop"]);
     }
 }

@@ -620,7 +620,7 @@ fn submit<A: ManagedApi + ?Sized>(
         };
         match manager.headless_answer(name, Some(&id), reply.decision, reply.reason.as_deref()) {
             Ok(_) => shared.print_line(&format!("{} {id} recorded", reply.decision.as_str())),
-            Err(error) => shared.print_line(&format!("approval not recorded: {error}")),
+            Err(error) => shared.print_line(&format!("approval: {error}")),
         }
         return false;
     }
@@ -653,18 +653,22 @@ fn submit<A: ManagedApi + ?Sized>(
         }
         Ok(answer) => {
             restore_buffer(shared, &line);
-            shared.print_line(&format!(
-                "not queued: {}",
-                answer["error"].as_str().unwrap_or("the wrapper refused")
+            shared.print_line(&queue_failure(
+                answer["error"].as_str().unwrap_or("the wrapper refused"),
+                hcontrol::may_have_applied(&answer),
             ));
         }
         Err(hcontrol::ClientError::NotRunning(_)) => {
             restore_buffer(shared, &line);
             shared.print_line("the headless wrapper is not running; message kept");
         }
+        Err(hcontrol::ClientError::NotSent(detail)) => {
+            restore_buffer(shared, &line);
+            shared.print_line(&queue_failure(&detail, false));
+        }
         Err(hcontrol::ClientError::Unreachable(detail)) => {
             restore_buffer(shared, &line);
-            shared.print_line(&format!("not queued: {detail}"));
+            shared.print_line(&queue_failure(&detail, true));
         }
     }
     false
@@ -793,12 +797,38 @@ fn apply_override<A: ManagedApi + ?Sized>(
                         ));
                     }
                 }
-                Err(error) => shared.print_line(&format!(
-                    "recorded, but the relaunch was refused: {error}; it applies at the next wrapper launch"
-                )),
+                Err(error) => {
+                    shared.print_line(&format!("recorded; the relaunch answer was: {error}"))
+                }
             }
         }
         Err(error) => shared.print_line(&format!("{kind} not changed: {error}")),
+    }
+}
+
+/// A console line's failure, by what is proved (#3045): a request that
+/// was not run is not queued, and one the wrapper took up without
+/// answering is unknown — the line stands in the editor either way, but
+/// Enter again would duplicate a line that did queue.
+fn queue_failure(detail: &str, may_have_applied: bool) -> String {
+    if may_have_applied {
+        format!(
+            "outcome unknown: {detail}; message kept in the editor — check the transcript before sending it again, since Enter would duplicate it if it queued"
+        )
+    } else {
+        format!("not queued: {detail}")
+    }
+}
+
+/// An interrupt's failure on the same terms: a claimed interrupt has
+/// already reached the harness, and its message may stand queued.
+fn interrupt_failure(detail: &str, may_have_applied: bool) -> String {
+    if may_have_applied {
+        format!(
+            "interrupt outcome unknown: {detail}; check the transcript before interrupting again"
+        )
+    } else {
+        format!("not interrupted: {detail}")
     }
 }
 
@@ -821,15 +851,18 @@ fn send_interrupt(
         Ok(answer) if answer["ok"] == json!(true) => {
             shared.print_line("interrupt sent");
         }
-        Ok(answer) => shared.print_line(&format!(
-            "not interrupted: {}",
-            answer["error"].as_str().unwrap_or("the wrapper refused")
+        Ok(answer) => shared.print_line(&interrupt_failure(
+            answer["error"].as_str().unwrap_or("the wrapper refused"),
+            hcontrol::may_have_applied(&answer),
         )),
         Err(hcontrol::ClientError::NotRunning(_)) => {
             shared.print_line("the headless wrapper is not running; nothing to interrupt");
         }
+        Err(hcontrol::ClientError::NotSent(detail)) => {
+            shared.print_line(&interrupt_failure(&detail, false));
+        }
         Err(hcontrol::ClientError::Unreachable(detail)) => {
-            shared.print_line(&format!("not interrupted: {detail}"));
+            shared.print_line(&interrupt_failure(&detail, true));
         }
     }
 }
@@ -1021,6 +1054,29 @@ mod tests {
 
     fn feed(editor: &mut LineEditor, bytes: &[u8]) -> Vec<Action> {
         bytes.iter().map(|byte| editor.feed(*byte)).collect()
+    }
+
+    #[test]
+    fn a_failure_says_only_what_the_wrapper_proved() {
+        // #3045: not run is not queued; taken up without an answer is
+        // unknown, with the duplicate risk named beside the kept line.
+        assert_eq!(queue_failure("busy", false), "not queued: busy");
+        let unknown = queue_failure("it may have applied", true);
+        assert!(unknown.starts_with("outcome unknown:"), "{unknown}");
+        assert!(unknown.contains("duplicate"), "{unknown}");
+        assert!(!unknown.contains("not queued"), "{unknown}");
+        assert_eq!(interrupt_failure("busy", false), "not interrupted: busy");
+        let unknown = interrupt_failure("it may have applied", true);
+        assert!(
+            unknown.starts_with("interrupt outcome unknown:"),
+            "{unknown}"
+        );
+        assert!(hcontrol::may_have_applied(
+            &json!({"ok": false, "class": "outcome_unknown"})
+        ));
+        assert!(!hcontrol::may_have_applied(
+            &json!({"ok": false, "class": "not_run", "retryable": true})
+        ));
     }
 
     #[test]

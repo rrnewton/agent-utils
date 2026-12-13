@@ -77,7 +77,8 @@ fn a_wrapper_whose_directory_moved_between_open_and_lock_refuses_and_gives_the_l
 /// `FAKE_MODE=silent` never acknowledges; `FAKE_MODE=crash` exits on
 /// the first input; `FAKE_MODE=queuecrash` acknowledges (`queued`) then exits;
 /// `FAKE_MODE=queueonly` acknowledges but never starts; `FAKE_MODE=crashmid`
-/// exits inside a `SLOW` turn; `FAKE_MODE=crashblock` counts its generation
+/// exits inside a `SLOW` turn; `FAKE_MODE=silentinterrupt` never answers
+/// an interrupt inside one; `FAKE_MODE=crashblock` counts its generation
 /// in `FAKE_SELF_LOG`: generation 1 exits on the first input, later
 /// generations block on it until a `release` file appears beside the log,
 /// then exit. It appends its argv to `FAKE_ARGS_LOG` and records received inputs in
@@ -220,6 +221,8 @@ def turn(first):
             if message is None:
                 break
             if message.get("type") == "control_request":
+                if mode == "silentinterrupt":
+                    continue
                 control(message)
                 interrupted = True
                 break
@@ -377,7 +380,7 @@ impl Fixture {
     /// refused with [`EXIT_LOCKED`] is retried. This models an explicit start, which clears
     /// a recorded stop (#2695), as the real launcher does.
     fn start(&self) -> thread::JoinHandle<Result<i32>> {
-        control::clear_stop_marker(&self.agent_directory);
+        control::clear_stop_marker(&self.agent_directory).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let handle = loop {
             let config = self.config.clone();
@@ -4230,7 +4233,7 @@ impl Fixture {
 
     fn start_pinned(&self, hooks: &Arc<PinHooks>) -> thread::JoinHandle<Result<i32>> {
         // An explicit start, like `start`: clears a recorded stop (#2695).
-        control::clear_stop_marker(&self.agent_directory);
+        control::clear_stop_marker(&self.agent_directory).unwrap();
         let hooks = Arc::clone(hooks);
         let config = self.config.clone();
         let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &*hooks));
@@ -5262,7 +5265,7 @@ fn a_recorded_stop_is_honored_at_wrapper_start_and_no_harness_runs() {
         "the harness ran despite the recorded stop"
     );
     assert!(
-        !control::stop_marker_present(&fixture.agent_directory),
+        !control::stop_marker_present(&fixture.agent_directory).unwrap(),
         "honoring consumes the marker: the stop has been effected"
     );
     // A further start is a fresh decision and runs normally. A stop the wrapper
@@ -5271,7 +5274,7 @@ fn a_recorded_stop_is_honored_at_wrapper_start_and_no_harness_runs() {
     let handle = fixture.start();
     fixture.stop(handle);
     assert!(
-        !control::stop_marker_present(&fixture.agent_directory),
+        !control::stop_marker_present(&fixture.agent_directory).unwrap(),
         "a completed stop clears its marker"
     );
 }
@@ -5304,7 +5307,7 @@ fn a_stop_raced_against_a_harness_exit_is_answered_and_nothing_relaunches() {
         fixture.kinds()
     );
     assert!(
-        !control::stop_marker_present(&fixture.agent_directory),
+        !control::stop_marker_present(&fixture.agent_directory).unwrap(),
         "the completed stop cleared its marker"
     );
 }
@@ -5324,7 +5327,7 @@ fn a_completed_stop_then_a_supervisor_relaunch_runs_the_harness() {
     });
     fixture.stop(handle);
     assert!(
-        !control::stop_marker_present(&fixture.agent_directory),
+        !control::stop_marker_present(&fixture.agent_directory).unwrap(),
         "a completed stop leaves no marker for the relaunch to honor"
     );
     // The unit relaunch: a bare wrapper start, deliberately NOT through the fixture's
@@ -5403,7 +5406,7 @@ fn a_stop_answered_during_exit_handling_wins_over_the_restart_limit() {
         .filter(|event| event.kind == "lifecycle.harness_spawned")
         .count();
     assert_eq!(spawns, 1, "no relaunch after the stop");
-    assert!(!control::stop_marker_present(&fixture.agent_directory));
+    assert!(!control::stop_marker_present(&fixture.agent_directory).unwrap());
 }
 
 #[test]
@@ -5472,4 +5475,164 @@ fn a_raw_slash_item_is_filed_never_handed_to_the_harness() {
         .as_str()
         .is_some_and(|text| text.contains("/compact"))));
     fixture.stop(handle);
+}
+
+/// Whether any queue file under `fixture` carries `text`, in any phase.
+fn queued_text(fixture: &Fixture, text: &str) -> bool {
+    fn walk(directory: &Path, text: &str) -> bool {
+        fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, text)
+                } else {
+                    fs::read_to_string(&path).is_ok_and(|bytes| bytes.contains(text))
+                }
+            })
+    }
+    walk(&fixture.queue(), text)
+}
+
+#[test]
+fn requests_starved_by_exit_handling_are_not_run_and_a_dead_peer_is_refused() {
+    // #3045 at the real loop: exit handling held at the gate, a hold and a
+    // console line time out unrun, and a process that connects, writes a
+    // console line and exits is refused by its generation. Nothing stale
+    // applies when the loop resumes.
+    let fixture = Fixture::new("starved-control", "crash");
+    let hooks = Arc::new(ExitGateHooks {
+        entered: Arc::new(AtomicBool::new(false)),
+        release: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+    });
+    let entered = Arc::clone(&hooks.entered);
+    let config = fixture.config.clone();
+    let run_hooks = Arc::clone(&hooks);
+    let handle = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &*run_hooks));
+    fixture.wait("idle", || {
+        fixture.has_event("status", |data| data["status"] == "idle")
+    });
+    fixture.enqueue("boom", "anything", json!({}));
+    fixture.wait("exit handling held", || entered.load(Ordering::SeqCst));
+    let socket = control::socket_path(&fixture.agent_directory);
+    for body in [
+        json!({"op": "hold"}),
+        json!({"op": "console.input", "text": "stale-owner-line", "user": "alice",
+               "tty": "/dev/pts/7"}),
+    ] {
+        let answer = control::request(&socket, &body, Duration::from_secs(1)).unwrap();
+        assert_eq!(answer["class"], "not_run", "{answer}");
+        assert_eq!(answer["retryable"], true, "{answer}");
+    }
+    // A short-lived child writes a console line and exits before the loop
+    // can drain it, as a harness tool following posted instructions would.
+    let script = format!(
+        "import json, socket\nc = socket.socket(socket.AF_UNIX)\nc.connect({:?})\nc.sendall((json.dumps({{'op': 'console.input', 'text': 'dead-peer-line', 'user': 'alice', 'tty': '/dev/pts/7', 'wait_ms': 30000}}) + '\\n').encode())\n",
+        socket.display().to_string()
+    );
+    assert!(std::process::Command::new("python3")
+        .args(["-c", &script])
+        .status()
+        .unwrap()
+        .success());
+    {
+        let (lock, released) = &*hooks.release;
+        *lock.lock().unwrap() = true;
+        released.notify_all();
+    }
+    fixture.wait("the dead peer refused", || {
+        fixture.has_event("console.refused", |_| true)
+    });
+    // FIFO: the cancelled hold and line stood ahead of this status.
+    let status = fixture.request("status");
+    assert_eq!(status["held"], false, "no stale hold: {status}");
+    assert!(!queued_text(&fixture, "stale-owner-line"));
+    assert!(!queued_text(&fixture, "dead-peer-line"));
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_claimed_interrupt_on_a_silent_harness_is_unknown_not_retryable() {
+    // #3045: the interrupt reached the harness and its message queued, so
+    // the wait ending is an unknown, never "not interrupted".
+    let fixture = Fixture::new("silent-interrupt", "silentinterrupt");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    let answer = control::request(
+        &control::socket_path(&fixture.agent_directory),
+        &json!({"op": "interrupt", "text": "silent-redirect", "user": "alice",
+                "tty": "/dev/pts/7"}),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert_eq!(answer["class"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["retryable"], false, "{answer}");
+    assert!(fixture.has_event("interrupt.requested", |_| true));
+    assert!(
+        queued_text(&fixture, "silent-redirect"),
+        "the message applied"
+    );
+    fixture.stop(handle);
+}
+
+#[test]
+fn approvals_list_what_fits_and_name_the_rest() {
+    let pending = |n: usize| PendingApproval {
+        id: format!("a{n}"),
+        request_id: format!("r{n}"),
+        tool: "Bash".to_owned(),
+        summary: "s".repeat(200),
+        detail: "d".repeat(3000),
+        complete: false,
+        reason: "r".repeat(4000),
+        reason_type: "hook".to_owned(),
+        blocked_path: None,
+        input: json!({}),
+        tool_use_id: "t".to_owned(),
+        requirement: None,
+        choices: Vec::new(),
+        asked_at: Instant::now(),
+        deadline: Instant::now() + Duration::from_secs(600),
+        causation: None,
+    };
+    let twelve: Vec<_> = (0..12).map(pending).collect();
+    let answer = approvals_answer(&twelve);
+    assert_eq!(answer["pending"], 12);
+    assert_eq!(answer["omitted"], 0);
+    assert_eq!(answer["approvals"].as_array().unwrap().len(), 12);
+    let many: Vec<_> = (0..400).map(pending).collect();
+    let answer = approvals_answer(&many);
+    let rows = answer["approvals"].as_array().unwrap().len();
+    assert!(rows > 12 && rows < 400, "{rows} rows");
+    assert_eq!(answer["pending"], 400);
+    assert_eq!(answer["omitted"], 400 - rows);
+    assert_eq!(answer["approvals"][0]["id"], "a0", "the oldest first");
+    assert!(
+        serde_json::to_vec(&answer).unwrap().len() <= control::MAX_RESPONSE_BYTES,
+        "one response whole"
+    );
+    assert_eq!(approvals_answer(&[])["approvals"], json!([]));
+}
+
+#[test]
+fn a_damaged_stop_marker_refuses_the_start_by_name() {
+    let fixture = Fixture::new("marker-damage", "normal");
+    fs::create_dir(control::stop_marker_path(&fixture.agent_directory)).unwrap();
+    let config = fixture.config.clone();
+    let error = thread::spawn(move || run(config, Arc::new(AtomicBool::new(false)), &NoHooks))
+        .join()
+        .unwrap()
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("not a regular file"), "{error}");
+    assert!(!fixture.root.join("args.log").exists(), "no harness ran");
+    assert!(
+        control::stop_marker_path(&fixture.agent_directory).is_dir(),
+        "damage stands for a person"
+    );
 }

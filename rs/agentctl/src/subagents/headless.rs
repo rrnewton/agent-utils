@@ -255,6 +255,9 @@ fn wait_for_control_socket(
             Err(hcontrol::ClientError::NotRunning(detail)) => {
                 last = format!("no wrapper listens ({detail})");
             }
+            Err(hcontrol::ClientError::NotSent(detail)) => {
+                last = format!("the probe was not sent ({detail})");
+            }
             Err(hcontrol::ClientError::Unreachable(detail)) => {
                 last = format!("a wrapper accepted the connection but did not answer ({detail})");
             }
@@ -270,6 +273,17 @@ fn wait_for_control_socket(
         }
         std::thread::sleep(probe);
         probe = (probe * 2).min(Duration::from_millis(500));
+    }
+}
+
+/// One `ok: false` control answer as an error, by what it proves (#3045):
+/// a request not run, or taken up without answering, is never a refusal.
+fn control_error(agent_name: &str, subject: &str, answer: &Value) -> String {
+    let error = answer["error"].as_str().unwrap_or("no reason given");
+    if hcontrol::may_have_applied(answer) || answer["retryable"] == true {
+        format!("{agent_name}: {subject}: {error}")
+    } else {
+        format!("{agent_name}: the wrapper refused {subject}: {error}")
     }
 }
 
@@ -291,10 +305,12 @@ fn ask_stop(socket: &Path, attempt: Duration, deadline: Instant) -> StopAsk {
             Ok(answer)
                 if answer["ok"] == true
                     || !(answer["retryable"] == true
+                        || hcontrol::may_have_applied(&answer)
                         || answer["error"] == "the wrapper did not answer in time") =>
             {
                 // The error-string arm covers wrappers from older snapshots, whose
-                // unanswered reply carries no `retryable` field.
+                // unanswered reply carries no `retryable` field. A stop is
+                // idempotent, so an outcome-unknown one is asked again too.
                 return StopAsk::Answered(answer);
             }
             Ok(answer) => answer["error"]
@@ -304,6 +320,7 @@ fn ask_stop(socket: &Path, attempt: Duration, deadline: Instant) -> StopAsk {
             Err(hcontrol::ClientError::NotRunning(detail)) => {
                 return StopAsk::NotRunning(detail);
             }
+            Err(hcontrol::ClientError::NotSent(detail)) => detail,
             Err(hcontrol::ClientError::Unreachable(detail)) => detail,
         };
         if Instant::now() >= deadline {
@@ -974,7 +991,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// keep their supervisor untouched until a deliberate turnover (#1879).
     fn launch_wrapper(&self, agent_name: &str) -> Result<u32> {
         // An explicit (re)launch supersedes a recorded stop (#2695).
-        hcontrol::clear_stop_marker(&self.directory(agent_name)?);
+        hcontrol::clear_stop_marker(&self.directory(agent_name)?)
+            .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
         let unit_installed = systemd_user_dir()
             .map(|dir| {
                 dir.join(format!("agentctl-headless-{agent_name}.service"))
@@ -1513,10 +1531,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let answer = hcontrol::request(&socket, &json!({"op": op}), CONTROL_TIMEOUT)
             .map_err(|error| fail(format!("{agent_name}: {error}")))?;
         if answer["ok"] != true {
-            return Err(fail(format!(
-                "{agent_name}: the wrapper refused {op}: {}",
-                answer["error"].as_str().unwrap_or("no reason given")
-            )));
+            return Err(fail(control_error(agent_name, op, &answer)));
         }
         Ok(json!({"name": agent_name, "op": op, "answer": answer}))
     }
@@ -1625,10 +1640,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let answer = hcontrol::request(&socket, &body, CONTROL_TIMEOUT)
             .map_err(|error| fail(format!("{agent_name}: {error}")))?;
         if answer["ok"] != true {
-            return Err(fail(format!(
-                "{agent_name}: the wrapper refused relaunch: {}",
-                answer["error"].as_str().unwrap_or("no reason given")
-            )));
+            return Err(fail(control_error(agent_name, "relaunch", &answer)));
         }
         Ok(json!({"name": agent_name, "answer": answer}))
     }
@@ -1669,9 +1681,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         match (answer["ok"].as_bool(), answer["class"].as_str()) {
             (Some(true), _) => Ok(Some(answer)),
             (_, Some("not_pending")) => Ok(None),
-            _ => Err(fail(format!(
-                "{agent_name}: the wrapper refused the approval answer: {}",
-                answer["error"].as_str().unwrap_or("no reason given")
+            _ => Err(fail(control_error(
+                agent_name,
+                "the approval answer",
+                &answer,
             ))),
         }
     }
@@ -1679,7 +1692,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// The permission prompts a headless agent's wrapper holds for the owner.
     pub fn headless_approvals(&self, agent_name: &str) -> Result<Value> {
         let answer = self.headless_control(agent_name, "approvals")?;
-        Ok(json!({"name": agent_name, "approvals": answer["answer"]["approvals"]}))
+        let mut result = json!({"name": agent_name, "approvals": answer["answer"]["approvals"]});
+        // A backlog past one response lists its oldest rows (#3045); an
+        // older wrapper names neither count.
+        for field in ["pending", "omitted"] {
+            if !answer["answer"][field].is_null() {
+                result[field] = answer["answer"][field].clone();
+            }
+        }
+        Ok(result)
     }
 
     /// Answer a headless agent's permission prompt as the owner at a terminal (`#671
@@ -1731,10 +1752,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let answer = hcontrol::request(&socket, &body, CONTROL_TIMEOUT)
             .map_err(|error| fail(format!("{agent_name}: {error}")))?;
         if answer["ok"] != true {
-            return Err(fail(format!(
-                "{agent_name}: the wrapper refused the answer: {}",
-                answer["error"].as_str().unwrap_or("no reason given")
-            )));
+            return Err(fail(control_error(agent_name, "the answer", &answer)));
         }
         Ok(json!({"name": agent_name, "approval": answer["approval"]}))
     }
@@ -1755,10 +1773,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let socket = hcontrol::socket_path(&self.directory(agent_name).ok()?);
         match hcontrol::request(&socket, &json!({"op": "wake"}), timeout) {
             Ok(answer) if answer["ok"] == true => None,
-            Ok(answer) => Some(format!(
-                "the headless wrapper refused wake: {}",
-                answer["error"].as_str().unwrap_or("no reason given")
-            )),
+            Ok(answer) => Some(
+                if hcontrol::may_have_applied(&answer) || answer["retryable"] == true {
+                    format!(
+                        "wake: {}",
+                        answer["error"].as_str().unwrap_or("no reason given")
+                    )
+                } else {
+                    format!(
+                        "the headless wrapper refused wake: {}",
+                        answer["error"].as_str().unwrap_or("no reason given")
+                    )
+                },
+            ),
             Err(error) => Some(format!(
                 "{error}; the input stays queued until the wrapper starts"
             )),
@@ -2164,8 +2191,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut result = self.record_row_showing(record, show_argv)?;
         result["launch_env_keys"] = json!(self.launch_env_keys(record));
         let directory = self.directory(&record.name)?;
-        if hcontrol::stop_marker_present(&directory) {
-            result["stop_requested"] = json!(true);
+        match hcontrol::stop_marker_present(&directory) {
+            Ok(true) => result["stop_requested"] = json!(true),
+            Ok(false) => {}
+            // Damage or a sealed directory is named in the row, never read
+            // as no recorded stop (#3045).
+            Err(error) => result["stop_requested_error"] = json!(error.to_string()),
         }
         let socket = hcontrol::socket_path(&directory);
         let (agent_status, wrapper) = if record.lifecycle != "running" {

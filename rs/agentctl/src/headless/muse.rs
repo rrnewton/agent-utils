@@ -712,7 +712,7 @@ impl MuseHarness {
             detail: events::excerpt(&detail, claude::DETAIL_BYTES),
             complete: detail.len() <= claude::DETAIL_BYTES,
             input,
-            reason: text_of(params, "reviewerReason"),
+            reason: claude::denial_text(&text_of(params, "reviewerReason")),
             reason_type: if params["judgeEscalated"].as_bool() == Some(true) {
                 "classifier".to_owned()
             } else {
@@ -1881,6 +1881,30 @@ mod tests {
         let receipt = h.permission_receipt_line(pending).unwrap();
         let receipt: Value = serde_json::from_str(&receipt).unwrap();
         assert_eq!(receipt["result"], json!({}));
+    }
+
+    #[test]
+    fn a_reviewer_reason_is_bounded_and_masked_at_ingestion() {
+        // #3045: Claude's reason always was; Muse's travelled whole into
+        // the event log and every approvals answer.
+        let h = harness();
+        let request = json!({"id": 7, "method": "approval/request", "params": {
+            "approvalId": "ap-1", "toolName": "shell",
+            "rawArgs": "{}", "itemId": "t1",
+            "reviewerReason": format!("token=hunter2secret {}", "x".repeat(9000))}});
+        let [Signal::PermissionRequest(pending)] = &h.parse(&request)[..] else {
+            panic!("expected one permission request");
+        };
+        assert!(
+            pending.reason.len() <= claude::DENIAL_BYTES + 3,
+            "{}",
+            pending.reason.len()
+        );
+        assert!(
+            !pending.reason.contains("hunter2secret"),
+            "{}",
+            pending.reason
+        );
     }
 
     #[test]

@@ -4873,6 +4873,29 @@ wrapper refuses to start while a harness an earlier wrapper started still lives.
 SIGTERM or `agentctl stop` closes the harness's input, waits up to 60 s for it to
 finish, and exits 0; a wrapper that exits on an error ends its harness too.
 
+A control timeout is a verdict (#3045 headless-control-stale-requests). A
+request the wrapper's loop has not taken up when its wait ends is cancelled
+and answered `not_run`, retryable, so a stale hold, console line, approval
+or relaunch never applies behind exit handling; the frame carries the
+caller's wait, so a short status or wake probe gets that verdict inside its
+own deadline. A request taken up without an answer in time — an interrupt
+on a silent harness is the standing case — is `outcome_unknown`, not
+retryable, because it may have applied: the console keeps the line and
+names the duplicate risk instead of saying not queued or not interrupted,
+and a takeover whose hold did not land refuses, releasing a hold that may
+stand first. Thirty-two non-stop requests may wait at once; a stop is
+answered by its own connection, never behind them. One deadline bounds
+each line at both ends, worst legal console and relaunch frames travel
+whole within 2 MiB, and too-large, non-UTF-8, duplicate-key or trailing
+bytes are refused by name. Approval display fields are bounded at
+ingestion and a backlog lists the oldest rows that fit one answer, with
+`pending` and `omitted` naming the rest. An approval or console peer is
+the live process generation proved at connect, proved again when the
+request runs, so a tool that connects, writes and exits cannot answer. A
+recorded stop is proved the same way: only absence reads absent, a
+directory, link or pipe at its path is damage named by name, and a clear
+that did not clear errors instead of saying the stop was consumed.
+
 `send` on a headless agent returns once the model started the input or the
 delivery timeout (`--ready-timeout`) passed; `outcome` is `delivered`, `pending`
 (still queued; the wrapper delivers it later) or `possibly_submitted`. `drain`

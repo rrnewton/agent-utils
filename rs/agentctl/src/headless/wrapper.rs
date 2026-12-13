@@ -798,8 +798,9 @@ struct PendingApproval {
 
 /// How long the queued chat message that carried an accepted answer is looked for, to be taken
 /// as consumed instead of typed.
-/// Longest console input the wrapper queues (#670): the control socket
-/// reads 64 KiB lines, and JSON escaping needs the room.
+/// Longest console input the wrapper queues (#670). Its worst JSON escape,
+/// six bytes for one control character, is one of the legal frames
+/// [`control::MAX_REQUEST_BYTES`] is derived from (#3045).
 pub const CONSOLE_INPUT_MAX_BYTES: usize = 48 * 1024;
 
 /// An excerpt of refused console text that records its shape without
@@ -811,6 +812,42 @@ fn masked_excerpt(text: &str) -> String {
     } else {
         visible
     }
+}
+
+/// The `approvals` answer: the oldest rows that fit one control response
+/// whole, with `pending` and `omitted` naming the rest, so a backlog no
+/// answer could carry is a usable list and a count rather than a truncated
+/// line or a refusal with nothing to answer (#3045). Rows are bounded field
+/// by field at ingestion, so the first always fits.
+fn approvals_answer(approvals: &[PendingApproval]) -> Value {
+    let skeleton = json!({"ok": true, "approvals": [], "pending": approvals.len(),
+                          "omitted": approvals.len()});
+    let mut used = serde_json::to_vec(&skeleton).map_or(0, |bytes| bytes.len());
+    let mut rows = Vec::new();
+    for pending in approvals {
+        let row = json!({
+            "id": pending.id,
+            "tool": pending.tool,
+            "summary": pending.summary,
+            "detail": pending.detail,
+            "complete": pending.complete,
+            "reason": pending.reason,
+            "reason_type": pending.reason_type,
+            "blocked_path": pending.blocked_path,
+            "tool_use_id": pending.tool_use_id,
+            "waiting_s": pending.asked_at.elapsed().as_secs(),
+            "remaining_s": pending.deadline.saturating_duration_since(Instant::now()).as_secs(),
+        });
+        let cost = serde_json::to_vec(&row).map_or(usize::MAX, |bytes| bytes.len())
+            + usize::from(!rows.is_empty());
+        if used.saturating_add(cost) > control::MAX_RESPONSE_BYTES {
+            break;
+        }
+        used += cost;
+        rows.push(row);
+    }
+    json!({"ok": true, "pending": approvals.len(),
+           "omitted": approvals.len() - rows.len(), "approvals": rows})
 }
 
 const CONSUME_WINDOW: Duration = Duration::from_secs(600);
@@ -2382,6 +2419,13 @@ impl Wrapper {
     }
 
     fn control(&mut self, request: control::Request) -> Result<()> {
+        // Taken up here or not at all (#3045): a request whose wait ended
+        // behind exit handling or a harness-line backlog was answered not
+        // run, so a stale hold, console line, approval or relaunch must
+        // not apply now that the loop reached it.
+        if !request.claim() {
+            return Ok(());
+        }
         let op = request.body["op"].as_str().unwrap_or("").to_owned();
         let answer = match op.as_str() {
             "wake" => {
@@ -2405,24 +2449,9 @@ impl Wrapper {
                 "relaunch_pending": self.pending_relaunch.is_some(),
                 "writer_sweep": WRITER_SWEEP,
             }),
-            "approvals" => json!({
-                "ok": true,
-                "approvals": self.approvals.iter().map(|pending| json!({
-                    "id": pending.id,
-                    "tool": pending.tool,
-                    "summary": pending.summary,
-                    "detail": pending.detail,
-                    "complete": pending.complete,
-                    "reason": pending.reason,
-                    "reason_type": pending.reason_type,
-                    "blocked_path": pending.blocked_path,
-                    "tool_use_id": pending.tool_use_id,
-                    "waiting_s": pending.asked_at.elapsed().as_secs(),
-                    "remaining_s": pending.deadline.saturating_duration_since(Instant::now()).as_secs(),
-                })).collect::<Vec<_>>(),
-            }),
+            "approvals" => approvals_answer(&self.approvals),
             "approval" => self.approval_answer(&request.body, request.peer)?,
-            "console.input" => self.console_input(&request.body, request.peer, request.peer_uid)?,
+            "console.input" => self.console_input(&request.body, request.peer)?,
             "interrupt" => {
                 let input = self
                     .harness
@@ -2462,11 +2491,7 @@ impl Wrapper {
                                             "user": request.body["user"].as_str().unwrap_or_default(),
                                             "tty": request.body["tty"].as_str().unwrap_or_default(),
                                         });
-                                        let _ = self.console_input(
-                                            &body,
-                                            request.peer,
-                                            request.peer_uid,
-                                        )?;
+                                        let _ = self.console_input(&body, request.peer)?;
                                     }
                                     None => {
                                         self.interrupt_hold_until =
@@ -2529,7 +2554,9 @@ impl Wrapper {
                 self.rescan = true;
                 json!({"ok": true, "held": false})
             }
-            other => json!({"ok": false, "error": format!("unknown op {other:?}")}),
+            other => {
+                json!({"ok": false, "error": format!("unknown op {:?}", events::excerpt(other, 200))})
+            }
         };
         let _ = request.reply.try_send(answer);
         Ok(())
@@ -2544,7 +2571,7 @@ impl Wrapper {
     }
 
     /// Hold a permission prompt for the owner's answer and log it.
-    fn permission_request(&mut self, request: claude::PermissionRequest) -> Result<()> {
+    fn permission_request(&mut self, mut request: claude::PermissionRequest) -> Result<()> {
         // A re-presented prompt (a session resume re-issues it) updates
         // the held one; it never holds twice for the same prompt.
         if let Some(pending) = self
@@ -2560,6 +2587,17 @@ impl Wrapper {
             }
             return Ok(());
         }
+        // Display fields bounded at ingestion, whichever harness asked
+        // (#3045): summary, detail and reason arrive bounded, and a tool,
+        // path or identifier past these is not one the owner can judge by.
+        // What the answer must echo — the request ID, input, requirement
+        // and choices — is never cut.
+        request.tool = events::excerpt(&request.tool, 200);
+        request.reason_type = events::excerpt(&request.reason_type, 64);
+        request.tool_use_id = events::excerpt(&request.tool_use_id, 200);
+        request.blocked_path = request
+            .blocked_path
+            .map(|path| events::excerpt(&path, 1024));
         let causation = self.turn_causation.clone();
         if !self
             .config
@@ -2713,12 +2751,7 @@ impl Wrapper {
     /// also run as the wrapper's own user. The text is queued byte for
     /// byte with its origin; a refused request is logged with a masked
     /// excerpt, since it records a laundering attempt.
-    fn console_input(
-        &mut self,
-        body: &Value,
-        peer: Option<u32>,
-        peer_uid: Option<u32>,
-    ) -> Result<Value> {
+    fn console_input(&mut self, body: &Value, peer: Option<approval::Peer>) -> Result<Value> {
         let text = body["text"].as_str().unwrap_or_default().to_owned();
         let user = body["user"].as_str().unwrap_or_default().to_owned();
         let tty = body["tty"].as_str().unwrap_or_default().to_owned();
@@ -2738,7 +2771,7 @@ impl Wrapper {
             wrapper.emit(
                 "console.refused",
                 None,
-                json!({"peer_pid": peer, "message": error, "excerpt": masked_excerpt(&text)}),
+                json!({"peer_pid": peer.map(|peer| peer.pid), "message": error, "excerpt": masked_excerpt(&text)}),
             )?;
             Ok(json!({"ok": false, "class": "refused", "error": error}))
         };
@@ -2752,7 +2785,7 @@ impl Wrapper {
         }
         // SAFETY: getuid cannot fail.
         let own_uid = unsafe { libc::getuid() };
-        if peer_uid != Some(own_uid) {
+        if peer.map(|peer| peer.uid) != Some(own_uid) {
             return refuse(
                 self,
                 format!("console input must come from the wrapper's own user (uid {own_uid})"),
@@ -2760,7 +2793,7 @@ impl Wrapper {
         }
         let origin = json!({
             "kind": "console", "user": user, "uid": own_uid, "tty": tty,
-            "peer_pid": peer, "session": self.config.session,
+            "peer_pid": peer.map(|peer| peer.pid), "session": self.config.session,
         });
         let from = format!("console:{user}");
         let enqueued = queue::enqueue_into(
@@ -2809,7 +2842,7 @@ impl Wrapper {
         }
     }
 
-    fn approval_answer(&mut self, body: &Value, peer: Option<u32>) -> Result<Value> {
+    fn approval_answer(&mut self, body: &Value, peer: Option<approval::Peer>) -> Result<Value> {
         let by = body["by"].as_str().unwrap_or_default().to_owned();
         let id = body["id"]
             .as_str()
@@ -2820,7 +2853,7 @@ impl Wrapper {
             wrapper.emit(
                 "approval.refused",
                 None,
-                json!({"id": id, "decision": decision_text, "by": by, "peer_pid": peer,
+                json!({"id": id, "decision": decision_text, "by": by, "peer_pid": peer.map(|peer| peer.pid),
                        "class": class, "message": error}),
             )?;
             Ok(json!({"ok": false, "class": class, "error": error,
@@ -3169,7 +3202,7 @@ impl Wrapper {
         }
         // A stop answered while this exit was being handled must win over the
         // restart-limit give-up below (#2695): it was already told "stopping".
-        self.observe_recorded_stop();
+        self.observe_recorded_stop()?;
         if let Some(cause) = self.stopping.clone() {
             self.emit(
                 "lifecycle.harness_exited",
@@ -3297,22 +3330,31 @@ impl Wrapper {
     /// Fold any stop recorded outside the loop into `stopping`: a control stop answered
     /// by its connection thread (#2695), or a marker a client recorded when it found no
     /// socket (possibly racing this wrapper's own start). The marker write here covers
-    /// a failed best-effort write on the answering thread.
-    fn observe_recorded_stop(&mut self) {
-        if self.stopping.is_none()
-            && (self.stop_requested.load(Ordering::SeqCst)
-                || control::stop_marker_present(&self.config.agent_directory))
-        {
+    /// a failed best-effort write on the answering thread. A flag already
+    /// set needs no marker read; without one, a marker that cannot be
+    /// proved absent or whole errors rather than reading no stop (#3045).
+    fn observe_recorded_stop(&mut self) -> Result<()> {
+        if self.stopping.is_some() {
+            return Ok(());
+        }
+        let recorded = if self.stop_requested.load(Ordering::SeqCst) {
+            true
+        } else {
+            control::stop_marker_present(&self.config.agent_directory)
+                .map_err(|error| io_fail("read the recorded stop", error))?
+        };
+        if recorded {
             self.stopping = Some("stop-request".to_owned());
             let _ = control::write_stop_marker(&self.config.agent_directory, "stop-request");
         }
+        Ok(())
     }
 
-    fn begin_stop_if_requested(&mut self, terminate: &AtomicBool) {
+    fn begin_stop_if_requested(&mut self, terminate: &AtomicBool) -> Result<()> {
         if terminate.load(Ordering::SeqCst) && self.stopping.is_none() {
             self.stopping = Some("signal".to_owned());
         }
-        self.observe_recorded_stop();
+        self.observe_recorded_stop()?;
         if self.stopping.is_some() && self.stop_deadline.is_none() {
             self.stop_deadline = Some(Instant::now() + self.config.stop_timeout);
             if let Some(harness) = self.harness.as_mut() {
@@ -3320,6 +3362,7 @@ impl Wrapper {
                 drop(harness.input.take());
             }
         }
+        Ok(())
     }
 
     fn enforce_stop_deadline(&mut self) {
@@ -3766,7 +3809,9 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
     // wrapper that died before stopping) is honored here, before any harness launches.
     // Honoring consumes the marker: the stop has been effected, and a further start is
     // a fresh decision that runs normally. Exit 0: this is a clean, requested stop.
-    if control::stop_marker_present(&config.agent_directory) {
+    if control::stop_marker_present(&config.agent_directory)
+        .map_err(|error| io_fail("read the recorded stop", error))?
+    {
         writer
             .append(
                 "lifecycle.stopped",
@@ -3774,7 +3819,11 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
                 json!({"cause": "stop-request", "honored_stop_marker": true}),
             )
             .map_err(|error| io_fail("write event log", error))?;
-        control::clear_stop_marker(&config.agent_directory);
+        // Consumed only when the clear landed (#3045): a read-only
+        // directory or damage errors by name, never "now consumed" at
+        // every start while the marker stands.
+        control::clear_stop_marker(&config.agent_directory)
+            .map_err(|error| io_fail("consume the recorded stop", error))?;
         eprintln!(
             "agentctl run-headless: a stop was recorded for {}; not starting the harness (the recorded stop is now consumed; a further start runs normally)",
             config.agent
@@ -3863,13 +3912,13 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
     }
     // A stop recorded after the startup check (a client that raced the socket bind)
     // must not be followed by a spawn (#2695): the loop's first tick ends the run.
-    wrapper.observe_recorded_stop();
+    wrapper.observe_recorded_stop()?;
     if wrapper.stopping.is_none() {
         wrapper.spawn_harness(hooks)?;
         wrapper.set_status("idle")?;
     }
     let exit = loop {
-        wrapper.begin_stop_if_requested(&terminate);
+        wrapper.begin_stop_if_requested(&terminate)?;
         match receiver.recv_timeout(Duration::from_millis(250)) {
             Ok(Message::Line(instance, line)) => {
                 if wrapper
@@ -3919,7 +3968,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         wrapper.enforce_stop_deadline();
         // A stop answered during this tick's receive must be seen before the exit and
         // restart decisions below, not one tick later (#2695).
-        wrapper.observe_recorded_stop();
+        wrapper.observe_recorded_stop()?;
         if wrapper.harness.is_none() && wrapper.stopping.is_some() {
             wrapper.set_status("stopped")?;
             let cause = wrapper.stopping.clone();
@@ -3933,7 +3982,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
             wrapper.restart_at = None;
             wrapper.recover(false)?;
             // And not during recovery either: no spawn follows a recorded stop.
-            wrapper.observe_recorded_stop();
+            wrapper.observe_recorded_stop()?;
             if wrapper.stopping.is_some() {
                 continue;
             }
@@ -3957,12 +4006,15 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
     // a supervisor starting this wrapper again (a unit start after turnover/handback)
     // must run, not honor a stale record. Cleared before the socket goes, so a stop
     // arriving during shutdown records a fresh marker instead of racing this clear.
-    if exit == 0 && wrapper.stopping.as_deref() == Some("stop-request") {
-        control::clear_stop_marker(&wrapper.config.agent_directory);
-    }
+    let cleared = if exit == 0 && wrapper.stopping.as_deref() == Some("stop-request") {
+        control::clear_stop_marker(&wrapper.config.agent_directory)
+    } else {
+        Ok(())
+    };
     let _ = std::fs::remove_file(control::socket_path(&wrapper.config.agent_directory));
     drop(wrapper);
     drop(lock);
+    cleared.map_err(|error| io_fail("clear the completed stop", error))?;
     Ok(exit)
 }
 

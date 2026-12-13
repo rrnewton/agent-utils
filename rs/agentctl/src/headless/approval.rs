@@ -29,8 +29,11 @@
 //!    hooks may, before the wrapper is asked, as they would in an interactive session).
 //!
 //! A hook's outright refusal never prompts, so it stays a refusal. The wrapper refuses an answer
-//! from the agent's own processes ([`peer_refusal`]): one whose control-socket peer descends
-//! from the harness, shares the harness's control group (a process that left the harness's
+//! from the agent's own processes ([`peer_refusal`]): one whose control-socket peer is no
+//! longer the live generation proved at connect (#3045
+//! headless-control-stale-requests: a tool that connects, writes and exits before the loop
+//! drains has no ancestry left to judge, and a reused process ID is a different process),
+//! descends from the harness, shares the harness's control group (a process that left the harness's
 //! process tree with `setsid` stays in its systemd unit), or runs, itself or through an
 //! ancestor, with `AGENTCTL_AGENT` naming the agent. This stops the agent approving its own
 //! request by accident or by following posted instructions; it is not a boundary against a
@@ -233,6 +236,47 @@ pub fn peer_credentials(stream: &UnixStream) -> Option<(u32, u32)> {
     (result == 0 && credentials.pid > 0).then(|| (credentials.pid.unsigned_abs(), credentials.uid))
 }
 
+/// The proved generation of a control-socket peer: the kernel's process
+/// and user IDs, and the start ticks that process had at connect, so the
+/// same live process — not an exited one, and not its ID reused — can be
+/// proved again when the request runs (#3045).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Peer {
+    /// The process ID the kernel reported.
+    pub pid: u32,
+    /// Its start time after boot, in clock ticks, at connect.
+    pub starttime_ticks: u64,
+    /// The user ID the kernel reported.
+    pub uid: u32,
+}
+
+/// The live generation of `pid` under `uid`, or `None` when it is gone, a
+/// zombie, or cannot be read as a process at all.
+fn live_peer(pid: u32, uid: u32) -> Option<Peer> {
+    let stat = agent_queue::identity::read_process_stat(u64::from(pid))
+        .ok()
+        .flatten()?;
+    (!matches!(stat.state, b'Z' | b'X' | b'x') && stat.starttime_ticks > 0).then_some(Peer {
+        pid,
+        starttime_ticks: stat.starttime_ticks,
+        uid,
+    })
+}
+
+/// The proved peer of a connected Unix socket, at connect: `SO_PEERCRED`
+/// and that process's live generation together, or `None` when either
+/// cannot be proved.
+#[must_use]
+pub fn peer_of(stream: &UnixStream) -> Option<Peer> {
+    let (pid, uid) = peer_credentials(stream)?;
+    live_peer(pid, uid)
+}
+
+/// Whether `peer` is still the same live generation proved at connect.
+fn still_that_process(peer: Peer) -> bool {
+    live_peer(peer.pid, peer.uid).is_some_and(|now| now.starttime_ticks == peer.starttime_ticks)
+}
+
 /// The parent of process `pid`, from `/proc/PID/stat`.
 fn parent_of(pid: u32) -> Option<u32> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
@@ -293,12 +337,14 @@ pub fn cgroup_of(pid: u32) -> Option<String> {
 }
 
 /// Why an answer from control-socket peer `peer` must be refused, if it must: the peer is
-/// unknown, descends from the harness `harness`, shares its control group (with `cgroups`), or
-/// it or an ancestor runs as the agent (a child that cleared its own environment is still
-/// caught by its parent's).
+/// unknown, is no longer the live generation proved at connect — proved on both sides of
+/// the other checks, so a process that exits or is reused while they read `/proc` is
+/// refused rather than judged by what is left — descends from the harness `harness`,
+/// shares its control group (with `cgroups`), or it or an ancestor runs as the agent (a
+/// child that cleared its own environment is still caught by its parent's).
 #[must_use]
 pub fn peer_refusal(
-    peer: Option<u32>,
+    peer: Option<Peer>,
     harness: Option<u32>,
     agent: &str,
     cgroups: bool,
@@ -306,27 +352,37 @@ pub fn peer_refusal(
     let Some(peer) = peer else {
         return Some("the wrapper could not identify the process that sent the answer".to_owned());
     };
-    if harness.is_some_and(|harness| descends_from(peer, harness)) {
+    let gone = || {
+        format!(
+            "process {} that sent the answer is gone, or its ID was reused; only the live process proved at connect can answer",
+            peer.pid
+        )
+    };
+    if !still_that_process(peer) {
+        return Some(gone());
+    }
+    let pid = peer.pid;
+    if harness.is_some_and(|harness| descends_from(pid, harness)) {
         return Some(format!(
-            "process {peer} runs inside the agent's own harness; an agent cannot answer its own approval prompt"
+            "process {pid} runs inside the agent's own harness; an agent cannot answer its own approval prompt"
         ));
     }
     if let (true, Some(harness)) = (cgroups, harness) {
-        if let (Some(theirs), Some(ours)) = (cgroup_of(peer), cgroup_of(harness)) {
+        if let (Some(theirs), Some(ours)) = (cgroup_of(pid), cgroup_of(harness)) {
             if theirs == ours {
                 return Some(format!(
-                    "process {peer} runs in the agent's own control group ({}); an agent cannot answer its own approval prompt (run the chat bridge and the wrapper as separate units)",
+                    "process {pid} runs in the agent's own control group ({}); an agent cannot answer its own approval prompt (run the chat bridge and the wrapper as separate units)",
                     ours.lines().last().unwrap_or("").trim()
                 ));
             }
         }
     }
-    if let Some(process) = agent_in_ancestry(peer, agent) {
+    if let Some(process) = agent_in_ancestry(pid, agent) {
         return Some(format!(
-            "process {peer} runs as agent {agent} (AGENTCTL_AGENT in process {process}); an agent cannot answer its own approval prompt"
+            "process {pid} runs as agent {agent} (AGENTCTL_AGENT in process {process}); an agent cannot answer its own approval prompt"
         ));
     }
-    None
+    (!still_that_process(peer)).then(gone)
 }
 
 fn text_of<'a>(data: &'a Value, key: &str) -> &'a str {
@@ -530,12 +586,21 @@ mod tests {
         assert!(descends_from(own, own));
         assert!(descends_from(own, parent));
         assert!(!descends_from(parent, own));
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let peer = |pid| live_peer(pid, uid).expect("a live process");
         assert!(peer_refusal(None, None, "a", false).is_some());
-        assert!(peer_refusal(Some(own), Some(parent), "a", false).is_some());
-        assert!(peer_refusal(Some(parent), Some(own), "no-such-agent-name", false).is_none());
+        assert!(peer_refusal(Some(peer(own)), Some(parent), "a", false).is_some());
+        assert!(peer_refusal(Some(peer(parent)), Some(own), "no-such-agent-name", false).is_none());
+        // The same ID under other start ticks is a reused ID, not the peer.
+        let mut reused = peer(parent);
+        reused.starttime_ticks += 1;
+        let refusal =
+            peer_refusal(Some(reused), Some(own), "no-such-agent-name", false).expect("reused");
+        assert!(refusal.contains("ID was reused"), "{refusal}");
         // A process outside the harness's tree but in its control group is refused too.
         assert_eq!(
-            peer_refusal(Some(parent), Some(own), "no-such-agent-name", true).is_some(),
+            peer_refusal(Some(peer(parent)), Some(own), "no-such-agent-name", true).is_some(),
             cgroup_of(parent).is_some() && cgroup_of(parent) == cgroup_of(own)
         );
         let child = std::process::Command::new("sleep")
@@ -551,13 +616,19 @@ mod tests {
         }
         assert!(runs_as_agent(pid, "agent-under-test"));
         assert!(!runs_as_agent(pid, "agent"));
-        assert!(peer_refusal(Some(pid), None, "agent-under-test", false).is_some());
+        assert!(peer_refusal(Some(peer(pid)), None, "agent-under-test", false).is_some());
+        let exited = peer(pid);
         // A child of such a process is caught by its parent's environment.
         assert_eq!(agent_in_ancestry(pid, "agent-under-test"), Some(pid));
         assert_eq!(agent_in_ancestry(own, "agent-under-test"), None);
         let mut child = child;
         let _ = child.kill();
         let _ = child.wait();
+        // #3045: the generation proved at connect is gone, so its request
+        // is refused however clean an exited process's ancestry reads.
+        let refusal = peer_refusal(Some(exited), None, "agent-under-test", false)
+            .expect("a dead peer is refused");
+        assert!(refusal.contains("is gone"), "{refusal}");
     }
 
     #[test]

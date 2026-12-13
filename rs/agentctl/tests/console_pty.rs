@@ -804,7 +804,10 @@ fn console_delivers_typed_lines_as_plain_turns() {
 
     // An approval-shaped line is answered, never delivered.
     console.type_line(b"approve a99\r");
-    console.wait_for("approval refusal", "approval not recorded");
+    console.wait_for(
+        "approval refusal",
+        "approval: worker: the wrapper refused the answer",
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         fixture.texts().len(),

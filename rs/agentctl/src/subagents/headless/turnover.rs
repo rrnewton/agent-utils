@@ -2044,7 +2044,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // unit-started wrapper would honor it and exit at once (#2695). (A wrapper
         // that completed the turnover's own stop already cleared it; this covers a
         // stop it accepted and died holding, and older wrappers.)
-        hcontrol::clear_stop_marker(&self.directory(agent_name)?);
+        hcontrol::clear_stop_marker(&self.directory(agent_name)?)
+            .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
         let mut unit_error = None;
         if let Some(unit) = unit {
             let mut command = std::process::Command::new(crate::restore::systemctl_program());

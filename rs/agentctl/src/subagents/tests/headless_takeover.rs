@@ -522,13 +522,13 @@ fn a_stop_with_no_wrapper_running_is_recorded_and_definite() {
     let fixture = Fixture::new();
     let manager = headless_agent(&fixture);
     let directory = manager.directory("lead").unwrap();
-    assert!(!crate::headless::control::stop_marker_present(&directory));
+    assert!(!crate::headless::control::stop_marker_present(&directory).unwrap());
     let answer = manager.headless_control("lead", "stop").unwrap();
     assert_eq!(answer["answer"]["ok"], true, "{answer}");
     assert_eq!(answer["answer"]["stopping"], true, "{answer}");
     assert_eq!(answer["answer"]["recorded"], true, "{answer}");
     assert!(
-        crate::headless::control::stop_marker_present(&directory),
+        crate::headless::control::stop_marker_present(&directory).unwrap(),
         "the stop is durable for the next wrapper start"
     );
     let status = manager.status("lead").unwrap();

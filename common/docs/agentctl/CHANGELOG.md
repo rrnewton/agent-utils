@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.2] - 2026-12-13
+
+### Fixed
+
+- A headless control timeout is a verdict, never a stale request (#3045
+  headless-control-stale-requests). A request the run loop has not taken
+  up when its wait ends is cancelled `not_run` and retryable, inside the
+  caller's own wait where the frame names a shorter one, so a hold,
+  console line, approval or relaunch starved by exit handling never
+  applies later; a claimed request that does not answer — an interrupt
+  on a silent harness — is `outcome_unknown`, not retryable, and the
+  console, takeover and CLI say only what was proved, a takeover
+  refusing an unheld wrapper and releasing a hold that may stand.
+  Thirty-two non-stop requests may wait at once and a stop bypasses the
+  cap. One deadline reader serves both ends within separate 2 MiB
+  request and response caps derived from the worst legal console and
+  relaunch frames, the client refusing oversize before connecting and
+  too-large, non-UTF-8, duplicate-key, incomplete and trailing bytes
+  named rather than truncated; approval fields are bounded at ingestion
+  and a backlog lists the oldest rows that fit, naming the rest omitted.
+  An approval or console peer is the live generation proved at connect
+  and again at execution, so a dead or reused process cannot answer.
+  The recorded stop is a proved regular file or named damage, its write
+  a private exclusive temp synced with its directory, and a clear that
+  did not clear errors at consume, completion and explicit starts.
+
 ## [0.4.1] - 2026-12-13
 
 ### Fixed

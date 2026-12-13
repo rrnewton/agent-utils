@@ -4911,7 +4911,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Reviving an archived record is an explicit start: a stop recorded before the
         // retire that archived it must not make the revived wrapper exit at once (#2695).
         if record.is_headless() {
-            crate::headless::control::clear_stop_marker(&destination);
+            crate::headless::control::clear_stop_marker(&destination)
+                .map_err(|error| fail(format!("{agent_name}: clear the recorded stop: {error}")))?;
         }
         self.revive(agent_name, dry_run, expected_token, startup_timeout)
     }
