@@ -24,3 +24,5 @@ Find why the liveness check misses them (process tree walk depth, a reparented o
 # Notes
 
 Reported by a consumer's lead; filed by the coordinator.
+
+[spacecraft-preview] Audit: scoped_live misses live in-tree work under unrecognised parents, is over-broad for ancestors/siblings in exact cgroup/session, and lacks cgroup-subtree/process-group evidence. Owner-sized design; not closed.
