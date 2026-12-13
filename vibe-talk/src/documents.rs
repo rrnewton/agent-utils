@@ -159,6 +159,10 @@ fn valid_name(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
 }
 
+pub(crate) fn valid_repository_part(part: &str) -> bool {
+    valid_name(part) && !dot_segment(part)
+}
+
 fn dot_segment(segment: &str) -> bool {
     let mut rest = segment;
     while !rest.is_empty() {
@@ -1999,8 +2003,10 @@ fn rate_limited(headers: &reqwest::header::HeaderMap) -> bool {
 
 /// The GitHub fetcher: raw content over HTTPS, with an optional token.
 pub struct GithubFetcher {
-    client: reqwest::Client,
+    client: Result<reqwest::Client, reqwest::Error>,
     token: TokenSource,
+    owner_tokens: std::collections::BTreeMap<String, TokenSource>,
+    allowed_repositories: Option<std::collections::BTreeSet<String>>,
     raw_base: String,
     api_base: String,
     /// The proxy this fetcher was configured with (`[documents] https_proxy`
@@ -2028,8 +2034,39 @@ impl GithubFetcher {
     /// proxy honours the environment's `NO_PROXY` exclusions (`#2634`).
     #[must_use]
     pub fn new(token: TokenSource, raw_base: Option<String>, https_proxy: Option<String>) -> Self {
+        Self::build(token, Default::default(), None, raw_base, https_proxy)
+    }
+
+    pub(crate) fn from_config(config: &crate::config::DocumentsConfig) -> Self {
+        let owner_tokens = config.github_token_files.iter().map(|(owner, path)| {
+            let token = token_from_file(path);
+            if !token.has_credential() {
+                tracing::warn!(%owner, "configured GitHub owner token file is missing, unreadable, or empty");
+            }
+            (owner.clone(), token)
+        }).collect();
+        Self::build(
+            token_source_from_config(config),
+            owner_tokens,
+            config.github_allowed_repositories.clone(),
+            config.github_raw_base.clone(),
+            config.https_proxy.clone(),
+        )
+    }
+
+    fn build(
+        token: TokenSource,
+        owner_tokens: std::collections::BTreeMap<String, TokenSource>,
+        allowed_repositories: Option<std::collections::BTreeSet<String>>,
+        raw_base: Option<String>,
+        https_proxy: Option<String>,
+    ) -> Self {
         let proxy = https_proxy.filter(|p| !p.trim().is_empty());
         let mut builder = crate::egress::client_builder().connect_timeout(GITHUB_CONNECT_TIMEOUT);
+        if allowed_repositories.is_some() || !owner_tokens.is_empty() {
+            // A redirect must not carry a scoped credential to a different repository.
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
         if let Some(address) = proxy.as_deref() {
             let no_proxy = reqwest::NoProxy::from_env();
             if let Ok(http) = reqwest::Proxy::http(address) {
@@ -2040,8 +2077,10 @@ impl GithubFetcher {
             }
         }
         Self {
-            client: builder.build().unwrap_or_else(|_| reqwest::Client::new()),
+            client: builder.build(),
             token,
+            owner_tokens,
+            allowed_repositories,
             proxy,
             raw_base: raw_base
                 .unwrap_or_else(|| "https://raw.githubusercontent.com".to_owned())
@@ -2059,6 +2098,36 @@ impl GithubFetcher {
         self
     }
 
+    fn repository_token(&self, owner: &str, repo: &str) -> Result<&TokenSource, FetchError> {
+        if !valid_repository_part(owner) || !valid_repository_part(repo) {
+            return Err(FetchError::Failed(
+                "invalid GitHub repository name".to_owned(),
+            ));
+        }
+        let owner_key = owner.to_ascii_lowercase();
+        if let Some(allowed) = &self.allowed_repositories {
+            let repository = format!("{owner_key}/{}", repo.to_ascii_lowercase());
+            if !allowed.contains(&repository) {
+                return Err(FetchError::Failed(format!(
+                    "GitHub repository {owner}/{repo} is outside the configured allowlist"
+                )));
+            }
+        }
+        Ok(self.owner_tokens.get(&owner_key).unwrap_or(&self.token))
+    }
+
+    fn entry_token(&self, entry: &Entry) -> Result<&TokenSource, FetchError> {
+        match (
+            entry.locator.owner.as_deref(),
+            entry.locator.repo.as_deref(),
+        ) {
+            (Some(owner), Some(repo)) => self.repository_token(owner, repo),
+            _ => Err(FetchError::Failed(
+                "not a GitHub repository document".to_owned(),
+            )),
+        }
+    }
+
     /// Every blob path in `owner/repo` at `r#ref`, cached per repo/ref.
     async fn tree_paths(
         &self,
@@ -2066,6 +2135,7 @@ impl GithubFetcher {
         repo: &str,
         r#ref: &str,
     ) -> Result<Vec<String>, FetchError> {
+        let token = self.repository_token(owner, repo)?;
         let key = format!("{owner}/{repo}@{ref}");
         if let Some((at, paths)) = self
             .trees
@@ -2078,17 +2148,19 @@ impl GithubFetcher {
                 return Ok(paths);
             }
         }
-        let url = format!(
-            "{}/repos/{owner}/{repo}/git/trees/{ref}?recursive=1",
-            self.api_base
-        );
-        let mut response = self.send_get(&url).await?;
+        let mut url = url::Url::parse(&format!("{}/repos/{owner}/{repo}/git/trees", self.api_base))
+            .map_err(|_| FetchError::Failed("invalid GitHub API base".to_owned()))?;
+        url.path_segments_mut()
+            .map_err(|_| FetchError::Failed("invalid GitHub API base".to_owned()))?
+            .push(r#ref);
+        url.query_pairs_mut().append_pair("recursive", "1");
+        let mut response = self.send_get(url.as_str(), token, false).await?;
         if !response.status().is_success() {
             return Err(github_status_failure(
                 &format!("{owner}/{repo}"),
                 response.status(),
                 response.headers(),
-                self.token.has_credential(),
+                token.has_credential(),
             ));
         }
         let mut bytes: Vec<u8> = Vec::new();
@@ -2158,18 +2230,44 @@ impl GithubFetcher {
     }
 
     fn url(&self, entry: &Entry) -> Result<String, FetchError> {
-        let (owner, repo, r#ref) = (
+        let (Some(owner), Some(repo), Some(reference)) = (
             entry.locator.owner.as_deref(),
             entry.locator.repo.as_deref(),
             entry.locator.ref_name.as_deref(),
-        );
-        match (owner, repo, r#ref) {
-            (Some(o), Some(r), Some(f)) => Ok(format!(
-                "{}/{}/{}/{}/{}",
-                self.raw_base, o, r, f, entry.locator.path
-            )),
-            _ => Err(FetchError::Failed("not a GitHub document".to_owned())),
+        ) else {
+            return Err(FetchError::Failed("not a GitHub document".to_owned()));
+        };
+        if !self.uses_contents_api() {
+            return Ok(format!(
+                "{}/{owner}/{repo}/{reference}/{}",
+                self.raw_base, entry.locator.path
+            ));
         }
+        let file = &entry.locator.path;
+        let lower = file.to_ascii_lowercase();
+        if file
+            .split('/')
+            .any(|part| part.is_empty() || dot_segment(part))
+            || file.contains(['?', '#', '\\'])
+            || ["%2f", "%5c", "%25"]
+                .iter()
+                .any(|escape| lower.contains(escape))
+        {
+            return Err(FetchError::Failed(
+                "invalid scoped GitHub document path".to_owned(),
+            ));
+        }
+        let mut url = url::Url::parse(&format!(
+            "{}/repos/{owner}/{repo}/contents/{file}",
+            self.api_base
+        ))
+        .map_err(|_| FetchError::Failed("invalid GitHub document URL".to_owned()))?;
+        url.query_pairs_mut().append_pair("ref", reference);
+        Ok(url.into())
+    }
+
+    fn uses_contents_api(&self) -> bool {
+        self.allowed_repositories.is_some() || !self.owner_tokens.is_empty()
     }
 
     /// Why `url` could not be reached, naming the route that failed
@@ -2197,11 +2295,23 @@ impl GithubFetcher {
     }
 
     /// One GET, with a fresh command token retried once after a 401/403.
-    async fn send_get(&self, url: &str) -> Result<reqwest::Response, FetchError> {
+    async fn send_get(
+        &self,
+        url: &str,
+        source: &TokenSource,
+        raw_contents: bool,
+    ) -> Result<reqwest::Response, FetchError> {
+        let client = self
+            .client
+            .as_ref()
+            .map_err(|_| FetchError::Failed("could not configure GitHub read client".to_owned()))?;
         for attempt in 0..2 {
-            let token = self.token.token().await?;
-            let mut request = self.client.get(url).header("user-agent", "vibe-talk");
-            if let Some(token) = &token {
+            let mut request = client.get(url).header("user-agent", "vibe-talk");
+            if raw_contents {
+                request =
+                    request.header(reqwest::header::ACCEPT, "application/vnd.github.raw+json");
+            }
+            if let Some(token) = source.token().await? {
                 request = request.bearer_auth(token);
             }
             let response = request
@@ -2209,8 +2319,8 @@ impl GithubFetcher {
                 .await
                 .map_err(|e| self.reach_failure(url, e))?;
             let refused = matches!(response.status().as_u16(), 401 | 403);
-            if refused && attempt == 0 && self.token.is_command() {
-                self.token.invalidate();
+            if refused && attempt == 0 && source.is_command() {
+                source.invalidate();
                 continue;
             }
             return Ok(response);
@@ -2254,8 +2364,9 @@ impl GithubFetcher {
     }
 
     async fn get(&self, entry: &Entry) -> Result<FetchedRaw, FetchError> {
+        let token = self.entry_token(entry)?;
         let url = self.url(entry)?;
-        let response = self.send_get(&url).await?;
+        let response = self.send_get(&url, token, self.uses_contents_api()).await?;
         if response.status().as_u16() == 404 {
             // A commit names no tree to walk, so its 404 keeps GitHub's
             // meaning (private or missing) instead of a moved guess.
@@ -2264,7 +2375,7 @@ impl GithubFetcher {
                     &Self::repo_subject(entry),
                     response.status(),
                     response.headers(),
-                    self.token.has_credential(),
+                    token.has_credential(),
                 ));
             }
             // A moved document on a branch: find its file name in the tree and
@@ -2280,7 +2391,9 @@ impl GithubFetcher {
             let mut moved_entry = entry.clone();
             moved_entry.locator.path = new_path.clone();
             let moved_url = self.url(&moved_entry)?;
-            let moved_response = self.send_get(&moved_url).await?;
+            let moved_response = self
+                .send_get(&moved_url, token, self.uses_contents_api())
+                .await?;
             if !moved_response.status().is_success() {
                 return Err(FetchError::Failed(format!(
                     "not found at {} (moved or deleted)",
@@ -2299,7 +2412,7 @@ impl GithubFetcher {
                 &Self::repo_subject(entry),
                 response.status(),
                 response.headers(),
-                self.token.has_credential(),
+                token.has_credential(),
             ));
         }
         let (content, etag) = self.read_body(response).await?;
@@ -2323,8 +2436,12 @@ impl GithubFetcher {
         repo: &str,
         number: &str,
     ) -> Result<IssueTitle, FetchError> {
+        let token = self.repository_token(owner, repo)?;
+        if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(FetchError::Failed("invalid GitHub issue number".to_owned()));
+        }
         let url = format!("{}/repos/{owner}/{repo}/issues/{number}", self.api_base);
-        let response = self.send_get(&url).await?;
+        let response = self.send_get(&url, token, false).await?;
         let status = response.status().as_u16();
         if status == 404 {
             // Also what a thread the token may not see answers; the two are one answer to us.
@@ -2356,8 +2473,13 @@ impl GithubFetcher {
     /// Fetch one gist through the API (`#1176 doc-kind-buckets`): its files in
     /// name order, joined; a truncated file is read from its raw address.
     async fn get_gist(&self, entry: &Entry) -> Result<FetchedRaw, FetchError> {
+        if self.allowed_repositories.is_some() {
+            return Err(FetchError::Failed(
+                "GitHub gists are outside the configured repository allowlist".to_owned(),
+            ));
+        }
         let url = format!("{}/gists/{}", self.api_base, entry.locator.path);
-        let response = self.send_get(&url).await?;
+        let response = self.send_get(&url, &self.token, false).await?;
         if !response.status().is_success() {
             return Err(github_status_failure(
                 &format!("gist {}", entry.locator.path),
@@ -2390,7 +2512,7 @@ impl GithubFetcher {
                         .ok_or_else(|| {
                             FetchError::Failed("gist file held no content".to_owned())
                         })?;
-                    let raw = self.send_get(raw_url).await?;
+                    let raw = self.send_get(raw_url, &self.token, false).await?;
                     if !raw.status().is_success() {
                         return Err(github_status_failure(
                             &format!("gist {}", entry.locator.path),
@@ -2420,14 +2542,15 @@ impl GithubFetcher {
     }
 
     async fn etag(&self, entry: &Entry) -> Result<Option<String>, FetchError> {
+        let token = self.entry_token(entry)?;
         let url = self.url(entry)?;
-        let response = self.send_get(&url).await?;
+        let response = self.send_get(&url, token, self.uses_contents_api()).await?;
         if !response.status().is_success() {
             return Err(github_status_failure(
                 &Self::repo_subject(entry),
                 response.status(),
                 response.headers(),
-                self.token.has_credential(),
+                token.has_credential(),
             ));
         }
         // Headers only: the body is dropped unread, so a freshness check
@@ -2463,16 +2586,42 @@ impl Fetcher for GithubFetcher {
     }
 
     fn github_helper_report(&self) -> HelperReport {
-        self.token.github_helper_report()
+        if self.owner_tokens.is_empty() {
+            return self.token.github_helper_report();
+        }
+        let all_loaded = self.owner_tokens.values().all(TokenSource::has_credential);
+        HelperReport {
+            status: if all_loaded {
+                HelperStatus::NotConfigured
+            } else {
+                HelperStatus::Missing
+            },
+            detail: if all_loaded {
+                "GitHub owner token files are in use; no helper is configured"
+            } else {
+                "at least one GitHub owner token file is missing, unreadable, or empty"
+            }
+            .to_owned(),
+            fallback: None,
+        }
     }
 
     async fn check_github_helper(&self) -> HelperReport {
-        self.token.check_github_helper().await
+        if self.owner_tokens.is_empty() {
+            self.token.check_github_helper().await
+        } else {
+            self.github_helper_report()
+        }
     }
 
     fn upstream(&self, entry: &Entry) -> Option<String> {
         let base = match entry.kind {
-            DocKind::GithubMarkdown | DocKind::GithubFile | DocKind::GithubIssue => &self.raw_base,
+            DocKind::GithubMarkdown | DocKind::GithubFile | DocKind::GithubIssue
+                if !self.uses_contents_api() =>
+            {
+                &self.raw_base
+            }
+            DocKind::GithubMarkdown | DocKind::GithubFile | DocKind::GithubIssue => &self.api_base,
             DocKind::GithubGist => &self.api_base,
             _ => return None,
         };
@@ -2784,27 +2933,25 @@ fn write_persisted_cache(path: &std::path::Path, docs: Vec<Fetched>) {
     }
 }
 
-/// The GitHub token `[documents]` configures, as every fetcher asking GitHub on this server
-/// shares it: the command that prints one when it is set, else the file read once here, else
-/// none. `#1058 pr-name-enrichment` asks through the same source.
-#[must_use]
-pub fn token_source_from_config(config: &crate::config::DocumentsConfig) -> TokenSource {
+fn token_from_file(path: &std::path::Path) -> TokenSource {
+    match std::fs::read_to_string(path) {
+        Ok(token) if !token.trim().is_empty() => TokenSource::Static(token.trim().to_owned()),
+        _ => TokenSource::None,
+    }
+}
+
+/// The shared GitHub credential, when configured. Owner token files are selected separately.
+fn token_source_from_config(config: &crate::config::DocumentsConfig) -> TokenSource {
     if !config.github_token_command.is_empty() {
         TokenSource::command_with_fallbacks(
             config.github_token_command.clone(),
             HelperFallbacks::from_config(config),
         )
     } else {
-        match config
+        config
             .github_token_file
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .map(|t| t.trim().to_owned())
-            .filter(|t| !t.is_empty())
-        {
-            Some(token) => TokenSource::Static(token),
-            None => TokenSource::None,
-        }
+            .as_deref()
+            .map_or(TokenSource::None, token_from_file)
     }
 }
 
@@ -2826,12 +2973,7 @@ pub fn service_from_config(config: &crate::config::DocumentsConfig) -> Arc<Servi
         ),
         None => Arc::new(Index::new(config.paste_url_prefixes.clone())),
     };
-    let token = token_source_from_config(config);
-    let mut fetchers: Vec<Arc<dyn Fetcher>> = vec![Arc::new(GithubFetcher::new(
-        token,
-        config.github_raw_base.clone(),
-        config.https_proxy.clone(),
-    ))];
+    let mut fetchers: Vec<Arc<dyn Fetcher>> = vec![Arc::new(GithubFetcher::from_config(config))];
     if !config.paste_command.is_empty() {
         fetchers.push(Arc::new(PasteFetcher::new(config.paste_command.clone())));
     }
@@ -4215,7 +4357,6 @@ mod tests {
         path
     }
 
-    #[cfg(unix)]
     fn helper_temp_dir(name: &str) -> std::path::PathBuf {
         let dir =
             std::env::temp_dir().join(format!("documents-helper-{name}-{}", std::process::id()));
@@ -4524,20 +4665,33 @@ next body
     /// Serve each of `responses` once, in order, on a loopback port, and answer its address:
     /// the whole of what an `issue_title` test needs of the GitHub API.
     fn serve_once_each(responses: Vec<String>) -> String {
-        use std::io::{Read, Write};
+        recording_server(responses).0
+    }
+
+    fn recording_server(responses: Vec<String>) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::{BufRead, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = format!("http://{}", listener.local_addr().expect("address"));
+        let (sent, requests) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for response in responses {
                 let Ok((mut stream, _)) = listener.accept() else {
                     return;
                 };
-                let mut request = [0_u8; 4096];
-                let _ = stream.read(&mut request);
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut request = String::new();
+                loop {
+                    let before = request.len();
+                    reader.read_line(&mut request).expect("read request");
+                    if matches!(&request[before..], "" | "\r\n") {
+                        break;
+                    }
+                }
+                let _ = sent.send(request);
                 let _ = stream.write_all(response.as_bytes());
             }
         });
-        address
+        (address, requests)
     }
 
     fn http(status: &str, headers: &str, body: &str) -> String {
@@ -4584,6 +4738,118 @@ next body
         let raw = block_on(fetcher.fetch(&entry)).expect("gist fetched");
         assert_eq!(raw.content, "first file\n\nsecond file");
         assert!(raw.version.is_some());
+    }
+
+    #[test]
+    fn scoped_github_requests_use_get_and_only_the_matching_owner_token() {
+        let (api, requests) = recording_server(vec![
+            http("200 OK", "", "from first owner"),
+            http("200 OK", "etag: second-version\r\n", "from second owner"),
+            http("200 OK", "", "public file"),
+            http(
+                "302 Found",
+                "location: /repos/Octo/other/contents/file.md\r\n",
+                "",
+            ),
+            http("200 OK", "", r#"{"title":"Issue title","state":"open"}"#),
+        ]);
+        let dir = helper_temp_dir("scoped-tokens");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::write(&first, "token-first\n").expect("first token file");
+        std::fs::write(&second, "token-second\n").expect("second token file");
+        let config = crate::config::DocumentsConfig {
+            github_token_files: [("octo".to_owned(), first), ("widgets".to_owned(), second)].into(),
+            github_allowed_repositories: Some(
+                ["octo/notes", "widgets/docs", "public/example"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let fetcher = GithubFetcher::from_config(&config).with_api_base(api);
+        let entry = |key| {
+            let rec = parse_key(key, &prefixes()).expect("recognized document");
+            Entry {
+                key: rec.key,
+                kind: rec.kind,
+                locator: rec.locator,
+                file_name: rec.file_name,
+                label: None,
+                mentions: Vec::new(),
+            }
+        };
+        let denied = entry("github:Octo/other@main:file.md");
+        assert!(block_on(fetcher.fetch(&denied))
+            .expect_err("fetch refused")
+            .to_string()
+            .contains("allowlist"));
+        assert!(block_on(fetcher.current_version(&denied)).is_err());
+        assert!(block_on(fetcher.issue_title("Octo", "other", "42")).is_err());
+        let gist = entry("gist:0123456789abcdef0123456789abcdef");
+        assert!(block_on(fetcher.fetch(&gist)).is_err());
+        assert!(requests.try_recv().is_err(), "a denied read reached GitHub");
+
+        let octo = entry("github:OcTo/Notes@main:file.md");
+        let widgets = entry("github:Widgets/Docs@main:file.md");
+        let anonymous = entry("github:Public/example@main:file.md");
+        assert_eq!(
+            block_on(fetcher.fetch(&octo)).expect("first owner").content,
+            "from first owner"
+        );
+        assert_eq!(
+            block_on(fetcher.current_version(&widgets))
+                .expect("second owner")
+                .as_deref(),
+            Some("second-version")
+        );
+        assert_eq!(
+            block_on(fetcher.fetch(&anonymous))
+                .expect("public read")
+                .content,
+            "public file"
+        );
+        assert!(block_on(fetcher.fetch(&octo)).is_err(), "redirect followed");
+        assert!(matches!(
+            block_on(fetcher.issue_title("OcTo", "Notes", "42")).expect("issue title"),
+            IssueTitle::Found { .. }
+        ));
+
+        let expected = [
+            (
+                "/repos/OcTo/Notes/contents/file.md?ref=main",
+                Some("token-first"),
+            ),
+            (
+                "/repos/Widgets/Docs/contents/file.md?ref=main",
+                Some("token-second"),
+            ),
+            ("/repos/Public/example/contents/file.md?ref=main", None),
+            (
+                "/repos/OcTo/Notes/contents/file.md?ref=main",
+                Some("token-first"),
+            ),
+            ("/repos/OcTo/Notes/issues/42", Some("token-first")),
+        ];
+        for (path, token) in expected {
+            let request = requests.try_recv().expect("recorded request");
+            assert_eq!(
+                request.lines().next(),
+                Some(format!("GET {path} HTTP/1.1").as_str())
+            );
+            let auth = request.lines().find_map(|line| {
+                let (header, value) = line.split_once(": ")?;
+                header
+                    .eq_ignore_ascii_case("authorization")
+                    .then_some(value)
+            });
+            assert_eq!(
+                auth,
+                token.map(|token| format!("Bearer {token}")).as_deref()
+            );
+        }
+        assert!(requests.try_recv().is_err(), "unexpected GitHub request");
+        std::fs::remove_dir_all(dir).expect("remove token fixtures");
     }
 
     #[test]

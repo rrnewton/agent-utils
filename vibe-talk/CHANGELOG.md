@@ -18,6 +18,12 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.0 — 2026-12-13
+
+GitHub document fetches can use separate token files for each repository owner
+and an allowlist of repositories. Scoped reads use GET requests to GitHub's
+API without following redirects.
+
 ## 0.4.0 — 2026-12-13
 
 What you get: five days of features since 0.3.0, caught up in one minor

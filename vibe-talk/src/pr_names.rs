@@ -835,11 +835,7 @@ fn cache_path(config: &crate::config::Config) -> Option<PathBuf> {
 /// proxy, against the API. See [`crate::documents::GithubFetcher::issue_title`].
 #[must_use]
 pub fn fetcher_for(config: &crate::config::Config) -> GithubFetcher {
-    GithubFetcher::new(
-        crate::documents::token_source_from_config(&config.documents),
-        None,
-        config.documents.https_proxy.clone(),
-    )
+    GithubFetcher::from_config(&config.documents)
 }
 
 // --- the installed service ---------------------------------------------------------------
