@@ -5,9 +5,19 @@
 //! `report.json`, a `UNIT.before`, or `ROLLBACK.sh`: rolling back must
 //! find the old binary still there), when a turnover pin protects the
 //! unit that runs it (turnover will never move that unit, so its build
-//! stays), or when it is among the newest `--keep` snapshots. Everything
-//! else is deleted. The default is a dry run that names each deletion
-//! and the reason each kept snapshot is kept; `--apply` deletes.
+//! stays), when a services link under `ROOT/links/` points at it, or
+//! when it is among the newest `--keep` snapshots. Everything else is
+//! deleted. The default is a dry run that names each deletion and the
+//! reason each kept snapshot is kept; `--apply` deletes.
+//!
+//! An applying run holds the services refresh lock for the whole run
+//! (#3022), so it never deletes on evidence a refresh is moving under
+//! it, and it deletes only when every keep source it reads was read
+//! completely: a unit, rollback record, services link, or pin that
+//! cannot be read, and a global pin whose binary reports no commit,
+//! block the run with nothing deleted. A dry run takes no lock, as a
+//! dry-run refresh does not, so its plan may be stale by the time it
+//! prints.
 //!
 //! Prune is its own subcommand rather than a step at the end of build
 //! or refresh: it can be audited and run in an emergency without
@@ -17,6 +27,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -54,24 +65,94 @@ fn is_live(service: &Service) -> bool {
     matches!(service.state.active_state.as_str(), "active" | "reloading")
 }
 
-/// The snapshot a service runs, by its binary or its plugin home, through its services link
-/// for a link-form unit (#2441).
-fn snapshot_index(service: &Service, snapshots: &[Snapshot]) -> Option<usize> {
-    let binary = discover::normalize(&service.run_binary());
-    let home = service
-        .run_plugin_home()
-        .map(|home| discover::normalize(&home));
-    snapshots.iter().position(|snapshot| {
-        discover::normalize(&snapshot.agentctl()) == binary
-            || home.as_deref() == Some(discover::normalize(&snapshot.home()).as_path())
-    })
+/// Every snapshot a binary or a plugin home names. A bridge whose
+/// binary and plugin home sit in two snapshots runs both, so neither
+/// list order nor a first match may choose between them (#3022).
+fn snapshot_indices_for(binary: &Path, home: Option<&Path>, snapshots: &[Snapshot]) -> Vec<usize> {
+    let binary = discover::normalize(binary);
+    let home = home.map(discover::normalize);
+    snapshots
+        .iter()
+        .enumerate()
+        .filter(|(_, snapshot)| {
+            discover::normalize(&snapshot.agentctl()) == binary
+                || home.as_deref() == Some(discover::normalize(&snapshot.home()).as_path())
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
-/// The reason a pin file names; `None` when it does not exist. An empty
-/// pin is an error, as in turnover: it names no reason.
+/// The snapshots a service runs, by its binary or its plugin home, through its services link
+/// for a link-form unit (#2441).
+fn snapshot_indices(service: &Service, snapshots: &[Snapshot]) -> Vec<usize> {
+    let binary = service.run_binary();
+    let home = service.run_plugin_home();
+    snapshot_indices_for(&binary, home.as_deref(), snapshots)
+}
+
+/// Whether a pin whose leaf answered not found is genuinely absent.
+/// `lstat` answers that for a dangling symlink above the leaf too, so
+/// a `turnover-pins/` linked at a moved or deleted directory would
+/// otherwise read as no pin (#3022): walk to the first ancestor that
+/// is there, and only a directory proves the pin absent. A missing
+/// collection under a real registry is still no pin, as is a missing
+/// leaf in a real or symlinked directory.
+fn absent_pin(path: &Path) -> Result<Option<String>, String> {
+    for ancestor in path.ancestors().skip(1) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                return match fs::metadata(ancestor) {
+                    Ok(metadata) if metadata.is_dir() => Ok(None),
+                    Ok(_) => Err(format!(
+                        "pin {} cannot be read: {} is not a directory",
+                        path.display(),
+                        ancestor.display()
+                    )),
+                    Err(error) => Err(format!(
+                        "pin {} cannot be read: {} does not resolve to a \
+                         directory: {error}",
+                        path.display(),
+                        ancestor.display()
+                    )),
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "pin {} cannot be read: {}: {error}",
+                    path.display(),
+                    ancestor.display()
+                ))
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// The reason a pin file names; `None` only when no pin is there. An
+/// empty pin is an error, as in turnover: it names no reason. A pin
+/// that is there but cannot be read is an error too (#3022), never an
+/// absent pin: `Host::read_file` answers `None` for both, and opening
+/// a pipe where a pin belongs would block for ever, so presence and
+/// the regular-file check come first, following a symlink as the read
+/// would. A dangling collection above the leaf is an error too, by
+/// [`absent_pin`].
 fn pin_reason(host: &dyn Host, path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return absent_pin(path),
+        Err(error) => return Err(format!("pin {} cannot be read: {error}", path.display())),
+    }
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(format!("pin {} is not a regular file", path.display())),
+        Err(error) => return Err(format!("pin {} cannot be read: {error}", path.display())),
+    }
     let Some(bytes) = host.read_file(path) else {
-        return Ok(None);
+        return Err(format!(
+            "pin {} cannot be read; fix it or remove it",
+            path.display()
+        ));
     };
     let reason = String::from_utf8_lossy(&bytes).trim().to_owned();
     if reason.is_empty() {
@@ -83,32 +164,118 @@ fn pin_reason(host: &dyn Host, path: &Path) -> Result<Option<String>, String> {
     Ok(Some(reason))
 }
 
+/// The entries of a directory a keep source lives in, in name order.
+/// `None` when it is not there and `missing_is_empty`, or when it
+/// cannot be listed, which is a problem naming it (#3022): presence
+/// is by `symlink_metadata`, so a dangling link, a regular file, or
+/// an unreadable directory where the collection belongs blocks the
+/// run instead of reading as an empty one. An entry that errors is a
+/// problem too, and the entries that do read are still returned.
+fn directory_entries(
+    directory: &Path,
+    what: &str,
+    missing_is_empty: bool,
+    problems: &mut Vec<String>,
+) -> Option<Vec<PathBuf>> {
+    match fs::symlink_metadata(directory) {
+        Ok(_) => {}
+        Err(error) if missing_is_empty && error.kind() == ErrorKind::NotFound => return None,
+        Err(error) => {
+            problems.push(format!(
+                "{what} {} cannot be read: {error}",
+                directory.display()
+            ));
+            return None;
+        }
+    }
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) => {
+            problems.push(format!(
+                "{what} {} cannot be listed: {error}",
+                directory.display()
+            ));
+            return None;
+        }
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => paths.push(entry.path()),
+            Err(error) => problems.push(format!(
+                "{what} {} cannot be listed in full: {error}",
+                directory.display()
+            )),
+        }
+    }
+    paths.sort();
+    Some(paths)
+}
+
 /// Every snapshot a refresh record names, with the record's directory
-/// name as the reason.
-fn rollback_references(root: &Path, snapshots: &[Snapshot]) -> BTreeMap<usize, Vec<String>> {
+/// name as the reason. A record that cannot be read completely is a
+/// problem (#3022): the run directory's name carries only the short
+/// commit, so the protection lives in its files, and one unreadable
+/// `ROLLBACK.sh` must not delete the snapshot it was the only
+/// evidence for. Type checks follow symlinks, as the reads do, so a
+/// symlinked record still reads and a dangling one is a problem; a
+/// pipe is named without being opened. Records are read whole, never
+/// through `Host::read_file`, whose silent cap could lose the commit
+/// at the end of a `report.json`.
+fn rollback_references(
+    root: &Path,
+    snapshots: &[Snapshot],
+    problems: &mut Vec<String>,
+) -> BTreeMap<usize, Vec<String>> {
     let mut referenced: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let Ok(runs) = fs::read_dir(root.join("refreshes")) else {
+    let Some(run_dirs) =
+        directory_entries(&root.join("refreshes"), "rollback records", true, problems)
+    else {
         return referenced;
     };
-    let mut run_dirs: Vec<PathBuf> = runs
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    run_dirs.sort();
     for run_dir in run_dirs {
+        match fs::metadata(&run_dir) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                problems.push(format!(
+                    "rollback record {} is not a directory",
+                    run_dir.display()
+                ));
+                continue;
+            }
+            Err(error) => {
+                problems.push(format!(
+                    "rollback record {} cannot be read: {error}",
+                    run_dir.display()
+                ));
+                continue;
+            }
+        }
         let mut text = run_dir
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Ok(entries) = fs::read_dir(&run_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(bytes) = fs::read(&path) {
-                        text.push('\n');
-                        text.push_str(&String::from_utf8_lossy(&bytes));
-                    }
+        if let Some(entries) = directory_entries(&run_dir, "rollback record", false, problems) {
+            for path in entries {
+                match fs::metadata(&path) {
+                    Ok(metadata) if metadata.is_file() => match fs::read(&path) {
+                        Ok(bytes) => {
+                            text.push('\n');
+                            text.push_str(&String::from_utf8_lossy(&bytes));
+                        }
+                        Err(error) => problems.push(format!(
+                            "rollback record file {} cannot be read: {error}",
+                            path.display()
+                        )),
+                    },
+                    Ok(_) => problems.push(format!(
+                        "rollback record file {} is not a regular file",
+                        path.display()
+                    )),
+                    Err(error) => problems.push(format!(
+                        "rollback record file {} cannot be read: {error}",
+                        path.display()
+                    )),
                 }
             }
         }
@@ -124,6 +291,63 @@ fn rollback_references(root: &Path, snapshots: &[Snapshot]) -> BTreeMap<usize, V
                     .entry(index)
                     .or_default()
                     .push(format!("rollback record {record}"));
+            }
+        }
+    }
+    referenced
+}
+
+/// Every snapshot a services link points at (#2441), live unit or not:
+/// an inactive restore oneshot runs through its link at the next boot.
+/// A link that cannot be resolved is a problem (#3022), as is a listed
+/// snapshot no link could be matched against. A dangling or vanished
+/// link protects nothing and stays ignored, because blocking on a
+/// stale one would make prune unusable until it is removed by hand; a
+/// non-matching entry is ignored too, and the `.UNIT.new.PID` crash
+/// residue a link swap can leave still protects its snapshot.
+fn link_references(
+    root: &Path,
+    snapshots: &[Snapshot],
+    problems: &mut Vec<String>,
+) -> BTreeMap<usize, Vec<String>> {
+    let mut referenced: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let Some(links) =
+        directory_entries(&snapshot::links_dir(root), "services links", true, problems)
+    else {
+        return referenced;
+    };
+    let mut canonical: Vec<Option<PathBuf>> = Vec::new();
+    for snapshot in snapshots {
+        match fs::canonicalize(&snapshot.path) {
+            Ok(path) => canonical.push(Some(path)),
+            Err(error) => {
+                problems.push(format!(
+                    "snapshot {} cannot be resolved, so no services link can be \
+                     matched against it: {error}",
+                    snapshot.path.display()
+                ));
+                canonical.push(None);
+            }
+        }
+    }
+    for link in links {
+        let target = match fs::canonicalize(&link) {
+            Ok(target) => target,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => {
+                problems.push(format!(
+                    "services link {} cannot be resolved: {error}",
+                    link.display()
+                ));
+                continue;
+            }
+        };
+        for (index, path) in canonical.iter().enumerate() {
+            if path.as_deref() == Some(target.as_path()) {
+                referenced
+                    .entry(index)
+                    .or_default()
+                    .push(format!("services link {}", link.display()));
             }
         }
     }
@@ -160,6 +384,17 @@ pub fn prune(
     options: &PruneOptions,
 ) -> Result<PruneReport, String> {
     let root = &options.root;
+    // #3022: an applying run holds the refresh lock from before it
+    // lists or discovers anything until the last deletion, so a
+    // refresh cannot create a record, swap a link, or restart a unit
+    // onto a snapshot this run read as unreferenced. The lock is
+    // try-locked, so either run refuses by name at once instead of
+    // parking; it also creates the root and the lock file, as an
+    // applying refresh would.
+    let _lock = options
+        .apply
+        .then(|| super::refresh_lock(root))
+        .transpose()?;
     let snapshots = snapshot::list(root);
     let (services, unreadable) = discover::discover_all(host, tables)?;
     let mut reasons: BTreeMap<usize, Vec<String>> = BTreeMap::new();
@@ -175,11 +410,14 @@ pub fn prune(
     };
     // Live units, and the snapshots turnover pins protect.
     for service in &services {
-        let Some(index) = snapshot_index(service, &snapshots) else {
+        let indices = snapshot_indices(service, &snapshots);
+        if indices.is_empty() {
             continue;
-        };
+        }
         if is_live(service) {
-            keep(index, format!("live unit {}", service.unit));
+            for index in &indices {
+                keep(*index, format!("live unit {}", service.unit));
+            }
         }
         let registry = discover::registry_identity(&service.registry);
         for pin_path in [
@@ -189,59 +427,62 @@ pub fn prune(
             registry.join("turnover.pin"),
         ] {
             match pin_reason(host, &pin_path) {
-                Ok(Some(reason)) => keep(
-                    index,
-                    format!(
+                Ok(Some(reason)) => {
+                    let reason = format!(
                         "turnover pin {} pins {} ({reason})",
                         pin_path.display(),
                         service.unit
-                    ),
-                ),
+                    );
+                    for index in &indices {
+                        keep(*index, reason.clone());
+                    }
+                }
                 Ok(None) => {}
                 Err(error) => problems.push(error),
             }
         }
     }
-    // #2441: every services link protects the snapshot it points at, live unit or not (an
-    // inactive restore oneshot runs through its link at the next boot).
-    if let Ok(entries) = fs::read_dir(snapshot::links_dir(root)) {
-        for entry in entries.flatten() {
-            let link = entry.path();
-            let Ok(target) = fs::canonicalize(&link) else {
-                continue;
-            };
-            if let Some(index) = snapshots.iter().position(|snapshot| {
-                fs::canonicalize(&snapshot.path).is_ok_and(|path| path == target)
-            }) {
-                keep(index, format!("services link {}", link.display()));
-            }
+    // #2441: every services link protects the snapshot it points at.
+    for (index, mut link_reasons) in link_references(root, &snapshots, &mut problems) {
+        for reason in link_reasons.drain(..) {
+            keep(index, reason);
         }
     }
     // The global binary's pin protects the snapshot it was built from.
+    // A pin beside a binary that reports no commit blocks the run
+    // (#3022), because prune cannot tell which snapshot it protects;
+    // a commit no listed snapshot has is no problem.
     if let Some(global) = &options.global_binary {
-        match pin_reason(host, &root.join("global.pin")) {
-            Ok(Some(reason)) => {
-                if let Some(commit) = host.binary_commit(global) {
-                    if let Some(index) = snapshots
+        let pin_path = root.join("global.pin");
+        match pin_reason(host, &pin_path) {
+            Ok(Some(reason)) => match host.binary_commit(global) {
+                Some(commit) => {
+                    let reason = format!(
+                        "turnover pin {} pins the global binary ({reason})",
+                        pin_path.display()
+                    );
+                    for (index, _) in snapshots
                         .iter()
-                        .position(|snapshot| snapshot.commit == commit)
+                        .enumerate()
+                        .filter(|(_, snapshot)| snapshot.commit == commit)
                     {
-                        keep(
-                            index,
-                            format!(
-                                "turnover pin {} pins the global binary ({reason})",
-                                root.join("global.pin").display()
-                            ),
-                        );
+                        keep(index, reason.clone());
                     }
                 }
-            }
+                None => problems.push(format!(
+                    "turnover pin {} pins the global binary {} ({reason}), but that \
+                     binary reports no commit, so prune cannot tell which snapshot \
+                     it protects; fix the binary or remove the pin",
+                    pin_path.display(),
+                    global.display()
+                )),
+            },
             Ok(None) => {}
             Err(error) => problems.push(error),
         }
     }
     // Rollback records: rolling back must find the old binary still there.
-    for (index, mut record_reasons) in rollback_references(root, &snapshots) {
+    for (index, mut record_reasons) in rollback_references(root, &snapshots, &mut problems) {
         for reason in record_reasons.drain(..) {
             keep(index, reason);
         }
@@ -398,4 +639,529 @@ pub fn prune(
         text,
         exit_code,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::UnitState;
+    use super::*;
+    use std::collections::HashSet;
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    const STALE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const OTHER: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A host with no units, a configurable binary commit, and real
+    /// file reads unless `refuse_reads` makes every read answer `None`
+    /// the way an unreadable file does in production.
+    #[derive(Default)]
+    struct EmptyHost {
+        commit: Option<String>,
+        refuse_reads: bool,
+    }
+
+    impl Host for EmptyHost {
+        fn service_units(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn show(&self, _units: &[String]) -> Result<Vec<UnitState>, String> {
+            Ok(Vec::new())
+        }
+        fn cat(&self, unit: &str) -> Result<String, String> {
+            Err(format!("no unit {unit}"))
+        }
+        fn stop(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset_failed(&self, _unit: &str) {}
+        fn restart(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn start(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn daemon_reload(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn systemd_run(&self, _args: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn binary_commit(&self, _binary: &Path) -> Option<String> {
+            self.commit.clone()
+        }
+        fn file_sha256(&self, _path: &Path) -> Option<String> {
+            None
+        }
+        fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
+            if self.refuse_reads {
+                None
+            } else {
+                fs::read(path).ok()
+            }
+        }
+        fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
+            None
+        }
+        fn process_children(&self, _pid: u32) -> Option<Vec<u32>> {
+            Some(Vec::new())
+        }
+        fn process_environ(&self, _pid: u32) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn run(
+            &self,
+            _program: &Path,
+            _args: &[String],
+            _environment: &[(String, String)],
+        ) -> Result<(i32, String), String> {
+            Err("this host runs nothing".to_owned())
+        }
+        fn headless_status(&self, _socket: &Path) -> Result<Value, String> {
+            Err("no headless wrapper".to_owned())
+        }
+        fn now(&self) -> SystemTime {
+            SystemTime::now()
+        }
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    struct NoTables;
+
+    impl OptionTables for NoTables {
+        fn value_options(&self, _path: &[&str]) -> HashSet<String> {
+            HashSet::new()
+        }
+    }
+
+    /// A scratch directory removed when dropped, permissions first.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fn unlock(path: &Path) {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                if let Ok(entries) = fs::read_dir(path) {
+                    for entry in entries.flatten() {
+                        let child = entry.path();
+                        if child.is_dir() && !child.is_symlink() {
+                            unlock(&child);
+                        }
+                    }
+                }
+            }
+            unlock(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch_dir(label: &str) -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "agentctl-prune-{label}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Scratch(path)
+    }
+
+    fn write_snapshot(root: &Path, commit: &str) -> PathBuf {
+        let directory = root.join("snapshots").join(&commit[..12]);
+        fs::create_dir_all(directory.join("bin")).unwrap();
+        fs::write(directory.join("bin/agentctl"), "#!/bin/sh\n").unwrap();
+        let document = json!({
+            "schema": snapshot::SNAPSHOT_SCHEMA,
+            "commit": commit,
+            "built_at": 1010,
+            "source": {"committed_at": 10},
+            "files": {},
+        });
+        fs::write(
+            directory.join("snapshot.json"),
+            serde_json::to_vec(&document).unwrap(),
+        )
+        .unwrap();
+        directory
+    }
+
+    fn options(root: &Path, apply: bool) -> PruneOptions {
+        PruneOptions {
+            root: root.to_path_buf(),
+            keep_newest: 0,
+            apply,
+            global_binary: None,
+        }
+    }
+
+    fn make_fifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only
+        // creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// One stale snapshot and evidence `setup` plants: a dry run and
+    /// an applying run must both block by the planted path, and the
+    /// applying run must delete nothing.
+    fn assert_blocked(label: &str, setup: impl FnOnce(&Path, &Path) -> PathBuf) {
+        let scratch = scratch_dir(label);
+        let root = scratch.0.join("root");
+        let stale = write_snapshot(&root, STALE);
+        let named = setup(&root, &stale);
+        for apply in [false, true] {
+            let report = prune(&EmptyHost::default(), &NoTables, &options(&root, apply)).unwrap();
+            assert_eq!(
+                report.exit_code, 1,
+                "{label} apply={apply}: {}",
+                report.text
+            );
+            assert_eq!(report.document["blocked"], true, "{label}");
+            assert!(stale.exists(), "{label}: stale deleted: {}", report.text);
+            assert!(
+                report.text.contains(&named.display().to_string()),
+                "{label}: {} not named: {}",
+                named.display(),
+                report.text
+            );
+        }
+    }
+
+    #[test]
+    fn an_applying_prune_holds_the_refresh_lock_and_a_dry_run_does_not() {
+        let scratch = scratch_dir("lock");
+        let root = scratch.0.join("root");
+        let stale = write_snapshot(&root, STALE);
+        // Flock is per open file description, so this process contends
+        // with itself exactly as a refresh in another process would.
+        let lock = super::super::refresh_lock(&root).unwrap();
+        let error = prune(&EmptyHost::default(), &NoTables, &options(&root, true))
+            .err()
+            .expect("apply under the refresh lock");
+        assert!(error.contains("refresh.lock"), "{error}");
+        assert!(stale.exists(), "a refused prune deleted the snapshot");
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, false)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(report.text.contains("would delete"), "{}", report.text);
+        assert!(stale.exists());
+        drop(lock);
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(!stale.exists(), "{}", report.text);
+    }
+
+    #[test]
+    fn a_rollback_record_that_cannot_be_read_blocks_the_run() {
+        assert_blocked("record-fifo", |root, _| {
+            let record = root.join("refreshes/20260101T000000Z-aaaaaaaaaaaa");
+            fs::create_dir_all(&record).unwrap();
+            let fifo = record.join("ROLLBACK.sh");
+            make_fifo(&fifo);
+            fifo
+        });
+        assert_blocked("refreshes-file", |root, _| {
+            let refreshes = root.join("refreshes");
+            fs::write(&refreshes, "not a directory\n").unwrap();
+            refreshes
+        });
+        assert_blocked("refreshes-dangling", |root, _| {
+            let refreshes = root.join("refreshes");
+            symlink(root.join("gone"), &refreshes).unwrap();
+            refreshes
+        });
+        assert_blocked("record-stray-file", |root, _| {
+            fs::create_dir_all(root.join("refreshes")).unwrap();
+            let stray = root.join("refreshes/notes");
+            fs::write(&stray, "not a run\n").unwrap();
+            stray
+        });
+        assert_blocked("record-dangling", |root, _| {
+            let record = root.join("refreshes/20260101T000000Z-aaaaaaaaaaaa");
+            fs::create_dir_all(&record).unwrap();
+            let dangling = record.join("report.json");
+            symlink(root.join("gone"), &dangling).unwrap();
+            dangling
+        });
+        assert_blocked("record-directory", |root, _| {
+            let nested = root.join("refreshes/20260101T000000Z-aaaaaaaaaaaa/nested");
+            fs::create_dir_all(&nested).unwrap();
+            nested
+        });
+        // A record file with no read permission, where that refuses
+        // this account: a root test run still reads it, so it is
+        // skipped there rather than failed.
+        let scratch = scratch_dir("record-unreadable");
+        let root = scratch.0.join("root");
+        let stale = write_snapshot(&root, STALE);
+        let record = root.join("refreshes/20260101T000000Z-aaaaaaaaaaaa");
+        fs::create_dir_all(&record).unwrap();
+        let report_file = record.join("report.json");
+        fs::write(&report_file, STALE).unwrap();
+        fs::set_permissions(&report_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read(&report_file).is_err() {
+            let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+            assert_eq!(report.exit_code, 1, "{}", report.text);
+            assert!(stale.exists(), "{}", report.text);
+            assert!(
+                report.text.contains(&report_file.display().to_string()),
+                "{}",
+                report.text
+            );
+        }
+        fs::set_permissions(&report_file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn missing_records_prune_and_a_readable_record_still_keeps() {
+        let scratch = scratch_dir("record-keep");
+        let root = scratch.0.join("root");
+        let stale = write_snapshot(&root, STALE);
+        // A record naming the full commit keeps it, a symlinked file
+        // included: the type check follows the link the read follows.
+        let record = root.join("refreshes/20260101T000000Z-bbbbbbbbbbbb");
+        fs::create_dir_all(&record).unwrap();
+        let elsewhere = scratch.0.join("report.json");
+        fs::write(&elsewhere, format!("{{\"commit\": \"{STALE}\"}}\n")).unwrap();
+        symlink(&elsewhere, record.join("report.json")).unwrap();
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(stale.exists(), "{}", report.text);
+        assert!(report.text.contains("rollback record"), "{}", report.text);
+        // No records at all is no evidence, not a problem.
+        fs::remove_dir_all(root.join("refreshes")).unwrap();
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(!stale.exists(), "{}", report.text);
+    }
+
+    #[test]
+    fn a_services_link_that_cannot_be_resolved_blocks_the_run() {
+        assert_blocked("link-loop", |root, _| {
+            fs::create_dir_all(root.join("links")).unwrap();
+            let link = root.join("links/idle.service");
+            symlink(&link, &link).unwrap();
+            link
+        });
+        assert_blocked("links-file", |root, _| {
+            let links = root.join("links");
+            fs::write(&links, "not a directory\n").unwrap();
+            links
+        });
+        assert_blocked("links-dangling", |root, _| {
+            let links = root.join("links");
+            symlink(root.join("gone"), &links).unwrap();
+            links
+        });
+        // A listed snapshot that cannot be resolved is a problem, not
+        // a snapshot no link can match. Driven at the helper, because
+        // listing a snapshot has just read it.
+        let scratch = scratch_dir("link-unresolved");
+        let root = scratch.0.join("root");
+        fs::create_dir_all(root.join("links")).unwrap();
+        let gone = Snapshot {
+            path: root.join("snapshots/aaaaaaaaaaaa"),
+            commit: STALE.to_owned(),
+            built_at: 0,
+            document: Value::Null,
+        };
+        let mut problems = Vec::new();
+        let referenced = link_references(&root, &[gone], &mut problems);
+        assert!(referenced.is_empty(), "{referenced:?}");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("aaaaaaaaaaaa"), "{problems:?}");
+    }
+
+    #[test]
+    fn a_dangling_link_is_ignored_and_a_link_to_a_snapshot_keeps_it() {
+        let scratch = scratch_dir("link-keep");
+        let root = scratch.0.join("root");
+        let stale = write_snapshot(&root, STALE);
+        fs::create_dir_all(root.join("links")).unwrap();
+        symlink(&stale, root.join("links/idle.service")).unwrap();
+        // Swap crash residue and a non-matching entry ride along.
+        symlink(&stale, root.join("links/.idle.service.new.4242")).unwrap();
+        fs::write(root.join("links/notes"), "not a link\n").unwrap();
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(stale.exists(), "{}", report.text);
+        assert!(report.text.contains("services link"), "{}", report.text);
+        // Only a dangling link left: it protects nothing.
+        fs::remove_dir_all(root.join("links")).unwrap();
+        fs::create_dir_all(root.join("links")).unwrap();
+        symlink(root.join("snapshots/gone"), root.join("links/idle.service")).unwrap();
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(!stale.exists(), "{}", report.text);
+    }
+
+    #[test]
+    fn a_pin_that_is_there_must_read() {
+        let scratch = scratch_dir("pins");
+        let host = EmptyHost::default();
+        assert_eq!(pin_reason(&host, &scratch.0.join("absent.pin")), Ok(None));
+        // A missing collection is no pin, the common case, and so is
+        // a missing leaf in a directory a symlink names.
+        assert_eq!(
+            pin_reason(&host, &scratch.0.join("turnover-pins/unit.pin")),
+            Ok(None)
+        );
+        fs::create_dir(scratch.0.join("pins-elsewhere")).unwrap();
+        symlink(
+            scratch.0.join("pins-elsewhere"),
+            scratch.0.join("linked-pins"),
+        )
+        .unwrap();
+        assert_eq!(
+            pin_reason(&host, &scratch.0.join("linked-pins/unit.pin")),
+            Ok(None)
+        );
+        // A dangling collection is not: its leaf answers not found
+        // exactly as a missing pin does, so the ancestor must say so,
+        // however much missing path sits under it.
+        symlink(scratch.0.join("moved"), scratch.0.join("turnover-pins")).unwrap();
+        for path in [
+            scratch.0.join("turnover-pins/unit.pin"),
+            scratch.0.join("turnover-pins/nested/unit.pin"),
+        ] {
+            let error = pin_reason(&host, &path).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+            assert!(error.contains("does not resolve to a directory"), "{error}");
+        }
+        let dangling = scratch.0.join("dangling.pin");
+        symlink(scratch.0.join("gone"), &dangling).unwrap();
+        let fifo = scratch.0.join("fifo.pin");
+        make_fifo(&fifo);
+        let directory = scratch.0.join("directory.pin");
+        fs::create_dir(&directory).unwrap();
+        let looping = scratch.0.join("looping.pin");
+        symlink(&looping, &looping).unwrap();
+        for path in [&dangling, &fifo, &directory, &looping] {
+            let error = pin_reason(&host, path).unwrap_err();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+        // A regular pin the host cannot read is unreadable, not absent.
+        let pinned = scratch.0.join("unit.pin");
+        fs::write(&pinned, "do not move it\n").unwrap();
+        let refusing = EmptyHost {
+            refuse_reads: true,
+            ..EmptyHost::default()
+        };
+        let error = pin_reason(&refusing, &pinned).unwrap_err();
+        assert!(error.contains("cannot be read"), "{error}");
+        assert_eq!(
+            pin_reason(&host, &pinned),
+            Ok(Some("do not move it".to_owned()))
+        );
+        // A symlinked regular pin still reads, as it did.
+        let linked = scratch.0.join("linked.pin");
+        symlink(&pinned, &linked).unwrap();
+        assert_eq!(
+            pin_reason(&host, &linked),
+            Ok(Some("do not move it".to_owned()))
+        );
+        let empty = scratch.0.join("empty.pin");
+        fs::write(&empty, "  \n").unwrap();
+        let error = pin_reason(&host, &empty).unwrap_err();
+        assert!(error.contains("names no reason"), "{error}");
+    }
+
+    #[test]
+    fn a_global_pin_needs_a_commit() {
+        // No commit: blocked, the pin and the binary named.
+        let scratch = scratch_dir("global-no-commit");
+        let root = scratch.0.join("root");
+        let stale = write_snapshot(&root, STALE);
+        fs::write(root.join("global.pin"), "keep the global binary\n").unwrap();
+        let mut asked = options(&root, true);
+        asked.global_binary = Some(root.join("global-agentctl"));
+        let report = prune(&EmptyHost::default(), &NoTables, &asked).unwrap();
+        assert_eq!(report.exit_code, 1, "{}", report.text);
+        assert!(stale.exists(), "{}", report.text);
+        assert!(report.text.contains("global.pin"), "{}", report.text);
+        assert!(report.text.contains("no commit"), "{}", report.text);
+        // No global binary asked for: the pin is not read at all.
+        let report = prune(&EmptyHost::default(), &NoTables, &options(&root, true)).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert!(!stale.exists(), "{}", report.text);
+
+        // A commit no listed snapshot has prunes; the stale one keeps.
+        for (label, commit, kept) in [
+            ("global-unlisted", OTHER, false),
+            ("global-stale", STALE, true),
+        ] {
+            let scratch = scratch_dir(label);
+            let root = scratch.0.join("root");
+            let stale = write_snapshot(&root, STALE);
+            fs::write(root.join("global.pin"), "keep the global binary\n").unwrap();
+            let mut asked = options(&root, true);
+            asked.global_binary = Some(root.join("global-agentctl"));
+            let host = EmptyHost {
+                commit: Some(commit.to_owned()),
+                ..EmptyHost::default()
+            };
+            let report = prune(&host, &NoTables, &asked).unwrap();
+            assert_eq!(report.exit_code, 0, "{label}: {}", report.text);
+            assert_eq!(stale.exists(), kept, "{label}: {}", report.text);
+            if kept {
+                assert!(
+                    report.text.contains("pins the global binary"),
+                    "{}",
+                    report.text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_in_two_snapshots_names_both() {
+        let listed = |name: &str, commit: &str| Snapshot {
+            path: PathBuf::from(format!("/root/snapshots/{name}")),
+            commit: commit.to_owned(),
+            built_at: 0,
+            document: Value::Null,
+        };
+        let first = listed("aaaaaaaaaaaa", STALE);
+        let second = listed("bbbbbbbbbbbb", OTHER);
+        let binary = first.agentctl();
+        let home = second.home();
+        // Binary in one, plugin home in the other: both, either order.
+        assert_eq!(
+            snapshot_indices_for(&binary, Some(&home), &[first.clone(), second.clone()]),
+            vec![0, 1]
+        );
+        assert_eq!(
+            snapshot_indices_for(&binary, Some(&home), &[second.clone(), first.clone()]),
+            vec![0, 1]
+        );
+        // Both in one snapshot names it once.
+        assert_eq!(
+            snapshot_indices_for(
+                &binary,
+                Some(&first.home()),
+                &[first.clone(), second.clone()]
+            ),
+            vec![0]
+        );
+        // Home only, and neither.
+        assert_eq!(
+            snapshot_indices_for(
+                Path::new("/state/bin/agentctl"),
+                Some(&home),
+                &[first.clone(), second.clone()]
+            ),
+            vec![1]
+        );
+        assert!(snapshot_indices_for(
+            Path::new("/state/bin/agentctl"),
+            Some(Path::new("/state/home")),
+            &[first.clone(), second]
+        )
+        .is_empty());
+        assert!(snapshot_indices_for(Path::new("/state/bin/agentctl"), None, &[first]).is_empty());
+    }
 }

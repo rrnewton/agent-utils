@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.8] - 2026-12-13
+
+### Fixed
+
+- `services prune --apply` now deletes a snapshot only while it holds
+  the services refresh lock, and only when every keep source it reads
+  was read completely (#3022 services-prune-fail-closed). An unreadable
+  rollback record, services link, or pin, and a global pin whose binary
+  reports no commit, block the run with nothing deleted and exit status
+  1, exactly as an unreadable unit and an empty pin already did, so a
+  pipe or a torn record can no longer delete the snapshot a rollback
+  needs and a refresh in hand can no longer have its target pruned on
+  stale evidence. A live bridge whose binary and plugin home sit in two
+  snapshots keeps both. A dry run still takes no lock, and a dangling
+  services link still protects nothing.
+
 ## [0.3.7] - 2026-12-13
 
 ### Fixed
