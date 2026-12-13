@@ -150,6 +150,91 @@ def test_herdr_action_accepts_empty_success_response(monkeypatch: pytest.MonkeyP
     lib._herdr_action("pane", "send-keys", "wX:p1", lib.HERDR_KEY_ENTER)
 
 
+def test_empty_stdout_herdr_actions_route_by_command(
+    fake_backend_state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Route by command, as the main client does: pane send-text, pane
+    # run and tab close answer only by exit status, so a zero exit
+    # with empty stdout is their success; reads and tab rename stay
+    # JSON, so an empty or garbage tab get never proves existence.
+    # The fake sits at subprocess.run, not at _herdr, so the routing
+    # under test is not assumed.
+    calls: list[tuple[str, ...]] = []
+    keeper_present = False
+
+    def envelope(payload: object) -> str:
+        return json.dumps({"result": payload})
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal keeper_present
+        args = tuple(argv[1:])
+        calls.append(args)
+
+        def answer(
+            stdout: str = "", *, returncode: int = 0, stderr: str = ""
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args=argv, returncode=returncode, stdout=stdout, stderr=stderr
+            )
+
+        if args == ("workspace", "list"):
+            return answer(envelope({"workspaces": [
+                {"label": lib.HERDR_WORKSPACE_LABEL, "workspace_id": "wT"}
+            ]}))
+        if args == ("tab", "list", "--workspace", "wT"):
+            tabs = (
+                [{"label": agent_keeper.KEEPER_LABEL, "tab_id": "wT:tkeeper"}]
+                if keeper_present else []
+            )
+            return answer(envelope({"tabs": tabs}))
+        if args[:2] == ("tab", "create") and agent_keeper.KEEPER_LABEL in args:
+            keeper_present = True
+            return answer(envelope({"tab": {
+                "tab_id": "wT:tkeeper", "active_pane_id": "wT:pkeeper"
+            }}))
+        if args[:2] == ("tab", "create"):
+            return answer(envelope({
+                "tab": {"tab_id": "wT:tlaunch"}, "root_pane": {"pane_id": "wT:plaunch"}
+            }))
+        if args[:2] in {("pane", "run"), ("pane", "send-text")}:
+            return answer()
+        if args[:2] == ("tab", "rename"):
+            return answer(returncode=1, stderr="rename refused\n")
+        if args == ("tab", "get", "wT:tlaunch"):
+            return answer(envelope({"tab": {"tab_id": "wT:tlaunch"}}))
+        if args == ("tab", "get", "wT:tempty"):
+            return answer()
+        if args == ("tab", "get", "wT:tgarbage"):
+            return answer("not json\n")
+        if args[:2] == ("tab", "close"):
+            if args[2] == "wT:tkeeper":
+                keeper_present = False
+            return answer()
+        raise AssertionError(f"unexpected herdr call: {args!r}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert agent_keeper.ensure(interval=7) == 0
+    printed = capsys.readouterr().out
+    assert "[keeper] created wT:tkeeper pane=wT:pkeeper (status every 7s)" in printed
+    assert "could NOT start the status loop" not in printed
+
+    assert agent_keeper.retire() == 0
+    assert capsys.readouterr().out == "[keeper] closed wT:tkeeper\n"
+
+    for tab_id in ("wT:tempty", "wT:tgarbage"):
+        with pytest.raises(lib.AgentOperationError) as invalid:
+            lib._herdr("tab", "get", tab_id)
+        assert invalid.value.code == "herdr_api_invalid"
+
+    # The empty cleanup close worked, so the rename error stands.
+    with pytest.raises(lib.AgentOperationError) as launched:
+        lib._launch_herdr_window("worker", str(fake_backend_state), "true")
+    assert launched.value.code == "herdr_api_failed"
+    assert "rename refused" in launched.value.message
+    assert ("tab", "close", "wT:tlaunch") in calls
+
+
 def test_herdr_accepts_successful_agent_wait_result(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         subprocess,
@@ -334,11 +419,15 @@ def test_keeper_status_child_inherits_selected_state_and_policy(
     loops: list[str] = []
 
     def herdr(*args: str) -> dict[str, object]:
-        if args[:2] == ("pane", "send-text"):
-            loops.append(args[-1])
+        assert args[:2] != ("pane", "send-text"), "send-text answers by exit status"
         return {"tab": {"active_pane_id": "wT:p1"}}
 
+    def herdr_action(*args: str) -> None:
+        assert args[:2] == ("pane", "send-text")
+        loops.append(args[-1])
+
     monkeypatch.setattr(lib, "_herdr", herdr)
+    monkeypatch.setattr(lib, "_herdr_action", herdr_action)
     assert agent_keeper.ensure(interval=7) == 0
     command = loops[0].replace("sleep 7; done", "break; done")
     result = subprocess.run(["/bin/bash", "-c", command], cwd=fake_backend_state.parent, env={"PATH": "/usr/bin:/bin"}, check=True, text=True, capture_output=True)
@@ -822,12 +911,16 @@ def test_herdr_teardown_closes_only_its_tab_not_the_shared_workspace(
     cwd.mkdir(parents=True)
     calls: list[tuple[str, ...]] = []
 
-    def herdr(*args: str, timeout_s: float | None = None) -> dict[str, object]:
+    def herdr_action(*args: str, timeout_s: float | None = None) -> None:
         del timeout_s
         calls.append(args)
-        return {}
 
-    monkeypatch.setattr(lib, "_herdr", herdr)
+    def no_json_herdr(*args: str, timeout_s: float | None = None) -> dict[str, object]:
+        del timeout_s
+        raise AssertionError(f"tab close answers by exit status, not JSON: {args}")
+
+    monkeypatch.setattr(lib, "_herdr", no_json_herdr)
+    monkeypatch.setattr(lib, "_herdr_action", herdr_action)
 
     lib._kill_herdr_window(_tui_record("tui-close", cwd))
 

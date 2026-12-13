@@ -126,7 +126,7 @@ def ensure(interval: int = DEFAULT_INTERVAL_SECONDS) -> int:
     # failure to start it degrades the view, never the fix. Report it loudly
     # rather than pretending the keeper is fully armed.
     try:
-        lib._herdr("pane", "send-text", pane_id, loop + "\n")
+        lib._herdr_action("pane", "send-text", pane_id, loop + "\n")
         print(f"[keeper] created {tab_id} pane={pane_id} (status every {interval}s)")
     except Exception as exc:  # noqa: BLE001 - visible degradation, not silence
         print(
@@ -151,7 +151,7 @@ def retire(force: bool = False) -> int:
         print("[keeper] none present")
         return 0
     try:
-        lib._herdr("tab", "close", tab_id)
+        lib._herdr_action("tab", "close", tab_id)
         print(f"[keeper] closed {tab_id}")
     except Exception as exc:  # noqa: BLE001 - loud, never silent
         print(f"[keeper] WARNING: could not close {tab_id}: {exc}")

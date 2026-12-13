@@ -1640,6 +1640,11 @@ def _herdr(*args: str, timeout_s: Optional[float] = None) -> dict[str, object]:
     ``wait agent-status`` transition instead responds with a top-level event,
     so preserve that envelope for its caller rather than misclassifying the
     confirmed transition as malformed JSON.
+
+    Only commands that answer JSON belong here (reads, creates, tab
+    rename, agent wait), so empty stdout stays ``herdr_api_invalid``:
+    an empty read must never prove existence. Commands that answer
+    only by exit status go through ``_herdr_action``.
     """
     stdout = _herdr_stdout(*args, timeout_s=timeout_s)
     try:
@@ -1670,7 +1675,13 @@ def _herdr(*args: str, timeout_s: Optional[float] = None) -> dict[str, object]:
 
 
 def _herdr_action(*args: str, timeout_s: Optional[float] = None) -> None:
-    """Run a mutating Herdr command, including commands whose success is empty."""
+    """Run a Herdr command that answers only by exit status.
+
+    Pane run, pane send-text, pane send-keys and tab close take
+    this route in the main client, and some print nothing on
+    success, so exit 0 is the whole answer and stdout is not
+    validated.
+    """
     _herdr_stdout(*args, timeout_s=timeout_s)
 
 
@@ -1789,7 +1800,7 @@ def _launch_herdr_window(name: str, cwd: str, wrapper_cmd: str) -> str:
     except Exception as exc:
         if _herdr_tab_exists(tab_id):
             try:
-                _herdr("tab", "close", tab_id)
+                _herdr_action("tab", "close", tab_id)
             except AgentOperationError as cleanup_exc:
                 raise AgentOperationError(
                     "herdr_cleanup_failed",
@@ -1940,7 +1951,7 @@ def _launch_herdr_tui(
     except Exception as exc:
         if _herdr_tab_exists(tab_id):
             try:
-                _herdr("tab", "close", tab_id)
+                _herdr_action("tab", "close", tab_id)
             except AgentOperationError as cleanup_exc:
                 raise AgentOperationError(
                     "herdr_cleanup_failed",
@@ -1968,7 +1979,7 @@ def _kill_herdr_window(rec: AgentRecord) -> None:
     # harnesses. A local registry cannot prove that it has no other tabs, so
     # never close the workspace while tearing down one agent.
     if rec.tmux_target:
-        _herdr("tab", "close", rec.tmux_target)
+        _herdr_action("tab", "close", rec.tmux_target)
 
 
 def backend_available(backend: str) -> bool:

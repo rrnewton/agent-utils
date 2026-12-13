@@ -35,8 +35,12 @@ fn herdr_bin() -> String {
     std::env::var("HERDR_BIN").unwrap_or_else(|_| "herdr".to_owned())
 }
 
-fn herdr(args: &[&str]) -> Result<Value> {
-    let (code, stdout, stderr) = run(&herdr_bin(), args);
+/// One Herdr request by exit status, returning successful stdout
+/// verbatim; a refusal keeps stderr else stdout else the exit code.
+/// The binary is a parameter because `HERDR_BIN` is process-wide
+/// and the unit test must not race its siblings over it.
+fn herdr_stdout(bin: &str, args: &[&str]) -> Result<String> {
+    let (code, stdout, stderr) = run(bin, args);
     if code != 0 {
         let detail = {
             let text = stderr.trim();
@@ -53,6 +57,14 @@ fn herdr(args: &[&str]) -> Result<Value> {
         };
         return Err(format!("herdr {} failed: {detail}", args.join(" ")));
     }
+    Ok(stdout)
+}
+
+/// One Herdr request that answers JSON (reads, creates, tab rename),
+/// so empty stdout stays invalid: an empty read must never prove
+/// existence.
+fn herdr(bin: &str, args: &[&str]) -> Result<Value> {
+    let stdout = herdr_stdout(bin, args)?;
     let value: Value = serde_json::from_str(&stdout).map_err(|error| {
         format!(
             "herdr {} returned invalid API JSON: {error}",
@@ -60,6 +72,14 @@ fn herdr(args: &[&str]) -> Result<Value> {
         )
     })?;
     Ok(value.get("result").cloned().unwrap_or(value))
+}
+
+/// One Herdr command that answers only by exit status. Pane run and
+/// tab close take this route in the main client, and pane run prints
+/// nothing on success, so exit 0 is the whole answer and stdout is
+/// not validated.
+fn herdr_action(bin: &str, args: &[&str]) -> Result<()> {
+    herdr_stdout(bin, args).map(|_| ())
 }
 
 fn herdr_not_found(error: &str) -> bool {
@@ -284,8 +304,8 @@ fn break_runner_pane(row: &Map<String, Value>, name: &str) -> Result<Option<Stri
     Ok(Some(pane))
 }
 
-fn herdr_tab_exists(tab: &str) -> Result<bool> {
-    match herdr(&["tab", "get", tab]) {
+fn herdr_tab_exists(bin: &str, tab: &str) -> Result<bool> {
+    match herdr(bin, &["tab", "get", tab]) {
         Ok(_) => Ok(true),
         Err(error) if herdr_not_found(&error) => Ok(false),
         Err(error) => Err(error),
@@ -296,7 +316,7 @@ fn herdr_workspace_label() -> String {
     std::env::var("SUBAGENTS_HERDR_WORKSPACE").unwrap_or_else(|_| "subagents".to_owned())
 }
 
-fn herdr_workspace_id(home: &Path, cwd: &str) -> Result<String> {
+fn herdr_workspace_id(bin: &str, home: &Path, cwd: &str) -> Result<String> {
     // Configured workspace from the backend config, when it still exists.
     let config_path = home.join("backend.json");
     let configured = std::fs::read_to_string(&config_path)
@@ -309,7 +329,7 @@ fn herdr_workspace_id(home: &Path, cwd: &str) -> Result<String> {
                 .map(str::to_owned)
         });
     if let Some(id) = configured {
-        if let Ok(value) = herdr(&["workspace", "get", &id]) {
+        if let Ok(value) = herdr(bin, &["workspace", "get", &id]) {
             if value
                 .get("workspace")
                 .and_then(|w| w.get("label"))
@@ -320,7 +340,7 @@ fn herdr_workspace_id(home: &Path, cwd: &str) -> Result<String> {
             }
         }
     }
-    let listed = herdr(&["workspace", "list"])?;
+    let listed = herdr(bin, &["workspace", "list"])?;
     let remember = |id: &str| {
         let path = home.join("backend.json");
         let mut config: Map<String, Value> = std::fs::read_to_string(&path)
@@ -351,15 +371,18 @@ fn herdr_workspace_id(home: &Path, cwd: &str) -> Result<String> {
             }
         }
     }
-    let created = herdr(&[
-        "workspace",
-        "create",
-        "--cwd",
-        cwd,
-        "--label",
-        "subagents",
-        "--no-focus",
-    ])?;
+    let created = herdr(
+        bin,
+        &[
+            "workspace",
+            "create",
+            "--cwd",
+            cwd,
+            "--label",
+            "subagents",
+            "--no-focus",
+        ],
+    )?;
     let id = created
         .get("workspace")
         .and_then(|w| w.get("workspace_id"))
@@ -370,19 +393,28 @@ fn herdr_workspace_id(home: &Path, cwd: &str) -> Result<String> {
     Ok(id)
 }
 
-fn launch_herdr_window(home: &Path, name: &str, cwd: &str, command: &str) -> Result<String> {
-    let workspace = herdr_workspace_id(home, cwd)?;
-    let created = herdr(&[
-        "tab",
-        "create",
-        "--workspace",
-        &workspace,
-        "--cwd",
-        cwd,
-        "--label",
-        "subagent",
-        "--no-focus",
-    ])?;
+fn launch_herdr_window(
+    bin: &str,
+    home: &Path,
+    name: &str,
+    cwd: &str,
+    command: &str,
+) -> Result<String> {
+    let workspace = herdr_workspace_id(bin, home, cwd)?;
+    let created = herdr(
+        bin,
+        &[
+            "tab",
+            "create",
+            "--workspace",
+            &workspace,
+            "--cwd",
+            cwd,
+            "--label",
+            "subagent",
+            "--no-focus",
+        ],
+    )?;
     let tab = created
         .get("tab")
         .and_then(|t| t.get("tab_id"))
@@ -395,16 +427,19 @@ fn launch_herdr_window(home: &Path, name: &str, cwd: &str, command: &str) -> Res
         .and_then(Value::as_str)
         .ok_or_else(|| "Herdr did not return a tab and root pane".to_owned())?
         .to_owned();
-    let run_result = herdr(&[
-        "pane",
-        "run",
-        &pane,
-        &format!("/bin/bash -lc {}", shell_quote(command)),
-    ])
-    .and_then(|_| herdr(&["tab", "rename", &tab, name]));
+    let run_result = herdr_action(
+        bin,
+        &[
+            "pane",
+            "run",
+            &pane,
+            &format!("/bin/bash -lc {}", shell_quote(command)),
+        ],
+    )
+    .and_then(|()| herdr(bin, &["tab", "rename", &tab, name]));
     if let Err(error) = run_result {
-        if herdr_tab_exists(&tab).unwrap_or(false) {
-            let _ = herdr(&["tab", "close", &tab]);
+        if herdr_tab_exists(bin, &tab).unwrap_or(false) {
+            let _ = herdr_action(bin, &["tab", "close", &tab]);
         }
         return Err(error);
     }
@@ -430,7 +465,7 @@ fn window_exists(row: &Map<String, Value>) -> Result<bool> {
     if backend == "tmux" {
         Ok(tmux_target_exists(&target))
     } else {
-        Ok(!target.is_empty() && herdr_tab_exists(&target)?)
+        Ok(!target.is_empty() && herdr_tab_exists(&herdr_bin(), &target)?)
     }
 }
 
@@ -569,7 +604,7 @@ pub fn recreate_window(home: &Path, name: &str) -> Result<Value> {
             let session = target.split(':').next().unwrap_or("subagents").to_owned();
             launch_tmux_window(name, &row_text(&row, "cwd"), &command, Some(&session))
         } else {
-            launch_herdr_window(home, name, &row_text(&row, "cwd"), &command)
+            launch_herdr_window(&herdr_bin(), home, name, &row_text(&row, "cwd"), &command)
         };
         let target = launched.map_err(|error| {
             format!("failed to create transcript-view window for '{name}': {error}")
@@ -624,5 +659,80 @@ mod tests {
             .unwrap_err()
             .contains("interactive TUI"));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_pane_run_launches_and_empty_tab_get_stays_invalid() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // Pane run prints nothing on success: routed through the
+        // JSON reader, a repair launch ran its command, read the
+        // success as invalid JSON, and closed the tab it had just
+        // launched into. Tab rename and tab get stay JSON.
+        let root = std::env::temp_dir().join(format!(
+            "worker-repair-empty-actions-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let fake = root.join("fake-herdr.sh");
+        std::fs::write(
+            &fake,
+            r#"#!/bin/bash
+dir=$(dirname "$0")
+printf '%s\n' "$*" >> "$dir/calls.log"
+case "$*" in
+"workspace list") printf '{"result":{"workspaces":[{"label":"%s","workspace_id":"wT"}]}}\n' "${SUBAGENTS_HERDR_WORKSPACE:-subagents}" ;;
+"tab create"*) echo '{"result":{"tab":{"tab_id":"wT:t9"},"root_pane":{"pane_id":"wT:p9"}}}' ;;
+"pane run"*) ;;
+"tab rename wT:t9 refused") echo 'rename refused' >&2; exit 1 ;;
+"tab rename"*) echo '{"result":{}}' ;;
+"tab get wT:t9") echo '{"result":{"tab":{"tab_id":"wT:t9"}}}' ;;
+"tab get wT:tempty") ;;
+"tab close wT:t9") ;;
+*) echo "fake herdr: unsupported $*" >&2; exit 2 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = fake.to_string_lossy().into_owned();
+        let calls = || std::fs::read_to_string(root.join("calls.log")).unwrap();
+
+        let home = root.join("launch");
+        std::fs::create_dir_all(&home).unwrap();
+        let cwd = home.to_string_lossy().into_owned();
+        assert_eq!(
+            launch_herdr_window(&bin, &home, "worker", &cwd, "true").unwrap(),
+            "wT:t9"
+        );
+        let logged = calls();
+        assert!(
+            logged
+                .lines()
+                .any(|line| line.starts_with("pane run wT:p9 ")),
+            "calls: {logged}"
+        );
+        assert!(
+            !logged.lines().any(|line| line.starts_with("tab close ")),
+            "a launched tab must not be closed again: {logged}"
+        );
+
+        // A rename refusal with the tab still present returns the
+        // rename error; its cleanup close is empty and best-effort.
+        let home = root.join("refused");
+        std::fs::create_dir_all(&home).unwrap();
+        let cwd = home.to_string_lossy().into_owned();
+        let error = launch_herdr_window(&bin, &home, "refused", &cwd, "true").unwrap_err();
+        assert!(error.contains("rename refused"), "launch error: {error}");
+        assert!(
+            calls().lines().any(|line| line == "tab close wT:t9"),
+            "the cleanup close must have run"
+        );
+        herdr_action(&bin, &["tab", "close", "wT:t9"]).unwrap();
+
+        let error = herdr_tab_exists(&bin, "wT:tempty").unwrap_err();
+        assert!(error.contains("invalid API JSON"), "tab get error: {error}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

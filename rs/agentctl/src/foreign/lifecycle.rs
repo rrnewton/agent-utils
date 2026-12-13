@@ -1193,6 +1193,11 @@ fn run_bounded(argv: &[String], timeout: Duration) -> Option<std::process::Outpu
 }
 
 /// One bounded Herdr request, returning its `result` object (or wait-event envelope).
+///
+/// Only commands that answer JSON belong here (reads, creates, tab
+/// rename, agent wait), so empty stdout stays `herdr_api_invalid`:
+/// an empty read must never prove existence. Commands that answer
+/// only by exit status go through `herdr_action`.
 pub fn herdr_call(
     args: &[&str],
     timeout: Option<Duration>,
@@ -1724,9 +1729,10 @@ pub fn kill_window(record: &AgentRecord) {
         .nth(1)
         .filter(|tab| !tab.is_empty())
     {
-        // Herdr: close just the agent's tab.
-        let _ = herdr_call(&["tab", "close", &record.tmux_target], None)
-            .or_else(|_| herdr_call(&["tab", "close", tab], None));
+        // Herdr: close just the agent's tab. The short-id fallback
+        // runs only on a real failure, never on an empty success.
+        let _ = herdr_action(&["tab", "close", &record.tmux_target])
+            .or_else(|_| herdr_action(&["tab", "close", tab]));
     }
 }
 
@@ -2914,7 +2920,7 @@ fn launch_tmux_window(
 
 /// Run one bounded Herdr request and return successful stdout
 /// verbatim, for the calls whose answer is plain text (pane/agent
-/// reads), not a JSON envelope.
+/// reads) or only an exit status, not a JSON envelope.
 fn herdr_stdout(args: &[&str], timeout: Duration) -> Result<String, ForeignOwnershipError> {
     let joined = args.join(" ");
     let argv: Vec<String> = std::iter::once(herdr_bin())
@@ -2945,25 +2951,14 @@ fn herdr_stdout(args: &[&str], timeout: Duration) -> Result<String, ForeignOwner
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Run a Herdr command that answers only by exit status. Pane run,
+/// pane send-text, pane send-keys and tab close take this route in
+/// the main client, and some print nothing on success, so exit 0 is
+/// the whole answer and stdout is not validated. Errors keep
+/// `herdr_stdout`'s shape, as in the other edition: stderr else
+/// stdout else the exit code, and a timeout that names its bound.
 fn herdr_action(args: &[&str]) -> Result<(), ForeignOwnershipError> {
-    let argv: Vec<String> = std::iter::once(herdr_bin())
-        .chain(args.iter().map(|arg| arg.to_string()))
-        .collect();
-    match run_bounded(&argv, herdr_api_timeout()) {
-        Some(output) if output.status.success() => Ok(()),
-        Some(output) => Err(ForeignOwnershipError {
-            code: "herdr_api_failed",
-            message: format!(
-                "herdr {} failed: {}",
-                args.join(" "),
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        }),
-        None => Err(ForeignOwnershipError {
-            code: "herdr_unavailable",
-            message: format!("Herdr probe {} failed", args.join(" ")),
-        }),
-    }
+    herdr_stdout(args, herdr_api_timeout()).map(|_| ())
 }
 
 fn herdr_orphan_window_exists(base: &Path, name: &str) -> Result<bool, ForeignOwnershipError> {
@@ -3219,8 +3214,8 @@ pub fn keeper_ensure_at(base: &Path, interval: i64) -> KeeperOutcome {
     // The tab EXISTING is what makes the last-tab refusal
     // unreachable; the status loop is a convenience, so failing to
     // start it degrades the view, never the fix.
-    match herdr_call(&["pane", "send-text", &pane_id, &format!("{status_loop}\n")], None) {
-        Ok(_) => KeeperOutcome {
+    match herdr_action(&["pane", "send-text", &pane_id, &format!("{status_loop}\n")]) {
+        Ok(()) => KeeperOutcome {
             code: 0,
             lines: vec![format!(
                 "[keeper] created {tab_id} pane={pane_id} (status every {interval}s)"
@@ -3348,7 +3343,7 @@ fn launch_herdr_window(
     .and_then(|()| herdr_call(&["tab", "rename", tab_id, name], None).map(|_| ()));
     if let Err(error) = launched {
         if herdr_call(&["tab", "get", tab_id], None).is_ok() {
-            if let Err(cleanup) = herdr_call(&["tab", "close", tab_id], None) {
+            if let Err(cleanup) = herdr_action(&["tab", "close", tab_id]) {
                 return Err(ForeignOwnershipError {
                     code: "herdr_cleanup_failed",
                     message: format!(
@@ -3500,7 +3495,7 @@ pub fn launch_herdr_tui_at(
         Ok(result) => Ok(result),
         Err(error) => {
             if herdr_call(&["tab", "get", &tab_id], None).is_ok() {
-                if let Err(cleanup) = herdr_call(&["tab", "close", &tab_id], None) {
+                if let Err(cleanup) = herdr_action(&["tab", "close", &tab_id]) {
                     return Err(ForeignOwnershipError {
                         code: "herdr_cleanup_failed",
                         message: format!(
