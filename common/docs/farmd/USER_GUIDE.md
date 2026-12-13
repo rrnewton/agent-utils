@@ -29,16 +29,22 @@ Run `farmd help <command>` for each command's exact options.
   256-bit token once and stores only its SHA-256 in `DIR/tokens/<id>.json`.
   Clients read tokens from a mode-600 `--token-file`, never argv; a wider
   mode refuses as `token-file-mode`. Identity and role come from the
-  credential, never a payload. Deleting `DIR/tokens/<id>.json` revokes it (records
-  reload per transaction). Refusals name themselves: `missing-token`,
+  credential, never a payload. An existing ID refuses as `token-exists`;
+  never redirect a mint straight at an existing token file, because the
+  shell truncates it before that refusal and the token cannot be recovered
+  from its hash. Mint to a fresh temporary file and rename it only on
+  success (the quickstart has a helper).
+  `token revoke --state DIR --id ID` revokes a token (records reload per
+  transaction). Refusals name themselves: `missing-token`,
   `bad-token`, `wrong-role`, `not-your-job`.
 - `identity --state DIR` prints the server's Ed25519 public key, creating
   the mode-600 private identity on first use. Every client pins it with
   `--server-key HEX` (required): each connection opens with a fresh client
   nonce the server signs, verified before any token or command is sent, so
-  a squatted port collects nothing. Challenge alone is not channel binding:
-  the server is an unauthenticated signing oracle, and an attacker who can
-  independently reach it can relay a victim's nonce, then sit in the
+  a squatter acting alone collects nothing. Challenge alone is not
+  channel binding: the server is an unauthenticated signing oracle, and an
+  attacker who can independently reach it can relay a victim's nonce,
+  then sit in the
   plaintext connection and steal the token. A dropped tunnel does not by
   itself prevent that — on a shared fleet the squatter usually has their
   own account and SSH route to the server host, whose loopback accepts
@@ -49,8 +55,10 @@ Run `farmd help <command>` for each command's exact options.
   can still deny service at the tunnel endpoint and use the signing
   oracle. If remote users can reach the origin, tunnel use waits for SSH
   forced-command stdio or TLS, which is also the durable fix.
-- `serve --state DIR` listens on `127.0.0.1:7411` by default and refuses any
-  non-loopback address as `non-loopback-listen`. Options, with defaults:
+- `serve --state DIR` listens on `127.0.0.1:7411` by default.
+  `--listen` also accepts a numeric loopback address or `unix:/abs/path`;
+  any other address refuses, a non-loopback one as `non-loopback-listen`.
+  Options, with defaults:
   `--lease-ms 15000`, `--protected-after-ms 1800000` (30 minutes),
   `--log-cap-bytes 8388608` (8 MiB), `--artifact-cap-bytes 67108864`
   (64 MiB), repeatable `--class-credit class=ms` (ci 7200000, benchmark
@@ -507,9 +515,9 @@ submitter; wall-clock steps move leases.
 Not yet, and not smuggled in as flags: a proven second-machine trial
 (the Unix/SSH shape and runbook exist; no fleet has run it), TLS or SSH
 forced-command stdio, HTCondor on an intended network (the loopback backend and demo exist), Docker live, deterministic-runner jobs,
-governed containers, IO/GPU caps, gate
-or hub integration, real validation, runner populations, step-level
-distribution, Windows, unowned boxes, high availability. A full bundle of a
-large repository is knowingly wasteful; origin fetch or warm clones are a
-named gate before real validation. See RELATED_WORK.md for why this exists
+governed containers, IO/GPU caps, CI-service integration, real
+validation, runner populations, step-level distribution, macOS or
+Windows, unowned boxes, high availability. A full bundle of a large
+repository is knowingly wasteful; origin fetch or warm clones are a
+prerequisite for real validation. See RELATED_WORK.md for why this exists
 beside HTCondor and other schedulers.

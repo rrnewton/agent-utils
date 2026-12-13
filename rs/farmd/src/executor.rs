@@ -602,8 +602,8 @@ impl Executor {
     }
     /// Doctor lines for one executor, and whether jobs could run here
     /// (the CLI exits nonzero when any report is unhealthy). Runs no
-    /// job, pulls nothing, starts no container; every missing
-    /// capability is a named line.
+    /// job, pulls nothing, starts no container; the gaps it can see
+    /// are named lines (SSH, the server, and a real job are not proved).
     pub fn doctor(&self, label: &str, network: &str, cpuset: bool) -> (Vec<String>, bool) {
         let mut healthy = self.kind == "host";
         let mut lines = vec![format!("{label}: executor {}", self.kind)];

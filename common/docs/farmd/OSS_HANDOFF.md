@@ -2,8 +2,9 @@
 
 Status first: a working single-binary prototype with measured local
 proof, not a fleet system and not a release. No second machine has run
-it, no signed static binary exists, Docker is unproven live, HTCondor
-runs one loopback container job behind the same CLI (HTCONDOR.md), and
+it in the records that ship here, no signed static binary exists, Docker
+is unproven live, and HTCondor runs one loopback container job behind
+the same CLI (HTCONDOR.md);
 untrusted donors are a different system.
 
 ## Problem and ceiling
@@ -17,8 +18,9 @@ a handful to a few dozen trusted boxes, file-per-record state, blobs in
 RAM under caps; see RELATED_WORK.md for why this exists beside HTCondor
 and other schedulers, and when to use them instead.
 
-Trust tiers: 0 loopback/Unix on one box; 1 SSH between trusted machines (stream-local
-forwarding today, forced-command stdio designed); 2 trusted mTLS (not
+Trust tiers: 0 loopback/Unix on one box; 1 SSH between trusted
+machines (stream-local forwarding code and runbook, second machine unrun;
+forced-command stdio designed); 2 trusted mTLS (not
 built); 3 untrusted donors — public work, quorum or a checker, never a
 green check on one result. Wide-area transport, enrollment, a registry,
 and release packaging are not built yet.
@@ -51,7 +53,8 @@ unproven live.
 Separately, and not governor evidence: two **ungoverned** container
 workers on one host built a public Ubuntu package (`ed` 1.20.1-1, chosen for
 the experiment; no signed-provenance claim) in fresh networkless digest-pinned
-containers and produced the byte-identical `.deb`, with zero
+containers and produced the byte-identical `.deb` (self-reproducibility
+on that one host and shared store, not cross-machine), with zero
 container/volume/mount/process residue across success, failure, and
 cancel, and retention reclaim proven. The same run confirmed container
 disk unenforced and `nproc` at the host width under a 2-CPU quota (since
@@ -62,14 +65,28 @@ cpuset, real container `nproc` 1 at 500 millicores and 2 at 1500). See
 
 ## Missing for OSS
 
-Signed, reproducible static releases (x86_64 and aarch64; `git` and a
-runtime stay external), install documentation beyond build-from-source,
-an enrollment ledger and uninstall, token expiry and capacity binding,
-server-key rotation, SIGTERM drain, streamed blobs, governed containers,
-IO/GPU caps, vacate-after-freeze, Windows, high availability, NAT
-endpoints, flooding quotas beyond connection pools, and attestation.
-Operations as they exist are in OPERATIONS.md; the detailed rules are in
-USER_GUIDE.md.
+A proved second-machine SSH trial (forwarding and key policy, linger and
+login state, rootless Podman without a login session, storage, clock
+steps, and tunnel loss) and an intended-network HTCondor run; a
+clean-clone, clean-prefix install record; signed, reproducible static
+releases (x86_64 and aarch64; `git` and a runtime stay external), a
+commit identity in `--version`, rolling or mixed-version upgrade, state
+migration, and proved backup and restore; SSH host-key provisioning, an
+enrollment ledger and uninstall, token expiry and capacity binding,
+server-key rotation, SIGTERM drain, and config reload; image pull,
+distribution, and wired cache eviction (the GC policy module has no
+runtime adapter or worker pass); streamed or resumable blobs and warm
+clones (reference have/want only skips re-uploading a bundle the server
+already stores for that submitter); governed containers and a hard
+container disk quota, IO/GPU caps, vacate-after-freeze; metrics and an
+audit log, a secrets channel, fair-share shares and quotas beyond class
+credits, flooding quotas beyond connection pools, and wired quorum, a
+checker, or attestation for results (the manifest decisions are not
+wired into scheduling); macOS and Windows, high availability, and NAT
+endpoints or discovery for the reference transport. Operations as they
+exist are in OPERATIONS.md; the detailed rules, limits, and non-claims
+are in USER_GUIDE.md, and `farmd help <command>` has the exact options
+for one command.
 
 On HTCondor: disposable spikes proved keyless execute boxes (advertise+read
 IDTOKEN, never POOL or DAEMON), revocation, loopback CCB reversal, and a

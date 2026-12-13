@@ -13,8 +13,10 @@ container job has run on a loopback pool (HTCONDOR.md). There is no TLS
 and no public listener: the reference server listens on numeric loopback
 or a Unix socket only. No second machine has run the SSH socket shape in
 the records that ship with this text, so a first SSH run is a trial. A
-worker is trusted to run the job and report the result honestly. Do not
-use this for public or untrusted donors.
+worker is trusted to run the job and report the result honestly. Submitted
+code is trusted too: a profile name is not provenance, and a container
+does not make hostile code safe. Do not use this for public or untrusted
+donors.
 
 A bundle job runs one committed tree. Dirty files, submodule contents,
 and LFS objects are not fetched. The server assigns the bundle hash at
@@ -25,9 +27,11 @@ default to 8 MiB, bulk blobs sit in RAM, and there is no streaming or
 resume. The server connection deadline bounds each ordinary transfer
 phase; it defaults to 30 seconds.
 
-You need Linux, Git, Bash, a linker, and Rust 1.85 or newer. There is no
-crates.io package or static binary release yet. A first build needs the
-locked crates in a cache or on the network.
+You need Linux, Git, Bash, GNU coreutils, a linker, and Rust 1.85 or
+newer. There is no crates.io package or static binary release yet. A
+first build needs the locked crates in a cache or on the network. A
+Cargo configuration that sets a default target triple is not supported
+by the install script (it pins the target directory it installs from).
 
 ```bash
 git clone https://github.com/rrnewton/agent-utils
@@ -46,14 +50,16 @@ before installing. The version alone does not identify the source.
 The bundled demo needs no container runtime. It starts one loopback server
 and two host workers, submits eight synthetic one-second jobs, collects
 each output and log, and prints the split and wall time. It proves neither
-SSH nor a container nor the governor.
+SSH nor a container nor the governor. Use a fresh directory for every
+run, as here; a reused directory already holds the demo token IDs.
 
 ```bash
 "$HOME/.local/share/farmd/demo.sh" "$(command -v farmd)" "$(mktemp -d)"
 ```
 
 There is deliberately no copy-and-paste manual farm here: a server, a
-worker, a strict-JSON worker config naming a real profile program, and
+worker, a strict-JSON worker config naming a real profile program, a
+container image chosen and seeded by exact digest where one is used, and
 tokens each live in their own terminal or unit, and no such sequence has
 been followed end to end on a second machine. OPERATIONS.md is the
 enrollment runbook, labelled as the unrun trial it is; USER_GUIDE.md has
@@ -65,8 +71,11 @@ is refused:
 ```bash
 STATE="$HOME/.local/state/farmd/server"
 mint_token() {
-  id=$1; role=$2; file=$3
-  if [ -e "$file" ]; then echo "refusing to replace $file" >&2; return 1; fi
+  local id=$1 role=$2 file=$3 tmp
+  if [ -e "$file" ] || [ -L "$file" ]; then
+    echo "refusing to replace $file" >&2; return 1
+  fi
+  mkdir -p "$(dirname "$file")" || return 1
   tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
   if farmd token mint --state "$STATE" --id "$id" --role "$role" >"$tmp"; then
     chmod 600 "$tmp" && mv "$tmp" "$file"
@@ -108,17 +117,17 @@ wide-area proof.
   capacity, encrypt traffic, or stop a running attempt when revoked.
 - If a worker stops renewing, a later server transaction expires its lease.
   The job requeues only while attempts remain and it was not cancelled;
-  another worker still has to fit and admit it. Logs, uploads, and reports
+  a worker still has to fit and admit it. Logs, uploads, and reports
   from a stale generation are refused and recorded. Lease expiry does not
   prove every process on the old worker is dead.
 - A Podman profile runs one recorded, digest-pinned container per attempt.
   The job must declare CPU and at least 8 MiB of memory. Network `none` is
   the default, no runtime socket is mounted, `/work` is writable,
   `/checkout` is read-only, the image root is read-only, and `/tmp` is a
-  bounded tmpfs. Container disk has no hard quota. Farmd never pulls an
-  image, so the operator seeds the exact digest first (image GC only
-  evicts a bounded cache it owns). Docker is unproved live, egress is
-  experimental, and governed containers do not exist yet.
+  bounded tmpfs. Container disk has no hard quota. The shipped worker
+  never pulls or prunes an image (the image-GC policy module is unwired),
+  so the operator seeds the exact digest first. Docker is unproved live,
+  egress is experimental, and governed containers do not exist yet.
 - `farmd doctor --config FILE` starts no job or container and pulls
   nothing. It inspects configured runtimes and images and names the gaps
   it can see. It does not prove SSH, the server, Git, a profile program,

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Local demo: one server, two workers,
 # eight synthetic jobs, collect every output. Loopback only, no root.
-#   cargo build --release -p farmd --manifest-path rs/Cargo.toml
-#   rs/farmd/demo.sh rs/target/release/farmd "$(mktemp -d)"
+# Fresh work directory every run (a reused one holds the demo token IDs):
+#   rs/farmd/install.sh
+#   ~/.local/share/farmd/demo.sh ~/.local/bin/farmd "$(mktemp -d)"
 set -euo pipefail
 BIN=${1:?usage: demo.sh FARMD_BINARY WORK_DIR}
 D=${2:?usage: demo.sh FARMD_BINARY WORK_DIR}

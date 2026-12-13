@@ -1,6 +1,6 @@
-//! Pull worker: dials out only, claims only when the local veto file is
-//! absent (slice 1's stand-in for local admission; no farm lease overrides
-//! it), and runs worker-configured profile argv with no shell in the job's
+//! Pull worker: dials out only, claims only when local admission allows
+//! (config, accounting, the veto file, and any governor; no farm lease
+//! overrides it), and runs worker-configured profile argv with no shell in the job's
 //! own proven process group. Host profiles are trusted code only, an
 //! accident boundary; container profiles run one ephemeral digest-pinned
 //! container per attempt (see `executor`).

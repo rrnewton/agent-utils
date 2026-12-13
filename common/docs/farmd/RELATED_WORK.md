@@ -49,7 +49,7 @@ by quorum, and clients nobody administers. That trust model is the opposite
 of trusted own code on own boxes, and replication would waste the exact
 capacity being harvested. Buildbot, Jenkins, and Buildkite are CI servers
 whose agents, verdicts, and evidence would replace rather than reuse this
-tree's ledger; their queues also assume the server assigns work to agents,
+farm's job record; their queues also assume the server assigns work to agents,
 where a host's start-only vetoes (blackouts, memory floors, measurement
 holds) need the worker to claim only when admission will actually grant.
 Hosted and self-hosted Actions runners are a consumer of a farm, not the
@@ -65,16 +65,17 @@ latency, history bloat from heartbeats, and nowhere for leases to expire.
 An HTTP hub with tokens or mTLS would be this tree's first network-facing
 server and first self-owned TLS surface, justified only by clients that
 cannot SSH; the verb protocol is kept transport-separate so it could go
-behind the same verbs later. Within this tree, the local run engine is a
-worker body rather than a queue, the DAG runner's steps share checkouts and
-caches so the cheap unit is a whole run, and the host gate stays the local
-authority a worker must obey.
+behind the same verbs later. A local run engine is a worker body rather
+than a queue, and a DAG runner's steps share checkouts and caches, so the
+cheap unit to move is a whole run; local admission stays the authority a
+worker must obey.
 
 ## What farmd keeps, and its ceiling
 
-One binary, no root, no database, state under the user's directories,
-workers that only dial out (NAT-trivial, no connect-back to broker), polling
-latency in seconds beside minute-to-hour jobs, and one reachable queue host
+One binary, no root requirement, no database, state under the user's
+directories, reference workers that only dial out to a reachable endpoint
+(no inbound worker listener, but no NAT traversal or connect-back broker),
+polling latency beside minute-to-hour jobs, and one reachable queue host
 as a single point of scheduling, not of execution. We own lease and reaper
 correctness. The intended ceiling is a handful to a few dozen trusted machines. That
 range is a design target, not a load-test result. Polling, file records,

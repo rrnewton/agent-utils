@@ -69,7 +69,7 @@ project's own rules, and reports substance back to the owner.
 | Merge queue | `merge-queue` | experimental | Runs locally: changes marked ready are ordered by priority and the exact conflict graph, chunked into batches, validated as combined trees with per-test results, and landed only when green. |
 | Change classification | `change-classify` | experimental | Classifies a change's paths against one test-footprint policy (skip, selective or full, with components), so test selection and the merge queue read the same buckets. |
 | Disk audits | `dirsize` | experimental | Total bytes and newest and oldest modification times per subtree, in parallel, so a live cache and an abandoned one of the same size read differently. |
-| Job farm | `farmd` | experimental | An experimental Linux pull-worker prototype: workers dial out and claim whole exact-commit runs only when local admission allows them, with fenced leases, capped logs, and declared artifacts; HTCondor behind the same CLI on a loopback pool. Loopback or Unix socket only; no second-machine or wide-area proof yet. |
+| Job farm | `farmd` | experimental | An experimental Linux pull-worker prototype: workers dial out and claim whole runs only when local admission allows them, with fenced leases, capped logs, and declared artifacts; HTCondor behind the same CLI on a loopback pool. Loopback or Unix socket only; no second-machine or wide-area proof yet. |
 
 **Task trackers are a la carte too.** The suite's convention is two tiers:
 GitHub Issues for serious bugs and reports from outside, and a local tracker
