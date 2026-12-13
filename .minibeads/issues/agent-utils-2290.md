@@ -7,7 +7,7 @@ labels:
 - agentctl
 - security
 created_at: 2026-11-26T07:48:00-05:00
-updated_at: 2026-12-12T22:13:00-08:00
+updated_at: 2026-12-12T23:24:00-08:00
 ---
 
 # Description
@@ -106,6 +106,16 @@ subcommand alone. That fixes contention reports and waiter records as
 well as work state. Kick, kick-all and restore-driver now share one
 printed projection that drops `expect_cmdline`, queued or finished,
 while state and request files keep it for later execution.
+
+A later review found the raw `/proc` reader dropping empty arguments
+before that derivation, so `agentctl --agentcloud-url "" send status
+<prompt>` shifted the prompt into the proved positional. The reader
+now strips only the one trailing NUL terminator, so an empty option
+value, subcommand or direct positional keeps its position (work state
+shares this reader), and the regression test goes through the raw
+cmdline bytes. The kill digest still digests the pre-existing
+`ProcessInfo` argv, which drops empty arguments in both editions, so
+runs differing only by an empty argument digest alike.
 
 One residual risk stays, and needs PID reuse: a gate journal step PID
 has no start-time proof, so a reused PID can make the sampled step's

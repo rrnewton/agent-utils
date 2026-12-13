@@ -231,13 +231,24 @@ pub(crate) fn comm_of(pid: u64) -> Option<String> {
 /// The argument vector of process `pid`, read only to derive the fields
 /// [`agentctl_action`] returns; it is never itself put in a report (#2217).
 pub(crate) fn arguments_of(pid: u64) -> Option<Vec<String>> {
-    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-    let words: Vec<String> = raw
-        .split(|byte| *byte == 0)
-        .filter(|word| !word.is_empty())
-        .map(|word| String::from_utf8_lossy(word).into_owned())
-        .collect();
-    (!words.is_empty()).then_some(words)
+    parse_arguments(&fs::read(format!("/proc/{pid}/cmdline")).ok()?)
+}
+
+/// The argument vector in raw `/proc/PID/cmdline` bytes, or `None` for an
+/// empty file. Only the one trailing NUL terminator is stripped: an empty
+/// argument keeps its position (#2290), because dropping it would shift
+/// every later token — a prompt included — into a proved position in
+/// [`agentctl_action`].
+fn parse_arguments(raw: &[u8]) -> Option<Vec<String>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let raw = raw.strip_suffix(&[0]).unwrap_or(raw);
+    Some(
+        raw.split(|byte| *byte == 0)
+            .map(|word| String::from_utf8_lossy(word).into_owned())
+            .collect(),
+    )
 }
 
 /// The agentctl subcommand and target agent a process's arguments name, without exposing the
@@ -796,6 +807,47 @@ mod tests {
         assert_eq!(report["subcommand"], json!("send"));
         assert!(report.get("agent").is_none(), "{report}");
         assert!(!report.to_string().contains(sentinel), "{report}");
+    }
+
+    #[test]
+    fn an_empty_argument_keeps_its_position_in_raw_cmdline_bytes() {
+        // #2290 review: through the raw parsing seam, not planted slices.
+        // `agentctl --agentcloud-url "" send status sentinel-prompt` is
+        // runnable (`status` is a legal agent name); dropping the empty
+        // value read `send` as the value, `status` as the subcommand and
+        // the prompt as its proved positional.
+        let words =
+            parse_arguments(b"agentctl\0--agentcloud-url\0\0send\0status\0sentinel-prompt\0")
+                .unwrap();
+        assert_eq!(
+            words,
+            arguments(&[
+                "agentctl",
+                "--agentcloud-url",
+                "",
+                "send",
+                "status",
+                "sentinel-prompt"
+            ])
+        );
+        assert_eq!(
+            agentctl_action(&words),
+            Some(("send".to_owned(), Some("status".to_owned())))
+        );
+        let report = report_for(4242, Some("agentctl".to_owned()), Some(&words));
+        assert!(!report.to_string().contains("sentinel-prompt"), "{report}");
+        // An empty direct positional names no agent, and keeps the prompt
+        // out of that position; an empty subcommand proves nothing.
+        let words = parse_arguments(b"agentctl\0send\0\0sentinel-prompt\0").unwrap();
+        assert_eq!(agentctl_action(&words), Some(("send".to_owned(), None)));
+        let words = parse_arguments(b"agentctl\0\0send\0lane\0").unwrap();
+        assert_eq!(agentctl_action(&words), None);
+        // Only one trailing terminator goes: a final empty argument stays.
+        assert_eq!(
+            parse_arguments(b"agentctl\0send\0\0"),
+            Some(arguments(&["agentctl", "send", ""]))
+        );
+        assert_eq!(parse_arguments(b""), None);
     }
 
     #[test]
