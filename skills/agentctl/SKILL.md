@@ -61,7 +61,10 @@ Use the installed command as the authority:
   need delivery proof in this turn. Its JSON names the recipient (`agent`, `pane`) and the
   `receipt` command; `agentctl receipt NAME ID` later says delivered, pending, failed (with
   `reached_pane`: `yes` never resend, `no` resend) or set aside, and the watcher tells you once if
-  it is filed failed (#2874 agentctl-send-pending-no-recipient).
+  it is filed failed (#2874 agentctl-send-pending-no-recipient). Where `watch-agents` runs, send
+  no completion message at all (#3014 agentctl-notice-digest): your verdict, reply, and handoff
+  are the report, with the idle episode as backstop; still send for a question, or when no
+  watcher runs. Run one watcher, not `watch-agents` and `inbox watch` together.
 - `agentctl send --to-manager --file PROMPT` / `agentctl send --to-children --file PROMPT`
   (relationship addressing: `--to-manager` delivers to your recorded
   `managed_by` without naming it — with no manager, to the designated coordinator, said so in the

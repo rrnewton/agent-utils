@@ -62,10 +62,12 @@ Start, message, read, and stop agents only through `agentctl`, never with raw te
 commands. `agentctl send` opens every prompt with a sender header
 (`[from NAME via agentctl · reply: agentctl send NAME]`); a line typed into a pane with
 `herdr pane send-text` carries none, so its reader cannot tell who wrote it. Say so in every
-brief: agents message each other with `agentctl send`, never by raw pane typing, and a lane
-messaging you (its coordinator) uses `agentctl send --queue-only` unless it needs delivery proof
-in that turn, so its turn never blocks on a busy coordinator and its harness cannot move a send
-to the background and leave it counted as running (#2045 agentctl-muse-phantom-background-send).
+brief: agents message each other with `agentctl send`, never by raw pane typing. Where
+`watch-agents` runs, a lane sends no completion message at all (#3014 agentctl-notice-digest):
+its verdict, reply, and handoff are the report, with the idle episode as backstop. It still
+sends for a question, or when no watcher runs; that send uses `agentctl send --queue-only`
+unless it needs delivery proof in that turn, so its turn never blocks on a busy coordinator
+and its harness cannot move a send to the background and leave it counted as running (#2045 agentctl-muse-phantom-background-send).
 If a suite tool fails or lacks a capability, report it (and fix it in agent-utils if
 that is your job) rather than routing around it.
 
@@ -169,8 +171,13 @@ that adds or removes support for one harness.
 - Pause automation (`agentctl pause`) before a human types into the same terminal.
 - Keep a sensible number of agents busy on real tasks; idle agents and idle slots are cost.
   Stop an agent whose task is done instead of handing it unrelated work ("Agent lifetime").
-  Where `agentctl watch-agents` runs, a child that ends its turn with a `DONE:` or `BLOCKED:`
-  verdict reaches you at once as a `child-done` notice; act on it rather than waiting for a sweep.
+  Where `agentctl watch-agents` runs, finishes, status requests, and the other episodes reach
+  each manager as one digest (#3014): the first routine notice after a quiet period goes in
+  that pass, later routine digests keep `--min-notice-interval` (default 600 seconds), and a
+  blocked agent, a `BLOCKED:` verdict, a dead agent, or a red alert bypasses it with the
+  pending routine lines. Act on the digest rather than waiting for a sweep, and run one
+  watcher, not `watch-agents` and `inbox watch` together. Give each manager its own tick
+  config, state directory, and recipient.
 
 ## Slot lifecycle
 
@@ -280,8 +287,9 @@ it in the harness `AGENTS.md`, and commit the harness.
 The harness `AGENTS.md` lists which optional tools are installed. If the owner asks for one that
 is not, follow the `agent-utils-setup` skill's "Add a tool later" section. The usual roles:
 
-- `tick-hub`: a timer runs one tick and delivers its `ACTION:` lines to you with `agentctl send`.
-  Treat them like any other request.
+- `tick-hub`: a timer runs one tick per manager and delivers only its actionable lines,
+  queue-only, and never spends cadence while the last tick still waits unread. Treat them
+  like any other request.
 - `herdr-run`: run an allowlisted command in a visible pane outside your sandbox.
 - `dagrun`: run the project's validation graph locally under resource limits.
 - `wrkviz`: build a timeline of what you and your subagents did.

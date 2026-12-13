@@ -363,8 +363,10 @@ Sandbox off (`cgroup`):
   --owner-pid <pid> --expected-generation <n>.
 - Message the coordinator or another agent only with agentctl send NAME TEXT, which opens the
   prompt with a sender header naming you; never type into a pane with herdr pane send-text or
-  herdr pane run. To the coordinator use agentctl send --queue-only NAME TEXT unless you need
-  delivery proof in this turn: it returns at once and is delivered when the coordinator is ready.
+  herdr pane run. Where watch-agents runs, send no completion message: your DONE: or BLOCKED:
+  verdict, reply, and handoff are the report, with the idle episode as backstop. Still send
+  for a question, or when no watcher runs, with agentctl send --queue-only NAME TEXT unless
+  you need delivery proof in this turn.
 - Then reply with a short summary. The coordinator stops you and removes the slot.
 ```
 
@@ -377,8 +379,10 @@ Sandbox on (`userns` or `root`):
   repository's rules require.
 - Message the coordinator or another agent only with agentctl send NAME TEXT, which opens the
   prompt with a sender header naming you; never type into a pane with herdr pane send-text or
-  herdr pane run. To the coordinator use agentctl send --queue-only NAME TEXT unless you need
-  delivery proof in this turn: it returns at once and is delivered when the coordinator is ready.
+  herdr pane run. Where watch-agents runs, send no completion message: your DONE: or BLOCKED:
+  verdict, reply, and handoff are the report, with the idle episode as backstop. Still send
+  for a question, or when no watcher runs, with agentctl send --queue-only NAME TEXT unless
+  you need delivery proof in this turn.
 - When done, reply with your handoff: what changed, the commit, how it was validated, and open
   questions. The coordinator stops you and removes the slot after its time-to-live.
 ```
@@ -570,10 +574,14 @@ link to `.agents/skills/` if it has one, and commit the harness. For each tool, 
   tick without changing state), and the `.service` and `.timer` files to
   `~/.config/systemd/user/<repo>-tick-hub.{service,timer}` with the placeholders filled (keep a
   tracked copy under `$H/systemd/`). Then `systemctl --user daemon-reload` and
-  `systemctl --user enable --now <repo>-tick-hub.timer`. `tick-deliver` sends the tick's output to
-  the registered `coordinator` session with `agentctl send`; a message that has to wait because
-  the coordinator is busy stays queued and goes out on the next tick. Add `.tick-hub/` to the
-  harness `.gitignore`.
+  `systemctl --user enable --now <repo>-tick-hub.timer`. Give each manager its own config,
+  state directory, and recipient (`tick-deliver MANAGER ops-MANAGER.yaml .tick-MANAGER`, one
+  timer each), never one tick fanning every manager's work into the top coordinator (#3014).
+  `tick-deliver` checks the last message's receipt before anything else, spends no cadence
+  while it waits unread, and delivers only `ACTION`, `ERROR`, `NO_RESULT`, `SKIPPED`, and
+  stale or missing `HEALTH` lines under their reminder headers, queue-only with a one-hour
+  TTL. Run one watcher, not `watch-agents` and `inbox watch` together. Add each tick state
+  directory to the harness `.gitignore`.
 - **dagrun**: it runs a DAG file owned by the primary repository (often `validation.dag.yaml`).
   Use `dagrun quickstart` to write one with the owner; it needs a user systemd manager and cgroup
   v2 for its resource limits.

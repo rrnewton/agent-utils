@@ -1,0 +1,556 @@
+//! #3014 agentctl-notice-digest: a finish and a status request ride the
+//! per-recipient digest, urgency bypasses the interval with the routine
+//! lines beside it, and one turn notices once per escalation level.
+
+use super::*;
+
+/// An observation of `name` whose transcript ended a turn at `end`.
+fn ended(name: &str, status: &str, screen: &str, end: f64) -> Observation {
+    let mut observation = observation(name, status, Some(screen));
+    observation.transcript = Some(Activity {
+        turn_ends: vec![crate::idle::TurnEnd {
+            at: end,
+            outcome: "completed".to_owned(),
+        }],
+        ..Activity::default()
+    });
+    observation
+}
+
+/// One pending notice, due at `due_at`, for a direct flush.
+fn digest_notice(agent: &str, kind: EpisodeKind, detail: &str, due_at: f64) -> PendingNotice {
+    PendingNotice {
+        agent: agent.to_owned(),
+        kind,
+        since: due_at,
+        detail: detail.to_owned(),
+        next: Vec::new(),
+        recipient: None,
+        redirected: false,
+        delivery: None,
+        retry: Retry::default(),
+        idle_level: kind.idle_escalation().then_some(0),
+        due_at: Some(due_at),
+        turn_end_at: None,
+        turn_stamp: None,
+    }
+}
+
+fn landing_directory(name: &str) -> PathBuf {
+    let directory = std::env::temp_dir().join(format!(
+        "agentctl-agent-watch-digest-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&directory);
+    directory
+}
+
+#[test]
+fn many_finishes_and_routine_episodes_arrive_as_one_digest_per_recipient() {
+    let directory = landing_directory("many");
+    let queue = crate::landing_queue::path(&directory);
+    crate::landing_queue::hold(&queue, "next-lane", "lane-a", "gate green", 0.0).unwrap();
+    let mut options = options();
+    options.landing_queue = Some(queue);
+    options.idle = Duration::from_secs(300);
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut state = WatchState {
+        last_notice_at: Some(0.0),
+        ..WatchState::default()
+    };
+    state.last_notice_by.insert("lieutenant".to_owned(), 0.0);
+    let mut notifier = RecordingNotifier::default();
+    let seen = || {
+        let mut lane_c = observation("lane-c", "idle", Some(DONE_SCREEN));
+        lane_c.recipient = Some("lieutenant".to_owned());
+        let mut lieutenant = observation("lieutenant", "idle", Some(IDLE_SCREEN));
+        lieutenant.has_delivered = false;
+        vec![
+            observation("lane-a", "idle", Some(DONE_SCREEN)),
+            observation("lane-b", "idle", Some(DONE_SCREEN)),
+            observation("idler", "idle", Some(IDLE_SCREEN)),
+            lane_c,
+            lieutenant,
+        ]
+    };
+    let mut probe = ScriptedProbe(vec![seen(), seen(), seen()]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 300.0, &options);
+    assert!(notifier.sent.is_empty(), "{:?}", notifier.sent);
+    let report = pass(&mut probe, &mut notifier, &mut state, 600.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{report} {:?}", notifier.sent);
+    let coordinator = &notifier
+        .sent
+        .iter()
+        .find(|(to, ..)| to == "coordinator")
+        .unwrap()
+        .1;
+    for agent in ["lane-a", "lane-b", "idler"] {
+        assert_eq!(
+            coordinator
+                .lines()
+                .filter(|line| line.starts_with(&format!("- {agent}:")))
+                .count(),
+            1,
+            "{coordinator}"
+        );
+    }
+    assert!(
+        coordinator.lines().any(|line| line.starts_with("- lane-a:")
+            && line.contains("DONE: the thing is complete")
+            && line.contains("Landing queue: next-lane (gate green) waited on lane-a")),
+        "{coordinator}"
+    );
+    assert_eq!(coordinator.matches("agentctl read NAME").count(), 1);
+    assert!(!coordinator.contains("lane-c"), "{coordinator}");
+    let lieutenant = &notifier
+        .sent
+        .iter()
+        .find(|(to, ..)| to == "lieutenant")
+        .unwrap()
+        .1;
+    assert!(lieutenant.contains("- lane-c:"), "{lieutenant}");
+    assert!(!lieutenant.contains("lane-a"), "{lieutenant}");
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn the_first_routine_notice_goes_that_pass_and_zero_batches_per_pass() {
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![vec![observation("lane", "idle", Some(DONE_SCREEN))]]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "no fixed cadence after quiet");
+
+    options.min_notice_interval = Duration::ZERO;
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![
+            observation("lane-a", "idle", Some(DONE_SCREEN)),
+            observation("lane-b", "idle", Some(DONE_SCREEN)),
+        ],
+        vec![
+            observation("lane-a", "idle", Some(DONE_SCREEN)),
+            observation("lane-b", "idle", Some(DONE_SCREEN)),
+            observation("lane-c", "idle", Some(DONE_SCREEN)),
+        ],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert!(notifier.sent[1].1.contains("- lane-c:"));
+}
+
+#[test]
+fn urgent_notices_bypass_carry_routine_lines_and_reset_the_interval() {
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut red = digest_notice("urgent", EpisodeKind::IdleNoVerdict, "", 1_020.0);
+    red.since = 1_020.0 - 90_000.0;
+    red.idle_level = Some(3);
+    let urgent = [
+        digest_notice(
+            "urgent",
+            EpisodeKind::ApprovalPrompt,
+            "Do you want to proceed?",
+            1_020.0,
+        ),
+        digest_notice(
+            "urgent",
+            EpisodeKind::ChildDone,
+            "BLOCKED: a decision is needed",
+            1_020.0,
+        ),
+        digest_notice("urgent", EpisodeKind::Dead, "gone", 1_020.0),
+        red,
+    ];
+    for notice in urgent {
+        let red = notice.idle_level.is_some_and(|level| level >= 3);
+        let mut state = WatchState {
+            last_notice_at: Some(1_000.0),
+            pending: vec![
+                digest_notice(
+                    "routine",
+                    EpisodeKind::ChildDone,
+                    "DONE: quiet work",
+                    1_010.0,
+                ),
+                notice,
+            ],
+            ..WatchState::default()
+        };
+        let mut notifier = RecordingNotifier::default();
+        let (row, _) = flush_notices(&mut state, &mut notifier, 1_030.0, &options);
+        assert_eq!(notifier.sent.len(), 1, "{row}");
+        let text = &notifier.sent[0].1;
+        assert!(
+            text.find("- urgent:").unwrap() < text.find("- routine:").unwrap(),
+            "urgent first, routine in the same message: {text}"
+        );
+        assert_eq!(state.last_notice_at, Some(1_030.0), "the interval resets");
+        assert_eq!(notifier.expiring[0].2, None, "a digest never supersedes");
+        if red {
+            assert_eq!(notifier.expiring[0].1, None, "red never expires unread");
+        }
+        state.pending.push(digest_notice(
+            "later",
+            EpisodeKind::ChildDone,
+            "DONE: more",
+            1_100.0,
+        ));
+        let (row, _) = flush_notices(&mut state, &mut notifier, 1_100.0, &options);
+        assert_eq!(row["reason"], "rate limited", "{row}");
+        flush_notices(&mut state, &mut notifier, 1_630.0, &options);
+        assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    }
+}
+
+#[test]
+fn blocked_is_urgent_by_its_marker_only() {
+    let options = options();
+    let finish = |detail: &str| digest_notice("lane", EpisodeKind::ChildDone, detail, 0.0);
+    assert!(notice_urgent(&finish("BLOCKED: a decision"), &options));
+    assert!(notice_urgent(
+        &finish("turn 3: BLOCKED: a decision"),
+        &options
+    ));
+    assert!(!notice_urgent(&finish("DONE: BLOCKED: none"), &options));
+    assert!(!notice_urgent(
+        &finish("turn 3: DONE: BLOCKED: none"),
+        &options
+    ));
+    let mut custom = options.clone();
+    custom.markers = vec!["DONE:".to_owned(), "HALT:".to_owned()];
+    assert!(!notice_urgent(&finish("BLOCKED: a decision"), &custom));
+    assert!(!notice_urgent(&finish("HALT: a decision"), &custom));
+    custom.markers.push("BLOCKED:".to_owned());
+    assert!(notice_urgent(&finish("BLOCKED: a decision"), &custom));
+}
+
+#[test]
+fn a_failed_digest_releases_no_hold_and_its_retry_reuses_the_id() {
+    let directory = landing_directory("failed");
+    let queue = crate::landing_queue::path(&directory);
+    crate::landing_queue::hold(&queue, "second", "lane-a", "gate green", 0.0).unwrap();
+    let mut options = options();
+    options.landing_queue = Some(queue.clone());
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier {
+        fail_attempts: 1,
+        ..RecordingNotifier::default()
+    };
+    let seen = || {
+        vec![
+            observation("lane-a", "idle", Some(DONE_SCREEN)),
+            observation("lane-b", "idle", Some(DONE_SCREEN)),
+        ]
+    };
+    let mut probe = ScriptedProbe(vec![seen(), seen()]);
+    let report = pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    assert_eq!(report["child_done"][0]["sent"], false, "{report}");
+    assert_eq!(report["child_done"][0]["waiting"], true, "{report}");
+    assert_eq!(state.pending.len(), 2, "nothing was told");
+    assert_eq!(
+        crate::landing_queue::load(&queue).unwrap().holds[0].released_by,
+        None,
+        "a failed digest releases no hold"
+    );
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert_eq!(notifier.attempts[0], notifier.attempts[1]);
+    assert!(state.pending.is_empty());
+    assert!(crate::landing_queue::load(&queue).unwrap().holds[0]
+        .released_by
+        .is_some());
+    let _ = fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn previous_build_pending_state_digests_without_repeating_a_finish() {
+    // No #3014 field anywhere, a solo finish still pending, and a routine
+    // batch already in flight under its own id.
+    let turn = verdict_turn("DONE: the thing is complete");
+    let mut state: WatchState = serde_json::from_value(json!({
+        "agents": {
+            "lane": {
+                "screen_hash": 0, "screen_changed_at": 0.0,
+                "episode": {"kind": "child-done", "since": 0.0,
+                    "notified": false, "turn": turn}
+            },
+            "idler": {
+                "screen_hash": 0, "screen_changed_at": 0.0,
+                "episode": {"kind": "idle-no-verdict", "since": 0.0, "notified": false}
+            }
+        },
+        "pending": [
+            {"agent": "idler", "kind": "idle-no-verdict", "since": 0.0, "detail": ""},
+            {"agent": "lane", "kind": "child-done", "since": 0.0,
+             "detail": "DONE: the thing is complete"}
+        ],
+        "batches": [{"message_id": "agent-watch-old-batch",
+                     "keys": ["idler:idle-no-verdict:0"]}]
+    }))
+    .unwrap();
+    let options = options();
+    let mut notifier = RecordingNotifier::default();
+    let seen = || {
+        vec![
+            observation("lane", "idle", Some(DONE_SCREEN)),
+            observation("idler", "idle", Some(IDLE_SCREEN)),
+        ]
+    };
+    let mut probe = ScriptedProbe(vec![seen(), seen()]);
+    pass(&mut probe, &mut notifier, &mut state, 100.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert_eq!(
+        notifier.sent[0].2, "agent-watch-old-batch",
+        "an in-flight batch keeps its id"
+    );
+    assert_eq!(notifier.sent[1].1.matches("- lane:").count(), 1);
+    pass(&mut probe, &mut notifier, &mut state, 160.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "the finish is not repeated");
+    // The new state names no new episode kind and only optional fields,
+    // so the previous build's reader ignores what it does not know.
+    let written = serde_json::to_value(&state).unwrap();
+    assert!(written["agents"]["lane"]["turn_notice"].is_object());
+    assert_eq!(written["agents"]["lane"]["episode"]["kind"], "child-done");
+}
+
+#[test]
+fn one_turn_notices_once_per_level_whichever_kind_is_read_later() {
+    const END: f64 = 10_000.0;
+    let options = options();
+    // Finish first, then the same end read as idle, then as a finish again.
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, END, &options);
+    assert_eq!(notifier.sent.len(), 1, "the finish");
+    pass(&mut probe, &mut notifier, &mut state, END + 900.0, &options);
+    assert_eq!(
+        notifier.sent.len(),
+        1,
+        "no idle threshold for the same turn"
+    );
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 14_400.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 2, "the 4-hour level, once");
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 18_000.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 2, "the verdict again repeats no level");
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 86_401.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 3, "red still fires");
+    assert_eq!(notifier.expiring[2].1, None);
+
+    // Idle first, then the verdict for the same end.
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![ended("lane", "idle", IDLE_SCREEN, END)],
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, END + 900.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "the idle threshold");
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 1_000.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 1, "no finish at the same level");
+    pass(
+        &mut probe,
+        &mut notifier,
+        &mut state,
+        END + 14_400.0,
+        &options,
+    );
+    assert_eq!(notifier.sent.len(), 2, "the next level still fires");
+}
+
+#[test]
+fn a_finish_without_a_turn_end_suppresses_the_idle_threshold_until_working() {
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![observation("lane", "idle", Some(DONE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "working", Some("◆ working\n"))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 960.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    pass(&mut probe, &mut notifier, &mut state, 1_020.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 1_080.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 1_980.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "idleness after new work notices");
+}
+
+#[test]
+fn a_pending_finish_read_as_idle_keeps_the_verdict_line() {
+    let mut options = options();
+    options.idle = Duration::from_secs(300);
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut state = WatchState {
+        last_notice_at: Some(0.0),
+        ..WatchState::default()
+    };
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![observation("lane", "idle", Some(DONE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+        vec![observation("lane", "idle", Some(IDLE_SCREEN))],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 60.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 120.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 420.0, &options);
+    assert!(notifier.sent.is_empty());
+    pass(&mut probe, &mut notifier, &mut state, 600.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert!(notifier.sent[0].1.contains("DONE: the thing is complete"));
+    assert_eq!(notifier.sent[0].1.matches("- lane:").count(), 1);
+}
+
+#[test]
+fn a_model_error_after_a_finish_still_notices() {
+    const END: f64 = 10_000.0;
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut failed = observation("lane", "idle", Some("❯ \n"));
+    failed.harness = Some("muse".to_owned());
+    let mut activity = failed_turn(Some(503), "overloaded_error", END);
+    activity.turn_ends = vec![crate::idle::TurnEnd {
+        at: END,
+        outcome: "failed".to_owned(),
+    }];
+    failed.transcript = Some(activity);
+    let mut probe = ScriptedProbe(vec![
+        vec![ended("lane", "idle", DONE_SCREEN, END)],
+        vec![failed],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, END, &options);
+    pass(&mut probe, &mut notifier, &mut state, END + 900.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert!(
+        notifier.sent[1].1.contains("- lane:"),
+        "{}",
+        notifier.sent[1].1
+    );
+}
+
+#[test]
+fn a_status_request_and_an_episode_are_one_prompt_and_a_repage_keeps_one_live_copy() {
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut lane = observation("lane", "idle", Some(DONE_SCREEN));
+    lane.recipient = Some("lieutenant".to_owned());
+    let mut lieutenant = observation("lieutenant", "idle", Some(IDLE_SCREEN));
+    lieutenant.has_delivered = false;
+    let mut probe = StatusProbe::new(vec![status_request(
+        "lane",
+        "land A0 COORDINATOR_RESPOND_PLEASE",
+    )]);
+    probe.observations = vec![lane, lieutenant];
+    let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{report} {:?}", notifier.sent);
+    assert_eq!(notifier.sent[0].0, "lieutenant", "the manager, not the top");
+    assert!(
+        notifier.sent[0]
+            .1
+            .lines()
+            .any(|line| line.starts_with("- lane:")
+                && line.contains("DONE: the thing is complete")
+                && line.contains("Status request waiting for you")),
+        "{}",
+        notifier.sent[0].1
+    );
+    assert_eq!(
+        report["status_requests"]["pages"][0]["digest"].as_str(),
+        Some(notifier.sent[0].2.as_str()),
+        "{report}"
+    );
+    // Due to repage, but that digest still waits untyped: no second copy.
+    notifier.waiting = vec![notifier.sent[0].2.clone()];
+    let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 2_800.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{report}");
+    assert_eq!(
+        report["status_requests"]["pages"][0]["waiting"], true,
+        "{report}"
+    );
+    // Gone from the queue, the repage is a routine line for the manager.
+    notifier.waiting.clear();
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 2_860.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+    assert_eq!(notifier.sent[1].0, "lieutenant");
+    assert!(notifier.sent[1]
+        .1
+        .contains("Status request waiting for you"));
+    assert!(
+        !notifier.sent[1].1.contains("DONE:"),
+        "{}",
+        notifier.sent[1].1
+    );
+}
+
+#[test]
+fn a_status_request_inside_the_interval_waits_with_the_routine_lines() {
+    let mut options = options();
+    options.min_notice_interval = Duration::from_secs(600);
+    let mut state = WatchState {
+        last_notice_at: Some(1_000.0),
+        pending: vec![digest_notice(
+            "routine",
+            EpisodeKind::ChildDone,
+            "DONE: quiet work",
+            1_010.0,
+        )],
+        ..WatchState::default()
+    };
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = StatusProbe::new(vec![status_request(
+        "lane",
+        "land A0 COORDINATOR_RESPOND_PLEASE",
+    )]);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_100.0, &options);
+    assert!(notifier.sent.is_empty(), "{:?}", notifier.sent);
+    assert_eq!(state.pending_status.len(), 1);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_600.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    assert!(notifier.sent[0].1.contains("- routine:"));
+    assert!(notifier.sent[0].1.contains("- lane: Status request"));
+}

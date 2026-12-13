@@ -6,8 +6,13 @@
 //! finished with a verdict, idle without one, stalled, dead, or healthy. A condition that
 //! holds past its threshold becomes one notice to the coordinator, sent through the same
 //! durable queue as `agentctl send`, so a busy coordinator loses nothing: the notice waits in
-//! its queue. A finished child is reported at once, in a message of its own, so the parent can
-//! give it its next task without waiting for its own sweep.
+//! its queue. Finishes and status-file requests ride the same per-recipient
+//! digest as the other episodes (#3014 agentctl-notice-digest): the first
+//! routine notice after a quiet period goes in that pass, later routine
+//! digests are spaced by `--min-notice-interval`, and a blocked agent, a
+//! `BLOCKED:` verdict, a dead agent, or a red alert bypasses the interval
+//! with the pending routine lines in the same message. Safety side notices
+//! with their own routing and owner alarms stay direct.
 //!
 //! "Working" is not one state (#570 agent-progress-monitoring). The watcher masks the harness's
 //! running-turn timer before it compares screens, so a clock that ticks is not mistaken for
@@ -828,6 +833,30 @@ struct AgentMemory {
     /// is ever emitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_episode: Option<IdleEpisode>,
+    /// The finish or idle-without-verdict notice last durably queued for one
+    /// turn (#3014), whichever kind was read first, so the same turn read
+    /// later as the other kind notices once per escalation level. Optional
+    /// and defaulted: an older reader ignores it, and this build derives it
+    /// from the older finish and idle fields when it is absent. A
+    /// model-provider error is never recorded here; it stays distinct.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_notice: Option<TurnNotice>,
+}
+
+/// One turn's durably queued finish or idle-without-verdict notice (#3014).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TurnNotice {
+    /// The harness turn end, when one was known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_end_at: Option<f64>,
+    /// The highest escalation level durably queued for the turn.
+    notified_level: u8,
+    /// A finish was queued for the turn, not only idleness. Without a turn
+    /// end only a notified finish suppresses the idle threshold.
+    #[serde(default)]
+    finish: bool,
+    /// When the latest notice for the turn was queued.
+    notified_at: f64,
 }
 
 /// What an idle episode ([`EpisodeKind::idle_escalation`]) remembers beyond
@@ -903,7 +932,9 @@ struct PendingNotice {
     /// For `turn-queued` under `--auto-deliver`, what interrupting the turn did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<String>,
-    /// For `child-done`, sent alone: failed sends so far, and when the next may be tried.
+    /// Failed solo sends an older watcher recorded for a `child-done`.
+    /// A digest has its own retry, so this is read for state compatibility
+    /// and otherwise left alone (#3014).
     #[serde(default, skip_serializing_if = "Retry::is_clear")]
     retry: Retry,
     /// For an idle episode, which escalation level this notice is (#2995);
@@ -912,6 +943,58 @@ struct PendingNotice {
     /// older reader ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_level: Option<u8>,
+    /// When this notice became due (#3014), for digest order after the
+    /// urgent lines. `None` in older state, which reads as oldest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    due_at: Option<f64>,
+    /// The harness turn end an idle or finish notice was timed from
+    /// (#3014), so its turn is known even if the live episode changes kind
+    /// before the digest is queued. Optional and defaulted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_end_at: Option<f64>,
+    /// For `child-done`, the harness turn stamp, kept for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_stamp: Option<f64>,
+}
+
+/// One status-file page owed to a digest (#3014). It is not an episode
+/// kind: a new kind would make this state unreadable by the previous
+/// build, which instead ignores this whole optional collection and pages
+/// the still-unrecorded request its own way.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct PendingStatusPage {
+    /// The request key: the agent and its heading hash.
+    request: String,
+    agent: String,
+    heading: String,
+    /// The page text flattened to the one digest line it rides as.
+    detail: String,
+    /// Pages recorded before this one; part of its identity, so a crash
+    /// before the state write re-derives the same digest id.
+    pages_before: u32,
+    /// When the page became due, for digest order.
+    due_at: f64,
+    /// Who is told, when not the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient: Option<String>,
+    /// A manager could not take this page, so it goes to the coordinator.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    redirected: bool,
+}
+
+impl PendingStatusPage {
+    fn key(&self) -> String {
+        format!("status-request:{}:{}", self.request, self.pages_before)
+    }
+}
+
+/// The digest a status request last rode in (#3014), so a repage is not
+/// queued while that copy still waits untyped. Optional state an older
+/// reader ignores.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct StatusDigest {
+    recipient: String,
+    message_id: String,
 }
 
 impl PendingNotice {
@@ -1114,6 +1197,17 @@ struct WatchState {
     /// heading hash; a record goes once its request is answered or edited.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     status_pages: BTreeMap<String, status_requests::PageRecord>,
+    /// Status-file pages due and waiting for their recipient's digest
+    /// (#3014). A page is recorded in `status_pages` only once its digest
+    /// is queued, so an older build that ignores this field still pages it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_status: Vec<PendingStatusPage>,
+    /// The digest each open status request last rode in, by request key
+    /// (#3014): a repage waits while that copy is still in the queue, so
+    /// one live copy per request survives the move into a digest that
+    /// must never supersede the other lanes' notices beside it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    status_digests: BTreeMap<String, StatusDigest>,
     /// When the designated coordinator was first seen waiting at a prompt in its own
     /// TUI this episode (#1158 coordinator-never-blocks); cleared when a pass finds
     /// its screen unblocked.
@@ -1741,6 +1835,16 @@ pub trait Notifier {
     fn withdraw(&mut self, recipient: &str, message_id: &str) -> Result<String> {
         let _ = (recipient, message_id);
         Err(fail("this notifier cannot withdraw notices"))
+    }
+    /// Whether `message_id`, or a requeue of it, still waits untyped in
+    /// `recipient`'s queue (#3014): `Some(true)` pending or in flight,
+    /// `Some(false)` proved gone, `None` cannot be proved either way.
+    /// Only a proved-waiting copy holds a status repage back, so a stopped
+    /// recipient or an unreadable queue never silences a request for good.
+    /// The default proves nothing.
+    fn notice_waiting(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+        let _ = (recipient, message_id);
+        None
     }
     /// Press Enter on a draft agentctl itself typed that sits unsent in
     /// `agent`'s editor, verifying the editor cleared (#731
@@ -2746,11 +2850,140 @@ fn idle_warning(notice: &PendingNotice, now: f64) -> Option<String> {
     }
 }
 
-/// One batched notice's line: its kind's line, with an idle escalation
-/// (#2995) named first when the notice is one.
+/// Whether `kind` is one of the two readings of a finished turn that
+/// notice once per escalation level between them (#3014). A
+/// model-provider error is new information and is never one of them.
+fn turn_pair(kind: EpisodeKind) -> bool {
+    matches!(kind, EpisodeKind::ChildDone | EpisodeKind::IdleNoVerdict)
+}
+
+/// The turn notice `memory` remembers, derived from the older finish and
+/// episode fields when no #3014 field was written yet.
+fn remembered_turn_notice(memory: &AgentMemory) -> Option<TurnNotice> {
+    if let Some(notice) = &memory.turn_notice {
+        return Some(notice.clone());
+    }
+    let mut candidates = Vec::new();
+    if memory.child_done_verdict.is_some() {
+        candidates.push(TurnNotice {
+            turn_end_at: memory.child_done_turn_end_at,
+            notified_level: memory.child_done_idle_level.unwrap_or(0),
+            finish: true,
+            notified_at: memory.child_done_notified_at.unwrap_or(0.0),
+        });
+    }
+    if let Some(episode) = memory
+        .episode
+        .as_ref()
+        .filter(|episode| episode.notified && turn_pair(episode.kind))
+    {
+        let idle = memory
+            .idle_episode
+            .as_ref()
+            .filter(|idle| idle.kind == episode.kind);
+        candidates.push(TurnNotice {
+            turn_end_at: idle.and_then(|idle| idle.turn_end_at),
+            notified_level: idle.and_then(|idle| idle.notified_level).unwrap_or(0),
+            finish: episode.kind == EpisodeKind::ChildDone,
+            notified_at: episode.notified_at.unwrap_or(episode.since),
+        });
+    }
+    candidates.into_iter().max_by(|left, right| {
+        left.notified_at
+            .total_cmp(&right.notified_at)
+            .then(left.finish.cmp(&right.finish))
+    })
+}
+
+/// Whether a queued turn notice is the turn now read as `kind` (#3014).
+/// Two known ends must be the same exact end. Without both ends, only a
+/// notified finish suppresses idleness, and only until a new turn is
+/// proved: an end materially after the finish was queued is a new turn,
+/// while a pass that cannot read an end proves nothing either way.
+fn same_turn_notice(notice: &TurnNotice, kind: EpisodeKind, turn_end: Option<f64>) -> bool {
+    match (notice.turn_end_at, turn_end) {
+        (Some(old), Some(new)) => old == new,
+        (None, Some(end)) => {
+            notice.finish
+                && kind == EpisodeKind::IdleNoVerdict
+                && end <= notice.notified_at + CLOCK_SLACK_SECONDS
+        }
+        (Some(_), None) | (None, None) => notice.finish && kind == EpisodeKind::IdleNoVerdict,
+    }
+}
+
+/// Whether a pending finish is the turn now read as idle (#3014), by the
+/// same rule as [`same_turn_notice`] with the finish's due time as anchor.
+fn pending_finish_same_turn(notice: &PendingNotice, turn_end: Option<f64>) -> bool {
+    match (notice.turn_end_at, turn_end) {
+        (Some(old), Some(new)) => old == new,
+        (None, Some(end)) => end <= notice.due_at.unwrap_or(notice.since) + CLOCK_SLACK_SECONDS,
+        (Some(_), None) | (None, None) => true,
+    }
+}
+
+/// The configured marker a verdict opens with (#3014), never free text
+/// after it: `DONE: BLOCKED: none` is a `DONE:` verdict. A headless
+/// finish names its turn first (`turn 3: BLOCKED: ...`), so that exact
+/// prefix is read through when no marker opens the line itself. The
+/// longest matching marker wins, so a custom set is judged by the marker
+/// that actually matched.
+fn verdict_marker<'a>(detail: &str, options: &'a WatchAgentsOptions) -> Option<&'a str> {
+    let matching = |text: &str| {
+        options
+            .markers
+            .iter()
+            .map(String::as_str)
+            .filter(|marker| !marker.is_empty() && text.starts_with(marker))
+            .max_by_key(|marker| marker.len())
+    };
+    matching(detail).or_else(|| {
+        let rest = detail.strip_prefix("turn ")?;
+        let (turn, rest) = rest.split_once(": ")?;
+        (!turn.is_empty() && turn.bytes().all(|byte| byte.is_ascii_digit()))
+            .then(|| matching(rest))
+            .flatten()
+    })
+}
+
+/// Whether a notice is urgent (#3014): a blocked agent, a `BLOCKED:`
+/// verdict (only when that exact marker is in the configured set), a dead
+/// agent, or a red alert over 24 hours. Everything else, a typed harness
+/// failure that is no guardrail and a model-provider error below red
+/// included, is routine.
+fn notice_urgent(notice: &PendingNotice, options: &WatchAgentsOptions) -> bool {
+    notice.kind.is_blocked()
+        || notice.kind == EpisodeKind::Dead
+        || notice.idle_level.is_some_and(|level| level >= 3)
+        || (notice.kind == EpisodeKind::ChildDone
+            && verdict_marker(&notice.detail, options) == Some("BLOCKED:"))
+}
+
+/// Whether an urgent notice may bypass the interval now. A blocked agent
+/// keeps its older bound, once per agent per window, so a prompt that
+/// comes and goes is not a stream; a dead agent, a blocked verdict, and a
+/// red alert are each once per episode or level already.
+fn bypasses_interval(
+    state: &WatchState,
+    notice: &PendingNotice,
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> bool {
+    notice_urgent(notice, options)
+        && (!notice.kind.is_blocked()
+            || state
+                .agents
+                .get(&notice.agent)
+                .and_then(|memory| memory.blocked_noticed_at)
+                .is_none_or(|at| now - at >= options.min_notice_interval.as_secs_f64()))
+}
+
+/// One digest notice's line: its kind's line, with an idle escalation
+/// (#2995) named first when the notice is one, and a finish's landing
+/// holders on the same line (#3014).
 fn notice_line(notice: &PendingNotice, now: f64, options: &WatchAgentsOptions) -> String {
     let line = notice.kind.line(&notice.agent, &notice.detail, options);
-    match idle_warning(notice, now) {
+    let mut line = match idle_warning(notice, now) {
         Some(warning) => {
             let rest = line
                 .strip_prefix(&format!("- {}: ", notice.agent))
@@ -2758,7 +2991,15 @@ fn notice_line(notice: &PendingNotice, now: f64, options: &WatchAgentsOptions) -
             format!("- {}: {warning}: {rest}", notice.agent)
         }
         None => line,
+    };
+    if !notice.next.is_empty() {
+        line.push_str(&format!(
+            "; Landing queue: {} waited on {} and is next.",
+            notice.next.join(", "),
+            notice.agent
+        ));
     }
+    line
 }
 
 /// Record that `notice` was durably queued: the agent's episode of that kind is reported. Only
@@ -2778,26 +3019,81 @@ fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
     // verdict on the same harness turn must still not be notified again.
     if notice.kind == EpisodeKind::ChildDone {
         memory.child_done_verdict = Some(normalized_verdict(&notice.detail));
-        memory.child_done_turn_stamp = memory
-            .episode
-            .as_ref()
-            .filter(|episode| episode.kind == notice.kind)
-            .and_then(|episode| episode.turn_stamp);
+        // The notice's own turn wins (#3014): a finish kept while the live
+        // episode flipped to idle must not lose its stamp or end.
+        memory.child_done_turn_stamp = notice.turn_stamp.or_else(|| {
+            memory
+                .episode
+                .as_ref()
+                .filter(|episode| episode.kind == notice.kind)
+                .and_then(|episode| episode.turn_stamp)
+        });
         memory.child_done_notified_at = Some(now);
-        if let Some(idle) = memory
-            .idle_episode
-            .as_ref()
-            .filter(|idle| idle.kind == notice.kind)
-        {
-            memory.child_done_turn_end_at = idle.turn_end_at;
-        }
+        memory.child_done_turn_end_at = notice.turn_end_at.or_else(|| {
+            memory
+                .idle_episode
+                .as_ref()
+                .filter(|idle| idle.kind == notice.kind)
+                .and_then(|idle| idle.turn_end_at)
+        });
         memory.child_done_idle_level = level;
     }
+    // One turn, one notice per level between its finish and idle readings
+    // (#3014). A model-provider error records nothing here.
+    if let (true, Some(level)) = (turn_pair(notice.kind), level) {
+        let turn_end_at = notice.turn_end_at.or_else(|| {
+            memory
+                .idle_episode
+                .as_ref()
+                .filter(|idle| idle.kind == notice.kind)
+                .and_then(|idle| idle.turn_end_at)
+        });
+        let finish = notice.kind == EpisodeKind::ChildDone;
+        // Merge only a proved same turn: an end materially after an
+        // end-less notice, or a notice with no end after a known one, is
+        // not credited with the older turn's level.
+        let old =
+            remembered_turn_notice(memory).filter(|old| match (old.turn_end_at, turn_end_at) {
+                (Some(left), Some(right)) => left == right,
+                (None, Some(end)) => end <= old.notified_at + CLOCK_SLACK_SECONDS,
+                (Some(_), None) => false,
+                (None, None) => true,
+            });
+        memory.turn_notice = Some(match old {
+            Some(old) => TurnNotice {
+                turn_end_at: turn_end_at.or(old.turn_end_at),
+                notified_level: old.notified_level.max(level),
+                finish: old.finish || finish,
+                notified_at: now,
+            },
+            None => TurnNotice {
+                turn_end_at,
+                notified_level: level,
+                finish,
+                notified_at: now,
+            },
+        });
+    }
+    // The live episode of the other turn reading is reported by this
+    // notice too, unless its known end proves a different turn.
+    let same_episode = |kind: EpisodeKind, end: Option<f64>| {
+        kind == notice.kind
+            || (turn_pair(kind)
+                && turn_pair(notice.kind)
+                && !matches!(
+                    (notice.turn_end_at, end),
+                    (Some(left), Some(right)) if left != right
+                ))
+    };
+    let idle_end = memory
+        .idle_episode
+        .as_ref()
+        .and_then(|idle| idle.turn_end_at);
     if let (Some(idle), Some(level)) = (
         memory
             .idle_episode
             .as_mut()
-            .filter(|idle| idle.kind == notice.kind),
+            .filter(|idle| same_episode(idle.kind, idle.turn_end_at)),
         level,
     ) {
         idle.notified_level = Some(idle.notified_level.map_or(level, |old| old.max(level)));
@@ -2805,7 +3101,7 @@ fn mark_notified(state: &mut WatchState, notice: &PendingNotice, now: f64) {
     if let Some(episode) = memory
         .episode
         .as_mut()
-        .filter(|episode| episode.kind == notice.kind)
+        .filter(|episode| same_episode(episode.kind, idle_end))
     {
         episode.notified = true;
         episode.notified_at = Some(now);
@@ -3172,6 +3468,11 @@ fn update_episode(
         memory.child_done_notified_at = None;
         memory.child_done_turn_end_at = None;
         memory.child_done_idle_level = None;
+        // Seen working also spends the turn notice (#3014), so idleness
+        // after the new turn is not suppressed by the old finish. With a
+        // transcript or a headless log, the turn end itself proves a new
+        // turn and a flicker through `working` spends nothing.
+        memory.turn_notice = None;
     }
     // A standing agent rests idle by design: only its idle-without-verdict finding is dropped.
     let found = classify(observation, options, &memory, now)
@@ -3220,11 +3521,19 @@ fn update_episode(
     }
     // Recovered, or moved to a different condition: an unsent notice for the old
     // episode is withdrawn, so a rate-limit window cannot deliver stale news. A
-    // notice already queued for the coordinator cannot be unsent.
+    // notice already queued for the coordinator cannot be unsent. One
+    // exception (#3014): a finish still waiting for its digest, read now
+    // as idle without a verdict, is judged by its turn below first, so a
+    // verdict that stops being recognised is not lost to the interval.
     if let Some(cleared) = &memory.episode {
-        if found
-            .as_ref()
-            .is_none_or(|(kind, ..)| *kind != cleared.kind)
+        let finish_to_idle = cleared.kind == EpisodeKind::ChildDone
+            && found
+                .as_ref()
+                .is_some_and(|(kind, ..)| *kind == EpisodeKind::IdleNoVerdict);
+        if !finish_to_idle
+            && found
+                .as_ref()
+                .is_none_or(|(kind, ..)| *kind != cleared.kind)
         {
             let cleared = cleared.clone();
             withdraw_pending(state, &observation.name, &cleared);
@@ -3359,6 +3668,34 @@ fn update_episode(
     // A turn end read on an earlier pass stands through a pass that cannot
     // read one (a transcript hiccup), rather than reverting to first-seen.
     let turn_end = turn_end.or(previous_idle.as_ref().and_then(|idle| idle.turn_end_at));
+    // A finish still waiting for its digest (#3014): the same turn read
+    // as idle owes nothing beside it, and the verdict line is the one
+    // that goes out. A proved new turn withdraws the stale finish, as a
+    // kind change always did.
+    let pending_finish = if kind == EpisodeKind::IdleNoVerdict {
+        match state
+            .pending
+            .iter()
+            .find(|notice| {
+                notice.agent == observation.name && notice.kind == EpisodeKind::ChildDone
+            })
+            .cloned()
+        {
+            Some(finish) if pending_finish_same_turn(&finish, turn_end) => true,
+            Some(finish) => {
+                state.pending.retain(|notice| notice.key() != finish.key());
+                false
+            }
+            None => false,
+        }
+    } else {
+        false
+    };
+    // The same turn already queued under either reading (#3014).
+    let turn_notice = turn_pair(kind)
+        .then(|| remembered_turn_notice(&memory))
+        .flatten()
+        .filter(|notice| same_turn_notice(notice, kind, turn_end));
     // A stall is timed from the last screen change, not from the first working poll:
     // an agent that works for an hour with changing output, then stops changing,
     // has been stalled only since it stopped.
@@ -3407,8 +3744,10 @@ fn update_episode(
     // episode was ended and restarted around a mass screen change (#1226).
     let notified_at = if already_notified {
         Some(memory.child_done_notified_at)
-    } else {
+    } else if notified_at.is_some() {
         notified_at
+    } else {
+        turn_notice.as_ref().map(|notice| Some(notice.notified_at))
     };
     let notified = notified_at.is_some();
     // The highest idle level already durably notified (#2995). A notified
@@ -3416,15 +3755,20 @@ fn update_episode(
     // threshold level alone -- the only notice an older watcher could
     // send -- so adopting the current end repeats nothing at that level,
     // while a 4-hour, 12-hour, or red warning it never got still fires. A
-    // finish restarted around a cleared episode keeps its remembered level.
+    // finish restarted around a cleared episode keeps its remembered level,
+    // and so does the same turn under its other reading (#3014).
     let notified_level = kind
         .idle_escalation()
         .then(|| {
-            previous_idle
-                .as_ref()
-                .and_then(|idle| idle.notified_level)
-                .or_else(|| already_notified.then(|| memory.child_done_idle_level.unwrap_or(0)))
-                .or_else(|| notified.then_some(0))
+            [
+                previous_idle.as_ref().and_then(|idle| idle.notified_level),
+                already_notified.then(|| memory.child_done_idle_level.unwrap_or(0)),
+                turn_notice.as_ref().map(|notice| notice.notified_level),
+                notified.then_some(0),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
         })
         .flatten();
     let episode = Episode {
@@ -3453,11 +3797,12 @@ fn update_episode(
         .idle_escalation()
         .then(|| crate::idle::due_level(age, window))
         .flatten();
-    let notice_due = if kind.idle_escalation() {
-        idle_level.is_some_and(|level| notified_level.is_none_or(|old| level > old))
-    } else {
-        due && !notified
-    };
+    let notice_due = !pending_finish
+        && if kind.idle_escalation() {
+            idle_level.is_some_and(|level| notified_level.is_none_or(|old| level > old))
+        } else {
+            due && !notified
+        };
     // A check-only pass reports what is due without consuming the episode's one
     // report: nothing is queued and `notified` is left alone. The episode owes at most one
     // notice at a time, whatever its clock has done since that notice was made: `notified` is
@@ -3484,6 +3829,9 @@ fn update_episode(
             delivery: None,
             retry: Retry::default(),
             idle_level,
+            due_at: Some(now),
+            turn_end_at: turn_end,
+            turn_stamp,
         });
     }
     let row = memory.episode.as_ref().map(|episode| {
@@ -3516,46 +3864,98 @@ fn update_episode(
     row
 }
 
-/// Send the pending notices other than finishes, as the rate limit allows. Every batch whose
-/// earlier send failed is tried again once its own backoff has passed, and the notices in no
-/// batch go out in a new batch per recipient, so a batch that cannot be delivered holds up no
-/// other notice, not even a later one for the same recipient. Returns the report row of the
-/// first send, with any later sends of the same pass under `more`; with nothing sent, why.
+/// Every notice and status page still waiting for a digest.
+fn pending_count(state: &WatchState) -> usize {
+    state.pending.len() + state.pending_status.len()
+}
+
+/// The keys already in an unconfirmed batch.
+fn batched_keys(state: &WatchState) -> Vec<String> {
+    state
+        .batches
+        .iter()
+        .flat_map(|batch| batch.keys.iter().cloned())
+        .collect()
+}
+
+/// One digest durably queued this pass, for the finish and status rows.
+struct SentDigest {
+    message_id: String,
+    recipient: String,
+    outcome: String,
+    keys: Vec<String>,
+}
+
+/// One batch send's report row, and the digest when it was queued.
+struct BatchSend {
+    row: Value,
+    sent: Option<SentDigest>,
+}
+
+/// Send the pending notices and status pages, finishes included, as the
+/// interval allows (#3014). Every batch whose earlier send failed is tried
+/// again once its own backoff has passed, and the notices in no batch go
+/// out in a new digest per recipient, so a batch that cannot be delivered
+/// holds up no other notice, not even a later one for the same recipient.
+/// An urgent notice bypasses the interval and carries that recipient's
+/// pending routine lines in the same message, resetting the interval.
+/// Returns the report row of the first send, with any later sends of the
+/// same pass under `more` (with nothing sent, why), and every digest
+/// queued.
 fn flush_notices(
     state: &mut WatchState,
     notifier: &mut dyn Notifier,
     now: f64,
     options: &WatchAgentsOptions,
-) -> Value {
+) -> (Value, Vec<SentDigest>) {
     if options.check_only {
-        return json!({"sent": false, "reason": "check only", "waiting": state.pending.len()});
+        return (
+            json!({"sent": false, "reason": "check only", "waiting": pending_count(state)}),
+            Vec::new(),
+        );
     }
     let mut rows = Vec::new();
+    let mut sent = Vec::new();
     let retries: Vec<String> = state
         .batches
         .iter()
         .filter(|batch| !batch.retry.waiting(now))
         .map(|batch| batch.message_id.clone())
         .collect();
+    let mut record = |send: Option<BatchSend>, rows: &mut Vec<Value>| {
+        if let Some(send) = send {
+            rows.push(send.row);
+            if let Some(digest) = send.sent {
+                sent.push(digest);
+            }
+        }
+    };
     for message_id in retries {
-        rows.extend(send_batch(state, notifier, &message_id, now, options));
+        let send = send_batch(state, notifier, &message_id, now, options);
+        record(send, &mut rows);
     }
     // Each new batch takes every unbatched notice for its recipient, and a notice changes
     // recipient at most once (a manager's failed batch is redirected to the coordinator), so
     // this ends.
     while let Some(message_id) = open_batch(state, now, options) {
-        rows.extend(send_batch(state, notifier, &message_id, now, options));
+        let send = send_batch(state, notifier, &message_id, now, options);
+        record(send, &mut rows);
     }
     if rows.is_empty() {
-        let batched: Vec<&String> = state
-            .batches
+        let batched = batched_keys(state);
+        if state
+            .pending
             .iter()
-            .flat_map(|batch| batch.keys.iter())
-            .collect();
-        if state.pending.iter().any(|notice| {
-            notice.kind != EpisodeKind::ChildDone && !batched.contains(&&notice.key())
-        }) {
-            return json!({"sent": false, "reason": "rate limited", "waiting": state.pending.len()});
+            .any(|notice| !batched.contains(&notice.key()))
+            || state
+                .pending_status
+                .iter()
+                .any(|page| !batched.contains(&page.key()))
+        {
+            return (
+                json!({"sent": false, "reason": "rate limited", "waiting": pending_count(state)}),
+                sent,
+            );
         }
         if let Some(retry_at) = state
             .batches
@@ -3563,20 +3963,23 @@ fn flush_notices(
             .filter_map(|batch| batch.retry.at)
             .reduce(f64::min)
         {
-            return json!({
-                "sent": false,
-                "reason": "waiting to retry a failed send",
-                "retry_in_seconds": (retry_at - now).max(0.0),
-                "waiting": state.pending.len(),
-            });
+            return (
+                json!({
+                    "sent": false,
+                    "reason": "waiting to retry a failed send",
+                    "retry_in_seconds": (retry_at - now).max(0.0),
+                    "waiting": pending_count(state),
+                }),
+                sent,
+            );
         }
-        return json!({"sent": false, "reason": "nothing to report"});
+        return (json!({"sent": false, "reason": "nothing to report"}), sent);
     }
     let mut first = rows.remove(0);
     if !rows.is_empty() {
         first["more"] = json!(rows);
     }
-    first
+    (first, sent)
 }
 
 /// The rate limit for `recipient` (`None`, the coordinator) still holds at `now`.
@@ -3593,24 +3996,33 @@ fn rate_limited(
     last.is_some_and(|last| now - last < options.min_notice_interval.as_secs_f64())
 }
 
-/// Start a batch of every pending notice, other than finishes, that is in no batch yet and is
-/// for the first recipient, in the order notices became due, whose rate limit allows a message
-/// (or that is owed a notice about a blocked agent, [`EpisodeKind::is_blocked`]) and that has
-/// fewer than [`BATCHES_PER_RECIPIENT`] batches unconfirmed. Returns its message
-/// ID, or `None` when no recipient may be sent one now.
+/// Start a batch of every pending notice and status page, finishes
+/// included, that is in no batch yet and is for the first recipient whose
+/// interval allows a message (or that is owed an urgent notice,
+/// [`bypasses_interval`]) and that has fewer than
+/// [`BATCHES_PER_RECIPIENT`] batches unconfirmed. Zero interval allows a
+/// digest every pass. Returns its message ID, or `None` when no recipient
+/// may be sent one now.
 fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) -> Option<String> {
-    let batched: Vec<String> = state
-        .batches
-        .iter()
-        .flat_map(|batch| batch.keys.iter().cloned())
-        .collect();
-    let open = |notice: &PendingNotice| {
-        notice.kind != EpisodeKind::ChildDone && !batched.contains(&notice.key())
-    };
+    let batched = batched_keys(state);
+    let open = |notice: &PendingNotice| !batched.contains(&notice.key());
+    let open_page = |page: &PendingStatusPage| !batched.contains(&page.key());
     let mut recipients: Vec<Option<String>> = Vec::new();
-    for notice in state.pending.iter().filter(|notice| open(notice)) {
-        if !recipients.contains(&notice.recipient) {
-            recipients.push(notice.recipient.clone());
+    for recipient in state
+        .pending
+        .iter()
+        .filter(|notice| open(notice))
+        .map(|notice| &notice.recipient)
+        .chain(
+            state
+                .pending_status
+                .iter()
+                .filter(|page| open_page(page))
+                .map(|page| &page.recipient),
+        )
+    {
+        if !recipients.contains(recipient) {
+            recipients.push(recipient.clone());
         }
     }
     let unconfirmed = |recipient: &Option<String>| {
@@ -3620,23 +4032,18 @@ fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) ->
             .filter(|batch| batch.recipient == *recipient)
             .count()
     };
-    // A blocked agent is news at once: its notice, and whatever waits beside it for the same
-    // recipient, goes out without waiting for the rate limit, once per agent per window.
-    let window = options.min_notice_interval.as_secs_f64();
-    let blocked = |recipient: &Option<String>| {
+    // Urgency is news at once (#3014): its notice, and whatever routine
+    // lines wait beside it for the same recipient, go out without waiting
+    // for the interval, so urgency never leaves a second prompt beside it.
+    let urgent = |recipient: &Option<String>| {
         state.pending.iter().any(|notice| {
             open(notice)
                 && notice.recipient == *recipient
-                && notice.kind.is_blocked()
-                && state
-                    .agents
-                    .get(&notice.agent)
-                    .and_then(|memory| memory.blocked_noticed_at)
-                    .is_none_or(|at| now - at >= window)
+                && bypasses_interval(state, notice, now, options)
         })
     };
     let recipient = recipients.into_iter().find(|recipient| {
-        (!rate_limited(state, recipient.as_deref(), now, options) || blocked(recipient))
+        (!rate_limited(state, recipient.as_deref(), now, options) || urgent(recipient))
             && unconfirmed(recipient) < BATCHES_PER_RECIPIENT
     })?;
     let keys: Vec<String> = state
@@ -3644,6 +4051,13 @@ fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) ->
         .iter()
         .filter(|notice| open(notice) && notice.recipient == recipient)
         .map(PendingNotice::key)
+        .chain(
+            state
+                .pending_status
+                .iter()
+                .filter(|page| open_page(page) && page.recipient == recipient)
+                .map(PendingStatusPage::key),
+        )
         .collect();
     let message_id = batch_id(&keys, recipient.as_deref(), 0);
     state.batches.push(InflightBatch {
@@ -3656,17 +4070,87 @@ fn open_batch(state: &mut WatchState, now: f64, options: &WatchAgentsOptions) ->
     Some(message_id)
 }
 
+/// One digest's lines (#3014): urgent first, then the order notices
+/// became due, one line per notice. A status request for an agent with an
+/// episode notice in the digest is part of that agent's line; with none,
+/// an agent's requests are one routine line of their own. An
+/// auto-interrupt is the coordinator's news about what the watcher did,
+/// so no status request rides its line.
+fn digest_lines(
+    notices: &[PendingNotice],
+    pages: &[PendingStatusPage],
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> Vec<String> {
+    let mut attached: Vec<String> = Vec::new();
+    let mut entries: Vec<(bool, f64, usize, String)> = Vec::new();
+    for (index, notice) in notices.iter().enumerate() {
+        let mut line = notice_line(notice, now, options);
+        if notice.kind != EpisodeKind::AutoInterrupt
+            && !notices[..index].iter().any(|earlier| {
+                earlier.agent == notice.agent && earlier.kind != EpisodeKind::AutoInterrupt
+            })
+        {
+            for page in pages.iter().filter(|page| page.agent == notice.agent) {
+                line.push_str(&format!("; {}", page.detail));
+                attached.push(page.key());
+            }
+        }
+        entries.push((
+            notice_urgent(notice, options),
+            notice.due_at.unwrap_or(f64::NEG_INFINITY),
+            index,
+            line,
+        ));
+    }
+    let mut standalone: Vec<(&str, f64, usize, Vec<&str>)> = Vec::new();
+    for (index, page) in pages
+        .iter()
+        .enumerate()
+        .filter(|(_, page)| !attached.contains(&page.key()))
+    {
+        match standalone
+            .iter_mut()
+            .find(|(agent, ..)| *agent == page.agent)
+        {
+            Some((_, due, _, details)) => {
+                *due = due.min(page.due_at);
+                details.push(&page.detail);
+            }
+            None => standalone.push((&page.agent, page.due_at, index, vec![&page.detail])),
+        }
+    }
+    for (agent, due, index, details) in standalone {
+        entries.push((
+            false,
+            due,
+            notices.len() + index,
+            format!("- {agent}: {}", details.join("; ")),
+        ));
+    }
+    entries.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then(left.1.total_cmp(&right.1))
+            .then(left.2.cmp(&right.2))
+    });
+    entries.into_iter().map(|(_, _, _, line)| line).collect()
+}
+
 /// Send the batch `message_id` and return its report row, or `None` when every notice in it
 /// was withdrawn since it was made (the batch is dropped). On success its notices are
-/// delivered and their episodes reported; on failure it stays, to be tried again after its
-/// backoff, unless it was for a manager, whose notices go to the coordinator instead.
+/// delivered, their episodes reported, landing holds released, and status
+/// pages recorded; a failed digest does none of that. On failure it stays,
+/// to be tried again after its backoff, unless it was for a manager, whose
+/// notices go to the coordinator instead.
 fn send_batch(
     state: &mut WatchState,
     notifier: &mut dyn Notifier,
     message_id: &str,
     now: f64,
     options: &WatchAgentsOptions,
-) -> Option<Value> {
+) -> Option<BatchSend> {
     let index = state
         .batches
         .iter()
@@ -3678,23 +4162,28 @@ fn send_batch(
         .filter(|notice| batch.keys.contains(&notice.key()))
         .cloned()
         .collect();
-    if notices.is_empty() {
+    let pages: Vec<PendingStatusPage> = state
+        .pending_status
+        .iter()
+        .filter(|page| batch.keys.contains(&page.key()))
+        .cloned()
+        .collect();
+    if notices.is_empty() && pages.is_empty() {
         state.batches.remove(index);
         return None;
     }
-    let lines = notices
-        .iter()
-        .map(|notice| notice_line(notice, now, options))
-        .collect::<Vec<_>>();
+    let lines = digest_lines(&notices, &pages, now, options);
     let text = format!(
         "[agentctl watch-agents] {} agent(s) need attention:\n{}\nInspect with `agentctl status NAME` and `agentctl read NAME`. The watcher never answers prompts itself.",
         lines.len(),
         lines.join("\n")
     );
     let recipient = batch.recipient.as_deref().unwrap_or(&options.coordinator);
-    // A batch carries distinct once-only episode notices, so it expires but never
-    // supersedes: a per-recipient key would silently discard the other lanes'
-    // notices in the batch it replaced (#1157).
+    // A digest carries distinct once-only notices, so it expires but never
+    // supersedes another recipient's or another episode's notice: a
+    // per-recipient key would silently discard the other lanes' notices in
+    // the batch it replaced (#1157, #3014). A status repage instead waits
+    // while its last digest is proved still queued.
     // A red alert is the last level (#2995): no later pass supersedes it,
     // so a batch carrying one never expires unread.
     let batch_ttl = if notices
@@ -3714,10 +4203,51 @@ fn send_batch(
                         memory.blocked_noticed_at = Some(now);
                     }
                 }
+                // The holders this finish named have now been told about;
+                // a later finish must not name them again. Only a queued
+                // digest releases a hold (#3014).
+                if notice.kind == EpisodeKind::ChildDone {
+                    if let (false, Some(path)) =
+                        (notice.next.is_empty(), options.landing_queue.as_deref())
+                    {
+                        if let Err(error) = crate::landing_queue::release_after(
+                            path,
+                            &notice.agent,
+                            &notice.key(),
+                            now,
+                        ) {
+                            log(format_args!("landing queue: {error}"));
+                        }
+                    }
+                }
+            }
+            for page in &pages {
+                let record = state
+                    .status_pages
+                    .entry(page.request.clone())
+                    .or_insert_with(|| status_requests::PageRecord {
+                        agent: page.agent.clone(),
+                        heading: page.heading.clone(),
+                        first_paged: now,
+                        last_paged: now,
+                        pages: page.pages_before,
+                    });
+                record.last_paged = now;
+                record.pages = page.pages_before + 1;
+                state.status_digests.insert(
+                    page.request.clone(),
+                    StatusDigest {
+                        recipient: recipient.to_owned(),
+                        message_id: batch.message_id.clone(),
+                    },
+                );
             }
             state
                 .pending
                 .retain(|notice| !batch.keys.contains(&notice.key()));
+            state
+                .pending_status
+                .retain(|page| !batch.keys.contains(&page.key()));
             state.batches.remove(index);
             match batch.recipient.as_deref() {
                 None => state.last_notice_at = Some(now),
@@ -3725,14 +4255,26 @@ fn send_batch(
                     state.last_notice_by.insert(other.to_owned(), now);
                 }
             }
-            let mut row = json!({"sent": true, "message_id": batch.message_id, "outcome": outcome, "notices": lines.len()});
+            let mut row = json!({"sent": true, "message_id": batch.message_id, "outcome": outcome, "notices": notices.len() + pages.len()});
             if let Some(other) = batch.recipient.as_deref() {
                 row["recipient"] = json!(other);
             }
             if batch.retry.failures > 0 {
                 row["failures_before"] = json!(batch.retry.failures);
             }
-            Some(row)
+            Some(BatchSend {
+                row,
+                sent: Some(SentDigest {
+                    message_id: batch.message_id.clone(),
+                    recipient: recipient.to_owned(),
+                    outcome,
+                    keys: notices
+                        .iter()
+                        .map(PendingNotice::key)
+                        .chain(pages.iter().map(PendingStatusPage::key))
+                        .collect(),
+                }),
+            })
         }
         Err(error) => {
             // A manager that could not take its batch (stopped, renamed, paused since) must not
@@ -3746,17 +4288,27 @@ fn send_batch(
                         notice.redirected = true;
                     }
                 }
+                for page in &mut state.pending_status {
+                    if batch.keys.contains(&page.key()) {
+                        page.recipient = None;
+                        page.redirected = true;
+                    }
+                }
                 state.batches.remove(index);
-                return Some(json!({
-                    "sent": false,
-                    "message_id": batch.message_id,
-                    "recipient": manager,
-                    "reason": format!("{error}; its notices go to the coordinator instead"),
-                    "redirected": true,
-                    "waiting": state.pending.len(),
-                }));
+                return Some(BatchSend {
+                    row: json!({
+                        "sent": false,
+                        "message_id": batch.message_id,
+                        "recipient": manager,
+                        "reason": format!("{error}; its notices go to the coordinator instead"),
+                        "redirected": true,
+                        "waiting": pending_count(state),
+                    }),
+                    sent: None,
+                });
             }
             let reason = error.to_string();
+            let waiting = pending_count(state);
             let kept = &mut state.batches[index];
             let delay = kept.retry.failed(now, &reason, options);
             let mut row = json!({
@@ -3765,128 +4317,67 @@ fn send_batch(
                 "reason": reason,
                 "failures": kept.retry.failures,
                 "retry_in_seconds": delay,
-                "waiting": state.pending.len(),
+                "waiting": waiting,
             });
             if kept.retry.failures % REBATCH_AFTER_FAILURES == 0 {
                 kept.generation += 1;
                 kept.message_id = batch_id(&kept.keys, kept.recipient.as_deref(), kept.generation);
                 row["next_message_id"] = json!(kept.message_id);
             }
-            Some(row)
+            Some(BatchSend { row, sent: None })
         }
     }
 }
 
-/// Send each finished child's notice as a message of its own, every pass: a finish is not
-/// batched with other kinds, held by the rate limit, or counted against it. A failed send is
-/// tried again after its own backoff. Each message ID is derived from its notice, so a retry
-/// after a failure or a restart is recognised by the coordinator's queue instead of delivered
-/// twice. Returns one report row per notice tried.
-fn flush_child_done(
-    state: &mut WatchState,
-    notifier: &mut dyn Notifier,
+/// One report row per finish that was pending when the pass flushed
+/// (#3014): the digest it rode in, or that it is still waiting, in a
+/// failed batch or for the interval. The pass's `ok` and `--once` rules
+/// read the episode rows as before; this only keeps a finish visible
+/// beside the digest that now carries it.
+fn child_done_rows(
+    state: &WatchState,
+    finishes: &[PendingNotice],
+    sent: &[SentDigest],
     now: f64,
-    options: &WatchAgentsOptions,
 ) -> Vec<Value> {
-    if options.check_only {
-        return Vec::new();
-    }
-    let due: Vec<PendingNotice> = state
-        .pending
+    finishes
         .iter()
-        .filter(|notice| notice.kind == EpisodeKind::ChildDone && !notice.retry.waiting(now))
-        .cloned()
-        .collect();
-    let mut rows = Vec::new();
-    for notice in due {
-        let key = notice.key();
-        let message_id = format!("agent-watch-done-{:016x}", stable_hash(&key));
-        let mut text = format!(
-            "[agentctl watch-agents] {} finished its turn:\n- {}: {} ({})",
-            notice.agent,
-            notice.agent,
-            notice.kind.describe(options),
-            notice.detail
-        );
-        if let Some(warning) = idle_warning(&notice, now) {
-            text = format!(
-                "[agentctl watch-agents] {}: {warning}\n{text}",
-                notice.agent
-            );
-        }
-        if !notice.next.is_empty() {
-            text.push_str(&format!(
-                "\nLanding queue: {} waited on {} and is next.",
-                notice.next.join(", "),
-                notice.agent
-            ));
-        }
-        text.push_str(&format!(
-            "\nRead its reply with `agentctl read {}`, then give it its next task or stop it.",
-            notice.agent
-        ));
-        let supersede_key = format!("child-done:{key}");
-        // A red finish alert never expires unread (#2995).
-        let ttl = (!notice.idle_level.is_some_and(|level| level >= 3)).then_some(NOTICE_TTL);
-        let mut sent = notifier.notify_expiring(
-            notice_target(options, &notice),
-            &text,
-            &message_id,
-            ttl,
-            Some(&supersede_key),
-        );
-        // A manager that cannot take the finish (stopped, renamed, paused since) passes it to
-        // the coordinator, now and from then on.
-        if sent.is_err() && notice.recipient.is_some() {
-            if let Some(pending) = state
-                .pending
-                .iter_mut()
-                .find(|pending| pending.key() == key)
-            {
-                pending.recipient = None;
-                pending.redirected = true;
+        .map(|notice| {
+            let key = notice.key();
+            if let Some(digest) = sent.iter().find(|digest| digest.keys.contains(&key)) {
+                return json!({
+                    "agent": notice.agent,
+                    "sent": true,
+                    "message_id": digest.message_id,
+                    "digest": digest.message_id,
+                    "recipient": digest.recipient,
+                    "outcome": digest.outcome,
+                    "next": notice.next,
+                });
             }
-            sent = notifier.notify_expiring(
-                &options.coordinator,
-                &text,
-                &message_id,
-                ttl,
-                Some(&supersede_key),
-            );
-        }
-        match sent {
-            Ok(outcome) => {
-                mark_notified(state, &notice, now);
-                state.pending.retain(|pending| pending.key() != key);
-                // The holders this notice named have now been told about; a later finish of
-                // the same agent must not name them again.
-                if let (false, Some(path)) =
-                    (notice.next.is_empty(), options.landing_queue.as_deref())
-                {
-                    if let Err(error) =
-                        crate::landing_queue::release_after(path, &notice.agent, &key, now)
-                    {
-                        log(format_args!("landing queue: {error}"));
-                    }
+            let mut row = json!({
+                "agent": notice.agent,
+                "sent": false,
+                "waiting": true,
+                "reason": "waiting for the next digest",
+                "next": notice.next,
+            });
+            if let Some(batch) = state.batches.iter().find(|batch| batch.keys.contains(&key)) {
+                row["message_id"] = json!(batch.message_id);
+                row["digest"] = json!(batch.message_id);
+                if let Some(error) = &batch.retry.error {
+                    row["reason"] = json!(error);
                 }
-                rows.push(json!({"agent": notice.agent, "sent": true, "message_id": message_id, "outcome": outcome, "next": notice.next}));
-            }
-            Err(error) => {
-                let reason = error.to_string();
-                let mut row = json!({"agent": notice.agent, "sent": false, "message_id": message_id, "reason": reason});
-                if let Some(pending) = state
-                    .pending
-                    .iter_mut()
-                    .find(|pending| pending.key() == key)
-                {
-                    row["retry_in_seconds"] = json!(pending.retry.failed(now, &reason, options));
-                    row["failures"] = json!(pending.retry.failures);
+                if batch.retry.failures > 0 {
+                    row["failures"] = json!(batch.retry.failures);
                 }
-                rows.push(row);
+                if let Some(at) = batch.retry.at {
+                    row["retry_in_seconds"] = json!((at - now).max(0.0));
+                }
             }
-        }
-    }
-    rows
+            row
+        })
+        .collect()
 }
 
 /// Whom to tell about `agent` this pass, `None` for the coordinator: its nearest reachable
@@ -3971,13 +4462,76 @@ fn route_from<'a>(
         .find(|candidate| *candidate != subject && !jammed.contains(*candidate))
 }
 
-/// Page the designated coordinator about each open status-file request that is due (#862
-/// watch-status-requests): one never paged, one whose last page is `repage_minutes` old, and one
-/// whose agent `went_idle` this pass. A page is one durable message in the coordinator's queue
-/// under an ID derived from the request and how many pages it had, so a page queued just before
-/// a crash is recognised when it is sent again. It is routed as [`notice_route`] routes, so it
-/// never waits behind a jam: past the subject agent itself and every agent whose deliveries are
-/// jammed, else to the owner's alarm. Returns the report row, or null without a configuration.
+/// Who a standalone status page goes to (#3014): the agent's manager as
+/// the last pass routed it, else the designated coordinator, else the
+/// fallbacks, never the subject or an agent whose deliveries are jammed
+/// (#844). The outer `None` is nobody;
+/// the inner `None` is the configured coordinator, as a batch names it.
+fn status_recipient(
+    state: &WatchState,
+    agent: &str,
+    coordinator: &str,
+    jammed: &BTreeSet<String>,
+    options: &WatchAgentsOptions,
+) -> Option<Option<String>> {
+    let manager = state
+        .agents
+        .get(agent)
+        .and_then(|memory| memory.route.clone());
+    manager
+        .as_deref()
+        .into_iter()
+        .chain([coordinator])
+        .chain(options.notice_fallback.iter().map(String::as_str))
+        .find(|candidate| *candidate != agent && !jammed.contains(*candidate))
+        .map(|recipient| (recipient != options.coordinator).then(|| recipient.to_owned()))
+}
+
+/// The unbatched episode notice a status request rides beside, if any.
+/// A notice already in a failed batch keeps that batch's identity, so a
+/// page due later is a routine line in the next digest instead of
+/// rewriting a message that may already be queued.
+fn digest_episode(state: &WatchState, agent: &str, batched: &[String]) -> Option<PendingNotice> {
+    state
+        .pending
+        .iter()
+        .find(|notice| {
+            notice.agent == agent
+                && notice.kind != EpisodeKind::AutoInterrupt
+                && !batched.contains(&notice.key())
+        })
+        .cloned()
+}
+
+/// Name the digest each status row rode in, once the pass has flushed.
+fn finish_status_rows(report: &mut Value, sent: &[SentDigest]) {
+    let Some(pages) = report.get_mut("pages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in pages {
+        let Some(key) = row["key"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(digest) = sent.iter().find(|digest| digest.keys.contains(&key)) {
+            row["sent"] = json!({"to": digest.recipient, "outcome": digest.outcome});
+            row["digest"] = json!(digest.message_id);
+            row["waiting"] = json!(false);
+        }
+    }
+}
+
+/// Owe a digest line for each open status-file request that is due (#862
+/// watch-status-requests, #3014): one never paged, one whose last page is
+/// `repage_minutes` old, and one whose agent `went_idle` this pass, with
+/// the idle-edge floor `due_pages` already keeps. A request for an agent
+/// with an episode notice pending is one line on that agent in its
+/// manager's digest; with none it is a routine digest line for that
+/// manager, not a page to the top. A page is recorded only once its
+/// digest is queued, its identity names the request and how many pages
+/// it had, and a repage waits while the last digest is proved still
+/// queued, so one live copy per request waits anywhere. With nobody
+/// unjammed to tell, the owner's alarm stays direct. Returns the report
+/// row, or null without a configuration.
 fn report_status_requests(
     probe: &mut dyn Probe,
     notifier: &mut dyn Notifier,
@@ -3994,6 +4548,8 @@ fn report_status_requests(
         Ok(Some(found)) => found,
         Ok(None) => {
             state.status_pages.clear();
+            state.pending_status.clear();
+            state.status_digests.clear();
             return Value::Null;
         }
         Err(error) => {
@@ -4012,6 +4568,51 @@ fn report_status_requests(
         .chain(state.held_reported.keys())
         .cloned()
         .collect();
+    // An answered or edited request owes nothing, even in a failed batch:
+    // the batch sends what beside it is still true.
+    let open: BTreeSet<String> = found
+        .open
+        .iter()
+        .map(status_requests::OpenRequest::key)
+        .collect();
+    state
+        .pending_status
+        .retain(|page| open.contains(&page.request));
+    state
+        .status_digests
+        .retain(|request, _| open.contains(request));
+    let batched = batched_keys(state);
+    if !options.check_only {
+        // Whom a waiting page goes to is decided again each pass, as an
+        // episode notice is: beside its agent's episode when one is now
+        // pending, else its manager now. A redirected page stays with
+        // the coordinator, and a page in a batch keeps that batch.
+        let updates: Vec<(String, Option<String>, bool)> = state
+            .pending_status
+            .iter()
+            .filter(|page| !batched.contains(&page.key()))
+            .filter_map(|page| {
+                if let Some(episode) = digest_episode(state, &page.agent, &batched) {
+                    Some((page.key(), episode.recipient, episode.redirected))
+                } else if page.redirected {
+                    None
+                } else {
+                    status_recipient(state, &page.agent, &coordinator, &jammed, options)
+                        .map(|recipient| (page.key(), recipient, false))
+                }
+            })
+            .collect();
+        for (key, recipient, redirected) in updates {
+            if let Some(page) = state
+                .pending_status
+                .iter_mut()
+                .find(|page| page.key() == key)
+            {
+                page.recipient = recipient;
+                page.redirected = redirected;
+            }
+        }
+    }
     let mut pages = Vec::new();
     for (request, reason) in due {
         let mut row = json!({
@@ -4025,53 +4626,74 @@ fn report_status_requests(
             pages.push(row);
             continue;
         }
-        let sent = state
+        // Due again only because its digest has not been queued yet: the
+        // waiting page is the one copy, whatever reason this pass gives.
+        if let Some(page) = state
+            .pending_status
+            .iter()
+            .find(|page| page.request == request.key())
+        {
+            row["key"] = json!(page.key());
+            row["waiting"] = json!(true);
+            pages.push(row);
+            continue;
+        }
+        // One live copy per request (#1157, #3014): a digest must never
+        // supersede the other lanes beside a status line, so a repage
+        // waits until the last copy is no longer proved queued. It is
+        // not recorded, so the next pass judges it again.
+        if let Some(last) = state.status_digests.get(&request.key()).cloned() {
+            if notifier.notice_waiting(&last.recipient, &last.message_id) == Some(true) {
+                row["waiting"] = json!(true);
+                row["digest"] = json!(last.message_id);
+                pages.push(row);
+                continue;
+            }
+        }
+        let pages_before = state
             .status_pages
             .get(&request.key())
             .map_or(0, |record| record.pages);
-        let message_id = format!(
-            "status-request-{:016x}",
-            stable_hash(&format!("{}\n{sent}", request.key()))
-        );
         let text = status_requests::page_text(&request, reason, &found.config);
-        // A re-page replaces its still-pending predecessor and expires by the next
-        // one: at most one copy per request ever waits in the queue (#1157).
-        let supersede_key = format!("status-request:{}", request.key());
-        let outcome = match route_from(&coordinator, &request.agent, &jammed, options) {
-            Some(recipient) => notifier
-                .notify_expiring(
-                    recipient,
-                    &text,
-                    &message_id,
-                    Some(Duration::from_secs_f64(repage)),
-                    Some(&supersede_key),
-                )
-                .map(|outcome| json!({"to": recipient, "outcome": outcome})),
-            None => match alarm_owner(notifier, &text, &message_id) {
-                (true, alarm) => Ok(alarm),
-                (false, alarm) => Err(fail(
-                    alarm["error"].as_str().unwrap_or("owner alarm failed"),
-                )),
-            },
+        let episode = digest_episode(state, &request.agent, &batched);
+        let routed = match &episode {
+            Some(episode) => Some((episode.recipient.clone(), episode.redirected)),
+            None => status_recipient(state, &request.agent, &coordinator, &jammed, options)
+                .map(|recipient| (recipient, false)),
         };
-        match outcome {
-            Ok(outcome) => {
-                status_requests::record_page(&mut state.status_pages, &request, now);
-                row["sent"] = outcome;
-                log(format_args!(
-                    "paged about {}'s status request ({}): {}",
-                    request.agent,
-                    reason.as_str(),
-                    request.heading
-                ));
+        match routed {
+            Some((recipient, redirected)) => {
+                let page = PendingStatusPage {
+                    request: request.key(),
+                    agent: request.agent.clone(),
+                    heading: request.heading.clone(),
+                    detail: text.replace('\n', " "),
+                    pages_before,
+                    due_at: now,
+                    recipient,
+                    redirected,
+                };
+                row["key"] = json!(page.key());
+                row["waiting"] = json!(true);
+                state.pending_status.push(page);
             }
-            // Not recorded, so the next pass or file change tries again.
-            Err(error) => {
-                log(format_args!(
-                    "page about {}'s status request not sent: {error}",
-                    request.agent
-                ));
-                row["error"] = json!(error.to_string());
+            // Nobody unjammed to tell: the owner alarm stays direct, and
+            // counts as the page only once raised.
+            None => {
+                let message_id = format!(
+                    "status-request-{:016x}",
+                    stable_hash(&format!("{}\n{pages_before}", request.key()))
+                );
+                match alarm_owner(notifier, &text, &message_id) {
+                    (true, alarm) => {
+                        status_requests::record_page(&mut state.status_pages, &request, now);
+                        state.status_digests.remove(&request.key());
+                        row["sent"] = alarm;
+                    }
+                    (false, alarm) => {
+                        row["error"] = alarm["error"].clone();
+                    }
+                }
             }
         }
         pages.push(row);
@@ -4571,12 +5193,6 @@ fn report_hook_confirmations(
     rows
 }
 
-/// Who is told about a notice: the agent's nearest reachable manager, as the pass decided it,
-/// else the configured coordinator.
-fn notice_target<'a>(options: &'a WatchAgentsOptions, notice: &'a PendingNotice) -> &'a str {
-    notice.recipient.as_deref().unwrap_or(&options.coordinator)
-}
-
 /// One pass: observe, update episodes, flush due notices, and build the report.
 fn watch_agents_once(
     probe: &mut dyn Probe,
@@ -4647,6 +5263,7 @@ fn watch_agents_once(
         state.agents.retain(|name, memory| {
             seen.contains(name)
                 || state.pending.iter().any(|notice| &notice.agent == name)
+                || state.pending_status.iter().any(|page| &page.agent == name)
                 || memory.episode.as_ref().is_some_and(|episode| {
                     !(episode.kind == EpisodeKind::ChildDone
                         && episode.notified
@@ -4663,7 +5280,15 @@ fn watch_agents_once(
             state
                 .pending
                 .retain(|notice| registered.contains(&notice.agent));
-            let live_keys: Vec<String> = state.pending.iter().map(PendingNotice::key).collect();
+            state
+                .pending_status
+                .retain(|page| registered.contains(&page.agent));
+            let live_keys: Vec<String> = state
+                .pending
+                .iter()
+                .map(PendingNotice::key)
+                .chain(state.pending_status.iter().map(PendingStatusPage::key))
+                .collect();
             for batch in &mut state.batches {
                 batch.keys.retain(|key| live_keys.contains(key));
             }
@@ -4724,6 +5349,9 @@ fn watch_agents_once(
                 delivery: Some(outcome),
                 retry: Retry::default(),
                 idle_level: None,
+                due_at: Some(now),
+                turn_end_at: None,
+                turn_stamp: None,
             });
         }
     }
@@ -4907,7 +5535,8 @@ fn watch_agents_once(
         options,
     );
     let ladder = run_recovery_ladder(probe, notifier, state, &observations, now, options);
-    let status_requests = report_status_requests(probe, notifier, state, &went_idle, now, options);
+    let mut status_requests =
+        report_status_requests(probe, notifier, state, &went_idle, now, options);
     // Agent-teams health (#721): declaration red flags, undeliverable notices, and the
     // outbox pump. A failed probe pass says nothing about declarations, so their state is
     // left as it was.
@@ -4919,8 +5548,15 @@ fn watch_agents_once(
     let team_notices = teams::report_team_notices(probe, notifier, now, options);
     let stranded_notices = teams::report_stranded_notices(probe, notifier, now, options);
     let team_pump = teams::drive_team_pump(probe, notifier, state, now, options);
-    let child_done = flush_child_done(state, notifier, now, options);
-    let notice = flush_notices(state, notifier, now, options);
+    let finishes: Vec<PendingNotice> = state
+        .pending
+        .iter()
+        .filter(|notice| notice.kind == EpisodeKind::ChildDone)
+        .cloned()
+        .collect();
+    let (notice, sent) = flush_notices(state, notifier, now, options);
+    let child_done = child_done_rows(state, &finishes, &sent, now);
+    finish_status_rows(&mut status_requests, &sent);
     // The episode rows were made before this pass's sends: `reported` means delivered, so it is
     // read again now, and `owed` names a notice made but still waiting to be queued.
     for row in &mut episodes {
@@ -4980,7 +5616,7 @@ fn watch_agents_once(
         "unchecked": unchecked,
         "notice": notice,
         "child_done": child_done,
-        "waiting": state.pending.len(),
+        "waiting": pending_count(state),
         "delivery_waits": delivery_waits,
         "masked_processes": masked_processes,
         "coordinator_blocked": coordinator_blocked,
@@ -5098,6 +5734,9 @@ fn check_blocked(
                 delivery: None,
                 retry: Retry::default(),
                 idle_level: None,
+                due_at: Some(now),
+                turn_end_at: None,
+                turn_stamp: None,
             });
         }
         found.push(json!({"agent": name, "kind": kind.as_str(), "detail": detail, "due": due}));
@@ -5155,7 +5794,7 @@ fn check_blocked(
     {
         return None;
     }
-    let notice = flush_notices(state, notifier, now, options);
+    let (notice, _) = flush_notices(state, notifier, now, options);
     Some(json!({"checked_at": now, "found": found, "notice": notice,
                 "coordinator_blocked": coordinator_blocked,
                 "permission_denials": permission_denials,
@@ -7541,7 +8180,7 @@ pub fn watch_agents(
                 row["outcome"].as_str().unwrap_or("")
             ));
         }
-        log_failed_sends(&report["notice"], &report["child_done"]);
+        log_failed_sends(&report["notice"]);
         if let Some((state_path, report_path)) = paths.as_ref() {
             if let Err(error) = save_state(&mut state, state_path)
                 .and_then(|()| write_json_file(report_path, &report))
@@ -7616,7 +8255,7 @@ fn between_passes(
                 found["detail"].as_str().unwrap_or("")
             ));
         }
-        log_failed_sends(&row["notice"], &Value::Null);
+        log_failed_sends(&row["notice"]);
         if let Some(path) = state_path {
             if let Err(error) = save_state(state, path) {
                 log(error);
@@ -7632,9 +8271,12 @@ fn between_passes(
     checks
 }
 
-/// Sleep for `duration`, paging about status-file requests ([`report_status_requests`]) each
-/// time a status file changes on the way, so a new request is paged within moments of being
-/// written rather than at the next pass.
+/// Sleep for `duration`, owing status-file requests
+/// ([`report_status_requests`]) each time a status file changes on the
+/// way and flushing the digest the interval allows, so a new request
+/// after a quiet period is told within moments of being written rather
+/// than at the next pass, and one inside the interval waits with the
+/// other routine lines (#3014).
 fn rest(
     probe: &mut dyn Probe,
     notifier: &mut dyn Notifier,
@@ -7650,17 +8292,16 @@ fn rest(
         if !probe.wait_for_status_change(clock, left) || clock.terminated() {
             return;
         }
-        let row = report_status_requests(
-            probe,
-            notifier,
-            state,
-            &BTreeSet::new(),
-            clock.now(),
-            options,
-        );
+        let now = clock.now();
+        let mut row =
+            report_status_requests(probe, notifier, state, &BTreeSet::new(), now, options);
+        let (notice, sent) = flush_notices(state, notifier, now, options);
+        finish_status_rows(&mut row, &sent);
+        log_failed_sends(&notice);
         if row["pages"]
             .as_array()
             .is_some_and(|pages| !pages.is_empty())
+            || !sent.is_empty()
         {
             if let Some(path) = state_path {
                 if let Err(error) = save_state(state, path) {
@@ -7682,12 +8323,11 @@ fn save_state(state: &mut WatchState, path: &Path) -> Result<()> {
     write_json_file(&path.with_file_name(DELIVERY_NOTICES_FILE), &notices)
 }
 
-/// Log each send in a pass's `notice` row (with its `more`) and `child_done` rows that failed,
-/// with its reason and when it is next tried.
-fn log_failed_sends(notice: &Value, child_done: &Value) {
-    let sends = std::iter::once(notice)
-        .chain(notice["more"].as_array().into_iter().flatten())
-        .chain(child_done.as_array().into_iter().flatten());
+/// Log each send in a pass's `notice` row (with its `more`) that failed,
+/// with its reason and when it is next tried. A finish rides a digest, so
+/// its failure is that digest's row, never a second log line.
+fn log_failed_sends(notice: &Value) {
+    let sends = std::iter::once(notice).chain(notice["more"].as_array().into_iter().flatten());
     for row in sends.filter(|row| row["sent"] == false && row["message_id"].is_string()) {
         let mut line = format!(
             "notice {} not delivered: {}",
@@ -9168,6 +9808,24 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
             .map_or_else(|| result["outcome"].to_string(), str::to_owned))
     }
 
+    fn notice_waiting(&mut self, recipient: &str, message_id: &str) -> Option<bool> {
+        let manager = ManagedAgents::new(self.client, &self.registry).ok()?;
+        // The digest may have been requeued after a failed copy, under a
+        // suffix of its own id; any copy still pending or in flight is
+        // the one live copy. An unreadable recipient proves nothing.
+        let mut proved = true;
+        for attempt in 0..=NOTICE_REQUEUE_ATTEMPTS {
+            match manager.message_state(recipient, &attempt_message_id(message_id, attempt)) {
+                Ok(Some(QueueMessageState::Pending | QueueMessageState::Inflight)) => {
+                    return Some(true);
+                }
+                Ok(_) => {}
+                Err(_) => proved = false,
+            }
+        }
+        proved.then_some(false)
+    }
+
     fn flush_draft(&mut self, agent: &str) -> Result<String> {
         ManagedAgents::new(self.client, &self.registry)?.flush_stale_draft(agent)
     }
@@ -9344,6 +10002,8 @@ mod tests {
     mod sender_notices;
     // #2995: turn-end idle timing and escalating warnings.
     mod idle_escalation;
+    // #3014: one digest per recipient, urgent bypass, one turn once.
+    mod notice_digest;
 
     #[test]
     fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {
@@ -10090,6 +10750,9 @@ mod tests {
             delivery: None,
             retry: Retry::default(),
             idle_level: None,
+            due_at: None,
+            turn_end_at: None,
+            turn_stamp: None,
         }
     }
 
@@ -11642,6 +12305,8 @@ mod tests {
         ladder_steps: Vec<(String, String)>,
         /// Whether ladder sweep/redraw fail (restart succeeds).
         ladder_fails: bool,
+        /// Message IDs proved still queued untyped (#3014).
+        waiting: Vec<String>,
     }
 
     impl RecordingNotifier {
@@ -11699,6 +12364,9 @@ mod tests {
                     .push((recipient.to_owned(), message_id.to_owned()));
             }
             Ok(outcome)
+        }
+        fn notice_waiting(&mut self, _recipient: &str, message_id: &str) -> Option<bool> {
+            Some(self.waiting.iter().any(|waiting| waiting == message_id))
         }
 
         fn owner_alarm(&mut self, text: &str, alarm_id: &str) -> Result<String> {
@@ -14857,7 +15525,7 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_child_is_reported_at_once_in_a_message_of_its_own() {
+    fn a_finished_child_waits_for_the_next_digest() {
         let mut options = options();
         // Idleness, which waits out the rate limit: a blocked agent would not.
         options.idle = Duration::from_secs(300);
@@ -14877,26 +15545,37 @@ mod tests {
         pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
         let first = pass(&mut probe, &mut notifier, &mut state, 300.0, &options);
         assert_eq!(first["notice"]["sent"], true, "{first}");
-        // Inside the rate-limit window opened at 300, the finish goes out in its first pass.
+        // Inside the interval opened at 300, the finish waits (#3014), and
+        // its report row says so.
         let done = pass(&mut probe, &mut notifier, &mut state, 360.0, &options);
-        assert_eq!(done["child_done"][0]["sent"], true, "{done}");
-        assert_eq!(done["notice"]["reason"], "nothing to report", "{done}");
-        assert_eq!(notifier.sent.len(), 2);
-        let text = &notifier.sent[1].1;
-        assert!(
-            text.starts_with("[agentctl watch-agents] finisher finished its turn:\n- finisher: finished its turn with a verdict (DONE: the thing is complete)"),
-            "{text}"
-        );
-        assert!(!text.contains("asker"), "{text}");
-        assert_eq!(notifier.sent[1].0, "coordinator");
-        assert!(notifier.sent[1].2.starts_with("agent-watch-done-"));
-        // The finish did not restart the window: `late-asker`, due at 660, goes out at 900.
+        assert_eq!(done["child_done"][0]["sent"], false, "{done}");
+        assert_eq!(done["child_done"][0]["waiting"], true, "{done}");
+        assert_eq!(done["notice"]["reason"], "rate limited", "{done}");
+        assert_eq!(notifier.sent.len(), 1);
+        // `late-asker` comes due at 660, still inside the interval. At 900
+        // both ride one digest, in the order they became due.
         let held = pass(&mut probe, &mut notifier, &mut state, 660.0, &options);
         assert_eq!(held["notice"]["reason"], "rate limited", "{held}");
-        pass(&mut probe, &mut notifier, &mut state, 900.0, &options);
-        assert_eq!(notifier.sent.len(), 3, "{:?}", notifier.sent);
-        assert!(notifier.sent[2].1.contains("late-asker"));
-        assert!(!notifier.sent[2].1.contains("finisher"));
+        let digest = pass(&mut probe, &mut notifier, &mut state, 900.0, &options);
+        assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+        let text = &notifier.sent[1].1;
+        assert!(
+            text.contains(
+                "- finisher: finished its turn with a verdict (DONE: the thing is complete)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.find("- finisher:").unwrap() < text.find("- late-asker:").unwrap(),
+            "{text}"
+        );
+        assert_eq!(notifier.sent[1].0, "coordinator");
+        assert_eq!(digest["child_done"][0]["sent"], true, "{digest}");
+        assert_eq!(
+            digest["child_done"][0]["digest"].as_str(),
+            Some(notifier.sent[1].2.as_str()),
+            "{digest}"
+        );
     }
 
     #[test]
@@ -14966,7 +15645,8 @@ mod tests {
                     observation("worker-a", "idle", Some(DONE_SCREEN)),
                     observation("worker-b", "idle", Some(done_b)),
                 ],
-                2,
+                // Both finishes in one digest (#3014).
+                1,
             ),
             // The mass change: both screens change at the same instant,
             // one verdict rewrapped onto two rows, the other untouched
@@ -14977,7 +15657,7 @@ mod tests {
                     observation("worker-a", "idle", Some(rewrapped_a)),
                     observation("worker-b", "idle", Some(changed_b)),
                 ],
-                2,
+                1,
             ),
             // A transient pass in which no verdict is visible at all.
             (
@@ -14986,7 +15666,7 @@ mod tests {
                     observation("worker-a", "idle", Some(hidden)),
                     observation("worker-b", "idle", Some(hidden)),
                 ],
-                2,
+                1,
             ),
             // The original screens again: still the same two finishes.
             (
@@ -14995,13 +15675,13 @@ mod tests {
                     observation("worker-a", "idle", Some(DONE_SCREEN)),
                     observation("worker-b", "idle", Some(done_b)),
                 ],
-                2,
+                1,
             ),
             // A working pass, then a genuinely new verdict: one new notice.
             (
                 240.0,
                 vec![observation("worker-a", "working", Some("◆ working\n"))],
-                2,
+                1,
             ),
             (
                 300.0,
@@ -15013,7 +15693,7 @@ mod tests {
                     ),
                     observation("worker-b", "idle", Some(done_b)),
                 ],
-                3,
+                2,
             ),
         ];
         for (at, observations, sent) in steps {
@@ -15090,18 +15770,25 @@ mod tests {
             json!(["second (gate green)"]),
             "{report}"
         );
-        assert_eq!(notifier.sent.len(), 2);
+        // One digest (#3014), the urgent blocked verdict first, and the
+        // holder on the finish's own line.
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        let text = &notifier.sent[0].1;
         assert!(
-            notifier.sent[0]
-                .1
-                .contains("\nLanding queue: second (gate green) waited on first and is next.\n"),
-            "{}",
-            notifier.sent[0].1
+            text.find("- stuck:").unwrap() < text.find("- first:").unwrap(),
+            "{text}"
         );
         assert!(
-            !notifier.sent[1].1.contains("Landing queue"),
-            "{}",
-            notifier.sent[1].1
+            text.lines().any(|line| line.starts_with("- first:")
+                && line
+                    .contains("Landing queue: second (gate green) waited on first and is next.")),
+            "{text}"
+        );
+        assert!(
+            text.lines()
+                .filter(|line| line.starts_with("- stuck:"))
+                .all(|line| !line.contains("Landing queue")),
+            "{text}"
         );
         let holds = crate::landing_queue::load(&queue).unwrap().holds;
         assert!(holds[0]
@@ -17122,12 +17809,13 @@ mod tests {
         }
     }
 
-    /// The pages about status requests a notifier was sent: (recipient, text, message ID).
+    /// The digests carrying a status request a notifier was sent:
+    /// (recipient, text, message ID).
     fn status_pages(notifier: &RecordingNotifier) -> Vec<(String, String, String)> {
         notifier
             .sent
             .iter()
-            .filter(|(_, _, id)| id.starts_with("status-request-"))
+            .filter(|(_, text, _)| text.contains("Status request waiting for you"))
             .cloned()
             .collect()
     }
@@ -17158,18 +17846,12 @@ mod tests {
             report["status_requests"]["pages"][0]["reason"], "new",
             "{report}"
         );
-        // #1157: the page carries the repage interval as its TTL and one
-        // supersede key per request, so a re-page replaces the pending copy.
+        // #1157 and #3014: the digest expires on the batch rule and never
+        // supersedes, so it cannot discard another lane's notice; a
+        // repage waits while this copy is proved still queued instead.
         assert_eq!(notifier.expiring.len(), 1, "{:?}", notifier.expiring);
-        assert_eq!(notifier.expiring[0].1, Some(Duration::from_secs(1800)));
-        assert!(
-            notifier.expiring[0]
-                .2
-                .as_deref()
-                .is_some_and(|key| key.starts_with("status-request:lane ")),
-            "{:?}",
-            notifier.expiring
-        );
+        assert_eq!(notifier.expiring[0].1, Some(Duration::from_secs(3600)));
+        assert_eq!(notifier.expiring[0].2, None, "{:?}", notifier.expiring);
         // The coordinator's own status file is never read for requests.
         assert!(probe.skipped[0].contains("coordinator"));
         // Later passes inside the interval page nothing.

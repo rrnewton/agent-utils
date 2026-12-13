@@ -469,7 +469,8 @@ an item when the harness reports that the model started it.
 for Claude Code and Muse.** Rank comes from existing queue fields in
 memory; no stored file changes. Owner shape wins first. An exact
 watch-agents child-done notice (hashed id, supersede key, and verdict line
-agreeing, red included) counts as normal and turn-boundary, with its file
+agreeing, red included; since #3014 only one an older watcher queued, as a
+finish now rides the `agent-watch-` digest at watcher rank) counts as normal and turn-boundary, with its file
 and, as the primary item, its `input.queued` event keeping the stored
 fields. Other watcher notices are the enumerated producer id-and-text
 shapes (`agent-watch-`, status-request, recovery attempt, ladder, draft,
@@ -1210,6 +1211,19 @@ Idle escalation (#2995) times episodes from the #2990 turn end where the
 harness records one, else first-seen, and warns at the threshold, 4
 hours, 12 hours, and red over 24 hours. Standing is the idle exception;
 pinned is not. State additions are optional fields, with no new kind.
+
+The notice digest (#3014) is harness-neutral for every watched agent:
+finishes and status-file requests ride the per-recipient episode digest,
+the first routine notice after a quiet period goes in that pass, later
+routine digests keep `--min-notice-interval` (default 600 seconds), and a
+blocked agent, a `BLOCKED:` verdict by its exact configured marker, a dead
+agent, or a red alert bypasses it with the pending routine lines. One turn
+notices once per escalation level between a finish and idle without a
+verdict; a model-provider error stays distinct. Safety side notices and
+owner alarms stay direct. State additions are optional fields, with no new
+episode kind, so the previous build reads them. As a recipient, a headless
+coordinator gets the digest at watcher rank (above); interactive, unknown
+TUI, and cloud delivery are unchanged.
 
 ### Lifecycle-lock ranks (#2834)
 

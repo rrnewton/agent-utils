@@ -2038,7 +2038,7 @@ it is killed after 5 minutes, and agent-teams runs one pump at a time).
 
 `agentctl watch` keeps the coordinator's environment alive. `agentctl
 watch-agents` keeps an eye on the agents themselves, so a child that finished
-is handed back to its coordinator within a pass, and one that sits at a harness
+is handed back in its manager's next digest, and one that sits at a harness
 approval prompt for hours is found in minutes:
 
 ```sh
@@ -2405,17 +2405,19 @@ clearing it never prompts, queues, or wakes the agent, and it is not the
 agent's `goal` — a goal set with `agentctl goal` is an instruction delivered
 to the harness, while a purpose only describes the agent to people.
 
-The watcher's own periodic notices expire and replace themselves (#1157
-automated-notice-ttl), so a coordinator that was busy or blocked is typed
-each notice once, in its newest copy, instead of a backlog of stale repeats:
-status-file pages carry `--ttl` = `repage_minutes` and one supersede key per
-request; child-done, delivery-jam, held-queue, agent-teams and recovery
-notices and the failed-prompt digest carry a TTL of about their period
-(default one hour; the digest uses its own cadence) and one key per lane or
-check. Episode batches (idle, stall and the rest) expire after twice
-`--min-notice-interval` (floor one hour) but never supersede: a batch
-carries distinct once-only notices, and a per-recipient key would silently
-discard the other lanes' notices in the batch it replaced.
+The watcher's own periodic side notices expire and replace themselves
+(#1157 automated-notice-ttl), so a coordinator that was busy or blocked is
+typed each notice once, in its newest copy, instead of a backlog of stale
+repeats: delivery-jam, held-queue, agent-teams and recovery notices and the
+failed-prompt digest carry a TTL of about their period (default one hour;
+the digest uses its own cadence) and one key per lane or check. A
+per-recipient episode digest, finishes and status-file requests included,
+expires after twice `--min-notice-interval` (floor one hour), or never when
+it carries a red alert, and it never supersedes another recipient's or
+another episode's notice: a per-recipient key would silently discard the
+other lanes' notices in the batch it replaced. A status repage instead
+waits while its last digest is proved still queued, so one live copy per
+request waits anywhere.
 
 An agent that was never sent work, or that still has prompts queued, is never
 reported idle or finished. Idle is timed from the last screen change, since herdr can
@@ -2538,20 +2540,26 @@ then edits the heading so it starts with `ANSWERED` or `LANDED`, or adds
 request written while the coordinator is busy can wait for hours. Three things
 read these requests:
 
-- `agentctl watch-agents` pages the registry's designated coordinator about each
-  new request (else the watcher's `--coordinator`). It reads the status files'
-  directory through inotify, so a page goes out within a second or so of the
-  file being saved, not only at the next pass. It pages again every
-  `repage_minutes` until the heading is marked answered. It pages at once when
-  the agent goes from working to idle with its newest request still open, unless
-  a page went out in the last 2 minutes. Each page is one durable message in the
-  queue that names the agent, the status file and line, how long the request
-  has waited, and the heading. It is routed as the other notices about a jam are
-  (#844): never into the queue of an agent whose deliveries are jammed or held
-  this pass, but to the next `--notice-fallback`, else the owner's alarm. Pages
-  are recorded by agent and heading hash under `status_pages` in the watcher's
-  state, so editing a heading makes it a new request, and answering it drops the
-  record. The pass JSON summarises them under `status_requests`.
+- `agentctl watch-agents` owes a routine digest line for each new request
+  (#3014), routed to the agent's manager. With an episode notice due or
+  pending for that agent, the request is part of that agent's one digest
+  line; with none, it is a routine line for that manager, not a page to the
+  top. It reads the status files' directory through inotify, so a request
+  after a quiet period goes within a second or so of the file being saved,
+  and one inside `--min-notice-interval` waits with the other routine lines.
+  It is due again every `repage_minutes` until the heading is marked
+  answered, and when the agent goes from working to idle with its newest
+  request still open, unless a page went out in the last 2 minutes. A page is
+  recorded only once its digest is queued, and a repage waits while the last
+  digest is proved still queued, so one live copy per request waits anywhere.
+  The line names the agent, the status file and line, how long the request
+  has waited, and the heading. A standalone line never goes into the queue of
+  an agent whose deliveries are jammed or held this pass (#844), but to the
+  designated coordinator or the next `--notice-fallback`, else the owner's
+  alarm stays direct. Pages are recorded by agent and heading hash under
+  `status_pages` in the watcher's state, so editing a heading makes it a new
+  request, and answering it drops the record. The pass JSON summarises them
+  under `status_requests`, naming the digest or that a page is waiting.
 - `agentctl send` run by the designated coordinator ends, on standard error,
   with the requests still waiting, one entry per agent: `agentctl send: 2 more
   waiting: lane-a 12m (land A0), lane-b 4m (decide B)`, or `agentctl send: 0
@@ -2747,7 +2755,7 @@ episode already begun and reported. So with `--interval 900` a prompt is
 reported within about a minute, not fifteen. A prompt answered and raised
 again before the next full pass is still the same episode.
 
-Typed harness failures are reported immediately as `model-capacity`, `api-rate-limit`,
+Typed harness failures are due immediately, and ride the next digest (a guardrail refusal bypasses the interval), as `model-capacity`, `api-rate-limit`,
 `unsafe-command`, `safety-refusal`, `out-of-quota`, or `goal-stalled`. Detection uses
 anchored error rows in the current response; a newer turn clears the old error.
 Unrecognised error wording still falls back to ordinary idle/stall monitoring.
@@ -2786,23 +2794,47 @@ The watcher never answers a prompt and never types into any agent except
 those recipients and, under the auto-interrupt policy, a stuck agent’s pane, or an agent named with `--auto-recover`. A condition past its threshold becomes **one notice per episode**,
 and every message goes through the same durable queue as `agentctl send`,
 delivered even while the coordinator works, so a coordinator that is busy
-simply keeps it queued. A `child-done` notice is a message of its own, sent in
-the pass that makes it due and never held by the rate limit:
+simply keeps it queued. Finishes and status-file requests ride the same
+per-recipient digest as the other episodes (#3014 agentctl-notice-digest):
 
 ```text
-[agentctl watch-agents] cl-x finished its turn:
+[agentctl watch-agents] 2 agent(s) need attention:
 - cl-x: finished its turn with a verdict (DONE: #123 some-slug landed as abc1234)
-Read its reply with `agentctl read cl-x`, then give it its next task or stop it.
+- cl-y: idle for over 15 minutes without a DONE: or BLOCKED: verdict ()
+Inspect with `agentctl status NAME` and `agentctl read NAME`. The watcher never answers prompts itself.
 ```
 
-It is sent once per turn: a new verdict line, or the same one after the agent
-was seen working again, is a new episode. The other conditions batch: notices
-from one pass ride in a single message, and those messages are at least
-`--min-notice-interval` seconds apart (default 300); a `child-done` message
-neither waits for that interval nor restarts it. If the agent recovers before its notice is sent,
-the notice is withdrawn. The notice names the agent, the condition, and
-the proving line or probe error, and points at `agentctl status NAME` and
-`agentctl read NAME`. Episode memory — when each condition was first seen,
+The first routine notice after a quiet period goes in that pass. Later
+routine digests are at least `--min-notice-interval` seconds apart per
+recipient (default 600; 0 batches per pass, and an existing unit that pins
+300 keeps 300). Routine is a `DONE:` finish, idle at its threshold, 4 hours,
+or 12 hours, the stall family, `turn-queued`, `looping`, `over-expected`,
+`no-progress`, `background-wait`, `untimed-tool`, an auto-interrupt, and a
+status-file request. A blocked agent (an approval prompt or a guardrail
+refusal, once per agent per window), a `BLOCKED:` verdict, a dead agent, and
+a red alert over 24 hours bypass the interval, carry that recipient's pending
+routine lines in the same message, and reset the interval. `BLOCKED:` is
+urgent by its marker only when that exact marker is in the `--done-marker`
+set and opens the verdict, never by free text after another marker. A digest
+puts urgent lines first, then the order notices became due, one line each,
+with the read command once in its trailer. Safety side notices keep their
+own direct routing: a delivery jam, a held queue, owner requests stuck, a
+failed filing, team health, and owner alarms.
+
+A finish is once per turn and escalation level between `child-done` and
+idle without a verdict, whichever kind is read later for the same turn end.
+Without a turn end, a notified finish suppresses the idle threshold until
+the agent is seen working or a new turn is proved. A finish still waiting
+for its digest and then read as idle keeps its verdict line. A
+model-provider error stays distinct and still notices. If an agent recovers
+before its notice is sent, the notice is withdrawn. The pass report keeps a
+`child_done` row per pending finish, naming the digest it rode in or that it
+is waiting; `--once` reads the episode rows as before.
+
+Where `watch-agents` runs, a lane sends no completion message. Its verdict,
+reply, and handoff are the report, with the idle episode as backstop. It
+still sends for a question, or when no watcher runs. Run one watcher, not
+`watch-agents` and `inbox watch` together. Episode memory — when each condition was first seen,
 whether it was reported, and notices still owed — is kept in
 `agent-watch-state.json` in `--state-dir` (default
 `$XDG_STATE_HOME/agentctl/agent-watch`), next to the last pass's
@@ -2831,11 +2863,10 @@ agentctl hold cl-ingest --release
 The queue is `landing-queue.json` in the registry (schema
 `agentctl-landing-queue/v1`), one hold per agent; a new hold replaces the old.
 When `cl-dedupe` finishes its turn with any verdict except one starting
-`BLOCKED` (whatever `--done-marker` says), its `child-done` notice gains a line
-naming every agent still waiting on it, and once that notice is queued for the
-coordinator those holds are marked released by it; a notice that could not be
-queued, or was withdrawn because the child went back to work, releases
-nobody:
+`BLOCKED` (whatever `--done-marker` says), its digest line also names every
+agent still waiting on it, and once that digest is queued those holds are
+marked released by it; a digest that could not be queued, or a finish
+withdrawn because the child went back to work, releases nobody:
 
 ```text
 Landing queue: cl-ingest (gate green, ready to push) waited on cl-dedupe and is next.

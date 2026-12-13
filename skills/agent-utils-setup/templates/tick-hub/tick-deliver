@@ -1,41 +1,93 @@
 #!/bin/sh
-# Run one tick-hub tick from the harness root and deliver its ACTION lines to the coordinator.
+# Run one tick-hub tick from the harness root and deliver what needs action.
 #
-# Usage: bin/tick-deliver [AGENT]      (default AGENT: coordinator)
+# Usage: bin/tick-deliver [AGENT [CONFIG [STATE_DIR]]]
+#        (defaults: coordinator, ops.yaml, .tick-hub)
 #
-# A user systemd timer (or cron) runs this every few minutes. tick-hub only prints lines; this
-# script is the delivery: it sends the tick's output to the coordinator's agentctl queue, the
-# same queue the owner's messages and the coordinator's own follow-ups use. A message that waits
-# because the coordinator is busy (agentctl exit 75) stays safely queued, and the next run
-# delivers it first.
+# Give each manager its own config, state directory, and recipient, so a
+# tick never fans every manager's work into the top coordinator (#3014).
+# A user systemd timer (or cron) runs this every few minutes. tick-hub
+# only prints lines; this script is the delivery.
+#
+# The last message is checked before anything else. While it is pending,
+# held, or in flight, this run drains and exits without a flushed tick:
+# cadence is never spent on work nobody has read, and a newer tick never
+# supersedes a distinct older action. A delivered, cancelled, failed, or
+# unknown receipt clears the record and the tick runs. Only ACTION, ERROR,
+# NO_RESULT, SKIPPED, and stale or missing HEALTH lines are delivered,
+# under the reminder header each belongs to; NOTE, fresh HEALTH, and
+# SUPPRESSED lines stay in the state directory's last-tick.txt.
 set -u
 H=$(cd "$(dirname "$0")/.." && pwd)
 AU="$H/agent-utils/bin"
 AGENT="${1:-coordinator}"
+CONFIG="${2:-ops.yaml}"
+STATE="${3:-.tick-hub}"
 cd "$H" || exit 2
-mkdir -p .tick-hub
-out=.tick-hub/last-tick.txt
-msg=.tick-hub/message.txt
+mkdir -p "$STATE"
+out="$STATE/last-tick.txt"
+err="$STATE/last-tick.err"
+msg="$STATE/message.txt"
+lines="$STATE/deliver.txt"
+record="$STATE/last-message-id"
+
+if [ -s "$record" ]; then
+    id=$(cat "$record")
+    "$AU/agentctl" receipt "$AGENT" "$id" >/dev/null 2>&1
+    rc=$?
+    case "$rc" in
+        75)
+            # Pending, held, or in flight: type it if the agent is ready,
+            # but spend no cadence and queue nothing beside it.
+            "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
+            exit 0
+            ;;
+        0|1|65|76)
+            # Delivered, unknown, cancelled, or failed: nothing live waits.
+            rm -f "$record"
+            ;;
+        *)
+            echo "agentctl receipt failed (exit $rc); tick not run" >&2
+            exit "$rc"
+            ;;
+    esac
+fi
 
 "$AU/agentctl" drain "$AGENT" --ready-timeout 0 >/dev/null 2>&1
 
-"$AU/tick-hub" tick --config ops.yaml --flush --no-header > "$out" 2> .tick-hub/last-tick.err
+"$AU/tick-hub" tick --config "$CONFIG" --fired-state "$STATE/state" \
+    --flush --no-header > "$out" 2> "$err"
 rc=$?
 if [ "$rc" -ne 0 ]; then
     echo "tick-hub failed (exit $rc):" >&2
-    cat .tick-hub/last-tick.err "$out" >&2
+    cat "$err" "$out" >&2
     exit "$rc"
 fi
-grep -q '^ACTION:' "$out" || exit 0
+
+awk '
+    function emit(line) {
+        if (header != "" && !shown) { print header; shown = 1 }
+        print line
+    }
+    /^\[tick-hub: / { header = $0; shown = 0; next }
+    /^(ACTION|ERROR|NO_RESULT|SKIPPED):/ { emit($0); next }
+    /^HEALTH:/ && ($3 == "stale" || $3 == "missing") { emit($0) }
+' "$out" > "$lines"
+[ -s "$lines" ] || exit 0
 
 {
     echo "tick-hub (from $(basename "$H")-tick-hub.timer):"
-    cat "$out"
+    cat "$lines"
 } > "$msg"
-# TTL = the timer period (15 min) and one supersede key for the tick blob, so a
-# coordinator that was blocked or busy is typed only the newest tick, never a
-# backlog of stale ones (#1157 automated-notice-ttl).
-"$AU/agentctl" send "$AGENT" --file "$msg" --ready-timeout 0 --ttl 900 --supersede-key "tick-hub:$(basename "$H")"
+id="tick-hub-$(date +%s)-$$"
+printf '%s\n' "$id" > "$record.$$" && mv "$record.$$" "$record"
+# Queue-only, under the recorded id. The TTL covers one busy hour, and
+# the supersede key is one per harness and recipient as a backstop; the
+# receipt check above is what keeps a second tick from being flushed
+# while this one waits (#1157, #3014).
+"$AU/agentctl" send "$AGENT" --file "$msg" --queue-only --ready-timeout 0 \
+    --message-id "$id" --ttl 3600 \
+    --supersede-key "tick-hub:$(basename "$H"):$AGENT"
 rc=$?
-[ "$rc" -eq 75 ] && exit 0      # queued; the next run's drain delivers it
+[ "$rc" -eq 75 ] && exit 0      # queued; a drain delivers it
 exit "$rc"

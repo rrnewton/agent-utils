@@ -55,9 +55,12 @@ call runs in (check with `ps -o pid,comm -p $PPID`).
 2. Start the subagent in it: `AGENTCTL_WRKSLOTS_BIN=$WS $AU/agentctl start <name> --cwd
    {{HARNESS}} --profile <profile> --slot <slot> --file <brief>`
 3. Brief it with the goal, the slot and branch, how to validate, and the slot protocol below.
-   The brief tells the lane to message you with `agentctl send --queue-only coordinator ...`
-   unless it needs delivery proof in that turn, so its turn never blocks on you and its harness
-   cannot leave a backgrounded send counted as running (#2045 agentctl-muse-phantom-background-send).
+   Where `watch-agents` runs, the brief tells the lane to send no completion message: its
+   verdict, reply, and handoff are the report, with the idle episode as backstop (#3014). It
+   still sends for a question, or when no watcher runs, with `agentctl send --queue-only`
+   unless it needs delivery proof in that turn (#2045 agentctl-muse-phantom-background-send).
+   Run one watcher, not `watch-agents` and `inbox watch` together, and give each manager its
+   own tick config, state directory, and recipient.
 4. When it reports done: verify the work, `$WS read-handoff <slot> --coordinator-pid <pid>`,
    `$AU/agentctl stop <name> --keep-slot` (keeps the slot untouched and
    consults wrkslots not at all, #3000), then, when no successor uses it,
