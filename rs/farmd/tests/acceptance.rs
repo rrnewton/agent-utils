@@ -993,7 +993,7 @@ fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
     let raw = |h: Value| {
         let mut s = std::net::TcpStream::connect(&f.addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let c = json!({"schema": "farmd/wire/v1", "challenge": "0".repeat(64)});
+        let c = json!({"schema": "farmd/wire/v2", "challenge": "0".repeat(64)});
         s.write_all(format!("{c}\n").as_bytes()).unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut proof = String::new();
@@ -1005,7 +1005,7 @@ fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
         line
     };
     let h = |token: &str, verb: &str, blob: u64| {
-        json!({"schema": "farmd/wire/v1", "verb": verb,
+        json!({"schema": "farmd/wire/v2", "verb": verb,
         "token": token, "body_len": 2, "blob_len": blob, "blob_sha256": "0".repeat(64)})
     };
     assert!(raw(h("nope", "submit", 512 << 20)).contains("bad-token"));
@@ -1294,7 +1294,7 @@ fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut got = String::new();
         r.read_line(&mut got).unwrap();
-        let bogus = json!({"schema": "farmd/wire/v1", "signature": "0".repeat(128)});
+        let bogus = json!({"schema": "farmd/wire/v2", "signature": "0".repeat(128)});
         s.write_all(format!("{bogus}\n").as_bytes()).unwrap();
         let mut rest = String::new();
         use std::io::Read as _;
@@ -1345,13 +1345,13 @@ fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
     let (addr, token) = (f.addr.clone(), f.tokens["me"].clone());
     let bulk = std::thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
-        let c = json!({"schema": "farmd/wire/v1", "challenge": "0".repeat(64)});
+        let c = json!({"schema": "farmd/wire/v2", "challenge": "0".repeat(64)});
         s.write_all(format!("{c}\n").as_bytes()).unwrap();
         let mut proof = String::new();
         BufReader::new(s.try_clone().unwrap())
             .read_line(&mut proof)
             .unwrap();
-        let h = json!({"schema": "farmd/wire/v1", "verb": "submit", "token": token,
+        let h = json!({"schema": "farmd/wire/v2", "verb": "submit", "token": token,
             "body_len": 2, "blob_len": 2 << 20, "blob_sha256": "0".repeat(64)});
         s.write_all(format!("{h}\n{{}}").as_bytes()).unwrap();
         for _ in 0..15 {
@@ -1538,7 +1538,7 @@ fn background_members_and_symlink_outputs_do_not_escape() {
 fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream>) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let c = json!({"schema": "farmd/wire/v1", "challenge": "0".repeat(64)});
+    let c = json!({"schema": "farmd/wire/v2", "challenge": "0".repeat(64)});
     s.write_all(format!("{c}\n").as_bytes()).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut proof = String::new();
@@ -1548,7 +1548,7 @@ fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream
 }
 
 fn raw_header(s: &mut std::net::TcpStream, token: &str, verb: &str, body: &Value, blob: &[u8]) {
-    let h = json!({"schema": "farmd/wire/v1", "verb": verb, "token": token,
+    let h = json!({"schema": "farmd/wire/v2", "verb": verb, "token": token,
         "body_len": body.to_string().len(), "blob_len": blob.len(),
         "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(blob)) }});
     s.write_all(format!("{h}\n").as_bytes()).unwrap();
@@ -1596,7 +1596,7 @@ fn stub(handler: StubHandler) -> Stub {
                             .unwrap()
                     })
                     .collect();
-                let mut msg = b"farmd/wire/v1 server-auth\n".to_vec();
+                let mut msg = b"farmd/wire/v2 server-auth\n".to_vec();
                 msg.extend_from_slice(&nonce);
                 let sig: String = signing
                     .sign(&msg)
@@ -1605,7 +1605,7 @@ fn stub(handler: StubHandler) -> Stub {
                     .map(|b| format!("{b:02x}"))
                     .collect();
                 let _ = s.write_all(
-                    format!("{}\n", json!({"schema": "farmd/wire/v1", "signature": sig}))
+                    format!("{}\n", json!({"schema": "farmd/wire/v2", "signature": sig}))
                         .as_bytes(),
                 );
                 let mut line = String::new();
@@ -1626,7 +1626,7 @@ fn stub(handler: StubHandler) -> Stub {
                     Err(e) => (false, json!(e), json!({}), vec![]),
                 };
                 let body = body.to_string();
-                let resp = json!({"schema": "farmd/wire/v1", "ok": ok, "error": error,
+                let resp = json!({"schema": "farmd/wire/v2", "ok": ok, "error": error,
                     "body_len": body.len(), "blob_len": blob.len(),
                     "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(&blob)) }});
                 let _ = s.write_all(format!("{resp}\n{body}").as_bytes());
@@ -1711,7 +1711,7 @@ fn stub_verb(verb: &str, body: &Value, blob: &[u8]) -> Option<Result<(Value, Vec
 #[test]
 fn relayed_claim_cannot_override_veto_slots_or_collect_id() {
     // Veto: a pinned endpoint that hands a vetoed worker a job anyway
-    // gets a could-not-run report, and nothing spawns.
+    // gets a refusal report (no attempt consumed), and nothing spawns.
     let mut f = Farm::new("relayveto", &[]);
     let sentinel = f.dir.join("ran");
     let s = f.script(
@@ -1742,7 +1742,7 @@ fn relayed_claim_cannot_override_veto_slots_or_collect_id() {
             .find(|(v, _)| v == "report")
             .map(|(_, b)| b.clone())
     });
-    assert_eq!(report["outcome"], "could_not_run", "{report}");
+    assert_eq!(report["outcome"], "refused", "{report}");
     assert!(
         report["reason"].as_str().unwrap().contains("veto"),
         "{report}"
@@ -1788,7 +1788,7 @@ fn relayed_claim_cannot_override_veto_slots_or_collect_id() {
             .find(|(v, b)| v == "report" && b["job_id"] == "job-extra")
             .map(|(_, b)| b.clone())
     });
-    assert_eq!(report["outcome"], "could_not_run", "{report}");
+    assert_eq!(report["outcome"], "refused", "{report}");
     assert!(
         report["reason"].as_str().unwrap().contains("slot"),
         "{report}"
@@ -2561,7 +2561,7 @@ fn duplicate_claim_and_refusals_touch_no_live_attempt_and_back_off() {
             .find(|(v, b)| v == "report" && b["job_id"] == "job-b")
             .map(|(_, b)| b.clone())
     });
-    assert_eq!(report["outcome"], "could_not_run", "{report}");
+    assert_eq!(report["outcome"], "refused", "{report}");
     assert!(
         report["reason"].as_str().unwrap().contains("resources"),
         "{report}"

@@ -788,6 +788,92 @@ fn populated(p: &Path) -> bool {
         .lines()
         .any(|l| l == "populated 1")
 }
+fn child_cgroups(p: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(p)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|c| c.is_dir())
+        .collect();
+    v.sort();
+    v
+}
+/// The payload of a job root: every child except `storage`. The root
+/// is exported as a delegated cgroup, so a nested tool migrates its
+/// coordinator and steps into a sibling of the `supervisor` leaf;
+/// aiming freeze, kill, or populated at the leaf alone would prove
+/// custody of an empty directory while that work kept running.
+fn payload_cgroups(root: &Path) -> Vec<PathBuf> {
+    child_cgroups(root)
+        .into_iter()
+        .filter(|c| c.file_name().is_none_or(|n| n != "storage"))
+        .collect()
+}
+fn payload_populated(root: &Path) -> bool {
+    payload_cgroups(root).iter().any(|c| populated(c))
+}
+/// Freeze the whole payload and prove it: the leaf first, then every
+/// enumerated child, re-enumerating until the set is stable and each
+/// populated child reports `frozen 1`. A child created between two
+/// enumerations is frozen by the next pass; once every populated
+/// child is frozen, nothing in the payload can create another.
+fn freeze_payload(root: &Path, bound: Duration) -> Result<(), String> {
+    let leaf = root.join("supervisor");
+    if leaf.exists() {
+        cg_write(&leaf.join("cgroup.freeze"), "1")?;
+    }
+    let deadline = Instant::now() + bound;
+    loop {
+        let children = payload_cgroups(root);
+        for c in &children {
+            if c.exists() {
+                if let Err(e) = cg_write(&c.join("cgroup.freeze"), "1") {
+                    if c.exists() {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let proven = children.iter().all(|c| {
+            !populated(c)
+                || cg_read(&c.join("cgroup.events"))
+                    .lines()
+                    .any(|l| l == "frozen 1")
+        });
+        if proven && payload_cgroups(root) == children {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "governor-cgroup: frozen 1 unproven for payload under {} ({:?})",
+                root.display(),
+                children
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+fn thaw_tree(p: &Path) -> Result<(), String> {
+    if p.exists() {
+        cg_write(&p.join("cgroup.freeze"), "0")?;
+    }
+    for c in child_cgroups(p) {
+        thaw_tree(&c)?;
+    }
+    Ok(())
+}
+/// Remove a cgroup and every descendant, deepest first: an empty
+/// nested run must not leak its job root.
+fn remove_cgroup_tree(p: &Path) -> bool {
+    for c in child_cgroups(p) {
+        remove_cgroup_tree(&c);
+    }
+    std::fs::remove_dir(p).is_ok() || !p.exists()
+}
 fn own_cgroup() -> Result<PathBuf, String> {
     let text = std::fs::read_to_string("/proc/self/cgroup").map_err(|e| e.to_string())?;
     let rel = text
@@ -913,14 +999,14 @@ pub struct Runtime {
     jobs: PathBuf,
     state_dir: PathBuf,
     snapshot: Mutex<GovernorAd>,
-    /// Job roots with their payload leaves (only leaves freeze).
+    /// Job roots with their payload leaves (custody is per root).
     registered: Mutex<Vec<(PathBuf, PathBuf)>>,
-    /// Admitted memory declarations by (job, generation), from
+    /// Admitted (memory, millicores) declarations by (job, generation), from
     /// admission — before setup, cgroup, or spawn — until the attempt's
     /// accounting is released. Held across every aggregate
     /// `memory.max` write, so a shed and an admission cannot interleave
     /// into a cap below a declaration.
-    declared: Mutex<BTreeMap<(String, u64), u64>>,
+    declared: Mutex<BTreeMap<(String, u64), (u64, u64)>>,
     _lock: std::fs::File,
 }
 
@@ -993,18 +1079,30 @@ impl Runtime {
     /// to cover the declared sum before the attempt can spawn, under
     /// the same lock `apply_caps` writes under: whichever of a shed and
     /// this admission runs second sees the other.
-    pub fn declare(&self, key: (String, u64), bytes: u64) -> Result<(), String> {
+    pub fn declare(&self, key: (String, u64), bytes: u64, millicores: u64) -> Result<(), String> {
         let mut declared = self.declared.lock().unwrap();
-        // Recheck against the published envelope under this lock: a
-        // shed publishes before it applies caps, so a claim admitted
-        // against the old snapshot either landed here first (and the
-        // shed sees it) or is refused now, never admitted over the floor.
-        let sum = declared.values().fold(bytes, |n, b| n.saturating_add(*b));
-        if sum > self.snapshot().envelope_memory_bytes {
+        // Recheck CPU and memory against the published envelope (and
+        // host-available memory) under this lock, which `apply_caps`
+        // holds across every cap write: a claim admitted against the
+        // old snapshot either landed here first (and the shed sees it)
+        // or is refused now, never admitted over the floor in either
+        // resource.
+        let (memory, cpu) = declared.values().fold((0u64, 0u64), |(m, c), (b, n)| {
+            (m.saturating_add(*b), c.saturating_add(*n))
+        });
+        let envelope = self.snapshot();
+        if cpu.saturating_add(millicores) > envelope.envelope_cpu_millicores {
             return Err(format!(
-                "governor-shed: declared memory {sum} over the published envelope"
+                "governor-shed: declared cpu {} + {millicores} millicores over the published envelope {}",
+                cpu, envelope.envelope_cpu_millicores
             ));
         }
+        if bytes > self.free_memory(memory) {
+            return Err(format!(
+                "governor-shed: declared memory {memory} + {bytes} over the published envelope or host-available memory"
+            ));
+        }
+        let sum = memory.saturating_add(bytes);
         for name in ["memory.max", "memory.high"] {
             let now: u64 = cg_read(&self.jobs.join(name)).parse().unwrap_or(0);
             if memory_cap(0, sum) > now {
@@ -1014,7 +1112,7 @@ impl Runtime {
                 )?;
             }
         }
-        declared.insert(key, bytes);
+        declared.insert(key, (bytes, millicores));
         Ok(())
     }
     /// Drop a declaration whose accounting was released; the next tick
@@ -1036,6 +1134,9 @@ impl Runtime {
         self.declared.lock().unwrap().remove(key);
     }
     fn apply_caps(&self, cpu: u64, memory: u64) -> Result<bool, String> {
+        // The declared lock across CPU and memory alike: an admission
+        // rechecking under it cannot interleave with either cap.
+        let declared = self.declared.lock().unwrap();
         let milli = self.base_milli * cpu / 100;
         cg_write_changed(&self.jobs.join("cpu.max"), &cpu_max(milli))?;
         if cg_read(&self.jobs.join("cpu.max")) != cpu_max(milli) {
@@ -1047,20 +1148,18 @@ impl Runtime {
         )?;
         cg_write_changed(&self.jobs.join("memory.swap.max"), "0")?;
         let target = self.base_memory * memory / 100;
-        // Both memory limits under the declared lock, at the declared
+        // Both memory limits at the declared
         // floor (see `memory_cap`); one page at a zero target with
         // nothing declared, so readback is stable.
-        let declared: u64 = {
-            let declared = self.declared.lock().unwrap();
-            let sum = declared.values().fold(0u64, |n, b| n.saturating_add(*b));
-            for name in ["memory.max", "memory.high"] {
-                cg_write_changed(
-                    &self.jobs.join(name),
-                    &memory_cap(target, sum).max(4096).to_string(),
-                )?;
-            }
-            sum
-        };
+        let declared: u64 = declared
+            .values()
+            .fold(0u64, |n, (b, _)| n.saturating_add(*b));
+        for name in ["memory.max", "memory.high"] {
+            cg_write_changed(
+                &self.jobs.join(name),
+                &memory_cap(target, declared).max(4096).to_string(),
+            )?;
+        }
         let current: u64 = cg_read(&self.jobs.join("memory.current"))
             .parse()
             .unwrap_or(0);
@@ -1068,53 +1167,38 @@ impl Runtime {
         // to the target, not merely until resident happens to dip.
         Ok(declared > target || current > target)
     }
-    /// Freeze or thaw every payload leaf — never a job root, whose
-    /// storage daemon must keep serving — collecting every error, and
-    /// prove `frozen 1` for populated leaves before claiming it.
+    /// Freeze or thaw every job's whole payload (all root children
+    /// except `storage`, nested delegated runs included) — never a
+    /// job root, whose storage daemon must keep serving — collecting
+    /// every error, and proving `frozen 1` before claiming it.
     fn freeze(&self, frozen: bool) -> Result<(), String> {
-        let leaves: Vec<PathBuf> = self
+        let roots: Vec<PathBuf> = self
             .registered
             .lock()
             .unwrap()
             .iter()
-            .map(|(_, leaf)| leaf.clone())
+            .map(|(root, _)| root.clone())
             .collect();
         let mut errors = Vec::new();
-        for leaf in &leaves {
-            if leaf.exists() {
-                if let Err(e) =
-                    cg_write(&leaf.join("cgroup.freeze"), if frozen { "1" } else { "0" })
-                {
+        for root in &roots {
+            if !root.exists() {
+                continue;
+            }
+            if frozen {
+                if let Err(e) = freeze_payload(root, Duration::from_secs(2)) {
                     errors.push(e);
                 }
-            }
-        }
-        if frozen && errors.is_empty() {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                let unproven: Vec<&PathBuf> = leaves
-                    .iter()
-                    .filter(|l| {
-                        populated(l)
-                            && !cg_read(&l.join("cgroup.events"))
-                                .lines()
-                                .any(|x| x == "frozen 1")
-                    })
-                    .collect();
-                if unproven.is_empty() {
-                    break;
+            } else {
+                for c in payload_cgroups(root) {
+                    // Direct children only: freezing one froze its
+                    // descendants hierarchically, and a nested tool's
+                    // own frozen steps are its business.
+                    if c.exists() {
+                        if let Err(e) = cg_write(&c.join("cgroup.freeze"), "0") {
+                            errors.push(e);
+                        }
+                    }
                 }
-                if Instant::now() >= deadline {
-                    errors.push(format!(
-                        "governor-cgroup: frozen 1 unproven for {:?}",
-                        unproven
-                            .iter()
-                            .map(|p| p.display().to_string())
-                            .collect::<Vec<_>>()
-                    ));
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
             }
         }
         if errors.is_empty() {
@@ -1133,7 +1217,7 @@ impl Runtime {
 pub struct JobCgroup {
     /// Job root (declared caps).
     pub root: PathBuf,
-    /// Payload leaf (freeze and kill aim here).
+    /// Payload leaf the trampoline enters (custody aims at the root's children).
     pub leaf: PathBuf,
     /// Storage leaf (the FUSE daemon; mkfs is supervisor setup).
     pub storage: PathBuf,
@@ -1148,43 +1232,59 @@ impl JobCgroup {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0)
     }
-    /// Unfreeze only this payload, `cgroup.kill` it, prove empty.
-    /// Includes `setsid` descendants, unlike a process group; the
-    /// storage daemon survives for artifact collection.
+    /// Kill the whole payload and prove empty: freeze it stable
+    /// first (so nothing migrates or spawns between enumeration and
+    /// the kill), `cgroup.kill` every child except `storage`, then
+    /// thaw so the SIGKILLs land; repeat until no child is populated
+    /// or the bound passes. Includes `setsid` descendants and nested
+    /// delegated runs, unlike a process group; the storage daemon
+    /// survives for artifact collection.
     pub fn kill(&self) -> (bool, String) {
-        let _ = cg_write(&self.leaf.join("cgroup.freeze"), "0");
-        let _ = cg_write(&self.leaf.join("cgroup.kill"), "1");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while populated(&self.leaf) && Instant::now() < deadline {
+        while payload_populated(&self.root) && Instant::now() < deadline {
+            // Best effort: an unprovable freeze (D-state) still gets
+            // the kill below, and the loop re-enumerates.
+            let bound = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(1));
+            let _ = freeze_payload(&self.root, bound);
+            let children = payload_cgroups(&self.root);
+            for c in &children {
+                let _ = cg_write(&c.join("cgroup.kill"), "1");
+            }
+            for c in &children {
+                let _ = thaw_tree(c);
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let gone = !populated(&self.leaf);
+        let gone = !payload_populated(&self.root);
         (
             gone,
             format!(
-                "cgroup.kill {}; populated=0: {gone}; oom_kill {}",
-                self.leaf.display(),
+                "cgroup.kill payload under {}; populated=0: {gone}; oom_kill {}",
+                self.root.display(),
                 self.oom_kills()
             ),
         )
     }
-    /// Whether anything still lives in the payload leaf.
+    /// Whether anything still lives in the payload (nested runs
+    /// included, the storage daemon excluded).
     pub fn populated(&self) -> bool {
-        populated(&self.leaf)
+        payload_populated(&self.root)
     }
     /// Unregister, kill whatever the attempt left (a storage daemon
-    /// whose unmount failed included), remove leaves then root — only
+    /// whose unmount failed included), remove the whole tree — only
     /// once the payload is proven empty. An unproven payload (D-state
     /// on stuck storage) stays registered, so the governor keeps
     /// freezing it while its slot is held, never thawed and forgotten.
     fn cleanup(&self) {
-        if populated(&self.leaf) {
+        if self.populated() {
             self.kill(); // a panic path may leave a live payload
         }
-        if populated(&self.leaf) {
+        if self.populated() {
             eprintln!(
-                "farmd governor: {} still populated; keeping it registered until restart",
-                self.leaf.display()
+                "farmd governor: payload under {} still populated; keeping it registered until restart",
+                self.root.display()
             );
             return;
         }
@@ -1193,13 +1293,11 @@ impl JobCgroup {
             .lock()
             .unwrap()
             .retain(|(p, _)| p != &self.root);
-        let _ = cg_write(&self.leaf.join("cgroup.freeze"), "0");
+        let _ = thaw_tree(&self.root);
         let _ = cg_write(&self.root.join("cgroup.kill"), "1");
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let _ = std::fs::remove_dir(&self.leaf);
-            let _ = std::fs::remove_dir(&self.storage);
-            if std::fs::remove_dir(&self.root).is_ok() || !self.root.exists() {
+            if remove_cgroup_tree(&self.root) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1563,6 +1661,53 @@ pub fn start(
     Ok(rt)
 }
 
+/// Lazy-detach one mount, bounded. True when fusermount accepted.
+fn lazy_detach(fusermount: &str, work: &Path) -> bool {
+    run_capped(
+        &[
+            fusermount.to_string(),
+            "-uz".into(),
+            work.display().to_string(),
+        ],
+        Duration::from_secs(5),
+    )
+    .is_ok()
+}
+/// The predecessor is proven not running, so any attempt mount is a
+/// dead daemon's stale FUSE entry: lazy-detach it (bounded), or
+/// retention can never remove that attempt.
+fn detach_stale_mounts(state_dir: &Path) {
+    // Mountinfo names the canonical path the worker mounted, however
+    // the config spelled the state directory.
+    let state_dir = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    if let (Ok((_, _, fusermount)), Ok(entries)) =
+        (disk_tools(), std::fs::read_dir(state_dir.join("attempts")))
+    {
+        // Only real mountpoints: a retained plain work directory is
+        // not a stale mount and must not read as one.
+        let mounted: Vec<String> = std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_whitespace().nth(4))
+            .map(|m| {
+                m.replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\")
+            })
+            .collect();
+        for e in entries.flatten().take(256) {
+            let work = e.path().join("work");
+            if mounted.iter().any(|m| Path::new(m) == work) && !lazy_detach(&fusermount, &work) {
+                eprintln!(
+                    "farmd governor: stale mount {} would not lazy-detach",
+                    work.display()
+                );
+            }
+        }
+    }
+}
+
 /// A predecessor whose supervisor is empty died: kill its jobs before a
 /// successor claims. A populated supervisor refuses a second worker.
 pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
@@ -1588,6 +1733,9 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
         ));
     }
     if !scope.exists() {
+        // `--collect` reaping a dead worker is the likely crash path,
+        // and its FUSE mounts outlive the scope: detach them here too.
+        detach_stale_mounts(state_dir);
         return Ok(());
     }
     if populated(&scope.join("supervisor")) {
@@ -1598,18 +1746,11 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
     }
     let jobs = scope.join("jobs");
     if populated(&jobs) {
-        // Frozen payload leaves must thaw to die; the storage daemons
-        // beside them die with the same `jobs/` kill, so a predecessor
-        // killed mid-attempt refuses no successor.
-        if let Ok(entries) = std::fs::read_dir(&jobs) {
-            for e in entries.flatten() {
-                let _ = cg_write(&e.path().join("cgroup.freeze"), "0");
-                if let Ok(leaves) = std::fs::read_dir(e.path()) {
-                    for leaf in leaves.flatten() {
-                        let _ = cg_write(&leaf.path().join("cgroup.freeze"), "0");
-                    }
-                }
-            }
+        // Frozen payloads (nested runs included) must thaw to die;
+        // the storage daemons beside them die with the same `jobs/`
+        // kill, so a predecessor killed mid-attempt refuses no successor.
+        for e in child_cgroups(&jobs) {
+            let _ = thaw_tree(&e);
         }
         let _ = cg_write(&jobs.join("cgroup.kill"), "1");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1623,42 +1764,18 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
             ));
         }
     }
-    // Empty sub-cgroups go too, or systemd keeps the collected scope
-    // (and its unit name) around for the successor to collide with.
-    if let Ok(entries) = std::fs::read_dir(scope.join("jobs")) {
-        for e in entries.flatten() {
-            if let Ok(leaves) = std::fs::read_dir(e.path()) {
-                for leaf in leaves.flatten() {
-                    let _ = std::fs::remove_dir(leaf.path());
-                }
-            }
-            let _ = std::fs::remove_dir(e.path());
-        }
-    }
-    let _ = std::fs::remove_dir(scope.join("jobs"));
-    let _ = std::fs::remove_dir(scope.join("supervisor"));
+    // Empty sub-cgroups go too, nested runs included, or systemd
+    // keeps the collected scope (and its unit name) around for the
+    // successor to collide with.
+    remove_cgroup_tree(&scope.join("jobs"));
+    remove_cgroup_tree(&scope.join("supervisor"));
     if let Some(unit) = scope.file_name().map(|n| n.to_string_lossy().into_owned()) {
         let _ = run_capped(
             &["systemctl".into(), "--user".into(), "stop".into(), unit],
             Duration::from_secs(5),
         );
     }
-    // The supervisor is proven empty, so any attempt mount is a dead
-    // daemon's stale FUSE entry: lazy-detach it (bounded), or
-    // retention can never remove that attempt.
-    if let (Ok((_, _, fusermount)), Ok(entries)) =
-        (disk_tools(), std::fs::read_dir(state_dir.join("attempts")))
-    {
-        for e in entries.flatten().take(256) {
-            let work = e.path().join("work");
-            if std::fs::symlink_metadata(&work).is_ok() {
-                let _ = run_capped(
-                    &[fusermount.clone(), "-uz".into(), work.display().to_string()],
-                    Duration::from_secs(5),
-                );
-            }
-        }
-    }
+    detach_stale_mounts(state_dir);
     Ok(())
 }
 
@@ -1766,9 +1883,9 @@ impl DiskImage {
         bytes: u64,
         storage: &Path,
     ) -> Result<DiskImage, String> {
-        if bytes < 16 * 1024 * 1024 {
+        if bytes < DISK_QUOTA_MIN_BYTES {
             return Err(format!(
-                "disk-quota-unenforceable: {bytes} bytes under the 16 MiB ext4-image minimum"
+                "disk-quota-unenforceable: {bytes} bytes under the {DISK_QUOTA_MIN_BYTES}-byte ext4-image minimum"
             ));
         }
         let (mkfs, fuse2fs, fusermount) = disk_tools()?;
@@ -1797,7 +1914,7 @@ impl DiskImage {
             120,
             None,
         )?;
-        run(
+        if let Err(e) = run(
             vec![
                 fuse2fs,
                 "-o".into(),
@@ -1807,19 +1924,32 @@ impl DiskImage {
             ],
             30,
             Some(storage),
-        )?;
-        // Prove the mount is the sized filesystem, not the directory.
-        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        let c = std::ffi::CString::new(work.display().to_string()).unwrap();
-        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0
-            || st.f_blocks * st.f_frsize > bytes + 1024 * 1024
+        ) {
+            // A timed-out or failed mount may still have left a daemon
+            // and a mount behind, and no guard exists yet to drop.
+            lazy_detach(&fusermount, work);
+            return Err(e);
+        }
+        // Prove the mount is the sized filesystem, not the directory,
+        // under a bound: a hung FUSE daemon must not hold the attempt
+        // thread in statvfs forever (the probe thread is left to the
+        // lazy detach).
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = work.to_path_buf();
+        std::thread::spawn(move || {
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+            let c = std::ffi::CString::new(probe.display().to_string()).unwrap();
+            let sized = (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0)
+                .then_some(st.f_blocks * st.f_frsize);
+            let _ = tx.send(sized);
+        });
+        if !matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(n)) if n <= bytes + 1024 * 1024)
         {
-            let d = DiskImage {
-                mount: work.to_path_buf(),
-                fusermount,
-            };
-            drop(d);
-            return Err("disk-quota-unenforceable: mounted size does not match the image".into());
+            lazy_detach(&fusermount, work);
+            return Err(
+                "disk-quota-unenforceable: mounted size does not match the image (or statvfs timed out)"
+                    .into(),
+            );
         }
         Ok(DiskImage {
             mount: work.to_path_buf(),
@@ -1841,11 +1971,20 @@ impl Drop for DiskImage {
             .is_ok()
         };
         if !unmount("-u") {
-            let _ = unmount("-uz");
-            eprintln!(
-                "farmd worker: disk-quota unmount of {} needed lazy detach",
-                self.mount.display()
-            );
+            if unmount("-uz") {
+                eprintln!(
+                    "farmd worker: disk-quota unmount of {} needed lazy detach",
+                    self.mount.display()
+                );
+            } else {
+                // Nothing here can return an error; name it, and the
+                // successor's stale-mount recovery detaches it once
+                // this worker is proven not running.
+                eprintln!(
+                    "farmd worker: disk-quota unmount of {} failed, lazy detach included; stale mount left for recovery",
+                    self.mount.display()
+                );
+            }
         }
     }
 }

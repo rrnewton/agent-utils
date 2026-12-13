@@ -317,7 +317,7 @@ fn sweep(cfg: &ServerConfig, all: &mut [Job], now: u64) -> Result<(), String> {
             });
             j.state = if j.cancel_requested {
                 "aborted".into()
-            } else if (j.attempts.len() as u64) < j.spec.max_attempts {
+            } else if j.consumed_attempts() < j.spec.max_attempts {
                 "queued".into()
             } else {
                 "could_not_run".into()
@@ -459,9 +459,13 @@ fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
         && r.memory_bytes <= ad.memory_bytes
         && r.disk_bytes <= ad.disk_bytes
         // Governed jobs declare memory and disk, with a hard quota:
-        // zero disk would be an uncapped work directory.
+        // zero disk would be an uncapped work directory, and under
+        // the image minimum every attempt would refuse the same way,
+        // so it does not fit at submit either.
         && ad.governor.as_ref().is_none_or(|g| {
-            r.memory_bytes > 0 && r.disk_bytes > 0 && g.disk_quota != "none"
+            r.memory_bytes > 0
+                && g.disk_quota != "none"
+                && r.disk_bytes >= DISK_QUOTA_MIN_BYTES
         })
 }
 
@@ -1232,7 +1236,7 @@ fn handle_rest(
             let b: ReportBody = parse(req.body, "report")?;
             if !matches!(
                 b.outcome.as_str(),
-                "succeeded" | "failed" | "could_not_run" | "aborted"
+                "succeeded" | "failed" | "could_not_run" | "aborted" | "refused"
             ) {
                 return Err(format!("bad-outcome: {}", b.outcome));
             }
@@ -1273,18 +1277,36 @@ fn handle_rest(
             let a = j.attempts.last_mut().unwrap();
             a.outcome = Some(b.outcome.clone());
             a.reason = Some(b.reason.clone());
+            if b.outcome == "refused" {
+                // Local admission ran nothing, so it consumes no
+                // attempt; keep only this newest refusal (its
+                // generation still fences), never an unbounded history
+                // of races. A cancellation tombstone already turned a
+                // refusal into aborted above.
+                let generation = j.attempts.last().unwrap().generation;
+                j.attempts.retain(|a| {
+                    a.generation == generation || a.outcome.as_deref() != Some("refused")
+                });
+            }
             // Setup/verification could-not-run retries; a failure (timeout
             // included) does not. A tombstone turns requeue into aborted.
             j.state = match b.outcome.as_str() {
+                "refused" => "queued".into(),
                 "could_not_run" if j.cancel_requested => "aborted".into(),
-                "could_not_run" if (j.attempts.len() as u64) < j.spec.max_attempts => {
-                    "queued".into()
-                }
+                "could_not_run" if j.consumed_attempts() < j.spec.max_attempts => "queued".into(),
                 o => o.into(),
             };
             j.result_reason = j.terminal().then(|| b.reason.clone());
-            j.exit_code = b.exit_code;
-            j.missing_outputs = b.missing_outputs;
+            j.exit_code = if b.outcome == "refused" {
+                None
+            } else {
+                b.exit_code
+            };
+            j.missing_outputs = if b.outcome == "refused" {
+                Vec::new()
+            } else {
+                b.missing_outputs
+            };
             j.updated_ms = now;
             save_job(state, j)?;
             Ok((json!({"job": j}), no_blob()))
@@ -1884,7 +1906,7 @@ mod tests {
         let ad: Advertisement = serde_json::from_value(json!({
             "labels": [], "profiles": [{"name": "p", "classes": ["ci"], "network": "none"}],
             "allowed_submitters": [], "slots": 2, "cpus": 4, "memory_bytes": 1000,
-            "disk_bytes": 1000, "free_cpus": 2, "free_memory_bytes": 500, "free_disk_bytes": 1000,
+            "disk_bytes": 1u64<<30, "free_cpus": 2, "free_memory_bytes": 500, "free_disk_bytes": 1u64<<30,
             "running": 0, "vetoed": false, "can_claim": true,
             "cpu_millicores": 4000, "free_cpu_millicores": 2000,
             "governor": {"profile": "devserver", "state": "foreground", "presence": "present",
@@ -1900,7 +1922,7 @@ mod tests {
                 "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": "p",
                     "input": {"kind": "none"},
                     "resources": {"cpus": 1, "cpu_millicores": milli, "memory_bytes": 100,
-                        "disk_bytes": 100, "exclusive": false},
+                        "disk_bytes": 32u64<<20, "exclusive": false},
                     "timeout_secs": 60, "max_attempts": 1},
                 "state": "queued", "submitted_ms": 0, "updated_ms": 0, "attempts": [],
                 "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
@@ -1922,6 +1944,12 @@ mod tests {
         let mut j = job(500);
         j.spec.resources.memory_bytes = 0;
         assert!(!static_fit(&ad, &j.spec, "me"));
+        // Under the ext4-image minimum refuses at fit, not every attempt.
+        let mut j = job(500);
+        j.spec.resources.disk_bytes = DISK_QUOTA_MIN_BYTES - 1;
+        assert!(!static_fit(&ad, &j.spec, "me"));
+        j.spec.resources.disk_bytes = DISK_QUOTA_MIN_BYTES;
+        assert!(static_fit(&ad, &j.spec, "me"));
     }
 
     #[test]

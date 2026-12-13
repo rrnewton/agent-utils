@@ -347,11 +347,33 @@ fn governed_present_idle_return_measured() {
     wait_until("ceiling", || {
         (f.governor()["cpu_percent"] == 100).then_some(())
     });
+    // Deterministic, not just an upper bound a frozen job would pass.
+    assert_eq!(
+        std::fs::read_to_string(format!("{cg}/cpu.max"))
+            .unwrap()
+            .trim(),
+        "400000 100000"
+    );
     let idle = measure(&cg, "idle 100% two 1.5-core jobs");
     assert!(idle <= 3.35, "idle {idle}");
     f.presence(r#"{"state":"present"}"#);
     wait_until("shed", || (f.governor()["cpu_percent"] == 50).then_some(()));
     std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        std::fs::read_to_string(format!("{cg}/cpu.max"))
+            .unwrap()
+            .trim(),
+        "200000 100000"
+    );
+    for id in [&a, &b] {
+        assert_eq!(
+            std::fs::read_to_string(format!("{cg}/job-{id}-g1/supervisor/cgroup.freeze"))
+                .unwrap()
+                .trim(),
+            "0",
+            "devserver return throttles, never freezes"
+        );
+    }
     let back = measure(&cg, "return 50% both throttled, none killed");
     assert!(back <= 2.25, "return {back}");
     assert_eq!(f.status(&a)["job"]["state"], "running");
@@ -445,7 +467,10 @@ fn desktop_freeze_and_frozen_cancel() {
         return;
     }
     let mut f = Farm::new("desktop", false);
-    let heart = script(&f, "heart.py", "import os,sys,time\nn=0\nwhile True:\n n+=1\n open(os.path.join(sys.argv[1],'heart'),'w').write(str(n))\n time.sleep(0.05)\n");
+    // The heartbeat is a setsid child that migrates into a nested
+    // sibling of the payload leaf, as a delegated dagrun does: freeze
+    // or kill aimed at the leaf alone would leave it running.
+    let heart = script(&f, "heart.py", "import os,sys,time\nif os.fork()==0:\n os.setsid()\n nested=os.path.join(os.environ['DAGRUN_DELEGATED_CGROUP'],'nested-run-1')\n os.mkdir(nested)\n open(os.path.join(nested,'cgroup.procs'),'w').write(str(os.getpid()))\n n=0\n while True:\n  n+=1\n  open(os.path.join(sys.argv[1],'heart'),'w').write(str(n))\n  time.sleep(0.05)\ntime.sleep(120)\n");
     let profiles = json!({"heart": {"argv": ["python3", heart, "{work}"], "classes": ["ci"]}});
     f.start_worker(governed_cfg(
         &f,
@@ -503,9 +528,25 @@ fn desktop_freeze_and_frozen_cancel() {
             > lease0,
         "supervisor must renew at 0%"
     );
+    let root = format!(
+        "{}/job-{j}-g1",
+        f.governor()["jobs_cgroup"].as_str().unwrap()
+    );
+    assert!(PathBuf::from(format!("{root}/nested-run-1")).exists());
     f.call(&f.me.clone(), "cancel", json!({"job_id": j}))
         .unwrap();
-    f.wait_state(&j, &["aborted"]);
+    let done = f.wait_state(&j, &["aborted"]);
+    assert!(
+        done["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("populated=0: true"),
+        "{done}"
+    );
+    // The empty nested run does not leak the job root.
+    wait_until("job root removed", || {
+        (!PathBuf::from(&root).exists()).then_some(())
+    });
 }
 
 #[test]
@@ -638,7 +679,9 @@ fn memory_grows_inside_declaration_after_shed() {
         .as_str()
         .unwrap()
         .to_string();
-    let work = f.dir.join(format!("w-state/attempts/{j}-g1/work"));
+    let work = std::fs::canonicalize(&f.dir)
+        .unwrap()
+        .join(format!("w-state/attempts/{j}-g1/work"));
     wait_until("resident 64MiB", || {
         work.join("ready").exists().then_some(())
     });
@@ -719,13 +762,75 @@ fn killed_worker_disk_job_successor_claims() {
         .then_some(())
     });
     println!("MEASURED fuse daemon in {storage}");
-    std::fs::write(format!("{scope}/supervisor/cgroup.kill"), "1").unwrap();
+    let daemon = std::fs::read_to_string(&storage)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let work = std::fs::canonicalize(&f.dir)
+        .unwrap()
+        .join(format!("w-state/attempts/{j}-g1/work"));
+    let mounted = |work: &PathBuf| {
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .lines()
+            .any(|l| {
+                l.split_whitespace()
+                    .nth(4)
+                    .is_some_and(|m| std::path::Path::new(m) == work)
+            })
+    };
+    assert!(mounted(&work), "the disk image is mounted");
+    // Kill the whole scope and let systemd reap it, the `--collect`
+    // crash path: the scope is gone and only the stale FUSE mount
+    // remains for the successor to detach.
+    std::fs::write(format!("{scope}/cgroup.kill"), "1").unwrap();
     if let Some(mut w) = f.worker.take() {
         let _ = w.kill();
         let _ = w.wait();
     }
-    std::thread::sleep(Duration::from_millis(300));
+    fn rmdir_tree(p: &PathBuf) {
+        if let Ok(es) = std::fs::read_dir(p) {
+            for e in es.flatten() {
+                if e.path().is_dir() {
+                    rmdir_tree(&e.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(p);
+    }
+    wait_until("scope empty", || {
+        (!PathBuf::from(&scope).exists()
+            || std::fs::read_to_string(format!("{scope}/cgroup.events"))
+                .unwrap_or_default()
+                .contains("populated 0"))
+        .then_some(())
+    });
+    rmdir_tree(&PathBuf::from(format!("{scope}/jobs")));
+    rmdir_tree(&PathBuf::from(format!("{scope}/supervisor")));
+    let unit = scope.rsplit('/').next().unwrap().to_string();
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", &unit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    wait_until("scope reaped", || {
+        (!PathBuf::from(&scope).exists()).then_some(())
+    });
+    assert!(
+        mounted(&work),
+        "stale mount survives the scope, or this test is vacuous"
+    );
     f.start_worker(cfg);
+    assert!(
+        !PathBuf::from(format!("/proc/{daemon}")).exists()
+            || !std::fs::read_to_string(format!("/proc/{daemon}/cmdline"))
+                .unwrap_or_default()
+                .contains("fuse2fs"),
+        "predecessor storage daemon {daemon} still alive"
+    );
+    assert!(!mounted(&work), "stale mount not detached by successor");
     let j2 = f
         .call(
             &f.me.clone(),
@@ -809,4 +914,59 @@ fn governed_config_refusals() {
     );
     assert!(units.contains("\"h$$1\""), "{units}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn admission_refusals_requeue_without_consuming_an_attempt() {
+    // No worker process: claim as w1 by hand, refuse admission twice
+    // (a shed between advertise and admission, twice), then run it.
+    // max_attempts is 1, so a refusal that consumed one would end it.
+    let f = Farm::new("refused", false);
+    let j = f
+        .call(&f.me.clone(), "submit", spec("r", "check", 500, 0, 0))
+        .unwrap()
+        .0["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ad = json!({"labels": [], "profiles": [{"name": "check", "classes": ["ci"]}],
+        "allowed_submitters": [], "slots": 1, "cpus": 4,
+        "memory_bytes": 512*1024*1024u64, "disk_bytes": 1024*1024*1024u64,
+        "free_cpus": 4, "free_memory_bytes": 512*1024*1024u64,
+        "free_disk_bytes": 1024*1024*1024u64, "running": 0, "vetoed": false,
+        "can_claim": true, "cpu_millicores": 4000, "free_cpu_millicores": 4000});
+    for generation in 1..=2 {
+        let grant = f.call(&f.w1.clone(), "claim", json!({"ad": ad})).unwrap().0;
+        assert_eq!(grant["generation"], generation, "{grant}");
+        let done = f
+            .call(
+                &f.w1.clone(),
+                "report",
+                json!({"job_id": j, "generation": generation, "outcome": "refused",
+                    "reason": "governor-shed: foreground returned", "exit_code": null,
+                    "missing_outputs": []}),
+            )
+            .unwrap()
+            .0;
+        assert_eq!(done["job"]["state"], "queued", "{done}");
+        // Only the newest refusal is kept, fencing generation included.
+        assert_eq!(
+            done["job"]["attempts"].as_array().unwrap().len(),
+            1,
+            "{done}"
+        );
+        assert_eq!(done["job"]["attempts"][0]["generation"], generation);
+    }
+    let grant = f.call(&f.w1.clone(), "claim", json!({"ad": ad})).unwrap().0;
+    assert_eq!(grant["generation"], 3, "{grant}");
+    let done = f
+        .call(
+            &f.w1.clone(),
+            "report",
+            json!({"job_id": j, "generation": 3, "outcome": "succeeded",
+                "reason": "exit 0", "exit_code": 0, "missing_outputs": []}),
+        )
+        .unwrap()
+        .0;
+    assert_eq!(done["job"]["state"], "succeeded", "{done}");
 }

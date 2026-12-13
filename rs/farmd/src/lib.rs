@@ -36,8 +36,16 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Wire schema name.
-pub const WIRE: &str = "farmd/wire/v1";
+/// Wire schema name. v2 breaks v1 on purpose: millicores, network
+/// modes, governor advertisements, and admission-refusal reports are
+/// strict-schema fields a v1 peer cannot parse, so a mixed pair must
+/// refuse by schema rather than regrant work it cannot read. Stored
+/// job records stay readable, and default fields skip serializing, so
+/// a retained v1 idempotency key still hashes its identical body.
+pub const WIRE: &str = "farmd/wire/v2";
+/// Smallest ext4 image the hard disk quota can mount, bytes. One
+/// constant for submit fit, local admission, and the mount itself.
+pub const DISK_QUOTA_MIN_BYTES: u64 = 16 * 1024 * 1024;
 /// Job record schema name.
 pub const JOB_SCHEMA: &str = "farmd/job/v1";
 /// Largest JSON header line, bytes.
@@ -215,6 +223,12 @@ pub const NETWORKS: [&str; 3] = ["none", "egress", "host"];
 fn network_none() -> String {
     "none".into()
 }
+fn is_network_none(s: &String) -> bool {
+    s == "none"
+}
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
 
 /// Job input: `none`, or a git bundle blob at an exact commit and tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -262,7 +276,7 @@ pub struct SubmitBody {
     /// `none` (default), `egress`, or `host`. A job runs only on a
     /// profile the worker administrator configured with exactly this
     /// mode; `host` is therefore never a submitter's choice alone.
-    #[serde(default = "network_none")]
+    #[serde(default = "network_none", skip_serializing_if = "is_network_none")]
     pub network: String,
 }
 
@@ -345,6 +359,17 @@ impl Job {
     pub fn terminal(&self) -> bool {
         !matches!(self.state.as_str(), "queued" | "running")
     }
+    /// Attempts that count against `max_attempts`: every grant except
+    /// a local admission refusal, which ran nothing (a foreground
+    /// return or memory dip between advertise and admission must not
+    /// terminally fail a `max_attempts: 1` job). The server keeps at
+    /// most the newest refusal, so history stays bounded.
+    pub(crate) fn consumed_attempts(&self) -> u64 {
+        self.attempts
+            .iter()
+            .filter(|a| a.outcome.as_deref() != Some("refused"))
+            .count() as u64
+    }
 }
 
 /// A profile as advertised by a worker (never its argv).
@@ -356,7 +381,7 @@ pub struct ProfileAd {
     /// Classes it may run.
     pub classes: Vec<String>,
     /// Administrator-configured network mode (`none` on old records).
-    #[serde(default = "network_none")]
+    #[serde(default = "network_none", skip_serializing_if = "is_network_none")]
     pub network: String,
 }
 
@@ -425,10 +450,10 @@ pub struct Advertisement {
     /// A slot is free, no exclusive job runs, and no veto stands.
     pub can_claim: bool,
     /// Total (ceiling when governed) CPU, millicores; 0 on old records.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub cpu_millicores: u64,
     /// Free CPU now, millicores.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub free_cpu_millicores: u64,
     /// Governor level, when this worker is governed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,6 +598,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         "could_not_run",
         "aborted",
         "lease_expired",
+        "refused",
     ];
     if j.schema != JOB_SCHEMA
         || !safe_id(&j.id)
@@ -581,7 +607,12 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
         || !safe_id(&j.submitter)
         || !sha256_id(&j.body_sha256)
         || !states.contains(&j.state.as_str())
-        || j.attempts.len() as u64 > j.spec.max_attempts
+        || j.consumed_attempts() > j.spec.max_attempts
+        || j.attempts
+            .iter()
+            .filter(|a| a.outcome.as_deref() == Some("refused"))
+            .count()
+            > 1
         || j.log_bytes > BLOB_CAP
         || j.stale_rejections.len() > 100
         || j.stale_rejections.iter().any(|s| !bounded(s, 1024))
@@ -627,7 +658,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
     let retried = |a: &Attempt| {
         matches!(
             a.outcome.as_deref(),
-            Some("could_not_run" | "lease_expired")
+            Some("could_not_run" | "lease_expired" | "refused")
         )
     };
     let last = j.attempts.last();
@@ -641,7 +672,13 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
             "succeeded" | "failed" => last.is_some_and(|a| a.outcome.as_deref() == Some(&j.state)),
             "aborted" => last
                 .is_some_and(|a| matches!(a.outcome.as_deref(), Some("aborted" | "lease_expired"))),
-            _ => last.is_some_and(retried), // could_not_run
+            // could_not_run: a refusal alone never ends a job.
+            _ => last.is_some_and(|a| {
+                matches!(
+                    a.outcome.as_deref(),
+                    Some("could_not_run" | "lease_expired")
+                )
+            }),
         };
     if shape {
         Ok(())
@@ -941,7 +978,7 @@ pub(crate) fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
 
 /// What the server signs: protocol context plus the client's fresh nonce.
 pub(crate) fn auth_message(nonce: &[u8; 32]) -> Vec<u8> {
-    let mut m = b"farmd/wire/v1 server-auth\n".to_vec();
+    let mut m = format!("{WIRE} server-auth\n").into_bytes();
     m.extend_from_slice(nonce);
     m
 }
@@ -1362,4 +1399,27 @@ pub fn read_token_file(path: &Path) -> Result<String, String> {
         return Err("token file is empty".into());
     }
     Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v1_body_hashes_unchanged_under_v2() {
+        // Exactly what a v1 server reserialized and hashed for this
+        // body: no millicores, no network. Defaults skip serializing,
+        // so a retained key resubmitted identically is a duplicate,
+        // never an idempotency-conflict.
+        let v1 = r#"{"idempotency_key":"k","label":"k","class":"ci","profile":"p","input":{"kind":"none","blob_sha256":null,"commit":null,"tree":null},"resources":{"cpus":2,"memory_bytes":100,"disk_bytes":200,"exclusive":false},"requirements":[],"timeout_secs":60,"max_attempts":1,"outputs":[]}"#;
+        let spec: SubmitBody = serde_json::from_str(v1).unwrap();
+        assert_eq!(spec.network, "none");
+        assert_eq!(serde_json::to_string(&spec).unwrap(), v1);
+        let mut host = spec;
+        host.network = "host".into();
+        assert!(serde_json::to_string(&host)
+            .unwrap()
+            .contains(r#""network":"host""#));
+        assert_eq!(WIRE, "farmd/wire/v2");
+    }
 }

@@ -407,6 +407,11 @@ fn admit(
             "disk-quota-unenforceable: job declares disk but this worker has no hard disk quota"
                 .into(),
         )
+    } else if gov.is_some() && r.disk_bytes < DISK_QUOTA_MIN_BYTES {
+        Some(format!(
+            "disk-quota-unenforceable: {} bytes under the {DISK_QUOTA_MIN_BYTES}-byte ext4-image minimum",
+            r.disk_bytes
+        ))
     } else if r.millicores() > cpu_free
         || r.memory_bytes > memory_free
         || r.disk_bytes.saturating_add(used(&|x| x.disk_bytes)) > cfg.disk_bytes
@@ -426,7 +431,9 @@ fn admit(
             // The declaration is the aggregate memory floor from this
             // moment — setup and a shed included — or no admission.
             if let Some(g) = gov {
-                if let Err(e) = g.declare((job.id.clone(), generation), r.memory_bytes) {
+                if let Err(e) =
+                    g.declare((job.id.clone(), generation), r.memory_bytes, r.millicores())
+                {
                     return Admission::Refused(e);
                 }
             }
@@ -442,14 +449,15 @@ fn admit(
     }
 }
 
-/// One synchronous, lease-bounded could-not-run report for a refusal: no
-/// lease thread, no log push, no directory. If it is lost the server
+/// One synchronous, lease-bounded refusal report: local admission ran
+/// nothing, so the server requeues it without consuming an attempt.
+/// No lease thread, no log push, no directory. If it is lost the server
 /// lease simply expires; the poll loop then sleeps, so a relay granting
 /// jobs to a vetoed or full worker gets at most one refusal per poll.
 fn report_refusal(ctx: &Ctx, job: &Job, grant: Grant, reason: &str) {
     if let Err(e) = ctx.call_deadline(
         "report",
-        json!({"job_id": job.id, "generation": grant.generation, "outcome": "could_not_run",
+        json!({"job_id": job.id, "generation": grant.generation, "outcome": "refused",
                "reason": truncate_str(&clean_text(reason), 4000), "exit_code": None::<i64>,
                "missing_outputs": Vec::<String>::new()}),
         &[],
@@ -1200,6 +1208,76 @@ fn stop_attempt(
     }
 }
 
+struct Collected {
+    got: Vec<(String, Vec<u8>)>,
+    missing: Vec<String>,
+    notes: Vec<String>,
+}
+/// Read declared outputs out of the work directory, under one bound
+/// for the whole walk: a hung FUSE daemon can block canonicalize,
+/// metadata, or read forever, so the walk runs on its own thread and
+/// a timeout leaves that thread to the disk guard's lazy detach
+/// rather than holding the attempt (and its slot) with it. Uploads
+/// stay on the caller, each under its wire deadline.
+fn collect_outputs(
+    work: &Path,
+    outputs: &[String],
+    cap: u64,
+    bound: Duration,
+) -> Result<Collected, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (work, outputs) = (work.to_path_buf(), outputs.to_vec());
+    std::thread::spawn(move || {
+        let (mut got, mut missing, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut left = cap;
+        let work_real = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
+        for out in &outputs {
+            let path = work.join(out);
+            // No-follow and contained: a symlinked output (or parent) cannot
+            // exfiltrate a token file or read /dev/zero.
+            if !std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&work_real)) {
+                missing.push(out.clone());
+                continue;
+            }
+            // Metadata before reading: an artifact over what remains of the
+            // cap never enters RAM, and the read itself is capped too.
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() <= left => {
+                    let mut bytes = Vec::new();
+                    let read = std::fs::File::open(&path)
+                        .and_then(|f| f.take(left + 1).read_to_end(&mut bytes));
+                    if read.is_err() || bytes.len() as u64 > left {
+                        missing.push(out.clone());
+                        notes.push(format!("artifact-cap: {out} grew past {left} bytes left"));
+                        continue;
+                    }
+                    left -= bytes.len() as u64;
+                    got.push((out.clone(), bytes));
+                }
+                Ok(m) if m.is_file() => {
+                    missing.push(out.clone());
+                    notes.push(format!(
+                        "artifact-cap: {out} is {} bytes, {left} left",
+                        m.len()
+                    ));
+                }
+                _ => missing.push(out.clone()),
+            }
+        }
+        let _ = tx.send(Collected {
+            got,
+            missing,
+            notes,
+        });
+    });
+    rx.recv_timeout(bound).map_err(|_| {
+        format!(
+            "artifact-collection-timeout: outputs unread within {}s (hung storage?)",
+            bound.as_secs()
+        )
+    })
+}
+
 fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &AtomicBool) {
     let generation = grant.generation;
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
@@ -1522,48 +1600,40 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         }
     }
     let mut missing = vec![];
-    let mut left = grant.artifact_cap;
-    let work_real = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
-    for out in &job.spec.outputs {
-        let path = work.join(out);
-        // No-follow and contained: a symlinked output (or parent) cannot
-        // exfiltrate a token file or read /dev/zero.
-        if !std::fs::canonicalize(&path).is_ok_and(|p| p.starts_with(&work_real)) {
-            missing.push(out.clone());
-            continue;
-        }
-        // Metadata before reading: an artifact over what remains of the
-        // cap never enters RAM, and the read itself is capped too.
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.is_file() && m.len() <= left => {
-                let mut bytes = Vec::new();
-                let read = std::fs::File::open(&path)
-                    .and_then(|f| f.take(left + 1).read_to_end(&mut bytes));
-                if read.is_err() || bytes.len() as u64 > left {
-                    missing.push(out.clone());
-                    reason = format!("{reason}; artifact-cap: {out} grew past {left} bytes left");
-                    continue;
-                }
-                match ctx.call(
+    match collect_outputs(
+        &work,
+        &job.spec.outputs,
+        grant.artifact_cap,
+        Duration::from_secs(ctx.cfg.setup_timeout_secs),
+    ) {
+        Ok(Collected {
+            got,
+            missing: mut missed,
+            notes,
+        }) => {
+            missing.append(&mut missed);
+            for note in notes {
+                reason = format!("{reason}; {note}");
+            }
+            for (out, bytes) in got {
+                if let Err(e) = ctx.call(
                     "upload",
                     json!({"job_id": job.id, "generation": generation, "path": out}),
                     &bytes,
                 ) {
-                    Ok(_) => left -= bytes.len() as u64,
-                    Err(e) => {
-                        missing.push(out.clone());
-                        reason = format!("{reason}; upload {out} refused: {e}");
-                    }
+                    missing.push(out.clone());
+                    reason = format!("{reason}; upload {out} refused: {e}");
                 }
             }
-            Ok(m) if m.is_file() => {
-                missing.push(out.clone());
-                reason = format!(
-                    "{reason}; artifact-cap: {out} is {} bytes, {left} left",
-                    m.len()
-                );
+        }
+        Err(e) => {
+            // Outputs unknown is not success: every declared one is
+            // missing, by name, inside the bound.
+            missing = job.spec.outputs.clone();
+            reason = format!("{reason}; {e}");
+            if outcome == "succeeded" {
+                outcome = "failed";
             }
-            _ => missing.push(out.clone()),
         }
     }
     report(ctx, &lease, outcome, &reason, exit, missing);

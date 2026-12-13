@@ -811,7 +811,7 @@ fn relative_state_dir_mounts_absolute_and_call_is_bounded() {
         ..Default::default()
     };
     let t = Instant::now();
-    let (lines, healthy) = ex.doctor("helper");
+    let (lines, healthy) = ex.doctor("helper", "none");
     assert!(healthy, "{lines:?}");
     assert!(
         t.elapsed() < Duration::from_secs(4),

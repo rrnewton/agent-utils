@@ -508,7 +508,9 @@ def test_run_cargo_against_a_real_crate(tmp_path: Path) -> None:
         "/// ```no_run\n/// probe::add(1, 2);\n/// ```\n"
         "pub fn add(a: i32, b: i32) -> i32 { a + b }\n"
         "#[cfg(test)]\nmod tests {\n"
-        "    #[test] fn alpha() { assert_eq!(super::add(1, 1), 2); }\n"
+        "    #[test] fn alpha() { assert_eq!(super::add(1, 1), 2); "
+        "eprintln!(\"SKIP alpha legs: no delegated scope here\"); "
+        "println!(\"MEASURED alpha: 2\"); println!(\"ordinary noise\"); }\n"
         "    #[test] #[ignore] fn beta() {}\n}\n",
         encoding="utf-8",
     )
@@ -535,6 +537,14 @@ def test_run_cargo_against_a_real_crate(tmp_path: Path) -> None:
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+    # A passing test's SKIP/MEASURED lines reach the gate log by name;
+    # its ordinary captured output does not.
+    assert (
+        "SKIP alpha legs: no delegated scope here [probe/probe::tests::alpha]"
+        in completed.stdout
+    )
+    assert "MEASURED alpha: 2 [probe/probe::tests::alpha]" in completed.stdout
+    assert "ordinary noise" not in completed.stdout
     report = case_timings.verify_directory(
         timing_dir, expected_gates=["rust.probe.test"]
     )

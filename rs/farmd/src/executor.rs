@@ -6,7 +6,8 @@
 //! A submitter names a profile, never an image, mount, network, or
 //! runtime. The worker never pulls, so registry credentials stay in the
 //! runtime's own auth store and never enter farmd records, argv, or logs.
-//! Containers get no network, no runtime socket, a read-only root, and
+//! Containers get the profile's network mode (`none` by default), no runtime
+//! socket, a read-only root, and
 //! exactly the attempt work directory (writable) and verified checkout
 //! (read-only). Only the ID the runtime recorded for the attempt farmd
 //! spawned is ever stopped or removed — never a name search or a prune.
@@ -128,7 +129,8 @@ fn podman_pin() -> Result<i32, String> {
         let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
         // pasta_options empty too: settled config must not widen the
         // egress shape farmd pins on the command line (port forwarding
-        // or a host mapping included).
+        // or a host mapping included). Client-side only, which is why
+        // egress refuses under CONTAINER_HOST (see `network_arg`).
         f.write_all(b"[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n")
             .map_err(&bad)?;
         let seals =
@@ -592,14 +594,18 @@ impl Executor {
     /// (the CLI exits nonzero when any report is unhealthy). Runs no
     /// job, pulls nothing, starts no container; every missing
     /// capability is a named line.
-    pub fn doctor(&self, label: &str) -> (Vec<String>, bool) {
+    pub fn doctor(&self, label: &str, network: &str) -> (Vec<String>, bool) {
         let mut healthy = self.kind == "host";
         let mut lines = vec![format!("{label}: executor {}", self.kind)];
         match self.kind.as_str() {
-            "host" => lines.push(
-                "  host processes, proven process group; accident boundary, trusted code only"
-                    .into(),
-            ),
+            "host" => lines.push(format!(
+                "  host processes, proven process group; {}; accident boundary, trusted code only",
+                if network == "host" {
+                    "host network (administrator-configured)"
+                } else {
+                    "Unix sockets only (seccomp)"
+                }
+            )),
             "oci-runner" => {
                 let image = self.image.clone().unwrap_or_default();
                 match self.call(&["oci".into(), "inspect".into(), image.clone()]) {
@@ -657,7 +663,8 @@ impl Executor {
                         match info.limits_error(&self.kind) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: no network, read-only root, cap-drop ALL, CPU/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
+                                "  capabilities: {}, read-only root, cap-drop ALL, CPU/memory (no swap)/pids limits{}; no enforced container disk quota, farmd never pulls or prunes",
+                                network_capability(network),
                                 if self.kind == "docker" {
                                     " (cgroup v2; controllers unreported by docker info)"
                                 } else {
@@ -670,6 +677,14 @@ impl Executor {
                     }
                 }
             }
+        }
+        if network == "egress" && std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty())
+        {
+            lines.push(
+                "  network-egress-unenforceable: CONTAINER_HOST names a podman service the pasta_options pin cannot reach; jobs refuse"
+                    .into(),
+            );
+            healthy = false;
         }
         (lines, healthy)
     }
@@ -918,6 +933,35 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
     }
 }
 
+/// The container network argument for a profile mode. `egress`
+/// refuses while `CONTAINER_HOST` is set: the `pasta_options` pin is a
+/// client-side `CONTAINERS_CONF_OVERRIDE`, and a running podman
+/// service applies its own settled config, so the pin would not reach
+/// the process that sets networking up.
+fn network_arg(network: &str, kind: &str, container_host: bool) -> Result<String, String> {
+    match (network, kind) {
+        ("none", _) => Ok("--network=none".to_string()),
+        ("host", _) => Ok("--network=host".to_string()),
+        ("egress", "podman") if container_host => Err(
+            "network-egress-unenforceable: CONTAINER_HOST names a podman service, and the pasta_options pin configures only the client, not the running service; unset it for egress"
+                .into(),
+        ),
+        ("egress", "podman") => Ok(EGRESS_PASTA.to_string()),
+        _ => Err(format!("network-{network}-unenforceable: {kind} container")),
+    }
+}
+/// How doctor names a profile's network, so an egress or host profile
+/// never reads as "no network".
+fn network_capability(network: &str) -> &'static str {
+    match network {
+        "host" => "host network (administrator-configured)",
+        "egress" => {
+            "experimental pinned pasta egress (unproven live; refuses under CONTAINER_HOST)"
+        }
+        _ => "no network",
+    }
+}
+
 /// Build the spawn plan for one attempt, preflighting a container
 /// profile. `argv` is the profile template; placeholders expand to host
 /// paths for `host` and to `/work` and `/checkout` in a container.
@@ -966,17 +1010,11 @@ pub fn plan(
     // is not a destination firewall: a routable LAN or secondary host
     // address may still answer outbound. Docker has no equivalent
     // unprivileged shape farmd has proven, so it refuses by name.
-    let network_arg = match (network, ex.kind.as_str()) {
-        ("none", _) => "--network=none".to_string(),
-        ("host", _) => "--network=host".to_string(),
-        ("egress", "podman") => EGRESS_PASTA.to_string(),
-        _ => {
-            return Err(format!(
-                "network-{network}-unenforceable: {} container",
-                ex.kind
-            ))
-        }
-    };
+    let network_arg = network_arg(
+        network,
+        &ex.kind,
+        std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty()),
+    )?;
     ex.preflight()?;
     if let Some(e) = ex.ambient_error() {
         return Err(e);
@@ -1087,6 +1125,22 @@ mod tests {
         ] {
             assert!(EGRESS_PASTA.contains(want), "{want} in {EGRESS_PASTA}");
         }
+        assert_eq!(
+            network_arg("egress", "podman", false).unwrap(),
+            EGRESS_PASTA
+        );
+        let e = network_arg("egress", "podman", true).unwrap_err();
+        assert!(
+            e.starts_with("network-egress-unenforceable: CONTAINER_HOST"),
+            "{e}"
+        );
+        assert_eq!(
+            network_arg("none", "podman", true).unwrap(),
+            "--network=none"
+        );
+        assert!(network_capability("egress").contains("pasta"));
+        assert!(network_capability("host").contains("host network"));
+        assert_eq!(network_capability("none"), "no network");
     }
 
     #[test]

@@ -726,6 +726,25 @@ def _parse_event_line(line: str) -> object:
     return parsed
 
 
+def _surfaced_test_lines(stdout: str) -> list[str]:
+    """The SKIP/MEASURED lines of one passing test, bounded.
+
+    A test that could not run its real work here (no delegated cgroup,
+    no FUSE, no podman) returns ok and says so with a SKIP line, and a
+    measured proof prints its numbers the same way. Libtest captures
+    both, so without surfacing them a gate records a pass with no
+    trace that the coverage vanished or what was measured. Only those
+    anchored prefixes surface; ordinary passing output stays captured.
+    """
+
+    lines = [
+        line.strip()[:500]
+        for line in stdout.splitlines()
+        if line.strip().startswith(("SKIP ", "SKIP:", "MEASURED ", "MEASURED:"))
+    ]
+    return lines[:20]
+
+
 def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
     """Run ``cargo test`` with per-case timings; see the module docstring.
 
@@ -806,7 +825,18 @@ def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
         ]
         inventory.extend(f"{prefix}{name}" for name in listed_names)
         process = subprocess.Popen(
-            [executable, "-Z", "unstable-options", "--format", "json", "--test", *test_args],
+            [
+                executable,
+                "-Z",
+                "unstable-options",
+                "--format",
+                "json",
+                "--test",
+                # Captured passing output rides the JSON event, so
+                # _surfaced_test_lines can show SKIP/MEASURED lines.
+                *([] if "--show-output" in test_args else ["--show-output"]),
+                *test_args,
+            ],
             env=binary_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -833,6 +863,12 @@ def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
                         print(f"##TEST-END {boundary_name} {boundary_kind}", flush=True)
                 if parsed.get("event") == "failed" and isinstance(parsed.get("stdout"), str):
                     failures.append(f"{prefix}{parsed.get('name')}:\n{parsed['stdout']}")
+                elif isinstance((captured := parsed.get("stdout")), str):
+                    for surfaced in _surfaced_test_lines(captured):
+                        print(f"{surfaced} [{prefix}{parsed.get('name')}]", flush=True)
+                    # Passing output served its purpose; do not retain
+                    # it in the timing events.
+                    parsed.pop("stdout", None)
             elif line:
                 print(line, flush=True)
         process.wait()

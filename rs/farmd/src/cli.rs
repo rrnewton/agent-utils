@@ -287,11 +287,11 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "doctor" => {
             let o = parse_opts(rest, &["config"], &[])?;
-            let reports: Vec<(String, executor::Executor)> = match o.get("config") {
+            let reports: Vec<(String, executor::Executor, String)> = match o.get("config") {
                 Some(f) => worker::load_config(Path::new(f))?
                     .profiles
                     .into_iter()
-                    .map(|(n, p)| (format!("profile {n}"), p.executor))
+                    .map(|(n, p)| (format!("profile {n}"), p.executor, p.network))
                     .collect(),
                 // Host plus the runtimes actually on PATH, as the help
                 // says: probing an absent runtime made a healthy
@@ -307,6 +307,7 @@ fn run(args: &[String]) -> Result<(), String> {
                                 kind: k.into(),
                                 ..Default::default()
                             },
+                            "none".into(),
                         )
                     })
                     .collect(),
@@ -323,8 +324,8 @@ fn run(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
-            for (label, ex) in reports {
-                let (lines, ok) = ex.doctor(&label);
+            for (label, ex, network) in reports {
+                let (lines, ok) = ex.doctor(&label, &network);
                 healthy &= ok;
                 for line in lines {
                     println!("{line}");

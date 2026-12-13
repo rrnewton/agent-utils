@@ -83,7 +83,7 @@ Run `farmd help <command>` for each command's exact options.
   submitter, labels, resources, exclusivity — is re-decided locally,
   atomically with the worker's own accounting, for every job a server
   hands it. A duplicate of a running job is dropped silently; any other
-  refusal is one synchronous could-not-run report with no lease, log,
+  refusal is one synchronous refusal report (no attempt consumed) with no lease, log,
   directory, or spawn, and the poll then sleeps, so a buggy or relayed
   endpoint can neither erase live accounting nor spin refusals.
 - `doctor [--config FILE]` is discovery only — no job, pull, or container:
@@ -117,7 +117,8 @@ refuse as `oci-runner-unenforced-limits`). Digest only — a tag refuses at
 config load (`image-not-digest-pinned`); `argv[0]` is an absolute
 in-container path and becomes the entrypoint; `{work}` is `/work`,
 `{checkout}` is `/checkout`. The supervisor stays outside: per attempt,
-one ephemeral container, `--pull=never`, no network, read-only root, all
+one ephemeral container, `--pull=never`, the profile's network mode
+(`none` by default), read-only root, all
 capabilities dropped, no new privileges, the job's declared CPUs and
 memory (at least 1 and 8 MiB, no swap on top), the profile pids limit, a
 bounded tmpfs `/tmp`, and exactly two mounts — work writable, verified
@@ -214,7 +215,10 @@ decides expiry. Expiry is not proof of death, so logs, uploads, and reports
 are accepted only from the current generation, and a stale one is refused
 as `stale-generation` and recorded on the job. An expired lease requeues
 while attempts remain, else ends `could_not_run` with the history; under a
-cancellation tombstone it aborts instead. Setup or checkout verification
+cancellation tombstone it aborts instead. A local admission refusal — the
+worker vetoed, full, or shed between advertise and admission — ran
+nothing, so it requeues without consuming an attempt (only the newest
+refusal is kept, its generation still fencing). Setup or checkout verification
 failure is a could-not-run attempt, never a test failure; a nonzero exit is
 `failed`; a timeout stops the job's own proven process group or recorded container and fails naming the timeout, not retried. Cancelling a
 queued job ends it `cancelled`; a running worker learns on renewal, stops
@@ -291,14 +295,21 @@ worker supervisor outside `jobs/`, hard aggregate `cpu.max`/`memory.high`/
 naming `oom_kill`. One governed worker per UID by default (the lock lives
 in the XDG or per-UID run directory; with neither, one per state
 directory); a dead predecessor's jobs, storage daemons included, are
-killed and its stale mounts detached before a successor claims.
+killed and its stale mounts detached before a successor claims,
+including when systemd already reaped the dead scope. Admission is
+rechecked for CPU and memory alike under the declared lock every cap
+write holds, so a shed in between refuses rather than admits over the
+envelope.
 Devserver return throttles running jobs and admits nothing over the
 floor. Desktop return freezes each payload — proven `frozen 1`, or the
 tick is a named cap failure with admission zero — while supervisor lease
 renewal and the job's storage daemon continue; local timeout excludes
 frozen time, the server wall timeout plus grace still bounds it, and
-cancel kills the proven process group, then the payload cgroup, `setsid`
-descendants and a trampoline that had not yet entered included. An
+cancel kills the proven process group, then the payload, `setsid`
+descendants and a trampoline that had not yet entered included. The
+payload is every job-root child except `storage`: the root is exported
+as a delegated cgroup, so a nested tool's own cgroups freeze, die, and
+are removed with it, never proven by the empty leaf it left. An
 unproven payload stays registered and frozen-able while its slot is
 held. Memory is the honest exception: instant hard shed, no killing, and
 resident jobs are mutually exclusive, so admission stops, but neither
@@ -312,7 +323,8 @@ says so until the declarations fall; frozen anonymous memory stays
 resident. Governed jobs must declare memory and disk (the declaration
 covers the storage daemon too); host profiles only
 (`governor-container-nesting-unproven`). Desktop 0% is payload CPU:
-setup git and checkout, mkfs, and collection/hashing are timed but
+setup git and checkout, mkfs, and collection/hashing are timed (the
+output walk under the setup bound, a hung storage daemon included) but
 uncapped supervisor work, so a user returning mid-setup still sees that
 work finish at speed. Same-UID hostile code can modify
 delegated cgroups — cooperative enforcement, not a security boundary.
@@ -322,7 +334,8 @@ CFS period (measured: a 2-core cap ran at 3.0 cores).
 Disk has no cgroup. A governed worker requires `disk_quota:
 "ext4-image"` (and `disk_bytes`), and every governed job declares disk —
 zero would be an uncapped work directory. That directory is a real ext4
-image of the declared bytes (minimum 16 MiB) mounted unprivileged over
+image of the declared bytes (minimum 16 MiB, refused at submit fit
+under it rather than every attempt) mounted unprivileged over
 FUSE, so writes meet ENOSPC — hard, not polling, and not tmpfs spending
 memory. The daemon serving job I/O lives in the job's own cgroup, inside
 its caps and never frozen; mkfs, mount, and unmount are all timed.
@@ -344,7 +357,9 @@ guest/gateway/loopback host mapping, settled `pasta_options` emptied),
 DNS forwarding to the host resolver staying. It is not a destination
 firewall — a routable LAN or secondary host address may still answer
 outbound — and no live test has yet shown outbound, DNS, and no-inbound
-together. Other executors refuse by name. `host` is the host network,
+together. It also refuses while `CONTAINER_HOST` is set: the
+`pasta_options` pin configures only the client, not a running podman
+service. Other executors refuse by name. `host` is the host network,
 admin-only.
 
 Transport may be loopback TCP or `unix:/abs/path` (own mode-700 parent,
@@ -361,7 +376,7 @@ Claim errors back off to 30 s with one log line per streak.
 ## Wire, and what is not claimed
 
 One request per connection: a small single-line strict JSON header
-(`farmd/wire/v1`, at most 64 KiB, verb, token, body/blob lengths and blob
+(`farmd/wire/v2`, at most 64 KiB, verb, token, body/blob lengths and blob
 SHA-256), then the JSON body, then raw blob bytes; the response has the
 same framing, so no record rides inside a header. `queue` paginates at
 most 100 rows and 8 MiB of serialized rows per page; the CLI follows
@@ -371,7 +386,12 @@ cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `cancel`, `status`, `queue`, `ping`. Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
 Malformed, oversize, or hash-mismatched input is refused before its
-transaction (an expired-lease sweep may still run).
+transaction (an expired-lease sweep may still run). v2 breaks v1 on
+purpose — millicores, network modes, governor advertisements, and
+refusal reports are strict-schema fields a v1 peer cannot parse, so a
+mixed pair refuses by schema; upgrade server and workers together.
+Stored job records stay readable, and default fields skip serializing,
+so a retained v1 idempotency key still hashes its identical body.
 
 Named gaps: static worker capacity/profiles are advertised, not bound at
 enrollment (running work is server-derived; a leaked worker token can
