@@ -223,6 +223,41 @@ impl Farm {
     }
 }
 
+/// Whether a caller-visible record carries the fake schedd's first
+/// backend id (cluster 41, proc 0) as a whole JSON key or value.
+/// Structural, never a substring of the serialized record: the
+/// epoch-millisecond timestamps contain the digits `41` at ordinary
+/// clock times, and a hash in it can too.
+fn has_backend_id(value: &Value) -> bool {
+    match value {
+        Value::Number(n) => matches!(n.to_string().as_str(), "41" | "41.0"),
+        Value::String(s) => matches!(s.as_str(), "41" | "41.0"),
+        Value::Array(items) => items.iter().any(has_backend_id),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| matches!(key.as_str(), "41" | "41.0") || has_backend_id(value)),
+        _ => false,
+    }
+}
+
+#[test]
+fn backend_id_check_is_structural() {
+    // The gate failure this replaces: `41` only inside the timestamps.
+    assert!(!has_backend_id(&json!({"job": {
+        "submitted_ms": 1797184100623u64, "updated_ms": 1797184100623u64,
+        "body_sha256": "41a9c7f5", "sequence": 1, "memory_bytes": 268435456}})));
+    for leaked in [
+        json!({"job": {"cluster": 41}}),
+        json!({"job": {"cluster": 41.0}}),
+        json!({"job": {"backend_id": "41"}}),
+        json!({"job": {"backend_id": "41.0"}}),
+        json!({"job": {"attempts": [{"backend_id": "41.0"}]}}),
+        json!({"41.0": {}}),
+    ] {
+        assert!(has_backend_id(&leaked), "{leaked}");
+    }
+}
+
 #[test]
 fn exact_cli_one_upload_and_cas() {
     let f = Farm::new("happy");
@@ -247,7 +282,7 @@ fn exact_cli_one_upload_and_cas() {
         "fake ad outside inventory: {body}"
     );
     // No backend id in a caller-visible record.
-    assert!(!body.to_string().contains("41"), "{body}");
+    assert!(!has_backend_id(&body), "{body}");
     let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
     for want in [
         "request_cpus = 2", // 1500 millicores, whole partitionable CPUs
