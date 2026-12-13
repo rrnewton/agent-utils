@@ -2780,11 +2780,15 @@ fn same_verdict(left: &str, right: &str) -> bool {
     !short.is_empty() && long[..short.len()] == short[..]
 }
 
-/// The harness turn a `child-done` verdict belongs to (#1226): a headless
-/// agent's turn number, else the transcript's turn prompt, else its newest
-/// progress, else the newest transcript progress remembered. `None` when
-/// nothing names a turn, and the verdict text alone is the identity.
-fn child_done_turn_stamp(observation: &Observation, memory: &AgentMemory) -> Option<f64> {
+/// The harness turn a `child-done` verdict belongs to (#1226), read from
+/// this observation only: a headless agent's turn number, else the
+/// transcript's turn prompt, else its newest progress. `None` when the
+/// current read names no turn, and the verdict text alone is the identity.
+/// Remembered transcript progress is never a stamp (#3014): it would let
+/// memory prove itself, so an empty or gone transcript could suppress a
+/// different finish for good, and a finish read with no current stamp
+/// would be stored under an older turn's.
+fn child_done_turn_stamp(observation: &Observation) -> Option<f64> {
     if let Some(view) = &observation.headless {
         return Some(view.turn as f64);
     }
@@ -2792,7 +2796,6 @@ fn child_done_turn_stamp(observation: &Observation, memory: &AgentMemory) -> Opt
         .transcript
         .as_ref()
         .and_then(|activity| activity.prompt_at.or(activity.last_progress_at))
-        .or(memory.transcript_progress)
 }
 
 /// Whether `detail` is the `child-done` verdict already notified for this
@@ -3752,19 +3755,42 @@ fn update_episode(
     } else {
         false
     };
+    // A finish is keyed on its verdict and harness turn, not on the screen
+    // (#1226): its clock does not move when the screen changes around an
+    // unchanged verdict. The stamp is this observation's own, never
+    // remembered progress ([`child_done_turn_stamp`]).
+    let turn_stamp = (kind == EpisodeKind::ChildDone)
+        .then(|| child_done_turn_stamp(observation))
+        .flatten();
     // The same turn already queued under either reading (#3014).
-    let remembered_notice = turn_pair(kind)
+    let mut remembered_notice = turn_pair(kind)
         .then(|| remembered_turn_notice(&memory))
         .flatten();
     if remembered_notice.as_ref().is_some_and(|notice| {
         matches!(
             (notice.turn_end_at, turn_end),
             (Some(old), Some(new)) if old == new
-        )
+        ) || (notice.finish
+            && !new_turn_end
+            && !matches!(
+                (notice.turn_end_at, turn_end),
+                (Some(old), Some(new)) if old != new
+            )
+            && !matches!(
+                (finish_end, turn_end),
+                (Some(old), Some(new)) if old != new
+            )
+            && memory.child_done_verdict.is_some()
+            && memory.child_done_turn_stamp.is_some()
+            && memory.child_done_turn_stamp == turn_stamp)
     }) {
-        // The exact end proves a working pass since the notice was a
-        // flicker, so a later pass that cannot read an end does not
-        // spend the notice on that flicker after all.
+        // The exact end, or the same stamp read from this observation for
+        // the notified finish, proves a working pass since the notice was
+        // a flicker, so a later pass that cannot read an end or a verdict
+        // does not spend the notice on that flicker after all.
+        if let Some(notice) = &mut remembered_notice {
+            notice.seen_working = false;
+        }
         if let Some(notice) = &mut memory.turn_notice {
             notice.seen_working = false;
         }
@@ -3778,12 +3804,6 @@ fn update_episode(
     // Idle with a known turn end is timed from that end (#2995). Without
     // one it keeps the old clock: Herdr can report a Claude Code agent idle
     // while its output still streams, and new output is not idleness.
-    // A finish is keyed on its verdict and harness turn, not on the screen
-    // (#1226): its clock does not move when the screen changes around an
-    // unchanged verdict.
-    let turn_stamp = (kind == EpisodeKind::ChildDone)
-        .then(|| child_done_turn_stamp(observation, &memory))
-        .flatten();
     // A new turn end is a new finish even when the verdict text and the
     // older turn stamp cannot tell the two turns apart (#2995). Work
     // seen since the last notice is a new finish too (#3014), unless

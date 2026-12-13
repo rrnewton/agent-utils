@@ -159,6 +159,42 @@ def test_direct_report_cap_deeply_nested_settings_warn_and_use_eight(
     assert warning.endswith("; using the default direct-report cap of 8")
 
 
+def test_direct_report_cap_settings_parse_as_the_rust_edition(
+    tmp_path: Path,
+) -> None:
+    """#3015 review probes, pinned in both editions: serde_json refuses
+    the 128th nested container, a lone surrogate, and a number out of
+    range anywhere in the file, so a valid cap beside one falls back
+    to 8 here too, while the boundary itself is honoured."""
+    registry = tmp_path / "registry"
+    def nested(count: int) -> str:
+        return ('{"direct_report_cap": 2, "x": ' + "[" * count + "1"
+                + "]" * count + "}")
+    for text, expected in [
+        (nested(126), 2),  # the top object is the 127th container
+        (nested(127), 8),
+        (nested(200), 8),
+        (r'{"direct_report_cap": 2, "x": "\ud800"}', 8),
+        (r'{"direct_report_cap": 2, "\udc00": 1}', 8),
+        (r'{"direct_report_cap": 2, "x": "\ud83d\ude00"}', 2),
+        ('{"direct_report_cap": 2, "x": 1e999}', 8),
+        ('{"direct_report_cap": 2, "x": ' + "9" * 400 + "}", 8),
+        ('{"direct_report_cap": -0}', 8),
+        # A discarded duplicate is read before it is lost, in both.
+        ('{"x": ' + "[" * 127 + "1" + "]" * 127
+         + ', "x": 1, "direct_report_cap": 2}', 8),
+        (r'{"x": "\ud800", "x": 1, "direct_report_cap": 2}', 8),
+        ('{"direct_report_cap": 2, "x": "' + "[" * 200 + '"}', 2),
+    ]:
+        _settings(registry, text)
+        cap, warning = direct_report_cap(registry)
+        assert cap == expected, text
+        assert (warning is None) == (expected == 2), text
+        if warning is not None:
+            assert warning.endswith(
+                "; using the default direct-report cap of 8"), text
+
+
 def test_effective_tree_counts_free_stale_foreign_cycle_and_live_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

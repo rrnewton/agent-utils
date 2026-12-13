@@ -1005,3 +1005,90 @@ fn a_working_flicker_before_the_same_turn_end_repeats_nothing() {
         notifier.sent
     );
 }
+
+#[test]
+fn a_remembered_stamp_never_proves_a_finish_with_no_current_stamp() {
+    // #3014 review probe: an end-less finish with transcript progress,
+    // work with an empty transcript, then a wholly different finish with
+    // an empty transcript. No current stamp was read for the second
+    // finish, so remembered progress must not suppress it for good.
+    let options = options();
+    let seen = |status: &str, screen: &str, progress: Option<f64>| {
+        let mut row = observation("lane", status, Some(screen));
+        row.transcript = Some(Activity {
+            last_progress_at: progress,
+            ..Activity::default()
+        });
+        row
+    };
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![seen("idle", DONE_SCREEN, Some(50.0))],
+        vec![seen("working", "◆ working\n", None)],
+        vec![seen(
+            "idle",
+            "◆ other\nDONE: a wholly different second task\n❯\n",
+            None,
+        )],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 100.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 160.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 220.0, &options);
+    assert_eq!(
+        notifier.sent.len(),
+        2,
+        "new finish after work: {:?}",
+        notifier.sent
+    );
+
+    // Nor without a working pass: a different verdict whose current read
+    // names no turn is judged by its text, not by the stored stamp.
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![seen("idle", DONE_SCREEN, Some(50.0))],
+        vec![seen(
+            "idle",
+            "◆ other\nDONE: a wholly different second task\n❯\n",
+            None,
+        )],
+    ]);
+    pass(&mut probe, &mut notifier, &mut state, 100.0, &options);
+    pass(&mut probe, &mut notifier, &mut state, 160.0, &options);
+    assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+}
+
+#[test]
+fn a_stamp_flicker_is_retained_when_the_verdict_stops_being_recognised() {
+    // #3014 review probe: the same prompt stamp read again after a
+    // working pass proves that pass was a flicker, so the same turn read
+    // later as idle without a verdict owes no second notice.
+    let options = options();
+    let seen = |status: &str, screen: &str| {
+        let mut row = observation("lane", status, Some(screen));
+        row.transcript = Some(Activity {
+            prompt_at: Some(50.0),
+            ..Activity::default()
+        });
+        row
+    };
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = ScriptedProbe(vec![
+        vec![seen("idle", DONE_SCREEN)],
+        vec![seen("working", "◆ working\n")],
+        vec![seen("idle", DONE_SCREEN)],
+        vec![seen("idle", IDLE_SCREEN)],
+        vec![seen("idle", IDLE_SCREEN)],
+    ]);
+    for at in [100.0, 160.0, 220.0, 280.0, 1_400.0] {
+        pass(&mut probe, &mut notifier, &mut state, at, &options);
+    }
+    assert_eq!(
+        notifier.sent.len(),
+        1,
+        "stamp flicker same turn: {:?}",
+        notifier.sent
+    );
+}

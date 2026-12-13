@@ -7,6 +7,7 @@ read without evaluating shell syntax.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -30,8 +31,6 @@ def pending_expiry_seconds(registry: Path) -> float:
     A value outside 1 to 604800 seconds, or an unreadable settings file, keeps
     the default.
     """
-    import math
-
     try:
         document = json.loads((registry / "settings.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -56,6 +55,91 @@ DIRECT_REPORT_WARNING_AT = 6
 MAX_DIRECT_REPORT_CAP = 1000000
 #: Largest ``settings.json`` read for the cap, as in the Rust edition.
 _MAX_SETTINGS_BYTES = 64 * 1024
+#: Nested JSON containers accepted in ``settings.json``: the Rust
+#: edition's ``serde_json``, without ``unbounded_depth``, refuses the
+#: 128th, so this edition refuses it too rather than honouring a cap
+#: the other edition falls back from.
+_MAX_SETTINGS_NESTING = 127
+
+
+def _settings_json(text: str) -> object:
+    """``settings.json`` parsed as the Rust edition parses it (#3015).
+
+    Plain ``json.loads`` accepts files ``serde_json`` refuses, so the
+    editions could read different caps from one registry: nesting past
+    127 containers, a lone surrogate escape in any key or string, and a
+    number outside the finite ``f64`` range are unusable here too. An
+    integer past ``u64``/``i64``, and ``-0``, read as the float
+    ``serde_json`` makes them, so neither is an integer cap.
+    """
+    def refuse_constant(value: str) -> object:
+        raise ValueError(value)
+
+    def parse_float(value: str) -> float:
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("number out of range")
+        return number
+
+    def parse_int(value: str) -> int | float:
+        if value == "-0":
+            return -0.0
+        if len(value.lstrip("-")) <= 20:
+            number = int(value)
+            if -(2**63) <= number < 2**64:
+                return number
+        return parse_float(value)
+
+    # Scanned before decoding, not walked after it: serde_json refuses
+    # deep nesting or a lone surrogate as it reads it, a discarded
+    # duplicate key's value included, where a decoded document has
+    # already lost that value. Brackets and escapes inside strings are
+    # text; malformed JSON this scan lets through, the decoder refuses.
+    depth = 0
+    index = 0
+    while index < len(text):
+        character = text[index]
+        index += 1
+        if character in "{[":
+            depth += 1
+            if depth > _MAX_SETTINGS_NESTING:
+                raise ValueError("nesting is too deep")
+        elif character in "}]":
+            depth = max(0, depth - 1)
+        elif character == '"':
+            while index < len(text):
+                character = text[index]
+                index += 1
+                if character == '"':
+                    break
+                if character != "\\" or index >= len(text):
+                    continue
+                escape = text[index]
+                index += 1
+                if escape != "u":
+                    continue
+                digits = text[index:index + 4]
+                if len(digits) < 4 or any(
+                        digit not in "0123456789abcdefABCDEF"
+                        for digit in digits):
+                    continue
+                code = int(digits, 16)
+                index += 4
+                if 0xD800 <= code <= 0xDBFF:
+                    following = text[index:index + 6]
+                    if (len(following) == 6 and following[:2] == "\\u"
+                            and all(digit in "0123456789abcdefABCDEF"
+                                    for digit in following[2:])
+                            and 0xDC00 <= int(following[2:], 16) <= 0xDFFF):
+                        index += 6
+                    else:
+                        raise ValueError("lone surrogate in hex escape")
+                elif 0xDC00 <= code <= 0xDFFF:
+                    raise ValueError("lone surrogate in hex escape")
+    document: object = json.loads(
+        text, parse_constant=refuse_constant,
+        parse_float=parse_float, parse_int=parse_int)
+    return document
 
 
 def direct_report_cap(registry: Path) -> tuple[int, str | None]:
@@ -91,11 +175,8 @@ def direct_report_cap(registry: Path) -> tuple[int, str | None]:
     if len(raw) > _MAX_SETTINGS_BYTES:
         return fallback(f"{path} is larger than {_MAX_SETTINGS_BYTES} bytes")
 
-    def refuse_constant(value: str) -> object:
-        raise ValueError(value)
-
     try:
-        document: object = json.loads(text, parse_constant=refuse_constant)
+        document = _settings_json(text)
     except ValueError as exc:
         return fallback(f"{path} is not JSON: {exc}")
     except RecursionError:

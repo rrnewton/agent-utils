@@ -495,9 +495,13 @@ pane, or designation lock is taken inside it. A real Rust `delegate` first
 takes the chat-binding lock a rename holds, re-canonicalises its target and
 lanes under it, then takes the sorted lifecycle locks and this leaf, so a
 rename's aliases cannot reorder the lifecycle locks part way. It is dropped
-before any launch, brief delivery, or delegate send; the direct-report cap
-section below says what it serialises and what can still change the tree
-outside it.
+before any launch, brief delivery, or delegate send, and no path holds it
+under a queue delivery, binding, or pane lock. A drain's delivery yield and
+pane retake, a countermand's second pane, per-item claim tries, and layout
+migration's tries inside an agent directory therefore add no edge to or from
+it: a cap waiter waits only on a holder doing registry file reads and record
+saves, which itself waits for no lock. The direct-report cap section below
+says what it serialises and what can still change the tree outside it.
 
 Workers run in the directory given by `--cwd` (default: the current directory).
 They share its files and credentials. Separate Git worktrees are an operator
@@ -2024,7 +2028,11 @@ Only a JSON integer from 0 to 1000000 is usable, and 0 turns the cap off.
 A missing file, a missing key, or `null` is the default without comment.
 An unreadable, oversized (over 64 KiB), non-JSON, or non-object file, or an
 unusable value — a boolean, `8.0`, a string, a negative or too-large
-integer — warns and uses the default. The warning at 6 is fixed: it prints
+integer — warns and uses the default. Both editions judge the file itself
+the same way: nesting past 127 containers, a lone surrogate escape, or a
+number outside the finite `f64` range anywhere in it, an unknown key
+included, is unusable in either, so one registry never reads as two caps.
+The warning at 6 is fixed: it prints
 whatever enabled cap is set, a larger cap included. With the cap off, a
 plain `start`, `manage`, or `adopt` prints no cap warning at all;
 `delegate` and `start --takes-reports` still name an unreadable record or
@@ -3042,7 +3050,11 @@ idle carries its landing holders at that next level.
 Without a turn end, a notified finish suppresses the idle threshold until
 the agent is seen working or a new turn is proved; a transcript that
 names no end does not change that, and only the exact same end, or the same
-turn stamp for a finish, later proves a working pass was a flicker.
+turn stamp read from the current transcript or headless view for a finish,
+later proves a working pass was a flicker. Remembered transcript progress
+is never that stamp, so an empty or gone transcript suppresses no later
+finish, and a proved flicker is retained when the verdict stops being
+recognised.
 A finish still waiting
 for its digest and then read as idle keeps its verdict line. A
 model-provider error stays distinct and still notices. If an agent recovers

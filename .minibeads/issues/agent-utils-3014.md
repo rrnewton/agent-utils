@@ -7,8 +7,8 @@ labels:
 - agentctl
 - tick-hub
 created_at: 2026-12-13T01:08:26+00:00
-updated_at: 2026-12-13T02:41:04+00:00
-closed_at: 2026-12-13T02:41:04+00:00
+updated_at: 2026-12-13T03:30:49+00:00
+closed_at: 2026-12-13T03:30:49+00:00
 ---
 
 # Description
@@ -217,3 +217,17 @@ CLI interval test 239 passed, tick template 13 passed, and clippy
 `agentctl --lib --tests -D warnings`, `cargo fmt --check`, and strict
 mypy on the tick test clean. Broad validation was not run, so the landing
 gate remains unverified.
+
+[spacecraft-preview] Review of the assembled stack closed the stamp half of
+that claim with both reproduced probes as tests. A turn stamp is now read
+from the current transcript or headless view only: remembered transcript
+progress is never a stamp, so an end-less finish, work with an empty
+transcript, and a different finish with no current stamp notices the second
+finish, with or without the working pass. The same current stamp for the
+notified finish clears the seen-working mark, as the exact end already did,
+so that flicker is retained when the verdict stops being recognised and the
+idle threshold owes no second notice. Focused evidence, compiler wrappers
+unset: Rust `agent_watch` 240 and `direct_report` 25 passed, Python direct
+reports, tick delivery, and lock order 67 passed, and clippy, fmt, and
+strict mypy on the touched Python clean. Broad validation still was not run,
+so the landing gate remains unverified.

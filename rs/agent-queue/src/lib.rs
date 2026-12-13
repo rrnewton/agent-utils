@@ -134,8 +134,8 @@
 //! (only registry file reads and record saves), and it is dropped before any launch,
 //! brief, delegate send, or drain. A drain's delivery yield and pane retake, a
 //! countermand's second pane, and the nonblocking tries above therefore add no edge
-//! to or from it \u2014 layout migration tries only lock files inside an agent directory,
-//! and the cap lock is a fixed registry file \u2014 so a cap waiter waits only on a holder
+//! to or from it — layout migration tries only lock files inside an agent directory,
+//! and the cap lock is a fixed registry file — so a cap waiter waits only on a holder
 //! that itself waits for no lock. A queue
 //! lock this thread already holds is held, never re-taken: flock belongs to the open file
 //! description, so re-taking through a second `open()` blocks the thread on itself

@@ -18,7 +18,13 @@
 //! chat-binding lock a rename holds and re-canonicalises its target
 //! and lanes under it, so alias resolution cannot reorder the sorted
 //! lifecycle locks that follow; it drops every lock before the send,
-//! and a dry run takes none. The cap lock serialises cap participants
+//! and a dry run takes none. No path holds it under a queue delivery,
+//! binding, or pane lock, and nothing inside it waits for or tries
+//! another lock, so a drain's delivery yield and pane retake, a
+//! countermand's second pane, per-item claim tries, and layout
+//! migration's tries inside an agent directory add no edge to or from
+//! it (the queue crate's lock order carries the proof). The cap lock
+//! serialises cap participants
 //! only; stop, rename (outside that delegate window), designation
 //! changes, adopt, and restore can still move the tree, and adopt and
 //! restore may exceed the cap by design.

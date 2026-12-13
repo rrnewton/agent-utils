@@ -217,6 +217,75 @@ fn direct_report_settings_are_tolerant_and_integer_only() {
         warning.contains("must be an integer from 0 to 1000000 (0 turns the cap off), got \"8\""),
         "{warning}"
     );
+    // #3015 review probes, pinned in both editions: serde_json without
+    // `unbounded_depth` refuses the 128th nested container, a lone
+    // surrogate, and a number out of range anywhere in the file, so a
+    // valid cap beside one falls back to 8; the boundary is honoured.
+    // The Python edition refuses the same files itself.
+    let nested = |count: usize| {
+        format!(
+            "{{\"direct_report_cap\": 2, \"x\": {}1{}}}",
+            "[".repeat(count),
+            "]".repeat(count)
+        )
+    };
+    for (text, expected) in [
+        (nested(126), Some(2)), // the top object is the 127th container
+        (nested(127), Some(8)),
+        (nested(200), Some(8)),
+        (
+            "{\"direct_report_cap\": 2, \"x\": \"\\ud800\"}".to_owned(),
+            Some(8),
+        ),
+        (
+            "{\"direct_report_cap\": 2, \"\\udc00\": 1}".to_owned(),
+            Some(8),
+        ),
+        (
+            "{\"direct_report_cap\": 2, \"x\": \"\\ud83d\\ude00\"}".to_owned(),
+            Some(2),
+        ),
+        (
+            "{\"direct_report_cap\": 2, \"x\": 1e999}".to_owned(),
+            Some(8),
+        ),
+        (
+            format!("{{\"direct_report_cap\": 2, \"x\": {}}}", "9".repeat(400)),
+            Some(8),
+        ),
+        ("{\"direct_report_cap\": -0}".to_owned(), Some(8)),
+        // A discarded duplicate is read before it is lost, in both.
+        (
+            format!(
+                "{{\"x\": {}1{}, \"x\": 1, \"direct_report_cap\": 2}}",
+                "[".repeat(127),
+                "]".repeat(127)
+            ),
+            Some(8),
+        ),
+        (
+            "{\"x\": \"\\ud800\", \"x\": 1, \"direct_report_cap\": 2}".to_owned(),
+            Some(8),
+        ),
+        (
+            format!(
+                "{{\"direct_report_cap\": 2, \"x\": \"{}\"}}",
+                "[".repeat(200)
+            ),
+            Some(2),
+        ),
+    ] {
+        fs::write(registry.join("settings.json"), &text).unwrap();
+        let (cap, warning) = crate::profiles::direct_report_cap(&registry);
+        assert_eq!(cap, expected, "{text}");
+        assert_eq!(warning.is_none(), expected == Some(2), "{text}");
+        if let Some(warning) = warning {
+            assert!(
+                warning.ends_with("; using the default direct-report cap of 8"),
+                "{text}: {warning}"
+            );
+        }
+    }
     fs::write(registry.join("settings.json"), "x".repeat(64 * 1024 + 1)).unwrap();
     assert!(crate::profiles::direct_report_cap(&registry)
         .1
