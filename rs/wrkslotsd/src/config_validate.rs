@@ -1399,6 +1399,55 @@ fn reservation_records_detail(control: &Path) -> Option<String> {
     }
 }
 
+/// Why reservation sidecars under `control` refuse a Rust writer
+/// (#2814 S2). Python is the only sidecar writer and reader of
+/// record, so any sidecar -- or a sidecars path that is not a
+/// readable directory -- counts, with or without the key; only a
+/// missing or empty directory (a writer's torn `.tmp-` temp aside)
+/// is absence.
+fn reservation_sidecars_detail(control: &Path) -> Option<String> {
+    let path = control.join("reservations").join("sidecars");
+    match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => return Some(format!("{} cannot be read ({error})", path.display())),
+        Ok(metadata) if !metadata.is_dir() => {
+            return Some(format!(
+                "reservation-sidecar-malformed: {} is not a directory",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let entries = match std::fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) => return Some(format!("{} cannot be read ({error})", path.display())),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with(".tmp-") {
+                    names.push(name);
+                }
+            }
+            Err(error) => {
+                return Some(format!("{} cannot be read ({error})", path.display()));
+            }
+        }
+    }
+    if names.is_empty() {
+        None
+    } else {
+        names.sort_unstable();
+        Some(format!(
+            "{} holds reservation sidecar(s) {}",
+            path.display(),
+            names.join(", ")
+        ))
+    }
+}
+
 /// The S1 Rust writer gate (#2814): a mutating, run, shell, image,
 /// or removal verb refuses a project whose reservation image
 /// applies on this host, or which carries reservation bind records
@@ -1411,7 +1460,7 @@ fn reservation_writer_refusal(configured: bool, control: &Path) -> Option<String
     let detail = if configured {
         "reservation_image is configured on this host".to_owned()
     } else {
-        reservation_records_detail(control)?
+        reservation_records_detail(control).or_else(|| reservation_sidecars_detail(control))?
     };
     Some(format!(
         "reservation-image-rust-refused: {verb} stays with the Python edition while {detail}; \

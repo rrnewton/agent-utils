@@ -1890,6 +1890,7 @@ const PY_ONLY: &[&str] = &[
     "migrate",
     "recover-tail-event",
     "relocate-repository",
+    "reservation-image",
     "remove-agent-batch",
     "remove-validate-batch",
     "retire-pending",
@@ -1922,6 +1923,7 @@ fn py_compat_triggered(rest: &[String], leading_globals: bool, routed: bool) -> 
         | "sandbox"
         | "limits"
         | "worktrees-image"
+        | "reservation-image"
         | "release-frozen-incomplete" => true,
         "status" => !py_flag_present(rest, "--index"),
         "create"

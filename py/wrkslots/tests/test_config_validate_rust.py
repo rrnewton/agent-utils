@@ -761,6 +761,33 @@ def test_rust_writers_refuse_reservation_records_without_key(
     assert _rust(root).returncode == 0
 
 
+def test_rust_writers_refuse_reservation_sidecars_without_key(tmp_path: Path) -> None:
+    # S2: sidecars are Python-only state, so one on disk gates Rust
+    # writers even with no key and no bind records; readers keep working.
+    root = _root(tmp_path)
+    sidecars = root / "worktrees" / "reservations" / "sidecars"
+    sidecars.mkdir(parents=True)
+    (sidecars / ".tmp-torn").write_text("{}", encoding="utf-8")
+    assert "reservation-image-rust-refused" not in _rust_verb(
+        root, "ensure-states", "--root", "{root}"
+    ).stderr
+    (sidecars / ("a" * 32 + ".json")).write_text("{}", encoding="utf-8")
+    for argv in _RUST_WRITER_VERBS:
+        result = _rust_verb(root, *argv)
+        assert result.returncode != 0, argv
+        assert "reservation-image-rust-refused" in result.stderr, (argv, result.stderr)
+        assert "sidecar" in result.stderr
+    assert _rust(root).returncode == 0
+
+
+def test_rust_refuses_reservation_image_command(tmp_path: Path) -> None:
+    root = _root(tmp_path, _RESERVATION)
+    for action in ("create", "status"):
+        result = _rust_verb(root, "reservation-image", action)
+        assert result.returncode != 0
+        assert "stays with the Python edition" in result.stderr, result.stderr
+
+
 def test_validate_config_worktrees_image_machines_listed(tmp_path: Path) -> None:
     root = _root(
         tmp_path,

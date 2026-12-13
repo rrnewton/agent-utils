@@ -91,3 +91,13 @@ replaces --nooverlap so cleanup owns only its own device, and removal failure su
 non-regular or misshapen bind records refuse in both editions, targets are contained to slot
 roots and checked by target; coordinator box working directories inside a recorded slot take
 the launch check.
+
+S2 substrate replay (2026-12-13, [muse]): the unlanded S2 dirty delta was replayed alone onto
+current main (the old S1 commits were not carried), keeping the landed stacked-mount logic.
+It ships attestation (st_blocks plus FIEMAP plus NOCOW), image create/status, sidecars, sysfs
+admission arithmetic and the Rust sidecar fence, with the audit's four fixes: O_NONBLOCK for a
+FIFO image, sidecar or admission lock (regularity checked), one proven mount entry for writers
+and a named stack in status, timezone.utc for the 3.10 target, and st_blocks actually run.
+Explicitly substrate, proof pending, key still undeployable: no sudo/root throwaway proof was
+run, admission has no lane caller yet, and grow, qgroup-limit application, two-edition sidecar
+parity and writers-outside reporting remain later work.

@@ -27,7 +27,9 @@ slots can never be created silently on the host underneath the mount.
 
 from __future__ import annotations
 
+import array
 import contextlib
+import struct
 import threading
 import dataclasses
 import fcntl
@@ -959,6 +961,215 @@ def _enable_simple_quotas(mount_dir: Path, image_file: Path) -> None:
         )
 
 
+# --- reservation extent attestation (#2814 S2) ---------------------------
+#
+# M0 settled the shape: st_blocks alone passes a reflinked backing
+# (full coverage, SHARED on every extent) and FIEMAP alone cannot see
+# NOCOW, so both run. Coverage must be [0, N) with no gap or overlap;
+# UNWRITTEN is the normal fallocated state, and every other flag bit
+# -- SHARED, INLINE, DELALLOC, UNKNOWN, ENCODED, a bit this code
+# predates -- refuses rather than being read as allocated.
+
+_FIEMAP_FLAG_NAMES = {
+    0x0001: "LAST",
+    0x0002: "UNKNOWN",
+    0x0004: "DELALLOC",
+    0x0008: "ENCODED",
+    0x0080: "DATA_ENCRYPTED",
+    0x0100: "NOT_ALIGNED",
+    0x0200: "DATA_INLINE",
+    0x0400: "DATA_TAIL",
+    0x0800: "UNWRITTEN",
+    0x1000: "MERGED",
+    0x2000: "SHARED",
+}
+_FIEMAP_ALLOWED = 0x0001 | 0x0800
+_FS_IOC_FIEMAP = 0xC020660B
+_FS_IOC_GETFLAGS = 0x80086601
+_FS_NOCOW_FL = 0x00800000
+
+
+@dataclasses.dataclass(frozen=True)
+class FileExtent:
+    """One FIEMAP extent: logical offset, length and raw flags."""
+
+    logical: int
+    length: int
+    flags: int
+
+
+@dataclasses.dataclass(frozen=True)
+class ReservationAttestation:
+    """Extent attestation of one reservation image file."""
+
+    size_bytes: int
+    covered_bytes: int
+    allocated_bytes: int
+    extents: int
+    nocow: bool
+    problems: tuple[str, ...]
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+
+def extent_problems(
+    extents: Sequence[FileExtent], size_bytes: int
+) -> tuple[int, tuple[str, ...]]:
+    """Covered bytes and why ``extents`` do not fully allocate [0, N).
+
+    Pure, so the sparse, hole-punched, reflinked and inline shapes
+    M0 measured are gate tests without a kernel. An extent may run
+    past the end of file (fallocate rounds to blocks); only its
+    part inside [0, N) covers anything.
+    """
+
+    problems: list[str] = []
+    covered = 0
+    cursor = 0
+    for extent in sorted(extents, key=lambda item: (item.logical, item.length)):
+        bad = extent.flags & ~_FIEMAP_ALLOWED
+        if bad:
+            named = [
+                name for bit, name in _FIEMAP_FLAG_NAMES.items() if bad & bit
+            ]
+            unnamed = bad & ~sum(_FIEMAP_FLAG_NAMES)
+            if unnamed:
+                named.append(f"flags 0x{unnamed:x}")
+            problems.append(
+                f"extent at {extent.logical} carries {', '.join(named)}"
+            )
+        if extent.length <= 0:
+            problems.append(f"extent at {extent.logical} has no length")
+            continue
+        if extent.logical < 0 or extent.logical >= size_bytes:
+            problems.append(f"extent at {extent.logical} lies outside [0, {size_bytes})")
+            continue
+        if extent.logical > cursor:
+            problems.append(f"gap [{cursor}, {extent.logical}) is not allocated")
+        elif extent.logical < cursor:
+            problems.append(f"extent at {extent.logical} overlaps coverage to {cursor}")
+        end = min(extent.logical + extent.length, size_bytes)
+        if end > cursor:
+            covered += end - max(cursor, extent.logical)
+            cursor = end
+    if cursor < size_bytes:
+        problems.append(f"gap [{cursor}, {size_bytes}) is not allocated")
+    return covered, tuple(problems)
+
+
+def _fiemap_extents(descriptor: int) -> list[FileExtent]:
+    """Every FIEMAP extent of an open file, following LAST."""
+
+    extents: list[FileExtent] = []
+    start = 0
+    while True:
+        count = 512
+        buffer = bytearray(
+            struct.pack("=QQIIII", start, 0xFFFFFFFFFFFFFFFF, 0, 0, count, 0)
+            + bytes(56 * count)
+        )
+        fcntl.ioctl(descriptor, _FS_IOC_FIEMAP, buffer, True)
+        mapped = int(struct.unpack_from("=QQIIII", buffer, 0)[3])
+        if mapped == 0:
+            return extents
+        last = False
+        for index in range(mapped):
+            logical, _physical, length, _r1, _r2, flags = struct.unpack_from(
+                "=QQQQQI", buffer, 32 + 56 * index
+            )
+            extents.append(FileExtent(int(logical), int(length), int(flags)))
+            start = int(logical) + int(length)
+            last = bool(int(flags) & 0x0001)
+        if last:
+            return extents
+        if start <= extents[-mapped].logical:
+            raise OSError("FIEMAP made no progress")
+
+
+def _inode_flags(descriptor: int) -> int:
+    flags = array.array("i", [0])
+    fcntl.ioctl(descriptor, _FS_IOC_GETFLAGS, flags, True)
+    return int(flags[0])
+
+
+def attest_reservation_image(
+    image_file: Path, size_bytes: int
+) -> ReservationAttestation:
+    """Attest full host allocation; the caller names the refusal.
+
+    A symlink or non-regular file, a size other than the configured
+    budget, allocated blocks (``st_blocks``) below the budget, an
+    unreadable FIEMAP or flag word, a gap, a shared or otherwise
+    unproven extent, and a missing NOCOW flag are all problems,
+    never zeros. Read-only and unprivileged.
+    """
+
+    try:
+        # O_NONBLOCK so a FIFO reaches the regular-file check below
+        # instead of hanging the open (the landed S1 hazard).
+        descriptor = os.open(
+            image_file,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+        )
+    except OSError as exc:
+        return ReservationAttestation(
+            size_bytes, 0, 0, 0, False, (f"cannot open {image_file}: {exc}",)
+        )
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            return ReservationAttestation(
+                size_bytes, 0, 0, 0, False,
+                (f"{image_file} is not a regular file",),
+            )
+        problems: list[str] = []
+        if info.st_size != size_bytes:
+            problems.append(
+                f"file size {info.st_size} is not the configured {size_bytes}"
+            )
+        allocated = info.st_blocks * 512
+        if allocated < size_bytes:
+            problems.append(
+                f"allocated blocks cover {allocated} bytes (st_blocks), "
+                f"below the configured {size_bytes}"
+            )
+        try:
+            extents = _fiemap_extents(descriptor)
+            covered, extent_issues = extent_problems(extents, size_bytes)
+            problems.extend(extent_issues)
+        except OSError as exc:
+            extents, covered = [], 0
+            problems.append(f"FIEMAP is unreadable: {exc}")
+        try:
+            nocow = bool(_inode_flags(descriptor) & _FS_NOCOW_FL)
+        except OSError as exc:
+            nocow = False
+            problems.append(f"inode flags are unreadable: {exc}")
+        if not nocow:
+            problems.append("NOCOW is not set (chattr +C before allocation)")
+        return ReservationAttestation(
+            size_bytes, covered, allocated, len(extents), nocow, tuple(problems)
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _underallocated(image_file: Path, size_bytes: int) -> str | None:
+    attestation = attest_reservation_image(image_file, size_bytes)
+    if attestation.ok:
+        return None
+    return (
+        "reservation-image-underallocated: "
+        f"{image_file} covers {attestation.covered_bytes} of {size_bytes} "
+        f"bytes in {attestation.extents} extents (nocow={attestation.nocow}): "
+        + "; ".join(attestation.problems)
+        + "; refusing admissions and launches until the image is the "
+        "fully allocated file wrkslots created"
+    )
+
+
 def _read_only(entry: slotimage.MountEntry) -> bool:
     return "ro" in entry.options.split(",") or "ro" in entry.super_options.split(",")
 
@@ -969,6 +1180,7 @@ def _reservation_mount_refusal(
     image_file: Path,
     *,
     check_quota: bool = True,
+    size_bytes: int | None = None,
 ) -> str | None:
     """Why the standing reservation mount must refuse, or None.
 
@@ -1048,6 +1260,10 @@ def _reservation_mount_refusal(
             f"{image_file} has loop attachments {', '.join(attached) or 'none'}, "
             f"not only {top.source}; refusing"
         )
+    if size_bytes is not None:
+        under = _underallocated(image_file, size_bytes)
+        if under is not None:
+            return under
     if check_quota:
         mode = quota_mode_at(mount_dir, image_file)
         if mode != "simple":
@@ -1083,8 +1299,10 @@ def ensure_reservation_image_mounted(
     """Mount the reservation image if needed, discard disabled throughout.
 
     Mirrors :func:`ensure_image_mounted`'s locking discipline under
-    the reservation records lock. The image must already exist (S2
-    creates it); a missing file refuses by name. After a fresh
+    the reservation records lock. The image must already exist
+    (`reservation-image create`); a missing file refuses, and extent
+    attestation runs before any mount judgement, so a hole punched
+    by another hand is caught at the next ensure. After a fresh
     mount the quota mode must read ``simple`` or the mount is torn
     down and refused: the reservation image never runs full
     qgroups.
@@ -1095,8 +1313,11 @@ def ensure_reservation_image_mounted(
     if not image_file.is_file():
         raise WorktreesImageError(
             f"reservation image file does not exist: {image_file}; "
-            "create it before enabling reservation_image"
+            "create it with 'wrkslots reservation-image create'"
         )
+    under = _underallocated(image_file, settings.size_bytes)
+    if under is not None:
+        raise WorktreesImageError(under)
     entries = host_mount_table()
     if mount_dir.is_dir() and classify_mount(
         mount_dir,
@@ -1145,6 +1366,110 @@ def ensure_reservation_image_mounted(
                 if failure is not None:
                     raise WorktreesImageError(failure) from exc
             raise
+
+
+def proven_reservation_mount(
+    root: Path,
+    control: Path,
+    settings: ReservationImageSettings,
+    *,
+    entries: Sequence[slotimage.MountEntry] | None = None,
+) -> slotimage.MountEntry | str:
+    """The one proven standing mount entry, or why admissions pause.
+
+    The whole launch proof minus the slot: mounted btrfs root,
+    kernel-verified loop, one attachment, discard disabled, full
+    extents, simple quotas. Privileged reads included -- this is
+    the writer's check, never status's. The entry comes from the
+    same single table read the proof judged (a stack refuses
+    there), so a caller never re-reads the table and guesses which
+    layer is on top.
+    """
+
+    mount_dir = reservation_image_mount_dir(control)
+    table = list(entries) if entries is not None else host_mount_table()
+    standing = [entry for entry in table if entry.mount_point == mount_dir]
+    if not standing:
+        return (
+            f"reservation-image-identity-mismatch: image is not mounted "
+            f"at {mount_dir}; refusing"
+        )
+    refusal = _reservation_mount_refusal(
+        mount_dir, table, settings.image_file(root), size_bytes=settings.size_bytes
+    )
+    if refusal is not None:
+        return refusal
+    return standing[0]  # the refusal above left exactly one
+
+
+def create_reservation_image(
+    root: Path, control: Path, settings: ReservationImageSettings
+) -> Path:
+    """Create, format and mount the budget image (#2814 S2).
+
+    Order is the M0 order and every step is proven, not assumed: a
+    zero-byte 0600 file, ``chattr +C`` with NOCOW read back from the
+    inode (on a host where +C silently does nothing this refuses),
+    ``fallocate`` over the whole [0, N), extent attestation,
+    ``mkfs.btrfs -K`` (no discard), attestation again, then the S1
+    ensure -- explicit loop, queue discard 0 read back,
+    ``nodiscard``, simple quotas only. Anything at the path refuses;
+    a failure before the formatted image is proven removes only the
+    file this call created. A mount failure after that keeps the
+    valid image, which any establishing load retries.
+    """
+
+    image_file = settings.image_file(root)
+    if os.path.lexists(image_file):
+        raise WorktreesImageError(
+            f"reservation image already exists: {image_file}; refusing to "
+            "overwrite anything"
+        )
+    image_file.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(
+        image_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_CLOEXEC, 0o600
+    )
+    try:
+        try:
+            _run(["chattr", "+C", str(image_file)])
+            if not _inode_flags(descriptor) & _FS_NOCOW_FL:
+                raise WorktreesImageError(
+                    "reservation-image-underallocated: chattr +C left NOCOW "
+                    f"unset on {image_file}; the host file system cannot "
+                    "hold a reservation image"
+                )
+            os.posix_fallocate(descriptor, 0, settings.size_bytes)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        under = _underallocated(image_file, settings.size_bytes)
+        if under is not None:
+            raise WorktreesImageError(under)
+        _run(
+            [
+                "mkfs.btrfs", "-K", "-f", "-m", "single", "-d", "single",
+                "-L", "wrkslots-reservations", str(image_file),
+            ],
+            sudo=True,
+        )
+        under = _underallocated(image_file, settings.size_bytes)
+        if under is not None:
+            raise WorktreesImageError(under)
+    except BaseException as exc:
+        try:
+            image_file.unlink()
+        except OSError as cleanup:
+            raise WorktreesImageError(
+                f"{exc}; removing the unproven image {image_file} also "
+                f"failed: {cleanup}"
+            ) from exc
+        if isinstance(exc, WorktreesImageError) or not isinstance(exc, Exception):
+            raise
+        raise WorktreesImageError(
+            f"creating the reservation image {image_file} failed: {exc}"
+        ) from exc
+    ensure_reservation_image_mounted(root, control, settings)
+    return image_file
 
 
 def reservation_slot_identity(
@@ -1196,7 +1521,9 @@ def reservation_slot_identity(
     if not image_entries:
         return f"reservation image is not mounted at {mount_dir}"
     # Also refuses a stack at the image point, so one entry remains.
-    refusal = _reservation_mount_refusal(mount_dir, table, settings.image_file(root))
+    refusal = _reservation_mount_refusal(
+        mount_dir, table, settings.image_file(root), size_bytes=settings.size_bytes
+    )
     if refusal is not None:
         return refusal
     image_entry = image_entries[0]

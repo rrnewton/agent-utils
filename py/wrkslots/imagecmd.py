@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from wrkslots import privexec, sandbox, slotimage, worktreesimage
+from wrkslots import privexec, reservations, sandbox, slotimage, worktreesimage
 
 if TYPE_CHECKING:
     from wrkslots import cli
@@ -373,6 +373,54 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
     )
     wt_migrate_layout.set_defaults(handler=_cmd_wt_migrate_layout)
     wt_image.set_defaults(handler=_cmd_wt_image_help, wt_image_parser=wt_image)
+
+    res_image = subparsers.add_parser(
+        "reservation-image",
+        help="manage the fully allocated reservation image (opt-in reservation_image)",
+        description=(
+            "Manage the project reservation image (#2814): one btrfs image whose device "
+            "size is the project budget, fully allocated on the host before formatting, "
+            "simple quotas, nodiscard with discard disabled at the loop queue. Configured "
+            "by the reservation_image section; absent means no reservation slots. Python "
+            "is the only writer; the Rust edition refuses this command by name. No lane "
+            "can be created in it yet: create and status are the substrate."
+        ),
+        formatter_class=formatter,
+    )
+    res_actions = res_image.add_subparsers(dest="reservation_image_command", metavar="ACTION")
+    res_create = res_actions.add_parser(
+        "create",
+        help="allocate, format and mount the configured reservation image",
+        description=(
+            "Create the configured reservation image: a zero-byte owner-only file, "
+            "chattr +C with NOCOW read back, fallocate over the whole size_bytes, extent "
+            "attestation (FIEMAP coverage and flags plus NOCOW), mkfs.btrfs -K, attestation "
+            "again, then explicit loop attach with the discard queue disabled, nodiscard "
+            "mount and simple quotas. Refuses anything already at the path, and refuses "
+            "when allocating size_bytes would leave the host below its configured "
+            "provisioning floor. This spends real host disk at once; run it deliberately, "
+            "never from a lane."
+        ),
+        epilog="examples:\n  wrkslots reservation-image create",
+        formatter_class=formatter,
+    )
+    res_create.set_defaults(handler=_cmd_reservation_image_create)
+    res_status = res_actions.add_parser(
+        "status",
+        help="show extents, sidecars, qgroups and admission arithmetic (read-only)",
+        description=(
+            "Report the reservation image without root and without mounting or locking "
+            "anything: extent attestation, reservation sidecars, sysfs qgroups and block "
+            "groups, top-level subvolumes, and the admission sum with every pause named. "
+            "Kernel loop identity is a privileged read, so status reports "
+            "identity_verified false; admissions and launches re-prove it."
+        ),
+        epilog="examples:\n  wrkslots reservation-image status\n  wrkslots reservation-image status --format json",
+        formatter_class=formatter,
+    )
+    res_status.add_argument("--format", choices=("human", "json"), default="human", help="human prints the summary and problems; json prints the whole report (default: human)")
+    res_status.set_defaults(handler=_cmd_reservation_image_status)
+    res_image.set_defaults(handler=_cmd_reservation_image_help, reservation_image_parser=res_image)
 
     migrate = subparsers.add_parser(
         "migrate",
@@ -769,7 +817,7 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         help="program to run boxed instead of the interactive shell, after a literal -- (default: SHELL -i)",
     )
     shell_command.set_defaults(handler=_cmd_shell_command)
-    for name in ("image", "worktrees-image", "migrate", "run", "box", "sandbox", "limits", "shell-command"):
+    for name in ("image", "worktrees-image", "reservation-image", "migrate", "run", "box", "sandbox", "limits", "shell-command"):
         _fill_help(subparsers.choices[name])
 
 
@@ -904,6 +952,106 @@ def _wt_settings(
             "(path, size_bytes, fs: btrfs, mount: kernel) to enable it"
         )
     return config, config.worktrees_image
+
+
+def _cmd_reservation_image_help(args: argparse.Namespace) -> int:
+    parser = args.reservation_image_parser
+    assert isinstance(parser, argparse.ArgumentParser)
+    parser.print_help()
+    return 0
+
+
+def _reservation_settings(
+    args: argparse.Namespace,
+) -> "tuple[cli.Config, worktreesimage.ReservationImageSettings]":
+    # Bind-free: create must run before the image exists, and status
+    # must never mount. Create establishes explicitly afterwards.
+    config = _config(args, mount_images=False, establish_binds=False)
+    if config.reservation_image is None:
+        if config.reservation_image_skipped is not None:
+            raise _refuse(
+                "reservation_image does not apply on this host: "
+                f"{config.reservation_image_skipped}"
+            )
+        raise _refuse(
+            "no reservation_image configured; add a reservation_image section "
+            "(path, size_bytes, default_lane_bytes, metadata_reserve_bytes) "
+            "to enable it, after deploying a wrkslots that knows the key"
+        )
+    return config, config.reservation_image
+
+
+def _cmd_reservation_image_create(args: argparse.Namespace) -> int:
+    config, settings = _reservation_settings(args)
+    image_file = settings.image_file(config.root)
+    floor = config.disk_provisioning_floor_bytes
+    if floor is not None and not os.path.lexists(image_file):
+        parent = image_file.parent
+        while not parent.exists() and parent.parent != parent:
+            parent = parent.parent
+        free = shutil.disk_usage(parent).free
+        if free - settings.size_bytes < floor:
+            raise _refuse(
+                "reservation-image-host-floor: allocating "
+                f"{settings.size_bytes} bytes with {free} free would leave "
+                f"{free - settings.size_bytes}, below the provisioning floor "
+                f"{floor}; remedy: free host disk or lower size_bytes by an "
+                "owner decision"
+            )
+    try:
+        worktreesimage.create_reservation_image(config.root, config.control, settings)
+    except worktreesimage.WorktreesImageError as exc:
+        raise _refuse(str(exc)) from exc
+    print(
+        f"created and mounted {image_file} ({settings.size_bytes} bytes, "
+        "fully allocated btrfs, simple quotas, discard disabled)"
+    )
+    return 0
+
+
+def _cmd_reservation_image_status(args: argparse.Namespace) -> int:
+    config, settings = _reservation_settings(args)
+    report = reservations.status_report(config.root, config.control, settings)
+    if args.format == "json":
+        print(json.dumps(report, indent=2))
+        return 0
+    print(f"image: {report['image_file']} (exists={report['image_exists']})")
+    print(
+        f"mount point: {report['mount_point']} state={report['state']} "
+        f"size={report['size_bytes']} reserve={report['metadata_reserve_bytes']} "
+        f"default_lane={report['default_lane_bytes']} "
+        f"identity_verified={report['identity_verified']}"
+    )
+    attestation = report.get("attestation")
+    if isinstance(attestation, dict):
+        print(
+            f"extents: covered={attestation['covered_bytes']} "
+            f"extents={attestation['extents']} nocow={attestation['nocow']}"
+        )
+    sidecars = report["sidecars"]
+    assert isinstance(sidecars, list)
+    for sidecar in sidecars:
+        assert isinstance(sidecar, dict)
+        print(
+            f"reservation {sidecar['name']} {sidecar['state']} "
+            f"bytes={sidecar['bytes']} subvolume={sidecar['subvolume_id']}"
+        )
+    admission = report.get("admission")
+    if isinstance(admission, dict):
+        print(
+            f"admission: committed={admission['committed_bytes']} "
+            f"largest_admissible={admission['largest_admissible_bytes']} "
+            f"encumbrances={admission['encumbrances']}"
+        )
+        notes = admission["notes"]
+        assert isinstance(notes, list)
+        for note in notes:
+            print(f"note: {note}")
+    problems = report["problems"]
+    assert isinstance(problems, list)
+    for problem in problems:
+        print(f"problem: {problem}")
+    return 0
 
 
 def _cmd_wt_image_create(args: argparse.Namespace) -> int:
@@ -1837,10 +1985,15 @@ def _cmd_image_help(args: argparse.Namespace) -> int:
     return 0
 
 
-def _config(args: argparse.Namespace, *, mount_images: bool = True) -> "cli.Config":
+def _config(
+    args: argparse.Namespace, *, mount_images: bool = True, establish_binds: bool = True
+) -> "cli.Config":
     from wrkslots import cli
 
-    return cli._load_config(args.project_root, args.machine, mount_images=mount_images)
+    return cli._load_config(
+        args.project_root, args.machine,
+        mount_images=mount_images, establish_binds=establish_binds,
+    )
 
 
 def _refuse(message: str) -> "cli.Refusal":

@@ -85,6 +85,19 @@ def simple_quota(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def attested(monkeypatch: pytest.MonkeyPatch) -> None:
+    # S2 extent attestation has its own suite; plumbing fixtures are
+    # dummy files, so prove them by fiat here.
+    monkeypatch.setattr(
+        worktreesimage,
+        "attest_reservation_image",
+        lambda _path, size: worktreesimage.ReservationAttestation(
+            size, size, size, 1, True, ()
+        ),
+    )
+
+
+@pytest.fixture(autouse=True)
 def empty_mount_table(monkeypatch: pytest.MonkeyPatch) -> None:
     # attach_loop consults the mount table for mounted-elsewhere
     # attachments; the host's real table must never leak into tests.

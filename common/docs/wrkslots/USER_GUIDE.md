@@ -4334,13 +4334,26 @@ Conversion is not journaled: convert only idle slots, and if a conversion is int
 the slot, its image directory, and the kept copy before retrying. Converting to `worktree` discards the sandbox state
 image (the slot's private HOME layer).
 
-## The reservation image: a second, budget-sized image (S1 plumbing only)
+## The reservation image: a second, budget-sized image (substrate only, proof pending)
 
 The opt-in `reservation_image` section (#2814 wrkslots-image-reservations) names a second project
-image beside the worktrees image. **Do not deploy this key anywhere yet.** S1 ships only the
-plumbing below: there is no image creation, extent attestation, admission, slot lifecycle, or quota
-enforcement (S2 and later), so a configured image is mounted and its recorded binds are checked,
-but nothing proves the file is fully allocated and no slot can be created in it.
+image beside the worktrees image. **Do not deploy this key anywhere yet.** S1 shipped the plumbing
+below and S2 the substrate: `wrkslots reservation-image create` (a zero-byte owner-only file,
+`chattr +C` with NOCOW read back, `fallocate` over the whole `size_bytes`, attestation,
+`mkfs.btrfs -K`, attestation again, then the explicit-loop ensure; it refuses anything already at
+the path and an allocation that would leave the host below its provisioning floor), extent
+attestation on every ensure, admission and launch (allocated blocks covering the budget plus
+FIEMAP coverage of `[0, N)` with only LAST/UNWRITTEN flags allowed, plus NOCOW — a gap, a shared
+or inline extent, or a FIFO or symlink at the path refuses by name), versioned reservation
+sidecars under `<control>/reservations/` with one admission lock and fail-closed sysfs arithmetic
+(sidecars at `max(face, referenced, limit)`, the top-level tree the one uncapped qgroup, unnamed
+qgroups counted, stale-zero named at zero, anything nested, uncapped or unreadable pausing by
+name; admission refuses, never queues), and `wrkslots reservation-image status`, read-only and
+unprivileged, degraded by name (a stacked mount included) with `identity_verified: false`.
+What does not exist yet: the explicit-root throwaway proof (real FIEMAP shapes on a dirty mounted
+image, FITRIM, unmount/ensure, delete-lag and reserve sizing), any lane or slot lifecycle calling
+admission, qgroup-limit application, image grow, and writers-outside reporting. Until the proof
+and the lifecycle land, no slot can be created in the image and the key stays undeployable.
 
 The section is exactly `{path, size_bytes, default_lane_bytes, metadata_reserve_bytes, machines?}`.
 Lane and reserve bytes are required integers with no wrkslots defaults, so an uncapped lane is not
@@ -4383,8 +4396,8 @@ inside a recorded slot is refused on the same check. A box landing elsewhere sti
 project writable, as coordinator boxes do: not writing into an unproven slot from there remains
 the coordinator's responsibility. The other edition validates and renders the section
 identically and keeps its readers, but every mutating, shell, image, and removal verb refuses
-by name while the image applies on this host or reservation records exist; this edition is the
-only writer.
+by name while the image applies on this host or reservation records exist, and any reservation sidecar (or a non-directory sidecars path) gates its writers even
+without the key; this edition is the only writer.
 
 ## One image for every slot: the worktrees image
 
