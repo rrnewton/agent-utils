@@ -5,6 +5,21 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.9] - 2026-12-13
+
+### Fixed
+
+- `services transients --check` never calls unreadable cgroup evidence
+  ended (#3023 services-transients-fail-closed): a unit that was live in
+  the record is LOST, with the reason named and exit 1, when its cgroup
+  directory is still there but `cgroup.events` is missing, unreadable,
+  malformed or not a regular file, when the recorded cgroup is gone
+  while systemd still reports the unit alive, when the record names no
+  cgroup, or when CPU accounting did not read at save time. A cgroup
+  gone while the unit is absent, inactive or failed stays ended, a unit
+  that was not live is not lost, the record is one bounded regular file
+  with typed fields, and a control group cannot escape the cgroup root.
+
 ## [0.3.8] - 2026-12-13
 
 ### Fixed

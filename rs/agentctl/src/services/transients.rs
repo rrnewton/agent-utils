@@ -9,10 +9,15 @@
 //! depends on: systemd's state for the unit name, and the kernel's cgroup with its accounting
 //! files. A unit whose cgroup still has processes but whose name systemd no longer reports as
 //! active, or whose cgroup changed or stopped accounting, is LOST: exactly the failure above.
+//! Evidence that cannot be read is LOST too, never ended (#3023): exit 0 says no live unit was
+//! lost, and a cgroup that is still there but unreadable, gone under a name systemd still calls
+//! alive, never recorded, or without accounting that read both times has not shown that. A
+//! cgroup that is gone while systemd lists the unit absent, inactive or failed stays ended,
+//! because that is what a finished transient normally looks like.
 
-use std::collections::BTreeMap;
-use std::fs::OpenOptions;
-use std::io::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -23,6 +28,10 @@ use super::host::Host;
 
 /// The record's schema.
 pub const SCHEMA: &str = "agentctl-services-transients/v1";
+
+/// The most a record may hold. A typical pretty-printed row is about 380 bytes, so this is
+/// roughly 88,000 transient units: far past a host's list, far short of an unbounded read.
+const MAX_RECORD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The `systemctl show` properties the record needs.
 pub const PROPERTIES: &str = "Id,Transient,LoadState,ActiveState,SubState,ControlGroup,MainPID";
@@ -69,22 +78,73 @@ impl Transient {
     }
 
     fn from_json(value: &Value) -> Result<Self, String> {
+        // A field that is present and not null must have the type the tool writes, refused
+        // with the unit and field named. Missing and null stay `None` (0 for `main_pid`): a
+        // live unit with no recorded accounting is then lost by the verdict, which says more
+        // than a parse error would. Unknown fields keep today's reading.
+        let unit = value["unit"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "a saved unit has no unit".to_owned())?;
+        if unit.is_empty() {
+            return Err("a saved unit has an empty unit name".to_owned());
+        }
         let text = |name: &str| {
             value[name]
                 .as_str()
                 .map(str::to_owned)
-                .ok_or_else(|| format!("a saved unit has no {name}"))
+                .ok_or_else(|| format!("{unit}: a saved unit has no {name}"))
         };
+        let active_state = text("active_state")?;
+        let sub_state = text("sub_state")?;
+        let control_group = text("control_group")?;
+        if !control_group_is_valid(&control_group) {
+            return Err(format!(
+                "{unit}: control_group is not a cgroup path systemd could write"
+            ));
+        }
+        let present = |name: &str| value.get(name).filter(|field| !field.is_null());
+        let count = |name: &str| -> Result<Option<u64>, String> {
+            match present(name) {
+                None => Ok(None),
+                Some(field) => field
+                    .as_u64()
+                    .map(Some)
+                    .ok_or_else(|| format!("{unit}: {name} is not an unsigned count")),
+            }
+        };
+        let populated = match present("populated") {
+            None => None,
+            Some(field) => Some(
+                field
+                    .as_bool()
+                    .ok_or_else(|| format!("{unit}: populated is not a boolean"))?,
+            ),
+        };
+        let main_pid = match count("main_pid")? {
+            None => 0,
+            Some(pid) => u32::try_from(pid)
+                .map_err(|_| format!("{unit}: main_pid {pid} does not fit in a process id"))?,
+        };
+        let processes =
+            match count("processes")? {
+                None => None,
+                Some(processes) => Some(usize::try_from(processes).map_err(|_| {
+                    format!("{unit}: processes {processes} does not fit in a count")
+                })?),
+            };
+        let cpu_usage_usec = count("cpu_usage_usec")?;
+        let memory_current = count("memory_current")?;
         Ok(Self {
-            unit: text("unit")?,
-            active_state: text("active_state")?,
-            sub_state: text("sub_state")?,
-            control_group: text("control_group")?,
-            main_pid: value["main_pid"].as_u64().unwrap_or(0) as u32,
-            populated: value["populated"].as_bool(),
-            processes: value["processes"].as_u64().map(|count| count as usize),
-            cpu_usage_usec: value["cpu_usage_usec"].as_u64(),
-            memory_current: value["memory_current"].as_u64(),
+            unit,
+            active_state,
+            sub_state,
+            control_group,
+            main_pid,
+            populated,
+            processes,
+            cpu_usage_usec,
+            memory_current,
         })
     }
 }
@@ -117,25 +177,89 @@ pub fn collect(host: &dyn Host, cgroup_root: &Path) -> Result<Vec<Transient>, St
     Ok(transients)
 }
 
-/// The cgroup directory of a `ControlGroup` value.
+/// Whether a control group is a path systemd could write: empty, or a leading `/`, at least
+/// one component, and every component non-empty and neither `.` nor `..`, with no NUL.
+/// Backslashes stay, because systemd escapes unit names with them. Anything else escapes or
+/// ignores the root the operator named, and `/` alone is the root itself, whose files are the
+/// whole machine's.
+fn control_group_is_valid(control_group: &str) -> bool {
+    if control_group.is_empty() {
+        return true;
+    }
+    if control_group.contains('\0') {
+        return false;
+    }
+    let Some(relative) = control_group.strip_prefix('/') else {
+        return false;
+    };
+    relative
+        .split('/')
+        .all(|component| !component.is_empty() && component != "." && component != "..")
+}
+
+/// The cgroup directory of a `ControlGroup` value. An invalid one reads no cgroup here, as an
+/// empty one does; in a record it is a load error instead.
 fn cgroup_dir(cgroup_root: &Path, control_group: &str) -> Option<PathBuf> {
-    let relative = control_group.trim_start_matches('/');
-    (!control_group.is_empty()).then(|| cgroup_root.join(relative))
+    (!control_group.is_empty() && control_group_is_valid(control_group))
+        .then(|| cgroup_root.join(&control_group[1..]))
+}
+
+/// Whether the recorded cgroup directory is there, separately from its contents: a directory
+/// that is gone is what a finished transient leaves, and one that is still there but unreadable
+/// is evidence the check could not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CgroupPresence {
+    /// No valid recorded path.
+    NoPath,
+    /// `metadata` on the directory says not found.
+    Gone,
+    /// It is a directory.
+    Present,
+    /// Anything else: another error, or not a directory.
+    Unreadable,
+}
+
+fn cgroup_presence(cgroup_root: &Path, control_group: &str) -> CgroupPresence {
+    let Some(directory) = cgroup_dir(cgroup_root, control_group) else {
+        return CgroupPresence::NoPath;
+    };
+    match fs::metadata(&directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => CgroupPresence::Gone,
+        Ok(metadata) if metadata.is_dir() => CgroupPresence::Present,
+        _ => CgroupPresence::Unreadable,
+    }
+}
+
+/// The `populated` line of `cgroup.events`, exactly `0` or `1`. No line, or another value, is
+/// unreadable evidence, never positive evidence of no processes.
+fn parse_populated(text: &str) -> Option<bool> {
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix("populated "))?;
+    match value.trim() {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    }
 }
 
 fn read_cgroup(host: &dyn Host, cgroup_root: &Path, transient: &mut Transient) {
     let Some(directory) = cgroup_dir(cgroup_root, &transient.control_group) else {
         return;
     };
+    // A file is read through the host only when it is a regular file, so a FIFO, device or
+    // directory where an accounting file belongs is unreadable evidence, never a hang. The
+    // real cgroup files are regular. A swap for a FIFO between this look and the host's open
+    // can still block, because the host read has no `O_NONBLOCK`.
     let read = |name: &str| {
-        host.read_file(&directory.join(name))
+        let path = directory.join(name);
+        if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+            return None;
+        }
+        host.read_file(&path)
             .and_then(|bytes| String::from_utf8(bytes).ok())
     };
-    transient.populated = read("cgroup.events").and_then(|text| {
-        text.lines()
-            .find_map(|line| line.strip_prefix("populated "))
-            .map(|value| value.trim() == "1")
-    });
+    transient.populated = read("cgroup.events").and_then(|text| parse_populated(&text));
     transient.processes = read("cgroup.procs").map(|text| text.lines().count());
     transient.cpu_usage_usec = read("cpu.stat").and_then(|text| {
         text.lines()
@@ -170,9 +294,41 @@ pub fn save(path: &Path, document: &Value) -> Result<(), String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
-/// Read a record `--save` wrote.
+/// Read a record `--save` wrote: one bounded regular file, opened without blocking and
+/// checked through that descriptor, so a FIFO record is refused rather than waited on and a
+/// huge one is refused by name before it is read. A symlink to a regular record stays allowed,
+/// because this is an operator's file, not private state. Schema, the units list and unknown
+/// fields keep today's reading, so a newer record still loads.
 pub fn load(path: &Path) -> Result<Vec<Transient>, String> {
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(format!("{}: not a regular file", path.display()));
+    }
+    let over = |bytes: u64| {
+        format!(
+            "{}: {bytes} bytes, over the {MAX_RECORD_BYTES}-byte record limit",
+            path.display()
+        )
+    };
+    if metadata.len() > MAX_RECORD_BYTES {
+        return Err(over(metadata.len()));
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let read = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    if read > MAX_RECORD_BYTES {
+        return Err(over(read));
+    }
     let document: Value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("{}: not JSON: {error}", path.display()))?;
     if document["schema"] != SCHEMA {
@@ -182,12 +338,23 @@ pub fn load(path: &Path) -> Result<Vec<Transient>, String> {
             document["schema"]
         ));
     }
-    document["units"]
+    let units: Vec<Transient> = document["units"]
         .as_array()
         .ok_or_else(|| format!("{}: no units list", path.display()))?
         .iter()
         .map(Transient::from_json)
-        .collect()
+        .collect::<Result<_, _>>()?;
+    let mut seen = BTreeSet::new();
+    for unit in &units {
+        if !seen.insert(unit.unit.as_str()) {
+            return Err(format!(
+                "{}: unit {} is recorded twice",
+                path.display(),
+                unit.unit
+            ));
+        }
+    }
+    Ok(units)
 }
 
 /// systemd states that still count as alive for a unit found by name.
@@ -195,18 +362,63 @@ fn alive_state(state: &str) -> bool {
     matches!(state, "active" | "reloading" | "activating" | "refreshing")
 }
 
-/// The verdict on one saved unit.
+/// The verdict on one saved unit, in this order: a unit that was not live in the record is not
+/// lost by the reload; a cgroup that read as empty ended; evidence that did not read is lost
+/// unless the directory is gone and systemd no longer calls the unit alive, which is finished
+/// work; a populated cgroup still needs systemd, the same cgroup, and accounting that read
+/// both times.
 fn verdict(
     before: &Transient,
     now: Option<&Transient>,
     kernel: &Transient,
+    presence: CgroupPresence,
 ) -> (&'static str, String) {
     // `kernel` is the saved unit's cgroup read now, whether or not systemd still names it.
-    if kernel.populated != Some(true) {
+    // Live in the record means systemd reported an alive state then or the cgroup was
+    // populated then, so a failed unit with processes lingering is still protected and an
+    // activating one with no processes yet is too.
+    if !alive_state(&before.active_state) && before.populated != Some(true) {
         return (
             "ended",
-            "its cgroup has no processes now (its work ended, or it was stopped)".to_owned(),
+            "it was not live when the record was taken".to_owned(),
         );
+    }
+    match kernel.populated {
+        Some(false) => {
+            return (
+                "ended",
+                "its cgroup has no processes now (its work ended, or it was stopped)".to_owned(),
+            );
+        }
+        None => {
+            return match presence {
+                CgroupPresence::Present => (
+                    "lost",
+                    "its cgroup is still there, but cgroup.events cannot be read".to_owned(),
+                ),
+                CgroupPresence::Unreadable => ("lost", "its cgroup cannot be examined".to_owned()),
+                CgroupPresence::NoPath => (
+                    "lost",
+                    "the record names no cgroup for a unit that was live".to_owned(),
+                ),
+                CgroupPresence::Gone => match now {
+                    Some(now) if alive_state(&now.active_state) => (
+                        "lost",
+                        format!(
+                            "systemd reports it {}/{}, but its recorded cgroup is gone",
+                            now.active_state, now.sub_state
+                        ),
+                    ),
+                    _ => (
+                        "ended",
+                        "its recorded cgroup is gone and systemd no longer reports it alive \
+                         (its work ended, or it was stopped)"
+                            .to_owned(),
+                    ),
+                },
+            };
+        }
+        Some(true) => {}
     }
     let Some(now) = now else {
         return (
@@ -233,7 +445,15 @@ fn verdict(
             ),
         );
     }
-    match (before.cpu_usage_usec, kernel.cpu_usage_usec) {
+    let (old, new) = match (before.cpu_usage_usec, kernel.cpu_usage_usec) {
+        (None, _) => {
+            return (
+                "lost",
+                "its cpu.stat did not read when the record was taken, so its accounting \
+                 cannot be compared"
+                    .to_owned(),
+            );
+        }
         (Some(_), None) => {
             return ("lost", "its cpu.stat can no longer be read".to_owned());
         }
@@ -243,20 +463,13 @@ fn verdict(
                 format!("its cpu.stat usage_usec went back from {old} to {new} (a new cgroup?)"),
             );
         }
-        _ => {}
-    }
+        (Some(old), Some(new)) => (old, new),
+    };
     (
         "kept",
         format!(
-            "{}/{}, cgroup populated, cpu usage {} -> {} usec",
-            now.active_state,
-            now.sub_state,
-            before
-                .cpu_usage_usec
-                .map_or_else(|| "?".to_owned(), |value| value.to_string()),
-            kernel
-                .cpu_usage_usec
-                .map_or_else(|| "?".to_owned(), |value| value.to_string())
+            "{}/{}, cgroup populated, cpu usage {old} -> {new} usec",
+            now.active_state, now.sub_state
         ),
     )
 }
@@ -294,7 +507,10 @@ pub fn check(
         kernel.cpu_usage_usec = None;
         kernel.memory_current = None;
         read_cgroup(host, cgroup_root, &mut kernel);
-        let (verdict, detail) = verdict(before, now, &kernel);
+        // Presence after the files, so a unit that finishes during the read is gone rather
+        // than present but unreadable.
+        let presence = cgroup_presence(cgroup_root, &before.control_group);
+        let (verdict, detail) = verdict(before, now, &kernel, presence);
         if verdict == "lost" {
             lost += 1;
         }
@@ -388,4 +604,601 @@ pub fn now_seconds(host: &dyn Host) -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::host::UnitState;
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, SystemTime};
+
+    const SCOPE: &str = "/user.slice/app.slice/run.scope";
+
+    /// The unit fields it is given, real file reads, and nothing else.
+    struct FakeHost(Vec<ShowFields>);
+
+    impl Host for FakeHost {
+        fn service_units(&self) -> Result<Vec<String>, String> {
+            Ok(Vec::new())
+        }
+        fn show(&self, _units: &[String]) -> Result<Vec<UnitState>, String> {
+            Ok(Vec::new())
+        }
+        fn cat(&self, unit: &str) -> Result<String, String> {
+            Err(format!("no unit {unit}"))
+        }
+        fn stop(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn reset_failed(&self, _unit: &str) {}
+        fn restart(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn start(&self, _unit: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn daemon_reload(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn transient_units(&self) -> Result<Vec<ShowFields>, String> {
+            Ok(self.0.clone())
+        }
+        fn systemd_run(&self, _args: &[String]) -> Result<(), String> {
+            Ok(())
+        }
+        fn binary_commit(&self, _binary: &Path) -> Option<String> {
+            None
+        }
+        fn file_sha256(&self, _path: &Path) -> Option<String> {
+            None
+        }
+        fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
+            fs::read(path).ok()
+        }
+        fn process_exe(&self, _pid: u32) -> Option<PathBuf> {
+            None
+        }
+        fn process_children(&self, _pid: u32) -> Option<Vec<u32>> {
+            Some(Vec::new())
+        }
+        fn process_environ(&self, _pid: u32) -> Option<Vec<(String, String)>> {
+            None
+        }
+        fn run(
+            &self,
+            _program: &Path,
+            _args: &[String],
+            _environment: &[(String, String)],
+        ) -> Result<(i32, String), String> {
+            Err("this host runs nothing".to_owned())
+        }
+        fn headless_status(&self, _socket: &Path) -> Result<Value, String> {
+            Err("no headless wrapper".to_owned())
+        }
+        fn now(&self) -> SystemTime {
+            SystemTime::now()
+        }
+        fn sleep(&self, _duration: Duration) {}
+    }
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn scratch_dir(label: &str) -> Scratch {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "agentctl-transients-{label}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Scratch(path)
+    }
+
+    fn make_fifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// One scope systemd calls `active`, populated, with accounting that read.
+    fn unit(active: &str) -> Transient {
+        Transient {
+            unit: "run.scope".to_owned(),
+            active_state: active.to_owned(),
+            sub_state: match active {
+                "active" => "running",
+                "activating" => "start",
+                "deactivating" => "stop",
+                _ => "dead",
+            }
+            .to_owned(),
+            control_group: SCOPE.to_owned(),
+            main_pid: 0,
+            populated: Some(true),
+            processes: Some(2),
+            cpu_usage_usec: Some(1_000),
+            memory_current: Some(1_048_576),
+        }
+    }
+
+    fn kernel(populated: Option<bool>, cpu_usage_usec: Option<u64>) -> Transient {
+        let mut kernel = unit("active");
+        kernel.populated = populated;
+        kernel.cpu_usage_usec = cpu_usage_usec;
+        kernel
+    }
+
+    fn fields(active: &str) -> ShowFields {
+        let shown = unit(active);
+        [
+            ("Id", shown.unit.as_str()),
+            ("Transient", "yes"),
+            ("LoadState", "loaded"),
+            ("ActiveState", shown.active_state.as_str()),
+            ("SubState", shown.sub_state.as_str()),
+            ("ControlGroup", SCOPE),
+            ("MainPID", "0"),
+        ]
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+    }
+
+    fn write_cgroup(root: &Path) -> PathBuf {
+        let directory = root.join(&SCOPE[1..]);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        fs::write(directory.join("cgroup.procs"), "4242\n4243\n").unwrap();
+        fs::write(directory.join("cpu.stat"), "usage_usec 5000\nuser_usec 1\n").unwrap();
+        fs::write(directory.join("memory.current"), "1048576\n").unwrap();
+        directory
+    }
+
+    #[test]
+    fn a_live_unit_whose_cgroup_cannot_be_read_is_lost() {
+        let before = unit("active");
+        let unreadable = kernel(None, None);
+        // There, but `cgroup.events` did not read, whatever systemd says now.
+        for now in [None, Some(unit("active")), Some(unit("inactive"))] {
+            let (judged, detail) =
+                verdict(&before, now.as_ref(), &unreadable, CgroupPresence::Present);
+            assert_eq!(judged, "lost", "{detail}");
+            assert_eq!(
+                detail, "its cgroup is still there, but cgroup.events cannot be read",
+                "{detail}"
+            );
+        }
+        let (judged, detail) = verdict(&before, None, &unreadable, CgroupPresence::Unreadable);
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("cannot be examined"), "{detail}");
+        // Gone under the root the check was given, while systemd still reports the unit
+        // alive in that cgroup: the two views disagree, and the absent one does not win.
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("active")),
+            &unreadable,
+            CgroupPresence::Gone,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert_eq!(
+            detail, "systemd reports it active/running, but its recorded cgroup is gone",
+            "{detail}"
+        );
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("activating")),
+            &unreadable,
+            CgroupPresence::Gone,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("activating/start"), "{detail}");
+        // No recorded cgroup for a unit that was live reads no kernel view at all.
+        let mut no_path = unit("active");
+        no_path.control_group = String::new();
+        let (judged, detail) = verdict(
+            &no_path,
+            Some(&unit("active")),
+            &unreadable,
+            CgroupPresence::NoPath,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("names no cgroup"), "{detail}");
+    }
+
+    #[test]
+    fn a_gone_or_empty_cgroup_of_a_dead_unit_is_ended() {
+        let before = unit("active");
+        // The normal finished transient: systemd removed the cgroup, and the name is
+        // absent, inactive, failed or on its way down.
+        for now in [
+            None,
+            Some(unit("inactive")),
+            Some(unit("failed")),
+            Some(unit("deactivating")),
+        ] {
+            let (judged, detail) = verdict(
+                &before,
+                now.as_ref(),
+                &kernel(None, None),
+                CgroupPresence::Gone,
+            );
+            assert_eq!(judged, "ended", "{detail}");
+            assert!(detail.contains("recorded cgroup is gone"), "{detail}");
+        }
+        // Empty in a directory that still exists is ended, in today's sentence.
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("active")),
+            &kernel(Some(false), Some(1_200)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "ended", "{detail}");
+        assert!(detail.contains("has no processes now"), "{detail}");
+    }
+
+    #[test]
+    fn a_unit_that_was_not_live_is_not_lost() {
+        // A stale failed scope with a directory left behind does not fail the window, and
+        // neither does a dead name since reused by a populated cgroup.
+        for populated_then in [Some(false), None] {
+            let mut before = unit("failed");
+            before.populated = populated_then;
+            for (now, kernel, presence) in [
+                (None, kernel(None, None), CgroupPresence::Present),
+                (
+                    Some(unit("inactive")),
+                    kernel(Some(true), Some(5_000)),
+                    CgroupPresence::Present,
+                ),
+                (
+                    Some(unit("active")),
+                    kernel(Some(true), Some(5_000)),
+                    CgroupPresence::Present,
+                ),
+            ] {
+                let (judged, detail) = verdict(&before, now.as_ref(), &kernel, presence);
+                assert_eq!(judged, "ended", "{detail}");
+                assert!(detail.contains("not live"), "{detail}");
+            }
+        }
+        // Failed with processes lingering was live, and still populated it stays lost.
+        let before = unit("failed");
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("failed")),
+            &kernel(Some(true), Some(5_000)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("still has processes"), "{detail}");
+        // Activating with no processes yet was live too.
+        let mut before = unit("activating");
+        before.populated = Some(false);
+        let (judged, detail) = verdict(&before, None, &kernel(None, None), CgroupPresence::Present);
+        assert_eq!(judged, "lost", "{detail}");
+    }
+
+    #[test]
+    fn kept_requires_systemd_the_same_cgroup_and_accounting_both_times() {
+        let before = unit("active");
+        let populated = kernel(Some(true), Some(5_000));
+        // Today's losses stay lost.
+        let (judged, detail) = verdict(&before, None, &populated, CgroupPresence::Present);
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("no longer lists"), "{detail}");
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("inactive")),
+            &populated,
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("inactive/dead"), "{detail}");
+        let mut moved = unit("active");
+        moved.control_group = "/user.slice/app.slice/other.scope".to_owned();
+        let (judged, detail) = verdict(&before, Some(&moved), &populated, CgroupPresence::Present);
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("now names cgroup"), "{detail}");
+        // Accounting that did not read at save time cannot be compared, whether or not
+        // one reads now; the meter the check protects was never shown to survive.
+        let mut unaccounted = unit("active");
+        unaccounted.cpu_usage_usec = None;
+        for cpu_now in [Some(5_000), None] {
+            let (judged, detail) = verdict(
+                &unaccounted,
+                Some(&unit("active")),
+                &kernel(Some(true), cpu_now),
+                CgroupPresence::Present,
+            );
+            assert_eq!(judged, "lost", "{detail}");
+            assert!(
+                detail.contains("did not read when the record was taken"),
+                "{detail}"
+            );
+        }
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("active")),
+            &kernel(Some(true), None),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("can no longer be read"), "{detail}");
+        let (judged, detail) = verdict(
+            &before,
+            Some(&unit("active")),
+            &kernel(Some(true), Some(999)),
+            CgroupPresence::Present,
+        );
+        assert_eq!(judged, "lost", "{detail}");
+        assert!(detail.contains("went back from 1000 to 999"), "{detail}");
+        // The kept control prints two real counts, an unchanged count included.
+        for cpu_now in [1_000, 5_000] {
+            let (judged, detail) = verdict(
+                &before,
+                Some(&unit("active")),
+                &kernel(Some(true), Some(cpu_now)),
+                CgroupPresence::Present,
+            );
+            assert_eq!(judged, "kept", "{detail}");
+            assert_eq!(
+                detail,
+                format!("active/running, cgroup populated, cpu usage 1000 -> {cpu_now} usec")
+            );
+        }
+    }
+
+    #[test]
+    fn presence_paths_and_populated_are_exact() {
+        let scratch = scratch_dir("presence");
+        let root = &scratch.0;
+        assert_eq!(cgroup_presence(root, SCOPE), CgroupPresence::Gone);
+        assert_eq!(cgroup_presence(root, ""), CgroupPresence::NoPath);
+        assert_eq!(cgroup_presence(root, "/../x"), CgroupPresence::NoPath);
+        let directory = root.join(&SCOPE[1..]);
+        fs::create_dir_all(directory.parent().unwrap()).unwrap();
+        fs::write(&directory, "not a directory").unwrap();
+        assert_eq!(cgroup_presence(root, SCOPE), CgroupPresence::Unreadable);
+        fs::remove_file(&directory).unwrap();
+        fs::create_dir(&directory).unwrap();
+        assert_eq!(cgroup_presence(root, SCOPE), CgroupPresence::Present);
+        // A path systemd could not write reads no cgroup; an escape it could, does.
+        for invalid in [
+            "",
+            "/",
+            "/../x",
+            "/a/../../b",
+            "/a//b",
+            "/a/./b",
+            "/a/",
+            "a/b",
+            "/a\0b",
+        ] {
+            assert_eq!(cgroup_dir(root, invalid), None, "{invalid:?}");
+        }
+        assert!(control_group_is_valid(""));
+        assert!(!control_group_is_valid("/"));
+        let escaped = r"/user.slice/app-test\x2d1.scope";
+        assert_eq!(
+            cgroup_dir(root, escaped),
+            Some(root.join(r"user.slice/app-test\x2d1.scope"))
+        );
+        assert_eq!(parse_populated("populated 0\nfrozen 0\n"), Some(false));
+        assert_eq!(parse_populated("populated 1\nfrozen 0\n"), Some(true));
+        for malformed in [
+            "populated 2\n",
+            "populated banana\n",
+            "populated 1 extra\n",
+            "frozen 0\n",
+            "",
+        ] {
+            assert_eq!(parse_populated(malformed), None, "{malformed:?}");
+        }
+    }
+
+    #[test]
+    fn check_loses_unreadable_evidence_and_ends_a_gone_scope() {
+        let scratch = scratch_dir("check");
+        let root = scratch.0.join("cgroup");
+        let directory = write_cgroup(&root);
+        let saved = vec![unit("active")];
+        // The kept control first, whole.
+        let report = check(&FakeHost(vec![fields("active")]), &root, &saved).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert_eq!(report.document["units"][0]["verdict"], "kept");
+        // The directory remains, `cgroup.events` is removed, systemd still says active:
+        // LOST with the reason in text and JSON, never ended.
+        fs::remove_file(directory.join("cgroup.events")).unwrap();
+        let report = check(&FakeHost(vec![fields("active")]), &root, &saved).unwrap();
+        assert_eq!(report.exit_code, 1, "{}", report.text);
+        assert_eq!(report.document["units"][0]["verdict"], "lost");
+        assert_eq!(report.document["lost"], 1);
+        let reason = "its cgroup is still there, but cgroup.events cannot be read";
+        assert!(report.text.contains(reason), "{}", report.text);
+        assert_eq!(report.document["units"][0]["detail"], reason);
+        // A FIFO where `cgroup.events` belongs is lost without hanging, and a FIFO
+        // `cpu.stat` behind a populated cgroup is accounting that can no longer be read.
+        make_fifo(&directory.join("cgroup.events"));
+        let started = std::time::Instant::now();
+        let report = check(&FakeHost(vec![fields("active")]), &root, &saved).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.text);
+        assert!(report.text.contains(reason), "{}", report.text);
+        fs::remove_file(directory.join("cgroup.events")).unwrap();
+        fs::write(directory.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::remove_file(directory.join("cpu.stat")).unwrap();
+        make_fifo(&directory.join("cpu.stat"));
+        let started = std::time::Instant::now();
+        let report = check(&FakeHost(vec![fields("active")]), &root, &saved).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.text);
+        assert!(
+            report.text.contains("its cpu.stat can no longer be read"),
+            "{}",
+            report.text
+        );
+        // The same scope with the directory removed: gone while systemd still lists it
+        // active is lost, and gone with systemd listing nothing is finished work.
+        fs::remove_dir_all(&directory).unwrap();
+        let report = check(&FakeHost(vec![fields("active")]), &root, &saved).unwrap();
+        assert_eq!(report.exit_code, 1, "{}", report.text);
+        assert!(
+            report.text.contains("its recorded cgroup is gone"),
+            "{}",
+            report.text
+        );
+        let report = check(&FakeHost(Vec::new()), &root, &saved).unwrap();
+        assert_eq!(report.exit_code, 0, "{}", report.text);
+        assert_eq!(report.document["units"][0]["verdict"], "ended");
+    }
+
+    #[test]
+    fn a_record_is_one_bounded_regular_file() {
+        let scratch = scratch_dir("record");
+        let saved = vec![unit("active")];
+        let path = scratch.0.join("before.json");
+        save(&path, &record(&saved, 1.0)).unwrap();
+        // A record `save` wrote reads back equal, through a symlink too.
+        assert_eq!(load(&path).unwrap(), saved);
+        let linked = scratch.0.join("linked.json");
+        symlink(&path, &linked).unwrap();
+        assert_eq!(load(&linked).unwrap(), saved);
+        // A FIFO is refused by name without blocking, and so is a directory.
+        let fifo = scratch.0.join("fifo.json");
+        make_fifo(&fifo);
+        let started = std::time::Instant::now();
+        let error = load(&fifo).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+        assert!(error.contains(&fifo.display().to_string()), "{error}");
+        assert!(error.contains("not a regular file"), "{error}");
+        let error = load(&scratch.0).unwrap_err();
+        assert!(error.contains("not a regular file"), "{error}");
+        // One byte over the cap, sparse, is refused by name before it is read.
+        let huge = scratch.0.join("huge.json");
+        fs::File::create(&huge)
+            .unwrap()
+            .set_len(MAX_RECORD_BYTES + 1)
+            .unwrap();
+        let error = load(&huge).unwrap_err();
+        assert!(error.contains(&huge.display().to_string()), "{error}");
+        assert!(
+            error.contains(&format!("{} bytes", MAX_RECORD_BYTES + 1)),
+            "{error}"
+        );
+        assert!(
+            error.contains(&format!("{MAX_RECORD_BYTES}-byte")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_record_field_of_the_wrong_type_is_refused_by_name() {
+        let scratch = scratch_dir("typed");
+        let saved = vec![unit("active")];
+        let write = |label: &str, document: &Value| {
+            let path = scratch.0.join(format!("{label}.json"));
+            fs::write(&path, serde_json::to_vec(document).unwrap()).unwrap();
+            path
+        };
+        let cases: Vec<(&str, Value, &str)> = vec![
+            ("populated", json!("yes"), "run.scope: populated"),
+            ("processes", json!(-1), "run.scope: processes"),
+            ("cpu_usage_usec", json!(-1), "run.scope: cpu_usage_usec"),
+            ("cpu_usage_usec", json!(1.5), "run.scope: cpu_usage_usec"),
+            ("memory_current", json!("x"), "run.scope: memory_current"),
+            (
+                "main_pid",
+                json!(4_294_967_297_u64),
+                "run.scope: main_pid 4294967297",
+            ),
+            ("main_pid", json!(-1), "run.scope: main_pid"),
+            ("control_group", json!("/../x"), "run.scope: control_group"),
+            ("control_group", json!("a/b"), "run.scope: control_group"),
+            (
+                "active_state",
+                json!(3),
+                "run.scope: a saved unit has no active_state",
+            ),
+            ("unit", json!(""), "empty unit name"),
+        ];
+        for (index, (field, value, named)) in cases.into_iter().enumerate() {
+            let mut document = record(&saved, 1.0);
+            document["units"][0][field] = value;
+            let error = load(&write(&format!("case-{index}"), &document)).unwrap_err();
+            assert!(error.contains(named), "{field}: {error}");
+        }
+        // A duplicated unit is not counted twice.
+        let mut document = record(&saved, 1.0);
+        let row = document["units"][0].clone();
+        document["units"].as_array_mut().unwrap().push(row);
+        let error = load(&write("duplicate", &document)).unwrap_err();
+        assert!(error.contains("run.scope is recorded twice"), "{error}");
+        // Null and missing counts, and unknown fields, still load: the verdict judges a
+        // live unit with no recorded accounting, and a newer record is not refused.
+        for label in ["null", "missing"] {
+            let mut document = record(&saved, 1.0);
+            document["future"] = json!(true);
+            document["units"][0]["future"] = json!("later");
+            for field in [
+                "main_pid",
+                "populated",
+                "processes",
+                "cpu_usage_usec",
+                "memory_current",
+            ] {
+                if label == "null" {
+                    document["units"][0][field] = Value::Null;
+                } else {
+                    document["units"][0].as_object_mut().unwrap().remove(field);
+                }
+            }
+            let loaded = load(&write(label, &document)).unwrap();
+            assert_eq!(loaded[0].main_pid, 0, "{label}");
+            assert_eq!(loaded[0].populated, None, "{label}");
+            assert_eq!(loaded[0].processes, None, "{label}");
+            assert_eq!(loaded[0].cpu_usage_usec, None, "{label}");
+            assert_eq!(loaded[0].memory_current, None, "{label}");
+        }
+    }
+
+    #[test]
+    fn collect_reads_no_cgroup_a_path_cannot_name() {
+        let scratch = scratch_dir("collect");
+        let root = scratch.0.join("cgroup");
+        // What an escaping path would have read, outside the root.
+        let outside = scratch.0.join("secret");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(outside.join("cpu.stat"), "usage_usec 5000\n").unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("cgroup.events"), "populated 1\n").unwrap();
+        fs::write(root.join("cpu.stat"), "usage_usec 5000\n").unwrap();
+        for control_group in ["/../secret", "/", "", "secret"] {
+            let mut shown = fields("active");
+            shown.insert("ControlGroup".to_owned(), control_group.to_owned());
+            let collected = collect(&FakeHost(vec![shown]), &root).unwrap();
+            assert_eq!(collected[0].populated, None, "{control_group:?}");
+            assert_eq!(collected[0].cpu_usage_usec, None, "{control_group:?}");
+        }
+    }
 }
