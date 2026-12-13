@@ -60,6 +60,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Second Enter after delivery (#1691) | supported | supported | supported (delayed re-check, #1732) | none | n/a (no composer) |
 | Send: prompt text with control or direction characters (#2804) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Send: delivery receipts | supported | supported | supported | partial | supported (Claude and Muse) |
+| Cancel a queued prompt (#1312) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Send: relationship addressing (#1904: `--to-manager`, `--to-children`, skip-level header) | supported | supported | supported | partial | supported (Claude and Muse) |
 | Follow-up while working | partial | supported | supported | none | n/a (queued turns) |
 | Stuck-paste / Enter backstop | supported | partial | supported | partial | n/a (no composer) |
@@ -521,6 +522,27 @@ item with the same `--supersede-key` replaced it, or a tombstone
 cancelled it) produces no `tail` line. It sits in the queue's
 `cancelled/` directory with its reason, `expired`, `superseded` or
 `cancelled` (`rs/agent-queue/src/queue.rs`).
+
+**Cancelling a queued prompt (#1312 headless-cancel-queue), Rust
+only.** The Python edition has no `cancel` command. Interactive
+agents of every harness and headless agents use the same queue
+message ID and tombstone (`cancel_message` in
+`rs/agentctl/src/subagents.rs`, `cancel` in
+`rs/agent-queue/src/queue.rs`); cloud, turn-runner and unknown
+adapters keep their refusals. The wrapper queue code is
+adapter-independent, so Claude Code and Muse gain the same
+behaviour and no per-harness branch. A headless cancel needs no live
+wrapper: a waiting item is normally `set_aside` at once, and a
+`pending` item is filed at the next scheduling scan. That outcome
+usually means the lock was held, but a raw slash command typing may
+already have reached stays even with the lock free and files
+`possibly_submitted`. Headless `inflight` may already be written to
+the harness and cannot be recalled. The tombstone sets it aside when
+the wrapper's delivery check still lies ahead, when the item returns
+to its lane, or when wrapper-start recovery finds stamps proving no
+write began. A written item whose delivery is ambiguous, and an
+untracked item, quarantine as `possibly_submitted`; once it starts, a
+later cancel is `too_late`.
 
 ### Approvals relay to chat
 

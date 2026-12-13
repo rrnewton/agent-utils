@@ -84,7 +84,7 @@ pub(super) fn unsupported_message(record: &AgentRecord) -> String {
         )
     } else if record.is_headless() {
         format!(
-            "agent {:?} is a headless agent (adapter {:?}); it has no pane. Use agentctl tail, status, send, drain, interrupt, compact or stop",
+            "agent {:?} is a headless agent (adapter {:?}); it has no pane. Use agentctl tail, status, send, drain, cancel, interrupt, compact or stop",
             record.name, record.adapter
         )
     } else {

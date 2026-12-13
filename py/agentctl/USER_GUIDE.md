@@ -3780,15 +3780,37 @@ inbox. Agentcloud sends refuse both flags, as they journal at once.
 `cancel NAME ID` writes the tombstone without
 waiting for any lock, so it works while a drain is waiting for a busy agent; it
 reports `outcome` `set_aside` (no drain held the queue, so the prompt was moved
-to `cancelled/` at once), `pending` (a drain holds the queue; it sets the
-prompt aside instead of typing it),
+to `cancelled/` at once), `pending` (a drain holds the queue, or a raw slash
+command typing may already have reached stays even with the lock free; the
+next drain sets an ordinary prompt aside and files that command
+`possibly_submitted`),
 `unknown` (no such prompt yet; one that arrives later is set aside too),
 `inflight` (a drain has taken it and may be typing it), `too_late` (typed, or
 quarantined after typing may have begun), or `already_cancelled`. Just before
 it types each prompt, after moving it to `inflight/`, a drain checks for a
-tombstone and for a passed `not_after`, and moves such a prompt to `cancelled/`
-instead; a `send` whose prompt was set aside fails with that reason. Drained
-results list set-aside prompts under `cancelled`.
+tombstone and for a passed `not_after`, and moves such an ordinary prompt to
+`cancelled/` instead; a `send` whose prompt was set aside fails with that
+reason. Drained results list set-aside prompts under `cancelled`.
+
+The same `cancel NAME ID` withdraws a queued headless turn by its queue
+message ID, with no live wrapper needed and a paused agent included. A
+running turn does not hold the delivery lock, so the usual outcome behind a
+busy turn is `set_aside`; the other turns keep their order, and no position
+is stored, so status counts the remaining files and the console names a new
+line's position from them. A `pending` outcome usually means a short claim,
+scan or recovery held the lock; a raw slash command typing may already have
+reached, in a mode-changed or copied queue, is the exception above. Either
+way a count can include the tombstoned file until the wrapper's next
+scheduling scan files it. Headless `inflight` has crossed the delivery
+barrier and may already be written to the wrapper's harness. There is no
+harness-side recall, so cancel never claims that turn was withdrawn. If the
+harness drops it before the model starts it, or provably unread recovery
+returns it to its lane, the tombstone sets it aside at the next scan.
+Wrapper-start recovery also sets aside an item whose stamps prove no write
+began. A written item whose delivery is ambiguous, because the harness
+queued it or the transcript gives no verdict, and an untracked item,
+quarantine as `possibly_submitted`, never as cancelled untyped. If it starts
+instead, a later cancel is `too_late`.
 
 `drain --deadline SECONDS` starts no prompt after that many seconds (a prompt
 being typed is never interrupted, and readiness waits end by then); `--max-items

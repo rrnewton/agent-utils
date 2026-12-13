@@ -786,6 +786,34 @@ pub fn quarantine_raw(path: &Path, failed: &Path, outcome: &str, error: &str) ->
     message_id_from_path(path)
 }
 
+/// A pre-typing refusal on an item with no delivery attempt recorded:
+/// provably untyped, even if a stale paste stamp survived.
+fn never_typed_error(document: &Map<String, Value>) -> bool {
+    document
+        .get("delivery_attempts")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        == 0
+        && document
+            .get("delivery_error")
+            .and_then(Value::as_str)
+            .is_some_and(|e| {
+                e.contains("nothing was typed") || e.contains("does not show a recognisable")
+            })
+}
+
+/// Whether an inflight item's stamps prove no input began: a tracking
+/// drainer stamped the barrier but not `paste_started_at`, which it
+/// writes immediately before its first terminal input, or a
+/// [`never_typed_error`]. Anything else is ambiguous, untracked
+/// items included. One definition, so repending an item and setting
+/// a cancelled one aside cannot disagree about the proof.
+fn provably_never_typed(document: &Map<String, Value>) -> bool {
+    never_typed_error(document)
+        || (document.get("paste_tracking") == Some(&Value::Bool(true))
+            && !document.contains_key("paste_started_at"))
+}
+
 /// Return an inflight item that provably never reached the terminal to the
 /// pending lane it came from, and say whether that happened. The proof is
 /// two stamps a tracking drainer leaves: `paste_tracking: true` plus the
@@ -810,27 +838,11 @@ fn repend_never_typed(directories: &QueueDirectories, path: &Path) -> Result<boo
     let Ok(mut document) = load_message(path) else {
         return Ok(false);
     };
-    // A never-typed item (no delivery attempt recorded) whose error is a
-    // pre-typing refusal is also provably untyped, even if a stale paste
-    // stamp survived: it must be retried, never "possibly submitted".
-    let never_typed_error = document
-        .get("delivery_attempts")
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-        == 0
-        && document
-            .get("delivery_error")
-            .and_then(Value::as_str)
-            .is_some_and(|e| {
-                e.contains("nothing was typed") || e.contains("does not show a recognisable")
-            });
-    if !never_typed_error
-        && (document.get("paste_tracking") != Some(&Value::Bool(true))
-            || document.contains_key("paste_started_at"))
-    {
+    // A pre-typing refusal must be retried, never "possibly submitted".
+    if !provably_never_typed(&document) {
         return Ok(false);
     }
-    if never_typed_error {
+    if never_typed_error(&document) {
         document.remove("paste_started_at");
     }
     let lane = match document.get("inflight_from").and_then(Value::as_str) {
@@ -1127,16 +1139,40 @@ pub fn typing_may_have_reached(document: &Map<String, Value>) -> bool {
 /// supersede, recovery, a rebind, the archive sweep — takes first,
 /// because `set_aside` deletes the flag and the stamps and would
 /// relabel a possibly-submitted command untyped (#2838). An ordinary
-/// prompt is not covered: its stranded filing keeps its own notice.
+/// prompt is not covered here: its stranded filing keeps its own
+/// notice, and inflight recovery judges its stamps separately.
 #[must_use]
 pub fn raw_slash_typing_may_have_reached(document: &Map<String, Value>) -> bool {
     document.contains_key("raw_slash") && typing_may_have_reached(document)
 }
 
+/// Whether a cancelled inflight item may already have been delivered,
+/// so recovery must quarantine it rather than set it aside untyped.
+/// The current barrier must prove no input began
+/// ([`provably_never_typed`]), and no earlier stamp may contradict
+/// that proof: a headless harness's queued stamp, `typing_began`, or
+/// a typing stamp other than the paste stamp a pre-typing refusal
+/// disproves and `typed_as`, which a drainer records with the barrier
+/// before its first input. A `raw_slash` command typing may already
+/// have reached keeps its stricter guard, the flag alone included.
+fn ambiguous_cancelled_inflight(document: &Map<String, Value>) -> bool {
+    raw_slash_typing_may_have_reached(document)
+        || document.contains_key("harness_queued_at")
+        || !provably_never_typed(document)
+        || document.get("typing_began") == Some(&Value::Bool(true))
+        || TYPING_EVIDENCE_KEYS
+            .iter()
+            .filter(|key| !matches!(**key, "paste_started_at" | "typed_as"))
+            .any(|key| document.contains_key(*key))
+}
+
 /// Quarantine every item left in `inflight/` as `possibly_submitted`, never replaying it, and
 /// return their identifiers. An item a tracking drainer provably never
-/// typed is returned to its pending lane instead ([`repend_never_typed`])
-/// and is not returned. Only the holder of the delivery lock may call this.
+/// typed is returned to its pending lane instead ([`repend_never_typed`]),
+/// or set aside when a tombstone names it, and is not returned. A
+/// tombstone is no recall: a cancelled item whose delivery is ambiguous,
+/// and a `raw_slash` command typing may already have reached, quarantine
+/// like the rest. Only the holder of the delivery lock may call this.
 pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
     let mut recovered = Vec::new();
     for path in json_paths(&directories.inflight)? {
@@ -1147,14 +1183,17 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
         {
             continue;
         }
-        // A cancelled item is set aside, never quarantined or written back
-        // to a pending lane (#1775 (c)) — except a `raw_slash` item typing
-        // may already have reached (#2838): `set_aside` deletes its typing
-        // stamps and would relabel a possibly-submitted command untyped,
-        // so it files failed below and its tombstone is consumed there. A
-        // copy already in `cancelled/` stays authoritative, as `set_aside`
-        // has it, rather than leaving the id in two phases.
-        let mut typed_raw_cancelled = false;
+        // A cancelled item is never written back to a pending lane
+        // (#1775 (c)). It is set aside only when its stamps prove no
+        // input began (#1312 headless-cancel-queue): `set_aside`
+        // deletes the flag and the paste stamp, so a written, untracked
+        // or otherwise ambiguous item, and a `raw_slash` item typing
+        // may already have reached (#2838, the flag alone included),
+        // files failed below and its tombstone is consumed there,
+        // rather than being relabelled untyped. A copy already in
+        // `cancelled/` stays authoritative, as `set_aside` has it,
+        // rather than leaving the id in two phases.
+        let mut ambiguous_cancelled = false;
         if let Ok(document) = load_message(&path) {
             if let Some((reason, detail)) = set_aside_reason(
                 directories,
@@ -1163,11 +1202,11 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
                 (unix_seconds() * 1000.0) as u64,
             ) {
                 if reason == "cancelled" {
-                    typed_raw_cancelled = raw_slash_typing_may_have_reached(&document)
+                    ambiguous_cancelled = ambiguous_cancelled_inflight(&document)
                         && path.file_name().is_some_and(|filename| {
                             fs::symlink_metadata(directories.cancelled.join(filename)).is_err()
                         });
-                    if !typed_raw_cancelled {
+                    if !ambiguous_cancelled {
                         let root = directories
                             .inbox
                             .parent()
@@ -1178,7 +1217,7 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
                 }
             }
         }
-        if !typed_raw_cancelled && repend_never_typed(directories, &path)? {
+        if !ambiguous_cancelled && repend_never_typed(directories, &path)? {
             continue;
         }
         let filename = path.file_name().expect("listed path has filename");
@@ -1222,7 +1261,7 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
             "possibly_submitted",
             "recovered an inflight prompt after process restart; refusing automatic resubmission",
         )?;
-        if typed_raw_cancelled && fs::remove_file(directories.cancel.join(filename)).is_ok() {
+        if ambiguous_cancelled && fs::remove_file(directories.cancel.join(filename)).is_ok() {
             sync_directory(&directories.cancel)?;
         }
         recovered.push(message_id_from_path(&path)?);
@@ -1316,15 +1355,18 @@ pub fn now_millis() -> u64 {
 pub enum CancelOutcome {
     /// The item was waiting and is now in `cancelled/`: no drainer, of any version, can type it.
     SetAside,
-    /// The item waits untyped while a drain holds the queue; that drain, if it honours
-    /// tombstones, sets it aside instead of typing it. A drainer that knows only the four phases
+    /// The item still waits: a drain holds the queue, or it is a `raw_slash` command typing
+    /// may already have reached, which stays even with the lock free. The next drain that
+    /// honours tombstones sets an ordinary item aside instead of typing it, and files that
+    /// raw slash command `possibly_submitted`. A drainer that knows only the four phases
     /// does not read tombstones.
     Pending,
     /// No item has the identifier yet; the tombstone stays, so one that arrives later is set
     /// aside too.
     Unknown,
-    /// A drain has taken the item and may already be typing it: the tombstone stops it only if
-    /// the drain is still before its last check.
+    /// A drain has taken the item and may already be typing it: the tombstone stops it before
+    /// its last check, if it returns to a lane, or when its stamps prove no input began.
+    /// Recovery quarantines an ambiguous item as `possibly_submitted`.
     Inflight,
     /// Too late: the item was typed, or quarantined after typing may have begun.
     TooLate,
@@ -1360,10 +1402,10 @@ fn settled_state(root: &Path, message_id: &str) -> Result<Option<MessageState>> 
 
 /// Ask every drainer not to type item `message_id`, never waiting for a lock: write the tombstone
 /// `cancel/<id>.json` (`id`, `reason`, `cancelled_at`), then, if no drain holds the queue, set a
-/// waiting item aside at once ([`CancelOutcome::SetAside`]). Otherwise report where the item is:
-/// a drain checks for the tombstone after it moves an item to `inflight/` and before it types, so
-/// an item reported [`CancelOutcome::Pending`] is never typed by a drainer that honours
-/// tombstones.
+/// waiting item aside at once ([`CancelOutcome::SetAside`]), except a `raw_slash` command typing
+/// may already have reached. Otherwise report where the item is: a drain checks for the
+/// tombstone after it moves an item to `inflight/` and before it types, so an item reported
+/// [`CancelOutcome::Pending`] is never typed again by a drainer that honours tombstones.
 pub fn cancel(root: &Path, message_id: &str, reason: &str) -> Result<CancelOutcome> {
     validate_message_id(message_id)?;
     let directories = prepare(root)?;
@@ -2843,6 +2885,99 @@ mod tests {
             message_state(&queue.0, "untyped").unwrap(),
             Some(MessageState::Cancelled)
         );
+    }
+
+    #[test]
+    fn recovery_quarantines_a_cancelled_inflight_item_earlier_stamps_make_ambiguous() {
+        // #1312 headless-cancel-queue: the current barrier alone is
+        // not proof an item was never delivered. A stranded paste
+        // claimed again, a confirmed write, and a headless harness's
+        // queued stamp all contradict it. `typed_as` is recorded with
+        // the barrier before the first input, and a pre-typing refusal
+        // disproves a stale paste stamp, so those two still set aside.
+        let queue = TestQueue::new();
+        let directories = prepare(&queue.0).unwrap();
+        let tracked = json!({"possibly_submitted": true, "paste_tracking": true,
+                             "inflight_from": "inbox"});
+        for (id, extra) in [
+            (
+                "stranded-again",
+                json!({"stranded_at": 123.0, "typed_as": "hello"}),
+            ),
+            ("confirmed", json!({"paste_written_at": 123.0})),
+            ("harness-queued", json!({"harness_queued_at": 123.0})),
+            ("typed-as-only", json!({"typed_as": "hello"})),
+            (
+                "refused",
+                json!({"paste_started_at": 123.0,
+                       "delivery_error": "composer blocked; nothing was typed"}),
+            ),
+            ("retired-copy", json!({"paste_started_at": 123.0})),
+        ] {
+            put(&queue.0, id, true).unwrap();
+            let path = directories.inbox.join(format!("{id}.json"));
+            let mut document = load_message(&path).unwrap();
+            document.extend(tracked.as_object().unwrap().clone());
+            document.extend(extra.as_object().unwrap().clone());
+            atomic_json(&path, &Value::Object(document)).unwrap();
+            transition(&path, &directories.inflight.join(format!("{id}.json"))).unwrap();
+        }
+        // A copy already cancelled stays authoritative, however
+        // ambiguous the inflight copy is.
+        prepare_lane(&queue.0, &directories.cancelled).unwrap();
+        atomic_json(
+            &directories.cancelled.join("retired-copy.json"),
+            &json!({"id": "retired-copy", "text": "hello",
+                    "cancel_reason": "cancelled", "cancel_detail": "by hand"}),
+        )
+        .unwrap();
+        for id in [
+            "stranded-again",
+            "confirmed",
+            "harness-queued",
+            "typed-as-only",
+            "refused",
+        ] {
+            assert_eq!(
+                cancel(&queue.0, id, "retract").unwrap(),
+                CancelOutcome::Inflight,
+                "{id}"
+            );
+        }
+        assert_eq!(
+            cancel(&queue.0, "retired-copy", "retract").unwrap(),
+            CancelOutcome::AlreadyCancelled
+        );
+
+        assert_eq!(
+            recover_inflight(&directories).unwrap(),
+            vec!["confirmed", "harness-queued", "stranded-again"]
+        );
+        for id in ["confirmed", "harness-queued", "stranded-again"] {
+            assert_eq!(
+                message_state(&queue.0, id).unwrap(),
+                Some(MessageState::Failed),
+                "{id}"
+            );
+            let filed = load_message(&directories.failed.join(format!("{id}.json"))).unwrap();
+            assert_eq!(filed["possibly_submitted"], json!(true), "{id}: {filed:?}");
+            assert!(filed.get("cancel_reason").is_none(), "{id}: {filed:?}");
+            let sidecar = read_json(&directories.failed.join(format!("{id}.json.error"))).unwrap();
+            assert_eq!(sidecar["outcome"], "possibly_submitted", "{id}: {sidecar}");
+            assert!(
+                !directories.cancel.join(format!("{id}.json")).exists(),
+                "{id}"
+            );
+        }
+        for id in ["typed-as-only", "refused", "retired-copy"] {
+            assert_eq!(
+                message_state(&queue.0, id).unwrap(),
+                Some(MessageState::Cancelled),
+                "{id}"
+            );
+        }
+        let retired = load_message(&directories.cancelled.join("retired-copy.json")).unwrap();
+        assert_eq!(retired["cancel_detail"], "by hand", "{retired:?}");
     }
 
     #[test]

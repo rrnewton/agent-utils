@@ -20014,23 +20014,41 @@ its drain would also type, so it was not queued",
         Ok(Some(queues.into_iter().map(|(_, queue)| queue).collect()))
     }
 
-    /// Write the tombstone that keeps every drain from typing `message_id` in the agent's queue.
-    /// Unlike a send, this takes no lifecycle or queue lock, so it never waits behind a drain
-    /// that holds them while the agent is busy.
+    /// Write the tombstone that keeps every drain from delivering `message_id` in an
+    /// interactive or headless agent's queue (#1312 headless-cancel-queue). Unlike a send,
+    /// this waits for no lifecycle or queue lock, so it never waits behind a drain that
+    /// holds them while the agent is busy. A headless cancel needs no live wrapper and
+    /// wakes none: a waiting item is normally set aside at once when the delivery lock
+    /// is free, and a `pending` one is filed at the wrapper's next scheduling scan. A
+    /// raw slash command typing may already have reached is that exception even with
+    /// the lock free, and files `possibly_submitted`. A headless item in `inflight/`
+    /// may already be written to the harness, so it is reported `inflight`, never
+    /// withdrawn; the tombstone sets it aside before the delivery check, if that input
+    /// returns to a lane, or when wrapper-start recovery finds stamps proving no write
+    /// began. An ambiguous written or untracked item quarantines as
+    /// `possibly_submitted`.
     pub fn cancel_message(
         &self,
         agent_name: &str,
         message_id: &str,
         reason: &str,
     ) -> Result<Value> {
+        // Loading first resolves an alias and creates nothing for an
+        // unknown name. Only queue-owning records go on: cloud keeps
+        // its specific refusal, and a turn runner or unknown adapter
+        // keeps `supported`'s, rather than a tombstone in a queue it
+        // does not drain. No lifecycle, pause or takeover gate: a dead
+        // wrapper is exactly when queued work may need withdrawing.
         let record = self.load(agent_name)?;
-        record.supported()?;
         if record.is_cloud() {
             return Err(fail(
                 "agentcloud agents journal prompts at once; there is no queue to cancel in",
             ));
         }
-        let outcome = agent::cancel(&self.queue(agent_name)?, message_id, reason)?;
+        if !record.is_headless() {
+            record.supported()?;
+        }
+        let outcome = agent::cancel(&self.queue(&record.name)?, message_id, reason)?;
         Ok(json!({
             "name": record.name,
             "message_id": message_id,
@@ -35402,6 +35420,8 @@ fi
     mod effort;
     /// `/goal` commands typed raw and proved by the harness's answer.
     mod goal_command;
+    /// Cancelling a queued headless turn by its queue message ID (#1312).
+    mod headless_cancel;
     /// A headless harness's last stderr lines in its exit event and status (#2248).
     mod headless_exit;
     /// Takeover and handback of a headless agent: one writer per session.

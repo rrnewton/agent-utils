@@ -3678,6 +3678,121 @@ fn restart_resumes_the_session_and_recovery_settles_inflight_items() {
 }
 
 #[test]
+fn wrapper_restart_quarantines_a_cancelled_ambiguous_inflight_item_not_untyped() {
+    // #1312 headless-cancel-queue review: a tombstone is no recall.
+    // Wrapper-start recovery may set a cancelled inflight item aside
+    // only when delivery is disproved (tracked but never written, or
+    // provably unread and returned to its lane). A written item the
+    // harness queued, one with no transcript verdict, and an
+    // untracked item are ambiguous, so they file possibly submitted:
+    // `cancelled/` would make the receipt claim they were untyped.
+    let fixture = Fixture::new("cancelrecover", "normal");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "first", json!({}));
+    fixture.wait("m1", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+    let inflight = fixture.queue().join("inflight");
+    for (id, stamps) in [
+        (
+            "cancel-queued",
+            json!({"possibly_submitted": true, "paste_tracking": true,
+                   "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                   "harness_input_id": "0e0e0e0e-0000-4000-8000-000000001312",
+                   "harness_queued_at": 1.0}),
+        ),
+        (
+            "cancel-unknown",
+            json!({"possibly_submitted": true, "paste_tracking": true,
+                   "inflight_from": "inbox.v2", "paste_started_at": 1.0}),
+        ),
+        ("cancel-untracked", json!({})),
+        (
+            "cancel-unwritten",
+            json!({"possibly_submitted": true, "paste_tracking": true,
+                   "inflight_from": "inbox.v2"}),
+        ),
+        (
+            "cancel-prequeue",
+            json!({"possibly_submitted": true, "paste_tracking": true,
+                   "inflight_from": "inbox.v2", "paste_started_at": 1.0,
+                   "harness_input_id": "0e0e0e0e-0000-4000-8000-000000001313"}),
+        ),
+    ] {
+        let mut item = json!({"id": id, "text": format!("item {id}"), "queued_at": 1.0});
+        item.as_object_mut()
+            .unwrap()
+            .extend(stamps.as_object().unwrap().clone());
+        atomic_json(&inflight.join(format!("{id}.json")), &item).unwrap();
+        assert_eq!(
+            queue::cancel(&fixture.queue(), id, "no longer wanted").unwrap(),
+            queue::CancelOutcome::Inflight,
+            "{id}"
+        );
+    }
+
+    let handle = fixture.start();
+    // The provably unread item returns to its lane, then the first
+    // scheduling scan files its tombstone. Waiting for it therefore
+    // also waits for wrapper-start recovery of the rest.
+    fixture.wait("cancel-prequeue cancelled", || {
+        fixture.state("cancel-prequeue") == Some(queue::MessageState::Cancelled)
+    });
+    fixture.stop(handle);
+
+    for id in ["cancel-queued", "cancel-unknown", "cancel-untracked"] {
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Failed),
+            "{id} must be quarantined, never claimed untyped"
+        );
+        let filed =
+            queue::load_message(&fixture.queue().join(format!("failed/{id}.json"))).unwrap();
+        assert_eq!(filed["possibly_submitted"], json!(true), "{id}: {filed:?}");
+        assert!(filed.get("cancel_reason").is_none(), "{id}: {filed:?}");
+        assert!(filed.get("cancel_detail").is_none(), "{id}: {filed:?}");
+        let sidecar: Value = serde_json::from_slice(
+            &fs::read(fixture.queue().join(format!("failed/{id}.json.error"))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sidecar["outcome"], "possibly_submitted", "{id}: {sidecar}");
+        assert!(
+            !fixture.queue().join(format!("cancel/{id}.json")).exists(),
+            "{id}: the tombstone is consumed by the filing"
+        );
+        assert!(
+            fixture.has_event("error", |data| {
+                data["class"] == "possibly_submitted" && data["queue_id"] == id
+            }),
+            "{id}"
+        );
+    }
+    let queued = queue::load_message(&fixture.queue().join("failed/cancel-queued.json")).unwrap();
+    assert_eq!(queued["harness_queued_at"], json!(1.0), "{queued:?}");
+    assert_eq!(queued["typing_began"], json!(true), "{queued:?}");
+    let unknown = queue::load_message(&fixture.queue().join("failed/cancel-unknown.json")).unwrap();
+    assert_eq!(unknown["typing_began"], json!(true), "{unknown:?}");
+    for id in ["cancel-unwritten", "cancel-prequeue"] {
+        assert_eq!(
+            fixture.state(id),
+            Some(queue::MessageState::Cancelled),
+            "{id}"
+        );
+        let cancelled =
+            queue::load_message(&fixture.queue().join(format!("cancelled/{id}.json"))).unwrap();
+        assert_eq!(
+            cancelled["cancel_reason"], "cancelled",
+            "{id}: {cancelled:?}"
+        );
+        assert_eq!(
+            cancelled["cancel_detail"], "no longer wanted",
+            "{id}: {cancelled:?}"
+        );
+    }
+}
+
+#[test]
 fn recovery_never_repends_a_batch_member_whose_group_was_queued_or_settled() {
     // #2668 review: only a batch head carries the queued stamp, and Started settles the head
     // to processed/ before its members. Neither gap may strand a member into a second
