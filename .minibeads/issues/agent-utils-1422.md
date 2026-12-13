@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-11-12T15:53:57+00:00
-updated_at: 2026-12-13T05:30:43+00:00
+updated_at: 2026-12-13T05:56:07+00:00
 closed_at: 2026-12-13T05:30:43+00:00
 ---
 
@@ -68,14 +68,26 @@ refuses an unreadable one.
 Timers are in the same duty, so every mutation is gated. Pins come
 before operator-stop noting and the cooldown, so a pinned stopped timer
 keeps its #1277 watch-honour-stopped-timer report and no pin spends
-`timer_repaired_at`. A stale problem carries the service
-`timer_problem` resolved, never a second `Triggers` query; its pinned
-service is held under the timer without a start or a timer restart
-around it, and stale with no resolved service keeps the restart.
-Schedule-broken is the one partial case: an unpinned timer may restart,
-then a still-broken timer's service pin is read right before starting
-it; pinned or invalid starts no service, but the row stays failing with
-the remaining problem and only the restart, under the existing cooldown.
+`timer_repaired_at`. A timer restart is itself a start of its service:
+`systemd.timer(5)` has a `Persistent=true` calendar timer trigger a
+missed service immediately on activation, which a cold review caught in
+the first cut's schedule-broken restart-then-check order. So `Triggers`
+is resolved before any pin read — by `timer_problem` for a stale timer,
+by the watch for a schedule-broken one, never a second query for the
+repair or its fallback start — the timer's own pin is read first, then
+the resolved service's. A pinned triggered service holds the whole
+repair in every form (stale; active with no next elapse; inactive with
+`repair_stopped`; failed), with no restart, no cooldown and one
+`pin_notice`, and an invalid service pin fails closed before any
+mutation. `Triggers` giving no usable answer is could-not-check with
+pin state kept, unless the timer's own pin already holds it. An answer
+naming no one checkable unit — empty, as real systemd answers a
+not-found timer (checked locally), or several or malformed units —
+proves no pin can be checked, so the confirmed problem, stale included,
+stays failing and alerting, unrepaired and with no cooldown spent,
+rather than restarting on the assumption there is no service. That
+costs the futile restart of a not-found timer and any repair of a timer
+whose `Triggers` is not one plain unit name; both now alert instead.
 
 Scope is `unit_repair` only. The herdr duty's `herdr_unit` start and
 restore's boot unit starts are unchanged and do not read these pins;
@@ -84,10 +96,16 @@ the embed check is current.
 
 Evidence, wrappers unset and one focused target: the acceptance test was
 red first (the pinned unit was reset-failed and started), then 31
-focused Rust tests passed — the reader, unit, timer, cooldown, partial
-and full-watch persistence cases plus the existing #961
+focused Rust tests passed — the reader, unit, timer, cooldown and
+full-watch persistence cases plus the existing #961
 agentctl-watch-timer-repair-loop, #1277 watch-honour-stopped-timer,
-unchecked and duty tests, with Triggers counts. Clippy
-`agentctl --all-targets -D warnings`, `cargo fmt --check`, embed and
-issue-parse checks clean. Broad validation was not run, so the landing
-gate remains unverified.
+unchecked and duty tests, with Triggers counts. The cold-review fix was
+likewise red first (the schedule-broken timer was restarted around its
+pinned service, and around a refused `Triggers`), then 28 focused
+timer and pin tests passed, asserting no `restart <timer>` at all for
+pinned or invalid service pins in the no-elapse, inactive
+`repair_stopped` and failed forms, and no restart for refused, empty or
+several-unit `Triggers`, stale included. Clippy
+`agentctl --all-targets -D warnings`, `cargo fmt --check`, embed,
+client-names and issue-parse checks clean. Broad validation was not
+run, so the landing gate remains unverified.

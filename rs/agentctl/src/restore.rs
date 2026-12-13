@@ -6393,9 +6393,11 @@ enum TimerProblemKind {
 struct TimerProblem {
     detail: String,
     kind: TimerProblemKind,
-    /// The service a stale timer triggers, as `timer_problem` resolved
-    /// it (#1422): repair and its pin read use this, never a second
-    /// `Triggers` query that can fail or answer differently.
+    /// The one checkable unit a timer triggers (#1422), as
+    /// `timer_problem` resolved it for a stale timer or the watch
+    /// resolved it for a schedule-broken one, before any pin read:
+    /// repair and its pin read use this, never a second `Triggers`
+    /// query that can fail or answer differently.
     service: Option<String>,
 }
 
@@ -6807,7 +6809,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
             });
         }
         for timer in &config.timers {
-            let problem = match timer_problem(host, timer) {
+            let mut problem = match timer_problem(host, timer) {
                 Err(reason) => {
                     findings.push(unchecked("timer", &timer.unit, reason, Value::Null));
                     continue;
@@ -6839,20 +6841,34 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                 }
                 Ok(Some(problem)) => problem,
             };
+            // A timer restart is itself a start of its service
+            // (#1422): systemd.timer(5) has a Persistent=true calendar
+            // timer trigger a missed service immediately on
+            // activation. So a schedule-broken timer's Triggers is
+            // resolved here, before any pin read, as timer_problem
+            // already resolved a stale timer's; an operator-stopped
+            // timer is never repaired and needs none.
+            let mut triggers_error = None;
+            if problem.kind == TimerProblemKind::ScheduleBroken {
+                match triggered_service(host, timer) {
+                    Ok(service) => problem.service = service,
+                    Err(reason) => triggers_error = Some(reason),
+                }
+            }
             // Pins before check-only, operator-stopped noting and the
             // cooldown (#1422): a pinned stopped timer does not consume
             // its #1277 report, and no held pin spends timer_repaired_at.
-            // The timer's own pin first, then a stale timer's resolved
-            // service, which is held under the timer subject and never
-            // restarted around. A schedule-broken timer's service is
-            // read only at its fallback, below.
+            // The timer's own pin first, so it holds even when Triggers
+            // could not be read, then the resolved service's, held
+            // under the timer subject and never restarted around.
             let gate = match pin_for(registry, &timer.unit) {
                 Ok(Some(pin)) => Ok(Some((timer.unit.clone(), pin))),
+                Ok(None) if triggers_error.is_some() => Ok(None),
                 Ok(None) => match &problem.service {
-                    Some(service) if problem.kind == TimerProblemKind::Stale => {
+                    Some(service) => {
                         pin_for(registry, service).map(|pin| pin.map(|pin| (service.clone(), pin)))
                     }
-                    _ => Ok(None),
+                    None => Ok(None),
                 },
                 Err(error) => Err(error),
             };
@@ -6881,7 +6897,40 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     ));
                     continue;
                 }
-                Ok(None) => forget_pin(pin_noted, "timer", &timer.unit, options.check_only),
+                Ok(None) => {}
+            }
+            // No restart on the assumption there is no service
+            // (#1422). Triggers giving no usable answer is
+            // could-not-check, pin state kept. An answer naming no
+            // one checkable unit -- empty, as real systemd answers a
+            // not-found timer, or several or malformed units, which
+            // triggered_service filters out -- proves no pin can be
+            // checked, so the confirmed problem stays failing and
+            // alerting, unrepaired and with no cooldown spent. A
+            // stale timer with no resolved service is the same case,
+            // not a timer restart.
+            if let Some(reason) = triggers_error {
+                findings.push(unchecked(
+                    "timer",
+                    &timer.unit,
+                    format!("{}; not restarted: {reason}", problem.detail),
+                    Value::Null,
+                ));
+                continue;
+            }
+            forget_pin(pin_noted, "timer", &timer.unit, options.check_only);
+            if problem.kind != TimerProblemKind::StoppedByOperator && problem.service.is_none() {
+                findings.push(finding(
+                    "timer",
+                    &timer.unit,
+                    false,
+                    format!(
+                        "{}; not restarted, Triggers names no checkable unit",
+                        problem.detail
+                    ),
+                    Value::Null,
+                ));
+                continue;
             }
             if options.check_only {
                 findings.push(finding(
@@ -6942,77 +6991,28 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     let _ = systemctl(host, "restart", &timer.unit);
                     repair.push(format!("systemctl --user restart {}", timer.unit));
                 }
-                // The service timer_problem resolved; stale with none
-                // resolved keeps the timer restart (#1422).
-                TimerProblemKind::Stale => match &problem.service {
-                    Some(service) => {
+                // The service timer_problem resolved; no resolved
+                // service was refused above, never a restart (#1422).
+                TimerProblemKind::Stale => {
+                    if let Some(service) = &problem.service {
                         let _ = systemctl(host, "start", service);
                         repair.push(format!("systemctl --user start {service}"));
                     }
-                    None => {
-                        let _ = systemctl(host, "restart", &timer.unit);
-                        repair.push(format!("systemctl --user restart {}", timer.unit));
-                    }
-                },
+                }
                 // Handled above: a stopped timer is reported, never started (#1277).
                 TimerProblemKind::StoppedByOperator => {}
             }
             let mut remaining = timer_problem(host, timer);
-            let still_detail = match &remaining {
-                Ok(Some(still)) if problem.kind == TimerProblemKind::ScheduleBroken => {
-                    Some(still.detail.clone())
-                }
-                _ => None,
-            };
-            if let Some(still_detail) = still_detail {
+            if problem.kind == TimerProblemKind::ScheduleBroken && matches!(remaining, Ok(Some(_)))
+            {
                 // A timer whose only trigger counts from its service's last run has no base until
-                // that service runs once in this service manager.
-                if let Ok(triggers) = show(host, &timer.unit, &["Triggers"]) {
-                    if let Some(service) = triggers.get("Triggers").filter(|value| unit_name(value))
-                    {
-                        // The one partial case (#1422): the unpinned
-                        // timer was already restarted, because that alone
-                        // can fix it, so the service pin is read only
-                        // here, right before starting it. Pinned or
-                        // invalid starts no service, but the row stays
-                        // failing with the remaining problem and the
-                        // restart; the cooldown governs later passes.
-                        match pin_for(registry, service) {
-                            Ok(None) => {
-                                let _ = systemctl(host, "start", service);
-                                repair.push(format!("systemctl --user start {service}"));
-                                remaining = timer_problem(host, timer);
-                            }
-                            Ok(Some(pin)) => {
-                                findings.push(with_pin(
-                                    finding(
-                                        "timer",
-                                        &timer.unit,
-                                        false,
-                                        format!(
-                                            "{still_detail}; {service} not started, pinned by {}",
-                                            pin_words(&pin, service)
-                                        ),
-                                        json!({"actions": repair}),
-                                    ),
-                                    &pin,
-                                ));
-                                continue;
-                            }
-                            Err(error) => {
-                                findings.push(invalid_pin_finding(
-                                    "timer",
-                                    &timer.unit,
-                                    format!("{still_detail}; {service} not started, invalid pin"),
-                                    &error,
-                                    json!({"actions": repair}),
-                                    pin_noted,
-                                    options.check_only,
-                                ));
-                                continue;
-                            }
-                        }
-                    }
+                // that service runs once in this service manager. The
+                // service the pin gate already resolved and cleared
+                // (#1422), never a second Triggers query.
+                if let Some(service) = &problem.service {
+                    let _ = systemctl(host, "start", service);
+                    repair.push(format!("systemctl --user start {service}"));
+                    remaining = timer_problem(host, timer);
                 }
             }
             let remaining = match remaining {

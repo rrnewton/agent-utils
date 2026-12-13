@@ -4668,21 +4668,9 @@ fn watch_believes_a_not_found_timer_only_when_list_timers_agrees() {
         "",
     );
     host.answer("list-timers --all", 0, "", "");
-    for _ in 0..2 {
-        host.answer(
-            "show tick.timer --timestamp=unix -p ActiveState",
-            0,
-            inactive,
-            "",
-        );
-        host.answer(
-            "show tick.timer --timestamp=unix -p LoadState",
-            0,
-            not_found,
-            "",
-        );
-        host.answer("list-timers --all", 0, "", "");
-    }
+    // Real systemd answers an empty Triggers for a not-found timer, so
+    // no triggered unit's pin can be checked (#1422): the confirmed
+    // problem still fails and alerts, but nothing is restarted.
     host.answer(
         "show tick.timer --timestamp=unix -p Triggers",
         0,
@@ -4694,8 +4682,10 @@ fn watch_believes_a_not_found_timer_only_when_list_timers_agrees() {
     assert_eq!(timer["ok"], false, "{timer}");
     assert_eq!(
         timer["detail"],
-        "timer is not loaded (LoadState=not-found) and systemctl --user list-timers --all does not list it"
+        "timer is not loaded (LoadState=not-found) and systemctl --user list-timers --all does not list it; not restarted, Triggers names no checkable unit"
     );
+    assert_eq!(timer["repair"], Value::Null, "{timer}");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
 }
 
 /// One stopped-timer pass's worth of systemctl answers (#1277).
@@ -4773,12 +4763,16 @@ fn watch_restarts_a_stopped_timer_only_when_its_entry_opts_in() {
         "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=1d 2h\nLastTriggerUSec=@1999999990\n",
         "",
     );
-    host.answer(
-        "show audit.timer --timestamp=unix -p Triggers",
-        0,
-        "Triggers=audit.service\n",
-        "",
-    );
+    // Triggers once before the restart, to gate its service's pin
+    // (#1422), and once for the repaired timer's service check.
+    for _ in 0..2 {
+        host.answer(
+            "show audit.timer --timestamp=unix -p Triggers",
+            0,
+            "Triggers=audit.service\n",
+            "",
+        );
+    }
     host.answer(
         "show audit.service",
         0,
@@ -5270,6 +5264,12 @@ fn watch_pinned_stopped_timer_is_held_and_consumes_no_stop_report() {
         "LoadState=loaded\nActiveState=inactive\n",
         "",
     );
+    host.answer(
+        "show audit.timer --timestamp=unix -p Triggers",
+        0,
+        "Triggers=audit.service\n",
+        "",
+    );
     let mut state = PinState::default();
     let findings = pin_pass(&fixture, &host, &config, &mut state, false);
     let timer = finding_for(&findings, "timer", "audit.timer");
@@ -5462,15 +5462,15 @@ fn watch_pin_is_read_before_the_timer_cooldown() {
     assert_eq!(command_count(&host, "start observer.service"), 1);
 }
 
-/// A schedule-broken observer still broken after its restart, with
-/// the fallback `Triggers` answer.
-fn script_broken_observer(host: &ScriptedHost) {
-    let never = "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=infinity\nLastTriggerUSec=@1990000000\n";
-    for _ in 0..2 {
+/// One schedule-broken observer problem, without its `Triggers`
+/// answer: active with no next elapse, or a loaded inactive or
+/// failed timer.
+fn script_broken_observer(host: &ScriptedHost, active: &str) {
+    if active == "active" {
         host.answer(
             "show observer.timer --timestamp=unix -p ActiveState",
             0,
-            never,
+            "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=infinity\nLastTriggerUSec=@1990000000\n",
             "",
         );
         host.answer(
@@ -5479,58 +5479,221 @@ fn script_broken_observer(host: &ScriptedHost) {
             "SubState=waiting\n",
             "",
         );
+    } else {
+        host.answer(
+            "show observer.timer --timestamp=unix -p ActiveState",
+            0,
+            &format!(
+                "ActiveState={active}\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=\nLastTriggerUSec=@1990000000\n"
+            ),
+            "",
+        );
+        host.answer(
+            "show observer.timer --timestamp=unix -p LoadState",
+            0,
+            &format!("LoadState=loaded\nActiveState={active}\n"),
+            "",
+        );
     }
+}
+
+fn script_observer_triggers(host: &ScriptedHost, triggers: &str) {
     host.answer(
         "show observer.timer --timestamp=unix -p Triggers",
         0,
-        "Triggers=observer.service\n",
+        &format!("Triggers={triggers}\n"),
         "",
     );
 }
 
+/// The observer entry that makes `active` schedule-broken: only an
+/// inactive timer needs `repair_stopped` to take that path.
+fn broken_observer_config(fixture: &Fixture, active: &str) -> RestoreConfig {
+    let mut config = timer_config(fixture, "observer.timer");
+    config.timers[0].repair_stopped = active == "inactive";
+    config
+}
+
 #[test]
-fn watch_schedule_broken_timer_restarts_but_never_starts_a_pinned_service() {
-    for (reason, pinned) in [("service held", true), ("", false)] {
+fn watch_schedule_broken_timer_never_restarts_around_a_service_pin() {
+    // A timer restart is itself a start of its service (#1422): a
+    // Persistent=true calendar timer triggers a missed service
+    // immediately on activation. So in every schedule-broken form a
+    // pinned service holds the whole repair, with no restart at all,
+    // and an invalid service pin fails closed before any mutation.
+    for active in ["active", "inactive", "failed"] {
+        for (reason, pinned) in [("service held", true), ("", false)] {
+            let fixture = Fixture::new();
+            let host = ScriptedHost::new();
+            let registry = fixture.root.join("registry");
+            let config = broken_observer_config(&fixture, active);
+            let pin = write_turnover_pin(&registry, "observer.service", reason);
+            script_broken_observer(&host, active);
+            script_observer_triggers(&host, "observer.service");
+            let mut state = PinState::default();
+            let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+            let timer = finding_for(&findings, "timer", "observer.timer");
+            if pinned {
+                assert_eq!(timer["ok"], true, "{active}: {timer}");
+                assert_eq!(timer["pinned"], true, "{active}: {timer}");
+                assert_eq!(timer["pin_notice"], true, "{active}: {timer}");
+                assert_eq!(
+                    timer["pin_path"],
+                    pin.display().to_string(),
+                    "{active}: {timer}"
+                );
+                assert!(
+                    timer["detail"].as_str().unwrap().contains("held by")
+                        && timer["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("for observer.service: service held"),
+                    "{active}: {timer}"
+                );
+            } else {
+                assert_eq!(timer["ok"], false, "{active}: {timer}");
+                assert!(timer.get("pinned").is_none(), "{active}: {timer}");
+                assert!(timer.get("pin_notice").is_none(), "{active}: {timer}");
+                assert!(
+                    timer["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("nothing repaired, invalid pin")
+                        && timer["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("names no reason"),
+                    "{active}: {timer}"
+                );
+            }
+            assert_eq!(timer["repair"], Value::Null, "{active}: {timer}");
+            assert!(timer.get("cooldown").is_none(), "{active}: {timer}");
+            assert!(state.repaired.is_empty(), "{active}: {:?}", state.repaired);
+            assert!(state.stopped.is_empty(), "{active}: {:?}", state.stopped);
+            assert_eq!(
+                command_count(&host, "restart observer.timer"),
+                0,
+                "{active}"
+            );
+            assert!(!changed_anything(&host), "{active}: {:?}", host.commands());
+            assert_eq!(
+                command_count(&host, "-p Triggers"),
+                1,
+                "{active}: {:?}",
+                host.commands()
+            );
+        }
+    }
+}
+
+#[test]
+fn watch_timer_restart_needs_a_checkable_trigger() {
+    // No restart on the assumption there is no service (#1422).
+    // Triggers refused twice is could-not-check and keeps pin state;
+    // an answer naming no one checkable unit (empty, as a not-found
+    // timer answers, or several units) keeps the confirmed problem
+    // failing, unrepaired and with no cooldown spent.
+    let noted = |state: &mut PinState| {
+        state
+            .noted
+            .insert("timer:observer.timer".to_owned(), "old pin".to_owned());
+    };
+    for timer_pinned in [false, true] {
         let fixture = Fixture::new();
         let host = ScriptedHost::new();
-        let registry = fixture.root.join("registry");
-        let config = timer_config(&fixture, "observer.timer");
-        write_turnover_pin(&registry, "observer.service", reason);
-        script_broken_observer(&host);
+        let config = broken_observer_config(&fixture, "inactive");
+        if timer_pinned {
+            write_turnover_pin(
+                &fixture.root.join("registry"),
+                "observer.timer",
+                "timer held",
+            );
+        }
+        script_broken_observer(&host, "inactive");
+        for _ in 0..2 {
+            host.answer(
+                "show observer.timer --timestamp=unix -p Triggers",
+                1,
+                "",
+                REFUSED,
+            );
+        }
         let mut state = PinState::default();
+        noted(&mut state);
         let findings = pin_pass(&fixture, &host, &config, &mut state, false);
         let timer = finding_for(&findings, "timer", "observer.timer");
-        // The timer is still broken, so this row fails either way and
-        // carries only the restart.
-        assert_eq!(timer["ok"], false, "{timer}");
-        assert_eq!(
-            timer["repair"]["actions"],
-            json!(["systemctl --user restart observer.timer"]),
-            "{timer}"
-        );
-        assert!(
-            timer["detail"]
-                .as_str()
-                .unwrap()
-                .contains("will never fire again")
-                && timer["detail"]
+        if timer_pinned {
+            // The timer's own pin already holds every repair, so the
+            // unread Triggers cannot unhold it into could-not-check.
+            assert_eq!(timer["ok"], true, "{timer}");
+            assert_eq!(timer["pinned"], true, "{timer}");
+        } else {
+            assert_eq!(timer["ok"], Value::Null, "{timer}");
+            assert_eq!(timer["warning"], "could-not-check", "{timer}");
+            assert!(
+                timer["detail"]
                     .as_str()
                     .unwrap()
-                    .contains("observer.service not started"),
-            "{timer}"
-        );
-        assert_eq!(timer.get("pinned").is_some(), pinned, "{timer}");
-        assert!(timer.get("pin_notice").is_none(), "{timer}");
-        assert_eq!(command_count(&host, "restart observer.timer"), 1);
-        assert_eq!(command_count(&host, "start observer.service"), 0);
+                    .contains("timer is inactive; not restarted:"),
+                "{timer}"
+            );
+            assert_eq!(state.noted.len(), 1, "could-not-check keeps pin state");
+            assert_eq!(state.noted["timer:observer.timer"], "old pin");
+        }
+        assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+        assert!(!changed_anything(&host), "{:?}", host.commands());
         assert_eq!(
             command_count(&host, "-p Triggers"),
-            1,
+            2,
             "{:?}",
             host.commands()
         );
-        assert_eq!(state.repaired.len(), 1, "the cooldown governs later passes");
     }
+    // Schedule-broken and stale alike: the stale restart with no
+    // resolved service was the same assumption.
+    for triggers in ["", "observer.service other.service"] {
+        let fixture = Fixture::new();
+        let host = ScriptedHost::new();
+        let config = broken_observer_config(&fixture, "failed");
+        script_broken_observer(&host, "failed");
+        script_observer_triggers(&host, triggers);
+        let mut state = PinState::default();
+        noted(&mut state);
+        let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+        let timer = finding_for(&findings, "timer", "observer.timer");
+        assert_eq!(timer["ok"], false, "{triggers:?}: {timer}");
+        assert_eq!(
+            timer["detail"], "timer is failed; not restarted, Triggers names no checkable unit",
+            "{triggers:?}: {timer}"
+        );
+        assert_eq!(timer["repair"], Value::Null, "{timer}");
+        assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+        assert!(state.noted.is_empty(), "seen unpinned forgets the notice");
+        assert!(!changed_anything(&host), "{:?}", host.commands());
+    }
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = timer_config(&fixture, "observer.timer");
+    host.answer(
+        "show observer.timer --timestamp=unix -p ActiveState",
+        0,
+        "ActiveState=active\nNextElapseUSecRealtime=\nNextElapseUSecMonotonic=1d 2h\nLastTriggerUSec=@1990000000\n",
+        "",
+    );
+    script_observer_triggers(&host, "");
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], false, "{timer}");
+    assert!(
+        timer["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with("; not restarted, Triggers names no checkable unit"),
+        "{timer}"
+    );
+    assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
 }
 
 #[test]

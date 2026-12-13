@@ -1862,13 +1862,19 @@ consuming that notice, a timer's failed service stays failing beside its
 pin, and could-not-check stays could-not-check. An empty or unreadable pin
 is not a pin, but it fails the row, healthy ones included, and starts
 nothing it gates rather than repairing anyway. A pinned timer consumes no
-operator-stop report or repair cooldown; a stale timer whose resolved
-service is pinned is held without starting that service or restarting the
-timer around it. The one partial case is a schedule-broken unpinned timer:
-it may restart, because that alone can fix it, and only if it remains
-broken is the triggered service's pin read, right before starting it — a
-pinned or invalid service is not started, the row stays failing with the
-remaining problem and the restart, and the cooldown governs later passes.
+operator-stop report or repair cooldown. A timer restart is itself a start
+of its service — a `Persistent=true` calendar timer triggers a missed
+service immediately on activation — so a stale or schedule-broken timer's
+`Triggers` is resolved before any pin read, and a pinned triggered service
+holds the whole repair in every form (active with no next elapse, inactive
+with `repair_stopped`, or failed), with no restart, no cooldown spent, and
+the usual one `pin_notice`; an invalid service pin likewise fails closed
+before any mutation. If `Triggers` gives no usable answer the row is
+could-not-check and nothing is restarted, unless the timer's own pin
+already holds it; an answer naming no one checkable unit (empty, as a
+not-found timer answers, or several or malformed units) keeps the confirmed
+problem failing and alerting, unrepaired and with no cooldown spent, rather
+than restarting on the assumption there is no service.
 `--check-only` shows held rows and mutates no pin state. Only the
 `unit_repair` duty is gated: the `herdr` duty's start and restore's boot
 unit starts do not read these pins.
