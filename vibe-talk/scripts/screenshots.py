@@ -13596,13 +13596,28 @@ def ensure_playwright() -> None:
             "The python3 'playwright' package is not installed.", INSTALL_HINT
         ) from error
     with sync_playwright() as playwright:
-        # `executable_path` reports where the browser WOULD be; it does not check that it is there.
-        path = playwright.chromium.executable_path
-        if not path or not os.path.exists(path):
-            raise PlaywrightMissing(
-                f"Playwright is installed but its Chromium browser is not at {path}.",
-                BROWSER_INSTALL_HINT,
-            )
+        prove_browser(playwright)
+
+
+def prove_browser(playwright: Playwright) -> None:
+    """Prove the browser by launching it headless and closing it again.
+
+    `executable_path` names the full Chromium, but a headless launch runs the
+    headless shell when only that is installed — so requiring the full binary
+    to exist refused hosts whose screenshots would have run (devbig030,
+    chromium_headless_shell-1228 without chromium-1228). Launching is the
+    only check that tells those apart.
+    """
+    path = playwright.chromium.executable_path
+    try:
+        browser = playwright.chromium.launch()
+    except Exception as error:
+        raise PlaywrightMissing(
+            f"Playwright is installed but its Chromium browser would not launch "
+            f"(full Chromium would be at {path}): {error}",
+            BROWSER_INSTALL_HINT,
+        ) from error
+    browser.close()
 
 
 def open_browser(playwright: Playwright) -> Browser:
@@ -14728,6 +14743,47 @@ def check_dependency_message_controls() -> list[str]:
     browser = PlaywrightMissing("browser missing", BROWSER_INSTALL_HINT)
     if "playwright install chromium" not in str(browser):
         problems.append("the missing-browser error does not name the install command.")
+
+    class FakeBrowser:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FakeChromium:
+        executable_path = "/nonexistent/chromium-1228/chrome-linux64/chrome"
+
+        def __init__(self, fails: bool) -> None:
+            self.fails = fails
+            self.browser = FakeBrowser()
+
+        def launch(self) -> FakeBrowser:
+            if self.fails:
+                raise RuntimeError("Executable doesn't exist")
+            return self.browser
+
+    class FakePlaywright:
+        def __init__(self, fails: bool) -> None:
+            self.chromium = FakeChromium(fails)
+
+    # A headless-shell-only install: the full binary is absent, launch works.
+    shell_only = FakePlaywright(fails=False)
+    try:
+        prove_browser(shell_only)  # type: ignore[arg-type]
+        if not shell_only.chromium.browser.closed:
+            problems.append("the browser proof launched a browser and left it running.")
+    except Exception as error:
+        problems.append(
+            f"a headless-shell-only install is refused before launch ({error}), so a host "
+            "whose screenshots would run is told to install a browser it does not need."
+        )
+    try:
+        prove_browser(FakePlaywright(fails=True))  # type: ignore[arg-type]
+        problems.append("a browser that will not launch passes the browser proof.")
+    except PlaywrightMissing as error:
+        if "chromium-1228" not in str(error) or "playwright install chromium" not in str(error):
+            problems.append("the launch failure does not name what is missing and the fix.")
     return problems
 
 
@@ -14952,6 +15008,7 @@ SELF_TEST_CHECKS = (
     "the failed-summary state runs last, because it empties the store on its way in",
     "the missing-package error carries the pip install command",
     "the missing-browser error carries the browser install command",
+    "a headless-shell-only install launches and closes, and a browser that will not launch is named",
     "removing viewport-fit=cover from the markup is reported",
     "the fake socket still provides everything web/voice.js uses",
     "an uncaught page error is reported instead of being photographed",
