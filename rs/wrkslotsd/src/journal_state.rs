@@ -1469,6 +1469,115 @@ fn git_ref_name(value: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// The exact bytes of a persisted ref (#2790, Python `_persisted_ref`):
+/// valid UTF-8 as itself, each undecodable byte as literal `\udcXX`
+/// text. Git forbids a backslash in a ref, so any other backslash is
+/// no ref a writer produced. `None` for such a spelling.
+fn persisted_ref_bytes(value: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let mut rest = value;
+    while let Some(at) = rest.find('\\') {
+        bytes.extend_from_slice(rest[..at].as_bytes());
+        let escape = rest.get(at..at + 6)?;
+        let hex = escape.strip_prefix("\\udc")?;
+        if !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return None;
+        }
+        let byte = u8::from_str_radix(hex, 16).ok()?;
+        if byte < 0x80 {
+            return None;
+        }
+        bytes.push(byte);
+        rest = &rest[at + 6..];
+    }
+    bytes.extend_from_slice(rest.as_bytes());
+    // Canonical only: escapes naming bytes that are valid UTF-8
+    // together are no spelling a writer produced (Python's
+    // round-trip check refuses them too).
+    (crate::transfer_write::python_bytes_text(&bytes) == value).then_some(bytes)
+}
+
+/// `git_ref_name` over exact ref bytes: Git places no rule on bytes
+/// at or above 0x80, and a name whose bytes are not the UTF-8 of its
+/// text only where an escape named them round-trips by construction.
+fn git_ref_bytes_name(bytes: &[u8], label: &str, shown: &str) -> Result<()> {
+    let parts: Vec<&[u8]> = bytes.split(|byte| *byte == b'/').collect();
+    let invalid = !bytes.starts_with(b"refs/")
+        || parts.len() < 2
+        || parts
+            .iter()
+            .any(|part| part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock"))
+        || bytes.windows(2).any(|pair| pair == b".." || pair == b"@{")
+        || bytes.ends_with(b".")
+        || bytes.iter().any(|byte| *byte < 0x20 || *byte == 0x7f)
+        || bytes.iter().any(|byte| b" ~^:?*[\\".contains(byte));
+    if invalid {
+        return Err(format!("invalid full {label} {shown:?}"));
+    }
+    Ok(())
+}
+
+/// Python `_display_ref` of a persisted ref: undecodable bytes as
+/// `\xXX`, a character Python does not count printable as its repr
+/// escape. The standard library has no general category, so the
+/// non-printable side is the controls, whitespace, format controls,
+/// private use and noncharacters; an unassigned code point outside
+/// those is shown as itself here where the writing Python escaped
+/// it, and such a journal refuses as differing from its inputs
+/// rather than being misjudged.
+fn display_persisted_ref(value: &str) -> String {
+    let Some(bytes) = persisted_ref_bytes(value) else {
+        return value.to_owned();
+    };
+    let mut out = String::new();
+    let mut rest: &[u8] = &bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(text) => {
+                for ch in text.chars() {
+                    push_display_char(&mut out, ch);
+                }
+                return out;
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                for ch in std::str::from_utf8(&rest[..valid])
+                    .unwrap_or_default()
+                    .chars()
+                {
+                    push_display_char(&mut out, ch);
+                }
+                out.push_str(&format!("\\x{:02x}", rest[valid]));
+                rest = &rest[valid + 1..];
+            }
+        }
+    }
+}
+
+fn push_display_char(out: &mut String, ch: char) {
+    let code = ch as u32;
+    let nonprintable = ch.is_control()
+        || (ch.is_whitespace() && ch != ' ')
+        || crate::evidence::is_unicode_format_control(ch)
+        || (0xe000..=0xf8ff).contains(&code)
+        || (0xf0000..=0xffffd).contains(&code)
+        || (0x100000..=0x10fffd).contains(&code)
+        || (0xfdd0..=0xfdef).contains(&code)
+        || code & 0xfffe == 0xfffe;
+    if !nonprintable {
+        out.push(ch);
+    } else if code <= 0xff {
+        out.push_str(&format!("\\x{code:02x}"));
+    } else if code <= 0xffff {
+        out.push_str(&format!("\\u{code:04x}"));
+    } else {
+        out.push_str(&format!("\\U{code:08x}"));
+    }
+}
+
 struct RowItem {
     machine: String,
     slot: String,
@@ -1669,10 +1778,12 @@ fn branch_validation(receipt: &Map<String, Value>) -> Result<String> {
         "absent-agent receipt.local_branch_rescue",
     )?;
     let already = receipt.get("disposition").and_then(Value::as_str) == Some("already-on-remote");
-    let remote_ref = receipt
-        .get("remote_ref")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
+    let remote_ref = display_persisted_ref(
+        receipt
+            .get("remote_ref")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
     let source_head = receipt
         .get("source_head")
         .and_then(Value::as_str)
@@ -1814,7 +1925,7 @@ fn absent_archive_entry(
         validation.push(Value::String(
             if map.get("disposition").and_then(Value::as_str) == Some("already-on-remote") {
                 let tip = map.get("remote_ref_tip").and_then(Value::as_str).unwrap_or_default();
-                format!("checkout {checkout}: recorded slot HEAD {source_head} was already contained in existing remote ref {remote_ref} at tip {tip}; recovery pushed nothing and re-verified the containment with git merge-base --is-ancestor against a freshly fetched copy of that ref")
+                format!("checkout {checkout}: recorded slot HEAD {source_head} was already contained in existing remote ref {} at tip {tip}; recovery pushed nothing and re-verified the containment with git merge-base --is-ancestor against a freshly fetched copy of that ref", display_persisted_ref(remote_ref))
             } else if has_witnesses {
                 format!("checkout {checkout}: recorded slot HEAD {source_head} preserved at remote rescue ref {remote_ref} and read back at {salvage}")
             } else {
@@ -2190,7 +2301,12 @@ fn absent_agent_shape(raw: &Map<String, Value>, journal_machine: &str) -> Result
                 let name = as_str(&entry["checkout"], &format!("{label}.checkout"))?.to_owned();
                 let reference = as_str(&entry["remote_ref"], &format!("{label}.remote_ref"))?;
                 let tip = as_str(&entry["tip"], &format!("{label}.tip"))?;
-                if git_ref_name(reference, &format!("{label}.remote_ref")).is_err() {
+                // The persisted spelling (#2790): the receipts and
+                // archive below hold it verbatim, Git's rules judge
+                // the bytes it names.
+                if persisted_ref_bytes(reference).is_none_or(|bytes| {
+                    git_ref_bytes_name(&bytes, &format!("{label}.remote_ref"), reference).is_err()
+                }) {
                     return Err(format!("{label}.remote_ref is invalid"));
                 }
                 if !is_sha(tip) {

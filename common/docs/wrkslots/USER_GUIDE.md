@@ -3171,7 +3171,10 @@ own remote before its exact stale Git worktree registration is removed, in one o
   fetched and searched, because a hosting service can advertise one or two refs per review. Any
   ref name Git accepts qualifies, including one of only two components such as `refs/stash` and one
   whose bytes are not UTF-8: names reach Git as their exact bytes, and output shows unprintable
-  characters escaped. The remote's refs are read fresh and fetched only into a temporary
+  characters escaped. Persisted JSON (the journal, archive, events and salvage evidence) holds such
+  a ref with each undecodable byte as literal `\udcXX` text, which readers decode back to the
+  exact bytes; a ref can hold no backslash, so the spelling is unambiguous, and a valid UTF-8 ref
+  is stored unchanged. The remote's refs are read fresh and fetched only into a temporary
   repository, under numbered names in `refs/wrkslots-fetched/`; no ref in the local repository,
   including `refs/remotes/*`, is read or
   changed, although fetched objects are stored in its object store. The plan prints the chosen ref

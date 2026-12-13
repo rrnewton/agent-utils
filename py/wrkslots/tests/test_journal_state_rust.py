@@ -9,6 +9,7 @@ validator returns nothing, so the expected output is the journal as stored.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -532,7 +533,9 @@ def test_parse_journal_ownerless_cache_refusals(tmp_path: Path, mutate: str) -> 
     assert fragment in result.stderr
 
 
-def _absent_agent_journal(modern: bool) -> dict[str, object]:
+def _absent_agent_journal(
+    modern: bool, containing_ref: str | None = None
+) -> dict[str, object]:
     record = _record("slot-a", "agent-a")
     record_obj = wrkslots_cli._record_from_obj(record, "fixture record")
     item = wrkslots_cli.AbsentAgentRow(
@@ -544,8 +547,11 @@ def _absent_agent_journal(modern: bool) -> dict[str, object]:
     witnesses = (
         wrkslots_cli._AbsentAgentBranchWitness("repo", "refs/heads/suite/work", "present", SHA),
     )
+    containment = (
+        None if containing_ref is None else {"repo": (containing_ref, "c" * 40)}
+    )
     planned = wrkslots_cli._absent_agent_planned_receipts(
-        record_obj, witnesses, include_branch_witness=modern, containment=None
+        record_obj, witnesses, include_branch_witness=modern, containment=containment
     )
     journal: dict[str, object] = {
         "schema": 2,
@@ -568,6 +574,12 @@ def _absent_agent_journal(modern: bool) -> dict[str, object]:
             record_obj, item, "2026-10-26T02:00:00Z", planned
         ),
     }
+    if containment is not None:
+        journal["remote_containment"] = wrkslots_cli._absent_agent_containment_to_obj(
+            containment
+        )
+        journal["phase"] = "preserved"
+        journal["preserved"] = [dict(receipt) for receipt in planned]
     if modern:
         journal["branch_witnesses"] = [
             {
@@ -615,6 +627,76 @@ def test_parse_journal_absent_agent_refusals(tmp_path: Path, mutate: str) -> Non
     result = _rust(root, name)
     assert result.returncode == 1
     assert fragment in result.stderr
+
+
+@pytest.mark.parametrize(
+    "exact",
+    [b"refs/archive/not-utf8-\xff", "refs/archive/no\u00a0break".encode()],
+    ids=["not-utf8", "no-break-space"],
+)
+def test_parse_journal_absent_agent_unusual_containing_ref_crosses_editions(
+    tmp_path: Path, exact: bytes
+) -> None:
+    """#2790: Python's persisted containing ref parses in Rust, and
+    the Python-written event chain holding it replays there."""
+
+    root = _root(tmp_path)
+    name = "ACTIVE.node-a.journal"
+    journal = _absent_agent_journal(modern=True, containing_ref=os.fsdecode(exact))
+    # Legitimate JSON only: no lone surrogate in journal or receipts.
+    json.dumps(journal, ensure_ascii=False).encode("utf-8")
+    containment = cast(list[dict[str, object]], journal["remote_containment"])
+    assert containment[0]["remote_ref"] == wrkslots_cli._persisted_ref(
+        os.fsdecode(exact)
+    )
+    path = _write(root, name, journal)
+    result = _rust(root, name)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == _expected(root, path)
+    # The same journal as a Python operation-progress event, replayed
+    # by the Rust reader (which refuses a lone surrogate escape).
+    (root / "worktrees" / "ACTIVE.node-a.json").write_text(
+        json.dumps({"schema": 2, "machine": "node-a", "revision": 0, "slots": []})
+    )
+    (root / "worktrees" / "ARCHIVED.node-a.json").write_text(
+        json.dumps({"schema": 2, "machine": "node-a", "revision": 0, "records": []})
+    )
+    config = wrkslots_cli._load_config(str(root), None)
+    wrkslots_cli._write_journal(config, journal)
+    replay = subprocess.run(
+        [str(rust_wrkslotsd()), "rebuild",
+         "--events-dir", str(root / "worktrees" / "EVENTS.node-a"),
+         "--index", str(tmp_path / "rebuild.sqlite3")],
+        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900,
+    )
+    assert replay.returncode == 0, replay.stderr
+
+
+def test_parse_journal_absent_agent_old_surrogate_journal_resumes_in_python(
+    tmp_path: Path,
+) -> None:
+    """#2790: a pre-fix journal's lone surrogate normalizes on read.
+
+    The old hash-chained event is not rewritten (Rust still refuses
+    that chain); Python validation and its next durable write hold
+    the persisted spelling instead of meeting the event backstop.
+    """
+
+    root = _root(tmp_path)
+    exact = os.fsdecode(b"refs/archive/not-utf8-\xff")
+    journal = _absent_agent_journal(modern=True, containing_ref=exact)
+    # Spell every ref as the old writer did: the surrogate itself.
+    old = json.loads(
+        json.dumps(journal).replace("\\\\udcff", "\\udcff")
+    )
+    config = wrkslots_cli._load_config(str(root), None)
+    item, _recorded, _witnesses, planned, archive_entry = (
+        wrkslots_cli._absent_agent_journal_inputs(config, old)
+    )
+    assert item.slot == "slot-a"
+    assert planned[0]["remote_ref"] == "refs/archive/not-utf8-\\udcff"
+    json.dumps(archive_entry, ensure_ascii=False).encode("utf-8")
+    json.dumps(wrkslots_cli._absent_agent_journal_persisted(old), ensure_ascii=False).encode("utf-8")
 
 
 @pytest.mark.parametrize("with_exclusion", [False, True])

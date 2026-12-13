@@ -194,6 +194,10 @@ def test_rename_refuses_a_nested_worktree_of_another_repository(tmp_path: Path) 
     assert "which is not an administrative directory of" in detail
 
 
+@pytest.mark.ordinary_environment(
+    reason="chmod 0 must actually deny the reader: the namespace shards map the user to root, whose DAC override reads it (#2790)"
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
 def test_rename_refuses_an_unreadable_directory(tmp_path: Path) -> None:
     root = _root(tmp_path)
     _exclude_nested_root(root)
@@ -470,6 +474,10 @@ def test_no_command_writes_an_admin_dir(tmp_path: Path) -> None:
     assert git(repository, "worktree", "list", "--porcelain").stdout == listing
 
 
+@pytest.mark.ordinary_environment(
+    reason="chmod 0 must actually deny the reader: the namespace shards map the user to root, whose DAC override reads it (#2790)"
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
 def test_rename_refuses_status_diagnostics_for_an_unreadable_directory(tmp_path: Path) -> None:
     """Per-tree form (#2790 review): status exits 0 but omits the unreadable tree."""
 
@@ -1068,3 +1076,132 @@ def test_fifo_oversized_and_symlink_nested_links_are_headless_in_both_editions(
         _rust("doctor-text", "--root", str(project), "--format", "json"),
     ):
         check(cast(list[dict[str, object]], _json(result)["nested_worktrees"]))
+
+
+def test_persisted_ref_spelling_round_trips_exact_bytes() -> None:
+    """#2790: a ref's persisted spelling is reversible, valid text unchanged."""
+
+    exact = os.fsdecode(b"refs/archive/not-utf8-\xff\xfe")
+    persisted = wrkslots_cli._persisted_ref(exact)
+    assert persisted == "refs/archive/not-utf8-\\udcff\\udcfe"
+    assert os.fsencode(wrkslots_cli._ref_from_persisted(persisted)) == (
+        b"refs/archive/not-utf8-\xff\xfe"
+    )
+    # Valid UTF-8, a no-break space and an astral character included,
+    # is stored as itself; a pre-#2790 lone surrogate decodes as itself.
+    for valid in ("refs/stash", "refs/archive/no\u00a0break", "refs/heads/café-\U0001f600"):
+        assert wrkslots_cli._persisted_ref(valid) == valid
+        assert wrkslots_cli._ref_from_persisted(valid) == valid
+    assert wrkslots_cli._ref_from_persisted(exact) == exact
+    # A backslash no writer produced is left for ref validation to refuse.
+    with pytest.raises(wrkslots_cli.Refusal):
+        wrkslots_cli._validate_git_ref_name(
+            wrkslots_cli._ref_from_persisted("refs/archive/a\\udc41"), "ref"
+        )
+    # Outside surrogateescape's range, and a non-canonical spelling of
+    # valid UTF-8, likewise: the Rust reader refuses both too.
+    for bad in ("refs/archive/a\\ud800", "refs/archive/a\\udcc2\\udca0"):
+        with pytest.raises(wrkslots_cli.Refusal):
+            wrkslots_cli._validate_git_ref_name(wrkslots_cli._ref_from_persisted(bad), "ref")
+
+
+def test_non_utf8_refs_in_salvage_and_record_evidence_are_persisted(
+    tmp_path: Path,
+) -> None:
+    """#2790 sweep: containing, thin-proof, dropped, drift, inventory
+    and nested-evidence refs hold the persisted spelling, and the
+    typed readers decode it back to the exact bytes."""
+
+    sha = "a" * 40
+    containing = os.fsdecode(b"refs/remotes/origin/bad-\xff")
+    checkout = wrkslots_cli.Checkout(
+        name="repo", path="worktrees/slot-a/repo", repository="../upstream-repo",
+        branch="suite/work", start_point=sha, remote="origin",
+        remote_url_sha256="b" * 64, landed_ref="refs/remotes/origin/main",
+        head=sha, containing_remote_refs=(containing,),
+    )
+    stored = wrkslots_cli._checkout_to_obj(checkout)
+    assert stored["containing_remote_refs"] == ["refs/remotes/origin/bad-\\udcff"]
+    assert wrkslots_cli._checkout_from_obj(stored, "checkout") == checkout
+
+    facts = wrkslots_cli._SalvageCandidate(
+        head=sha, status_digest="c" * 64, commit=sha, dirty=False,
+        remote_authority=wrkslots_cli._RemoteAuthority("origin", "b" * 64),
+    )
+    drift = wrkslots_cli._CheckoutDrift(
+        recorded_branch="suite/work",
+        observed_branch=os.fsdecode(b"lane-\xff"),
+        recorded_remote_url_sha256="b" * 64,
+        observed_remote_url_sha256="b" * 64,
+    )
+    payload = wrkslots_cli._local_salvage_receipt_payload(
+        tmp_path, tmp_path / "bundle", "refs/salvage/x", "node-a", "slot-a", 1,
+        checkout, facts, "d" * 64, 1, drift=drift,
+        thin_proof=((os.fsdecode(b"refs/heads/bad-\xfe"), sha),),
+    )
+    json.dumps(payload, ensure_ascii=False).encode("utf-8")  # no lone surrogate anywhere
+    thin = cast(dict[str, object], payload["thin_bundle"])
+    assert thin["proof"] == [{"ref": "refs/heads/bad-\\udcfe", "commit": sha}]
+    receipt = {
+        "disposition": "archived-local",
+        wrkslots_cli._CHECKOUT_DRIFT_RECEIPT_KEY: payload[
+            wrkslots_cli._CHECKOUT_DRIFT_RECEIPT_KEY
+        ],
+    }
+    assert wrkslots_cli._checkout_drift_from_receipt(receipt) == drift
+    metadata = wrkslots_cli._shared_salvage_metadata(
+        sha, "refs/salvage/x", "d" * 64, 1,
+        thin_proof=((os.fsdecode(b"refs/heads/bad-\xfe"), sha),),
+    )
+    assert metadata["thin_proof"] == [{"ref": "refs/heads/bad-\\udcfe", "commit": sha}]
+
+    dropped = wrkslots_cli._dropped_history_entries(
+        wrkslots_cli._PrivateHistory(
+            tips=(), commits=0, refs=(), unreferenced=0,
+            not_kept=(("stale", sha, os.fsdecode(b"refs/heads/bad-\xff")),),
+            unresolvable=(
+                (os.fsdecode(b"refs/heads/gone-\xfe"), sha,
+                 f"cannot read loose ref {os.fsdecode(b'/x/bad-')}\udcfe"),
+            ),
+        )
+    )
+    json.dumps(dropped, ensure_ascii=False).encode("utf-8")
+    assert {str(entry["ref"]) for entry in dropped} == {
+        "refs/heads/bad-\\udcff", "refs/heads/gone-\\udcfe",
+    }
+    assert wrkslots_cli._dropped_history_digest(dropped)
+
+    # A real private ref inventory: encoded names, exact-byte digest.
+    root = _root(tmp_path)
+    checkout_path = _checkout(root)
+    subprocess.run(
+        [b"git", b"-C", os.fsencode(checkout_path), b"update-ref",
+         b"refs/worktree/bad-\xff", b"HEAD"],
+        capture_output=True, check=True,
+    )
+    config = wrkslots_cli._load_config(str(root), None)
+    record = wrkslots_cli._load_active(config).slots[0]
+    inventory = wrkslots_cli._ref_inventory(
+        config, record, record.checkouts[0], checkout_path,
+        wrkslots_cli._GitVcs(), None,
+    )
+    json.dumps(inventory, ensure_ascii=False).encode("utf-8")
+    assert ["refs/worktree/bad-\\udcff", record.checkouts[0].head] in cast(
+        list[object], inventory["refs"]
+    )
+
+    # Nested-repository evidence: display path, reversible ref.
+    slot = tmp_path / "slot"
+    nested = slot / os.fsdecode(b"cache-\xff") / ".git"
+    evidence = wrkslots_cli._nested_git_evidence_item(
+        "repo",
+        wrkslots_cli._DisposableNestedRepository(
+            path=nested, identity=(1, 2), head=sha,
+            remote_ref=os.fsdecode(b"refs/remotes/origin/bad-\xff"),
+            ignored_entries=0, ignored_sample=(),
+        ),
+        fenced_slot=slot, canonical_slot=slot,
+    )
+    json.dumps(evidence, ensure_ascii=False).encode("utf-8")
+    assert evidence["path"] == f"{slot}/cache-\\udcff/.git"
+    assert evidence["remote_ref"] == "refs/remotes/origin/bad-\\udcff"

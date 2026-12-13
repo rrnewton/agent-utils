@@ -1162,6 +1162,10 @@ def test_rename_leaves_the_checkout_index_untouched_in_both_editions(tmp_path: P
         assert (index.read_bytes(), index.stat().st_mtime_ns) == (data, mtime)
 
 
+@pytest.mark.ordinary_environment(
+    reason="chmod 0 must actually deny the reader: the namespace shards map the user to root, whose DAC override reads it (#2790)"
+)
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
 def test_rename_status_diagnostics_and_errno_match_python(tmp_path: Path) -> None:
     """#2790 review: unreadable trees refuse per-tree (status diagnostics)
     and collapsed (the walk, Python's errno spelling), in both editions."""

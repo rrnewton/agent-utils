@@ -2363,6 +2363,48 @@ def _byte_escaped_text(value: str) -> str:
     )
 
 
+def _persisted_ref(value: str) -> str:
+    """One Git ref (or branch) name as persisted JSON holds it (#2790).
+
+    Git ref bytes need not be UTF-8, and ``surrogateescape`` carries an
+    undecodable byte as a lone surrogate, which is never legitimate
+    JSON and the Rust replay refuses. The persisted spelling is
+    ``_byte_escaped_text``: each such byte as literal ``\\udcXX``
+    text. That is reversible for refs, and only for refs, because
+    Git's ref-name rules forbid a backslash outright, so a backslash
+    in a persisted ref can only be one of these escapes; a valid
+    UTF-8 ref is stored unchanged. Paths get no such promise (a
+    backslash is an ordinary path byte), so persisted path evidence
+    is byte-escaped display text, never decoded back.
+    """
+
+    return _byte_escaped_text(value)
+
+
+# Only surrogateescape's own range: a byte at or above 0x80. The Rust
+# reader accepts the same escapes, and canonicality (no escape naming
+# bytes that are valid UTF-8 together) is _validate_git_ref_name's
+# round trip, as in Rust.
+_PERSISTED_REF_ESCAPE = re.compile(r"\\u(dc[89a-f][0-9a-f])")
+
+
+def _ref_from_persisted(value: str) -> str:
+    """The exact ref a persisted spelling names (``_persisted_ref``).
+
+    A pre-#2790 Python writer stored a non-UTF8 ref as a lone
+    surrogate JSON escape, which reads back here as the surrogate
+    itself and needs no decoding; such a journal resumes in Python
+    (its next write holds the escaped spelling), though the old
+    hash-chained event itself still refuses in the Rust replay.
+    Anything else holding a backslash is left alone, so the caller's
+    ref validation refuses it.
+    """
+
+    return _PERSISTED_REF_ESCAPE.sub(
+        lambda match: chr(int(match.group(1), 16)), value
+    )
+
+
 @dataclasses.dataclass(frozen=True)
 class StorageInconsistency:
     """One typed disagreement between durable slot state and physical storage."""
@@ -5742,7 +5784,7 @@ def _harness_unpushed_state(
                 any_unpushed = True
             checkouts.append(
                 {"name": checkout.name, "head": head, "state": state,
-                 "containing_remote_refs": list(containing)}
+                 "containing_remote_refs": [_persisted_ref(ref) for ref in containing]}
             )
         except Exception as exc:  # read-only listing: unknown, never clear
             any_unknown = True
@@ -11741,7 +11783,9 @@ def _checkout_to_obj(checkout: Checkout) -> dict[str, object]:
         "remote_url_sha256": checkout.remote_url_sha256,
         "landed_ref": checkout.landed_ref,
         "head": checkout.head,
-        "containing_remote_refs": list(checkout.containing_remote_refs),
+        "containing_remote_refs": [
+            _persisted_ref(ref) for ref in checkout.containing_remote_refs
+        ],
         "vcs": checkout.vcs,
     }
     if checkout.provisioned:
@@ -11782,7 +11826,9 @@ def _checkout_from_obj(value: object, label: str) -> Checkout:
         landed_ref=_as_str(raw["landed_ref"], f"{label}.landed_ref"),
         head=_as_str(raw["head"], f"{label}.head"),
         containing_remote_refs=tuple(
-            _as_str(item, f"{label}.containing_remote_refs[{index}]")
+            _ref_from_persisted(
+                _as_str(item, f"{label}.containing_remote_refs[{index}]")
+            )
             for index, item in enumerate(
                 _as_list(
                     raw["containing_remote_refs"],
@@ -41924,8 +41970,16 @@ def _dropped_history_entries(
             entries.add((commit, ref, category))
         for commit, missing, reason in facts.excluded_incomplete_history:
             entries.add((commit, "", reason))
+    # Persisted spellings (#2790): the ref reversibly, the reason as
+    # byte-escaped prose (it may name a loose-ref file). The digest
+    # below is over these spellings, so a reader re-derives it from
+    # the receipt alone.
     return [
-        {"commit": commit, "ref": ref, "reason": reason}
+        {
+            "commit": commit,
+            "ref": _persisted_ref(ref),
+            "reason": _byte_escaped_text(reason),
+        }
         for commit, ref, reason in sorted(entries)
     ]
 
@@ -42876,7 +42930,7 @@ def _local_salvage_receipt_payload(
         extra["thin_bundle"] = {
             "prerequisites": [commit for _ref, commit in thin_proof],
             "proof": [
-                {"ref": ref, "commit": commit} for ref, commit in thin_proof
+                {"ref": _persisted_ref(ref), "commit": commit} for ref, commit in thin_proof
             ],
         }
     excluded_entries = _excluded_incomplete_history_entries(facts)
@@ -43069,7 +43123,7 @@ def _shared_salvage_metadata(
     if thin_proof:
         metadata["thin_prerequisites"] = [tip for _ref, tip in thin_proof]
         metadata["thin_proof"] = [
-            {"ref": ref, "commit": tip} for ref, tip in thin_proof
+            {"ref": _persisted_ref(ref), "commit": tip} for ref, tip in thin_proof
         ]
     return metadata
 
@@ -43551,7 +43605,7 @@ def _archive_salvage_locally(
                 "thin_bundle": {
                     "prerequisites": [commit for _ref, commit in thin_proof],
                     "proof": [
-                        {"ref": ref, "commit": commit} for ref, commit in thin_proof
+                        {"ref": _persisted_ref(ref), "commit": commit} for ref, commit in thin_proof
                     ],
                 }
             }
@@ -43574,7 +43628,9 @@ def _archive_salvage_locally(
             is None
             else {"dropped_private_history": dropped_value}
         ),
-        "remote_failure": None if remote_failure is None else str(remote_failure),
+        "remote_failure": (
+            None if remote_failure is None else _byte_escaped_text(str(remote_failure))
+        ),
         "archive_reason": archive_reason,
         "destination": str(bundle),
         **(
@@ -43622,7 +43678,9 @@ def _assert_local_salvage_receipt(
                 raise StateError("salvage receipt.thin_bundle.proof entries must be objects")
             parsed.append(
                 (
-                    _as_str(entry.get("ref"), "salvage receipt.thin_bundle.proof.ref"),
+                    _ref_from_persisted(
+                        _as_str(entry.get("ref"), "salvage receipt.thin_bundle.proof.ref")
+                    ),
                     _as_str(entry.get("commit"), "salvage receipt.thin_bundle.proof.commit"),
                 )
             )
@@ -47755,8 +47813,12 @@ class _CheckoutDrift:
 
     def to_obj(self) -> dict[str, object]:
         return {
-            "recorded_branch": self.recorded_branch,
-            "observed_branch": self.observed_branch,
+            "recorded_branch": _persisted_ref(self.recorded_branch),
+            "observed_branch": (
+                None
+                if self.observed_branch is None
+                else _persisted_ref(self.observed_branch)
+            ),
             "recorded_remote_url_sha256": self.recorded_remote_url_sha256,
             "observed_remote_url_sha256": self.observed_remote_url_sha256,
         }
@@ -47810,11 +47872,15 @@ def _checkout_drift_from_receipt(
     _exact_keys(raw, _CHECKOUT_DRIFT_KEYS, set(), label)
     observed_branch = raw["observed_branch"]
     drift = _CheckoutDrift(
-        recorded_branch=_as_str(raw["recorded_branch"], f"{label}.recorded_branch"),
+        recorded_branch=_ref_from_persisted(
+            _as_str(raw["recorded_branch"], f"{label}.recorded_branch")
+        ),
         observed_branch=(
             None
             if observed_branch is None
-            else _as_str(observed_branch, f"{label}.observed_branch")
+            else _ref_from_persisted(
+                _as_str(observed_branch, f"{label}.observed_branch")
+            )
         ),
         recorded_remote_url_sha256=_as_str(
             raw["recorded_remote_url_sha256"], f"{label}.recorded_remote_url_sha256"
@@ -47958,7 +48024,10 @@ def _salvage_one_checkout(
     elif not facts.dirty and not containing and tag_proof and facts.shallow is None:
         tags = _published_tags(vcs, path, checkout, facts)
         if tags:
-            proof = {"publication_proof": "remote-tag", "containing_remote_tags": list(tags)}
+            proof = {
+                "publication_proof": "remote-tag",
+                "containing_remote_tags": [_persisted_ref(tag) for tag in tags],
+            }
     if (not facts.dirty and containing) or proof:
         receipt: dict[str, object] = {
             "checkout": checkout.name,
@@ -47967,7 +48036,7 @@ def _salvage_one_checkout(
             "status_sha256": facts.status_digest,
             "disposition": "already-published",
             "remote_ref": None,
-            "containing_remote_refs": list(containing),
+            "containing_remote_refs": [_persisted_ref(ref) for ref in containing],
             "excluded_incomplete_history": _excluded_incomplete_history_entries(facts),
             "private_history_counts": _facts_history_counts_obj(facts),
             **(
@@ -48148,8 +48217,8 @@ def _published_gitlinks_proof(
                 "commit": commit,
                 "checkout": submodule.name,
                 "remote": submodule.remote,
-                "containing_remote_refs": list(refs),
-                "containing_remote_tags": list(tags),
+                "containing_remote_refs": [_persisted_ref(ref) for ref in refs],
+                "containing_remote_tags": [_persisted_ref(tag) for tag in tags],
             }
         )
     return proofs
@@ -49775,11 +49844,15 @@ def _ref_inventory(
         text = "".join(f"{obj} {refname}\n" for refname, obj in refs)
         inventory: dict[str, object] = {
             "scope": scope,
-            "head": head,
+            # Persisted spellings (#2790); the digest stays over the
+            # exact ref bytes the lines name.
+            "head": None if head is None else _persisted_ref(head),
             "count": len(refs),
-            "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "sha256": hashlib.sha256(
+                text.encode("utf-8", errors="surrogateescape")
+            ).hexdigest(),
         }
-        pairs = [[refname, obj] for refname, obj in refs]
+        pairs = [[_persisted_ref(refname), obj] for refname, obj in refs]
         if len(refs) <= _REF_INVENTORY_INLINE_LIMIT:
             inventory["refs"] = pairs
             return inventory
@@ -49816,7 +49889,7 @@ def _ref_inventory(
         inventory["file"] = str(sidecar)
         return inventory
     except (Refusal, OSError, UnicodeError, ValueError) as exc:
-        return {"error": str(exc)}
+        return {"error": _byte_escaped_text(str(exc))}
 
 
 def _salvage_ownerless_checkout(
@@ -49864,7 +49937,7 @@ def _salvage_ownerless_checkout(
             "status_sha256": facts.status_digest,
             "disposition": "already-published",
             "remote_ref": None,
-            "containing_remote_refs": list(containing),
+            "containing_remote_refs": [_persisted_ref(ref) for ref in containing],
             "excluded_incomplete_history": _excluded_incomplete_history_entries(facts),
             "private_history_counts": _facts_history_counts_obj(facts),
             **(
@@ -72451,13 +72524,16 @@ def _salvage_nested_git_repository(
         for ref in staged:
             _validate_full_ref(ref, "nested salvage ref")
         ref_lines = "".join(f"{sha} {ref}\n" for ref, sha in sorted(staged.items()))
-        key = hashlib.sha256(ref_lines.encode("utf-8")).hexdigest()
+        key = hashlib.sha256(
+            ref_lines.encode("utf-8", errors="surrogateescape")
+        ).hexdigest()
         directory = parent / f"{safe}-{key[:16]}"
         bundle = directory / "repository.bundle"
         receipt_path = directory / "receipt.json"
+        # Exact ref bytes (#2790): update-ref --stdin reads names as bytes.
         create_lines = "".join(
             f"create {ref} {sha}\n" for ref, sha in sorted(staged.items())
-        ).encode("utf-8")
+        ).encode("utf-8", errors="surrogateescape")
 
         def verify(candidate: Path, digest: str, size: int) -> None:
             verified = _VERIFIED_SALVAGE_BUNDLES.get()
@@ -72532,7 +72608,7 @@ def _salvage_nested_git_repository(
         "machine": target.machine,
         "slot": target.slot,
         "generation": target.generation,
-        "repository": str(display),
+        "repository": _byte_escaped_text(str(display)),
         "head": head,
         "salvage_commit": salvage_commit,
         "index_commit": index_commit,
@@ -72632,9 +72708,15 @@ def _nested_git_evidence_item(
 
     item: dict[str, object] = {
         "checkout": checkout,
-        "path": str(canonical_slot / repository.path.relative_to(fenced_slot)),
+        # Evidence only (#2790): the path as byte-escaped display
+        # text, the ref in its reversible persisted spelling.
+        "path": _byte_escaped_text(
+            str(canonical_slot / repository.path.relative_to(fenced_slot))
+        ),
         "head": repository.head,
-        "remote_ref": repository.remote_ref,
+        "remote_ref": (
+            None if repository.remote_ref is None else _persisted_ref(repository.remote_ref)
+        ),
         "ignored_entries": repository.ignored_entries,
         "ignored_sample": list(repository.ignored_sample),
     }
@@ -72645,7 +72727,7 @@ def _nested_git_evidence_item(
                 "salvage_bundle_sha256": repository.salvage.bundle_sha256,
                 "salvage_receipt": repository.salvage.receipt,
                 "salvage_commit": repository.salvage.salvage_commit,
-                "salvage_reason": repository.salvage.reason,
+                "salvage_reason": _byte_escaped_text(repository.salvage.reason),
             }
         )
     if not repository.contents_judged:
@@ -75849,7 +75931,7 @@ def _cmd_unpushed_scan(args: argparse.Namespace) -> int:
                         "checkout": checkout.name,
                         "head": head,
                         "state": "PUBLISHED" if containing else "UNPUSHED-OR-STALE",
-                        "containing_remote_refs": list(containing),
+                        "containing_remote_refs": [_persisted_ref(ref) for ref in containing],
                         "same_named_remote_ref": evidence["same_named_remote_ref"],
                         "touched_files": evidence["touched_files"],
                         "diagnostic_command": (
@@ -105876,7 +105958,9 @@ def _archive_absent_agent_module_locally(
         "archive_refs": [{"commit": commit, "ref": ref} for commit, ref in refs],
         "complete_history": True,
         "archive_reason": "remote-not-allowed" if remote_failure is None else "remote-refused",
-        "remote_failure": None if remote_failure is None else str(remote_failure),
+        "remote_failure": (
+            None if remote_failure is None else _byte_escaped_text(str(remote_failure))
+        ),
     }
 
 
@@ -107003,15 +107087,17 @@ def _absent_agent_planned_receipts(
             # Recovery pushes nothing for this checkout: remote_ref names the
             # existing remote ref that already contained the recorded HEAD, and
             # remote_ref_tip is the tip that ref had when recovery was planned.
+            # The ref is held in its persisted spelling (_persisted_ref);
+            # every Git use decodes it first.
             receipt = {
                 "checkout": checkout.name,
                 "source_head": checkout.head,
                 "salvage_commit": checkout.head,
                 "status_sha256": None,
                 "disposition": _ABSENT_AGENT_ALREADY_ON_REMOTE,
-                "remote_ref": existing[0],
+                "remote_ref": _persisted_ref(existing[0]),
                 "remote_ref_tip": existing[1],
-                "containing_remote_refs": [existing[0]],
+                "containing_remote_refs": [_persisted_ref(existing[0])],
                 "working_tree_contents": "unknown-storage-absent-before-recovery",
             }
         if include_branch_witness:
@@ -107042,7 +107128,9 @@ def _absent_agent_branch_validation(receipt: Mapping[str, object]) -> str:
     already_on_remote = receipt.get("disposition") == _ABSENT_AGENT_ALREADY_ON_REMOTE
     remote_ref = receipt.get("remote_ref")
     existing_ref = (
-        _display_ref(remote_ref) if isinstance(remote_ref, str) else remote_ref
+        _display_ref(_ref_from_persisted(remote_ref))
+        if isinstance(remote_ref, str)
+        else remote_ref
     )
     if disposition == "not-applicable-absent" and witness.head is None:
         detail = (
@@ -107135,7 +107223,7 @@ def _absent_agent_archive_entry(
                 (
                     f"checkout {receipt['checkout']}: recorded slot HEAD "
                     f"{receipt['source_head']} was already contained in existing remote "
-                    f"ref {_display_ref(_as_str(receipt['remote_ref'], 'receipt.remote_ref'))} "
+                    f"ref {_display_ref(_ref_from_persisted(_as_str(receipt['remote_ref'], 'receipt.remote_ref')))} "
                     f"at tip {receipt['remote_ref_tip']}; "
                     "recovery pushed nothing and re-verified the containment with git "
                     "merge-base --is-ancestor against a freshly fetched copy of that ref"
@@ -107272,7 +107360,9 @@ def _absent_agent_receipt_containment(
 
     return {
         _as_str(receipt.get("checkout"), "absent-agent receipt.checkout"): (
-            _as_str(receipt.get("remote_ref"), "absent-agent receipt.remote_ref"),
+            _ref_from_persisted(
+                _as_str(receipt.get("remote_ref"), "absent-agent receipt.remote_ref")
+            ),
             _as_str(receipt.get("remote_ref_tip"), "absent-agent receipt.remote_ref_tip"),
         )
         for receipt in receipts
@@ -107284,7 +107374,7 @@ def _absent_agent_containment_to_obj(
     containment: Mapping[str, tuple[str, str]],
 ) -> list[dict[str, object]]:
     return [
-        {"checkout": name, "remote_ref": ref, "tip": tip}
+        {"checkout": name, "remote_ref": _persisted_ref(ref), "tip": tip}
         for name, (ref, tip) in containment.items()
     ]
 
@@ -107308,7 +107398,7 @@ def _absent_agent_containment_from_journal(
         entry = _as_mapping(value, label)
         _exact_keys(entry, {"checkout", "remote_ref", "tip"}, set(), label)
         name = _as_str(entry["checkout"], f"{label}.checkout")
-        ref = _as_str(entry["remote_ref"], f"{label}.remote_ref")
+        ref = _ref_from_persisted(_as_str(entry["remote_ref"], f"{label}.remote_ref"))
         tip = _as_str(entry["tip"], f"{label}.tip")
         try:
             _validate_git_ref_name(ref, f"{label}.remote_ref")
@@ -107324,6 +107414,64 @@ def _absent_agent_containment_from_journal(
     return containment
 
 
+def _absent_agent_receipt_refs_persisted(receipt: object) -> object:
+    """One receipt with its ref fields in the persisted spelling.
+
+    Idempotent: a pre-#2790 lone surrogate becomes the escaped
+    spelling, an escaped or valid ref is unchanged. A malformed
+    receipt is left for the caller's validation to refuse.
+    """
+
+    if not isinstance(receipt, Mapping):
+        return receipt
+    normalized = dict(receipt)
+    if isinstance(normalized.get("remote_ref"), str):
+        normalized["remote_ref"] = _persisted_ref(cast(str, normalized["remote_ref"]))
+    containing = normalized.get("containing_remote_refs")
+    if isinstance(containing, list):
+        normalized["containing_remote_refs"] = [
+            _persisted_ref(ref) if isinstance(ref, str) else ref for ref in containing
+        ]
+    return normalized
+
+
+def _absent_agent_archive_persisted(entry: Mapping[str, object]) -> dict[str, object]:
+    normalized = dict(entry)
+    salvage = normalized.get("salvage")
+    if isinstance(salvage, list):
+        normalized["salvage"] = [
+            _absent_agent_receipt_refs_persisted(receipt) for receipt in salvage
+        ]
+    return normalized
+
+
+def _absent_agent_journal_persisted(raw: Mapping[str, object]) -> dict[str, object]:
+    """An absent-agent journal with every ref in the persisted spelling.
+
+    A journal a pre-#2790 Python writer left holding a non-UTF8
+    containing ref as a lone surrogate resumes from this copy, so
+    its next durable write holds legitimate JSON instead of being
+    refused by the event backstop; the old event in the chain is
+    not rewritten.
+    """
+
+    normalized = dict(raw)
+    containment = normalized.get("remote_containment")
+    if isinstance(containment, list):
+        normalized["remote_containment"] = [
+            _absent_agent_receipt_refs_persisted(entry) for entry in containment
+        ]
+    preserved = normalized.get("preserved")
+    if isinstance(preserved, list):
+        normalized["preserved"] = [
+            _absent_agent_receipt_refs_persisted(receipt) for receipt in preserved
+        ]
+    archive_entry = normalized.get("archive_entry")
+    if isinstance(archive_entry, Mapping):
+        normalized["archive_entry"] = _absent_agent_archive_persisted(archive_entry)
+    return normalized
+
+
 def _absent_agent_journal_inputs(
     config: Config, raw: Mapping[str, object]
 ) -> tuple[
@@ -107333,6 +107481,7 @@ def _absent_agent_journal_inputs(
     tuple[Mapping[str, object], ...],
     dict[str, object],
 ]:
+    raw = _absent_agent_journal_persisted(raw)
     _journal_forward_compatible(raw, "absent-agent-row journal")
     _exact_keys(
         raw,
@@ -107537,15 +107686,19 @@ def _recover_absent_agent_row(
     if not isinstance(journal_host, str) or not _journal_host_is_local(journal_host):
         raise Refusal("absent-agent-row journal belongs to another host identity")
     _assert_recovery_processes(coordinator, processes)
+    raw = _absent_agent_journal_persisted(raw)
     item, recorded, branch_witnesses, planned, archive_entry = (
         _absent_agent_journal_inputs(config, raw)
     )
     state = _load_active(config)
     current = next((row for row in state.slots if row.slot == item.slot), None)
     archive = _load_archive(config)
-    archived = next(
+    archived_row = next(
         (row for row in archive.records if row.get("archive_id") == archive_entry["archive_id"]),
         None,
+    )
+    archived = (
+        None if archived_row is None else _absent_agent_archive_persisted(archived_row)
     )
     if current is None:
         if archived is None or not _json_equal(archived, archive_entry):
@@ -107650,7 +107803,7 @@ def _recover_absent_agent_row(
                 repository,
                 checkout.remote,
                 checkout.head,
-                _as_str(receipt["remote_ref"], "agent-row rescue ref"),
+                _ref_from_persisted(_as_str(receipt["remote_ref"], "agent-row rescue ref")),
                 authority,
                 salvage_push_remotes=config.salvage_push_remotes,
             )
@@ -107659,7 +107812,9 @@ def _recover_absent_agent_row(
         _write_journal(config, journal)
         _interrupt_for_test("after-absent-agent-rescue-ref")
     for checkout, receipt, authority in zip(recorded.checkouts, planned, authorities):
-        remote_ref = _as_str(receipt["remote_ref"], "agent-row rescue ref")
+        remote_ref = _ref_from_persisted(
+            _as_str(receipt["remote_ref"], "agent-row rescue ref")
+        )
         _stored, repository = _stored_repository_path(config, checkout.repository)
         if receipt.get("disposition") == _ABSENT_AGENT_ALREADY_ON_REMOTE:
             if (
@@ -107710,7 +107865,9 @@ def _recover_absent_agent_row(
                 # existing ref again before this registration, not just before
                 # the first one, is removed. Every remote operation precedes
                 # the index lock below; every check under it is local.
-                remote_ref = _as_str(receipt["remote_ref"], "agent-row containing ref")
+                remote_ref = _ref_from_persisted(
+                    _as_str(receipt["remote_ref"], "agent-row containing ref")
+                )
                 if (
                     vcs.remote_ref_contains_commit(
                         repository, checkout.remote, remote_ref, checkout.head, authority
@@ -107730,7 +107887,9 @@ def _recover_absent_agent_row(
                 # the local repository. Fetch it back, as objects only, from
                 # the remote ref that preserves it, so the checks below can
                 # compare this worktree's index and refs with it.
-                remote_ref = _as_str(receipt["remote_ref"], "agent-row preserving ref")
+                remote_ref = _ref_from_persisted(
+                    _as_str(receipt["remote_ref"], "agent-row preserving ref")
+                )
                 if (
                     vcs.remote_ref_contains_commit(
                         repository, checkout.remote, remote_ref, checkout.head, authority

@@ -108,7 +108,7 @@ impl ScopeIdentity {
 // Unicode General_Category=Cf as of Unicode 15.0.  These invisible format
 // controls include the bidirectional embedding, override, and isolate marks;
 // none can safely participate in a human-audited systemd unit identity.
-fn is_unicode_format_control(character: char) -> bool {
+pub(crate) fn is_unicode_format_control(character: char) -> bool {
     matches!(
         character,
         '\u{00ad}'

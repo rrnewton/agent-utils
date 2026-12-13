@@ -49451,8 +49451,12 @@ def test_recover_absent_agent_row_accepts_any_git_valid_containing_ref_name(
     # are not UTF-8, and characters Python counts as whitespace (a no-break
     # space). Each advertised ref here contains the recorded HEAD. Such a ref
     # preserves it alone, and advertising one beside a containing branch must
-    # not stop recovery either. The name reaches Git and the receipt as its
-    # exact bytes, and output shows it escaped.
+    # not stop recovery either. The name reaches Git as its exact bytes;
+    # the journal, archive and events hold its persisted spelling
+    # (#2790, _persisted_ref: a non-UTF8 byte as literal \udcXX text,
+    # reversible because a ref holds no backslash), and output shows
+    # it escaped. A lone surrogate in an event would refuse in the
+    # Rust replay and wedge the registry.
     project, repository, remote = make_project(tmp_path, allow_salvage_push=False)
     record = record_unpublished_absent_agent_head(
         project, repository, prepare_absent_agent_row(project, repository)
@@ -49480,8 +49484,9 @@ def test_recover_absent_agent_row_accepts_any_git_valid_containing_ref_name(
     allow_test_host_for_absent_validate_recovery(project, monkeypatch)
     remote_before = ref_inventory_bytes(remote)
     local_before = ref_inventory_bytes(repository)
+    persisted = wrkslots._persisted_ref(os.fsdecode(chosen))
     expected_containment = json.dumps(
-        [{"checkout": "product", "remote_ref": os.fsdecode(chosen), "tip": descendant}],
+        [{"checkout": "product", "remote_ref": persisted, "tip": descendant}],
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -49497,9 +49502,11 @@ def test_recover_absent_agent_row_accepts_any_git_valid_containing_ref_name(
     receipt = cast(list[dict[str, object]], archived["salvage"])[0]
     assert receipt["disposition"] == "already-on-remote"
     remote_ref = receipt["remote_ref"]
-    assert isinstance(remote_ref, str) and os.fsencode(remote_ref) == chosen
+    assert remote_ref == persisted
+    assert isinstance(remote_ref, str)
+    assert os.fsencode(wrkslots._ref_from_persisted(remote_ref)) == chosen
     assert receipt["remote_ref_tip"] == descendant
-    assert receipt["containing_remote_refs"] == [os.fsdecode(chosen)]
+    assert receipt["containing_remote_refs"] == [persisted]
     assert any(
         f"existing remote ref {shown} at tip {descendant}; recovery pushed nothing"
         in line
@@ -52302,8 +52309,9 @@ def test_absent_agent_journal_remote_containment_is_validated_and_replayed(
     # Any ref name Git accepts may preserve the HEAD, so a journal naming one
     # outside branches, rescue refs, and tags replays to its own receipts and
     # archive after the JSON round trip the journal file takes: a ref with
-    # only two components, one whose bytes are not UTF-8 (held as the
-    # surrogate escapes os.fsdecode gives), and one holding a character
+    # only two components, one whose bytes are not UTF-8 (here spelled
+    # as the old writer's lone surrogate, which reads back normalized
+    # to the persisted spelling, #2790), and one holding a character
     # Python counts as whitespace.
     for other_ref in (
         "refs/pull/1/head",
@@ -52332,7 +52340,7 @@ def test_absent_agent_journal_remote_containment_is_validated_and_replayed(
             )
         )
         assert other_planned == other_receipts
-        assert other_planned[0]["remote_ref"] == other_ref
+        assert other_planned[0]["remote_ref"] == wrkslots._persisted_ref(other_ref)
         assert other_parsed == other_archive
     assert (
         "existing remote ref refs/archive/not-utf8-\\xff at tip"
