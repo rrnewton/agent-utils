@@ -4821,9 +4821,11 @@ fn headless_viewer_rows<A: ManagedApi + ?Sized>(
     config: &RestoreConfig,
     names: &[String],
     dry_run: bool,
-    allow_close: bool,
     unproven_herdr: Option<&str>,
 ) -> Vec<Value> {
+    // A replaced viewer tab closes only under the hygiene switches (#2807
+    // S17), so turning tab hygiene off covers this close path too.
+    let allow_close = config.duties.tab_hygiene && config.close_bare_shells;
     let protected = protected_coordinators(manager, config);
     let mut rows = Vec::new();
     for name in names {
@@ -6071,8 +6073,6 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // #2214: prove every headless agent's recorded viewer tab, and
     // recreate a dead one through the #1973 ensure path. Report-only:
     // viewers change neither completion nor the exit class.
-    // A replaced viewer tab closes only under the hygiene switches (#2807
-    // S17), so turning tab hygiene off covers this close path too.
     // #2893: a dry run whose readiness sample found Herdr down reports
     // the viewers unproven from the census, never proof or a
     // stale-wrapper probe per viewer against that down Herdr. The
@@ -6091,7 +6091,6 @@ pub fn restore<A: ManagedApi + ?Sized>(
         config,
         &names,
         options.dry_run,
-        config.duties.tab_hygiene && config.close_bare_shells,
         unproven_herdr.as_deref(),
     ));
     report["in_progress"] = json!(false);
