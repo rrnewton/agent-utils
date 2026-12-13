@@ -226,7 +226,9 @@ after the attempt ends, and appends in chunks by expected offset, with an
 explicit truncation marker; a wrong offset refuses, and a failed final
 log push fails the job rather than succeeding on an incomplete log.
 Reports retry transient failures with the lease renewed between attempts.
-The worker keeps the newest 20 finished attempt directories. Artifacts are size-checked from metadata before any read. Git
+The worker keeps the newest 20 finished attempt directories — a governed
+worker also inside the configured disk left over by running declarations,
+so retained images cannot far exceed it. Artifacts are size-checked from metadata before any read. Git
 runs with no operator environment or config, under the setup bound. The server log is the current or last
 attempt's — a fresh claim resets log and artifacts, while attempt history
 keeps the reasons. Declared outputs that exist upload individually under
@@ -262,7 +264,11 @@ block 30% (desktop 15%), host memory reserve 10% of `MemTotal`,
 `probe_max_age_secs`, `host_lock_file`). Startup is always the floor.
 Presence, or a third consecutive unknown probe, sheds in the same tick
 with no debounce; proven idle past the threshold steps up unless external
-(non-farm) CPU is over its block, which holds rather than sheds.
+(non-farm) CPU — whole-host busy time over the online CPUs in
+`/proc/stat`, never the slot-clamped parallelism — is over its block,
+which holds rather than sheds. An unanswerable presence query (a failed
+inhibitor call, more sessions than the probe bound) is unknown, never
+idle.
 
 The `login` probe reads loginctl sessions and blocking idle inhibitors:
 graphical present wins, locked counts as absent, TTY idle is device atime
@@ -280,46 +286,71 @@ Enforcement is a delegated cgroup v2 scope (`systemd-run --user --scope
 --slice-inherit -p Delegate=yes`, so an enclosing slot cap stays in
 force; unavailable is `governor-scope-unavailable`, never unboxed), the
 worker supervisor outside `jobs/`, hard aggregate `cpu.max`/`memory.high`/
-ratcheted `memory.max`, and per-job declared CPU/memory/pids with
-`memory.oom.group=1` — exceeding a declaration fails naming `oom_kill`.
-One governed worker per UID by default; a dead predecessor's jobs are
-killed before a successor claims. Devserver return throttles running jobs
-and admits nothing over the floor. Desktop return freezes each job
-(supervisor lease renewal continues; local timeout excludes frozen time,
-the server wall timeout plus grace still bounds it) and cancel thaws only
-that job before `cgroup.kill`, `setsid` descendants included. Memory is
-the honest exception: instant hard shed, no killing, and resident jobs
-are mutually exclusive, so admission stops, `memory.high` drops,
-`memory.max` ratchets down as resident falls, and `memory_shedding` says
-so until it arrives; frozen anonymous memory stays resident. Governed
-jobs must declare memory; host profiles only
-(`governor-container-nesting-unproven`); setup git and checkout are
-supervisor work outside the caps. Same-UID hostile code can modify
+`memory.max`, and per-job declared CPU/memory/pids with
+`memory.oom.group=1` on the payload — exceeding a declaration fails
+naming `oom_kill`. One governed worker per UID by default (the lock lives
+in the XDG or per-UID run directory; with neither, one per state
+directory); a dead predecessor's jobs, storage daemons included, are
+killed and its stale mounts detached before a successor claims.
+Devserver return throttles running jobs and admits nothing over the
+floor. Desktop return freezes each payload — proven `frozen 1`, or the
+tick is a named cap failure with admission zero — while supervisor lease
+renewal and the job's storage daemon continue; local timeout excludes
+frozen time, the server wall timeout plus grace still bounds it, and
+cancel kills the proven process group, then the payload cgroup, `setsid`
+descendants and a trampoline that had not yet entered included. An
+unproven payload stays registered and frozen-able while its slot is
+held. Memory is the honest exception: instant hard shed, no killing, and
+resident jobs are mutually exclusive, so admission stops, but neither
+`memory.max` nor `memory.high` goes below the admitted declared sum —
+with swap off, anonymous growth over `memory.high` stalls in reclaim
+for minutes, so a lower high limit would break the declaration without
+an OOM. A job growing inside its declaration, in setup or thawing
+included, is never the aggregate's OOM victim, shedding is
+admission-only, and `memory_shedding`
+says so until the declarations fall; frozen anonymous memory stays
+resident. Governed jobs must declare memory and disk (the declaration
+covers the storage daemon too); host profiles only
+(`governor-container-nesting-unproven`). Desktop 0% is payload CPU:
+setup git and checkout, mkfs, and collection/hashing are timed but
+uncapped supervisor work, so a user returning mid-setup still sees that
+work finish at speed. Same-UID hostile code can modify
 delegated cgroups — cooperative enforcement, not a security boundary.
 Caps are written only on change: rewriting `cpu.max` each poll resets the
 CFS period (measured: a 2-core cap ran at 3.0 cores).
 
-Disk has no cgroup. With `disk_quota: "ext4-image"`, the attempt work
-directory is a real ext4 image of the declared bytes (minimum 16 MiB)
-mounted unprivileged over FUSE, so writes meet ENOSPC — hard, not
-polling, and not tmpfs spending memory. Costs: FUSE speed and POSIX
-quirks, ext4 overhead inside the declared bytes, checkout and log
-outside. Without a mechanism, a governed worker refuses disk-declaring
-jobs as `disk-quota-unenforceable`; btrfs qgroups and XFS project quotas
-need an administrator to enable and are not claimed. Ungoverned disk
-remains admission accounting only.
+Disk has no cgroup. A governed worker requires `disk_quota:
+"ext4-image"` (and `disk_bytes`), and every governed job declares disk —
+zero would be an uncapped work directory. That directory is a real ext4
+image of the declared bytes (minimum 16 MiB) mounted unprivileged over
+FUSE, so writes meet ENOSPC — hard, not polling, and not tmpfs spending
+memory. The daemon serving job I/O lives in the job's own cgroup, inside
+its caps and never frozen; mkfs, mount, and unmount are all timed.
+Costs: FUSE speed and POSIX quirks, ext4 overhead inside the declared
+bytes, checkout and log outside. Btrfs qgroups and XFS project quotas
+need an administrator to enable and are not claimed. Ungoverned and
+container disk remains admission accounting only (confirmed live: see
+the reproducible-build measurement linked from OSS_HANDOFF.md).
 
 Network is declared by the job and provided exactly by the
 administrator-configured profile, default `none` both sides, so `host`
 is never a submitter's choice alone. Container `none` is a namespace;
-host `none` seccomp-blocks IP/packet sockets and io_uring (Unix sockets
-stay — an accident boundary). `egress` means outbound IP and DNS with no
-published ports or inbound but established replies, podman/pasta only;
-other executors refuse by name. `host` is the host network, admin-only.
+host `none` seccomp permits Unix sockets only — every other domain,
+io_uring, and the x32 syscall bit refuse (Unix sockets staying, the
+systemd user bus included, is why it is an accident boundary). `egress`
+is **experimental and unproven live**: podman/pasta with every widening
+default pinned off (no TCP/UDP forwarding either way, no
+guest/gateway/loopback host mapping, settled `pasta_options` emptied),
+DNS forwarding to the host resolver staying. It is not a destination
+firewall — a routable LAN or secondary host address may still answer
+outbound — and no live test has yet shown outbound, DNS, and no-inbound
+together. Other executors refuse by name. `host` is the host network,
+admin-only.
 
 Transport may be loopback TCP or `unix:/abs/path` (own mode-700 parent,
-own socket, stale socket unlinked under the state lock, a regular file
-refused). SSH stream-local forwarding of that socket exposes no loopback
+own socket, the path itself locked and probed so a live server is never
+clobbered and only a refused connect unlinks a stale socket, connect
+under the caller's deadline, a regular file refused). SSH stream-local forwarding of that socket exposes no loopback
 port another local user could squat or relay, which is the shared-box
 trial shape; see OPERATIONS.md. `ping` proves connectivity for any role
 without claiming, `token list|revoke` operate under the transaction lock

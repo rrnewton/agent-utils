@@ -3,8 +3,10 @@
 //! pure ramp/shed state machine, and hard aggregate plus per-job CPU,
 //! memory, and pids caps. CPU sheds in the same tick the user returns;
 //! memory cannot do the same without killing resident jobs, so admission
-//! stops, `memory.high` drops, and `memory.max` ratchets down as the
-//! resident set falls (`memory_shedding` says so until it arrives).
+//! stops, and both `memory.max` and `memory.high` stay at least at the
+//! admitted declared sum — a job growing inside its declaration is never
+//! the aggregate's OOM victim or reclaim stall (`memory_shedding` says so until the
+//! declarations fall).
 //! Same-UID hostile code can modify delegated cgroups: hard kernel
 //! enforcement for cooperative work, not a security boundary.
 
@@ -261,24 +263,85 @@ impl Observation {
     }
 }
 
-/// Run argv without a shell, capped stdout, hard timeout.
+/// Move the forked child into `cgroup` before exec, with only libc
+/// calls and a stack buffer between fork and exec.
+fn enter_cgroup(cmd: &mut Command, cgroup: &Path) -> Result<(), String> {
+    let path = std::ffi::CString::new(cgroup.join("cgroup.procs").display().to_string())
+        .map_err(|e| e.to_string())?;
+    unsafe {
+        cmd.pre_exec(move || {
+            let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let (mut pid, mut buf, mut n) = (libc::getpid(), [0u8; 16], 0usize);
+            while pid > 0 {
+                buf[n] = b'0' + (pid % 10) as u8;
+                pid /= 10;
+                n += 1;
+            }
+            buf[..n].reverse();
+            let ok = libc::write(fd, buf.as_ptr().cast(), n) == n as isize;
+            let e = std::io::Error::last_os_error();
+            libc::close(fd);
+            if ok {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+    }
+    Ok(())
+}
+
+/// Run argv without a shell, capped output, hard timeout. Pipes are
+/// nonblocking and pumped here (the executor's shape), never read to
+/// EOF in a thread: a `setsid` descendant holding stdout can delay
+/// neither the child's exit nor the timeout.
 fn run_capped(argv: &[String], timeout: Duration) -> Result<String, String> {
-    let mut child = Command::new(&argv[0])
-        .args(&argv[1..])
+    run_capped_in(argv, timeout, None)
+}
+fn run_capped_in(
+    argv: &[String],
+    timeout: Duration,
+    cgroup: Option<&Path>,
+) -> Result<String, String> {
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
-        .map_err(|e| format!("{}: {e}", argv[0]))?;
-    let mut out = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut b = Vec::new();
-        let _ = out.by_ref().take(256 * 1024).read_to_end(&mut b);
-        b
-    });
+        .stderr(Stdio::piped())
+        .process_group(0);
+    if let Some(cg) = cgroup {
+        enter_cgroup(&mut cmd, cg)?;
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
+    let (mut out, mut err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    for fd in [out.as_raw_fd(), err.as_raw_fd()] {
+        unsafe {
+            let f = libc::fcntl(fd, libc::F_GETFL);
+            libc::fcntl(fd, libc::F_SETFL, f | libc::O_NONBLOCK);
+        }
+    }
+    fn pump(r: &mut dyn Read, kept: &mut Vec<u8>) {
+        let mut buf = [0u8; 8192];
+        for _ in 0..64 {
+            match r.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => {
+                    let room = (256 * 1024usize).saturating_sub(kept.len());
+                    kept.extend_from_slice(&buf[..n.min(room)]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    }
+    let (mut ob, mut eb) = (Vec::new(), Vec::new());
     let deadline = Instant::now() + timeout;
     let status = loop {
+        pump(&mut out, &mut ob);
+        pump(&mut err, &mut eb);
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() >= deadline => {
@@ -286,19 +349,29 @@ fn run_capped(argv: &[String], timeout: Duration) -> Result<String, String> {
                 if pid > 1 {
                     unsafe { libc::kill(-pid, libc::SIGKILL) };
                 }
-                let _ = child.wait();
-                let _ = reader.join();
+                // Bounded reap: a task in uninterruptible sleep must
+                // not stretch the call past its timeout either.
+                let reap = Instant::now() + Duration::from_secs(1);
+                while Instant::now() < reap && !matches!(child.try_wait(), Ok(Some(_))) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
                 return Err(format!("{}: timeout {}ms", argv[0], timeout.as_millis()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => return Err(format!("{}: {e}", argv[0])),
         }
     };
-    let bytes = reader.join().unwrap_or_default();
+    // Only bytes already in the pipes, not a wait for EOF.
+    pump(&mut out, &mut ob);
+    pump(&mut err, &mut eb);
     if status.success() {
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(String::from_utf8_lossy(&ob).into_owned())
     } else {
-        Err(format!("{}: {status}", argv[0]))
+        Err(format!(
+            "{}: {status}: {}",
+            argv[0],
+            truncate_str(&clean_text(&String::from_utf8_lossy(&eb)), 400)
+        ))
     }
 }
 
@@ -392,6 +465,22 @@ fn sessions_verdict(
     }
 }
 
+/// Blocking idle inhibitor in a `busctl ListInhibitors` reply; a
+/// reply of any other shape is an error, not an absence.
+fn parse_inhibitor(text: &str) -> Result<bool, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("malformed reply: {e}"))?;
+    let rows = v["data"][0]
+        .as_array()
+        .ok_or("malformed reply: no inhibitor rows")?;
+    Ok(rows.iter().any(|row| {
+        row[0]
+            .as_str()
+            .is_some_and(|w| w.split(':').any(|x| x == "idle"))
+            && row[3].as_str() == Some("block")
+    }))
+}
+
 fn login_probe(r: &Resolved) -> Observation {
     let run = |a: &[&str]| {
         run_capped(
@@ -403,15 +492,41 @@ fn login_probe(r: &Resolved) -> Observation {
         Ok(v) => v,
         Err(e) => return Observation::unknown("login", e),
     };
+    // A blocking idle inhibitor is presence, and an unanswerable
+    // query is unknown — never "no inhibitor" (that fails open).
+    let inhibitor = match run(&[
+        "busctl",
+        "--system",
+        "--json=short",
+        "call",
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "ListInhibitors",
+    ])
+    .and_then(|v| parse_inhibitor(&v))
+    {
+        Ok(v) => v,
+        Err(e) => return Observation::unknown("login", format!("inhibitors: {e}")),
+    };
     let ids: Vec<String> = list
         .lines()
         .filter_map(|l| l.split_whitespace().next())
         .filter(|i| safe_id(i))
-        .take(256)
         .map(str::to_string)
         .collect();
+    if ids.len() > 256 {
+        return Observation::unknown(
+            "login",
+            format!("{} sessions over the 256 probe bound", ids.len()),
+        );
+    }
     if ids.is_empty() {
-        return Observation::new("absent", None, "login", "no sessions".into());
+        return if inhibitor {
+            Observation::new("present", None, "login", "blocking idle inhibitor".into())
+        } else {
+            Observation::new("absent", None, "login", "no sessions".into())
+        };
     }
     let mut argv: Vec<String> = ["loginctl", "show-session"]
         .iter()
@@ -439,28 +554,6 @@ fn login_probe(r: &Resolved) -> Observation {
         Ok(v) => v,
         Err(e) => return Observation::unknown("login", e),
     };
-    let inhibitor = run(&[
-        "busctl",
-        "--system",
-        "--json=short",
-        "call",
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-        "ListInhibitors",
-    ])
-    .ok()
-    .and_then(|v| serde_json::from_str::<serde_json::Value>(&v).ok())
-    .is_some_and(|v| {
-        v["data"][0].as_array().is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row[0]
-                    .as_str()
-                    .is_some_and(|w| w.split(':').any(|x| x == "idle"))
-                    && row[3].as_str() == Some("block")
-            })
-        })
-    });
     sessions_verdict(&text, monotonic_us(), &r.presence_uids, inhibitor, &|tty| {
         std::fs::metadata(format!("/dev/{tty}"))
             .and_then(|m| m.accessed())
@@ -646,11 +739,18 @@ impl Machine {
     }
 }
 
-/// `cpu.max` for millicores, 100 ms period. Zero is frozen jobs plus
-/// the kernel minimum. Per-CPU bandwidth slices can overrun a cap
-/// somewhat with many burners; the measured test records by how much.
+/// `cpu.max` for millicores. The kernel minimum quota is 1000 us, so
+/// 1-9 millicores take a 1 s period rather than silently becoming 10;
+/// the rest take 100 ms. Zero is frozen payloads plus 10 millicores,
+/// so a job's storage daemon can still serve artifact collection.
+/// Per-CPU bandwidth slices can overrun a cap somewhat with many
+/// burners; the measured test records by how much.
 fn cpu_max(milli: u64) -> String {
-    format!("{} 100000", (milli * 100).max(1000))
+    match milli {
+        0 => "1000 100000".into(),
+        1..=9 => format!("{} 1000000", milli * 1000),
+        _ => format!("{} 100000", milli * 100),
+    }
 }
 /// Write only on change: rewriting `cpu.max` every poll tick resets the
 /// CFS period and grants fresh quota (measured: a 2-core cap ran at
@@ -788,13 +888,17 @@ fn enable_controllers(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Ratcheted aggregate `memory.max`: never below resident (that OOMs),
-/// never above the previous cap while shedding.
-fn memory_ratchet(target: u64, current: u64, previous: Option<u64>) -> u64 {
-    match previous {
-        Some(p) if target < p => target.max(current).min(p.max(current)),
-        _ => target.max(current),
-    }
+/// Aggregate `memory.max`: the target, but never below the admitted
+/// declared sum. Resident memory is the wrong floor — a job admitted
+/// at 90% and resident at 85% (or still in setup, or frozen) may grow
+/// inside its declaration after a shed, and per-job caps already bound
+/// the sum of that growth. `memory.high` takes the same floor: with swap
+/// off, anonymous growth over `memory.high` stalls in reclaim for
+/// minutes (measured), which would break the declaration without an OOM.
+/// Shedding is therefore admission-only until declarations fall. Rounded up to a
+/// page so readback never trims a declaration.
+fn memory_cap(target: u64, declared: u64) -> u64 {
+    target.max(declared).div_ceil(4096) * 4096
 }
 
 /// The live governor: scope, caps, registry, published snapshot.
@@ -809,7 +913,14 @@ pub struct Runtime {
     jobs: PathBuf,
     state_dir: PathBuf,
     snapshot: Mutex<GovernorAd>,
-    registered: Mutex<Vec<PathBuf>>,
+    /// Job roots with their payload leaves (only leaves freeze).
+    registered: Mutex<Vec<(PathBuf, PathBuf)>>,
+    /// Admitted memory declarations by (job, generation), from
+    /// admission — before setup, cgroup, or spawn — until the attempt's
+    /// accounting is released. Held across every aggregate
+    /// `memory.max` write, so a shed and an admission cannot interleave
+    /// into a cap below a declaration.
+    declared: Mutex<BTreeMap<(String, u64), u64>>,
     _lock: std::fs::File,
 }
 
@@ -878,7 +989,53 @@ impl Runtime {
             .saturating_sub(declared_used)
             .min(host)
     }
-    fn apply_caps(&self, cpu: u64, memory: u64, ratchet: &mut Option<u64>) -> Result<bool, String> {
+    /// Record an admitted declaration and raise aggregate `memory.max`
+    /// to cover the declared sum before the attempt can spawn, under
+    /// the same lock `apply_caps` writes under: whichever of a shed and
+    /// this admission runs second sees the other.
+    pub fn declare(&self, key: (String, u64), bytes: u64) -> Result<(), String> {
+        let mut declared = self.declared.lock().unwrap();
+        // Recheck against the published envelope under this lock: a
+        // shed publishes before it applies caps, so a claim admitted
+        // against the old snapshot either landed here first (and the
+        // shed sees it) or is refused now, never admitted over the floor.
+        let sum = declared.values().fold(bytes, |n, b| n.saturating_add(*b));
+        if sum > self.snapshot().envelope_memory_bytes {
+            return Err(format!(
+                "governor-shed: declared memory {sum} over the published envelope"
+            ));
+        }
+        for name in ["memory.max", "memory.high"] {
+            let now: u64 = cg_read(&self.jobs.join(name)).parse().unwrap_or(0);
+            if memory_cap(0, sum) > now {
+                cg_write_changed(
+                    &self.jobs.join(name),
+                    &memory_cap(0, sum).max(4096).to_string(),
+                )?;
+            }
+        }
+        declared.insert(key, bytes);
+        Ok(())
+    }
+    /// Drop a declaration whose accounting was released; the next tick
+    /// lowers the aggregate cap.
+    pub fn release_declared(&self, key: &(String, u64)) {
+        // A payload still registered is unproven (a panic path can
+        // leave one): its declaration stays, or the next tick could
+        // cap the aggregate below a live job.
+        let root = format!("job-{}-g{}", key.0, key.1);
+        if self
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, _)| p.file_name().is_some_and(|n| n == root.as_str()))
+        {
+            return;
+        }
+        self.declared.lock().unwrap().remove(key);
+    }
+    fn apply_caps(&self, cpu: u64, memory: u64) -> Result<bool, String> {
         let milli = self.base_milli * cpu / 100;
         cg_write_changed(&self.jobs.join("cpu.max"), &cpu_max(milli))?;
         if cg_read(&self.jobs.join("cpu.max")) != cpu_max(milli) {
@@ -889,34 +1046,97 @@ impl Runtime {
             &self.r.cpu_weight.to_string(),
         )?;
         cg_write_changed(&self.jobs.join("memory.swap.max"), "0")?;
-        let target = (self.base_memory * memory / 100) & !4095; // page-rounded, so readback matches
-        cg_write_changed(&self.jobs.join("memory.high"), &target.max(1).to_string())?;
+        let target = self.base_memory * memory / 100;
+        // Both memory limits under the declared lock, at the declared
+        // floor (see `memory_cap`); one page at a zero target with
+        // nothing declared, so readback is stable.
+        let declared: u64 = {
+            let declared = self.declared.lock().unwrap();
+            let sum = declared.values().fold(0u64, |n, b| n.saturating_add(*b));
+            for name in ["memory.max", "memory.high"] {
+                cg_write_changed(
+                    &self.jobs.join(name),
+                    &memory_cap(target, sum).max(4096).to_string(),
+                )?;
+            }
+            sum
+        };
         let current: u64 = cg_read(&self.jobs.join("memory.current"))
             .parse()
             .unwrap_or(0);
-        let max = memory_ratchet(target, current, *ratchet) & !4095;
-        // memory.max 0 is legal but a floor of one page avoids EINVAL
-        // variants; admission envelope stays exactly the target.
-        cg_write_changed(&self.jobs.join("memory.max"), &max.max(4096).to_string())?;
-        *ratchet = Some(max);
-        Ok(current > target)
+        // Shedding until the declarations (and what is resident) fall
+        // to the target, not merely until resident happens to dip.
+        Ok(declared > target || current > target)
     }
+    /// Freeze or thaw every payload leaf — never a job root, whose
+    /// storage daemon must keep serving — collecting every error, and
+    /// prove `frozen 1` for populated leaves before claiming it.
     fn freeze(&self, frozen: bool) -> Result<(), String> {
-        for root in self.registered.lock().unwrap().iter() {
-            if root.exists() {
-                cg_write(&root.join("cgroup.freeze"), if frozen { "1" } else { "0" })?;
+        let leaves: Vec<PathBuf> = self
+            .registered
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, leaf)| leaf.clone())
+            .collect();
+        let mut errors = Vec::new();
+        for leaf in &leaves {
+            if leaf.exists() {
+                if let Err(e) =
+                    cg_write(&leaf.join("cgroup.freeze"), if frozen { "1" } else { "0" })
+                {
+                    errors.push(e);
+                }
             }
         }
-        Ok(())
+        if frozen && errors.is_empty() {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let unproven: Vec<&PathBuf> = leaves
+                    .iter()
+                    .filter(|l| {
+                        populated(l)
+                            && !cg_read(&l.join("cgroup.events"))
+                                .lines()
+                                .any(|x| x == "frozen 1")
+                    })
+                    .collect();
+                if unproven.is_empty() {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    errors.push(format!(
+                        "governor-cgroup: frozen 1 unproven for {:?}",
+                        unproven
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                    ));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
-/// One job's cgroup root and payload leaf.
+/// One job's cgroup root, payload leaf, and storage leaf. The disk
+/// daemon lives in `storage` — inside the per-job and aggregate caps,
+/// never frozen or payload-killed, so artifacts stay readable and a
+/// dead worker's successor kills it with `jobs/` instead of finding a
+/// populated supervisor forever.
 pub struct JobCgroup {
-    /// Job root (caps, freeze, kill).
+    /// Job root (declared caps).
     pub root: PathBuf,
-    /// Payload leaf.
+    /// Payload leaf (freeze and kill aim here).
     pub leaf: PathBuf,
+    /// Storage leaf (the FUSE daemon; mkfs is supervisor setup).
+    pub storage: PathBuf,
     runtime: Arc<Runtime>,
 }
 impl JobCgroup {
@@ -928,39 +1148,69 @@ impl JobCgroup {
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0)
     }
-    /// Unfreeze only this job, `cgroup.kill`, prove empty. Includes
-    /// `setsid` descendants, unlike a process group.
+    /// Unfreeze only this payload, `cgroup.kill` it, prove empty.
+    /// Includes `setsid` descendants, unlike a process group; the
+    /// storage daemon survives for artifact collection.
     pub fn kill(&self) -> (bool, String) {
-        let _ = cg_write(&self.root.join("cgroup.freeze"), "0");
-        let _ = cg_write(&self.root.join("cgroup.kill"), "1");
+        let _ = cg_write(&self.leaf.join("cgroup.freeze"), "0");
+        let _ = cg_write(&self.leaf.join("cgroup.kill"), "1");
         let deadline = Instant::now() + Duration::from_secs(5);
-        while populated(&self.root) && Instant::now() < deadline {
+        while populated(&self.leaf) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
-        let gone = !populated(&self.root);
+        let gone = !populated(&self.leaf);
         (
             gone,
             format!(
                 "cgroup.kill {}; populated=0: {gone}; oom_kill {}",
-                self.root.display(),
+                self.leaf.display(),
                 self.oom_kills()
             ),
         )
     }
-    /// Whether anything still lives in the job cgroup.
+    /// Whether anything still lives in the payload leaf.
     pub fn populated(&self) -> bool {
-        populated(&self.root)
+        populated(&self.leaf)
     }
-    /// Unregister and remove leaf then root (best effort once empty).
-    pub fn cleanup(&self) {
+    /// Unregister, kill whatever the attempt left (a storage daemon
+    /// whose unmount failed included), remove leaves then root — only
+    /// once the payload is proven empty. An unproven payload (D-state
+    /// on stuck storage) stays registered, so the governor keeps
+    /// freezing it while its slot is held, never thawed and forgotten.
+    fn cleanup(&self) {
+        if populated(&self.leaf) {
+            self.kill(); // a panic path may leave a live payload
+        }
+        if populated(&self.leaf) {
+            eprintln!(
+                "farmd governor: {} still populated; keeping it registered until restart",
+                self.leaf.display()
+            );
+            return;
+        }
         self.runtime
             .registered
             .lock()
             .unwrap()
-            .retain(|p| p != &self.root);
-        let _ = cg_write(&self.root.join("cgroup.freeze"), "0");
-        let _ = std::fs::remove_dir(&self.leaf);
-        let _ = std::fs::remove_dir(&self.root);
+            .retain(|(p, _)| p != &self.root);
+        let _ = cg_write(&self.leaf.join("cgroup.freeze"), "0");
+        let _ = cg_write(&self.root.join("cgroup.kill"), "1");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let _ = std::fs::remove_dir(&self.leaf);
+            let _ = std::fs::remove_dir(&self.storage);
+            if std::fs::remove_dir(&self.root).is_ok() || !self.root.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+impl Drop for JobCgroup {
+    /// Declare the disk guard after this one in the attempt, so the
+    /// unmount runs before this kill on every exit path.
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
@@ -974,33 +1224,48 @@ impl Runtime {
     ) -> Result<JobCgroup, String> {
         let root = self.jobs.join(format!("job-{job_id}-g{generation}"));
         let leaf = root.join("supervisor");
+        let storage = root.join("storage");
         std::fs::create_dir(&root)
             .map_err(|e| format!("governor-cgroup: {}: {e}", root.display()))?;
         let setup = (|| -> Result<(), String> {
             enable_controllers(&root)?;
             std::fs::create_dir(&leaf).map_err(|e| e.to_string())?;
+            std::fs::create_dir(&storage).map_err(|e| e.to_string())?;
             cg_write_readback(&root.join("cpu.max"), &cpu_max(res.millicores()))?;
             cg_write(
                 &root.join("memory.max"),
                 &res.memory_bytes.max(4096).to_string(),
             )?;
             cg_write_readback(&root.join("memory.swap.max"), "0")?;
-            cg_write(&root.join("memory.oom.group"), "1")?;
+            // Payload only: a group OOM at the root would take the
+            // storage daemon and the artifacts with it.
+            cg_write(&leaf.join("memory.oom.group"), "1")?;
             cg_write_readback(&root.join("pids.max"), &self.r.pids_per_job.to_string())?;
             Ok(())
         })();
         if let Err(e) = setup {
             let _ = std::fs::remove_dir(&leaf);
+            let _ = std::fs::remove_dir(&storage);
             let _ = std::fs::remove_dir(&root);
             return Err(e);
         }
-        self.registered.lock().unwrap().push(root.clone());
+        self.registered
+            .lock()
+            .unwrap()
+            .push((root.clone(), leaf.clone()));
         if self.snapshot().frozen {
-            let _ = cg_write(&root.join("cgroup.freeze"), "1");
+            if let Err(e) = cg_write(&leaf.join("cgroup.freeze"), "1") {
+                self.registered.lock().unwrap().retain(|(p, _)| p != &root);
+                let _ = std::fs::remove_dir(&leaf);
+                let _ = std::fs::remove_dir(&storage);
+                let _ = std::fs::remove_dir(&root);
+                return Err(e);
+            }
         }
         Ok(JobCgroup {
             root,
             leaf,
+            storage,
             runtime: self.clone(),
         })
     }
@@ -1015,26 +1280,45 @@ struct External {
     farm_us: u64,
     percent: u64,
 }
+/// Whole-host busy ticks and online CPUs from `/proc/stat` itself.
+/// `available_parallelism` is clamped by cgroup quota and affinity, so
+/// dividing host busy time by it reads a 4-core slot cap on a 128-core
+/// box as 32x the external load and the ramp never steps. Guest and
+/// guest-nice are already inside user and nice, never added again.
+fn proc_stat(stat: &str) -> Option<(u64, u64)> {
+    let fields: Vec<u64> = stat
+        .lines()
+        .find(|l| l.starts_with("cpu "))?
+        .split_whitespace()
+        .skip(1)
+        .map(|v| v.parse().ok())
+        .collect::<Option<Vec<_>>>()?;
+    if fields.len() < 8 {
+        return None;
+    }
+    // user nice system idle iowait irq softirq steal [guest guest_nice]
+    let busy = fields[..8]
+        .iter()
+        .sum::<u64>()
+        .saturating_sub(fields[3] + fields[4]);
+    let online = stat
+        .lines()
+        .filter(|l| {
+            l.split_whitespace().next().is_some_and(|n| {
+                n.strip_prefix("cpu")
+                    .is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            })
+        })
+        .count() as u64;
+    (online > 0).then_some((busy, online))
+}
 impl External {
     fn sample(&mut self, jobs: &Path) -> u64 {
         let stat = std::fs::read_to_string("/proc/stat").unwrap_or_default();
-        let fields: Vec<u64> = stat
-            .lines()
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .skip(1)
-            .filter_map(|v| v.parse().ok())
-            .collect();
-        if fields.len() < 5 {
+        let Some((busy, online)) = proc_stat(&stat) else {
             return self.percent;
-        }
-        // user nice system idle iowait irq softirq steal, in CLK_TCK.
+        };
         let tck = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-        let busy: u64 = fields
-            .iter()
-            .sum::<u64>()
-            .saturating_sub(fields[3] + fields[4]);
         let busy_us = busy * 1_000_000 / tck;
         let farm_us: u64 = cg_read(&jobs.join("cpu.stat"))
             .lines()
@@ -1047,19 +1331,23 @@ impl External {
             if elapsed < 500_000 {
                 return self.percent;
             }
-            let online = std::thread::available_parallelism()
-                .map(|n| n.get() as u64)
-                .unwrap_or(1);
-            let external = busy_us
-                .saturating_sub(self.busy_us)
-                .saturating_sub(farm_us.saturating_sub(self.farm_us));
-            self.percent = (external * 100 / (elapsed * online).max(1)).min(100);
+            self.percent = external_percent(
+                busy_us.saturating_sub(self.busy_us),
+                farm_us.saturating_sub(self.farm_us),
+                elapsed,
+                online,
+            );
         }
         self.at = Some(now);
         self.busy_us = busy_us;
         self.farm_us = farm_us;
         self.percent
     }
+}
+
+/// Non-farm busy time as a percent of the whole host.
+fn external_percent(busy_us: u64, farm_us: u64, elapsed_us: u64, online: u64) -> u64 {
+    (busy_us.saturating_sub(farm_us) * 100 / (elapsed_us * online).max(1)).min(100)
 }
 
 /// Start the governor in its promised scope, at the floor, then poll.
@@ -1072,10 +1360,17 @@ pub fn start(
 ) -> Result<Arc<Runtime>, String> {
     let promised = std::env::var("FARMD_GOVERNOR_SCOPE")
         .map_err(|_| "governor-scope-unavailable: worker not in a delegated scope (start it via farmd worker)".to_string())?;
+    // The name farmd itself mints, validated like recovery: a stray
+    // environment variable naming the current scope must not drain it.
+    let minted = promised
+        .strip_prefix("farmd-worker-")
+        .and_then(|s| s.strip_suffix(".scope"))
+        .is_some_and(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit()));
     let scope = own_cgroup()?;
-    if scope
-        .file_name()
-        .is_none_or(|n| n.to_string_lossy() != promised)
+    if !minted
+        || scope
+            .file_name()
+            .is_none_or(|n| n.to_string_lossy() != promised)
     {
         return Err(format!(
             "governor-scope-unavailable: in {}, promised {promised}",
@@ -1094,11 +1389,20 @@ pub fn start(
     if cfg_milli == 0 || cfg_memory == 0 {
         return Err("governor-config: governed worker needs cpu and memory_bytes".into());
     }
+    // One per UID: XDG runtime, else the per-UID run directory; the
+    // state directory only when neither exists (then it is one per
+    // state, and the docs say so).
     let lock_path = r.host_lock_file.clone().unwrap_or_else(|| {
-        PathBuf::from(
-            std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| state_dir.display().to_string()),
-        )
-        .join("farmd-governor.lock")
+        let run = PathBuf::from(format!("/run/user/{}", unsafe { libc::getuid() }));
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or(if run.is_dir() {
+                run
+            } else {
+                state_dir.to_path_buf()
+            })
+            .join("farmd-governor.lock")
     });
     if let Some(p) = lock_path.parent() {
         let _ = std::fs::create_dir_all(p);
@@ -1167,10 +1471,10 @@ pub fn start(
         jobs,
         state_dir: state_dir.to_path_buf(),
         registered: Mutex::new(vec![]),
+        declared: Mutex::new(BTreeMap::new()),
         _lock: lock,
     });
-    let mut ratchet = None;
-    rt.apply_caps(rt.r.cpu_floor, rt.r.memory_floor, &mut ratchet)?;
+    rt.apply_caps(rt.r.cpu_floor, rt.r.memory_floor)?;
     let startup = Observation::new("present", None, "startup", "startup at floor".into());
     rt.publish(rt.ad(
         (rt.r.cpu_floor, rt.r.memory_floor),
@@ -1200,21 +1504,34 @@ pub fn start(
                     machine.cpu < before.cpu_percent || machine.memory < before.memory_percent;
                 if shed {
                     // Admission snapshot first, then freeze, then caps.
-                    rt.publish(rt.ad(
+                    let mut ad = rt.ad(
                         (machine.cpu, machine.memory),
                         &state,
                         &o,
                         ext,
                         before.memory_shedding,
                         reason.clone(),
-                    ));
-                    let _ = rt.freeze(machine.cpu == 0);
+                    );
+                    ad.frozen = before.frozen; // not yet proven this tick
+                    rt.publish(ad);
                 }
-                match rt.apply_caps(machine.cpu, machine.memory, &mut ratchet) {
+                // Shed: freeze before caps. Ramp: caps up before thaw.
+                // A freeze error is a cap failure, never swallowed into
+                // a published 0% nobody proved.
+                let (caps, frozen) = if shed {
+                    let frozen = rt.freeze(machine.cpu == 0);
+                    (rt.apply_caps(machine.cpu, machine.memory), frozen)
+                } else {
+                    let caps = rt.apply_caps(machine.cpu, machine.memory);
+                    (caps, rt.freeze(machine.cpu == 0))
+                };
+                let applied = match (caps, frozen) {
+                    (Ok(s), Ok(())) => Ok(s),
+                    (Err(a), Err(b)) => Err(format!("{a}; {b}")),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                };
+                match applied {
                     Ok(shedding) => {
-                        if !shed {
-                            let _ = rt.freeze(machine.cpu == 0);
-                        }
                         rt.publish(rt.ad(
                             (machine.cpu, machine.memory),
                             &state,
@@ -1236,6 +1553,7 @@ pub fn start(
                         );
                         ad.envelope_cpu_millicores = 0;
                         ad.envelope_memory_bytes = 0;
+                        ad.frozen = false; // unproven is not frozen
                         rt.publish(ad);
                     }
                 }
@@ -1280,10 +1598,17 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
     }
     let jobs = scope.join("jobs");
     if populated(&jobs) {
-        // Frozen jobs must thaw to die.
+        // Frozen payload leaves must thaw to die; the storage daemons
+        // beside them die with the same `jobs/` kill, so a predecessor
+        // killed mid-attempt refuses no successor.
         if let Ok(entries) = std::fs::read_dir(&jobs) {
             for e in entries.flatten() {
                 let _ = cg_write(&e.path().join("cgroup.freeze"), "0");
+                if let Ok(leaves) = std::fs::read_dir(e.path()) {
+                    for leaf in leaves.flatten() {
+                        let _ = cg_write(&leaf.path().join("cgroup.freeze"), "0");
+                    }
+                }
             }
         }
         let _ = cg_write(&jobs.join("cgroup.kill"), "1");
@@ -1296,6 +1621,42 @@ pub fn recover_recorded(state_dir: &Path) -> Result<(), String> {
                 "governor-recovery-unproven: {} still populated",
                 jobs.display()
             ));
+        }
+    }
+    // Empty sub-cgroups go too, or systemd keeps the collected scope
+    // (and its unit name) around for the successor to collide with.
+    if let Ok(entries) = std::fs::read_dir(scope.join("jobs")) {
+        for e in entries.flatten() {
+            if let Ok(leaves) = std::fs::read_dir(e.path()) {
+                for leaf in leaves.flatten() {
+                    let _ = std::fs::remove_dir(leaf.path());
+                }
+            }
+            let _ = std::fs::remove_dir(e.path());
+        }
+    }
+    let _ = std::fs::remove_dir(scope.join("jobs"));
+    let _ = std::fs::remove_dir(scope.join("supervisor"));
+    if let Some(unit) = scope.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        let _ = run_capped(
+            &["systemctl".into(), "--user".into(), "stop".into(), unit],
+            Duration::from_secs(5),
+        );
+    }
+    // The supervisor is proven empty, so any attempt mount is a dead
+    // daemon's stale FUSE entry: lazy-detach it (bounded), or
+    // retention can never remove that attempt.
+    if let (Ok((_, _, fusermount)), Ok(entries)) =
+        (disk_tools(), std::fs::read_dir(state_dir.join("attempts")))
+    {
+        for e in entries.flatten().take(256) {
+            let work = e.path().join("work");
+            if std::fs::symlink_metadata(&work).is_ok() {
+                let _ = run_capped(
+                    &[fusermount.clone(), "-uz".into(), work.display().to_string()],
+                    Duration::from_secs(5),
+                );
+            }
         }
     }
     Ok(())
@@ -1396,8 +1757,15 @@ pub struct DiskImage {
     fusermount: String,
 }
 impl DiskImage {
-    /// Create and mount an image of `bytes` over `work`.
-    pub fn mount(attempt: &Path, work: &Path, bytes: u64) -> Result<DiskImage, String> {
+    /// Create and mount an image of `bytes` over `work`, the daemon
+    /// inside the job's storage leaf. Every tool is timed: a hung
+    /// mkfs, mount, or unmount holds neither attempt thread nor slot.
+    pub fn mount(
+        attempt: &Path,
+        work: &Path,
+        bytes: u64,
+        storage: &Path,
+    ) -> Result<DiskImage, String> {
         if bytes < 16 * 1024 * 1024 {
             return Err(format!(
                 "disk-quota-unenforceable: {bytes} bytes under the 16 MiB ext4-image minimum"
@@ -1409,38 +1777,37 @@ impl DiskImage {
         f.set_len(bytes)
             .map_err(|e| format!("disk-quota image: {e}"))?;
         drop(f);
-        let run = |argv: Vec<String>| -> Result<(), String> {
-            let out = Command::new(&argv[0])
-                .args(&argv[1..])
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|e| format!("disk-quota-unenforceable: {}: {e}", argv[0]))?;
-            if out.status.success() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "disk-quota-unenforceable: {} {}: {}",
-                    argv[0],
-                    out.status,
-                    truncate_str(&String::from_utf8_lossy(&out.stderr), 400)
-                ))
-            }
+        let run = |argv: Vec<String>, secs: u64, cg: Option<&Path>| {
+            run_capped_in(&argv, Duration::from_secs(secs), cg)
+                .map(|_| ())
+                .map_err(|e| format!("disk-quota-unenforceable: {e}"))
         };
-        run(vec![
-            mkfs,
-            "-q".into(),
-            "-F".into(),
-            "-m".into(),
-            "0".into(),
-            image.display().to_string(),
-        ])?;
-        run(vec![
-            fuse2fs,
-            "-o".into(),
-            "rw,fakeroot".into(),
-            image.display().to_string(),
-            work.display().to_string(),
-        ])?;
+        // mkfs is supervisor setup; the daemon that serves job I/O is
+        // the job's, in its storage leaf from before exec (it
+        // daemonizes, and the cgroup survives that).
+        run(
+            vec![
+                mkfs,
+                "-q".into(),
+                "-F".into(),
+                "-m".into(),
+                "0".into(),
+                image.display().to_string(),
+            ],
+            120,
+            None,
+        )?;
+        run(
+            vec![
+                fuse2fs,
+                "-o".into(),
+                "rw,fakeroot".into(),
+                image.display().to_string(),
+                work.display().to_string(),
+            ],
+            30,
+            Some(storage),
+        )?;
         // Prove the mount is the sized filesystem, not the directory.
         let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
         let c = std::ffi::CString::new(work.display().to_string()).unwrap();
@@ -1462,22 +1829,19 @@ impl DiskImage {
 }
 impl Drop for DiskImage {
     fn drop(&mut self) {
-        let ok = Command::new(&self.fusermount)
-            .args(["-u"])
-            .arg(&self.mount)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            let _ = Command::new(&self.fusermount)
-                .args(["-uz"])
-                .arg(&self.mount)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        let unmount = |flag: &str| {
+            run_capped(
+                &[
+                    self.fusermount.clone(),
+                    flag.into(),
+                    self.mount.display().to_string(),
+                ],
+                Duration::from_secs(10),
+            )
+            .is_ok()
+        };
+        if !unmount("-u") {
+            let _ = unmount("-uz");
             eprintln!(
                 "farmd worker: disk-quota unmount of {} needed lazy detach",
                 self.mount.display()
@@ -1486,8 +1850,10 @@ impl Drop for DiskImage {
     }
 }
 
-/// Seccomp: no IP/packet sockets and no io_uring (whose socket op would
-/// bypass the argument filter). Unix sockets stay, so this is the host
+/// Seccomp: Unix sockets only (IP, packet, vsock, netlink, and every
+/// other domain refuse by default), no io_uring (whose socket op would
+/// bypass the argument filter), and no x32 syscall bit. Unix sockets
+/// staying — the systemd user bus included — makes this the host
 /// profile's accident boundary; container `none` is a namespace.
 fn block_ip_sockets() -> Result<(), String> {
     const BPF_LD_W_ABS: u16 = 0x20;
@@ -1514,19 +1880,19 @@ fn block_ip_sockets() -> Result<(), String> {
         f(BPF_LD_W_ABS, 0, 0, 4), // arch
         f(BPF_JMP_JEQ_K, 1, 0, arch),
         f(BPF_RET_K, 0, 0, errno),
-        f(BPF_LD_W_ABS, 0, 0, 0), // nr
+        f(BPF_LD_W_ABS, 0, 0, 0),   // nr
+        f(0x54, 0, 0, 0x4000_0000), // BPF_ALU|AND|K: the x32 bit
+        f(BPF_JMP_JEQ_K, 1, 0, 0),
+        f(BPF_RET_K, 0, 0, errno),
+        f(BPF_LD_W_ABS, 0, 0, 0), // nr again
         f(BPF_JMP_JEQ_K, 0, 1, uring),
         f(BPF_RET_K, 0, 0, errno),
         f(BPF_JMP_JEQ_K, 1, 0, socket),
         f(BPF_RET_K, 0, 0, allow),
         f(BPF_LD_W_ABS, 0, 0, 16), // args[0] domain
-        f(BPF_JMP_JEQ_K, 0, 1, libc::AF_INET as u32),
-        f(BPF_RET_K, 0, 0, errno),
-        f(BPF_JMP_JEQ_K, 0, 1, libc::AF_INET6 as u32),
-        f(BPF_RET_K, 0, 0, errno),
-        f(BPF_JMP_JEQ_K, 0, 1, libc::AF_PACKET as u32),
-        f(BPF_RET_K, 0, 0, errno),
+        f(BPF_JMP_JEQ_K, 0, 1, libc::AF_UNIX as u32),
         f(BPF_RET_K, 0, 0, allow),
+        f(BPF_RET_K, 0, 0, errno),
     ];
     let fprog = libc::sock_fprog {
         len: prog.len() as u16,
@@ -1699,10 +2065,46 @@ mod tests {
             r#"{"profile":"devserver","probe":{"kind":"command","argv":["/bin/sleep","5"],"timeout_ms":50}}"#,
         );
         assert_eq!(probe(&r).state, "unknown", "command timeout");
-        assert_eq!(memory_ratchet(50, 85, Some(90)), 85);
-        assert_eq!(memory_ratchet(50, 40, Some(85)), 50);
-        assert_eq!(memory_ratchet(90, 40, Some(50)), 90);
+        // Declared, not resident, is the floor: a shed to 50 with 90
+        // admitted keeps 90 (page-rounded up, never trimmed).
+        assert_eq!(memory_cap(50 << 20, 90 << 20), 90 << 20);
+        assert_eq!(memory_cap(50 << 20, 40 << 20), 50 << 20);
+        assert_eq!(memory_cap(0, 100_000), 102_400);
         assert_eq!(cpuset_width("0-3,8,10-11"), Some(7));
+        assert_eq!(cpu_max(5), "5000 1000000");
+        assert_eq!(cpu_max(1500), "150000 100000");
+        // Host busy over online CPUs, guest not double-counted: 1.28
+        // external cores on 128 CPUs is 1%, whatever the slot cap.
+        let stat = format!(
+            "cpu 100 0 100 800 0 0 0 0 50 10\n{}",
+            (0..128)
+                .map(|i| format!("cpu{i} 1 0 1 8 0 0 0 0 0 0\n"))
+                .collect::<String>()
+        );
+        assert_eq!(proc_stat(&stat), Some((200, 128)));
+        assert_eq!(external_percent(1_280_000, 0, 1_000_000, 128), 1);
+        assert_eq!(external_percent(10_000_000, 10_000_000, 1_000_000, 128), 0);
+        // Inhibitor shape errors are errors; a setsid descendant
+        // holding stdout cannot stretch a capped call.
+        assert!(parse_inhibitor("nope").is_err() && parse_inhibitor("{}").is_err());
+        assert_eq!(
+            parse_inhibitor(r#"{"data":[[["idle","x","y","block"]]]}"#),
+            Ok(true)
+        );
+        let began = Instant::now();
+        let out = run_capped(
+            &[
+                "/bin/sh".into(),
+                "-c".into(),
+                "setsid sleep 5 & echo ok".into(),
+            ],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(
+            out.contains("ok") && began.elapsed() < Duration::from_secs(2),
+            "{out}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

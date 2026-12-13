@@ -61,13 +61,15 @@ farmd submit ... --bundle run.bundle \
 - Every connection starts with the server signing a fresh client nonce;
   the client verifies the pinned `--server-key` before sending any token,
   so a squatted port gets neither token nor command.
-- A non-loopback `--listen` or `--server` refuses by name. Loopback is the security
-  boundary; the token proves identity plumbing, not network safety.
+- A non-loopback, non-Unix `--listen` or `--server` refuses by name. Loopback
+  or the own mode-700 socket is the security boundary; the token proves
+  identity plumbing, not network safety.
 - Killing a worker mid-job lets its lease expire and another worker retry;
   a report from the dead attempt's fencing generation is rejected and
   recorded.
 - A profile may run in one ephemeral digest-pinned container per attempt
-  (`executor` in the worker config; no network or socket, only `/work` and
+  (`executor` in the worker config; the profile network, none by default,
+  no runtime socket, only `/work` and
   `/checkout`); `farmd doctor --config w1.json` reports the runtime and
   every gap without starting anything. farmd never pulls an image.
 - `farmd userguide` has every default, verb, refusal, and non-claim.

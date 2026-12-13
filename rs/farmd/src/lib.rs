@@ -1036,6 +1036,110 @@ pub(crate) fn check_unix_socket(path: &Path, must_exist: bool) -> Result<(), Str
     }
 }
 
+/// Unix connect under a deadline. A blocking connect to a full
+/// backlog parks indefinitely — a wedged endpoint could hold a lease
+/// renewal forever — so connect nonblocking, retry a full backlog,
+/// and poll an in-progress connect, all inside `timeout`.
+pub(crate) fn unix_connect(
+    path: &Path,
+    timeout: Duration,
+) -> std::io::Result<std::os::unix::net::UnixStream> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::FromRawFd;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() || bytes.len() >= 108 || bytes.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unix socket path too long",
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let fd = unsafe {
+            libc::socket(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                0,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+        for (d, b) in addr.sun_path.iter_mut().zip(bytes) {
+            *d = *b as libc::c_char;
+        }
+        let len = (2 + bytes.len()) as libc::socklen_t;
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                (&addr as *const libc::sockaddr_un).cast::<libc::sockaddr>(),
+                len,
+            )
+        };
+        let err = std::io::Error::last_os_error();
+        let done = if rc == 0 {
+            Ok(())
+        } else if err.raw_os_error() == Some(libc::EINPROGRESS) {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            let n =
+                unsafe { libc::poll(&mut pfd, 1, remain.as_millis().min(i32::MAX as u128) as i32) };
+            let (mut so, mut sl) = (0i32, std::mem::size_of::<i32>() as libc::socklen_t);
+            unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut so as *mut i32).cast::<libc::c_void>(),
+                    &mut sl,
+                )
+            };
+            if n > 0 && so == 0 {
+                Ok(())
+            } else if so != 0 {
+                Err(std::io::Error::from_raw_os_error(so))
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "unix connect deadline",
+                ))
+            }
+        } else {
+            Err(err)
+        };
+        match done {
+            Ok(()) => {
+                unsafe {
+                    let f = libc::fcntl(fd, libc::F_GETFL);
+                    libc::fcntl(fd, libc::F_SETFL, f & !libc::O_NONBLOCK);
+                }
+                return Ok(unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) });
+            }
+            Err(e) => {
+                unsafe { libc::close(fd) };
+                // A full backlog is EAGAIN nonblocking; retry it (and
+                // only it) until the deadline, then name the timeout.
+                if e.raw_os_error() != Some(libc::EAGAIN) {
+                    return Err(e);
+                }
+                if Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "unix connect deadline (backlog full)",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 /// A socket with an overall deadline: every read/write gets only the
 /// time remaining, so dripping a byte per timeout cannot extend it.
 pub(crate) struct DeadlineStream {
@@ -1141,7 +1245,7 @@ pub fn request_with_deadline(
         }
         check_unix_socket(path, true)?;
         WireStream::Unix(
-            std::os::unix::net::UnixStream::connect(path)
+            unix_connect(path, remaining.min(Duration::from_secs(10)))
                 .map_err(|e| format!("connect unix:{}: {e}", path.display()))?,
         )
     } else {

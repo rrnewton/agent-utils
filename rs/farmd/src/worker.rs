@@ -41,7 +41,8 @@ pub struct Profile {
     #[serde(default)]
     pub executor: executor::Executor,
     /// Administrator-configured network: `none` (default), `egress`
-    /// (podman/pasta outbound only), or `host`. Only this file can
+    /// (experimental pinned podman/pasta, unproven live), or `host`.
+    /// Only this file can
     /// grant `host`; a job merely declares what it needs.
     #[serde(default = "network_default")]
     pub network: String,
@@ -160,7 +161,7 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             || (p.network == "egress" && p.executor.kind != "podman")
         {
             return Err(format!(
-                "network-{}-unenforceable: profile {name} executor {} (egress is podman/pasta outbound only)",
+                "network-{}-unenforceable: profile {name} executor {} (egress is experimental pinned podman/pasta only)",
                 p.network, p.executor.kind
             ));
         }
@@ -172,6 +173,12 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         }
         if cfg.millicores() == 0 || cfg.memory_bytes == 0 {
             return Err("governor-config: governed worker needs cpu and memory_bytes".into());
+        }
+        // Governed jobs must declare disk, so a governed worker with
+        // no hard disk mechanism could run nothing: refuse the config
+        // rather than every job.
+        if g.resolve()?.disk_quota == "none" || cfg.disk_bytes == 0 {
+            return Err("disk-quota-unenforceable: a governed worker needs disk_bytes and governor disk_quota \"ext4-image\"".into());
         }
     }
     Ok(cfg)
@@ -232,8 +239,33 @@ struct Grant {
     artifact_cap: u64,
 }
 
+/// Apparent bytes under a finished attempt (a sparse disk image at
+/// its declared size), no symlinks followed; an unwalkable or
+/// enormous tree counts as unbounded, so retention prunes it.
+fn attempt_bytes(dir: &Path) -> u64 {
+    let (mut total, mut seen, mut stack) = (0u64, 0u64, vec![dir.to_path_buf()]);
+    while let Some(p) = stack.pop() {
+        seen += 1;
+        if seen > 200_000 {
+            return u64::MAX;
+        }
+        match std::fs::symlink_metadata(&p) {
+            Ok(m) if m.is_dir() => match std::fs::read_dir(&p) {
+                Ok(es) => stack.extend(es.flatten().map(|e| e.path())),
+                Err(_) => return u64::MAX,
+            },
+            Ok(m) => total = total.saturating_add(m.len()),
+            Err(_) => return u64::MAX,
+        }
+    }
+    total
+}
+
 /// Worker retention: the newest 20 finished attempt directories, plus
 /// every running one; bundles and checkouts do not accumulate forever.
+/// A governed worker also keeps finished attempts inside the configured
+/// disk left over by running declarations, so twenty retained images
+/// cannot far exceed the disk admission accounts for.
 fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
     let dir = cfg.state_dir.join("attempts");
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -258,8 +290,26 @@ fn prune_attempts(cfg: &WorkerConfig, running: &[((String, u64), Resources)]) {
         })
         .collect();
     done.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
-    for (_, path) in done.into_iter().skip(20) {
-        let _ = std::fs::remove_dir_all(path);
+    let mut budget = if cfg.governor.is_some() {
+        cfg.disk_bytes.saturating_sub(
+            running
+                .iter()
+                .fold(0u64, |n, (_, r)| n.saturating_add(r.disk_bytes)),
+        )
+    } else {
+        u64::MAX
+    };
+    for (i, (_, path)) in done.into_iter().enumerate() {
+        let bytes = if cfg.governor.is_some() {
+            attempt_bytes(&path)
+        } else {
+            0
+        };
+        if i < 20 && bytes <= budget {
+            budget -= bytes;
+        } else {
+            let _ = std::fs::remove_dir_all(path);
+        }
     }
 }
 
@@ -345,9 +395,14 @@ fn admit(
             job.spec.profile,
             profile.map(|p| p.network.as_str()).unwrap_or("-")
         ))
-    } else if gov.is_some() && r.memory_bytes == 0 {
-        Some("governor-limits-undeclared: governed jobs must declare memory_bytes".into())
-    } else if gov.is_some_and(|g| r.disk_bytes > 0 && g.r.disk_quota == "none") {
+    } else if gov.is_some() && (r.memory_bytes == 0 || r.disk_bytes == 0) {
+        // Zero disk is not "no disk": the work directory exists either
+        // way, and undeclared it would be uncapped.
+        Some(
+            "governor-limits-undeclared: governed jobs must declare memory_bytes and disk_bytes"
+                .into(),
+        )
+    } else if gov.is_some_and(|g| g.r.disk_quota == "none") {
         Some(
             "disk-quota-unenforceable: job declares disk but this worker has no hard disk quota"
                 .into(),
@@ -368,7 +423,20 @@ fn admit(
     match refusal {
         Some(e) => Admission::Refused(e),
         None => {
+            // The declaration is the aggregate memory floor from this
+            // moment — setup and a shed included — or no admission.
+            if let Some(g) = gov {
+                if let Err(e) = g.declare((job.id.clone(), generation), r.memory_bytes) {
+                    return Admission::Refused(e);
+                }
+            }
             running.push(((job.id.clone(), generation), r.clone()));
+            if gov.is_some() {
+                // Before this attempt's image exists, not only after an
+                // attempt finishes: retained plus running stays inside
+                // the configured disk at every admission.
+                prune_attempts(cfg, running);
+            }
             Admission::Admitted(profile.unwrap().clone())
         }
     }
@@ -429,6 +497,7 @@ pub fn run(
         let ad = advertise(&ctx.cfg, &running.lock().unwrap(), ctx.governor.as_ref());
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
+                claim_errors = 0; // a claimed job proved the path too
                 let claimed = (|| -> Result<(Job, Grant), String> {
                     let job: Job =
                         serde_json::from_value(body["job"].clone()).map_err(|e| e.to_string())?;
@@ -496,6 +565,9 @@ pub fn run(
                                             );
                                         } else {
                                             r.retain(|(x, _)| x != &key2);
+                                            if let Some(g) = &c.governor {
+                                                g.release_declared(&key2);
+                                            }
                                         }
                                         r.clone()
                                     };
@@ -504,6 +576,9 @@ pub fn run(
                                     Ok(_) => continue, // fill other free slots
                                     Err(e) => {
                                         running.lock().unwrap().retain(|(x, _)| x != &key);
+                                        if let Some(g) = &ctx.governor {
+                                            g.release_declared(&key);
+                                        }
                                         report_refusal(
                                             &ctx,
                                             &job,
@@ -1090,9 +1165,31 @@ fn stop_attempt(
     pid: i32,
 ) -> executor::Custody {
     if let Some(cg) = cg {
-        let (proven, text) = cg.kill();
-        let _ = child.wait();
-        return executor::Custody { proven, text };
+        // The proven process group first, then the cgroup. The child
+        // starts in the supervisor and the trampoline moves it into
+        // the leaf (entering in pre_exec would freeze a desktop spawn
+        // before exec and hang the spawner), so an early cancel can
+        // find an empty leaf. Group-first closes every order: a child
+        // still in its group takes the SIGKILL wherever it then moves,
+        // and one that already left the group is the exec'd payload,
+        // in the leaf for `cgroup.kill`. The wait is bounded, so an
+        // unkillable task is unproven custody, not a held thread.
+        if pid > 1 {
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+        }
+        let (gone, text) = cg.kill();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break true,
+                _ if Instant::now() >= deadline => break false,
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        return executor::Custody {
+            proven: gone && exited,
+            text: format!("group {pid} SIGKILL then {text}; leader exited: {exited}"),
+        };
     }
     match c {
         Some(c) => c.stop(child, pid),
@@ -1141,11 +1238,21 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         let _ = log.push(ctx, job, generation, Duration::from_secs(30));
         report(ctx, &lease, "could_not_run", &e, None, vec![]);
     };
-    // Hard disk size over work before anything writes there; the guard
-    // unmounts on every exit path, after artifacts are collected.
-    let _disk = match (&ctx.governor, job.spec.resources.disk_bytes) {
-        (Some(g), bytes) if bytes > 0 && g.r.disk_quota == "ext4-image" => {
-            match governor::DiskImage::mount(&attempt, &work, bytes) {
+    // The job cgroup first, then the hard disk size over work before
+    // anything writes there: the storage daemon is the job's, and
+    // declaration order makes the disk guard unmount before the
+    // cgroup guard kills what remains, on every exit path, after
+    // artifacts are collected.
+    let job_cg = match &ctx.governor {
+        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources) {
+            Ok(c) => Some(c),
+            Err(e) => return fail_setup(&mut log, e),
+        },
+        None => None,
+    };
+    let _disk = match (&job_cg, job.spec.resources.disk_bytes) {
+        (Some(cg), bytes) => {
+            match governor::DiskImage::mount(&attempt, &work, bytes, &cg.storage) {
                 Ok(d) => Some(d),
                 Err(e) => return fail_setup(&mut log, e),
             }
@@ -1244,17 +1351,6 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         );
     }
     let container = plan.container;
-    let job_cg = match &ctx.governor {
-        Some(g) => match g.create_job(&job.id, generation, &job.spec.resources) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                log_stop.store(true, Ordering::SeqCst);
-                let _ = drain.join();
-                return fail_setup(&mut log, e);
-            }
-        },
-        None => None,
-    };
     // Host payloads trampoline through __exec: job cgroup when governed,
     // and the profile network mode either way.
     let mut cmd = match plan.host_argv {
@@ -1262,9 +1358,6 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
             let exe = match std::env::current_exe() {
                 Ok(e) => e,
                 Err(e) => {
-                    if let Some(c) = &job_cg {
-                        c.cleanup();
-                    }
                     log_stop.store(true, Ordering::SeqCst);
                     let _ = drain.join();
                     return fail_setup(&mut log, format!("current_exe: {e}"));
@@ -1303,9 +1396,6 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
             if let Some(c) = &container {
                 c.discard_records();
             }
-            if let Some(c) = &job_cg {
-                c.cleanup();
-            }
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
@@ -1323,7 +1413,6 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         }
         if let Some(c) = &job_cg {
             c.kill();
-            c.cleanup();
         }
         log_stop.store(true, Ordering::SeqCst);
         let _ = drain.join();
@@ -1381,9 +1470,6 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
             // nothing; an unproven stop still keeps the slot.
             let proof = stop_attempt(&container, &job_cg, &mut child, pid);
             unproven.store(!proof.proven, Ordering::SeqCst);
-            if let Some(c) = &job_cg {
-                c.cleanup();
-            }
             log_stop.store(true, Ordering::SeqCst);
             let _ = drain.join();
             lease.stop_renewal();
@@ -1419,9 +1505,8 @@ fn execute(ctx: &Ctx, job: &Job, grant: Grant, profile: &Profile, unproven: &Ato
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    if let Some(c) = &job_cg {
-        c.cleanup();
-    }
+    // No cgroup cleanup here: the storage daemon serves collection,
+    // and the guards drop in order at the end of the attempt.
     *lease.phase.lock().unwrap() = "collecting".into();
     log_stop.store(true, Ordering::SeqCst);
     let _ = drain.join();

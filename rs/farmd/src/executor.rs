@@ -84,6 +84,10 @@ pub fn digest_pinned(image: &str) -> bool {
             .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
 }
 
+/// Pinned pasta egress (see `plan`): no forwarding, no host mapping.
+const EGRESS_PASTA: &str = "--network=pasta:--no-map-gw,--map-host-loopback,none,\
+--map-guest-addr,none,-t,none,-u,none,-T,none,-U,none";
+
 /// The non-empty local-unix value of a runtime host variable, if it
 /// has one: `unix://` (the runtime's own local socket) or
 /// `unix:///absolute/path`. Anything else is not a local endpoint.
@@ -122,7 +126,10 @@ fn podman_pin() -> Result<i32, String> {
             return Err(bad(std::io::Error::last_os_error()));
         }
         let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        f.write_all(b"[engine]\nremote=false\nenv=[]\n")
+        // pasta_options empty too: settled config must not widen the
+        // egress shape farmd pins on the command line (port forwarding
+        // or a host mapping included).
+        f.write_all(b"[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n")
             .map_err(&bad)?;
         let seals =
             libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
@@ -949,13 +956,20 @@ pub fn plan(
             r.millicores(), r.memory_bytes
         ));
     }
-    // egress: podman/pasta outbound IP and DNS, no published ports and
-    // no inbound but established replies. Docker has no equivalent
+    // egress: podman/pasta with every widening default pinned off.
+    // Plain pasta maps a guest address to the host's global address
+    // (`host.containers.internal`) and the gateway to host loopback,
+    // and forwards bound ports automatically; here no TCP/UDP
+    // forwarding either way, no guest/gateway/loopback mapping, and
+    // settled `pasta_options` are emptied by the config pin. DNS
+    // forwarding (ports 53/853 to the host resolver) stays, and this
+    // is not a destination firewall: a routable LAN or secondary host
+    // address may still answer outbound. Docker has no equivalent
     // unprivileged shape farmd has proven, so it refuses by name.
     let network_arg = match (network, ex.kind.as_str()) {
         ("none", _) => "--network=none".to_string(),
         ("host", _) => "--network=host".to_string(),
-        ("egress", "podman") => "--network=pasta".to_string(),
+        ("egress", "podman") => EGRESS_PASTA.to_string(),
         _ => {
             return Err(format!(
                 "network-{network}-unenforceable: {} container",
@@ -1059,6 +1073,21 @@ pub fn plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasta_egress_is_pinned() {
+        for want in [
+            "--no-map-gw",
+            "--map-host-loopback,none",
+            "--map-guest-addr,none",
+            "-t,none",
+            "-u,none",
+            "-T,none",
+            "-U,none",
+        ] {
+            assert!(EGRESS_PASTA.contains(want), "{want} in {EGRESS_PASTA}");
+        }
+    }
 
     #[test]
     fn digest_only() {

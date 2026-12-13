@@ -1,7 +1,8 @@
 # farmd operations: enrollment, images, drain
 
 Manual on purpose. No command moves credentials, edits `authorized_keys`,
-pulls images, or calls `systemctl`, until this path has run once and a
+pulls images, or installs and starts units (governor recovery only stops
+its own dead scope), until this path has run once and a
 ledger/uninstall design exists. Nothing here has run on a fleet yet.
 
 ## Transport choice
@@ -23,7 +24,8 @@ certificate-only auth apply — an unrestricted key on a worker is a shell
 credential and must be named as such); local versus network home/state
 (flock, fsync, sockets, container storage); rootless Podman in a user
 service without a login session; cgroup v2 delegation and
-`systemd-run --slice-inherit`; registry egress; bundle size against the
+`systemd-run --slice-inherit`, including whether stopping a governed
+worker service stops the scope it re-execed into; registry egress; bundle size against the
 512 MiB wire cap and in-RAM blobs.
 
 ## Enroll a worker (manual)

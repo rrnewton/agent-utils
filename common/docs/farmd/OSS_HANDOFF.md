@@ -10,7 +10,8 @@ not been spiked, and untrusted donors are a different system.
 Spread whole runs over pull workers that only dial out, where the farm
 decides placement and the box decides admission — including a
 foreground-aware governor (devserver 50% floor ramping to 90% on proven
-idle, desktop 0% frozen) so donated machines stay usable. The ceiling is
+idle, desktop payloads frozen at 0% — setup and collection are uncapped
+supervisor work) so donated machines stay usable. The ceiling is
 a handful to a few dozen trusted boxes, file-per-record state, blobs in
 RAM under caps; see RELATED_WORK.md for why this exists beside HTCondor
 and other schedulers, and when to use them instead.
@@ -44,7 +45,17 @@ and none killed; 384 MiB under a 128 MiB declaration OOM-killed as a
 group; a 32 MiB disk image met ENOSPC at 24,117,248 bytes written;
 desktop freeze stopped a heartbeat while the lease renewed, and frozen
 cancel aborted. One host, one kernel, file probe: loginctl desktop
-behaviour, FUSE performance, and pasta egress are unproven live.
+behaviour, FUSE performance, and pasta egress (experimental, pinned) are
+unproven live.
+
+Separately, and not governor evidence: two **ungoverned** container
+workers on one host built a substituted Ubuntu package (`ed` 1.20.1-1;
+no provenance input arrived) in fresh networkless digest-pinned
+containers and produced the byte-identical `.deb`, with zero
+container/volume/mount/process residue across success, failure, and
+cancel, and retention reclaim proven. The same run confirmed container
+disk unenforced and `nproc` at the host width under a 2-CPU quota. See
+[the reproducible-build measurement](../../../ai_docs/reports/measurements/2026-12-13-farmd-reproducible-build.md).
 
 ## Missing for OSS
 

@@ -243,7 +243,11 @@ pub fn token_revoke(state: &Path, id: &str) -> Result<(), String> {
     }
     let _lock = txn_lock(state)?;
     let path = state.join("tokens").join(format!("{id}.json"));
-    std::fs::remove_file(&path).map_err(|e| format!("token-unknown: {id}: {e}"))
+    std::fs::remove_file(&path).map_err(|e| format!("token-unknown: {id}: {e}"))?;
+    // A revoke a crash resurrects is no revoke.
+    std::fs::File::open(state.join("tokens"))
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("token-revoke-sync: {e}"))
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -454,9 +458,10 @@ fn static_fit(ad: &Advertisement, spec: &SubmitBody, submitter: &str) -> bool {
         && r.millicores() <= ad.millicores()
         && r.memory_bytes <= ad.memory_bytes
         && r.disk_bytes <= ad.disk_bytes
-        // Governed jobs declare memory, and disk only with a hard quota.
+        // Governed jobs declare memory and disk, with a hard quota:
+        // zero disk would be an uncapped work directory.
         && ad.governor.as_ref().is_none_or(|g| {
-            r.memory_bytes > 0 && (r.disk_bytes == 0 || g.disk_quota != "none")
+            r.memory_bytes > 0 && r.disk_bytes > 0 && g.disk_quota != "none"
         })
 }
 
@@ -1708,6 +1713,56 @@ fn connection(
     }
 }
 
+/// Claim a Unix socket path like `EADDRINUSE`: the state lock covers
+/// one state directory, not this path, so hold a lock beside the
+/// socket for the server's life, and probe any socket already there —
+/// only a refused connect proves it stale enough to unlink. A live or
+/// wedged server (connect succeeds, or its backlog never drains)
+/// refuses instead of being silently stolen.
+fn claim_unix_path(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    check_unix_socket(path, false)?;
+    let mut lock_name = path.as_os_str().to_os_string();
+    lock_name.push(".lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_name)
+        .map_err(|e| format!("unix-socket-lock: {}: {e}", path.display()))?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(format!(
+            "unix-socket-in-use: another farmd holds {}",
+            path.display()
+        ));
+    }
+    check_unix_socket(path, false)?;
+    if path.exists() {
+        match unix_connect(path, Duration::from_millis(500)) {
+            Ok(_) => {
+                return Err(format!(
+                    "unix-socket-in-use: a live server answers {}",
+                    path.display()
+                ))
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => {
+                std::fs::remove_file(path)
+                    .map_err(|e| format!("stale socket {}: {e}", path.display()))?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "unix-socket-in-use: {} not proven stale ({e})",
+                    path.display()
+                ))
+            }
+        }
+    }
+    Ok(lock)
+}
+
 /// Refuse a corrupt live record by name, hold the one-server lock, then serve
 /// a loopback listener forever. Prints one JSON line naming the address.
 pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
@@ -1750,30 +1805,31 @@ pub fn serve(cfg: ServerConfig, listen: &str) -> Result<(), String> {
             cfg.state.display()
         ));
     }
-    // Unix: own 0700 parent, stale own socket unlinked under the state
-    // lock, a regular file refused. SSH stream-local forwarding then
-    // exposes no loopback port another local user could squat or relay.
+    // Unix: own 0700 parent, the path itself locked and probed (see
+    // `claim_unix_path`), a regular file refused. SSH stream-local
+    // forwarding then exposes no loopback port another local user
+    // could squat or relay.
     enum Listener {
         Tcp(TcpListener),
         Unix(std::os::unix::net::UnixListener),
     }
-    let (listener, shown) = match (&unix, addr) {
+    let (listener, shown, _socket_lock) = match (&unix, addr) {
         (Some(path), _) => {
-            check_unix_socket(path, false)?;
-            if path.exists() {
-                std::fs::remove_file(path)
-                    .map_err(|e| format!("stale socket {}: {e}", path.display()))?;
-            }
+            let socket_lock = claim_unix_path(path)?;
             let l = std::os::unix::net::UnixListener::bind(path)
                 .map_err(|e| format!("bind unix:{}: {e}", path.display()))?;
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-            (Listener::Unix(l), format!("unix:{}", path.display()))
+            (
+                Listener::Unix(l),
+                format!("unix:{}", path.display()),
+                Some(socket_lock),
+            )
         }
         (None, Some(a)) => {
             let l = TcpListener::bind(a).map_err(|e| format!("bind {a}: {e}"))?;
             let shown = l.local_addr().unwrap().to_string();
-            (Listener::Tcp(l), shown)
+            (Listener::Tcp(l), shown, None)
         }
         _ => unreachable!(),
     };
@@ -1835,7 +1891,7 @@ mod tests {
                 "source": "file", "cpu_percent": 50, "memory_percent": 50,
                 "envelope_cpu_millicores": 2000, "envelope_memory_bytes": 500,
                 "frozen": false, "memory_shedding": false, "external_cpu_percent": 0,
-                "disk_quota": "none", "reason": "present"}}))
+                "disk_quota": "ext4-image", "reason": "present"}}))
         .unwrap();
         let job = |milli: u64| -> Job {
             serde_json::from_value(json!({
@@ -1844,7 +1900,7 @@ mod tests {
                 "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": "p",
                     "input": {"kind": "none"},
                     "resources": {"cpus": 1, "cpu_millicores": milli, "memory_bytes": 100,
-                        "disk_bytes": 0, "exclusive": false},
+                        "disk_bytes": 100, "exclusive": false},
                     "timeout_secs": 60, "max_attempts": 1},
                 "state": "queued", "submitted_ms": 0, "updated_ms": 0, "attempts": [],
                 "cancel_requested": false, "log_bytes": 0, "log_truncated": false,
@@ -1856,12 +1912,54 @@ mod tests {
         assert!(static_fit(&ad, &job(3000).spec, "me"));
         assert!(!envelope_fit(&ad, &job(3000)));
         assert!(envelope_fit(&ad, &job(1500)));
-        // Disk without a hard quota, and undeclared memory, do not fit.
+        // Zero disk, no hard quota, and undeclared memory do not fit.
         let mut j = job(500);
-        j.spec.resources.disk_bytes = 1;
-        assert!(!static_fit(&ad, &j.spec, "me"));
         j.spec.resources.disk_bytes = 0;
+        assert!(!static_fit(&ad, &j.spec, "me"), "zero disk is uncapped");
+        let mut none = ad.clone();
+        none.governor.as_mut().unwrap().disk_quota = "none".into();
+        assert!(!static_fit(&none, &job(500).spec, "me"));
+        let mut j = job(500);
         j.spec.resources.memory_bytes = 0;
         assert!(!static_fit(&ad, &j.spec, "me"));
+    }
+
+    #[test]
+    fn unix_path_live_stale_and_connect_deadline() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("farmd-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("s.sock");
+        // A live listener with no lock (an older server) is not stolen.
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert!(
+            claim_unix_path(&path)
+                .unwrap_err()
+                .starts_with("unix-socket-in-use"),
+            "live socket clobbered"
+        );
+        // A full backlog: connect gives up inside its deadline.
+        let mut held = Vec::new();
+        while let Ok(s) = unix_connect(&path, Duration::from_millis(50)) {
+            held.push(s);
+            assert!(held.len() < 4096, "backlog never filled");
+        }
+        let began = Instant::now();
+        let e = unix_connect(&path, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+        assert!(began.elapsed() < Duration::from_secs(2));
+        drop(held);
+        drop(listener);
+        // Stale (refused) is unlinked under the path lock; a second
+        // claim while the lock is held refuses.
+        let lock = claim_unix_path(&path).unwrap();
+        assert!(!path.exists());
+        assert!(claim_unix_path(&path)
+            .unwrap_err()
+            .starts_with("unix-socket-in-use"));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

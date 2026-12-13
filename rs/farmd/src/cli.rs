@@ -52,8 +52,8 @@ fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
         "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\n  Prints a 256-bit token once; only its SHA-256 is stored under DIR/tokens/.\n  Save it mode 600:  (umask 077; farmd token mint ... > w1.token)\n",
         "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token.\n",
-        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback only: a non-loopback --listen refuses by name. Port 0 picks a free\n  port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
-        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}}}. Containers: no network or socket, only\n  /work (rw) and /checkout (ro), declared CPU/memory, farmd never pulls.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
+        "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Loopback or unix:/abs/path only: anything else refuses by name. Port 0\n  picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
+        "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600,\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root}, network none|egress|host}}. Containers:\n  the profile network (none by default), no runtime socket, only /work (rw)\n  and /checkout (ro), declared CPU/memory, farmd never pulls. An optional\n  governor block (see farmd governor --help) makes host profiles\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
         "doctor" => "farmd doctor [--config FILE]\n  Discovery only: runs no job, pulls nothing, starts no container. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, and every missing capability by name. Without one, host\n  plus podman/docker on PATH. Docker is unproven live in this tree; an\n  oci-runner's jobs refuse (limits unenforced). Exits nonzero when any\n  report cannot run jobs.\n",
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
         "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
@@ -62,7 +62,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "wait" => "farmd wait --job ID [--timeout-ms 600000] --server ADDR --server-key HEX --token-file FILE\n  Polls status until terminal; prints the record; exit 0 only on succeeded.\n",
         "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
-        "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota none|ext4-image}. See userguide.\n",
+        "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required)}. See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n",
         _ => return None,
     })
@@ -644,13 +644,36 @@ fn unit_templates(rest: &[String]) -> Result<(), String> {
         .get("token-file")
         .unwrap_or("%h/.config/farmd/worker.token");
     let key = o.get("server-key").unwrap_or("PINNED_SERVER_KEY_HEX");
+    // The socket's own parent, and every interpolated value quoted as
+    // one systemd word ($ doubled so it is not a variable; % stays, so
+    // %t/%h specifiers still work, as the defaults need).
+    let parent = socket
+        .rsplit_once('/')
+        .map(|(p, _)| p)
+        .unwrap_or("%t/farmd");
+    let q = |s: &str| {
+        format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "$$")
+                .replace('\n', "\\n")
+        )
+    };
+    let (bin, state, config, token, key, host) =
+        (q(bin), q(state), q(config), q(token), q(key), q(host));
+    let (parent_q, unix_socket, forward) = (
+        q(parent),
+        q(&format!("unix:{socket}")),
+        q(&format!("{socket}:{remote}")),
+    );
     println!("\
 # farmd-server.service (server box; socket parent must be own mode 700)
 [Unit]
 Description=farmd queue server
 [Service]
-ExecStartPre=/usr/bin/install -d -m 700 %t/farmd
-ExecStart={bin} serve --state {state} --listen unix:{socket}
+ExecStartPre=/usr/bin/install -d -m 700 {parent_q}
+ExecStart={bin} serve --state {state} --listen {unix_socket}
 Restart=on-failure
 RestartSec=2
 StartLimitIntervalSec=60
@@ -663,8 +686,8 @@ WantedBy=default.target
 Description=farmd SSH stream-local tunnel
 After=network-online.target
 [Service]
-ExecStartPre=/usr/bin/install -d -m 700 %t/farmd
-ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -L {socket}:{remote} {host}
+ExecStartPre=/usr/bin/install -d -m 700 {parent_q}
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -L {forward} {host}
 Restart=always
 RestartSec=5
 StartLimitIntervalSec=0
@@ -678,7 +701,7 @@ Requires=farmd-tunnel.service
 After=farmd-tunnel.service
 [Service]
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
-ExecStart={bin} worker --config {config} --server unix:{socket} --server-key {key} --token-file {token}
+ExecStart={bin} worker --config {config} --server {unix_socket} --server-key {key} --token-file {token}
 Restart=on-failure
 RestartSec=2
 StartLimitIntervalSec=60

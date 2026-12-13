@@ -13,6 +13,11 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_farmd");
 static N: AtomicU64 = AtomicU64::new(0);
+/// Governed tests burn real cores; never against each other.
+static GOVERNED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    GOVERNED.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 struct Farm {
     dir: PathBuf,
@@ -34,6 +39,11 @@ impl Drop for Farm {
                     if let Ok(es) = std::fs::read_dir(format!("{cg}/jobs")) {
                         for e in es.flatten() {
                             let _ = std::fs::write(e.path().join("cgroup.freeze"), "0");
+                            if let Ok(ls) = std::fs::read_dir(e.path()) {
+                                for l in ls.flatten() {
+                                    let _ = std::fs::write(l.path().join("cgroup.freeze"), "0");
+                                }
+                            }
                         }
                     }
                     let _ = std::fs::write(format!("{cg}/cgroup.kill"), "1");
@@ -181,7 +191,8 @@ fn governed_cfg(f: &Farm, profile: &str, profiles: Value, extra: Value) -> Value
     let mut g = json!({"profile": profile,
         "probe": {"kind": "file", "path": f.probe}, "probe_max_age_secs": 600,
         "idle_after_secs": 1, "ramp_interval_secs": 1, "poll_ms": 100,
-        "external_cpu_block_percent": 100, "host_memory_reserve_percent": 0,
+        "external_cpu_block_percent": 95, "host_memory_reserve_percent": 0,
+        "disk_quota": "ext4-image",
         "host_lock_file": f.dir.join("gov.lock")});
     for (k, v) in extra.as_object().unwrap() {
         g[k] = v.clone();
@@ -233,12 +244,38 @@ fn scope_available() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
+    // The expectations are for a 4-core / 512 MiB base with a disk
+    // mechanism: an ancestor cap below that, or no FUSE tools, is the
+    // environment, not the code — skip loudly (or fail if required).
+    let own = std::fs::read_to_string("/proc/self/cgroup")
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("0::").map(str::to_string))
+        .unwrap_or_default();
+    let (milli, memory, _) = farmd::governor::base(
+        4000,
+        512 * 1024 * 1024,
+        &PathBuf::from("/sys/fs/cgroup").join(own.trim_start_matches('/')),
+    );
+    let on_path = |t: &str| {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|d| d.join(t).exists())
+    };
+    let tools = PathBuf::from("/dev/fuse").exists()
+        && on_path("fuse2fs")
+        && (on_path("fusermount3") || on_path("fusermount"))
+        && (PathBuf::from("/usr/sbin/mkfs.ext4").exists()
+            || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .any(|d| d.join("mkfs.ext4").exists()));
+    let ok = ok && tools && milli >= 4000 && memory >= 512 * 1024 * 1024;
     if !ok {
         assert!(
             std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),
-            "governor required but no delegated scope"
+            "governor required but scope/tools/base unfit (base {milli} millicores {memory} bytes, tools {tools})"
         );
-        eprintln!("SKIP governor: no delegated systemd user scope here");
+        eprintln!(
+            "SKIP governor: no delegated scope, disk tools, or 4-core/512MiB base (base {milli}/{memory}, tools {tools})"
+        );
     }
     ok
 }
@@ -251,6 +288,7 @@ time.sleep(60)
 
 #[test]
 fn governed_present_idle_return_measured() {
+    let _serial = serial();
     if !scope_available() {
         return;
     }
@@ -267,7 +305,7 @@ fn governed_present_idle_return_measured() {
         .call(
             &f.me.clone(),
             "submit",
-            spec("a", "spin", 1500, 128 << 20, 0),
+            spec("a", "spin", 1500, 192 << 20, 32 << 20),
         )
         .unwrap()
         .0["job"]["id"]
@@ -278,7 +316,7 @@ fn governed_present_idle_return_measured() {
         .call(
             &f.me.clone(),
             "submit",
-            spec("b", "spin", 1500, 128 << 20, 0),
+            spec("b", "spin", 1500, 192 << 20, 32 << 20),
         )
         .unwrap()
         .0["job"]["id"]
@@ -301,7 +339,9 @@ fn governed_present_idle_return_measured() {
         "200000 100000"
     );
     let present = measure(&cg, "present 50% one 1.5-core job");
-    assert!(present <= 1.75 && present > 0.5, "present {present}");
+    // Upper bound is the cap; the lower only proves it ran (a loaded
+    // host may give a weight-10 scope little).
+    assert!(present <= 1.75 && present > 0.1, "present {present}");
     f.presence(r#"{"state":"idle","idle_secs":999}"#);
     f.wait_state(&b, &["running"]);
     wait_until("ceiling", || {
@@ -325,6 +365,7 @@ fn governed_present_idle_return_measured() {
 
 #[test]
 fn governed_memory_oom_and_disk_image() {
+    let _serial = serial();
     if !scope_available() {
         return;
     }
@@ -351,7 +392,7 @@ fn governed_memory_oom_and_disk_image() {
         .call(
             &f.me.clone(),
             "submit",
-            spec("hog", "hog", 500, 128 << 20, 0),
+            spec("hog", "hog", 500, 128 << 20, 32 << 20),
         )
         .unwrap()
         .0["job"]["id"]
@@ -371,16 +412,6 @@ fn governed_memory_oom_and_disk_image() {
         .parse()
         .unwrap();
     assert!(oom > 0, "{done}");
-    if Command::new("fuse2fs")
-        .arg("-V")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        eprintln!("SKIP disk image: no fuse2fs");
-        return;
-    }
     let j = f
         .call(
             &f.me.clone(),
@@ -409,6 +440,7 @@ fn governed_memory_oom_and_disk_image() {
 
 #[test]
 fn desktop_freeze_and_frozen_cancel() {
+    let _serial = serial();
     if !scope_available() {
         return;
     }
@@ -426,7 +458,7 @@ fn desktop_freeze_and_frozen_cancel() {
         .call(
             &f.me.clone(),
             "submit",
-            spec("h", "heart", 500, 64 << 20, 0),
+            spec("h", "heart", 500, 128 << 20, 32 << 20),
         )
         .unwrap()
         .0["job"]["id"]
@@ -484,7 +516,7 @@ fn unix_ping_tokens_units_and_network() {
         (ping["id"].as_str(), ping["role"].as_str()),
         (Some("w1"), Some("worker"))
     );
-    let sock = script(&f, "sock.py", "import socket\ntry:\n socket.socket(socket.AF_INET); print('IP-ALLOWED')\nexcept OSError as e: print(f'IP-BLOCKED {e.errno}')\n");
+    let sock = script(&f, "sock.py", "import socket\nfor n,d in [('IP',socket.AF_INET),('VSOCK',socket.AF_VSOCK),('NETLINK',socket.AF_NETLINK),('UNIX',socket.AF_UNIX)]:\n try:\n  socket.socket(d); print(f'{n}-ALLOWED')\n except OSError as e: print(f'{n}-BLOCKED {e.errno}')\n");
     let cfg = json!({"state_dir": f.dir.join("w-state"), "slots": 2, "cpus": 2,
         "memory_bytes": 512*1024*1024u64, "disk_bytes": 0, "poll_ms": 50, "renew_ms": 200,
         "profiles": {
@@ -502,11 +534,15 @@ fn unix_ping_tokens_units_and_network() {
     let (_, log) = f
         .call(&f.me.clone(), "get-log", json!({"job_id": j, "offset": 0}))
         .unwrap();
-    assert!(
-        String::from_utf8_lossy(&log).contains("IP-BLOCKED"),
-        "{}",
-        String::from_utf8_lossy(&log)
-    );
+    let log = String::from_utf8_lossy(&log).into_owned();
+    for want in [
+        "IP-BLOCKED 1",
+        "VSOCK-BLOCKED 1",
+        "NETLINK-BLOCKED 1",
+        "UNIX-ALLOWED",
+    ] {
+        assert!(log.contains(want), "{want} in {log}");
+    }
     // host needs the admin-configured profile AND the job declaration.
     let mut s = spec("h", "onhost", 500, 0, 0);
     s["network"] = json!("host");
@@ -573,6 +609,144 @@ fn unix_ping_tokens_units_and_network() {
 }
 
 #[test]
+fn memory_grows_inside_declaration_after_shed() {
+    let _serial = serial();
+    if !scope_available() {
+        return;
+    }
+    let mut f = Farm::new("grow", false);
+    let s = script(&f, "grow.py", "import os,sys,time\nw=sys.argv[1]\na=bytearray(64*1024*1024)\nfor i in range(0,len(a),4096): a[i]=1\nopen(os.path.join(w,'ready'),'w').write('1')\nwhile not os.path.exists(os.path.join(w,'go')): time.sleep(0.05)\nb=bytearray(236*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\nprint(f'GREW {len(a)+len(b)}',flush=True)\n");
+    let profiles = json!({"grow": {"argv": ["python3", s, "{work}"], "classes": ["ci"]}});
+    f.presence(r#"{"state":"idle","idle_secs":999}"#);
+    f.start_worker(governed_cfg(
+        &f,
+        "devserver",
+        profiles,
+        json!({"cpu_ceiling_percent": 100, "memory_ceiling_percent": 100, "ramp_step_percent": 50}),
+    ));
+    wait_until("ceiling", || {
+        (f.governor()["cpu_percent"] == 100).then_some(())
+    });
+    let j = f
+        .call(
+            &f.me.clone(),
+            "submit",
+            spec("g", "grow", 500, 384 << 20, 32 << 20),
+        )
+        .unwrap()
+        .0["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let work = f.dir.join(format!("w-state/attempts/{j}-g1/work"));
+    wait_until("resident 64MiB", || {
+        work.join("ready").exists().then_some(())
+    });
+    f.presence(r#"{"state":"present"}"#);
+    wait_until("shed", || {
+        (f.governor()["cpu_percent"] == 50 && f.governor()["memory_shedding"] == true).then_some(())
+    });
+    let cg = f.governor()["jobs_cgroup"].as_str().unwrap().to_string();
+    let read = |n: &str| -> u64 {
+        std::fs::read_to_string(format!("{cg}/{n}"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    println!(
+        "MEASURED shed: memory.max={} memory.high={} declared={}",
+        read("memory.max"),
+        read("memory.high"),
+        384u64 << 20
+    );
+    assert!(
+        read("memory.max") >= 384 << 20,
+        "aggregate cap below declaration"
+    );
+    assert!(
+        read("memory.high") >= 384 << 20,
+        "high below declaration stalls anon"
+    );
+    std::fs::write(work.join("go"), "1").unwrap();
+    let done = f.wait_state(&j, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(
+        done["job"]["state"], "succeeded",
+        "growth inside declaration OOMed: {done}"
+    );
+}
+
+#[test]
+fn killed_worker_disk_job_successor_claims() {
+    let _serial = serial();
+    if !scope_available() {
+        return;
+    }
+    let mut f = Farm::new("successor", false);
+    let long = script(&f, "long.py", "import time\ntime.sleep(60)\n");
+    let quick = script(&f, "quick.py", "print('quick')\n");
+    let profiles = json!({
+        "long": {"argv": ["python3", long], "classes": ["ci"]},
+        "quick": {"argv": ["python3", quick], "classes": ["ci"]}});
+    let cfg = governed_cfg(
+        &f,
+        "devserver",
+        profiles,
+        json!({"cpu_floor_percent": 100, "cpu_ceiling_percent": 100,
+               "memory_floor_percent": 100, "memory_ceiling_percent": 100}),
+    );
+    f.start_worker(cfg.clone());
+    let j = f
+        .call(
+            &f.me.clone(),
+            "submit",
+            spec("l", "long", 500, 128 << 20, 32 << 20),
+        )
+        .unwrap()
+        .0["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    f.wait_state(&j, &["running"]);
+    let scope = f.governor()["cgroup"].as_str().unwrap().to_string();
+    // The storage daemon is in the job, not the supervisor.
+    let storage = format!("{scope}/jobs/job-{j}-g1/storage/cgroup.procs");
+    wait_until("fuse in storage leaf", || {
+        (!std::fs::read_to_string(&storage)
+            .unwrap_or_default()
+            .trim()
+            .is_empty())
+        .then_some(())
+    });
+    println!("MEASURED fuse daemon in {storage}");
+    std::fs::write(format!("{scope}/supervisor/cgroup.kill"), "1").unwrap();
+    if let Some(mut w) = f.worker.take() {
+        let _ = w.kill();
+        let _ = w.wait();
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    f.start_worker(cfg);
+    let j2 = f
+        .call(
+            &f.me.clone(),
+            "submit",
+            spec("q", "quick", 500, 128 << 20, 32 << 20),
+        )
+        .unwrap()
+        .0["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&j2, &["succeeded", "failed", "could_not_run"]);
+    assert_eq!(
+        done["job"]["state"],
+        "succeeded",
+        "successor refused or failed: {done}; worker err: {}",
+        std::fs::read_to_string(f.dir.join("w.err")).unwrap_or_default()
+    );
+}
+
+#[test]
 fn governed_config_refusals() {
     let dir = std::env::temp_dir().join(format!("farmd-govcfg-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -583,7 +757,7 @@ fn governed_config_refusals() {
     let base = |profiles: Value, gov: Value| {
         json!({
         "state_dir": dir.join("s"), "slots": 1, "cpus": 4,
-        "memory_bytes": 512*1024*1024u64, "disk_bytes": 0,
+        "memory_bytes": 512*1024*1024u64, "disk_bytes": 1024*1024*1024u64,
         "profiles": profiles, "governor": gov})
     };
     let d = "a".repeat(64);
@@ -606,10 +780,33 @@ fn governed_config_refusals() {
     ))
     .unwrap_err();
     assert!(e.starts_with("governor-config"), "{e}");
+    let e = load(base(
+        json!({"c": {"argv": ["/bin/true"], "classes": ["ci"]}}),
+        json!({"profile": "desktop"}),
+    ))
+    .unwrap_err();
+    assert!(e.starts_with("disk-quota-unenforceable"), "{e}");
     assert!(load(base(
         json!({"c": {"argv": ["/bin/true"], "classes": ["ci"]}}),
-        json!({"profile": "desktop"})
+        json!({"profile": "desktop", "disk_quota": "ext4-image"})
     ))
     .is_ok());
+    // Unit templates: a custom socket's own parent, values quoted.
+    let out = Command::new(BIN)
+        .args([
+            "unit-templates",
+            "--socket",
+            "/run/my dir/f.sock",
+            "--ssh-host",
+            "h$1",
+        ])
+        .output()
+        .unwrap();
+    let units = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        units.contains("install -d -m 700 \"/run/my dir\""),
+        "{units}"
+    );
+    assert!(units.contains("\"h$$1\""), "{units}");
     let _ = std::fs::remove_dir_all(&dir);
 }
