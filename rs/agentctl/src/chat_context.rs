@@ -237,8 +237,7 @@ fn call_socket(path: &str, request: &Value) -> Result<Value> {
     call_socket_with_timeout(path, request, TRANSPORT_TIMEOUT)
 }
 
-/// One newline-delimited exchange with the operator's adapter, on the
-/// socket contract the other edition tests (#3020 chat-context-socket-parity):
+/// One newline-delimited exchange with the operator's adapter:
 /// neither the socket nor its private parent may be a symlink, the peer's
 /// account is checked before anything is sent, one deadline covers every
 /// read and write, and the reply is one complete frame of at most 8 MiB

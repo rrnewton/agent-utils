@@ -25,9 +25,9 @@ use serde_json::Value;
 const MAX_REPLY_ITEMS: i64 = 1_000_000;
 const MAX_REPLY_BYTES: i64 = 30_000;
 const REPLY_BUCKET_SIZE: i64 = 1_000;
-/// Encoded-file caps the writers already enforce (#3021
-/// chat-history-artifact-parity). The bridge cap is the current runtime's
-/// 1 MiB, the union of the two editions: the polling edition's 512 KiB
+/// Encoded-file caps the writers already enforce. The bridge cap is the
+/// current runtime's 1 MiB, the union of the two editions: the polling
+/// edition's 512 KiB
 /// would refuse current state the runtime wrote and reads back. The
 /// request and current reply caps are the runtime's record caps; the
 /// `reply_storage` 2 item cap is the polling edition's reply artifact cap.
@@ -668,9 +668,9 @@ fn reply_item_path(state: &Path, key: &str, index: i64, sent: bool) -> PathBuf {
 }
 
 /// The unbounded reader `chat context` still uses for its state files.
-/// History reads through [`read_history_json`] instead (#3021
-/// chat-history-artifact-parity); tightening this one in place is the
-/// following slice, because its caller's fixtures and errors are its own.
+/// History reads through [`read_history_json`] instead; tightening this
+/// one in place is the following slice, because its caller's fixtures
+/// and errors are its own.
 pub(crate) fn read_json_value(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| invalid(format!("cannot read {}: {error}", path.display())))?;
