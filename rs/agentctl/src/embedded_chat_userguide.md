@@ -468,14 +468,23 @@ sink fixes that: the bridge POSTs a small JSON record to an HTTP endpoint for
 every message it posts and every reaction it adds, the moment the provider
 confirms it.
 
-Configure sinks in `event-sinks.json` in the bridge's state directory, mode
-0600. It chooses the executable that delivers records, so a file that another
-user owns, or that others can write, is refused and no sinks run. A key this
-agentctl does not know, at the top, in a sink or in its `curl` settings, is named
-once in a warning and ignored. If the file is absent, no sinks run. When a bridge is re-initialised after its state was moved aside, pass
-`chat init --from OLD-DIR`: the old state's `event-sinks.json` and each sink's
-token file are copied into the new state (never replacing a configuration it
-already has), and the init report lists what was copied and any missing token.
+Configure sinks in `event-sinks.json` in the bridge's state directory. Keep
+it mode 0600. It chooses the executable that delivers records, so a file that
+another user owns, or that others can write, is refused and no sinks run; a
+0644 file still loads, because others may not write it. The configuration and
+a token may be links to files that pass every check, but a dangling link, a
+pipe, a duplicated key or a file that changes while it is read is refused
+rather than read in part. A key this agentctl does not know, at the top, in a
+sink or in its `curl` settings, is named once in a warning and ignored. If the
+file is absent, no sinks run. When a bridge is re-initialised after its state
+was moved aside, pass `chat init --from OLD-DIR`: the old state's
+`event-sinks.json` and each sink's token file are copied into the new state
+(never replacing a configuration or token it already has), and the init report
+lists what was copied and any missing token. A nested token gets private
+parents and sinks sharing one token copy it once. A token that is present but
+readable by others, damaged or a pipe refuses the carry before anything is
+written, and the configuration is written last, so fixing the token and
+running the same init again can succeed.
 Without it the new bridge silently pushes nothing, and `chat health` warns
 (degraded) while an older sibling state (`NAME.old-*`) configures sinks the
 live state lacks. The file is read when the bridge
@@ -499,8 +508,9 @@ and at the next `chat` command run beside it.
   author of its posts. Optional: give `id` when the sink must file a post under
   the same author a later read of the provider will name.
 - `name`: lowercase letters, digits and hyphens. It names the sink's directory.
-- `url`: where each record is POSTed, as `application/json`.
-- `token_file`: a path inside the state directory to a file of mode 0600
+- `url`: where each record is POSTed, as `application/json`. It must be an
+  http(s) URL with a host and no spaces.
+- `token_file`: a nonempty path inside the state directory to a file of mode 0600
   holding one token. It is sent as `Authorization: Bearer`, through `curl`'s
   standard input, never as a command-line argument. A token file that others can
   read is refused, and its records wait in the queue.
@@ -539,12 +549,33 @@ outcome depends on the answer:
 
 - a 2xx answer delivers the record;
 - a 400, 413, 415 or 422 answer refuses it for good, and it is dropped;
-- anything else (no answer, 401, 403, 404, 429, 5xx) leaves it queued, and it
-  is retried after a pause that doubles each time, up to five minutes.
+- anything else (no answer, 401, 403, 404, 429, 5xx, or a `curl` that exits
+  nonzero whatever code it printed) leaves it queued, and it is retried after
+  a pause that doubles each time, up to five minutes. One delivery is bounded
+  at 20 seconds in all, past `curl`'s own 15, and a child or wrapper that
+  outlives it is killed with its process group.
+
+Agentctl reads a queued record itself and gives `curl` only the bytes it
+proved, staged private for that post. Only a regular, unlinked file with a
+name the bridge writes, holding one whole record of this schema and a kind the
+sink takes, is posted. Keys a newer agentctl added ride through. A record the
+queue cap took from a delivery snapshot is skipped, never posted as an empty
+body. A link, a pipe, a directory, a sealed or corrupt entry and an unreadable
+queue are named once in the service log and never stop the good records behind
+them. Names the bridge never writes, crashed temporaries included, are not
+records and cost no place past `max_queued`. A state path that is not UTF-8 or
+holds a newline cannot be named exactly in `curl`'s configuration, so it is
+named in the service log and its records stay queued and retry, rather than a
+missing file being posted as an empty body in a record's place.
 
 Every dropped record is counted in `event-sinks/<name>/dropped.json`, with the
-time and reason of the last drop, so a gap can be told from a quiet bridge. The
-service log says when sinks are on and when one starts failing.
+time and reason of the last drop, so a gap can be told from a quiet bridge. A
+drop is counted only when its removal succeeded, under a short per-sink lock,
+so concurrent commands lose no count and an unremovable record is logged once
+rather than counted on every look. A delivered record that cannot be removed
+is posted again next time and deduplicated by `event_id`. A damaged count file
+is logged and left exactly as it stands, never reset. The service log says when
+sinks are on and when one starts failing.
 
 ## Initialize and run
 

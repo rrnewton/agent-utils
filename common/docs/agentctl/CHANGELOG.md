@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.4] - 2026-12-13
+
+### Fixed
+
+- An event sink posts only a record it proved and counts a drop once (#3047
+  chat-event-sink-state-failures, the #708 vt-live-push sinks). A carry
+  brings a nested or shared token, proves the configuration and every
+  present token once, refuses an unsafe or damaged token before writing a
+  file and writes the configuration last, so its retry can succeed; a
+  missing token is still named, and an existing configuration or token
+  stands. Hostless or spaced URLs and an empty token path are refused,
+  while a 0644 configuration and the operator's own links still load.
+  Agentctl reads each canonical queued record through one descriptor and
+  stages the proved bytes for `curl`, so a record gone from a snapshot is
+  never empty-posted and a link, pipe, directory, sealed, corrupt or
+  wrong-schema entry, or an unreadable or linked queue, is named once
+  beside the good records behind it. A state path that is not UTF-8 or
+  holds a newline, which a `curl` configuration cannot name exactly,
+  retries by name and keeps its record. A nonzero `curl` exit retries
+  whatever it printed, and the whole child group is bounded past
+  `--max-time`. Drops count only on a removal that happened, under a
+  short per-sink lock and saturating, with damaged counts left in place
+  and pipes where the configuration, token, counts or a record belongs
+  refusing promptly. The flags, configuration keys, record schema and
+  backoff are unchanged.
+
 ## [0.4.3] - 2026-12-13
 
 ### Fixed

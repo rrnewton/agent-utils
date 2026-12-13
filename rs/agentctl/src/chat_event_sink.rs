@@ -62,17 +62,23 @@
 //! `event-sinks/<sink>/queue/` (one file each, oldest first) and the running bridge's delivery
 //! worker posts it with `curl`, one at a time per sink, in order. A 2xx answer delivers it; a
 //! 400, 413, 415 or 422 refuses it for good, and it is dropped and counted; anything else (no
-//! answer, 401, 403, 404, 429, 5xx) is retried with a growing pause, up to five minutes. What is
-//! dropped is counted in `event-sinks/<sink>/dropped.json`, so a reader of the sink can tell a gap
-//! from a quiet bridge.
+//! answer, 401, 403, 404, 429, 5xx, or a `curl` that exits nonzero or outlives its bound) is
+//! retried with a growing pause, up to five minutes. Agentctl, not `curl`, reads a queued record
+//! (#3047 chat-event-sink-state-failures): only a file with a name this module writes, regular,
+//! unlinked and holding a record of this schema is posted, from the proved bytes, so a record
+//! that vanished from a snapshot is skipped, never empty-posted, and a damaged entry is logged
+//! once beside the good records behind it. What is dropped is counted in
+//! `event-sinks/<sink>/dropped.json`, under a short per-sink lock and only when its removal
+//! succeeded, so a reader of the sink can tell a gap from a quiet bridge.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -89,7 +95,13 @@ const DEFAULT_MAX_QUEUED: usize = 1000;
 const DEFAULT_MAX_AGE_SECONDS: u64 = 900;
 const MAX_TOKEN_BYTES: u64 = 4096;
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
+const MAX_DROPPED_BYTES: u64 = 64 * 1024;
 const CURL_MAX_TIME_SECONDS: u64 = 15;
+/// The delivery child's whole bound, past `--max-time`: real `curl` can outlive that flag
+/// (a pipe for a body did), and a configured wrapper may ignore it altogether (#3047).
+const CURL_WAIT: Duration = Duration::from_secs(CURL_MAX_TIME_SECONDS + 5);
+/// `curl` is asked for a three-digit code and at most a short error; more is drained and dropped.
+const CURL_OUTPUT_BYTES: usize = 64 * 1024;
 /// How often the worker looks for records another process queued.
 const POLL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
@@ -224,15 +236,11 @@ impl SinksFile {
             if !names.insert(sink.name.as_str()) {
                 return Err(format!("sink name {:?} is used twice", sink.name));
             }
-            if !(sink.url.starts_with("https://") || sink.url.starts_with("http://"))
-                || sink
-                    .url
-                    .chars()
-                    .any(|c| c.is_control() || c == '"' || c == '\\')
-            {
+            if !http_url(&sink.url) {
                 return Err(format!("sink {:?}: url must be an http(s) URL", sink.name));
             }
-            if sink.token_file.is_absolute()
+            if sink.token_file.as_os_str().is_empty()
+                || sink.token_file.is_absolute()
                 || sink
                     .token_file
                     .components()
@@ -257,6 +265,35 @@ impl SinksFile {
     }
 }
 
+/// An http(s) URL with a host and nothing `curl`'s configuration or a request line cannot carry
+/// as written (#3047). Deliberately no more: the port, path and query are `curl`'s to judge, so
+/// a URL this module used to accept and `curl` can use still loads.
+fn http_url(url: &str) -> bool {
+    let Some(rest) = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '"' || c == '\\')
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // The host is what follows any user information, without its port.
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match host.strip_prefix('[') {
+        // A bracketed literal names a host only when something stands inside the brackets.
+        Some(literal) => literal
+            .split(']')
+            .next()
+            .is_some_and(|inside| !inside.is_empty() && literal.len() > inside.len()),
+        None => !host.split(':').next().unwrap_or_default().is_empty(),
+    }
+}
+
 /// A bridge's sinks, as its state directory configures them.
 #[derive(Debug)]
 pub struct EventSink {
@@ -264,6 +301,9 @@ pub struct EventSink {
     bridge: String,
     config: SinksFile,
     counter: AtomicU64,
+    /// Each sink's standing queue problems, as last reported, so a damaged entry the worker
+    /// looks at every second is logged once and again only when it goes and returns (#3047).
+    reported: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
 
 /// The pid and a per-process counter keep two writers' file names apart.
@@ -300,6 +340,7 @@ impl EventSink {
             bridge: bridge.to_owned(),
             config,
             counter: AtomicU64::new(0),
+            reported: Mutex::new(BTreeMap::new()),
         }))
     }
 
@@ -380,8 +421,7 @@ impl EventSink {
     }
 
     fn enqueue_one(&self, sink: &SinkConfig, record: &Value) -> io::Result<()> {
-        let queue = self.sink_dir(sink).join("queue");
-        private_dirs(&queue)?;
+        let queue = made_dirs(&self.root, &[SINKS_DIRECTORY, &sink.name, "queue"])?;
         let name = format!(
             "{:020}-{}.json",
             crate::chat_runtime::unix_millis(),
@@ -401,34 +441,79 @@ impl EventSink {
         let queued = queued(&queue)?;
         let excess = queued.len().saturating_sub(sink.max_queued);
         for oldest in queued.iter().take(excess) {
-            if fs::remove_file(oldest).is_ok() {
-                self.count_dropped(sink, "the queue was full");
+            // Only a removal that happened is a drop (#3047). One that vanished was another
+            // writer's or the worker's; one that cannot be removed keeps the queue past its
+            // bound rather than costing a good record behind it, and is named.
+            match fs::remove_file(oldest) {
+                Ok(()) => self.count_dropped(sink, "the queue was full"),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => eprintln!(
+                    "agentctl: chat event sink {:?} could not drop {} past max_queued: {error}",
+                    sink.name,
+                    oldest.display()
+                ),
             }
         }
         Ok(())
     }
 
+    /// Count one drop whose removal already succeeded. The worker and every command that
+    /// queues past the cap write this count, so the read and the write stand under one short
+    /// per-sink lock, taken for nothing else and holding no other lock's work: twenty
+    /// concurrent counters used to leave two (#3047). A count file that is present but is not
+    /// one object with a whole `dropped` is logged and left exactly as it stands, never
+    /// rewritten as one, and the count saturates rather than panicking the worker or wrapping.
+    /// Keys a newer agentctl added ride through.
     fn count_dropped(&self, sink: &SinkConfig, why: &str) {
-        let path = self.sink_dir(sink).join("dropped.json");
-        let held = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let count = held
-            .as_ref()
-            .and_then(|value| value.get("dropped"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            + 1;
-        let value = json!({
-            "dropped": count,
-            "last_dropped_at": rfc3339_millis(crate::chat_runtime::unix_millis()),
-            "last_reason": why,
-        });
-        if let Err(error) = crate::agent::atomic_json(&path, &value) {
+        if let Err(error) = self.count_dropped_locked(sink, why) {
             eprintln!(
                 "agentctl: chat event sink {:?} could not count a dropped record: {error}",
                 sink.name
             );
+        }
+    }
+
+    fn count_dropped_locked(&self, sink: &SinkConfig, why: &str) -> Result<(), String> {
+        let directory =
+            made_dirs(&self.root, &[SINKS_DIRECTORY, &sink.name]).map_err(|e| e.to_string())?;
+        let _lock = sink_lock(&directory.join(".dropped.lock"))?;
+        let path = directory.join("dropped.json");
+        let mut value = match read_regular(&path, Some(MAX_DROPPED_BYTES), false, None)? {
+            None => json!({"dropped": 0}),
+            Some(bytes) => {
+                let held: Value =
+                    chat_subscription_plugin::decode_strict_json(&bytes).map_err(|error| {
+                        format!("{} is damaged and left in place: {error}", path.display())
+                    })?;
+                if !held.is_object() || held.get("dropped").and_then(Value::as_u64).is_none() {
+                    return Err(format!(
+                        "{} does not hold one whole dropped count and is left in place",
+                        path.display()
+                    ));
+                }
+                held
+            }
+        };
+        let count = value["dropped"].as_u64().unwrap_or(0).saturating_add(1);
+        value["dropped"] = json!(count);
+        value["last_dropped_at"] = json!(rfc3339_millis(crate::chat_runtime::unix_millis()));
+        value["last_reason"] = json!(why);
+        crate::agent::atomic_json(&path, &value).map_err(|error| error.to_string())
+    }
+
+    /// Log `problems` for `sink` that the last look did not already name, and remember this
+    /// look, so standing damage is said once and a repaired queue can be said again (#3047).
+    fn report_problems(&self, sink: &SinkConfig, problems: BTreeSet<String>, log: &dyn Fn(String)) {
+        let mut reported = self
+            .reported
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = reported.get(&sink.name).cloned().unwrap_or_default();
+        let new: Vec<String> = problems.difference(&before).cloned().collect();
+        reported.insert(sink.name.clone(), problems);
+        drop(reported);
+        for problem in new {
+            log(problem);
         }
     }
 
@@ -444,29 +529,92 @@ impl EventSink {
                 continue;
             }
             let queue = self.sink_dir(sink).join("queue");
-            let Ok(queued) = queued(&queue) else {
-                continue;
+            let mut problems = BTreeSet::new();
+            let listed = state_dirs(&self.root, &[SINKS_DIRECTORY, &sink.name, "queue"], false)
+                .and_then(|found| found.map_or(Ok(Vec::new()), |queue| queued(&queue)));
+            let queued = match listed {
+                Ok(queued) => queued,
+                Err(error) => {
+                    // An unreadable queue is not an empty one, and never a silent second
+                    // repeated for ever (#3047).
+                    problems.insert(format!(
+                        "agentctl: chat event sink {:?} could not list {}: {error}",
+                        sink.name,
+                        queue.display()
+                    ));
+                    self.report_problems(sink, problems, log);
+                    continue;
+                }
             };
             for path in queued {
                 if record_age(&path)
                     .is_some_and(|age| age > Duration::from_secs(sink.max_age_seconds))
                 {
-                    let _ = fs::remove_file(&path);
-                    self.count_dropped(sink, "it grew older than max_age_seconds");
+                    match fs::remove_file(&path) {
+                        Ok(()) => {
+                            self.count_dropped(sink, "it grew older than max_age_seconds");
+                        }
+                        // Gone from the snapshot is a move, counted by whoever moved it.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            problems.insert(format!(
+                                "agentctl: chat event sink {:?} could not drop the aged {}: {error}; not counted",
+                                sink.name,
+                                path.display()
+                            ));
+                        }
+                    }
                     continue;
                 }
-                match self.post(sink, &path) {
+                // Agentctl reads the record (#3047): `curl` empty-posts a missing, sealed or
+                // directory body with the sink's own 2xx, and blocks on a pipe past its own
+                // `--max-time`, so a path handed over is no proof at all.
+                let record = match read_record(&path, sink) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        problems.insert(format!(
+                            "agentctl: chat event sink {:?} will not post the damaged {}: {error}",
+                            sink.name,
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                match self.post(sink, &record) {
                     Posted::Delivered => {
-                        let _ = fs::remove_file(&path);
+                        match fs::remove_file(&path) {
+                            Ok(()) => {}
+                            // The cap may have counted it while its proved bytes were posting.
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                problems.insert(format!(
+                                    "agentctl: chat event sink {:?} delivered {} but could not remove it: {error}; it will be posted again and deduplicated by event_id",
+                                    sink.name,
+                                    path.display()
+                                ));
+                            }
+                        }
                         *state = Retry::default();
                     }
                     Posted::Refused(status) => {
-                        let _ = fs::remove_file(&path);
-                        self.count_dropped(sink, "the sink refused it");
-                        log(format!(
-                            "agentctl: chat event sink {:?} refused a record for good (HTTP {status}); dropped",
-                            sink.name
-                        ));
+                        match fs::remove_file(&path) {
+                            Ok(()) => {
+                                self.count_dropped(sink, "the sink refused it");
+                                log(format!(
+                                    "agentctl: chat event sink {:?} refused a record for good (HTTP {status}); dropped",
+                                    sink.name
+                                ));
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => {
+                                problems.insert(format!(
+                                    "agentctl: chat event sink {:?} refused {} for good (HTTP {status}) but could not remove it: {error}; not counted",
+                                    sink.name,
+                                    path.display()
+                                ));
+                            }
+                        }
                         *state = Retry::default();
                     }
                     Posted::Retry(why) => {
@@ -486,6 +634,7 @@ impl EventSink {
                     }
                 }
             }
+            self.report_problems(sink, problems, log);
         }
         let now = std::time::Instant::now();
         retry
@@ -495,56 +644,102 @@ impl EventSink {
             .fold(POLL, Duration::min)
     }
 
-    fn post(&self, sink: &SinkConfig, path: &Path) -> Posted {
+    fn post(&self, sink: &SinkConfig, record: &[u8]) -> Posted {
+        self.post_within(sink, record, CURL_WAIT)
+    }
+
+    /// Post the proved `record` bytes, never a queue path `curl` would re-read (#3047). They
+    /// are staged private under the sink's own `posting/`, where the cap (which removes only
+    /// canonical queue names) cannot take them, and removed whatever the answer. A nonzero
+    /// exit is a retry whatever code was printed, because a transfer `curl` itself calls
+    /// failed may have printed a 2xx or a refusal on its way.
+    fn post_within(&self, sink: &SinkConfig, record: &[u8], wait: Duration) -> Posted {
         let token = match read_token(&self.root.join(&sink.token_file)) {
             Ok(token) => token,
             Err(error) => return Posted::Retry(format!("the token file: {error}")),
         };
+        let staged = match self.stage(sink, record) {
+            Ok(staged) => staged,
+            Err(error) => {
+                return Posted::Retry(format!("the proved record could not be staged: {error}"))
+            }
+        };
+        let posted = self.post_staged(sink, &token, &staged, wait);
+        let _ = fs::remove_file(&staged);
+        posted
+    }
+
+    fn stage(&self, sink: &SinkConfig, record: &[u8]) -> io::Result<PathBuf> {
+        let directory = made_dirs(&self.root, &[SINKS_DIRECTORY, &sink.name, "posting"])?;
+        let path = directory.join(format!(
+            ".{:020}-{}.json.tmp",
+            crate::chat_runtime::unix_millis(),
+            unique_suffix(&self.counter)
+        ));
+        let written = (|| -> io::Result<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode_private()
+                .open(&path)?;
+            file.write_all(record)?;
+            file.sync_all()
+        })();
+        if let Err(error) = written {
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        Ok(path)
+    }
+
+    fn post_staged(&self, sink: &SinkConfig, token: &str, staged: &Path, wait: Duration) -> Posted {
+        // A configuration names the staged file as text, so only a path it can name exactly
+        // may ride in one (#3047). A registry or a followed link can put the state outside
+        // UTF-8 however `--bridge-state` arrives, and real `curl` empty-posts the missing
+        // file a replacement character names, and the truncated file a newline names, each
+        // with exit 0: a 2xx would then delete a record it never read. The record waits.
+        let Some(staged_path) = staged.to_str() else {
+            return Posted::Retry(format!(
+                "the staged record's path {staged:?} is not UTF-8, so a curl configuration cannot name it exactly"
+            ));
+        };
+        if staged_path.contains('\n') {
+            return Posted::Retry(format!(
+                "the staged record's path {staged:?} holds a newline, so a curl configuration cannot name it exactly"
+            ));
+        }
         let executable = sink
             .curl
             .executable
             .clone()
             .unwrap_or_else(|| PathBuf::from("curl"));
-        // The URL, the token and the record's path go to curl on its standard input as its
-        // configuration, never as arguments a process listing shows.
+        // The URL, the token and the staged record's path go to curl on its standard input as
+        // its configuration, never as arguments a process listing shows.
         let config = format!(
             "url = \"{}\"\nheader = \"Authorization: Bearer {token}\"\nheader = \"Content-Type: application/json\"\ndata-binary = \"@{}\"\noutput = \"/dev/null\"\nwrite-out = \"%{{http_code}}\"\n",
             sink.url,
-            curl_quote(&path.to_string_lossy()),
+            curl_quote(staged_path),
         );
-        let child = Command::new(&executable)
-            .args(&sink.curl.arguments)
-            .args([
-                "--silent",
-                "--show-error",
-                "--max-time",
-                &CURL_MAX_TIME_SECONDS.to_string(),
-                "--config",
-                "-",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
-        let mut child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                return Posted::Retry(format!("{} did not start: {error}", executable.display()))
-            }
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            if let Err(error) = stdin.write_all(config.as_bytes()) {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Posted::Retry(format!(
-                    "curl's configuration could not be written: {error}"
-                ));
-            }
-        }
-        let output = match child.wait_with_output() {
+        let mut command = Command::new(&executable);
+        command.args(&sink.curl.arguments).args([
+            "--silent",
+            "--show-error",
+            "--max-time",
+            &CURL_MAX_TIME_SECONDS.to_string(),
+            "--config",
+            "-",
+        ]);
+        let output = match run_curl(command, config.as_bytes(), wait) {
             Ok(output) => output,
-            Err(error) => return Posted::Retry(format!("curl did not finish: {error}")),
+            Err(error) => return Posted::Retry(error),
         };
+        if !output.status.success() {
+            return Posted::Retry(format!(
+                "curl exited {}: {}",
+                output.status,
+                first_line(&output.stderr)
+            ));
+        }
         let status: u16 = String::from_utf8_lossy(&output.stdout)
             .trim()
             .parse()
@@ -552,16 +747,7 @@ impl EventSink {
         match status {
             200..=299 => Posted::Delivered,
             400 | 413 | 415 | 422 => Posted::Refused(status),
-            0 => Posted::Retry(format!(
-                "no answer: {}",
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .next()
-                    .unwrap_or("curl failed")
-                    .chars()
-                    .take(200)
-                    .collect::<String>()
-            )),
+            0 => Posted::Retry(format!("no answer: {}", first_line(&output.stderr))),
             other => Posted::Retry(format!("HTTP {other}")),
         }
     }
@@ -574,10 +760,213 @@ pub struct Retry {
     due: Option<std::time::Instant>,
 }
 
+#[derive(Debug)]
 enum Posted {
     Delivered,
     Refused(u16),
     Retry(String),
+}
+
+fn first_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .next()
+        .unwrap_or("curl failed")
+        .chars()
+        .take(200)
+        .collect()
+}
+
+struct CurlOutput {
+    status: std::process::ExitStatus,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Run one delivery child on `input` for at most `wait`, in its own process group (#3047).
+/// `client::bounded_output` drops stdin, and the configuration on stdin is what keeps the
+/// token and URL off the command line, so this is the small runner that call needs. Every
+/// pipe is nonblocking and drained in the wait loop: a wrapper that spews cannot fill a pipe
+/// or memory (past [`CURL_OUTPUT_BYTES`] a stream is drained and dropped), one that never
+/// reads its configuration cannot block the write, a grandchild holding a pipe after the
+/// child exits cannot hold the worker (the child's own bytes are already in the pipe), and
+/// past the bound the whole group is killed, wrapper children included, and the child reaped.
+fn run_curl(mut command: Command, input: &[u8], wait: Duration) -> Result<CurlOutput, String> {
+    use std::os::unix::process::CommandExt as _;
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| format!("{program} did not start: {error}"))?;
+    let mut stdin = child.stdin.take();
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let pipes = (|| -> io::Result<()> {
+        if let Some(pipe) = &stdin {
+            set_nonblocking(pipe)?;
+        }
+        if let Some(pipe) = &stdout {
+            set_nonblocking(pipe)?;
+        }
+        if let Some(pipe) = &stderr {
+            set_nonblocking(pipe)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = pipes {
+        kill_group(&mut child);
+        let _ = child.wait();
+        return Err(format!("curl's pipes could not be used: {error}"));
+    }
+    let mut written = 0;
+    let mut out = Vec::new();
+    let mut errors = Vec::new();
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        drain(&mut stdout, &mut out);
+        drain(&mut stderr, &mut errors);
+        if written >= input.len() {
+            stdin = None;
+        } else if let Some(pipe) = &mut stdin {
+            match pipe.write(&input[written..]) {
+                Ok(0) => {}
+                Ok(count) => written += count,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    kill_group(&mut child);
+                    let _ = child.wait();
+                    return Err(format!(
+                        "curl's configuration could not be written: {error}"
+                    ));
+                }
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                drain(&mut stdout, &mut out);
+                drain(&mut stderr, &mut errors);
+                return Ok(CurlOutput {
+                    status,
+                    stdout: out,
+                    stderr: errors,
+                });
+            }
+            Ok(None) => {}
+            Err(error) => {
+                kill_group(&mut child);
+                let _ = child.wait();
+                return Err(format!("curl did not finish: {error}"));
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            kill_group(&mut child);
+            let _ = child.wait();
+            return Err(format!("curl did not finish within {wait:?}; killed"));
+        }
+        std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+    }
+}
+
+fn set_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
+    // SAFETY: fcntl receives a live descriptor and F_GETFL has no third argument.
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_SETFL accepts the retrieved flags plus O_NONBLOCK for the same descriptor.
+    if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// What a nonblocking pipe holds now, up to [`CURL_OUTPUT_BYTES`] kept.
+fn drain<T: io::Read>(pipe: &mut Option<T>, kept: &mut Vec<u8>) {
+    let mut done = false;
+    if let Some(reader) = pipe.as_mut() {
+        let mut buffer = [0_u8; 8192];
+        // One burst, so a child or grandchild spewing without pause cannot keep
+        // this loop from the deadline or the exit it already has.
+        for _ in 0..128 {
+            match reader.read(&mut buffer) {
+                Ok(0) => {
+                    done = true;
+                    break;
+                }
+                Ok(count) => {
+                    let room = CURL_OUTPUT_BYTES.saturating_sub(kept.len());
+                    kept.extend_from_slice(&buffer[..count.min(room)]);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+    }
+    if done {
+        *pipe = None;
+    }
+}
+
+/// Kill the group `child` leads, while it stands unreaped.
+fn kill_group(child: &mut std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        if pid > 0 {
+            // SAFETY: kill has no memory-safety preconditions; the group is the one spawned
+            // here, and its leader stands unreaped.
+            unsafe { libc::kill(-pid, libc::SIGKILL) };
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+/// The sink's count lock, held exclusive until dropped: one regular private file of this
+/// account, no link followed, so a pipe or a link where it belongs refuses instead of
+/// locking something else (#3047).
+fn sink_lock(path: &Path) -> Result<fs::File, String> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "{} is not a regular file of this account",
+            path.display()
+        ));
+    }
+    loop {
+        // SAFETY: flock takes the descriptor of the open lock file.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(format!("{}: {error}", path.display()));
+        }
+    }
 }
 
 /// Run `sink`'s delivery until `stop` is set, waking at least every second for records another
@@ -620,29 +1009,98 @@ fn private_dirs(path: &Path) -> io::Result<()> {
         .create(path)
 }
 
-/// The queue's records, oldest first: names this module writes, never a temporary.
+/// The directories this module writes under the state root, each proved a directory of this
+/// account itself and never a link (#3047), so a linked `event-sinks/`, sink, queue or
+/// posting directory cannot send a record, a count or a staged copy outside the state. The
+/// root itself may be a link, as a bridge state may. No mode claim: an existing directory
+/// keeps the mode it has. A directory swapped after this look, by this account, is not
+/// detected.
+fn state_dirs(root: &Path, parts: &[&str], create: bool) -> io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let mut directory = root.to_path_buf();
+    for part in parts {
+        directory.push(part);
+        loop {
+            match fs::symlink_metadata(&directory) {
+                // SAFETY: geteuid takes no arguments and cannot fail.
+                Ok(metadata)
+                    if metadata.is_dir() && metadata.uid() == unsafe { libc::geteuid() } =>
+                {
+                    break;
+                }
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} is not a directory of this account", directory.display()),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound && !create => {
+                    return Ok(None);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match fs::DirBuilder::new().mode(0o700).create(&directory) {
+                        Ok(()) => break,
+                        // Another writer made it; prove what stands there now.
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(Some(directory))
+}
+
+fn made_dirs(root: &Path, parts: &[&str]) -> io::Result<PathBuf> {
+    state_dirs(root, parts, true)?.ok_or_else(|| io::Error::other("a sink directory vanished"))
+}
+
+/// The queue's records, oldest first: the one name shape this module writes,
+/// `{:020}-{:010}-{:020}.json`, and nothing else (#3047). A temporary, a hand-named file, a
+/// name whose stamp no writer here could have made and a non-UTF-8 name are not records, so
+/// they are never posted, aged or counted past the cap; a listing error is the caller's to
+/// name, never an empty queue or a quietly skipped entry.
 fn queued(queue: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut found: Vec<PathBuf> = match fs::read_dir(queue) {
-        Ok(entries) => entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| {
-                        name.ends_with(".json")
-                            && name.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                    })
-            })
-            .collect(),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+    let entries = match fs::read_dir(queue) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(record_name) {
+            found.push(entry.path());
+        }
+    }
     found.sort();
     Ok(found)
 }
 
-/// How long ago the record at `path` was queued, by the time its name begins with.
+/// Whether `name` is one [`EventSink::enqueue_one`] writes: a whole millisecond stamp, a
+/// writer and a count, at the widths it writes them.
+fn record_name(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    let parts: Vec<&str> = stem.split('-').collect();
+    let [millis, writer, count] = parts.as_slice() else {
+        return false;
+    };
+    let digits = |part: &str, width: usize| {
+        part.len() == width && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    digits(millis, 20)
+        && digits(writer, 10)
+        && digits(count, 20)
+        && millis.parse::<u64>().is_ok()
+        && writer.parse::<u32>().is_ok()
+        && count.parse::<u64>().is_ok()
+}
+
+/// How long ago the record at `path` was queued, by the time its canonical name begins with.
+/// A future stamp, after a clock step, reads as age zero.
 fn record_age(path: &Path) -> Option<Duration> {
     let millis: u64 = path
         .file_name()?
@@ -654,6 +1112,78 @@ fn record_age(path: &Path) -> Option<Duration> {
     Some(Duration::from_millis(
         crate::chat_runtime::unix_millis().saturating_sub(millis),
     ))
+}
+
+/// The proved bytes of the queued record at `path`, or `None` when it vanished (#3047). No
+/// link is followed and no size cap is invented, because the message text has no bounded
+/// writer here; what is proved is one regular file of this account holding one strict JSON
+/// object of this schema, of a kind `sink` takes, with the fields this module writes. Keys a
+/// newer agentctl added ride through in the bytes, so a record it queued is still posted by
+/// an older running bridge. The bridge name is not judged: a renamed bridge still owes its
+/// queued records.
+fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String> {
+    let Some(bytes) = read_regular(path, None, false, None)? else {
+        return Ok(None);
+    };
+    let record: Value =
+        chat_subscription_plugin::decode_strict_json(&bytes).map_err(|error| error.to_string())?;
+    let Some(object) = record.as_object() else {
+        return Err("it is not one JSON object".to_owned());
+    };
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    if text("schema") != Some(SCHEMA) {
+        return Err(format!("its schema is not {SCHEMA}"));
+    }
+    let Some(kind) = [Kind::MessagePosted, Kind::ReactionAdded]
+        .into_iter()
+        .find(|kind| text("kind") == Some(kind.as_str()))
+    else {
+        return Err("its kind is not one this module writes".to_owned());
+    };
+    if !sink.kinds.contains(&kind) {
+        return Err(format!("this sink does not take {} records", kind.as_str()));
+    }
+    let event = text("event_id").unwrap_or_default();
+    if event
+        .strip_prefix(kind.as_str())
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_none_or(str::is_empty)
+    {
+        return Err("its event_id does not name one operation of its kind".to_owned());
+    }
+    for key in ["at", "bridge", "channel_id", "message_id"] {
+        if text(key).is_none_or(str::is_empty) {
+            return Err(format!("its {key} is not one nonempty string"));
+        }
+    }
+    let sender = object.get("sender").and_then(Value::as_object);
+    let sender_ok = sender.is_some_and(|sender| {
+        ["id", "name"].iter().all(|key| {
+            sender
+                .get(*key)
+                .is_some_and(|value| value.is_null() || value.as_str().is_some())
+        }) && sender.get("bot").and_then(Value::as_bool).is_some()
+    });
+    if !sender_ok {
+        return Err("its sender is not the identity this module writes".to_owned());
+    }
+    match kind {
+        Kind::MessagePosted => {
+            let thread = object.get("thread_id");
+            if !thread.is_some_and(|value| value.is_null() || value.as_str().is_some())
+                || text("text").is_none()
+                || text("text_format") != Some("markdown")
+            {
+                return Err("it is not a whole message.posted record".to_owned());
+            }
+        }
+        Kind::ReactionAdded => {
+            if text("emoji").is_none_or(str::is_empty) {
+                return Err("it is not a whole reaction.added record".to_owned());
+            }
+        }
+    }
+    Ok(Some(bytes))
 }
 
 /// What [`carry_over`] brought from a previous state directory.
@@ -675,82 +1205,244 @@ pub struct CarriedSinks {
 /// bridge validates it, an existing configuration in `to` is never replaced,
 /// and every copied file is private (mode 0600). A token the previous state
 /// names but does not hold is reported, not invented.
+///
+/// The configuration and every present token are proved once and those bytes
+/// are what is copied (#3047): a nested token gets private parents, sinks
+/// sharing one token copy it once, and a present token a running bridge would
+/// refuse, readable by others, too large, not one token, a pipe or a dangling
+/// link, refuses the carry before anything is written, rather than being
+/// laundered into a private copy or reported missing. The configuration is
+/// written last and a failed carry takes back the tokens it wrote, so no
+/// partial configuration blocks the retry its own error invites. A token
+/// destination already present is refused, never replaced.
 pub fn carry_over(from: &Path, to: &Path) -> Result<CarriedSinks, String> {
     let mut carried = CarriedSinks::default();
-    let Some(config) = read_config(&from.join(SINKS_FILE))? else {
+    let Some((config, config_bytes)) = read_config_bytes(&from.join(SINKS_FILE))? else {
         return Ok(carried);
     };
     let destination = to.join(SINKS_FILE);
-    if destination.exists() {
+    // Not `exists()`: a dangling link already configures this state, badly.
+    if present(&destination)? {
         return Err(format!(
             "{} already configures event sinks; refusing to replace it",
             destination.display()
         ));
     }
-    copy_private(&from.join(SINKS_FILE), &destination)?;
-    carried.copied.push(SINKS_FILE.to_owned());
+    let mut tokens: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     for sink in &config.sinks {
+        if tokens.iter().any(|(path, _)| path == &sink.token_file) {
+            continue;
+        }
         let source = from.join(&sink.token_file);
-        if source.is_file() {
-            copy_private(&source, &to.join(&sink.token_file))?;
-            carried.copied.push(sink.token_file.display().to_string());
-        } else {
+        let bytes = read_token_file(&source)
+            .map_err(|error| format!("sink {:?}: token {}: {error}", sink.name, source.display()))?
+            .map(|(_token, bytes)| bytes);
+        tokens.push((sink.token_file.clone(), bytes));
+    }
+    for (relative, bytes) in &tokens {
+        if bytes.is_some() && present(&to.join(relative))? {
+            return Err(format!(
+                "{} already exists; refusing to replace it",
+                to.join(relative).display()
+            ));
+        }
+    }
+    let mut written: Vec<PathBuf> = Vec::new();
+    let copied = (|| -> Result<(), String> {
+        private_dirs(to).map_err(|error| format!("cannot write {}: {error}", to.display()))?;
+        for (relative, bytes) in &tokens {
+            if let Some(bytes) = bytes {
+                private_parents(to, relative)?;
+                let path = to.join(relative);
+                write_private(&path, bytes)?;
+                written.push(path);
+            }
+        }
+        write_private(&destination, &config_bytes)
+    })();
+    if let Err(error) = copied {
+        for path in &written {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    carried.copied.push(SINKS_FILE.to_owned());
+    for (relative, bytes) in &tokens {
+        if bytes.is_some() {
+            carried.copied.push(relative.display().to_string());
+        }
+    }
+    for sink in &config.sinks {
+        if tokens
+            .iter()
+            .any(|(path, bytes)| path == &sink.token_file && bytes.is_none())
+        {
             carried.missing_tokens.push(sink.name.clone());
         }
     }
     Ok(carried)
 }
 
-fn copy_private(source: &Path, destination: &Path) -> Result<(), String> {
-    let bytes =
-        fs::read(source).map_err(|error| format!("cannot read {}: {error}", source.display()))?;
+/// Whether anything stands at `path`, a dangling link included.
+fn present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    }
+}
+
+/// The private directories a nested `relative` file needs under `root`. A component already
+/// standing must be a directory itself, never a link out of the fresh state.
+fn private_parents(root: &Path, relative: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let parts: Vec<_> = relative.components().collect();
+    let mut directory = root.to_path_buf();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        directory.push(part.as_os_str());
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Err(format!("{} is not a directory", directory.display())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&directory)
+                    .map_err(|error| format!("cannot write {}: {error}", directory.display()))?;
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", directory.display())),
+        }
+    }
+    Ok(())
+}
+
+/// `bytes` as a new private file; a failed write leaves no partial file.
+fn write_private(destination: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode_private()
         .open(destination)
         .map_err(|error| format!("cannot write {}: {error}", destination.display()))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| format!("cannot write {}: {error}", destination.display()))
+    if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(destination);
+        return Err(format!("cannot write {}: {error}", destination.display()));
+    }
+    Ok(())
+}
+
+/// One regular file of this account through one descriptor, or `None` when it is missing
+/// (#3047). The configuration, a token, the counts and a record all come through here, so
+/// none of them is a metadata check on one path read and an unbounded read of another.
+/// `O_NONBLOCK` means a pipe is refused by the type check instead of hanging a load, a post
+/// or the operation recording a drop, and the type, owner, mode and size are the opened
+/// file's own. A file that changes length while it is read is refused rather than returned
+/// in part. Links are decided per caller: the operator's configuration and token may be
+/// links to a file that passes every check (a dangling one is present and refused, never
+/// missing), and what this module wrote itself is never followed. No mode claim is made
+/// where the caller makes none; a same-length in-place rewrite during a read is not detected.
+fn read_regular(
+    path: &Path,
+    maximum: Option<u64>,
+    follow: bool,
+    forbidden_mode: Option<(u32, &str)>,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let mut flags = libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if !follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    Err(format!("{} is a dangling link", path.display()))
+                }
+                _ => Ok(None),
+            };
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(format!(
+            "{} is not a regular file of this account",
+            path.display()
+        ));
+    }
+    if let Some((forbidden, why)) = forbidden_mode {
+        if metadata.permissions().mode() & forbidden != 0 {
+            return Err(why.to_owned());
+        }
+    }
+    if let Some(maximum) = maximum.filter(|maximum| metadata.len() > *maximum) {
+        return Err(format!("it is larger than {maximum} bytes"));
+    }
+    let mut bytes = Vec::new();
+    io::Read::by_ref(&mut file)
+        .take(metadata.len().saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != metadata.len() {
+        return Err(format!("{} changed while it was read", path.display()));
+    }
+    Ok(Some(bytes))
 }
 
 fn read_config(path: &Path) -> Result<Option<SinksFile>, String> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.to_string()),
+    Ok(read_config_bytes(path)?.map(|(config, _bytes)| config))
+}
+
+/// The configuration and the exact bytes it was proved from, so a carry copies those.
+fn read_config_bytes(path: &Path) -> Result<Option<(SinksFile, Vec<u8>)>, String> {
+    // It chooses an executable to run: nobody but its owner may have written it. That is the
+    // stated rule, so a 0644 configuration still loads (#3047).
+    let Some(bytes) = read_regular(
+        path,
+        Some(MAX_CONFIG_BYTES),
+        true,
+        Some((0o022, "others than its owner may write it (chmod 600)")),
+    )?
+    else {
+        return Ok(None);
     };
-    // It chooses an executable to run: nobody but its owner may have written it.
-    if metadata.permissions().mode() & 0o022 != 0 {
-        return Err("others than its owner may write it (chmod 600)".to_owned());
-    }
-    if std::os::unix::fs::MetadataExt::uid(&metadata) != unsafe { libc::geteuid() } {
-        return Err("it is owned by another user".to_owned());
-    }
-    if metadata.len() > MAX_CONFIG_BYTES {
-        return Err(format!("it is larger than {MAX_CONFIG_BYTES} bytes"));
-    }
-    let bytes = fs::read(path).map_err(|error| error.to_string())?;
-    let document: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    let document: Value =
+        chat_subscription_plugin::decode_strict_json(&bytes).map_err(|error| error.to_string())?;
     // A key a newer agentctl added is named once and ignored (#809
     // chat-bridge-json-forward-compat).
     let (config, unknown): (SinksFile, _) =
         crate::forward_compat::decode_kept(&document).map_err(|error| error.to_string())?;
     crate::forward_compat::warn_unknown(path, &unknown);
     config.validate()?;
-    Ok(Some(config))
+    Ok(Some((config, bytes)))
 }
 
 fn read_token(path: &Path) -> Result<String, String> {
-    let metadata = fs::metadata(path).map_err(|error| error.to_string())?;
-    if metadata.permissions().mode() & 0o077 != 0 {
-        return Err("it is readable by others than its owner (chmod 600)".to_owned());
-    }
-    if metadata.len() > MAX_TOKEN_BYTES {
-        return Err("it is too large".to_owned());
-    }
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    read_token_file(path)?
+        .map(|(token, _bytes)| token)
+        .ok_or_else(|| "it does not exist".to_owned())
+}
+
+/// The token and its proved bytes, or `None` when no file stands there.
+fn read_token_file(path: &Path) -> Result<Option<(String, Vec<u8>)>, String> {
+    let Some(bytes) = read_regular(
+        path,
+        Some(MAX_TOKEN_BYTES),
+        true,
+        Some((0o077, "it is readable by others than its owner (chmod 600)")),
+    )?
+    else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| "it is not UTF-8".to_owned())?;
     let token = text.trim();
     if token.is_empty()
         || token
@@ -759,7 +1451,7 @@ fn read_token(path: &Path) -> Result<String, String> {
     {
         return Err("it does not hold one token on one line".to_owned());
     }
-    Ok(token.to_owned())
+    Ok(Some((token.to_owned(), bytes)))
 }
 
 /// `text` inside a curl configuration's double quotes.
@@ -808,12 +1500,79 @@ mod tests {
         let path = dir.join("fake-curl");
         let log = dir.join("curl.log");
         let script = format!(
-            "config=$(cat)\nrecord=$(printf '%s\\n' \"$config\" | sed -n 's/^data-binary = \"@\\(.*\\)\"$/\\1/p')\nprintf '%s\\n' \"$config\" >> '{log}'\ncat \"$record\" >> '{log}'\nprintf '\\n' >> '{log}'\nprintf '{status}'\n",
+            "printf 'args:' >> '{log}'\nfor arg in \"$@\"; do printf ' %s' \"$arg\" >> '{log}'; done\nprintf '\\n' >> '{log}'\nconfig=$(cat)\nrecord=$(printf '%s\\n' \"$config\" | sed -n 's/^data-binary = \"@\\(.*\\)\"$/\\1/p')\nprintf '%s\\n' \"$config\" >> '{log}'\ncat \"$record\" >> '{log}'\nprintf '\\n' >> '{log}'\nprintf '{status}'\n",
             log = log.display()
         );
-        fs::write(&path, script).expect("the fake");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
-        path
+        script_curl(&path, &script)
+    }
+
+    fn script_curl(path: &Path, script: &str) -> PathBuf {
+        fs::write(path, script).expect("the fake");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).expect("private");
+        path.to_path_buf()
+    }
+
+    fn queue_dir(dir: &Path) -> PathBuf {
+        dir.join(SINKS_DIRECTORY).join("reader").join("queue")
+    }
+
+    fn canonical(millis: u64, count: u64) -> String {
+        format!("{millis:020}-{:010}-{count:020}.json", 1)
+    }
+
+    fn record_text(text: &str, operation: &str) -> String {
+        json!({
+            "schema": SCHEMA, "event_id": format!("message.posted:{operation}"),
+            "kind": "message.posted", "at": "2026-12-13T00:00:00.000Z",
+            "bridge": "coordinator", "channel_id": "C1", "message_id": "C1/messages/1",
+            "thread_id": null, "text": text, "text_format": "markdown",
+            "sender": {"id": "U1", "name": "bridge", "bot": true}
+        })
+        .to_string()
+    }
+
+    fn fifo(path: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("a path");
+        // SAFETY: the name is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "a pipe");
+    }
+
+    /// `work` on a timed thread, so a pipe or a hung child fails this test instead of the suite.
+    fn promptly<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = send.send(work());
+        });
+        receive
+            .recv_timeout(Duration::from_secs(5))
+            .expect("promptly, never a hang")
+    }
+
+    fn deliver_logged(sink: &EventSink, retry: &mut [Retry]) -> Vec<String> {
+        let logs = Mutex::new(Vec::new());
+        sink.deliver(retry, &|line| {
+            logs.lock().expect("logs").push(line);
+        });
+        logs.into_inner().expect("logs")
+    }
+
+    fn dropped_count(dir: &Path) -> Option<Value> {
+        fs::read(
+            dir.join(SINKS_DIRECTORY)
+                .join("reader")
+                .join("dropped.json"),
+        )
+        .ok()
+        .map(|bytes| serde_json::from_slice(&bytes).expect("counts"))
+    }
+
+    fn configured(tag: &str, status: u16) -> (PathBuf, Arc<EventSink>) {
+        let dir = temp_dir(tag);
+        let curl = fake_curl(&dir, status);
+        configure(&dir, &curl, "");
+        let sink = EventSink::load(&dir, "coordinator").expect("configured");
+        (dir, sink)
     }
 
     /// #2792 test-fake-exe-etxtbsy: a written script is read by its interpreter,
@@ -863,6 +1622,27 @@ mod tests {
         assert!(queued(&queue).expect("listed").is_empty(), "both delivered");
         let log = fs::read_to_string(dir.join("curl.log")).expect("curl ran");
         assert!(log.contains("header = \"Authorization: Bearer secret-token-1\""));
+        for args in log.lines().filter(|line| line.starts_with("args:")) {
+            assert!(
+                !args.contains("secret-token-1"),
+                "the token is off argv: {args}"
+            );
+            assert!(
+                !args.contains("reader.example"),
+                "the URL is off argv: {args}"
+            );
+        }
+        assert!(
+            log.contains("/posting/."),
+            "curl read staged proved bytes: {log}"
+        );
+        assert!(
+            fs::read_dir(dir.join(SINKS_DIRECTORY).join("reader").join("posting"))
+                .expect("posting")
+                .next()
+                .is_none(),
+            "no staged copy stands"
+        );
         let records: Vec<Value> = log
             .lines()
             .filter(|line| line.starts_with('{'))
@@ -1122,5 +1902,668 @@ mod tests {
             rfc3339_millis(1_793_377_517_953),
             "2026-10-30T16:25:17.953Z"
         );
+    }
+
+    /// #3047: a sink posts only a record it proved. Every damaged shape stands
+    /// ahead of a good record; none is posted, none stops or hangs it, each is
+    /// named once, and names this module never writes are not records at all.
+    #[test]
+    fn damaged_queue_entries_post_nothing_and_never_stop_the_good_record() {
+        let (dir, sink) = configured("damaged-queue", 202);
+        sink.record_posted("C1", "C1/messages/2", None, "good", "good-1");
+        let queue = queue_dir(&dir);
+        let then = crate::chat_runtime::unix_millis() - 60_000;
+        let outside = dir.join("outside.json");
+        write_private(&outside, &record_text("OUTSIDE-SECRET", "outside"));
+        std::os::unix::fs::symlink(&outside, queue.join(canonical(then, 0))).expect("a link");
+        write_private(&queue.join(canonical(then, 1)), "{not json");
+        private_dirs(&queue.join(canonical(then, 2))).expect("a directory entry");
+        fifo(&queue.join(canonical(then, 3)));
+        let sealed = queue.join(canonical(then, 4));
+        write_private(&sealed, &record_text("sealed", "sealed"));
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("sealed");
+        let mut wrong: Value =
+            serde_json::from_str(&record_text("wrong", "wrong")).expect("a record");
+        wrong["schema"] = json!("other.v1");
+        write_private(&queue.join(canonical(then, 5)), &wrong.to_string());
+        // Not records: a hand name, a stamp no writer could make, a crashed temporary.
+        write_private(
+            &queue.join("00000000000000000001x.json"),
+            &record_text("hand", "hand"),
+        );
+        write_private(
+            &queue.join(format!("99999999999999999999-{:010}-{:020}.json", 1, 0)),
+            &record_text("overflow", "overflow"),
+        );
+        write_private(
+            &queue.join(format!(".{}.tmp", canonical(then, 9))),
+            &record_text("temporary", "temporary"),
+        );
+        let worker = Arc::clone(&sink);
+        let (mut retry, logs) = promptly(move || {
+            let mut retry = vec![Retry::default()];
+            let logs = deliver_logged(&worker, &mut retry);
+            (retry, logs)
+        });
+        assert_eq!(logs.len(), 6, "each damaged entry named: {logs:?}");
+        assert!(logs
+            .iter()
+            .all(|line| line.contains("will not post the damaged")));
+        let log = fs::read_to_string(dir.join("curl.log")).expect("curl ran");
+        assert_eq!(log.lines().filter(|line| line.starts_with('{')).count(), 1);
+        assert!(log.contains("\"good\""), "{log}");
+        for never in [
+            "OUTSIDE-SECRET",
+            "sealed",
+            "wrong",
+            "hand",
+            "overflow",
+            "temporary",
+        ] {
+            assert!(!log.contains(never), "{never} was never posted");
+        }
+        assert!(
+            dropped_count(&dir).is_none(),
+            "damage is not a counted drop"
+        );
+        // Standing damage is said once, and nothing is posted again.
+        assert!(deliver_logged(&sink, &mut retry).is_empty());
+        assert_eq!(fs::read_to_string(dir.join("curl.log")).expect("log"), log);
+        assert_eq!(
+            queued(&queue).expect("listed").len(),
+            6,
+            "the damaged stand"
+        );
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o600)).expect("unsealed");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3047: the record proof itself, with a newer key riding through.
+    #[test]
+    fn a_record_is_one_whole_object_of_this_schema_and_a_taken_kind() {
+        let (dir, sink) = configured("record-shape", 202);
+        let queue = queue_dir(&dir);
+        private_dirs(&queue).expect("a queue");
+        let config = sink.config.sinks[0].clone();
+        let at = |count: u64, text: &str| {
+            let path = queue.join(canonical(crate::chat_runtime::unix_millis(), count));
+            write_private(&path, text);
+            path
+        };
+        let whole: Value = serde_json::from_str(&record_text("x", "r1")).expect("a record");
+        let mut newer = whole.clone();
+        newer["future"] = json!({"kept": true});
+        let bytes = read_record(&at(0, &newer.to_string()), &config)
+            .expect("proved")
+            .expect("present");
+        assert!(String::from_utf8(bytes).expect("utf8").contains("future"));
+        let mut reaction = whole.clone();
+        reaction["kind"] = json!("reaction.added");
+        reaction["event_id"] = json!("reaction.added:r2");
+        reaction["emoji"] = json!("✅");
+        assert!(read_record(&at(1, &reaction.to_string()), &config)
+            .expect("proved")
+            .is_some());
+        let mut messages_only = config.clone();
+        messages_only.kinds = vec![Kind::MessagePosted];
+        assert!(read_record(&at(2, &reaction.to_string()), &messages_only).is_err());
+        let mut cases: Vec<String> = vec![
+            "[]".to_owned(),
+            record_text("x", "r1").replace("\"kind\"", "\"kind\":\"message.posted\",\"kind\""),
+        ];
+        for (key, value) in [
+            ("kind", json!("message.deleted")),
+            ("event_id", json!("reaction.added:r1")),
+            ("event_id", json!("message.posted:")),
+            ("channel_id", json!("")),
+            ("text_format", json!("plain")),
+            ("thread_id", json!(7)),
+            ("sender", json!({"id": "U1", "name": "b", "bot": "yes"})),
+            ("text", json!(null)),
+        ] {
+            let mut broken = whole.clone();
+            broken[key] = value;
+            cases.push(broken.to_string());
+        }
+        let mut no_emoji = reaction;
+        no_emoji["emoji"] = json!("");
+        cases.push(no_emoji.to_string());
+        for (index, case) in cases.iter().enumerate() {
+            let count = 10 + u64::try_from(index).expect("a count");
+            assert!(
+                read_record(&at(count, case), &config).is_err(),
+                "refused: {case}"
+            );
+        }
+        assert!(read_record(&queue.join(canonical(1, 99)), &config)
+            .expect("a move")
+            .is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3047: a snapshot entry the cap took while a post was slow posts no
+    /// empty body and counts nothing here.
+    #[test]
+    fn a_record_gone_from_the_snapshot_posts_and_counts_nothing() {
+        let dir = temp_dir("gone-snapshot");
+        let queue = queue_dir(&dir);
+        let log = dir.join("curl.log");
+        let script = format!(
+            "config=$(cat)\nrecord=$(printf '%s\\n' \"$config\" | sed -n 's/^data-binary = \"@\\(.*\\)\"$/\\1/p')\ncat \"$record\" >> '{}'\nprintf '\\n' >> '{}'\nrm -f '{}'/*.json\nprintf 202\n",
+            log.display(),
+            log.display(),
+            queue.display()
+        );
+        let curl = script_curl(&dir.join("fake-curl"), &script);
+        configure(&dir, &curl, "");
+        let sink = EventSink::load(&dir, "coordinator").expect("configured");
+        sink.record_posted("C1", "C1/messages/1", None, "first", "r1");
+        sink.record_posted("C1", "C1/messages/2", None, "second", "r2");
+        let mut retry = vec![Retry::default()];
+        assert!(deliver_logged(&sink, &mut retry).is_empty());
+        let posted = fs::read_to_string(&log).expect("curl ran");
+        assert_eq!(
+            posted.lines().filter(|line| line.starts_with('{')).count(),
+            1
+        );
+        assert!(dropped_count(&dir).is_none());
+        assert!(queued(&queue).expect("listed").is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_queue_is_logged_once_and_is_not_an_empty_one() {
+        let (dir, sink) = configured("unreadable-queue", 202);
+        sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+        let queue = queue_dir(&dir);
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o000)).expect("sealed");
+        let mut retry = vec![Retry::default()];
+        let logs = deliver_logged(&sink, &mut retry);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("could not list"), "{logs:?}");
+        assert!(deliver_logged(&sink, &mut retry).is_empty(), "said once");
+        fs::set_permissions(&queue, fs::Permissions::from_mode(0o700)).expect("opened");
+        assert!(deliver_logged(&sink, &mut retry).is_empty());
+        assert!(queued(&queue).expect("listed").is_empty(), "then delivered");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3047: a `curl` that calls its own transfer failed retries whatever it
+    /// printed, a hanging one is killed with its group past the bound, and a
+    /// grandchild holding a pipe cannot hold the worker.
+    #[test]
+    fn a_failed_or_hanging_curl_retries_and_is_bounded() {
+        for status in [200, 400] {
+            let dir = temp_dir(&format!("curl-exit-{status}"));
+            let curl = script_curl(
+                &dir.join("fake-curl"),
+                &format!("cat >/dev/null\nprintf {status}\nexit 56\n"),
+            );
+            configure(&dir, &curl, "");
+            let sink = EventSink::load(&dir, "coordinator").expect("configured");
+            sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+            let mut retry = vec![Retry::default()];
+            let logs = deliver_logged(&sink, &mut retry);
+            assert!(
+                logs.iter().any(|line| line.contains("curl exited")),
+                "{logs:?}"
+            );
+            assert!(retry[0].due.is_some(), "a retry, with backoff");
+            assert_eq!(queued(&queue_dir(&dir)).expect("listed").len(), 1, "kept");
+            assert!(dropped_count(&dir).is_none(), "never counted");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        let dir = temp_dir("curl-hangs");
+        let curl = script_curl(&dir.join("fake-curl"), "cat >/dev/null\nsleep 30\n");
+        configure(&dir, &curl, "");
+        let sink = EventSink::load(&dir, "coordinator").expect("configured");
+        let config = sink.config.sinks[0].clone();
+        let started = std::time::Instant::now();
+        let posted = sink.post_within(
+            &config,
+            record_text("x", "r1").as_bytes(),
+            Duration::from_millis(300),
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded: {posted:?}"
+        );
+        assert!(
+            matches!(&posted, Posted::Retry(why) if why.contains("killed")),
+            "{posted:?}"
+        );
+        assert!(
+            fs::read_dir(dir.join(SINKS_DIRECTORY).join("reader").join("posting"))
+                .expect("posting")
+                .next()
+                .is_none(),
+            "the staged copy was taken back"
+        );
+        script_curl(
+            &dir.join("fake-curl"),
+            "cat >/dev/null\nsleep 3 &\nprintf 202\n",
+        );
+        let started = std::time::Instant::now();
+        let posted = sink.post_within(
+            &config,
+            record_text("x", "r1").as_bytes(),
+            Duration::from_secs(10),
+        );
+        assert!(matches!(posted, Posted::Delivered), "{posted:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "no pipe held it"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3047: a staged path a `curl` configuration cannot name exactly is
+    /// never handed over lossily. Real `curl` empty-posts the missing file a
+    /// replacement character names, and the truncated file a newline names,
+    /// each with exit 0, so a 2xx would delete a record it never read.
+    #[test]
+    fn a_state_path_a_curl_configuration_cannot_name_keeps_its_record() {
+        use std::os::unix::ffi::OsStringExt as _;
+        for (tag, name, why) in [
+            (
+                "non-utf8-root",
+                std::ffi::OsString::from_vec(b"state-\xff".to_vec()),
+                "is not UTF-8",
+            ),
+            (
+                "newline-root",
+                std::ffi::OsString::from("state-\nroot"),
+                "holds a newline",
+            ),
+        ] {
+            // The fake and its log stay outside the state, so only the
+            // staged path is the one that cannot be named.
+            let dir = temp_dir(tag);
+            let curl = fake_curl(&dir, 202);
+            let root = dir.join(name);
+            private_dirs(&root).expect("a state");
+            configure(&root, &curl, "");
+            let sink = EventSink::load(&root, "coordinator").expect("configured");
+            sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+            let mut retry = vec![Retry::default()];
+            let logs = deliver_logged(&sink, &mut retry);
+            assert!(logs.iter().any(|line| line.contains(why)), "{logs:?}");
+            assert!(retry[0].due.is_some(), "a retry, with backoff");
+            assert!(!dir.join("curl.log").exists(), "curl never ran");
+            assert_eq!(queued(&queue_dir(&root)).expect("listed").len(), 1, "kept");
+            assert!(dropped_count(&root).is_none(), "never counted");
+            assert!(
+                fs::read_dir(root.join(SINKS_DIRECTORY).join("reader").join("posting"))
+                    .expect("posting")
+                    .next()
+                    .is_none(),
+                "the staged copy was taken back"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #3047: only a removal that happened is counted, however often the
+    /// worker looks at an aged, refused or delivered record it cannot remove.
+    #[test]
+    fn an_unremovable_record_is_logged_once_and_counted_never() {
+        let (dir, sink) = configured("aged-directory", 202);
+        private_dirs(&queue_dir(&dir).join(canonical(1, 0))).expect("an aged directory");
+        let mut retry = vec![Retry::default()];
+        let mut logs = Vec::new();
+        for _ in 0..3 {
+            logs.extend(deliver_logged(&sink, &mut retry));
+        }
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(logs[0].contains("could not drop the aged"), "{logs:?}");
+        assert!(dropped_count(&dir).is_none());
+        assert!(!dir.join("curl.log").exists());
+        let _ = fs::remove_dir_all(&dir);
+        for (status, why) in [(400, "refused"), (200, "delivered")] {
+            let (dir, sink) = configured(&format!("unremovable-{why}"), status);
+            sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+            let queue = queue_dir(&dir);
+            fs::set_permissions(&queue, fs::Permissions::from_mode(0o555)).expect("read-only");
+            let mut retry = vec![Retry::default()];
+            let mut logs = Vec::new();
+            for _ in 0..3 {
+                logs.extend(deliver_logged(&sink, &mut retry));
+            }
+            assert_eq!(logs.len(), 1, "{why}: {logs:?}");
+            assert!(logs[0].contains("could not remove it"), "{logs:?}");
+            assert!(dropped_count(&dir).is_none(), "{why} was never counted");
+            assert_eq!(queued(&queue).expect("listed").len(), 1);
+            fs::set_permissions(&queue, fs::Permissions::from_mode(0o700)).expect("opened");
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #3047: concurrent counters lose none, damage is left in place, the
+    /// count saturates, and a pipe refuses a post's count promptly.
+    #[test]
+    fn dropped_counts_lose_none_and_damage_is_never_reset() {
+        use std::os::unix::fs::FileTypeExt as _;
+        let (dir, sink) = configured("counts", 202);
+        let config = sink.config.sinks[0].clone();
+        let threads: Vec<_> = (0..20)
+            .map(|_| {
+                let sink = Arc::clone(&sink);
+                let config = config.clone();
+                std::thread::spawn(move || sink.count_dropped(&config, "the queue was full"))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("a counter");
+        }
+        assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 20);
+        let path = dir
+            .join(SINKS_DIRECTORY)
+            .join("reader")
+            .join("dropped.json");
+        for damaged in [
+            "{corrupt",
+            r#"{"dropped":"9"}"#,
+            r#"{"dropped":-9}"#,
+            r#"{"dropped":1.5}"#,
+            r#"{"dropped":1,"dropped":2}"#,
+            "[]",
+            "{}",
+        ] {
+            write_private(&path, damaged);
+            sink.count_dropped(&config, "the sink refused it");
+            assert_eq!(fs::read_to_string(&path).expect("left"), damaged);
+        }
+        fs::remove_file(&path).expect("removed");
+        let outside = dir.join("outside-counts.json");
+        write_private(&outside, r#"{"dropped":9}"#);
+        std::os::unix::fs::symlink(&outside, &path).expect("a link");
+        sink.count_dropped(&config, "the sink refused it");
+        assert_eq!(
+            fs::read_to_string(&outside).expect("left"),
+            r#"{"dropped":9}"#
+        );
+        fs::remove_file(&path).expect("removed");
+        fifo(&path);
+        let worker = Arc::clone(&sink);
+        let counted = config.clone();
+        promptly(move || worker.count_dropped(&counted, "the queue was full"));
+        assert!(fs::symlink_metadata(&path)
+            .expect("the pipe")
+            .file_type()
+            .is_fifo());
+        fs::remove_file(&path).expect("removed");
+        write_private(
+            &path,
+            &json!({"dropped": u64::MAX, "future": 1}).to_string(),
+        );
+        sink.count_dropped(&config, "the sink refused it");
+        let counts = dropped_count(&dir).expect("counted");
+        assert_eq!(counts["dropped"], u64::MAX, "saturating, no panic or wrap");
+        assert_eq!(counts["future"], 1, "a newer key rides through");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_cap_counts_only_canonical_records() {
+        let dir = temp_dir("cap-names");
+        let curl = fake_curl(&dir, 503);
+        configure(&dir, &curl, r#", "max_queued": 2"#);
+        let sink = EventSink::load(&dir, "coordinator").expect("configured");
+        let queue = queue_dir(&dir);
+        private_dirs(&queue).expect("a queue");
+        write_private(&queue.join(".0001-x.json.tmp"), "temporary");
+        write_private(&queue.join("1x.json"), &record_text("hand", "hand"));
+        for n in 0..2 {
+            sink.record_posted(
+                "C1",
+                &format!("C1/messages/{n}"),
+                None,
+                "x",
+                &format!("r{n}"),
+            );
+        }
+        assert_eq!(queued(&queue).expect("listed").len(), 2);
+        assert!(dropped_count(&dir).is_none(), "a temporary costs no record");
+        sink.record_posted("C1", "C1/messages/3", None, "x", "r3");
+        assert_eq!(queued(&queue).expect("listed").len(), 2);
+        assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3047: the small acceptances worth refusing, the links decided, and
+    /// pipes where the configuration or token belongs.
+    #[test]
+    fn a_hostless_url_an_empty_token_and_pipes_refuse_promptly() {
+        for url in [
+            "https://",
+            "https:///x",
+            "https://reader.example/a b",
+            "https://user@/",
+            "https://[]/",
+            "https://:8422/",
+            "ftp://reader.example/",
+        ] {
+            assert!(!http_url(url), "refused: {url}");
+        }
+        for url in [
+            "https://reader.example:8422/api/v1/live/tail",
+            "http://127.0.0.1:8422/",
+            "https://[::1]:8422/x?y=1",
+            "https://user@reader.example/",
+        ] {
+            assert!(http_url(url), "kept: {url}");
+        }
+        let (dir, _sink) = configured("config-guards", 202);
+        let refuse = |text: String| {
+            write_private(&dir.join(SINKS_FILE), &text);
+            assert!(EventSink::load(&dir, "coordinator").is_none(), "{text}");
+        };
+        let one = |url: &str, token: &str| {
+            json!({"version": 1, "sinks": [{"name": "reader", "url": url,
+                "token_file": token, "kinds": ["message.posted"]}]})
+            .to_string()
+        };
+        refuse(one("https://reader.example/", ""));
+        refuse(one("https://", "sink.token"));
+        refuse(r#"{"version":1,"version":1,"sinks":[]}"#.to_owned());
+        // The stated configuration rule is that others may not write it, and the
+        // operator's own links to files that pass every check still load.
+        write_private(
+            &dir.join(SINKS_FILE),
+            &one("https://reader.example/", "sink.token"),
+        );
+        fs::set_permissions(dir.join(SINKS_FILE), fs::Permissions::from_mode(0o644)).expect("0644");
+        assert!(
+            EventSink::load(&dir, "coordinator").is_some(),
+            "0644 still loads"
+        );
+        let linked = temp_dir("config-linked");
+        std::os::unix::fs::symlink(dir.join(SINKS_FILE), linked.join(SINKS_FILE)).expect("a link");
+        std::os::unix::fs::symlink(dir.join("sink.token"), linked.join("sink.token"))
+            .expect("a token link");
+        assert!(EventSink::load(&linked, "coordinator").is_some());
+        assert!(read_token(&linked.join("sink.token")).is_ok());
+        let piped = temp_dir("config-pipe");
+        fifo(&piped.join(SINKS_FILE));
+        let at = piped.clone();
+        assert!(promptly(move || EventSink::load(&at, "coordinator")).is_none());
+        let (dir, sink) = configured("token-pipe", 202);
+        fs::remove_file(dir.join("sink.token")).expect("removed");
+        fifo(&dir.join("sink.token"));
+        sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+        let worker = Arc::clone(&sink);
+        let logs = promptly(move || deliver_logged(&worker, &mut [Retry::default()]));
+        assert!(
+            logs.iter().any(|line| line.contains("the token file")),
+            "{logs:?}"
+        );
+        assert_eq!(queued(&queue_dir(&dir)).expect("listed").len(), 1);
+        assert!(!dir.join("curl.log").exists());
+        for dir in [dir, linked, piped] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    fn carry_config(dir: &Path, sinks: &[(&str, &str)]) {
+        let sinks: Vec<Value> = sinks
+            .iter()
+            .map(|(name, token)| {
+                json!({"name": name, "url": "https://reader.example/",
+                    "token_file": token, "kinds": ["message.posted"]})
+            })
+            .collect();
+        write_private(
+            &dir.join(SINKS_FILE),
+            &json!({"version": 1, "sinks": sinks}).to_string(),
+        );
+    }
+
+    /// #3047: ordinary valid carries work, and the report is the old one.
+    #[test]
+    fn a_carry_brings_a_nested_shared_token_once_and_names_a_missing_one() {
+        let old = temp_dir("carry-nested-old");
+        carry_config(&old, &[("one", "sub/tok"), ("two", "sub/tok")]);
+        private_dirs(&old.join("sub")).expect("nested");
+        write_private(&old.join("sub/tok"), "secret-token-1\n");
+        let fresh = temp_dir("carry-nested-fresh");
+        let carried = carry_over(&old, &fresh).expect("carry");
+        assert_eq!(carried.copied, [SINKS_FILE, "sub/tok"], "shared, once");
+        assert!(carried.missing_tokens.is_empty());
+        assert_eq!(
+            fs::metadata(fresh.join("sub"))
+                .expect("parent")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(fresh.join("sub/tok"))
+                .expect("token")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(EventSink::load(&fresh, "coordinator").is_some());
+        let partial = temp_dir("carry-missing-old");
+        carry_config(&partial, &[("one", "tok"), ("two", "tok")]);
+        let fresh2 = temp_dir("carry-missing-fresh");
+        let carried = carry_over(&partial, &fresh2).expect("carry");
+        assert_eq!(carried.copied, [SINKS_FILE]);
+        assert_eq!(carried.missing_tokens, ["one", "two"]);
+        for dir in [old, fresh, partial, fresh2] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// #3047: a present token a bridge would refuse refuses the whole carry
+    /// before a file is written, so the retry its error invites can succeed.
+    #[test]
+    fn a_refused_carry_leaves_no_configuration_to_block_its_retry() {
+        let old = temp_dir("carry-unsafe-old");
+        carry_config(&old, &[("one", "good.tok"), ("two", "bad.tok")]);
+        write_private(&old.join("good.tok"), "secret-token-1\n");
+        write_private(&old.join("bad.tok"), "secret-token-2\n");
+        fs::set_permissions(old.join("bad.tok"), fs::Permissions::from_mode(0o644))
+            .expect("readable by others");
+        let fresh = temp_dir("carry-unsafe-fresh");
+        assert!(carry_over(&old, &fresh).is_err());
+        assert_eq!(
+            fs::read_dir(&fresh).expect("fresh").count(),
+            0,
+            "nothing copied"
+        );
+        fs::set_permissions(old.join("bad.tok"), fs::Permissions::from_mode(0o600))
+            .expect("repaired");
+        let carried = carry_over(&old, &fresh).expect("the retry");
+        assert_eq!(carried.copied, [SINKS_FILE, "good.tok", "bad.tok"]);
+        // A linked readable token, a damaged one and a dangling one are present
+        // and refused, never laundered and never missing.
+        for (tag, make) in [("linked", 0), ("damaged", 1), ("dangling", 2), ("pipe", 3)] {
+            let old = temp_dir(&format!("carry-{tag}-old"));
+            carry_config(&old, &[("one", "tok")]);
+            match make {
+                0 => {
+                    let outside = old.join("outside.tok");
+                    write_private(&outside, "outside-token\n");
+                    fs::set_permissions(&outside, fs::Permissions::from_mode(0o644))
+                        .expect("readable");
+                    std::os::unix::fs::symlink(&outside, old.join("tok")).expect("a link");
+                }
+                1 => write_private(&old.join("tok"), "two tokens\n"),
+                2 => {
+                    std::os::unix::fs::symlink(old.join("gone"), old.join("tok")).expect("a link");
+                }
+                _ => fifo(&old.join("tok")),
+            }
+            let fresh = temp_dir(&format!("carry-{tag}-fresh"));
+            let (from, to) = (old.clone(), fresh.clone());
+            assert!(promptly(move || carry_over(&from, &to)).is_err(), "{tag}");
+            assert_eq!(fs::read_dir(&fresh).expect("fresh").count(), 0, "{tag}");
+            let _ = fs::remove_dir_all(&old);
+            let _ = fs::remove_dir_all(&fresh);
+        }
+        // An existing destination, dangling configuration or standing token, stands.
+        let old = temp_dir("carry-existing-old");
+        carry_config(&old, &[("one", "tok")]);
+        write_private(&old.join("tok"), "secret-token-1\n");
+        let dangling = temp_dir("carry-dangling-fresh");
+        std::os::unix::fs::symlink(dangling.join("gone"), dangling.join(SINKS_FILE))
+            .expect("a link");
+        assert!(carry_over(&old, &dangling).is_err());
+        let standing = temp_dir("carry-standing-fresh");
+        write_private(&standing.join("tok"), "someone-else\n");
+        assert!(carry_over(&old, &standing).is_err());
+        assert!(!standing.join(SINKS_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(standing.join("tok")).expect("left"),
+            "someone-else\n"
+        );
+        for dir in [old, fresh, dangling, standing] {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// #3047: a linked queue directory sends nothing outside the state, and a
+    /// child spewing without pause still meets its bound.
+    #[test]
+    fn a_linked_queue_and_a_spewing_curl_go_nowhere() {
+        let (dir, sink) = configured("linked-queue", 202);
+        let outside = dir.join("outside");
+        private_dirs(&outside).expect("outside");
+        write_private(
+            &outside.join(canonical(crate::chat_runtime::unix_millis(), 0)),
+            &record_text("OUTSIDE-SECRET", "outside"),
+        );
+        private_dirs(&dir.join(SINKS_DIRECTORY).join("reader")).expect("a sink");
+        std::os::unix::fs::symlink(&outside, queue_dir(&dir)).expect("a linked queue");
+        let logs = deliver_logged(&sink, &mut [Retry::default()]);
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert!(
+            logs[0].contains("not a directory of this account"),
+            "{logs:?}"
+        );
+        sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+        assert_eq!(
+            fs::read_dir(&outside).expect("outside").count(),
+            1,
+            "nothing queued there"
+        );
+        assert!(!dir.join("curl.log").exists());
+        script_curl(
+            &dir.join("fake-curl"),
+            "cat >/dev/null\nwhile :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done\n",
+        );
+        let config = sink.config.sinks[0].clone();
+        let started = std::time::Instant::now();
+        let posted = sink.post_within(
+            &config,
+            record_text("x", "r1").as_bytes(),
+            Duration::from_millis(300),
+        );
+        assert!(matches!(posted, Posted::Retry(_)), "{posted:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
