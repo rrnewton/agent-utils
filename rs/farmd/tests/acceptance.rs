@@ -2487,37 +2487,60 @@ fn duplicate_claim_and_refusals_touch_no_live_attempt_and_back_off() {
     let mut f = Farm::new("dupclaim", &[]);
     let sentinel = f.dir.join("extra-ran");
     let marker = f.dir.join("stub-state/attempts/job-a-g1/work/started");
+    // Held by a release file that is never written (the worker is
+    // killed below), not a sleep: job-a is live however long a loaded
+    // machine takes to get from its marker to the later claims.
+    let release = f.dir.join("release-a");
     let long = f.script(
         "long.sh",
-        "echo started > \"$2/started\"; sleep 5; printf ok > \"$2/out.txt\"",
+        &format!(
+            "echo started > \"$2/started\"; \
+             while [ ! -e '{}' ]; do sleep 0.05; done; \
+             printf ok > \"$2/out.txt\"",
+            release.display()
+        ),
     );
     let extra = f.script(
         "extra.sh",
         &format!("touch {}; printf ok > \"$2/out.txt\"", sentinel.display()),
     );
-    let (mut claims, seen_marker) = (0, marker.clone());
+    let (mut stage, seen_marker) = (0, marker.clone());
     let st = stub(Box::new(move |verb, body, blob| {
         if let Some(r) = stub_verb(verb, body, blob) {
             return r;
         }
-        claims += 1;
         let big = |id: &str, profile: &str| {
             let mut j = running_job(id, profile);
             j["spec"]["resources"]["cpus"] = json!(5);
+            // The test's hang backstop, not the job wall clock, bounds
+            // this: a slow machine must not time job-a out mid-verdict.
+            j["spec"]["timeout_secs"] = json!(3600);
             grant(j)
         };
+        // Never wait in the handler: `stub` serialises it under one
+        // lock, and job-a cannot spawn (so its marker cannot appear)
+        // until its pre-spawn lease renewal gets that same lock.
+        // Blocking a claim on the marker therefore deadlocked until
+        // the claim and renewal deadlines raced, and the loser could
+        // end job-a before job-b was admitted. Answer "none" and let
+        // the worker's next poll re-check the marker instead. The
+        // claim loop is sequential, so job-b is only granted on a
+        // claim made after the duplicate was handled.
         Ok((
-            match claims {
-                1 => big("job-a", "long"),
-                2 => {
-                    // Only once the live attempt provably exists.
-                    let deadline = Instant::now() + Duration::from_secs(10);
-                    while !seen_marker.exists() && Instant::now() < deadline {
-                        std::thread::sleep(Duration::from_millis(10));
-                    }
+            match stage {
+                0 => {
+                    stage = 1;
                     big("job-a", "long")
                 }
-                3 => big("job-b", "extra"),
+                1 if !seen_marker.exists() => json!({"job": null, "why": "none"}),
+                1 => {
+                    stage = 2;
+                    big("job-a", "long")
+                }
+                2 => {
+                    stage = 3;
+                    big("job-b", "extra")
+                }
                 _ => json!({"job": null, "why": "none"}),
             },
             vec![],
