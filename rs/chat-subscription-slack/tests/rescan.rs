@@ -41,8 +41,10 @@ macro_rules! clock {
 
 /// A private directory for one test's diagnostics log and rescan ledger.
 fn scratch(name: &str) -> PathBuf {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("slack-rescan-{name}-{}", std::process::id()));
+    // In temp_dir, not the checkout: these paths enter the plugin's 256-byte
+    // configuration cap (#1110 test-deep-path-sockets).
+    let directory =
+        std::env::temp_dir().join(format!("slack-rescan-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&directory);
     fs::create_dir_all(&directory).unwrap();
     directory

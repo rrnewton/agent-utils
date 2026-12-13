@@ -1,11 +1,12 @@
 ---
 title: 'test-deep-path-sockets: Rust tests that bind sockets under the checkout fail in deep worktrees'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: mu-docreader
 created_at: 2026-11-09T03:04:42.000000000+00:00
-updated_at: 2026-11-09T03:04:42.000000000+00:00
+updated_at: 2026-12-13T10:54:18.091287519+00:00
+closed_at: 2026-12-13T10:54:18.091287519+00:00
 ---
 
 # Description
@@ -30,3 +31,9 @@ Both are real test bugs, not load: they fail deterministically in a deep checkou
 # Notes
 
 [watermelon-full-preview] mu-docreader, thread 214. Found while gating #1081 documents-relative-links; the shallow-rerun evidence is in that landing's report.
+
+## Resolution
+
+[spacecraft-preview] The agentctl half was #1485 agentctl-wake-socket-test-cwd-length (afb52e98a): the wake test makes and enters its own short temp directory. This change is the Slack half. The rescan `scratch` and process `workspace` helpers now root in `std::env::temp_dir()` instead of `CARGO_TARGET_TMPDIR` under the checkout, so the paths they feed the plugin's 256-byte configuration cap no longer grow with checkout depth; the cap itself is unchanged. The process root is flattened, pid-bearing, and `0o700`, because concurrent runs share one temp directory and it holds an executable fake client. The other four `CARGO_TARGET_TMPDIR` roots in the crate (`directory.rs`, `outbound.rs`, and two in `bridge_wire.rs`) were audited and feed no capped path, so they stay; `warm.rs` already rooted in `temp_dir()`. Honouring `TMPDIR` keeps these in the short private run root, but a deliberately deep `TMPDIR` can still break them, as it breaks the wake and warm tests; that is not this issue.
+
+Deep proof, exactly as run: a 200-byte checkout with the gate step's `--target <host> --target-dir rs/target/validation-tests` shape (so `CARGO_TARGET_TMPDIR` was 256 bytes) and a short 23-byte private `TMPDIR`, tests serial. Before the edit, `rate_limited_listing_logs_method_and_channel` and `plugin_process_commits_a_proven_position_only_after_the_events_before_it` both failed `slack_configuration_invalid` on the 256-byte cap (`diagnostics_log` and `cli_path`). After it, the same two passed, the whole `-p chat-subscription-slack` suite passed there (204 passed, 0 failed), and the agentctl wake case `the_wake_socket_is_named_by_the_absolute_path_that_a_prompt_prints` passed by name. The whole agentctl suite was not rerun in the deep tree.

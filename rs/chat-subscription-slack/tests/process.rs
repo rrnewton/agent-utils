@@ -51,11 +51,13 @@ esac
 "#;
 
 fn workspace(name: &str) -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("slack-process")
-        .join(name);
+    // In temp_dir, not the checkout: these paths enter the plugin's 256-byte
+    // configuration cap (#1110 test-deep-path-sockets). The pid keeps concurrent
+    // runs in one temp_dir from deleting each other's fake client.
+    let root = std::env::temp_dir().join(format!("slack-process-{name}-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     let client = root.join("slack-cli");
     fs::write(&client, FAKE_CLIENT).unwrap();
     fs::set_permissions(&client, fs::Permissions::from_mode(0o700)).unwrap();
