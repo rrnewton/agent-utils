@@ -47,6 +47,73 @@ for hang in filter(None, os.environ.get("FAKE_HERDR_HANG", "").split(",")):
         import time
         time.sleep(600)
 
+# #2377 agentctl-chat-stop-during-reconnect-backoff: hold the bridge state lock from the
+# first Herdr call `chat run` makes, so its startup cannot pass the latency fold that waits
+# on that lock, before its signal worker exists. The launcher's own calls never arm it: the
+# nearest `chat` ancestor in /proc must be `chat run`, not `chat launch`, which also covers
+# the supervisor clone that carries the bridge's command line and runs this call. No state
+# lock is held across the pane check this call belongs to, so the holder always gets it; the
+# call answers normally once the holder holds it.
+hold_state = os.environ.get("FAKE_HERDR_HOLD_STATE_LOCK")
+if hold_state:
+    def nearest_chat():
+        pid = os.getppid()
+        seen = set()
+        while pid > 1 and pid not in seen:
+            seen.add(pid)
+            try:
+                argv = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+                stat = (Path("/proc") / str(pid) / "stat").read_text()
+                parent = int(stat.rsplit(")", 1)[1].split()[1])
+            except (OSError, IndexError, ValueError):
+                return None
+            for index, argument in enumerate(argv[:-1]):
+                if argument == b"chat" and argv[index + 1] in (b"run", b"launch"):
+                    return argv[index + 1]
+            pid = parent
+        return None
+
+    if nearest_chat() == b"run":
+        try:
+            claim = os.open(
+                control / "state-lock-holder.claimed",
+                os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                0o600,
+            )
+        except FileExistsError:
+            claim = None
+        if claim is not None:
+            os.close(claim)
+            import subprocess, time
+            # The holder names the state in its argv, so the fixture's finally-net can end
+            # a straggler, and it ends itself if the test process is gone (#857). Its own
+            # session and null streams keep this call's process group and pipes from
+            # holding it, or it them.
+            holder = '''
+import fcntl, os, sys, time
+from pathlib import Path
+state, control, owner = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+lock = open(state / ".state.lock", "r+")
+fcntl.flock(lock, fcntl.LOCK_EX)
+(control / "state-lock-held").write_text(str(os.getpid()))
+while not (control / "state-lock-release").exists():
+    if owner and not (Path("/proc") / owner).exists():
+        break
+    time.sleep(0.01)
+'''
+            subprocess.Popen(
+                [
+                    sys.executable, "-c", holder, hold_state, str(control),
+                    os.environ.get("FAKE_HERDR_HOLD_STATE_LOCK_OWNER", ""),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            while not (control / "state-lock-held").exists():
+                time.sleep(0.01)
+
 def pane():
     harness = control / "harness.pid"
     agent = None
@@ -822,6 +889,63 @@ def test_run_sigterm_during_startup_stops_cleanly(
         assert _wait_for(lambda: _process_gone(bridge), _stop_stage_guard(grace_s))
         _assert_launcher_saw_bridge_exit(process, fixture)
     finally:
+        _stop_launcher(process)
+
+
+def test_run_sigterm_before_the_signal_worker_stops_cleanly(fixture: Fixture) -> None:
+    # #2377 agentctl-chat-stop-during-reconnect-backoff, its first window only: a
+    # SIGTERM the process flag holds before the chat signal worker registers is taken
+    # as the service stop when it registers, not lost until the termination guard
+    # abandons the bridge. The fixture holds the real window with a lock startup
+    # already waits on, so no production pause point ships: the fake Herdr arms a
+    # state-lock holder on the first call `chat run` makes, and the latency fold
+    # before the signal worker waits on that lock uncancelled. The channel lock is
+    # the premise that the pane check is over, so before the signal the bridge is in
+    # the channel, reaction-list or fold steps and cannot pass the fold; registration
+    # can then only follow the signal, after the release or an interrupted fold. The
+    # wide grace is the sibling startup case's, so the verdict stays off the host's
+    # speed (#1750 agentctl-tests-load-sensitive): on the lost stop the provider's
+    # connects are refused as terminated and back off while the owner loop keeps
+    # passing, and the clean route fails on the guard's abandonment line. Every wait
+    # is on a marker, a lock file or a log line, and no second signal is sent.
+    grace_s = CHAT_STOP_GRACE_S + STOP_LOAD_MARGIN_S
+    held = fixture.control / "state-lock-held"
+    release = fixture.control / "state-lock-release"
+    process = fixture.launch(
+        extra_env={
+            "AGENTCTL_CHAT_STOP_GRACE_S": str(int(grace_s)),
+            "FAKE_HERDR_HOLD_STATE_LOCK": str(fixture.state),
+            "FAKE_HERDR_HOLD_STATE_LOCK_OWNER": str(os.getpid()),
+        }
+    )
+    try:
+        assert _wait_for(lambda: bool(fixture.bridge_processes()), 300, interval=0.01)
+        bridge = fixture.bridge_processes()[0]
+        log = fixture.state / "bridge.log"
+
+        def premise(predicate: Callable[[], bool], what: str) -> None:
+            assert _wait_for(lambda: predicate() or process.poll() is not None, 300), (
+                f"{what}: " + (_log_text(log)[-3000:] or "no bridge log")
+            )
+            assert predicate(), f"{what}: " + (_log_text(log)[-3000:] or "no bridge log")
+
+        premise(held.exists, "the state-lock holder never held the lock")
+        locks = fixture.root / "channel-locks"
+        premise(
+            lambda: locks.is_dir() and bool(list(locks.glob("*.lock"))),
+            "the bridge never took its channel lock",
+        )
+        os.kill(bridge, signal.SIGTERM)
+        # The handler has run, so the process flag is set, before the fold is let go.
+        assert _wait_for(
+            lambda: "SIGTERM received; stopping" in _log_text(log), _stop_stage_guard(grace_s)
+        ), "the bridge never recorded the SIGTERM: " + (_log_text(log)[-3000:] or "no bridge log")
+        release.write_text("")
+        _assert_stop_route(log, grace_s=grace_s, expect="clean")
+        assert _wait_for(lambda: _process_gone(bridge), _stop_stage_guard(grace_s))
+        _assert_launcher_saw_bridge_exit(process, fixture)
+    finally:
+        release.write_text("")
         _stop_launcher(process)
 
 

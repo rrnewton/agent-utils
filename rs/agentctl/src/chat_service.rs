@@ -6393,6 +6393,25 @@ fn install_output_stream(
     Ok(())
 }
 
+fn begin_signal_stop(
+    stop: &StopState,
+    cancellation: &SharedCancellation,
+    output_wake: &SharedWake,
+    fallback_provider_join_timeout: Duration,
+    outbound_join_timeout: Duration,
+) {
+    begin_service_stop(
+        stop,
+        cancellation,
+        fallback_provider_join_timeout,
+        outbound_join_timeout,
+    );
+    wake_output(output_wake);
+    if let Err(error) = cancel_provider(cancellation) {
+        stop.record_cleanup_error(error.to_string());
+    }
+}
+
 fn spawn_signal_worker(
     stop: Arc<StopState>,
     cancellation: SharedCancellation,
@@ -6402,21 +6421,40 @@ fn spawn_signal_worker(
 ) -> Result<(SignalHandle, ServiceWorker), ChatServiceError> {
     let mut signals = Signals::new([SIGINT, SIGTERM])?;
     let handle = signals.handle();
+    // Only after that registration, take a termination request the process flag already holds
+    // (#2377 agentctl-chat-stop-during-reconnect-backoff). A signal the iterator missed was
+    // delivered before it registered and is in the flag, which `chat run` installed at its start;
+    // a signal after this check is queued by the iterator; one between the two is in both, and
+    // beginning the stop twice is safe, because `begin_service_stop` keeps the first shutdown
+    // window and provider join timeout, the reaction queue and `StopState` stop idempotently, and
+    // `cancel_provider` does nothing with no active generation or one already cancelled. Checking
+    // before `Signals::new` would reopen a window between the check and the registration. Begin
+    // the stop here, on the startup thread, not in the worker below: the reaction workers, the
+    // provider, the reply sender and the wake listener start as soon as this returns, so a thread
+    // that must first be scheduled could lose to the provider, whose Hello wait already reads the
+    // flag and could then record a failure before cancellation was observed as uncertain cleanup
+    // for a clean stop.
+    if crate::agent::termination_requested() {
+        begin_signal_stop(
+            &stop,
+            &cancellation,
+            &output_wake,
+            fallback_provider_join_timeout,
+            outbound_join_timeout,
+        );
+    }
     let (done_sender, done) = mpsc::sync_channel(1);
     let worker = thread::Builder::new()
         .name("agentctl-chat-signals".to_owned())
         .spawn(move || {
             if signals.forever().next().is_some() {
-                begin_service_stop(
+                begin_signal_stop(
                     &stop,
                     &cancellation,
+                    &output_wake,
                     fallback_provider_join_timeout,
                     outbound_join_timeout,
                 );
-                wake_output(&output_wake);
-                if let Err(error) = cancel_provider(&cancellation) {
-                    stop.record_cleanup_error(error.to_string());
-                }
             }
             let _ = done_sender.send(());
         })?;

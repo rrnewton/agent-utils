@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.5] - 2026-12-13
+
+### Fixed
+
+- A SIGINT or SIGTERM `chat run` had already recorded when its chat signal
+  worker registers now begins the same service stop at once, before any
+  reaction, provider or reply worker starts (#2377
+  agentctl-chat-stop-during-reconnect-backoff, its first window only), instead
+  of being lost by a signal iterator that registered after it and leaving the
+  owner loop retrying until the termination guard abandoned the bridge. A
+  signal in the pane check still ends startup with that cancelled call's error,
+  a startup lock held past the grace is still abandoned by the guard, and the
+  issue stays open for its second sighting's missing guard.
+
 ## [0.3.4] - 2026-12-13
 
 ### Fixed
