@@ -760,13 +760,18 @@ impl AgentApi for HerdrClient {
                 },
             );
         }
-        runtime.input_started();
         crate::pane_admission::admit(
             pane_id,
             &sender_or(runtime, "agentctl"),
             &runtime.audit_id(),
             "unconfirmed",
             || {
+                // Stamped only once admission has the pane (#3029
+                // pane-admission-state-failures), and still before the
+                // first input effect: an admission refusal typed nothing,
+                // so it must leave no typing stamp for delivery or
+                // recovery to read as a prompt that may have been typed.
+                runtime.input_started();
                 HerdrClient::prompt_agent_with_cancellation(self, pane_id, text, &cancelled)?;
                 runtime.note_input_written(INPUT_PROMPT);
                 Ok(Submission::Unconfirmed)
@@ -9207,6 +9212,82 @@ mod tests {
     mod raw_slash;
     // #2640: a drain yields the pane before waiting for delivery.
     mod lock_order;
+
+    #[test]
+    fn an_admission_refusal_stamps_no_typing_on_the_unconfirmed_direct_path() {
+        // #3029 pane-admission-state-failures: the direct client stamped
+        // typing before admission, so a state refusal that typed nothing
+        // still read as a prompt that may have been typed, and a pane that
+        // changed meanwhile quarantined it. The stamp is inside the
+        // admitted closure now, before the prompt command itself.
+        struct StampingRuntime {
+            marker: PathBuf,
+            stamps: AtomicU64,
+        }
+        impl AgentRuntime for StampingRuntime {
+            fn monotonic(&self) -> Duration {
+                Duration::ZERO
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn input_started(&self) {
+                self.stamps.fetch_add(1, AtomicOrdering::SeqCst);
+                fs::write(&self.marker, "stamped").unwrap();
+            }
+        }
+        let directory = TestDirectory::new("admission-stamp");
+        let herdr = directory.path().join("herdr");
+        fs::write(
+            &herdr,
+            r#"#!/bin/sh
+dir=$(dirname "$0")
+printf '%s %s %s\n' "$1" "$2" "$3" >> "$dir/calls"
+if [ "$1" = pane ] && [ "$2" = get ]; then
+  printf '{"result":{"pane":{"pane_id":"%s","workspace_id":"w1","cwd":"/tmp","agent":"no-such-harness","agent_status":"idle"}}}\n' "$3"
+  exit 0
+fi
+if [ "$1" = agent ] && [ "$2" = prompt ]; then
+  if [ -e "$dir/stamped" ]; then echo stamped >> "$dir/calls"; else echo unstamped >> "$dir/calls"; fi
+  exit 0
+fi
+exit 2
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&herdr, fs::Permissions::from_mode(0o755)).unwrap();
+        let client = HerdrClient::with_executable("direct", &herdr).unwrap();
+        let runtime = StampingRuntime {
+            marker: directory.path().join("stamped"),
+            stamps: AtomicU64::new(0),
+        };
+        let unique = TEST_SEQUENCE.fetch_add(1, AtomicOrdering::Relaxed);
+        let refused = format!("w3029-{}-{unique}-refused", std::process::id());
+        let admitted = format!("w3029-{}-{unique}-admitted", std::process::id());
+        let refused_dir = crate::pane_admission::pane_dir(&refused);
+        fs::create_dir_all(refused_dir.parent().expect("pane parent")).unwrap();
+        fs::write(&refused_dir, "a file where the pane directory belongs").unwrap();
+        let refusal = client.submit_with_runtime(&refused, "hello", &runtime);
+        let stamps_after_refusal = runtime.stamps.load(AtomicOrdering::SeqCst);
+        let calls_after_refusal = fs::read_to_string(directory.path().join("calls")).unwrap();
+        let admitted_dir = crate::pane_admission::pane_dir(&admitted);
+        let delivery = client.submit_with_runtime(&admitted, "hello", &runtime);
+        let calls = fs::read_to_string(directory.path().join("calls")).unwrap();
+        let _ = fs::remove_file(&refused_dir);
+        let _ = fs::remove_dir_all(&admitted_dir);
+        let error = refusal.expect_err("a file leaf refuses admission");
+        assert_eq!(error.kind(), AdapterErrorKind::NotStaged, "{error}");
+        assert!(error.to_string().contains("nothing was typed"), "{error}");
+        assert_eq!(stamps_after_refusal, 0, "a refusal stamps no typing");
+        assert!(
+            !calls_after_refusal.contains("agent prompt"),
+            "{calls_after_refusal}"
+        );
+        assert_eq!(delivery.unwrap(), Submission::Unconfirmed);
+        assert_eq!(runtime.stamps.load(AtomicOrdering::SeqCst), 1);
+        assert!(
+            calls.contains("stamped\n") && !calls.contains("unstamped"),
+            "the stamp precedes the prompt command: {calls}"
+        );
+    }
 
     #[test]
     fn a_stranded_prompts_flush_is_never_refused_for_its_text() {

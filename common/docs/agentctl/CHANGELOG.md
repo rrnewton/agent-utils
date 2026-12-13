@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.15] - 2026-12-13
+
+### Fixed
+
+- Pane admission state can no longer hang, panic or lose its pacing
+  (#3029 pane-admission-state-failures): the pane directory is private
+  and the lock, pace stamp and audit log are checked regular files
+  opened without following a link or waiting on a pipe, with a legacy
+  public mode tightened in place, so a torn stamp waits one interval
+  and is repaired instead of panicking for ever or admitting at once.
+  Every failure before typing keeps the prompt pending rather than
+  calling it possibly submitted (the unconfirmed direct path stamps
+  typing only once admitted, still before the prompt command), an
+  empty state value or pane id names
+  no directory, and the best-effort audit line is valid JSON that can
+  lose only itself. The interval, lock timeout and written shapes are
+  unchanged.
+
 ## [0.3.14] - 2026-12-13
 
 ### Fixed
