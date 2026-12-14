@@ -379,9 +379,11 @@ def load_trackers(trackers: list[str]) -> tuple[list[Record], list[InputError]]:
     return records, errors
 
 
-def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[InputError]]:
+def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[InputError],
+                                             dict[str, float]]:
     registries: dict[str, dict[str, Agent]] = {}
     errors: list[InputError] = []
+    captured_at: dict[str, float] = {}
     for spec in specs:
         host, separator, filename = spec.partition("=")
         if not separator or not host.strip() or not filename.strip():
@@ -421,7 +423,8 @@ def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[Inp
             status = row.get("agent_status")
             agents[name] = Agent(name, lifecycle, status if isinstance(status, str) else "")
         registries[host] = agents
-    return registries, errors
+        captured_at[host] = path.stat().st_mtime
+    return registries, errors, captured_at
 
 
 def _note(kind: str, record: Record | None, detail: str,
@@ -652,6 +655,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="schema-1 baseline from an earlier --write-baseline, to diff against")
     parser.add_argument("--write-baseline", default="", metavar="FILE",
                         help="write the current records as a schema-1 baseline after any diff")
+    parser.add_argument("--capture-max-age-hours", type=float, default=24.0, metavar="HOURS",
+                        help="alarm when an --agents-json file is older than this by mtime "
+                             "(default 24; 0 disables). A clean nightly on yesterday's "
+                             "captures is not clean (#2954)")
     parser.add_argument("--json", action="store_true", help="print the schema-1 report as JSON")
     args = parser.parse_args(argv)
     errors: list[InputError] = []
@@ -661,13 +668,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"workstream_check: --now: field now: {error}", file=sys.stderr)
         return 2
     records, tracker_errors = load_trackers(args.tracker)
-    registries, agent_errors = load_agents(args.agents_json)
+    registries, agent_errors, captured_at = load_agents(args.agents_json)
     errors += tracker_errors + agent_errors
     if errors:
         for problem in errors:
             print(f"workstream_check: {problem}", file=sys.stderr)
         return 2
     alarms, warnings, orphans = check(records, registries, now)
+    if args.capture_max_age_hours > 0:
+        for host in sorted(captured_at):
+            age = now.timestamp() - captured_at[host]
+            if age > args.capture_max_age_hours * 3600:
+                alarms.append(_note(
+                    "stale_capture", None,
+                    f"capture for host {host!r} is {age / 3600:.1f} hours old "
+                    f"(bound {args.capture_max_age_hours:g}); its liveness is not tonight's",
+                    host=host))
     diff: Object | None = None
     try:
         if args.baseline:

@@ -12,6 +12,7 @@ and value replaced by a generic one.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -369,3 +370,15 @@ def test_launch_failed_is_not_live(tmp_path: Path) -> None:
         _agent("lane-a"), _agent("dead", lifecycle="launch_failed", status="unknown")])])
     assert done.returncode == 0, done.stdout + done.stderr
     assert _report(done)["orphans"] == []
+
+def test_a_stale_capture_alarms_instead_of_reading_clean(tmp_path: Path) -> None:
+    _record(tmp_path, "agent-utils-1.md")
+    spec = _agents(tmp_path, "primary", [_agent("lane-a")])
+    path = Path(spec.partition("=")[2])
+    old = 1796800000.0  # days before NOW
+    os.utime(path, (old, old))
+    done = _run(tmp_path, [tmp_path], [spec])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert [a["kind"] for a in _report(done)["alarms"]] == ["stale_capture"]
+    fresh = _run(tmp_path, [tmp_path], [spec], "--capture-max-age-hours", "0")
+    assert fresh.returncode == 0, fresh.stdout + fresh.stderr
