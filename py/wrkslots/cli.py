@@ -27319,20 +27319,15 @@ def _caller_rewrite_rejection(recorded_url: str, expanded_url: str) -> str | Non
     return None
 
 
-def _caller_rewrite_transport_url(checkout: Path, recorded_url: str) -> str:
-    """The URL create and unpushed may probe for ``recorded_url`` (#1609).
+def _caller_git(
+    checkout: Path, args: Sequence[str]
+) -> subprocess.CompletedProcess[bytes] | None:
+    """One network-free Git read under the caller configuration (#1609).
 
-    Git expands an SSH or SCP authority under the caller configuration
-    without network, so a global insteadOf rule and one carried in
-    GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT are both seen. Other
-    GIT_* variables are stripped. An accepted same-repository HTTPS
-    URL is passed explicitly to the isolated listing and fetch, whose
-    child still receives no caller Git config. Any other rewrite is
-    named on stderr and ignored, leaving the recorded URL in use.
+    Global and checkout config, GIT_CONFIG_PARAMETERS, and
+    GIT_CONFIG_COUNT are seen; other GIT_* variables are stripped.
     """
 
-    if not _is_ssh_remote_url(recorded_url):
-        return recorded_url
     env = {
         key: value
         for key, value in os.environ.items()
@@ -27341,17 +27336,34 @@ def _caller_rewrite_transport_url(checkout: Path, recorded_url: str) -> str:
     env.update(
         {"LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     )
-    completed: subprocess.CompletedProcess[bytes] | None
     try:
-        completed = subprocess.run(
-            ["git", "-C", str(checkout), "ls-remote", "--get-url", "--", recorded_url],
+        return subprocess.run(
+            ["git", "-C", str(checkout), *args],
             capture_output=True,
             check=False,
             env=env,
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired):
-        completed = None
+        return None
+
+
+def _caller_rewrite_transport_url(checkout: Path, recorded_url: str) -> str:
+    """The URL create and unpushed may probe for ``recorded_url`` (#1609).
+
+    Git expands an SSH or SCP authority under the caller configuration
+    without network. An accepted same-repository HTTPS URL is passed
+    explicitly to the isolated listing and fetch, whose child receives
+    no caller Git config apart from the extracted proxy keys. Any
+    other rewrite is named on stderr and ignored, leaving the
+    recorded URL in use.
+    """
+
+    if not _is_ssh_remote_url(recorded_url):
+        return recorded_url
+    completed = _caller_git(
+        checkout, ["ls-remote", "--get-url", "--", recorded_url]
+    )
     lines: list[str] = []
     if completed is not None and completed.returncode == 0:
         try:
@@ -27389,6 +27401,113 @@ def _caller_rewrite_transport_url(checkout: Path, recorded_url: str) -> str:
         file=sys.stderr,
     )
     return expanded_url
+
+
+#: The only caller Git keys an isolated create or unpushed probe may
+#: receive (#1609), by the private environment variable carrying each
+#: value. A value may hold credentials, so it never reaches an
+#: argument or output: Git reads it through ``--config-env``. That
+#: also keeps GIT_CONFIG_COUNT out of the child, as the network
+#: wrapper requires (see _ISOLATED_HISTORY_ENV).
+_CALLER_PROXY_ENV: Mapping[str, str] = {
+    "http.proxy": "WRKSLOTS_CALLER_HTTP_PROXY",
+    "https.proxy": "WRKSLOTS_CALLER_HTTPS_PROXY",
+}
+
+
+def _caller_proxy_config(
+    checkout: Path, transport_url: str
+) -> tuple[tuple[str, str], ...]:
+    """The caller proxy keys for one create or unpushed probe (#1609).
+
+    Git itself resolves each key with ``--get-urlmatch``, so global
+    and checkout config, GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT,
+    and generic against per-URL precedence are exactly the caller's.
+    ``http.proxy`` is Git's transport key for HTTP and HTTPS;
+    ``https.proxy`` is carried verbatim beside it for an HTTPS
+    transport, as callers commonly set the pair. An empty value is
+    kept, because it disables a proxy the environment would supply.
+    No other caller key is read. Applied and ignored keys are named
+    on stderr, their values never shown; a non-HTTP transport gets
+    none.
+    """
+
+    match = re.match(r"^(https?)://", transport_url, re.IGNORECASE)
+    if match is None:
+        return ()
+    keys = (
+        ("http.proxy",)
+        if match.group(1).lower() == "http"
+        else ("http.proxy", "https.proxy")
+    )
+    proxy: list[tuple[str, str]] = []
+    for key in keys:
+        completed = _caller_git(
+            checkout, ["config", "--null", "--get-urlmatch", key, transport_url]
+        )
+        if (
+            completed is not None
+            and completed.returncode == 1
+            and not completed.stdout
+        ):
+            continue
+        value: str | None = None
+        if (
+            completed is not None
+            and completed.returncode == 0
+            and completed.stdout.endswith(b"\0")
+            and b"\0" not in completed.stdout[:-1]
+        ):
+            try:
+                value = completed.stdout[:-1].decode("utf-8")
+            except UnicodeDecodeError:
+                value = None
+        if value is None:
+            print(
+                f"wrkslots: caller proxy ignored: Git could not read {key} "
+                "under the caller configuration (value redacted) (#1609)",
+                file=sys.stderr,
+            )
+            break
+        if _control_character(value) is not None or any(
+            character.isspace() for character in value
+        ):
+            print(
+                f"wrkslots: caller proxy ignored: {key} holds a space or "
+                "control character (value redacted) (#1609)",
+                file=sys.stderr,
+            )
+            continue
+        proxy.append((key, value))
+    if proxy:
+        print(
+            "wrkslots: caller proxy applied: "
+            + ", ".join(key for key, _value in proxy)
+            + " (values redacted) (#1609)",
+            file=sys.stderr,
+        )
+    return tuple(proxy)
+
+
+def _redact_caller_proxy(text: str, values: Sequence[str]) -> str:
+    """``text`` with each proxy value and its credentials redacted (#1609).
+
+    Git echoes an invalid proxy in some failures, so a child's
+    diagnostic is scrubbed for the exact value, its userinfo, and
+    its password before it can reach output.
+    """
+
+    for value in sorted({item for item in values if item}, key=len, reverse=True):
+        text = text.replace(value, "<redacted proxy>")
+        rest = value.partition("://")[2] if "://" in value else value
+        authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+        userinfo, at, _host = authority.rpartition("@")
+        if at and userinfo:
+            text = text.replace(userinfo, "<redacted>")
+            _user, colon, password = userinfo.partition(":")
+            if colon and password:
+                text = text.replace(password, "<redacted>")
+    return text
 
 
 def _parse_worktree_list_z(
@@ -27442,18 +27561,21 @@ class _GitVcs:
         timeout_seconds: float | None = None,
         timeout_refusal: str | None = None,
         config: Sequence[tuple[str, str]] = (),
+        config_env: Sequence[tuple[str, str]] = (),
     ) -> subprocess.CompletedProcess[str]:
         """Run Git with a controlled environment.
 
         ``timeout_seconds`` bounds this one command; when it expires first,
         the command is stopped and Refusal(``timeout_refusal``) is raised.
         ``config`` holds Git settings, as (key, value) pairs, for this one
-        command; they are passed on Git's command line.
+        command; they are passed on Git's command line. ``config_env``
+        holds (key, environment variable) pairs whose values stay in
+        the environment, for a value that may hold credentials.
         """
 
         env_overrides = _foreign_read_env(repository, env_overrides)
         command, env, what = _GitVcs._invocation(
-            repository, args, env_overrides, config=config
+            repository, args, env_overrides, config=config, config_env=config_env
         )
         _count_subprocess()
         pacing_deadline: float | None = None
@@ -27518,6 +27640,14 @@ class _GitVcs:
                 if network_operation
                 else (completed.stderr or completed.stdout).strip()
             )
+            detail = _redact_caller_proxy(
+                detail,
+                tuple(
+                    env[variable]
+                    for key, variable in config_env
+                    if key in _CALLER_PROXY_ENV
+                ),
+            )
             message = f"Git refused in {repository}: git {' '.join(args)}" + (
                 f": {detail}" if detail else ""
             )
@@ -27540,11 +27670,14 @@ class _GitVcs:
         env_overrides: Mapping[str, str] | None,
         *,
         config: Sequence[tuple[str, str]] = (),
+        config_env: Sequence[tuple[str, str]] = (),
     ) -> tuple[list[str], dict[str, str], str]:
         """Return the command line, environment, and description of one Git command.
 
         Each ``config`` pair becomes a ``-c key=value`` option before the
         subcommand, so a setting reaches Git without a GIT_CONFIG_* variable.
+        Each ``config_env`` pair becomes ``--config-env=key=variable``,
+        so its value reaches Git only through the environment.
         """
 
         settings: list[str] = []
@@ -27555,11 +27688,24 @@ class _GitVcs:
             ):
                 raise StateError(f"malformed Git setting for one command: {key!r}")
             settings.extend(("-c", f"{key}={value}"))
+        for key, variable in config_env:
+            if (
+                not key
+                or "=" in key
+                or any(character in key for character in "\n\0")
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", variable) is None
+            ):
+                raise StateError(f"malformed Git setting for one command: {key!r}")
+            settings.append(f"--config-env={key}={variable}")
         env = {
             key: value
             for key, value in os.environ.items()
             if not key.startswith("GIT_")
         }
+        # Private proxy variables count only when this command set
+        # them below; a stale caller variable reaches no child.
+        for variable in _CALLER_PROXY_ENV.values():
+            env.pop(variable, None)
         env["LC_ALL"] = "C"
         env["GIT_CONFIG_NOSYSTEM"] = "1"
         env["GIT_CONFIG_GLOBAL"] = "/dev/null"
@@ -27572,6 +27718,9 @@ class _GitVcs:
         )
         if env_overrides:
             env.update(env_overrides)
+        for key, variable in config_env:
+            if variable not in env:
+                raise StateError(f"Git setting {key!r} has no environment value")
         env.pop(_NETWORK_CONFIG_SHA256_ENV, None)
         env.pop(HELD_READER_LOCK_ENV, None)
         _reader_token = _READER_REENTRY_TOKEN.get()
@@ -29661,8 +29810,9 @@ class _GitVcs:
     ) -> None:
         """Fetch ``remote`` at its recorded authority into tracking refs.
 
-        Only create and unpushed set ``honour_caller_rewrite`` (#1609).
-        Every other caller keeps the exact recorded URL.
+        Only create and unpushed set ``honour_caller_rewrite`` (#1609),
+        which also carries the caller proxy keys for an HTTP transport.
+        Every other caller keeps the exact recorded URL and no proxy.
         """
 
         _validate_remote(remote)
@@ -29707,7 +29857,27 @@ class _GitVcs:
                 if honour_caller_rewrite
                 else authority.url
             )
-            advertised = self._ls_remote_inventory(
+            # #1609: only the extracted proxy values join the isolated
+            # listing and fetch, by environment. Without any, both
+            # calls keep their exact earlier shape.
+            proxy = (
+                _caller_proxy_config(checkout, transport_url)
+                if honour_caller_rewrite
+                else ()
+            )
+            ls_remote = self._ls_remote_inventory
+            run = self._run
+            if proxy:
+                network_env = {
+                    **network_env,
+                    **{_CALLER_PROXY_ENV[key]: value for key, value in proxy},
+                }
+                config_env = tuple(
+                    (key, _CALLER_PROXY_ENV[key]) for key, _value in proxy
+                )
+                ls_remote = functools.partial(ls_remote, config_env=config_env)
+                run = functools.partial(run, config_env=config_env)
+            advertised = ls_remote(
                 isolated,
                 transport_url,
                 heads_only=True,
@@ -29715,7 +29885,7 @@ class _GitVcs:
             )
             fetched: dict[str, str] = {}
             if advertised:
-                self._run(
+                run(
                     isolated,
                     [
                         "fetch",
@@ -29826,11 +29996,13 @@ class _GitVcs:
         env_overrides: Mapping[str, str] | None = None,
         timeout_seconds: float | None = None,
         config: Sequence[tuple[str, str]] = (),
+        config_env: Sequence[tuple[str, str]] = (),
     ) -> dict[str, str]:
         """List the remote's refs at ``url``; ``timeout_seconds`` bounds the listing.
 
         A listing still running at that bound is stopped and refused.
-        ``config`` holds Git settings for the listing, as _run takes them.
+        ``config`` and ``config_env`` hold Git settings for the listing,
+        as _run takes them.
         """
 
         environment = dict(env_overrides or {})
@@ -29846,7 +30018,9 @@ class _GitVcs:
         # them calls _run exactly as before ``config`` existed.
         run = self._run
         if config:
-            run = functools.partial(self._run, config=config)
+            run = functools.partial(run, config=config)
+        if config_env:
+            run = functools.partial(run, config_env=config_env)
         # An unbounded listing calls _run exactly as before the bound existed.
         if timeout_seconds is None:
             result = run(repository, arguments, env_overrides=environment)

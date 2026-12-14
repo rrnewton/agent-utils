@@ -36,6 +36,31 @@ def install_proxy_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
             command = sys.argv[1:]
             with Path(os.environ['WRKSLOTS_TEST_PROXY_LOG']).open('a') as output:
                 output.write(json.dumps(command) + '\\n')
+            with Path(os.environ['WRKSLOTS_TEST_PROXY_ENV_LOG']).open('a') as output:
+                output.write(json.dumps({
+                    'env': {
+                        key: os.environ[key]
+                        for key in (
+                            'WRKSLOTS_CALLER_HTTP_PROXY',
+                            'WRKSLOTS_CALLER_HTTPS_PROXY',
+                        )
+                        if key in os.environ
+                    },
+                    'git_config_present': sorted(
+                        key for key in os.environ if key.startswith('GIT_CONFIG_')
+                    ),
+                    'other_caller_config_present': any(
+                        'OTHERCONFIGSECRET' in value
+                        for value in (*os.environ.values(), *command)
+                    ),
+                }) + '\\n')
+            if os.environ.get('WRKSLOTS_TEST_PROXY_ECHO_CALLER_PROXY') == '1':
+                print(
+                    os.environ.get('WRKSLOTS_CALLER_HTTP_PROXY', ''),
+                    os.environ.get('WRKSLOTS_CALLER_HTTPS_PROXY', ''),
+                    file=sys.stderr,
+                )
+                raise SystemExit(19)
             if command[0] == 'git':
                 if 'ls-remote' in command:
                     assert os.environ['GIT_DIR'] == '/dev/null'
@@ -65,6 +90,9 @@ def install_proxy_wrapper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pa
     wrapper.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("WRKSLOTS_TEST_PROXY_LOG", str(log))
+    monkeypatch.setenv(
+        "WRKSLOTS_TEST_PROXY_ENV_LOG", str(tmp_path / "proxy-env.jsonl")
+    )
     return log
 
 
@@ -156,6 +184,18 @@ def proxy_commands(log: Path) -> list[list[str]]:
             command.append(argument)
         commands.append(command)
     return commands
+
+
+def proxy_environments(log: Path) -> list[dict[str, object]]:
+    path = log.parent / "proxy-env.jsonl"
+    if not path.exists():
+        return []
+    records: list[dict[str, object]] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        value: object = json.loads(line)
+        assert isinstance(value, dict)
+        records.append(value)
+    return records
 
 
 def install_credential_helper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -680,6 +720,15 @@ def test_credential_pacing_wait_times_out_with_retry_later(
 #: The SSH authority and its one accepted HTTPS spelling in #1609 tests.
 _RECORDED_SSH_URL = "git@authority.invalid:org/repository.git"
 _REWRITTEN_HTTPS_URL = "https://authority.invalid/org/repository.git"
+#: Credential-bearing caller proxies in #1609 tests; neither secret may
+#: reach an argument or output, and no other caller key may reach a child.
+_CALLER_HTTP_PROXY = "http://proxy-user:HTTPPROXYSECRET@proxy.invalid:8080"
+_CALLER_HTTPS_PROXY = "http://proxy-user:HTTPSPROXYSECRET@secure-proxy.invalid:8443"
+_OTHER_CALLER_CONFIG = (
+    ("wrkslots.sentinel", "OTHERCONFIGSECRET"),
+    ("http.extraheader", "X-Test: OTHERCONFIGSECRET"),
+    ("credential.helper", "!OTHERCONFIGSECRET"),
+)
 
 
 def clear_caller_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -692,6 +741,48 @@ def clear_caller_git_config(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key)
 
 
+def install_caller_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    entries: Sequence[tuple[str, str]],
+) -> None:
+    """Carry caller keys in global config or a Git config variable."""
+
+    clear_caller_git_config(monkeypatch)
+    if source == "global":
+        home = tmp_path / "caller-home"
+        home.mkdir()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("GIT_")
+        }
+        for key, value in entries:
+            subprocess.run(
+                ["git", "config", "--file", str(home / ".gitconfig"), key, value],
+                check=True,
+                capture_output=True,
+                env=env,
+            )
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+        monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    elif source == "parameters":
+        assert all("'" not in key + value for key, value in entries)
+        monkeypatch.setenv(
+            "GIT_CONFIG_PARAMETERS",
+            " ".join(f"'{key}={value}'" for key, value in entries),
+        )
+    elif source == "count":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(entries)))
+        for index, (key, value) in enumerate(entries):
+            monkeypatch.setenv(f"GIT_CONFIG_KEY_{index}", key)
+            monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
+    else:
+        raise AssertionError(f"unknown caller rewrite source {source!r}")
+
+
 def install_caller_rewrite(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -701,26 +792,53 @@ def install_caller_rewrite(
 ) -> None:
     """Carry one insteadOf rule in global config or a Git config variable."""
 
-    clear_caller_git_config(monkeypatch)
-    if source == "global":
-        home = tmp_path / "caller-home"
-        home.mkdir()
-        (home / ".gitconfig").write_text(
-            f'[url "{replacement}"]\n\tinsteadOf = {prefix}\n', encoding="utf-8"
-        )
-        monkeypatch.setenv("HOME", str(home))
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
-        monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
-    elif source == "parameters":
-        monkeypatch.setenv(
-            "GIT_CONFIG_PARAMETERS", f"'url.{replacement}.insteadOf={prefix}'"
-        )
-    elif source == "count":
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-        monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{replacement}.insteadOf")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_0", prefix)
-    else:
-        raise AssertionError(f"unknown caller rewrite source {source!r}")
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        source,
+        ((f"url.{replacement}.insteadOf", prefix),),
+    )
+
+
+def assert_caller_proxy_children(
+    commands: list[list[str]],
+    records: list[dict[str, object]],
+    expected: Mapping[str, str],
+) -> None:
+    """Only the named proxy values reach each child, and only by environment."""
+
+    assert commands
+    assert len(records) == len(commands), (commands, records)
+    options = {
+        "WRKSLOTS_CALLER_HTTP_PROXY": (
+            "--config-env=http.proxy=WRKSLOTS_CALLER_HTTP_PROXY"
+        ),
+        "WRKSLOTS_CALLER_HTTPS_PROXY": (
+            "--config-env=https.proxy=WRKSLOTS_CALLER_HTTPS_PROXY"
+        ),
+    }
+    for command, record in zip(commands, records, strict=True):
+        env = record["env"]
+        assert isinstance(env, dict)
+        assert {
+            key: env[key] for key in options if key in env
+        } == dict(expected), record
+        present = record["git_config_present"]
+        assert isinstance(present, list)
+        assert set(present) <= {
+            "GIT_CONFIG_GLOBAL",
+            "GIT_CONFIG_NOSYSTEM",
+            "GIT_CONFIG_SYSTEM",
+        }, record
+        assert record["other_caller_config_present"] is False, record
+        assert {
+            argument for argument in command if argument.startswith("--config-env=")
+        } == {options[key] for key in expected}, command
+        assert all(
+            secret not in argument
+            for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+            for argument in command
+        ), command
 
 
 def install_recorded_ssh_remote(
@@ -833,6 +951,218 @@ def test_create_and_unpushed_honour_caller_insteadof(
         == unpushed_tip
     )
     assert recorded_remote_digest(project) == expected_digest
+
+
+def test_create_and_unpushed_carry_parameters_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1609: PARAMETERS insteadOf and proxy keys reach both probes."""
+
+    project, repository, remote = lifecycle.make_project(tmp_path)
+    log = install_recorded_ssh_remote(tmp_path, monkeypatch, repository, remote)
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        "parameters",
+        (
+            ("url.https://authority.invalid/.insteadOf", "git@authority.invalid:"),
+            ("http.proxy", _CALLER_HTTP_PROXY),
+            ("https.proxy", _CALLER_HTTPS_PROXY),
+            *_OTHER_CALLER_CONFIG,
+        ),
+    )
+    expected = {
+        "WRKSLOTS_CALLER_HTTP_PROXY": _CALLER_HTTP_PROXY,
+        "WRKSLOTS_CALLER_HTTPS_PROXY": _CALLER_HTTPS_PROXY,
+    }
+
+    made = lifecycle.create(project)
+
+    assert made.returncode == 0, made.stderr
+    assert "caller insteadOf rewrite applied" in made.stderr
+    assert (
+        "caller proxy applied: http.proxy, https.proxy (values redacted)"
+        in made.stderr
+    )
+    assert all(
+        secret not in made.stdout + made.stderr
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+    commands = proxy_commands(log)
+    assert [command[command.index("-C") + 2] for command in commands] == [
+        "ls-remote",
+        "fetch",
+    ]
+    assert_commands_contact(commands, _REWRITTEN_HTTPS_URL, _RECORDED_SSH_URL)
+    assert_caller_proxy_children(commands, proxy_environments(log), expected)
+
+    report = lifecycle.command(project, "unpushed", "--format", "json")
+
+    assert report.returncode == 0, report.stderr
+    assert (
+        "caller proxy applied: http.proxy, https.proxy (values redacted)"
+        in report.stderr
+    )
+    assert all(
+        secret not in report.stdout + report.stderr
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+    later = proxy_commands(log)[len(commands) :]
+    assert [command[command.index("-C") + 2] for command in later] == [
+        "ls-remote",
+        "fetch",
+    ]
+    assert_caller_proxy_children(
+        later, proxy_environments(log)[len(commands) :], expected
+    )
+
+
+@pytest.mark.parametrize("source", ("global", "parameters", "count"))
+def test_caller_proxy_url_match_from_each_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    source: str,
+) -> None:
+    """#1609: Git resolves per-URL proxies from every caller source."""
+
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    lifecycle.git(repository, "init", "-q")
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        source,
+        (
+            ("http.proxy", "http://generic.invalid:1"),
+            ("http.https://authority.invalid/org.proxy", _CALLER_HTTP_PROXY),
+            ("https.proxy", "http://generic.invalid:2"),
+            ("https.https://authority.invalid/org.proxy", _CALLER_HTTPS_PROXY),
+            *_OTHER_CALLER_CONFIG,
+        ),
+    )
+
+    assert wrkslots._caller_proxy_config(repository, _REWRITTEN_HTTPS_URL) == (
+        ("http.proxy", _CALLER_HTTP_PROXY),
+        ("https.proxy", _CALLER_HTTPS_PROXY),
+    )
+    shown = capsys.readouterr().err
+    assert "caller proxy applied: http.proxy, https.proxy" in shown
+    assert all(
+        secret not in shown
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+
+
+def test_caller_proxy_empty_scope_and_ignored_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#1609: empty disables, non-HTTP gets none, and bad values are named."""
+
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    lifecycle.git(repository, "init", "-q")
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        "count",
+        (("http.proxy", ""), ("https.proxy", _CALLER_HTTPS_PROXY)),
+    )
+    assert wrkslots._caller_proxy_config(repository, _REWRITTEN_HTTPS_URL) == (
+        ("http.proxy", ""),
+        ("https.proxy", _CALLER_HTTPS_PROXY),
+    )
+    assert wrkslots._caller_proxy_config(
+        repository, "http://authority.invalid/org/repository.git"
+    ) == (("http.proxy", ""),)
+    assert wrkslots._caller_proxy_config(repository, _RECORDED_SSH_URL) == ()
+    capsys.readouterr()
+
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        "count",
+        (("http.proxy", "http://bad host:8080"),),
+    )
+    assert wrkslots._caller_proxy_config(repository, _REWRITTEN_HTTPS_URL) == ()
+    shown = capsys.readouterr().err
+    assert "caller proxy ignored: http.proxy holds a space" in shown
+    assert "bad host" not in shown
+
+    clear_caller_git_config(monkeypatch)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "not-a-count")
+    assert wrkslots._caller_proxy_config(repository, _REWRITTEN_HTTPS_URL) == ()
+    assert "Git could not read http.proxy" in capsys.readouterr().err
+    assert wrkslots._redact_caller_proxy(
+        f"failed {_CALLER_HTTP_PROXY} proxy-user:HTTPPROXYSECRET HTTPPROXYSECRET",
+        (_CALLER_HTTP_PROXY,),
+    ) == "failed <redacted proxy> <redacted> <redacted>"
+
+
+def test_exact_https_proxy_scope_and_failure_redaction(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#1609: an opted-in exact HTTPS fetch gets proxy; defaults get none."""
+
+    _project, repository, remote = lifecycle.make_project(tmp_path)
+    log = install_proxy_wrapper(tmp_path, monkeypatch)
+    install_https_transport_helper(tmp_path, monkeypatch, remote)
+    lifecycle.git(repository, "remote", "set-url", "origin", _REWRITTEN_HTTPS_URL)
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        "count",
+        (
+            ("http.proxy", _CALLER_HTTP_PROXY),
+            ("https.proxy", _CALLER_HTTPS_PROXY),
+            *_OTHER_CALLER_CONFIG,
+        ),
+    )
+    monkeypatch.setenv("WRKSLOTS_CALLER_HTTP_PROXY", "http://stale.invalid:1")
+    expected = {
+        "WRKSLOTS_CALLER_HTTP_PROXY": _CALLER_HTTP_PROXY,
+        "WRKSLOTS_CALLER_HTTPS_PROXY": _CALLER_HTTPS_PROXY,
+    }
+    vcs = wrkslots._GitVcs()
+    authority = vcs.remote_authority(repository, "origin")
+
+    vcs.fetch_remote(
+        repository,
+        "origin",
+        "refs/remotes/origin/main",
+        authority,
+        honour_caller_rewrite=True,
+    )
+    assert "caller proxy applied: http.proxy, https.proxy" in capsys.readouterr().err
+    commands = proxy_commands(log)
+    assert_caller_proxy_children(commands, proxy_environments(log), expected)
+
+    vcs.fetch_remote(repository, "origin", "refs/remotes/origin/main", authority)
+    assert "caller proxy" not in capsys.readouterr().err
+    later = proxy_commands(log)[len(commands) :]
+    assert_caller_proxy_children(
+        later, proxy_environments(log)[len(commands) :], {}
+    )
+
+    monkeypatch.setenv("WRKSLOTS_TEST_PROXY_ECHO_CALLER_PROXY", "1")
+    with pytest.raises(wrkslots.Refusal) as refused:
+        vcs.fetch_remote(
+            repository,
+            "origin",
+            "refs/remotes/origin/main",
+            authority,
+            honour_caller_rewrite=True,
+        )
+    shown = str(refused.value) + capsys.readouterr().err
+    assert "<redacted proxy>" in shown
+    assert all(
+        secret not in shown
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
 
 
 @pytest.mark.parametrize(
@@ -1153,9 +1483,9 @@ def install_rust_git_transport(
     The Rust edition has no proxy wrapper, so the logging Git wrapper
     is its exact-URL evidence. It refuses an SSH listing or fetch, and
     a fetch of the remote by name, deterministically; the resolver's
-    network-free ``--get-url`` expansion still runs. Only Git config
-    names are logged, never their values, so a token rewrite cannot
-    leak into the log.
+    network-free ``--get-url`` expansion still runs. Caller Git config
+    is logged by name only, beside the two extracted proxy variables,
+    so a token rewrite cannot leak into the log.
     """
 
     # Build before PATH, HOME, or caller Git config are changed.
@@ -1191,6 +1521,8 @@ def install_rust_git_transport(
                     "GIT_CONFIG_GLOBAL",
                     "GIT_CONFIG_SYSTEM",
                     "WRKSLOTS_TEST_HTTPS_REMOTE",
+                    "WRKSLOTS_CALLER_HTTP_PROXY",
+                    "WRKSLOTS_CALLER_HTTPS_PROXY",
                     "https_proxy",
                 )
                 if key in os.environ
@@ -1198,9 +1530,24 @@ def install_rust_git_transport(
             "git_config_present": sorted(
                 key for key in os.environ if key.startswith("GIT_CONFIG_")
             ),
+            "other_caller_config_present": any(
+                "OTHERCONFIGSECRET" in value
+                for value in (*os.environ.values(), *argv)
+            ),
         }
         with Path(os.environ["WRKSLOTS_TEST_GIT_LOG"]).open("a") as output:
             output.write(json.dumps(record) + "\\n")
+        if (
+            os.environ.get("WRKSLOTS_TEST_ECHO_CALLER_PROXY") == "1"
+            and operation in ("fetch", "ls-remote", "push")
+            and "--get-url" not in argv
+        ):
+            print(
+                os.environ.get("WRKSLOTS_CALLER_HTTP_PROXY", ""),
+                os.environ.get("WRKSLOTS_CALLER_HTTPS_PROXY", ""),
+                file=sys.stderr,
+            )
+            raise SystemExit(19)
         if operation in ("fetch", "ls-remote", "push") and "--get-url" not in argv:
             # Only transport uses the helper directory: as the whole
             # exec path it hides external subcommands such as submodule.
@@ -1310,7 +1657,7 @@ def network_records(records: list[dict[str, object]]) -> list[dict[str, object]]
 
 
 def assert_network_isolated(records: list[dict[str, object]]) -> None:
-    """No caller Git config reaches the network; the proxy variable does."""
+    """No caller Git config variable reaches the network; proxy env does."""
 
     assert records
     for record in records:
@@ -1472,6 +1819,182 @@ def test_rust_create_and_unpushed_honour_caller_insteadof(
         == unpushed_tip
     )
     assert recorded_remote_digest(project) == expected_digest
+
+
+def test_rust_create_and_unpushed_carry_parameters_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1609: Rust PARAMETERS insteadOf and proxy keys reach both probes."""
+
+    project, repository, remote = lifecycle.make_project(tmp_path)
+    log = install_rust_ssh_remote(tmp_path, monkeypatch, repository, remote)
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        "parameters",
+        (
+            ("url.https://authority.invalid/.insteadOf", "git@authority.invalid:"),
+            ("http.proxy", _CALLER_HTTP_PROXY),
+            ("https.proxy", _CALLER_HTTPS_PROXY),
+            *_OTHER_CALLER_CONFIG,
+        ),
+    )
+    expected = {
+        "WRKSLOTS_CALLER_HTTP_PROXY": _CALLER_HTTP_PROXY,
+        "WRKSLOTS_CALLER_HTTPS_PROXY": _CALLER_HTTPS_PROXY,
+    }
+
+    before = len(rust_git_records(log))
+    made = rust_create(project)
+
+    assert made.returncode == 0, made.stdout + made.stderr
+    assert "caller insteadOf rewrite applied" in made.stderr
+    assert (
+        "caller proxy applied: http.proxy, https.proxy (values redacted)"
+        in made.stderr
+    )
+    assert all(
+        secret not in made.stdout + made.stderr
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+    network = network_records(rust_git_records(log)[before:])
+    assert [git_operation(record_argv(record)) for record in network] == [
+        "ls-remote",
+        "fetch",
+    ]
+    assert_commands_contact(
+        [record_argv(record) for record in network],
+        _REWRITTEN_HTTPS_URL,
+        _RECORDED_SSH_URL,
+    )
+    assert_network_isolated(network)
+    assert_caller_proxy_children(
+        [record_argv(record) for record in network], network, expected
+    )
+
+    before = len(rust_git_records(log))
+    report = rust_wrkslots("unpushed", "--root", str(project), "--machine", "testhost")
+
+    assert report.returncode == 0, report.stdout + report.stderr
+    assert (
+        "caller proxy applied: http.proxy, https.proxy (values redacted)"
+        in report.stderr
+    )
+    assert all(
+        secret not in report.stdout + report.stderr
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+    network = network_records(rust_git_records(log)[before:])
+    assert [git_operation(record_argv(record)) for record in network] == [
+        "ls-remote",
+        "fetch",
+    ]
+    assert_caller_proxy_children(
+        [record_argv(record) for record in network], network, expected
+    )
+
+    monkeypatch.setenv("WRKSLOTS_TEST_ECHO_CALLER_PROXY", "1")
+    refused = rust_wrkslots(
+        "unpushed", "--root", str(project), "--machine", "testhost"
+    )
+    assert refused.returncode != 0
+    assert "<redacted proxy>" in refused.stderr
+    assert all(
+        secret not in refused.stdout + refused.stderr
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+
+
+def test_rust_exact_https_proxy_scope_and_failure_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1609: Rust exact create and unpushed get proxy; finish gets none."""
+
+    project, repository, remote = lifecycle.make_project(tmp_path)
+    log = install_rust_git_transport(tmp_path, monkeypatch, remote)
+    lifecycle.git(repository, "remote", "set-url", "origin", _REWRITTEN_HTTPS_URL)
+    monkeypatch.setenv("WRKSLOTS_TEST_REFUSE_SSH", "0")
+    install_caller_config(
+        tmp_path,
+        monkeypatch,
+        "global",
+        (
+            ("http.proxy", "http://generic.invalid:1"),
+            ("http.https://authority.invalid/org.proxy", _CALLER_HTTP_PROXY),
+            ("https.proxy", "http://generic.invalid:2"),
+            ("https.https://authority.invalid/org.proxy", _CALLER_HTTPS_PROXY),
+            *_OTHER_CALLER_CONFIG,
+        ),
+    )
+    monkeypatch.setenv("WRKSLOTS_CALLER_HTTP_PROXY", "http://stale.invalid:1")
+    expected = {
+        "WRKSLOTS_CALLER_HTTP_PROXY": _CALLER_HTTP_PROXY,
+        "WRKSLOTS_CALLER_HTTPS_PROXY": _CALLER_HTTPS_PROXY,
+    }
+
+    monkeypatch.setenv("WRKSLOTS_TEST_ECHO_CALLER_PROXY", "1")
+    before = len(rust_git_records(log))
+    refused = rust_create(project)
+    assert refused.returncode != 0
+    assert "<redacted proxy>" in refused.stderr
+    assert all(
+        secret not in refused.stdout + refused.stderr
+        for secret in ("HTTPPROXYSECRET", "HTTPSPROXYSECRET", "OTHERCONFIGSECRET")
+    )
+    network = network_records(rust_git_records(log)[before:])
+    assert [git_operation(record_argv(record)) for record in network] == ["fetch"]
+    assert_caller_proxy_children(
+        [record_argv(record) for record in network], network, expected
+    )
+    monkeypatch.delenv("WRKSLOTS_TEST_ECHO_CALLER_PROXY")
+
+    before = len(rust_git_records(log))
+    made = rust_create(project)
+    assert made.returncode == 0, made.stdout + made.stderr
+    assert "caller proxy applied: http.proxy, https.proxy" in made.stderr
+    network = network_records(rust_git_records(log)[before:])
+    assert [git_operation(record_argv(record)) for record in network] == ["fetch"]
+    assert "origin" in record_argv(network[0])
+    assert_caller_proxy_children(
+        [record_argv(record) for record in network], network, expected
+    )
+
+    before = len(rust_git_records(log))
+    report = rust_wrkslots("unpushed", "--root", str(project), "--machine", "testhost")
+    assert report.returncode == 0, report.stdout + report.stderr
+    assert "caller proxy applied: http.proxy, https.proxy" in report.stderr
+    network = network_records(rust_git_records(log)[before:])
+    assert [git_operation(record_argv(record)) for record in network] == [
+        "ls-remote",
+        "fetch",
+    ]
+    assert_caller_proxy_children(
+        [record_argv(record) for record in network], network, expected
+    )
+
+    before = len(rust_git_records(log))
+    finished = rust_wrkslots(
+        "finish",
+        "slot01",
+        "--agent",
+        "codex-1",
+        "--owner-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        "--validation",
+        "cargo test: passed",
+        "--root",
+        str(project),
+        "--machine",
+        "testhost",
+    )
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    assert "caller proxy" not in finished.stderr
+    network = network_records(rust_git_records(log)[before:])
+    assert_caller_proxy_children(
+        [record_argv(record) for record in network], network, {}
+    )
 
 
 @pytest.mark.parametrize(

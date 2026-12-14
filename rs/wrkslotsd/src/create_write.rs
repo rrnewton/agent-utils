@@ -62,22 +62,23 @@ fn git(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn git_ssh(repo: &Path, args: &[&str], ssh_command: Option<&str>) -> Result<String> {
+fn git_ssh(
+    repo: &Path,
+    args: &[&str],
+    ssh_command: Option<&str>,
+    proxy: Option<&crate::finish_write::CallerProxy>,
+) -> Result<String> {
     // #1940: like `git`, with a declared per-remote SSH command scoped
-    // to this one network command.
+    // to this one network command. #1609: the extracted caller proxy
+    // keys are scoped to it too, by environment.
     let mut command = Command::new("git");
-    command
-        .args([
-            "--no-replace-objects",
-            "-c",
-            "core.useReplaceRefs=false",
-            "-C",
-        ])
-        .arg(repo)
-        .args(args)
-        .env_clear();
+    command.args(["--no-replace-objects", "-c", "core.useReplaceRefs=false"]);
+    if let Some(proxy) = proxy {
+        proxy.apply_args(&mut command);
+    }
+    command.arg("-C").arg(repo).args(args).env_clear();
     for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+        if !key.starts_with("GIT_") && !crate::finish_write::is_caller_proxy_env(&key) {
             command.env(key, value);
         }
     }
@@ -87,6 +88,9 @@ fn git_ssh(repo: &Path, args: &[&str], ssh_command: Option<&str>) -> Result<Stri
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if let Some(proxy) = proxy {
+        proxy.apply_env(&mut command);
+    }
     if let Some(ssh) = ssh_command {
         command.env("GIT_SSH_COMMAND", ssh);
     }
@@ -94,8 +98,12 @@ fn git_ssh(repo: &Path, args: &[&str], ssh_command: Option<&str>) -> Result<Stri
         .output()
         .map_err(|error| format!("cannot run git: {error}"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(format!("git {} failed: {stderr}", args.join(" ")));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = match proxy {
+            Some(proxy) => proxy.redact(&stderr),
+            None => stderr,
+        };
+        return Err(format!("git {} failed: {}", args.join(" "), stderr.trim()));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -1336,7 +1344,8 @@ fn create_slot_inner(
         if offline_reason.is_none() && (slot_type != "validate" || !starts.contains_key(name)) {
             // #1609: only an applied caller rewrite routes create
             // through the shared isolated fetch. An exact or ignored
-            // rewrite keeps this fetch of the recorded remote.
+            // rewrite keeps this fetch of the recorded remote, with
+            // the same extracted caller proxy keys.
             let transport_url =
                 crate::finish_write::caller_rewrite_transport_url(&repository, &url);
             if transport_url != url {
@@ -1349,6 +1358,7 @@ fn create_slot_inner(
                     cfg.ssh_command(remote).as_deref(),
                 )?;
             } else {
+                let proxy = crate::finish_write::caller_proxy_config(&repository, &url);
                 git_ssh(
                     &repository,
                     &[
@@ -1359,6 +1369,7 @@ fn create_slot_inner(
                         &format!("+refs/heads/*:refs/remotes/{remote}/*"),
                     ],
                     cfg.ssh_command(remote).as_deref(),
+                    (!proxy.is_empty()).then_some(&proxy),
                 )?;
             }
         }

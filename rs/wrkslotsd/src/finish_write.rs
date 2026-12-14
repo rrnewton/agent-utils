@@ -447,8 +447,9 @@ fn git_run_paced_ssh(
     args: &[&str],
     dev_null_dir: bool,
     ssh_command: Option<&str>,
+    proxy: Option<&CallerProxy>,
 ) -> Result<GitOutput> {
-    git_run_paced_env(repo, args, dev_null_dir, ssh_command, None, false)
+    git_run_paced_env(repo, args, dev_null_dir, ssh_command, None, false, proxy)
 }
 
 fn git_run_paced_env(
@@ -458,6 +459,7 @@ fn git_run_paced_env(
     ssh_command: Option<&str>,
     object_directory: Option<&Path>,
     no_optional_locks: bool,
+    proxy: Option<&CallerProxy>,
 ) -> Result<GitOutput> {
     let deadline = Instant::now() + Duration::from_secs(CREDENTIAL_PACING_WAIT_SECONDS);
     loop {
@@ -468,6 +470,7 @@ fn git_run_paced_env(
             ssh_command,
             object_directory,
             no_optional_locks,
+            proxy,
         )?;
         if output.code == 0
             || !network_operation(args)
@@ -488,7 +491,7 @@ fn git_run_paced_env(
 }
 
 fn git_run(repo: &Path, args: &[&str], dev_null_dir: bool) -> Result<GitOutput> {
-    git_run_env(repo, args, dev_null_dir, None, None, false)
+    git_run_env(repo, args, dev_null_dir, None, None, false, None)
 }
 
 fn git_run_env(
@@ -498,6 +501,7 @@ fn git_run_env(
     ssh_command: Option<&str>,
     object_directory: Option<&Path>,
     no_optional_locks: bool,
+    proxy: Option<&CallerProxy>,
 ) -> Result<GitOutput> {
     let mut command = Command::new("git");
     if let Some(common) = filesystem_common(repo) {
@@ -505,18 +509,15 @@ fn git_run_env(
             command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &store);
         }
     }
-    command
-        .args([
-            "--no-replace-objects",
-            "-c",
-            "core.useReplaceRefs=false",
-            "-C",
-        ])
-        .arg(repo)
-        .args(args)
-        .env_clear();
+    command.args(["--no-replace-objects", "-c", "core.useReplaceRefs=false"]);
+    if let Some(proxy) = proxy {
+        proxy.apply_args(&mut command);
+    }
+    command.arg("-C").arg(repo).args(args).env_clear();
     for (key, value) in std::env::vars() {
-        if !key.starts_with("GIT_") {
+        // Private proxy variables count only when this command set
+        // them below; a stale caller variable reaches no child.
+        if !key.starts_with("GIT_") && !is_caller_proxy_env(&key) {
             command.env(key, value);
         }
     }
@@ -526,6 +527,9 @@ fn git_run_env(
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    if let Some(proxy) = proxy {
+        proxy.apply_env(&mut command);
+    }
     if no_optional_locks {
         // #2790: the rename guard's calls never refresh an index.
         command.env("GIT_OPTIONAL_LOCKS", "0");
@@ -545,11 +549,15 @@ fn git_run_env(
     let output = command
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     Ok(GitOutput {
         code: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stdout_bytes: output.stdout,
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        stderr: match proxy {
+            Some(proxy) => proxy.redact(&stderr),
+            None => stderr,
+        },
     })
 }
 
@@ -557,11 +565,12 @@ pub(crate) fn git_with_ssh(
     repo: &Path,
     args: &[&str],
     ssh_command: Option<&str>,
+    proxy: Option<&CallerProxy>,
 ) -> Result<String> {
     git_checked(
         repo,
         args,
-        git_run_paced_ssh(repo, args, false, ssh_command)?,
+        git_run_paced_ssh(repo, args, false, ssh_command, proxy)?,
     )
 }
 
@@ -573,7 +582,7 @@ fn git_maybe(repo: &Path, args: &[&str], no_optional_locks: bool) -> Result<Stri
     git_checked(
         repo,
         args,
-        git_run_paced_env(repo, args, false, None, None, no_optional_locks)?,
+        git_run_paced_env(repo, args, false, None, None, no_optional_locks, None)?,
     )
 }
 
@@ -585,7 +594,7 @@ fn git_worktree_records(
     no_optional_locks: bool,
 ) -> Result<Vec<crate::git_storage_state::WorktreeRecord>> {
     let args = ["worktree", "list", "--porcelain", "-z"];
-    let output = git_run_paced_env(repo, &args, false, None, None, no_optional_locks)?;
+    let output = git_run_paced_env(repo, &args, false, None, None, no_optional_locks, None)?;
     if output.code != 0 {
         let detail = output.stderr.trim();
         return Err(format!(
@@ -999,6 +1008,7 @@ fn checkout_branch_maybe(checkout: &Path, no_optional_locks: bool) -> Result<Str
         None,
         None,
         no_optional_locks,
+        None,
     )?;
     if output.code == 1 && output.stdout.is_empty() && output.stderr.is_empty() {
         return Err(format!(
@@ -1021,6 +1031,7 @@ fn checkout_branch_maybe(checkout: &Path, no_optional_locks: bool) -> Result<Str
         None,
         None,
         no_optional_locks,
+        None,
     )?;
     if check.code != 0 || branch.is_empty() {
         return Err(format!("invalid branch {branch:?}"));
@@ -1604,16 +1615,18 @@ fn caller_rewrite_rejection(recorded_url: &str, expanded_url: &str) -> Option<&'
     None
 }
 
-/// Git's own expansion of `recorded_url` under the caller
-/// configuration, or None when Git fails, times out, or prints
-/// anything but one non-empty line. No network is touched.
-fn expand_caller_rewrite(checkout: &Path, recorded_url: &str) -> Option<String> {
+/// One network-free Git read under the caller configuration
+/// (#1609), as its exit code and stdout, or None when Git cannot
+/// run or times out. Global and checkout config,
+/// GIT_CONFIG_PARAMETERS, and GIT_CONFIG_COUNT are seen; other
+/// GIT_* variables are stripped.
+fn caller_git(checkout: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
     use std::io::Read as _;
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(checkout)
-        .args(["ls-remote", "--get-url", "--", recorded_url])
+        .args(args)
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -1649,7 +1662,15 @@ fn expand_caller_rewrite(checkout: &Path, recorded_url: &str) -> Option<String> 
         }
     };
     let bytes = reader.join().ok()?;
-    if !status?.success() {
+    Some((status?.code().unwrap_or(-1), bytes))
+}
+
+/// Git's own expansion of `recorded_url` under the caller
+/// configuration, or None when Git fails, times out, or prints
+/// anything but one non-empty line. No network is touched.
+fn expand_caller_rewrite(checkout: &Path, recorded_url: &str) -> Option<String> {
+    let (code, bytes) = caller_git(checkout, &["ls-remote", "--get-url", "--", recorded_url])?;
+    if code != 0 {
         return None;
     }
     let stdout = String::from_utf8(bytes).ok()?;
@@ -1663,12 +1684,10 @@ fn expand_caller_rewrite(checkout: &Path, recorded_url: &str) -> Option<String> 
 /// The URL create and unpushed may probe for `recorded_url` (#1609).
 ///
 /// Git expands an SSH or SCP authority under the caller configuration
-/// without network, so a global insteadOf rule and one carried in
-/// GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT are both seen. Other
-/// GIT_* variables are stripped. An accepted same-repository HTTPS
-/// URL is passed explicitly to the isolated listing and fetch, whose
-/// child still receives no caller Git config and reads no
-/// checkout-local config. Any other rewrite is named on stderr
+/// without network. An accepted same-repository HTTPS URL is passed
+/// explicitly to the isolated listing and fetch, whose child receives
+/// no caller Git config apart from the extracted proxy keys and reads
+/// no checkout-local config. Any other rewrite is named on stderr
 /// and ignored, leaving the recorded URL in use.
 pub(crate) fn caller_rewrite_transport_url(checkout: &Path, recorded_url: &str) -> String {
     if !is_ssh_remote_url(recorded_url) {
@@ -1704,6 +1723,158 @@ pub(crate) fn caller_rewrite_transport_url(checkout: &Path, recorded_url: &str) 
     expanded_url
 }
 
+/// The only caller Git keys an isolated create or unpushed probe
+/// may receive (#1609). A value may hold credentials, so it never
+/// reaches an argument or output: Git reads it through
+/// `--config-env` from a private environment variable.
+#[derive(Default)]
+pub(crate) struct CallerProxy(Vec<(&'static str, String)>);
+
+impl CallerProxy {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn apply_args(&self, command: &mut Command) {
+        for (key, _value) in &self.0 {
+            command.arg(format!("--config-env={key}={}", caller_proxy_env(key)));
+        }
+    }
+
+    pub(crate) fn apply_env(&self, command: &mut Command) {
+        for (key, value) in &self.0 {
+            command.env(caller_proxy_env(key), value);
+        }
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        redact_caller_proxy(
+            text,
+            &self
+                .0
+                .iter()
+                .map(|(_key, value)| value.as_str())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
+
+fn caller_proxy_env(key: &str) -> &'static str {
+    if key == "https.proxy" {
+        "WRKSLOTS_CALLER_HTTPS_PROXY"
+    } else {
+        "WRKSLOTS_CALLER_HTTP_PROXY"
+    }
+}
+
+pub(crate) fn is_caller_proxy_env(key: &str) -> bool {
+    matches!(
+        key,
+        "WRKSLOTS_CALLER_HTTP_PROXY" | "WRKSLOTS_CALLER_HTTPS_PROXY"
+    )
+}
+
+/// The caller proxy keys for one create or unpushed probe (#1609).
+///
+/// Git itself resolves each key with `--get-urlmatch`, so global
+/// and checkout config, GIT_CONFIG_PARAMETERS or GIT_CONFIG_COUNT,
+/// and generic against per-URL precedence are exactly the caller's.
+/// `http.proxy` is Git's transport key for HTTP and HTTPS;
+/// `https.proxy` is carried verbatim beside it for an HTTPS
+/// transport, as callers commonly set the pair. An empty value is
+/// kept, because it disables a proxy the environment would supply.
+/// No other caller key is read. Applied and ignored keys are named
+/// on stderr, their values never shown; a non-HTTP transport gets
+/// none.
+pub(crate) fn caller_proxy_config(checkout: &Path, transport_url: &str) -> CallerProxy {
+    let keys: &[&'static str] = match transport_url.split_once("://") {
+        Some((scheme, _rest)) if scheme.eq_ignore_ascii_case("http") => &["http.proxy"],
+        Some((scheme, _rest)) if scheme.eq_ignore_ascii_case("https") => {
+            &["http.proxy", "https.proxy"]
+        }
+        _ => return CallerProxy::default(),
+    };
+    let mut proxy = Vec::new();
+    for key in keys {
+        let completed = caller_git(
+            checkout,
+            &["config", "--null", "--get-urlmatch", key, transport_url],
+        );
+        let value = match completed {
+            Some((1, bytes)) if bytes.is_empty() => continue,
+            Some((0, bytes))
+                if bytes.last() == Some(&0) && !bytes[..bytes.len() - 1].contains(&0) =>
+            {
+                String::from_utf8(bytes[..bytes.len() - 1].to_vec()).ok()
+            }
+            _ => None,
+        };
+        let Some(value) = value else {
+            eprintln!(
+                "wrkslots: caller proxy ignored: Git could not read {key} \
+                 under the caller configuration (value redacted) (#1609)"
+            );
+            break;
+        };
+        if value
+            .chars()
+            .any(|character| control_character(character) || character.is_whitespace())
+        {
+            eprintln!(
+                "wrkslots: caller proxy ignored: {key} holds a space or \
+                 control character (value redacted) (#1609)"
+            );
+            continue;
+        }
+        proxy.push((*key, value));
+    }
+    if !proxy.is_empty() {
+        eprintln!(
+            "wrkslots: caller proxy applied: {} (values redacted) (#1609)",
+            proxy
+                .iter()
+                .map(|(key, _value)| *key)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    CallerProxy(proxy)
+}
+
+/// `text` with each proxy value and its credentials redacted
+/// (#1609). Git echoes an invalid proxy in some failures, so a
+/// child's diagnostic is scrubbed for the exact value, its
+/// userinfo, and its password before it can reach output.
+fn redact_caller_proxy(text: &str, values: &[&str]) -> String {
+    let mut text = text.to_string();
+    let mut values: Vec<&str> = values
+        .iter()
+        .copied()
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort_unstable();
+    values.dedup();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    for value in values {
+        text = text.replace(value, "<redacted proxy>");
+        let rest = value
+            .split_once("://")
+            .map_or(value, |(_scheme, rest)| rest);
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        if let Some((userinfo, _host)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty() {
+                text = text.replace(userinfo, "<redacted>");
+                if let Some((_user, password)) = userinfo.split_once(':') {
+                    if !password.is_empty() {
+                        text = text.replace(password, "<redacted>");
+                    }
+                }
+            }
+        }
+    }
+    text
+}
+
 /// How one fetch may name its transport (#1609). Only create and
 /// unpushed opt in; every other caller keeps the exact recorded URL.
 enum CallerRewrite<'a> {
@@ -1721,7 +1892,7 @@ fn assert_recorded_remote_authority(checkout: &Path, remote: &str, url: &str) ->
     Ok(())
 }
 
-/// Fetch `remote` at its exact recorded URL into tracking refs.
+/// Fetch `remote` at its exact recorded URL, with no caller proxy.
 pub(crate) fn fetch_remote(
     checkout: &Path,
     remote: &str,
@@ -1739,9 +1910,10 @@ pub(crate) fn fetch_remote(
     )
 }
 
-/// Fetch `remote`, honouring one accepted caller rewrite (#1609).
-/// Unpushed is the caller; create resolves first, because only an
-/// applied rewrite routes its fetch through here.
+/// Fetch `remote`, honouring one accepted caller rewrite and the
+/// caller proxy keys (#1609). Unpushed is the caller; create resolves
+/// first, because only an applied rewrite routes its fetch through
+/// here.
 pub(crate) fn fetch_remote_honouring_caller_rewrite(
     checkout: &Path,
     remote: &str,
@@ -1760,8 +1932,9 @@ pub(crate) fn fetch_remote_honouring_caller_rewrite(
 }
 
 /// Fetch `remote` through a rewrite already applied by
-/// [`caller_rewrite_transport_url`] (#1609). The URL is validated
-/// again here, so no caller can name another transport.
+/// [`caller_rewrite_transport_url`], with the caller proxy keys
+/// (#1609). The URL is validated again here, so no caller can name
+/// another transport.
 pub(crate) fn fetch_remote_with_caller_rewrite(
     checkout: &Path,
     remote: &str,
@@ -1900,9 +2073,10 @@ fn seed_have_refs(
 /// the accepted HTTPS URL a second time, and no `-c` wildcard
 /// disables `url.*.insteadOf`. The scratch repository has no such
 /// config and no template, and the child receives no caller Git
-/// config. Its object directory is the checkout's, as in the Python
-/// edition, so the caller can adopt the verified heads without a
-/// second transport. Its fetched refs are only the scratch
+/// config apart from the extracted proxy keys. Its object directory
+/// is the checkout's, as in the Python edition, so the caller can
+/// adopt the verified heads without a second transport. Its fetched
+/// refs are only the scratch
 /// namespace, and it is removed whether the fetch succeeds or not.
 /// Credential pacing and the per-remote SSH command keep the shared
 /// runner.
@@ -1926,6 +2100,7 @@ fn fetch_rewritten_scratch_inventory(
     transport_url: &str,
     advertised: &BTreeMap<String, String>,
     ssh_command: Option<&str>,
+    proxy: Option<&CallerProxy>,
 ) -> Result<BTreeMap<String, String>> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1983,7 +2158,15 @@ fn fetch_rewritten_scratch_inventory(
         git_checked(
             &repo,
             &args,
-            git_run_paced_env(&repo, &args, false, ssh_command, Some(&objects), false)?,
+            git_run_paced_env(
+                &repo,
+                &args,
+                false,
+                ssh_command,
+                Some(&objects),
+                false,
+                proxy,
+            )?,
         )?;
         let fetched_shallow = repo.join("shallow");
         if fetched_shallow.exists() || fetched_shallow.is_symlink() {
@@ -2026,6 +2209,7 @@ fn fetch_remote_rewrite(
     // of the recorded authority; the authority itself never changes.
     // It is rechecked before the rewrite is resolved or used, and
     // again after the fetch, before any fetched ref is adopted.
+    let honour = !matches!(rewrite, CallerRewrite::Exact);
     let transport_url = match rewrite {
         CallerRewrite::Exact => url.to_string(),
         CallerRewrite::Honour => {
@@ -2051,11 +2235,20 @@ fn fetch_remote_rewrite(
             );
         }
     }
+    // #1609: only the extracted proxy values join an opted-in
+    // listing and fetch, by environment.
+    let caller_proxy = if honour {
+        caller_proxy_config(checkout, &transport_url)
+    } else {
+        CallerProxy::default()
+    };
+    let proxy = (!caller_proxy.is_empty()).then_some(&caller_proxy);
     let listed = git_run_paced_ssh(
         checkout,
         &["ls-remote", "--refs", "--heads", "--", &transport_url],
         true,
         ssh_command,
+        proxy,
     )?;
     if listed.code != 0 {
         return Err(format!(
@@ -2104,13 +2297,12 @@ fn fetch_remote_rewrite(
             let repo = scratch.join("repo.git");
             if !advertised.is_empty() {
                 let mut command = Command::new("git");
+                command.args(["--no-replace-objects", "-c", "core.useReplaceRefs=false"]);
+                if let Some(proxy) = proxy {
+                    proxy.apply_args(&mut command);
+                }
                 command
-                    .args([
-                        "--no-replace-objects",
-                        "-c",
-                        "core.useReplaceRefs=false",
-                        "-C",
-                    ])
+                    .arg("-C")
                     .arg(&repo)
                     .args([
                         "fetch",
@@ -2123,10 +2315,10 @@ fn fetch_remote_rewrite(
                         "+refs/heads/*:refs/wrkslotsd-foreign-fetch/*",
                     ])
                     .env_clear();
-                // #1609: proxy and other non-Git variables reach this
-                // fetch too; caller Git config does not.
+                // #1609: non-Git variables reach this fetch too;
+                // caller Git config apart from the proxy keys does not.
                 for (key, value) in std::env::vars() {
-                    if !key.starts_with("GIT_") {
+                    if !key.starts_with("GIT_") && !is_caller_proxy_env(&key) {
                         command.env(key, value);
                     }
                 }
@@ -2140,6 +2332,9 @@ fn fetch_remote_rewrite(
                         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
                         common_directory(checkout)?.join("objects"),
                     );
+                if let Some(proxy) = proxy {
+                    proxy.apply_env(&mut command);
+                }
                 if let Some(ssh) = ssh_command {
                     command.env("GIT_SSH_COMMAND", ssh);
                 }
@@ -2147,10 +2342,15 @@ fn fetch_remote_rewrite(
                     .output()
                     .map_err(|error| format!("cannot execute Git: {error}"))?;
                 if !output.status.success() {
+                    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                    let stderr = match proxy {
+                        Some(proxy) => proxy.redact(&stderr),
+                        None => stderr,
+                    };
                     return Err(format!(
                         "Git refused in {}: git fetch: {}",
                         repo.display(),
-                        String::from_utf8_lossy(&output.stderr).trim()
+                        stderr.trim()
                     ));
                 }
                 let transferred = ref_inventory(&repo, "refs/wrkslotsd-foreign-fetch/")?;
@@ -2211,6 +2411,7 @@ fn fetch_remote_rewrite(
                     &transport_url,
                     &advertised,
                     ssh_command,
+                    proxy,
                 )?
             } else {
                 git_with_ssh(
@@ -2226,6 +2427,7 @@ fn fetch_remote_rewrite(
                         &format!("+refs/heads/*:{FINISH_FETCH_SCRATCH}*"),
                     ],
                     ssh_command,
+                    proxy,
                 )?;
                 scratch_inventory(checkout)?
             };
@@ -4550,6 +4752,21 @@ mod tests {
     }
 
     #[test]
+    fn caller_proxy_diagnostic_is_redacted_1609() {
+        let proxy = "http://proxy-user:PROXYSECRET@proxy.invalid:8080";
+        assert_eq!(
+            redact_caller_proxy(
+                &format!("failed {proxy} proxy-user:PROXYSECRET PROXYSECRET"),
+                &[proxy, ""],
+            ),
+            "failed <redacted proxy> <redacted> <redacted>"
+        );
+        assert!(is_caller_proxy_env("WRKSLOTS_CALLER_HTTP_PROXY"));
+        assert!(is_caller_proxy_env("WRKSLOTS_CALLER_HTTPS_PROXY"));
+        assert!(!is_caller_proxy_env("https_proxy"));
+    }
+
+    #[test]
     fn applied_rewrite_fetch_refuses_another_transport_1609() {
         // The applied-rewrite entry validates again, before any
         // listing: neither another repository nor a respelling of a
@@ -5044,6 +5261,7 @@ mod tests {
                 "ssh://authority.invalid/org/repository.git",
                 &advertised,
                 Some(ssh),
+                None,
             )
         };
 
