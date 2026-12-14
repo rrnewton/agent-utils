@@ -5185,14 +5185,16 @@ fn coordinator_health_status(row: &Value, live: bool) -> String {
         Some("turning-over" | "taken-over")
     ) {
         row["agent_status"].as_str().unwrap_or_default().to_owned()
-    } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
-        "gone".to_owned()
     } else if row["adapter"].as_str() == Some("agentcloud") {
+        // A cloud probe error proves nothing about the node: a running
+        // record stays unproven, never gone. Only its lifecycle decides.
         if matches!(row["lifecycle"].as_str(), Some("running" | "starting")) {
             row["agent_status"].as_str().unwrap_or("unknown").to_owned()
         } else {
             "gone".to_owned()
         }
+    } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
+        "gone".to_owned()
     } else if !live {
         "gone".to_owned()
     } else {
@@ -14170,6 +14172,22 @@ mod tests {
                 false
             ),
             "unknown"
+        );
+        assert_eq!(
+            coordinator_health_status(
+                &json!({"adapter": "agentcloud", "lifecycle": "running",
+                        "agent_status": "unknown", "probe_error": "list failed"}),
+                false
+            ),
+            "unknown",
+            "a cloud probe error is unproven, not gone"
+        );
+        assert_eq!(
+            coordinator_health_status(
+                &json!({"agent_status": "unknown", "probe_error": "pane gone"}),
+                true
+            ),
+            "gone"
         );
     }
 
