@@ -129,3 +129,36 @@ is notify-only and every step up is explicit:
 3. The 60-minute deterministic sweep and health-monitor wake.
 4. Rescue drill on a disposable agent, dry-run first.
 5. Unattended mode, only on the owner's word after the drill evidence.
+
+## Disposable drill runbook
+
+The drill proves detection and the brief without touching a real lane. It
+runs in a scratch registry with three disposable agents: a coordinator whose
+screen and transcript are scripted context-dead, a liaison, and a monitor.
+No real pane, queue or designation is involved.
+
+1. Seed the registry: coordinator with a completed turn, a delivered prompt
+   after it, a context-length turn error and the scrubbed screen fixture;
+   one healthy lane; liaison and monitor idle. Record every file hash.
+2. Run one watch pass with the health monitor named. Expect exactly one
+   fallback notice and one monitor wake, the sweep row naming every proof
+   item, recheck missing, and no stop, start, designation or approval.
+3. Run a second pass inside the hour: no sweep, no second wake. Advance the
+   clock past the hour but inside six: sweep again, still no second wake
+   for the same fingerprint.
+4. Negative drills, each expecting silence or notice only: a working
+   coordinator with an old queue, a quoted model-failed row in tool output,
+   a normal reply about failures, an unproven transcript, and a completed
+   turn at recheck.
+5. The monitor writes the rescue brief from the scripted transcript: last
+   completed turn, missed prompts verbatim, exact commands a human would
+   run, and what was not recovered. A person grades the brief against the
+   seed; a wrong prompt, a missing proof item or an invented state fails
+   the drill.
+6. Teardown compares hashes: only watch state, queues for the two notices
+   and the brief may differ. Any record, designation or pane change fails.
+
+Passing the drill earns a healthy-fleet notify week, not unattended mode.
+The week counts false wakes; the owner sees both before any restart path is
+configured, and a second failure of the same harness in the drill brief
+names a different harness.
