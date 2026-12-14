@@ -1334,6 +1334,10 @@ struct WatchState {
     health_sweep_at: Option<f64>,
     #[serde(default)]
     health_wakes: BTreeMap<String, f64>,
+    /// When a health-sweep coordinator notice last succeeded, by agent
+    /// (#3100): a wake retry must never re-send the notice beside it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    health_notices: BTreeMap<String, f64>,
 }
 
 /// One agent's recovery-ladder episode: when blockage was first seen,
@@ -5206,7 +5210,9 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
     let delivered_after = match (prompt_at, last_end) {
         (Some(prompt), Some(done)) => prompt > done,
         _ => false,
-    } && !transcript.is_some_and(|t| t.turn_open)
+    } && matches!(row.status.as_str(), "idle" | "done")
+        // `turn_open` is expected here: a prompt opens the turn only an
+        // end closes, so idle/done plus grace is the production signal.
         && row.screen.as_deref().is_none_or(|screen| {
             // An approval/question prompt explains the missing turn; a typed
             // failure on screen does not erase the delivered proof.
@@ -5215,8 +5221,11 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
                 Some((EpisodeKind::ApprovalPrompt, _))
             )
         });
-    let grace =
-        delivered_after && prompt_at.is_some_and(|prompt| now - prompt >= HEALTH_GRACE_SECONDS);
+    let grace = delivered_after
+        && prompt_at.is_some_and(|prompt| now - prompt >= HEALTH_GRACE_SECONDS)
+        && transcript
+            .and_then(|t| t.last_progress_at)
+            .is_none_or(|at| now - at >= HEALTH_GRACE_SECONDS);
     let working = row.status == "working";
     let verdict = if row.status == "gone" {
         "unreachable"
@@ -5224,7 +5233,7 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
         "working"
     } else if matches!(
         row.status.as_str(),
-        "paused" | "move-pending" | "turning-over"
+        "paused" | "move-pending" | "turning-over" | "taken-over"
     ) {
         "idle-expected"
     } else if rescue_cause.is_some() || turn_error.is_some() {
@@ -5295,6 +5304,9 @@ fn health_sweep(
     // here; lanes and screen deaths already have their episodes.
     let mut notice = Value::Null;
     if !options.check_only {
+        state
+            .health_notices
+            .retain(|_, at| now - *at < HEALTH_SWEEP_SECONDS);
         if let Some(row) = rows.first().filter(|row| {
             row["coordinator"] == true
                 && !matches!(
@@ -5307,25 +5319,33 @@ fn health_sweep(
                 )
         }) {
             let name = row["agent"].as_str().unwrap_or_default().to_owned();
-            let text = format!(
-                "[agentctl watch-agents] health sweep: {name} is {} (proof {}); \
+            if !state.health_notices.contains_key(&name) {
+                let text = format!(
+                    "[agentctl watch-agents] health sweep: {name} is {} (proof {}); \
                  dry-run only, nothing was restarted.",
-                row["verdict"].as_str().unwrap_or_default(),
-                row["proof"]
-            );
-            let message_id = format!("agent-watch-health-sweep-{name}-{}", now as u64);
-            let jammed = BTreeSet::from([name.clone()]);
-            notice = tell_about_expiring(
-                notifier,
-                &name,
-                &jammed,
-                &text,
-                &message_id,
-                options,
-                Some(Duration::from_secs(3600)),
-                Some(&format!("health-sweep:{name}")),
-            )
-            .unwrap_or_else(|error| json!({"error": error.to_string()}));
+                    row["verdict"].as_str().unwrap_or_default(),
+                    row["proof"]
+                );
+                let message_id = format!("agent-watch-health-sweep-{name}-{}", now as u64);
+                let jammed = BTreeSet::from([name.clone()]);
+                let notice_result = tell_about_expiring(
+                    notifier,
+                    &name,
+                    &jammed,
+                    &text,
+                    &message_id,
+                    options,
+                    Some(Duration::from_secs(3600)),
+                    Some(&format!("health-sweep:{name}")),
+                );
+                notice = match notice_result {
+                    Ok(row) => {
+                        state.health_notices.insert(name.clone(), now);
+                        row
+                    }
+                    Err(error) => json!({"error": error.to_string()}),
+                };
+            }
         }
     }
     // Monitor wake (#3100 slice 3): off unless named; one wake per finding
@@ -5382,8 +5402,16 @@ fn health_sweep(
             }
         }
     }
-    if !options.check_only && notice.get("error").is_none() && wake.get("error").is_none() {
-        state.health_sweep_at = Some(now);
+    if !options.check_only {
+        // A failed channel retries in five minutes, not next pass and not
+        // in an hour; successful channels are stamped above and suppressed.
+        state.health_sweep_at = Some(
+            if notice.get("error").is_some() || wake.get("error").is_some() {
+                now - HEALTH_SWEEP_SECONDS + 300.0
+            } else {
+                now
+            },
+        );
     }
     json!({
         "due": true,
@@ -9242,8 +9270,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
                         "paused".to_owned()
                     } else if row["move_pending"] == true {
                         "move-pending".to_owned()
-                    } else if row["agent_status"] == "turning-over" {
-                        "turning-over".to_owned()
+                    } else if matches!(
+                        row["agent_status"].as_str(),
+                        Some("turning-over" | "taken-over")
+                    ) && row["takeover_needs_handback"] != true
+                    {
+                        row["agent_status"].as_str().unwrap_or_default().to_owned()
                     } else if !live && row["adapter"].as_str() != Some("agentcloud") {
                         "gone".to_owned()
                     } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
@@ -10166,6 +10198,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             .with_project_workspace_resolved()
             .with_cloud_list_timeout(cloud_timeout);
         let mut rows = manager.watch_rows()?;
+        self.coordinator_observation_latest = None;
         // Only a running or starting record that is not paused is checked live; for every
         // other record its row is already all the watcher reads.
         let live: Vec<usize> = (0..rows.len())
@@ -10326,6 +10359,55 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 &observation.name,
             )
             .filter(|recipient| *recipient != self.coordinator);
+        }
+        // A coordinator the live checks never reached still gets a sweep
+        // row (#3100): stopped, paused, cloud, or absent from the roster.
+        // One the budget cut short stays unproven by absence of a row.
+        if self.coordinator_observation_latest.is_none()
+            && !unchecked
+                .iter()
+                .any(|&index| rows[index]["name"].as_str() == Some(self.coordinator.as_str()))
+        {
+            let row = rows
+                .iter()
+                .find(|row| row["name"].as_str() == Some(self.coordinator.as_str()));
+            let status = match row {
+                None => "gone".to_owned(),
+                Some(row) if row["paused"] == true => "paused".to_owned(),
+                Some(row) if row["move_pending"] == true => "move-pending".to_owned(),
+                Some(row)
+                    if matches!(
+                        row["agent_status"].as_str(),
+                        Some("turning-over" | "taken-over")
+                    ) && row["takeover_needs_handback"] != true =>
+                {
+                    row["agent_status"].as_str().unwrap_or_default().to_owned()
+                }
+                Some(row) if row["adapter"].as_str() == Some("agentcloud") => {
+                    row["agent_status"].as_str().unwrap_or("unknown").to_owned()
+                }
+                Some(_) => "gone".to_owned(),
+            };
+            self.coordinator_observation_latest = Some(Observation {
+                name: self.coordinator.clone(),
+                status,
+                screen: None,
+                has_delivered: false,
+                has_pending: false,
+                detail: row.map_or_else(
+                    || "coordinator absent from the roster".to_owned(),
+                    |row| row["probe_error"].as_str().unwrap_or_default().to_owned(),
+                ),
+                recipient: None,
+                backlog: crate::turn_state::Backlog::default(),
+                work: None,
+                progress: None,
+                harness: row.and_then(|row| row["harness"].as_str().map(str::to_owned)),
+                transcript: None,
+                headless: None,
+                standing: false,
+                pinned: false,
+            });
         }
         // An agent the pass had no time for is named, so the report says the pass was partial.
         for index in unchecked {
@@ -14002,14 +14084,11 @@ mod tests {
             "idle",
             Some(include_str!("../testdata/stuck/muse-context-length.txt")),
         );
-        dead.transcript = Some(Activity {
-            prompt_at: Some(1000.0),
-            turn_ends: vec![TurnEnd {
-                at: 900.0,
-                outcome: "completed".to_owned(),
-            }],
-            ..Activity::default()
-        });
+        let mut activity = Activity::default();
+        activity.turn_ended(900.0, "completed");
+        activity.prompt(1000.0);
+        assert!(activity.turn_open, "a prompt opens the turn in production");
+        dead.transcript = Some(activity);
         let row = health_row(&dead, true, 3000.0);
         assert_eq!(row["verdict"], "failure-typed");
         assert_eq!(row["proof"]["typed_error"], true);
@@ -14058,6 +14137,14 @@ mod tests {
         // Nothing read is unproven, never clean.
         let blank = observation("lane", "idle", None);
         assert_eq!(health_row(&blank, false, 3000.0)["verdict"], "unproven");
+        assert_eq!(
+            health_row(
+                &observation("coordinator", "taken-over", None),
+                true,
+                3000.0
+            )["verdict"],
+            "idle-expected"
+        );
     }
 
     /// A probe whose coordinator observation carries a transcript death the
@@ -14114,6 +14201,47 @@ mod tests {
         assert_eq!(notifier.sent.len(), 2, "one sweep an hour");
         let third = watch_agents_once(&mut probe, &mut notifier, &mut state, 6600.0, &options);
         assert_eq!(third["health_sweep"]["due"], true);
+        assert_eq!(
+            notifier
+                .sent
+                .iter()
+                .filter(|(to, _, _)| to == "monitor")
+                .count(),
+            1,
+            "one wake per fingerprint per six hours"
+        );
+        // Check-only moves no sweep state.
+        let mut state = WatchState::default();
+        let mut check = options.clone();
+        check.check_only = true;
+        let mut notifier = RecordingNotifier::default();
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &check);
+        assert!(state.health_sweep_at.is_none() && notifier.sent.is_empty());
+        // A failing wake retries in five minutes without re-sending the
+        // notice that succeeded beside it.
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        notifier.fail_containing = vec!["health monitor".to_owned()];
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+        let notices = notifier
+            .sent
+            .iter()
+            .filter(|(to, _, _)| to == "liaison")
+            .count();
+        assert_eq!(notices, 1, "{:?}", notifier.sent);
+        let early = watch_agents_once(&mut probe, &mut notifier, &mut state, 3100.0, &options);
+        assert_eq!(early["health_sweep"]["due"], false, "bounded retry");
+        let retry = watch_agents_once(&mut probe, &mut notifier, &mut state, 3300.0, &options);
+        assert_eq!(retry["health_sweep"]["due"], true);
+        assert_eq!(
+            notifier
+                .sent
+                .iter()
+                .filter(|(to, _, _)| to == "liaison")
+                .count(),
+            1,
+            "successful notice not re-sent on wake retry"
+        );
     }
 
     struct HealthSweepProbe {
