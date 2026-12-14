@@ -73,7 +73,22 @@ export function mountQuickReplyListeners(deps: QuickReplyListenersDependencies):
   // `#726 vt-selection-chip`, and its twin in the paused read's strip (`#819`).
   for (const id of ["selection-chip", "read-steer-quote"]) {
     listen<Event>(left(id), "mousedown", keepSelection);
-    listen<Event>(left(id), "click", () => deps.pressSelectionChip());
+    // `#3213 vt-android-quote-reply`: Android Chrome collapses the selection
+    // on the tap and may send no click at all, so a finger acts on its way
+    // down, with the held snapshot; the click behind it is claimed. Mouse
+    // and keys keep the click.
+    let touched = false;
+    listen<PointerEvent>(left(id), "pointerdown", (event) => {
+      if (!event || (event.pointerType !== "touch" && event.pointerType !== "pen")) return;
+      touched = true;
+      event.preventDefault();
+      event.stopPropagation();
+      deps.pressSelectionChip();
+    });
+    listen<Event>(left(id), "click", (event) => {
+      if (touched) { touched = false; event.preventDefault(); event.stopPropagation(); return; }
+      deps.pressSelectionChip();
+    });
   }
   // `#1717 vibe-talk-quote-reply-dismiss-x`. The X beside the chip: no focus taken on the way down,
   // and the press stopped there, so it never reaches the card under it (which a tap would fold)

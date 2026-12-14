@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.4 — 2026-12-14
+
+The Quoted reply chip acts on a finger's way down, so Android Chrome collapsing the selection and sending no click cannot eat the tap (#3213).
+
 ## 0.5.3 — 2026-12-13
 
 The screenshot harness proves its browser by launching and closing it headless, so a headless-shell-only Playwright install runs instead of being refused for the missing full Chromium.

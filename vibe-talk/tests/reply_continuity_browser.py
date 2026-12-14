@@ -1121,6 +1121,8 @@ def quick_reply_walk(walk: Walk) -> None:
         walk.check(abs(moved) <= QUICK_STILL_PX, f"quick: {step} moved the message being read by {moved:.1f}px on the screen")
         walk.check(num(now["scrollTop"]) == top, f"quick: {step} moved the list: {top} -> {now['scrollTop']}")
     for turn, (begin, end) in enumerate(((31, 70), (160, 200), (300, 336))):
+        if walk.touch:
+            page.evaluate("() => document.getElementById('scroll-area').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, pointerType: 'touch', pointerId: 8}))")
         line: object = page.evaluate(SELECTION_JS, [row_id, begin, end, True])
         assert isinstance(line, dict)
         walk.wait_for("() => !document.getElementById('selection-chip').hidden", f"quick {turn}: no chip under the words")
@@ -1135,7 +1137,17 @@ def quick_reply_walk(walk: Walk) -> None:
                    f"quick {turn}: the chip is out of the window: {chip}")
         if turn == 0:
             walk.shot("quick-chip")
-        walk.press("#selection-chip")
+        if walk.touch and turn == 0:
+            # #3213 Android Chrome: the tap collapses the selection and no
+            # click follows. The chip must act on the touch itself.
+            page.evaluate("""() => {
+              document.addEventListener('pointerdown', () => getSelection().removeAllRanges(),
+                {capture: true, once: true});
+              document.getElementById('selection-chip').dispatchEvent(new PointerEvent('pointerdown',
+                {bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 9}));
+            }""")
+        else:
+            walk.press("#selection-chip")
         walk.wait_for("() => !document.getElementById('quick-reply').hidden", f"quick {turn}: the chip opened no box")
         walk.wait_for("() => document.activeElement === document.getElementById('quick-reply-text')",
                       f"quick {turn}: the box did not take the focus")
