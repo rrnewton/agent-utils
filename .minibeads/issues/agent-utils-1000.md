@@ -1,10 +1,11 @@
 ---
 title: 'merge-queue-regenerated-paths-not-overlap: a stale green that shares only generated files with what landed should stack'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-11-07T02:13:01.000000000+00:00
-updated_at: 2026-11-07T02:13:01.000000000+00:00
+updated_at: 2026-12-14T22:00:00+00:00
+closed_at: 2026-12-14T22:00:00+00:00
 ---
 
 # Description
@@ -40,3 +41,7 @@ false when regeneration is not configured).
   landed stacks (fails on the old code), and one sharing a hand-written file
   (clean merge) still rebuilds.
 - USER_GUIDE's stale-green paragraph states the rule.
+
+## Close note
+
+Implemented: stale_green_stack filters regenerate.covers both overlap/conflicts, cli_stale_green generated test, guide rule.
