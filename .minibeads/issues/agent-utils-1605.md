@@ -1,6 +1,6 @@
 ---
 title: 'wrkslots-census-collapse: collapse torn-down PID-namespace init lines in every census, not only status'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 external_ref: gh-302
@@ -30,3 +30,5 @@ Print the landed summary line, `wrkslots: N tearing-down PID namespaces ignored`
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #302 wrkslots-census-collapse (https://github.com/rrnewton/agent-utils/issues/302) during Request 098 triage. Related: #908 wrkslots-status-quiet-pidns (status only, closed) and open #792 wrkslots-recover-census-refusals (stderr bound and recovery completion).
+
+[spacecraft-preview] Closed 2026-12-14: Python command-scope collapse landed and re-verified on 742fc3ced (5 torn_down tests pass: collapse across censuses with 1-byte helper limits, cache/generation, verbose/env once each, flush before REFUSED). Rust classifier remains a separate decision per Design, not this issue.
