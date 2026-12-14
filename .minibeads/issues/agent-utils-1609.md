@@ -1,6 +1,6 @@
 ---
 title: 'isolated-probe-insteadof: the isolated remote probe honours the caller insteadOf and proxy environment'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 external_ref: gh-304
@@ -25,3 +25,5 @@ Either honour the caller's insteadOf/proxy environment in the isolated probe (ca
 # Notes
 
 [watermelon-full-preview] Filed from GitHub #304 isolated-probe-insteadof (https://github.com/rrnewton/agent-utils/issues/304) during Request 098 triage. Part (a) of that report is fixed on main by f16969d21f894ff86e642b4342d3bd1b31550758 (#868); this issue is the remaining probe-environment half.
+
+[spacecraft-preview] Closed 2026-12-14: ec3fa4a21 honours same-repository caller insteadOf for create/unpushed both editions, recorded URL/digest unchanged, applied/ignored named; 21 caller rewrite tests pass on 28d7a5e5c stack. Wider lifecycle probes were not acceptance.
