@@ -6,8 +6,12 @@ the first deletion, so Git can empty what it unregisters.  A removal
 that still dies inside ``git worktree remove`` -- ``.git`` and the
 registration gone, files left, the journal already naming the checkout
 in ``removing`` -- is finished by recovery by archiving that residue,
-never by deleting it unseen.  Global journal rules and Rust finish
-recovery are not part of this slice.
+never by deleting it unseen.  Beside that fence another slot's hold
+proceeds, but a removal that would write a journal of its own refuses
+naming the fenced slot instead of taking its journal; letting such a
+removal proceed needs a scoped ordinary finish and recovery that can
+coexist with another finish, and Rust finish recovery stays with
+Python.  Both remain #1598's named remainder.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from wrkslots import cli
 from wrkslots.tests.test_lifecycle import (
     _kill_grouped_batch_after_prepare,
     active_slots,
+    allow_test_host_for_absent_validate_recovery,
     checkout,
     command,
     create,
@@ -35,6 +40,7 @@ from wrkslots.tests.test_lifecycle import (
     git,
     make_project,
     mark_owner_dead,
+    prepare_absent_validate_row,
     prepare_dead_validate_slots,
     remove,
     set_liveness,
@@ -148,6 +154,37 @@ def _residue_directory(config: cli.Config, slot: str, fenced_name: str) -> Path:
         / "fenced-residue"
         / fenced_name
     )
+
+
+def _fence_readonly_slot01(
+    project: Path,
+) -> tuple[Path, dict[str, object], Path]:
+    """Fence slot01's read-only tree in a subprocess that then exits.
+
+    The journal actor is therefore provably dead, exactly as a removal
+    that refused or was killed after its path fence leaves it.
+    """
+
+    tree = checkout(project)
+    _cache(tree)
+    _make_read_only(tree)
+    interrupted = command(
+        project,
+        "remove",
+        "slot01",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-path-fence"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    journal, raw, fenced = _fenced_journal(project)
+    assert raw["kind"] == "finish"
+    assert raw["slot"] == "slot01"
+    assert cli._journal_blocker(raw, journal)[0] == "dead"
+    assert (fenced / "product" / "a" / "b" / "f").is_file()
+    return journal, raw, fenced
 
 
 def test_agent_remove_empties_a_read_only_tree(tmp_path: Path) -> None:
@@ -639,3 +676,123 @@ def test_residue_entries_keep_lost_found_off_an_image_root(
     monkeypatch.setattr(cli, "_is_owned_image_root", lambda _path: True)
     assert cli._fenced_checkout_residue_entries(root, root) == ["seed.txt"]
     assert cli._fenced_checkout_residue_entries(root / "product", root) == ["product"]
+
+
+def test_other_slot_holds_beside_fence_but_its_removal_never_takes_the_journal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # #1700 steps a slot-local mutation past a dead actor's finish, and
+    # a hold writes no journal, so it proceeds.  An ordinary removal
+    # writes this machine's one ACTIVE journal -- the file the fenced
+    # slot's finish already occupies -- so stepping past it there
+    # overwrote that finish and then cleared it, orphaning the fenced
+    # tree with no journal to recover it by.  A new finish refuses by
+    # name instead, until recover finishes the first slot.
+    try:
+        project, _repository, sentinel = _project(tmp_path)
+        assert create(project).returncode == 0
+        made = create(
+            project, slot="slot02", agent="codex-2", branch="codex/task2"
+        )
+        assert made.returncode == 0, made.stderr
+        assert finish(project).returncode == 0
+        handed_off = finish(project, slot="slot02", agent="codex-2")
+        assert handed_off.returncode == 0, handed_off.stderr
+        mark_owner_dead(project, slot="slot01")
+        mark_owner_dead(project, slot="slot02")
+        set_liveness(project, "dead")
+        journal, _raw, fenced = _fence_readonly_slot01(project)
+        journal_before = journal.read_bytes()
+        other = checkout(project, slot="slot02")
+
+        for verb, extra in (("hold", ["--reason", "keep"]), ("unhold", [])):
+            assert (
+                cli.main(
+                    ["--project-root", str(project), verb, "slot02", *extra]
+                )
+                == 0
+            ), capsys.readouterr().err
+            capsys.readouterr()
+        refused = remove(project, slot="slot02")
+
+        assert refused.returncode == 3, refused.stdout + refused.stderr
+        assert "interrupted mutation for slot 'slot01'" in refused.stderr
+        assert (
+            "run 'wrkslots recover --coordinator-pid PID --slot slot01' first"
+            in refused.stderr
+        )
+        assert journal.read_bytes() == journal_before
+        assert (fenced / "product" / "a" / "b" / "f").is_file()
+        assert (other / "a" / "b" / "f").is_file()
+        config = _config(project)
+        assert [row.slot for row in cli._load_active(config).slots] == [
+            "slot01",
+            "slot02",
+        ]
+
+        assert _recover(project) == 0, capsys.readouterr().err
+        removed = remove(project, slot="slot02")
+        assert removed.returncode == 0, removed.stderr
+        assert not fenced.exists()
+        assert not journal.exists()
+        assert active_slots(project) == []
+        _assert_sentinel(sentinel)
+    finally:
+        _restore_write(tmp_path)
+
+
+def test_absent_validate_removal_never_takes_a_fenced_slots_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The other global-journal removal: an absent validate row
+    # reconciles through the same ACTIVE journal, and it reached that
+    # write with no journal gate at all.
+    try:
+        project, repository, _sentinel = _project(tmp_path)
+        assert create(project).returncode == 0
+        prepare_absent_validate_row(
+            project, repository, slot="gone", agent="validate-gone"
+        )
+        assert finish(project).returncode == 0
+        mark_owner_dead(project, slot="slot01")
+        set_liveness(project, "dead")
+        journal, _raw, fenced = _fence_readonly_slot01(project)
+        journal_before = journal.read_bytes()
+        allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+
+        def remove_gone() -> int:
+            return cli.main(
+                [
+                    "--project-root",
+                    str(project),
+                    "remove",
+                    "gone",
+                    "--validate-complete",
+                    "--coordinator-authorized",
+                    "--coordinator-pid",
+                    str(os.getpid()),
+                    "--expected-generation",
+                    "1",
+                ]
+            )
+
+        assert remove_gone() == 3
+        err = capsys.readouterr().err
+        assert "interrupted mutation for slot 'slot01'" in err
+        assert journal.read_bytes() == journal_before
+        assert (fenced / "product" / "a" / "b" / "f").is_file()
+        config = _config(project)
+        assert sorted(row.slot for row in cli._load_active(config).slots) == [
+            "gone",
+            "slot01",
+        ]
+
+        assert _recover(project) == 0, capsys.readouterr().err
+        assert remove_gone() == 0, capsys.readouterr().err
+        assert not fenced.exists()
+        assert not journal.exists()
+        assert active_slots(project) == []
+    finally:
+        _restore_write(tmp_path)

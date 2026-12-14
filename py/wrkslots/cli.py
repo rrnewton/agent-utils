@@ -54145,6 +54145,7 @@ def _assert_no_journal(
     target_slot: str | None = None,
     recover_dead_actors: bool = True,
     tolerate_foreign_scoped: bool = False,
+    writes_finish_journal: bool = False,
 ) -> None:
     """Refuse while any mutation journal blocks this command.
 
@@ -54157,14 +54158,21 @@ def _assert_no_journal(
     so.  Every other journal refuses as interrupted, as always.
 
     One exception (#1700, completing #912): a finish journal whose actor
-    is provably dead never blocks a mutation of an unrelated slot.  The
-    finish is destructive to resume (it archives and removes its slot),
-    so it is never recovered as a side effect; ``target_slot`` names the
-    slot this command mutates, and only a finish journal provably scoped
-    to a different slot is stepped past, with a note on stderr.  A
-    mutation of the journal's own slot, and every caller that rewrites
-    global state (``target_slot=None``), still refuses, naming the
-    blocking slot and the exact recover command.
+    is provably dead does not block a slot-local mutation that writes no
+    finish journal.  The finish is destructive to resume (it archives
+    and removes its slot), so it is never recovered as a side effect;
+    ``target_slot`` names the slot this command mutates, and only a
+    finish journal provably scoped to a different slot is stepped past,
+    with a note on stderr.  A mutation of the journal's own slot, every
+    caller that rewrites global state (``target_slot=None``), and every
+    caller that will write a finish journal of its own
+    (``writes_finish_journal``) still refuses, naming the blocking slot
+    and the exact recover command.  An ordinary removal writes this
+    machine's one ACTIVE journal, so stepping past a dead finish there
+    overwrote and then cleared it, orphaning its fenced tree (#1598);
+    two ungrouped finishes at different paths are no better, because
+    recovery classifies each as a mutation the other cannot coexist
+    with.  A group's own members stay ``allowed``.
 
     ``recover_dead_actors=False`` skips the dead-actor journal recovery,
     which writes and so runs only under a mutation lock: a lock-free
@@ -54189,7 +54197,11 @@ def _assert_no_journal(
             except (Refusal, StateError):
                 blocker = (path, None, "journal cannot be read")
                 break
-            if tolerate_foreign_scoped and target_slot is not None:
+            if (
+                tolerate_foreign_scoped
+                and not writes_finish_journal
+                and target_slot is not None
+            ):
                 # A caller that judges only its own row (heartbeat,
                 # #2570) steps past a journal provably scoped to other
                 # slots, whatever its actor's liveness: the journal is
@@ -54226,7 +54238,7 @@ def _assert_no_journal(
                 )
                 continue
             scoped_slot: str | None = None
-            if classification == "dead":
+            if classification == "dead" and not writes_finish_journal:
                 try:
                     scoped_slot = _verified_finish_slot(config, raw, path)
                 except (Refusal, StateError):
@@ -87181,6 +87193,10 @@ def _reconcile_deleted_bind_validate_row(
     # from the configuration's layout and storage policy.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
+        # This writes this machine's one ACTIVE journal (#1598), as the
+        # dedicated absent-row command does: an outstanding mutation
+        # is recovered first, never overwritten by this row's journal.
+        _assert_no_journal(config)
         planned = _plan_absent_validate_rows(config, (item,), owner=owner)
         if planned:
             journal = _absent_validate_batch_journal(
@@ -87726,6 +87742,7 @@ def _cmd_remove_in_scope(
                 )
             ),
             target_slot=args.slot,
+            writes_finish_journal=True,
         )
     lock_take = (
         _remove_deadline_locks(
@@ -87757,6 +87774,7 @@ def _cmd_remove_in_scope(
                     else frozenset(agent_batch.group_journals)
                 ),
                 target_slot=prepared_removal.record.slot,
+                writes_finish_journal=True,
             )
             record = prepared_removal.record
             writer = prepared_removal.writer
@@ -87906,6 +87924,7 @@ def _cmd_remove_in_scope(
                         else frozenset(agent_batch.group_journals)
                     ),
                     target_slot=args.slot,
+                    writes_finish_journal=True,
                 )
             states, archives = _validate_global_state(
                 config, require_repository=False

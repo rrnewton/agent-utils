@@ -3102,7 +3102,10 @@ symlink is deleted as the link itself and never followed, and each deleted path 
 Mode-0555 directories the invoking user owns (build output, for example) do not block removal
 either: after every judgment and before the first deletion, removal adds owner write and execute
 to them on the fenced tree's own mount, never through a symlink, and recovery archives the residue
-of a journaled checkout whose `.git` and registration Git already deleted.
+of a journaled checkout whose `.git` and registration Git already deleted. While a dead remover's
+finish journal still fences one slot, another slot can be held or unheld, but a removal that needs a
+journal of its own refuses naming the fenced slot, to be recovered first; it never takes over that
+journal.
 
 ## Relocate a moved source repository
 
