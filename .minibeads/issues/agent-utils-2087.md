@@ -25,3 +25,5 @@ Redact every token field (record token, terminal token, any credential-like valu
 # Notes
 
 Filed by the coordinator from a consumer report; the owning lane refines this file as it works.
+
+Slice: MCP JSON (only direct stdout JSON bypass found besides render_json/legacy redacted and sent-replies no token fields) always redacted. Text/event-log audit remains.

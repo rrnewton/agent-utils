@@ -251,6 +251,16 @@ fn build_argv(
     Ok(argv)
 }
 
+fn redact_tool_text(stdout: &str, stderr: &str) -> String {
+    let out = match serde_json::from_str::<Value>(stdout) {
+        Ok(mut v) => {
+            crate::cli::redact_token_value_tree(&mut v);
+            serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
+        }
+        Err(_) => crate::subagents::display_token_shapes(stdout),
+    };
+    out + &crate::subagents::display_token_shapes(stderr)
+}
 fn call_tool(
     name: &str,
     arguments: &Map<String, Value>,
@@ -274,14 +284,14 @@ fn call_tool(
         .args(&argv)
         .output()
         .map_err(|error| format!("cannot run agentctl: {error}"))?;
-    let mut rendered = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     // The tab-hygiene off warning is a CLI stderr diagnostic (#2878);
     // MCP tool text stays the command's JSON (the tab_hygiene object
     // inside it already carries the state and fix), so the warning
     // line does not ride into the tool result.
     let stderr = String::from_utf8_lossy(&output.stderr)
         .replace(&format!("{}\n", crate::tab_gardening::OFF_WARNING), "");
-    rendered.push_str(&stderr);
+    let rendered = redact_tool_text(&stdout, &stderr);
     Ok(json!({
         "content": [{"type": "text", "text": rendered}],
         "isError": !output.status.success(),
@@ -370,7 +380,8 @@ pub fn serve(registry: &str, herdr_bin: &str) -> i32 {
                 "error": {"code": -32602, "message": error}
             })),
         };
-        if let Some(document) = document {
+        if let Some(mut document) = document {
+            crate::cli::redact_token_value_tree(&mut document);
             let text = serde_json::to_string(&document).unwrap_or_default();
             if writeln!(out, "{text}").is_err() || out.flush().is_err() {
                 return 0;
@@ -383,6 +394,18 @@ pub fn serve(registry: &str, herdr_bin: &str) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mcp_document_tokens_redacted() {
+        let text = redact_tool_text(
+            "{\"token\":\"abc-secret-token\",\"name\":\"x\"}",
+            "warn 0123456789abcdef0123456789abcde0",
+        );
+        assert!(!text.contains("abc-secret"), "{text}");
+        assert!(!text.contains("0123456789abcdef0123456789abcde0"), "{text}");
+        assert!(text.contains("\"x\""));
+        let d = json!({"content":[{"type":"text","text":text}]});
+        assert!(!d.to_string().contains("abc-secret"));
+    }
     #[test]
     fn schemas_close_their_arguments() {
         let tools = tool_schemas();
