@@ -1,6 +1,6 @@
 ---
 title: 'chat-reply-metadata-success-log: the bridge logs reply-to metadata only on a downgrade, so a linked reply cannot be confirmed from its log'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 assignee: mu-receipt
@@ -8,7 +8,8 @@ labels:
 - agentctl
 - chat
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T20:13:00-05:00
+updated_at: 2026-12-14T22:00:00+00:00
+closed_at: 2026-12-14T22:00:00+00:00
 ---
 
 # Description
@@ -29,3 +30,7 @@ The chat bridge logs a reply's reply-to metadata only when it downgrades it. An 
 # Notes
 
 Reserved by coordb for this slug; the number is from coordb. Filed 2026-12-03 by cl-flaketriage in the reserved-number batch. Staffed with mu-receipt, after #2615 lands, as its own commit. A follow-up to #2629.
+
+## Close note
+
+One eprintln bridge line per successful reply, provider message id only, set/none; stub test both; downgrade unchanged.

@@ -34,6 +34,18 @@ use unicode_width::UnicodeWidthStr;
 use crate::agent::{self, DrainOptions, QueueMessageState};
 use crate::subagents::{ManagedAgents, ManagedApi};
 
+#[cfg(test)]
+thread_local! { static REPLY_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) }; }
+fn log_reply_metadata(message_id: &str, set: bool) {
+    let line = format!(
+        "agentctl: chat reply sent message {message_id} reply-to {}",
+        if set { "set" } else { "none" }
+    );
+    eprintln!("{line}");
+    #[cfg(test)]
+    REPLY_LOG.with(|l| l.borrow_mut().push(line));
+}
+
 pub(crate) mod bang;
 pub(crate) mod gap_reconcile;
 mod grants;
@@ -17723,7 +17735,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // a later pass resumes threaded, plain, under the same id, and the
         // helper ledger dedupes an uncertain plain send.
         let mut metadata_dropped = reply.send_plain_request_id.is_some();
-        let provider_message_id = loop {
+        let (provider_message_id, reply_to_set) = loop {
             let submission = ReplySubmission {
                 channel_id: &request_snapshot.message.channel_id,
                 thread_id: &request_snapshot.message.thread_id,
@@ -17751,7 +17763,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             match sent {
                 Ok((provider_message_id, sent_body)) => {
                     body_text = sent_body;
-                    break provider_message_id;
+                    break (provider_message_id, had_metadata);
                 }
                 // #2629: the metadata downgrade, once, at the same level. A
                 // Slack-side refusal of metadata content also lands here: the
@@ -17885,6 +17897,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             Some(&reply_body_hash(&current.body)),
         )?;
         write_document(&self.reply_path(key, current.ordinal), &current)?;
+        log_reply_metadata(&provider_message_id, reply_to_set);
         reply = current;
         let mut request = self.read_request(key)?;
         if request.next_send_ordinal == reply.ordinal {
@@ -27401,6 +27414,27 @@ pub(crate) mod tests {
             }
             Ok("messages/top-plain".to_owned())
         }
+    }
+
+    #[test]
+    fn reply_log_one_line_set_or_none() {
+        REPLY_LOG.with(|l| l.borrow_mut().clear());
+        let (root, state, key) = reply_to_fixture("reply-log-set");
+        let mut t = FakeReplyTransport::default();
+        let id = state.publish_one(&key, &mut t).unwrap().unwrap();
+        let (root2, state2, key2) = reply_to_fixture("reply-log-none");
+        let mut t2 = MetadataRefusingTransport::default();
+        let id2 = state2.publish_one(&key2, &mut t2).unwrap().unwrap();
+        let lines = REPLY_LOG.with(|l| l.borrow().clone());
+        assert_eq!(
+            lines,
+            vec![
+                format!("agentctl: chat reply sent message {id} reply-to set"),
+                format!("agentctl: chat reply sent message {id2} reply-to none")
+            ]
+        );
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root2);
     }
 
     // #2629: a helper that refuses metadata still gets the reply, plain, in
