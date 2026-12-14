@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.11.1] - 2026-12-14
+
+### Fixed
+
+- `--takes-reports` takes only counted recorded reports; an unowned lane
+  no longer qualifies through the tree fallback (#3103
+  direct-report-unowned).
+
 ## [0.11.0] - 2026-12-14
 
 ### Added

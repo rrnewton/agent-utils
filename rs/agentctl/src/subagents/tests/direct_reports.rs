@@ -1302,7 +1302,7 @@ fn direct_report_manage_stale_edge_and_designated_root_warnings() {
     assert_eq!(error.exit_code(), 1, "{error}");
     assert!(error.to_string().contains("token is stale"), "{error}");
 
-    // A root designated over unowned agents gains no span (#3103).
+    // A root designated over manager-not-here agents gains no span (#3103).
     let fixture = Fixture::new();
     put(&fixture, &template, "root");
     lanes(&fixture, &template, "lane", 8);
@@ -1399,4 +1399,44 @@ fn direct_report_headless_roster_brief_never_goes_to_a_replacement_that_won_the_
         queued(&fixture, "sub").is_empty(),
         "the headless replacement was queued the roster"
     );
+}
+
+#[test]
+fn direct_report_unowned_lanes_neither_fill_the_cap_nor_qualify_to_take() {
+    let template = template();
+    // Eight unowned lanes: the root's own start succeeds (#3103).
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    for name in lanes(&fixture, &template, "lane", 8) {
+        edit(&fixture, &name, |d| {
+            d.as_object_mut().unwrap().remove("managed_by");
+        });
+    }
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    manager
+        .start_headless("own", &fixture.root, headless(None))
+        .unwrap();
+
+    // Eight recorded plus one unowned: taking one recorded and the
+    // unowned lane is not two counted reports.
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    let names = lanes(&fixture, &template, "lane", 8);
+    put(&fixture, &template, "unowned");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    let brief = fixture.root.join("brief.md");
+    fs::write(&brief, "Coordinate.\n").unwrap();
+    manager.set_start_takes_reports(
+        vec![names[0].clone(), "unowned".to_owned()],
+        brief,
+        sender(),
+    );
+    let error = manager
+        .start_headless("sub", &fixture.root, headless(Some("Coordinate.\n")))
+        .unwrap_err();
+    assert_eq!(error.exit_code(), 1, "{error}");
+    assert!(error.to_string().contains("not a counted"), "{error}");
+    assert!(!directory(&fixture, "sub").exists());
 }

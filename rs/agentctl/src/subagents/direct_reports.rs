@@ -635,6 +635,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let parent = plain_tree.parents.get(name).cloned().flatten();
             if !matches!(record.lifecycle.as_str(), "running" | "starting")
                 || parent.as_deref() != Some(source.as_str())
+                || matches!(
+                    plain_tree.notes.get(name).copied(),
+                    Some("unmanaged" | "manager-not-here")
+                )
             {
                 return Err(refused(format!(
                     "{what} refused: {name:?} is not a counted live effective direct report \

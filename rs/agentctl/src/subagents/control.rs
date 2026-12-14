@@ -1577,9 +1577,8 @@ fn tree_parent<'n>(
 
 /// The effective control tree `tree` prints (#3015): raw resolved
 /// parents, the parents after cycle cuts and root fallback, and the
-/// note for each agent. The direct-report cap counts exactly this
-/// tree, so a free-floating, stale-token, other-registry, or cycle-cut
-/// agent counts where `tree` hangs it.
+/// note for each agent. The direct-report cap counts only resolved
+/// in-registry edges in this tree (#3103); the notes name the rest.
 pub(super) struct EffectiveTree {
     pub(super) raw: BTreeMap<String, Option<String>>,
     pub(super) parents: BTreeMap<String, Option<String>>,
