@@ -1,10 +1,11 @@
 ---
 title: 'dirsize-tool: newest and oldest modification time and total bytes per subtree'
-status: open
+status: closed
 priority: 2
 issue_type: task
 created_at: 2026-12-08T17:25:53+00:00
-updated_at: 2026-12-08T17:25:53+00:00
+updated_at: 2026-12-14T22:00:00+00:00
+closed_at: 2026-12-14T22:00:00+00:00
 ---
 
 # Description
@@ -40,3 +41,7 @@ more than the parent when one file has names under two children. No scratch
 command and no TTL or deletion policy in dirsize: the guides document the
 `--children 1 --json` shape a report-only scratch/audit consumer reads,
 applying its own age cutoff and never treating an incomplete row as clean.
+
+## Close note
+
+Implemented incl slice2 --children: rs/dirsize tests nested hand-computed, unreadable incomplete, symlink loop, thread-identical, hardlink/sparse/empty, children depth/hardlink/unreadable, help/guides; RELATED_WORK/QUICKSTART/USER_GUIDE. cargo test -p dirsize 11 passed 2026-12-14.
