@@ -996,11 +996,12 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
         # foreground fix. The records are removed before later phases.
         own_start = Path(f"/proc/{os.getpid()}/stat").read_text().rpartition(")")[2].split()[19]
         for phase, pid in (("on", os.getpid()), ("off", 2**22 + 12345)):
+            checked_at = time.time()
             for registry in registries:
                 (registry / "tab-hygiene-foreground.json").write_text(json.dumps({
                     "schema": "agentctl-tab-hygiene-foreground/v1",
                     "pid": pid, "pid_start": own_start, "boot_id": boot,
-                    "checked_at": time.time(), "interval_seconds": 60.0,
+                    "checked_at": checked_at, "interval_seconds": 60.0,
                 }))
             python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-foreground-{phase}",
                               ("status", "worker", *_COMMON))
