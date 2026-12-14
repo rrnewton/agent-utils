@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.2] - 2026-12-14
+
+### Fixed
+
+- HTCondor reconcile no longer wedges on a poll in a start's ~2 s
+  exiting window (running, `NumJobStarts` already incremented,
+  `ExitCode` set -- the same ad a live next start presents). A
+  running poll may open a phantom generation for the exiting box;
+  the first ended-state poll (idle, held, removed, completed) now
+  rolls attempts past the authoritative ended count back, and a
+  record already wedged by the old mapping reopens on the real
+  start instead of failing every later save.
+
 ## [0.5.1] - 2026-12-13
 
 ### Fixed

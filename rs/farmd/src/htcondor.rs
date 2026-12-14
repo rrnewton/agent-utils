@@ -800,54 +800,74 @@ fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
 }
 
 /// The live attempt for `generation`, closing any earlier live one as
-/// a lost lease (an eviction, in HTCondor's vocabulary).
+/// a lost lease (an eviction, in HTCondor's vocabulary). Always
+/// leaves the last attempt open: every caller is a schedd state that
+/// needs one, so a record this returned from can never fail
+/// validation for having none.
 fn ensure_attempt(job: &mut Job, generation: u64, worker: &str, now: u64) {
     let generation = generation.clamp(1, job.spec.max_attempts.max(1));
     // Attempts never go backwards: a lagging ad (output transfer
     // before the schedd counts the ended start) must not close the
-    // live attempt it merely has not caught up with.
-    if job
-        .attempts
-        .last()
-        .is_some_and(|a| a.generation > generation)
-    {
-        return;
-    }
-    if job
-        .attempts
-        .last()
-        .is_some_and(|a| a.generation == generation && a.outcome.is_none())
-    {
-        if job
-            .attempts
-            .last()
-            .is_some_and(|a| a.worker == "unknown-worker")
-        {
-            job.attempts.last_mut().unwrap().worker = worker.to_string();
-        }
-        return;
-    }
+    // live attempt it merely has not caught up with. A *closed* last
+    // attempt at or past the requested generation was closed too
+    // early -- the exiting-window phantom below, settled idle by the
+    // old mapping and now really running -- so reopen it rather than
+    // wedge every later save on a running job with no open attempt.
+    // The ad's node wins when it names one: a phantom carries the
+    // exiting box, the real start may be elsewhere.
     if let Some(a) = job.attempts.last_mut() {
+        if a.generation >= generation {
+            if a.outcome.is_some() {
+                a.outcome = None;
+                a.reason = None;
+                a.started_ms = now;
+            }
+            if worker != "unknown-worker" {
+                a.worker = worker.to_string();
+            }
+            return;
+        }
         if a.outcome.is_none() {
             a.outcome = Some("lease_expired".into());
             a.reason = Some("attempt ended without a result; the job was rescheduled".into());
         }
     }
-    if job
-        .attempts
-        .last()
-        .is_none_or(|a| a.generation < generation)
-    {
-        job.attempts.push(Attempt {
-            worker: worker.to_string(),
-            generation,
-            // HTCondor holds the claim; no farmd lease clock exists to
-            // report, and inventing one would be a lie in the record.
-            lease_expires_ms: 0,
-            started_ms: now,
-            outcome: None,
-            reason: None,
-        });
+    job.attempts.push(Attempt {
+        worker: worker.to_string(),
+        generation,
+        // HTCondor holds the claim; no farmd lease clock exists to
+        // report, and inventing one would be a lie in the record.
+        lease_expires_ms: 0,
+        started_ms: now,
+        outcome: None,
+        reason: None,
+    });
+}
+
+/// An ended count is authoritative: no generation past it has ended,
+/// whatever a running poll guessed. A start's exit is visible for
+/// ~2 s as running with the count already incremented and ExitCode
+/// set (26.1.0, status 2 / starts 1 / ExitCode 75) -- the same ad a
+/// live second start presents, stale ExitCode included, so the
+/// running mapping cannot tell them apart and may open a phantom
+/// generation for the exiting box. The first ended-state poll
+/// (idle, held, removed, completed) settles it here: drop attempts
+/// past the count, renumbering the earliest phantom onto the ended
+/// generation when nothing records it yet, so its box is kept and
+/// the next real start opens cleanly. Ordinary polling hits that
+/// window routinely; without this it wedged the record permanently.
+fn rollback_past_ended(job: &mut Job, starts: u64) {
+    if starts == 0 {
+        return;
+    }
+    let ended = starts.min(job.spec.max_attempts.max(1));
+    let Some(at) = job.attempts.iter().position(|a| a.generation > ended) else {
+        return;
+    };
+    let mut phantom = job.attempts.drain(at..).next().unwrap();
+    if job.attempts.last().is_none_or(|a| a.generation < ended) {
+        phantom.generation = ended;
+        job.attempts.push(phantom);
     }
 }
 
@@ -1052,6 +1072,7 @@ impl HtCondorScheduler {
     fn finish(&self, rec: &mut Record, ad: &Value, worker: &str) {
         let now = now_ms();
         let starts = ad_u64(ad, &["NumJobStarts"]).max(1);
+        rollback_past_ended(&mut rec.job, starts);
         ensure_attempt(&mut rec.job, starts, worker, now);
         rec.job.state = "running".into();
         let spool = self.spool(&rec.job.id);
@@ -1220,8 +1241,11 @@ impl HtCondorScheduler {
         // schedd ad as in the starter's .job.ad (observed alike on
         // HTCondor 26.1.0 and 25.0.15: 0 throughout the first start,
         // 1 throughout the second, counted at hold, removal, or
-        // completion). A live start is therefore starts + 1; an
-        // ended one is starts itself.
+        // completion). A live start is therefore starts + 1 and an
+        // ended one starts itself -- except that an exit shows as
+        // running for ~2 s with the count already incremented, so a
+        // running poll may be one generation early and every ended
+        // state rolls that phantom back (rollback_past_ended).
         let starts = ad_u64(&ad, &["NumJobStarts"]);
         let status = ad_u64(&ad, &["JobStatus"]);
         let explain = match status {
@@ -1237,6 +1261,7 @@ impl HtCondorScheduler {
             // Removed.
             3 => {
                 if starts > 0 {
+                    rollback_past_ended(&mut rec.job, starts);
                     ensure_attempt(&mut rec.job, starts, &worker, now);
                     rec.job.state = "aborted".into();
                     close_attempt(&mut rec.job, "aborted", "removed before a result");
@@ -1259,6 +1284,7 @@ impl HtCondorScheduler {
             5 => {
                 let why = truncate_str(&clean_text(ad["HoldReason"].as_str().unwrap_or("")), 500);
                 if starts > 0 {
+                    rollback_past_ended(&mut rec.job, starts);
                     ensure_attempt(&mut rec.job, starts, &worker, now);
                     rec.job.state = "running".into();
                     format!("running on {worker} generation {starts}; held: {why}")
@@ -1290,6 +1316,7 @@ impl HtCondorScheduler {
             // Idle (including an eviction back to the queue), and
             // anything unrecognised, which is not progress.
             _ => {
+                rollback_past_ended(&mut rec.job, starts);
                 if rec.job.attempts.iter().any(|a| a.outcome.is_none()) {
                     close_attempt(
                         &mut rec.job,

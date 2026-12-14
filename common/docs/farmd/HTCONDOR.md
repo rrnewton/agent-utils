@@ -90,7 +90,11 @@ record on every read: idle/held is queued (hold reason named), running/
 transferring/suspended is running, `NumJobStarts` counts only starts
 already ended -- 0 throughout the first start, in the schedd ad and the
 starter's `.job.ad` alike, on HTCondor 26.1.0 and 25.0.15 both -- so a
-live generation is that proven prior count plus one and a wrapper whose
+live generation is that proven prior count plus one, except that an
+exit shows as running for ~2 s with the count already incremented
+and `ExitCode` set, indistinguishable from the live next start, so
+an ended-state poll rolls any phantom generation past the count
+back rather than wedging the record, and a wrapper whose
 `.job.ad` carries no single such count runs nothing (an eviction is a
 lost lease), removed is cancelled or aborted, completed is
 judged from the wrapper result — no valid result is

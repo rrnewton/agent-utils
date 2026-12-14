@@ -40,8 +40,10 @@ elif name in ("condor_q", "condor_rm"):
         print("[]")
     else:
         ad = {"ClusterId": int(c), "ProcId": int(p), "JobStatus": j["status"],
-              "NumJobStarts": j["starts"], "FarmdJobId": j["id"], "ExitCode": 0}
-        if j["starts"] or j["status"] in (2, 6, 7): ad["MachineAttrFarmNode0"] = "ep1"
+              "NumJobStarts": j["starts"], "FarmdJobId": j["id"],
+              "ExitCode": j.get("exit", 0)}
+        if j["starts"] or j["status"] in (2, 6, 7):
+            ad["MachineAttrFarmNode0"] = j.get("node", "ep1")
         if "hold" in j: ad["HoldReason"] = j["hold"]
         print(json.dumps([ad]))
 "#;
@@ -152,6 +154,18 @@ impl Farm {
             if j["id"] == id {
                 j["status"] = json!(status);
                 j["starts"] = json!(starts);
+            }
+        }
+        std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
+    }
+    /// `schedd`, plus the ad's matched node and ExitCode.
+    fn schedd_at(&self, id: &str, status: u64, starts: u64, node: &str, exit: u64) {
+        self.schedd(id, status, starts);
+        let mut d = self.fake();
+        for (_, j) in d["jobs"].as_object_mut().unwrap() {
+            if j["id"] == id {
+                j["node"] = json!(node);
+                j["exit"] = json!(exit);
             }
         }
         std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
@@ -687,4 +701,114 @@ fn prior_starts_are_the_generation() {
     let st = f.ok(&["status", "--job", "job-000002"]);
     assert_eq!(st["job"]["state"], "succeeded", "{st}");
     assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 1, "{st}");
+}
+
+#[test]
+fn exiting_window_poll_never_wedges_the_record() {
+    // Live on 26.1.0 (farm registry R0): a start's exit is visible
+    // for ~2 s as JobStatus=2 with NumJobStarts already incremented
+    // and ExitCode set, before idle/completed -- the same ad a live
+    // next start presents, stale ExitCode included. The landed
+    // mapping opened generation 2 for the exiting box, idle closed
+    // it lease_expired, the real generation 2 then had no open
+    // attempt, and every later save failed validation: the job
+    // succeeded while the record stayed queued [(2, ep2,
+    // lease_expired)] for the remaining 240 s. Ended states must
+    // roll the phantom back, and that wedged shape must recover.
+    let f = Farm::new("exiting");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.backend).unwrap()).unwrap();
+    cfg["inventory"] = json!(["ep1", "ep2"]);
+    std::fs::write(&f.backend, cfg.to_string()).unwrap();
+    let shapes = |st: &Value| {
+        Value::Array(
+            st["job"]["attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| json!([a["generation"], a["worker"], a["outcome"]]))
+                .collect(),
+        )
+    };
+    let status = |id: &str| f.ok(&["status", "--job", id]);
+
+    // The R0 sequence: first poll in the exiting window (the cold
+    // box returned 75), requeue, the real second start elsewhere.
+    f.submit("retry");
+    f.schedd_at("job-000001", 2, 1, "ep2", 75);
+    let st = status("job-000001");
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    f.schedd_at("job-000001", 1, 1, "ep2", 75);
+    let st = status("job-000001");
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(shapes(&st), json!([[1, "ep2", "lease_expired"]]), "{st}");
+    // Live generation 2 presents the identical starts/ExitCode.
+    f.schedd_at("job-000001", 2, 1, "ep1", 75);
+    let st = status("job-000001");
+    assert_eq!(
+        shapes(&st),
+        json!([[1, "ep2", "lease_expired"], [2, "ep1", null]]),
+        "{st}"
+    );
+    f.run_wrapper("job-000001", 1);
+    f.schedd_at("job-000001", 4, 2, "ep1", 0);
+    let st = status("job-000001");
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(
+        shapes(&st),
+        json!([[1, "ep2", "lease_expired"], [2, "ep1", "succeeded"]]),
+        "{st}"
+    );
+    assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2, "{st}");
+
+    // Exiting straight to completed, the first start already on
+    // record: no phantom generation, no stale-generation failure.
+    f.submit("direct");
+    f.schedd_at("job-000002", 2, 0, "ep1", 0);
+    assert_eq!(status("job-000002")["job"]["state"], "running");
+    f.run_wrapper("job-000002", 0);
+    f.schedd_at("job-000002", 2, 1, "ep1", 0);
+    assert_eq!(status("job-000002")["job"]["state"], "running");
+    f.schedd_at("job-000002", 4, 1, "ep1", 0);
+    let st = status("job-000002");
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(shapes(&st), json!([[1, "ep1", "succeeded"]]), "{st}");
+    assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2, "{st}");
+
+    // A record already wedged by the landed mapping -- queued
+    // [(2, ep2, lease_expired)] -- reopens on the real start, on
+    // that start's box, and finishes.
+    f.submit("wedged");
+    f.schedd_at("job-000003", 2, 0, "ep2", 0);
+    assert_eq!(status("job-000003")["job"]["state"], "running");
+    let rec_path = f.dir.join("state/records/job-000003.json");
+    let mut rec: Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec["job"]["state"] = json!("queued");
+    rec["job"]["attempts"][0]["generation"] = json!(2);
+    rec["job"]["attempts"][0]["outcome"] = json!("lease_expired");
+    rec["job"]["attempts"][0]["reason"] =
+        json!("attempt ended without a result; the job was rescheduled");
+    std::fs::write(&rec_path, rec.to_string()).unwrap();
+    f.schedd_at("job-000003", 2, 1, "ep1", 75);
+    let st = status("job-000003");
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    assert_eq!(shapes(&st), json!([[2, "ep1", null]]), "{st}");
+    f.run_wrapper("job-000003", 1);
+    f.schedd_at("job-000003", 4, 2, "ep1", 0);
+    let st = status("job-000003");
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(shapes(&st), json!([[2, "ep1", "succeeded"]]), "{st}");
+
+    // Held and removed settle the phantom the same way.
+    f.submit("held-removed");
+    f.schedd_at("job-000004", 2, 1, "ep2", 75);
+    assert_eq!(status("job-000004")["job"]["state"], "running");
+    f.schedd_at("job-000004", 5, 1, "ep2", 75);
+    let st = status("job-000004");
+    assert_eq!(shapes(&st), json!([[1, "ep2", null]]), "{st}");
+    f.schedd_at("job-000004", 3, 1, "ep2", 75);
+    let st = status("job-000004");
+    assert_eq!(st["job"]["state"], "aborted", "{st}");
+    assert_eq!(shapes(&st), json!([[1, "ep2", "aborted"]]), "{st}");
 }
