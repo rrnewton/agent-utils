@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T15:26:49+00:00
+updated_at: 2026-12-14T22:20:51+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host]
 lanes: [misc]
-last_progress: '2026-12-09: #2954 workstream-registry nightly clean (7 active, no alarms); #2941 dirsize-tool launcher and per-child rows landed; #2940 scratch-ttl-reservations Gate0 landed, root install pending owner yes.'
-next_step: 'Nightly #2954 workstream-registry runs; owner picks for 059 agent-history and #2923 agentctl-team-mode-hierarchy-health; explicit owner yes on #2940 scratch-ttl-reservations sudo list v4 before any root install.'
+last_progress: '2026-12-14: #3100 agentctl-rescue-agent notify-only slices and #3101 dreaming-wiki plan focused-green; #2941 dirsize-tool closed; stale workstream captures now alarm.'
+next_step: 'Review and land the rescue and dreaming stack; fresh nightly captures; owner picks and explicit owner yes on #2940 scratch-ttl-reservations before any root install.'
 stop_condition: 'Owner picks closing #2940.'
 resume_trigger: ''
 closure: ''
