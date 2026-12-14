@@ -542,6 +542,7 @@ fn the_tree_hangs_every_agent_under_its_manager_and_the_rest_under_the_coordinat
         .unwrap();
     let tree = manager.tree().unwrap();
     assert_eq!(tree["coordinator"], "coordinator");
+    assert_eq!(tree["owner_principal"], "owner");
     assert_eq!(tree["agents"], 4);
     let roots = tree["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 1);
@@ -565,7 +566,7 @@ fn the_tree_hangs_every_agent_under_its_manager_and_the_rest_under_the_coordinat
     let text = render_tree(&tree);
     assert_eq!(
         text,
-        "coordinator (designated coordinator; running; pinned)\n\
+        "owner (principal)\ncoordinator (designated coordinator; running; pinned)\n\
          ├── lieutenant (running; pinned)\n\
          │   └── worker (running)\n\
          └── loner (running; no manager recorded)\n"

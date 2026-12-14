@@ -150,7 +150,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
   incomplete-response deaths, counts repeated model-failed rows, and the
   dedicated coordinator check notices them instead of prompts alone
   (#3100 agentctl-rescue-agent, notify-only first slice; nothing restarts
-  anybody). An hourly dry-run health sweep in the watch report reads the
+  anybody). `agentctl tree` shows an owner-principal marker above the
+  designated coordinator, display only (#2987 owner-principal-marker).
+  An hourly dry-run health sweep in the watch report reads the
   coordinator's transcript and queue as well, one verdict row per agent
   with the rescue proof bundle named present or missing.
 

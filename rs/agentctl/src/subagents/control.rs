@@ -5224,6 +5224,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(json!({
             "registry": self.registry_text(),
             "coordinator": designated,
+            // Display only (#2987 owner-principal-marker): not a record, an
+            // edge, or a designation change.
+            "owner_principal": designated.as_ref().map(|_| "owner"),
             "designation": designation.map(|(designation, current)| json!({
                 "name": designation.name,
                 "token": designation.token,
@@ -5286,6 +5289,8 @@ pub fn render_tree(tree: &Value) -> String {
     let mut out = String::new();
     if tree["coordinator"].is_null() {
         out.push_str("(no coordinator designated; run `agentctl coordinator set NAME`)\n");
+    } else {
+        out.push_str("owner (principal)\n");
     }
     for root in tree["roots"].as_array().into_iter().flatten() {
         line(root, "", true, true, &mut out);
