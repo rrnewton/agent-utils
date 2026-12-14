@@ -5169,7 +5169,14 @@ const HEALTH_GRACE_SECONDS: f64 = 1200.0;
 fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
     let cause = row.screen.as_deref().and_then(crate::stuck::classify);
     let transcript = row.transcript.as_ref();
-    let turn_error = transcript.and_then(|t| t.turn_error.as_ref());
+    let last_end = transcript.and_then(|t| {
+        t.turn_ends
+            .iter()
+            .map(|end| end.at)
+            .fold(None, |best: Option<f64>, at| {
+                Some(best.map_or(at, |b| b.max(at)))
+            })
+    });
     let completed = transcript.and_then(|t| {
         t.turn_ends
             .iter()
@@ -5180,22 +5187,50 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
             })
     });
     let prompt_at = transcript.and_then(|t| t.prompt_at);
-    let delivered_after = match (prompt_at, completed) {
+    // A stale error a completed turn has since answered is history, and a
+    // cancelled or aborted end is an end: neither pages anyone.
+    let turn_error = transcript
+        .and_then(|t| t.turn_error.as_ref())
+        .filter(|error| completed.is_none_or(|done| error.at > done))
+        .filter(|_| matches!(row.status.as_str(), "idle" | "done"));
+    // Quota, capacity and refusal screens have their own episodes; only
+    // rescue-typed deaths qualify here.
+    let rescue_cause = cause.filter(|c| {
+        matches!(
+            c,
+            crate::stuck::StuckCause::ContextLength
+                | crate::stuck::StuckCause::ProviderFailureChain
+                | crate::stuck::StuckCause::IncompleteResponse
+        )
+    });
+    let delivered_after = match (prompt_at, last_end) {
         (Some(prompt), Some(done)) => prompt > done,
-        (Some(_), None) => true,
         _ => false,
-    };
+    } && !transcript.is_some_and(|t| t.turn_open)
+        && row.screen.as_deref().is_none_or(|screen| {
+            // An approval/question prompt explains the missing turn; a typed
+            // failure on screen does not erase the delivered proof.
+            !matches!(
+                blocked_finding_for(screen, row.harness.as_deref()),
+                Some((EpisodeKind::ApprovalPrompt, _))
+            )
+        });
     let grace =
         delivered_after && prompt_at.is_some_and(|prompt| now - prompt >= HEALTH_GRACE_SECONDS);
     let working = row.status == "working";
     let verdict = if row.status == "gone" {
         "unreachable"
-    } else if cause.is_some() || turn_error.is_some() {
-        "failure-typed"
-    } else if grace && !working {
-        "delivered-no-turn"
     } else if working {
         "working"
+    } else if matches!(
+        row.status.as_str(),
+        "paused" | "move-pending" | "turning-over"
+    ) {
+        "idle-expected"
+    } else if rescue_cause.is_some() || turn_error.is_some() {
+        "failure-typed"
+    } else if grace {
+        "delivered-no-turn"
     } else if row.screen.is_none() && transcript.is_none() {
         "unproven"
     } else if row.standing || !row.has_pending {
@@ -5215,7 +5250,7 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
         "queue_waiting": row.backlog.waiting,
         "oldest_waiting_seconds": row.backlog.oldest_waiting_seconds,
         "proof": {
-            "typed_error": cause.is_some() || turn_error.is_some(),
+            "typed_error": rescue_cause.is_some() || turn_error.is_some(),
             "delivered_after_completed": delivered_after,
             "no_completed_since": delivered_after,
             "grace_elapsed": grace,
@@ -5241,7 +5276,6 @@ fn health_sweep(
     {
         return json!({"due": false, "last_at": state.health_sweep_at});
     }
-    state.health_sweep_at = Some(now);
     let coordinator = probe.coordinator_observation();
     let mut rows = Vec::new();
     if let Some(row) = &coordinator {
@@ -5263,10 +5297,13 @@ fn health_sweep(
     if !options.check_only {
         if let Some(row) = rows.first().filter(|row| {
             row["coordinator"] == true
-                && row["cause"].is_null()
+                && !matches!(
+                    row["cause"].as_str(),
+                    Some("context-length" | "provider-failure-chain" | "incomplete-response")
+                )
                 && matches!(
                     row["verdict"].as_str(),
-                    Some("failure-typed" | "delivered-no-turn")
+                    Some("failure-typed" | "delivered-no-turn" | "unreachable")
                 )
         }) {
             let name = row["agent"].as_str().unwrap_or_default().to_owned();
@@ -5294,7 +5331,17 @@ fn health_sweep(
     // Monitor wake (#3100 slice 3): off unless named; one wake per finding
     // fingerprint per six hours, a brief that forbids stop/restart/designate.
     let mut wake = Value::Null;
+    if !options.check_only {
+        state.health_wakes.retain(|_, at| now - *at < 21600.0);
+    }
     if let Some(monitor) = &options.health_monitor {
+        let monitor_ok = rows.iter().any(|r| {
+            r["agent"] == monitor.as_str()
+                && matches!(
+                    r["verdict"].as_str(),
+                    Some("working" | "idle-expected" | "healthy")
+                )
+        });
         let coord = rows.iter().any(|r| {
             r["coordinator"] == true
                 && matches!(
@@ -5306,10 +5353,11 @@ fn health_sweep(
             .iter()
             .filter(|r| r["coordinator"] != true && r["verdict"] == "failure-typed")
             .count();
-        if (coord || lanes >= 2) && !options.check_only {
+        if monitor_ok && (coord || lanes >= 2) && !options.check_only {
             let fingerprint = findings
                 .iter()
-                .map(|r| format!("{}:{}", r["agent"], r["verdict"]))
+                .filter(|r| r["verdict"] != "unproven")
+                .map(|r| r["agent"].to_string())
                 .collect::<Vec<_>>()
                 .join(",");
             if state
@@ -5317,8 +5365,7 @@ fn health_sweep(
                 .get(&fingerprint)
                 .is_none_or(|at| now - at >= 21600.0)
             {
-                state.health_wakes.insert(fingerprint.clone(), now);
-                let text = format!("[agentctl health monitor] Sweep findings {fingerprint}. Read status, panes and transcript tails read-only first; report to a healthy coordinator or prepare a rescue brief and stop. You may retry a transient lane once. Do not stop, restart, designate, or answer approvals. Rows: {}", json!(findings));
+                let text = format!("[agentctl health monitor] Sweep findings {fingerprint}. Read status, panes and transcript tails read-only first; report to a healthy coordinator or prepare a rescue brief and stop. Do not stop, restart, designate, or answer approvals. Rows: {}", json!(findings));
                 wake = match notifier.notify_expiring(
                     monitor,
                     &text,
@@ -5326,11 +5373,17 @@ fn health_sweep(
                     Some(Duration::from_secs(21600)),
                     Some("health-monitor"),
                 ) {
-                    Ok(row) => json!({"monitor": monitor, "outcome": row}),
+                    Ok(row) => {
+                        state.health_wakes.insert(fingerprint.clone(), now);
+                        json!({"monitor": monitor, "outcome": row})
+                    }
                     Err(error) => json!({"error": error.to_string()}),
                 };
             }
         }
+    }
+    if !options.check_only && notice.get("error").is_none() && wake.get("error").is_none() {
+        state.health_sweep_at = Some(now);
     }
     json!({
         "due": true,
@@ -9175,14 +9228,50 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             } else {
                 (None, None, false)
             };
-            let coordinator_observation = if is_coordinator && live {
-                let screen = coordinator_screen
-                    .as_ref()
-                    .map(|(_, screen)| screen.clone());
-                Some(self.observation(row.clone(), name, false, screen, proc_view))
-            } else {
-                None
-            };
+            let coordinator_observation = is_coordinator.then(|| {
+                // Lightweight (#3100): screen, transcript and queue only, no
+                // progress command; a stopped or unknown coordinator is a
+                // gone row, never absent.
+                let queue = row["queue"]
+                    .as_str()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.registry.join("agents").join(&name).join("queue"));
+                Observation {
+                    name: name.clone(),
+                    status: if row["paused"] == true {
+                        "paused".to_owned()
+                    } else if row["move_pending"] == true {
+                        "move-pending".to_owned()
+                    } else if row["agent_status"] == "turning-over" {
+                        "turning-over".to_owned()
+                    } else if !live && row["adapter"].as_str() != Some("agentcloud") {
+                        "gone".to_owned()
+                    } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
+                        "gone".to_owned()
+                    } else {
+                        row["agent_status"].as_str().unwrap_or("unknown").to_owned()
+                    },
+                    screen: coordinator_screen
+                        .as_ref()
+                        .map(|(_, screen)| screen.clone()),
+                    has_delivered: queue_has_entries(&queue, "processed"),
+                    has_pending: ["pending", "inflight"]
+                        .iter()
+                        .any(|field| row[field].as_array().is_some_and(|v| !v.is_empty())),
+                    detail: row["probe_error"].as_str().unwrap_or_default().to_owned(),
+                    recipient: None,
+                    backlog: crate::turn_state::backlog(&queue, SystemClock.now(), None),
+                    work: None,
+                    progress: None,
+                    harness: row["harness"].as_str().map(str::to_owned),
+                    transcript: live
+                        .then(|| transcript_for_row(&row, None, proc_view, &self.transcripts))
+                        .flatten(),
+                    headless: None,
+                    standing: false,
+                    pinned: row["pinned"] == true,
+                }
+            });
             return (!expired()).then_some(Checked {
                 row,
                 observation: None,
@@ -13937,6 +14026,35 @@ mod tests {
         // A working agent with the same queue is not a finding.
         dead.status = "working".to_owned();
         assert_eq!(health_row(&dead, true, 3000.0)["verdict"], "working");
+        // A stale error a completed turn answered, and a cancelled end.
+        let mut stale = observation("lane", "idle", Some("❯\n"));
+        stale.transcript = Some(Activity {
+            prompt_at: Some(1000.0),
+            turn_ends: vec![TurnEnd {
+                at: 2000.0,
+                outcome: "cancelled".to_owned(),
+            }],
+            turn_error: Some(crate::harness::transcript::TurnError {
+                at: 1500.0,
+                detail: "old".to_owned(),
+                ..Default::default()
+            }),
+            ..Activity::default()
+        });
+        // Cancelled is an end, but the error is after the last completed turn:
+        // with a completed end after it, the row is clean.
+        stale.transcript.as_mut().unwrap().turn_ends.push(TurnEnd {
+            at: 2500.0,
+            outcome: "completed".to_owned(),
+        });
+        assert_ne!(
+            health_row(&stale, false, 3000.0)["verdict"],
+            "failure-typed"
+        );
+        assert_eq!(
+            health_row(&observation("coordinator", "gone", None), true, 3000.0)["verdict"],
+            "unreachable"
+        );
         // Nothing read is unproven, never clean.
         let blank = observation("lane", "idle", None);
         assert_eq!(health_row(&blank, false, 3000.0)["verdict"], "unproven");
@@ -13947,7 +14065,9 @@ mod tests {
     struct CoordObservationProbe(Observation);
     impl Probe for CoordObservationProbe {
         fn observe(&mut self) -> Result<Vec<Observation>> {
-            Ok(Vec::new())
+            let mut monitor = observation("monitor", "idle", Some("❯\n"));
+            monitor.standing = true;
+            Ok(vec![monitor])
         }
         fn coordinator_observation(&mut self) -> Option<Observation> {
             Some(self.0.clone())
@@ -14040,6 +14160,11 @@ mod tests {
             lanes: vec![
                 observation("lane-a", "idle", Some(dead)),
                 observation("lane-b", "idle", Some(dead)),
+                {
+                    let mut monitor = observation("monitor", "idle", Some("❯\n"));
+                    monitor.standing = true;
+                    monitor
+                },
             ],
         };
         let mut state = WatchState::default();

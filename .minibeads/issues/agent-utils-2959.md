@@ -23,7 +23,7 @@ state: active
 coordinator: coordinator
 hosts: [primary host]
 lanes: [misc]
-last_progress: '2026-12-14: #3100 agentctl-rescue-agent notify-only slices and #3101 dreaming-wiki plan focused-green; #2941 dirsize-tool closed; stale workstream captures now alarm.'
+last_progress: '2026-12-14: #3100 agentctl-rescue-agent notify-only slices and #3101 dreaming-wiki plan focused-green; #2941 dirsize-tool verified complete; stale workstream captures now alarm.'
 next_step: 'Review and land the rescue and dreaming stack; fresh nightly captures; owner picks and explicit owner yes on #2940 scratch-ttl-reservations before any root install.'
 stop_condition: 'Owner picks closing #2940.'
 resume_trigger: ''

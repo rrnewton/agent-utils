@@ -133,22 +133,27 @@ is notify-only and every step up is explicit:
 ## Disposable drill runbook
 
 The drill proves detection and the brief without touching a real lane. It
-runs in a scratch registry with three disposable agents: a coordinator whose
-screen and transcript are scripted context-dead, a liaison, and a monitor.
-No real pane, queue or designation is involved.
+runs as scripted probe tests in the watcher test module, where screen,
+transcript, queue and clock are injected values, plus a scratch-registry
+pass for the brief: a coordinator scripted context-dead, a liaison, and a
+monitor. No real pane, queue or designation is involved, and production
+clock advancement is never required.
 
 1. Seed the registry: coordinator with a completed turn, a delivered prompt
    after it, a context-length turn error and the scrubbed screen fixture;
    one healthy lane; liaison and monitor idle. Record every file hash.
-2. Run one watch pass with the health monitor named. Expect exactly one
-   fallback notice and one monitor wake, the sweep row naming every proof
+2. Run one scripted watch pass at an injected time with the health monitor
+   named. The screen death is noticed by the slice-1 coordinator check (the
+   sweep suppresses its duplicate), so expect that fallback notice and one
+   monitor wake, the sweep row naming every proof
    item, recheck missing, and no stop, start, designation or approval.
 3. Run a second pass inside the hour: no sweep, no second wake. Advance the
    clock past the hour but inside six: sweep again, still no second wake
    for the same fingerprint.
 4. Negative drills, each expecting silence or notice only: a working
    coordinator with an old queue, a quoted model-failed row in tool output,
-   a normal reply about failures, an unproven transcript, and a completed
+   a normal reply about failures, an unproven transcript (a finding row,
+   never a wake by itself), and a completed
    turn at recheck.
 5. The monitor writes the rescue brief from the scripted transcript: last
    completed turn, missed prompts verbatim, exact commands a human would
