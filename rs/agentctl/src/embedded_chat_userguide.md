@@ -829,7 +829,7 @@ Each request prompt (#707 chat-prompt-anatomy) is one header line, a blank
 line, the message between two tag lines, a blank line, and a short footer:
 
 ```text
-[from Ada Lovelace via slack #team-chat · sent: 2026.10.30:10:51 EDT · reply: <CHAT_REPLY_007> or agentctl chat reply 007]
+[from Ada Lovelace via slack #team-chat · sent: 2026.10.30:10:51 EDT · reply: CHAT_REPLY_007]
 
 <chat_message>
 the message, exactly as sent
@@ -869,8 +869,9 @@ several held messages at once can tell how old each one is. The queue decides
 it when it types the prompt: the bridge queues the create time, and the drain
 rewrites the field in the first line. (Prompts queued by an earlier release
 open with `Sent 2026.10.07:08:45 EDT.` instead, and are still retimed.)
-`reply:` names the request's reply markers, and the reply command when the
-bridge offers it and agents find the bridge by caller lookup (below). An
+`reply:` names the request's reply markers, or the reply command of a
+bound-thread or operator-forced command-only prompt that agents find by caller
+lookup (below). An
 inbound-only bridge's header has no `reply:`, and its footer says that nothing
 the agent writes reaches the chat.
 
@@ -1031,12 +1032,18 @@ second, once per reply ID, for the transcript to hold a block whose closing
 marker the screen already shows on a row of its own. The service log names the
 transcript it reads, says when none is found or one cannot be read, and says
 `captured with its text from the coordinator's transcript` for each reply
-stored with transcript text. With no transcript (for a headless coordinator,
-no event log followed yet), or
-with `AGENTCTL_CHAT_REPLY_TEXT=screen` in the service's environment, every reply
-keeps the text read from the screen, and replies are told apart as they always
-are. Screen reads decide everything else: delivery, readiness, forms and
-feedback. While a transcript is followed, screen text is the last resort: a
+stored with transcript text. With no transcript, or with
+`AGENTCTL_CHAT_REPLY_TEXT=screen` in the service's environment, a pane
+coordinator's replies keep the text read from the screen, and replies are told
+apart as they always are. That setting never removes a headless coordinator's
+event-log reader (#3055 chat-reply-harvesting-default): one is installed when
+the bridge starts on it, and on a repoint to one where a screen-setting pane
+start left no reader to retarget, because it has no screen and the log,
+followed now or when it appears, is its only source. A repoint back to a pane
+keeps that reader, so restart the bridge if that pane must give screen text
+under the setting. Screen reads decide everything else: delivery,
+readiness, forms and feedback. While a transcript is followed, screen text
+is the last resort: a
 screen block the transcript does not pair is held back for up to 60 seconds
 from when a capture first read it, for the transcript to catch up. After that a
 block without a table is stored as the screen drew it, and a block with a
@@ -1062,7 +1069,14 @@ request too or under a number no request can be named for; and a request that
 was never printed at all, when its turn has ended with tool calls after its
 delivery and no reply block for it (a reply written only in thinking is never
 printed). A held block is posted from the transcript with a warning line;
-the rest are warned about, never held, dropped or delayed. Each is logged as
+the rest are warned about, never held or dropped. A never-printed
+miss is rechecked against a fresh transcript poll before its warning is
+built, and again before the coordinator notice is typed, so a timed reply
+printed while a slow step ran, with capture still behind it, is not called
+not sent (#3055). A block with no time defers that warning by the 2-minute
+grace from when the watch first saw it. No transcript capture stores such a
+block, so the screen is given that grace first, and a request still
+unanswered after it is warned about. Each is logged as
 `CAPTURE MISS`, posted to the channel once
 as an `[agentctl chat bridge] WARNING:` notice in italics, and, when a request can be named for it, told once to the coordinator, as a reply
 reminder is typed (only while it is ready, never behind another prompt), with
@@ -1132,13 +1146,15 @@ header field and its `Reply between a line ...` instruction) are never read as
 tags, and every notice about a reply that did not go out ends by naming
 `agentctl chat reply ID --file FILE`.
 
-A reply printed between its two marker lines reaches the user only if the
-service reads it from the agent's screen, and a terminal agent can redraw or
-clear its screen before that read. With `chat run --offer-reply-command`, an
-outbound-enabled bridge also offers a way that does not depend on the screen:
-write the reply to a file and run `agentctl chat reply ID --file FILE`, which
-the header names when agents find the bridge by caller lookup, and `chat help
-ID` always gives in full, with the explicit form last:
+A reply printed between its two marker lines can still be missed or delayed:
+a terminal agent can redraw or clear its screen before a capture reads it, and
+a headless log can stay unreadable. The fallback is to write the reply to a
+file and run `agentctl chat reply ID --file FILE`. A marker prompt never names
+that command (#3055 chat-reply-harvesting-default), so harvesting never reads
+as one of two equal ways to reply. `chat run --offer-reply-command` prints the
+exact command in a reply reminder and a mid-turn notice, only as that
+fallback, and `chat help ID` always gives it in full, with the explicit form
+last:
 
 ```sh
 /opt/agentctl/bin/agentctl chat reply \
@@ -1203,7 +1219,8 @@ off SIGHUP, SIGINT, SIGQUIT and SIGTERM while it stores the reply.
 
 A running service with outbound replies enabled listens on a datagram socket,
 `.wake.sock` in its state directory, with or without `--offer-reply-command`,
-which decides only whether prompts print the command. (Before #392
+which decides only whether reminders and notices print the exact command.
+(Before #392
 chat-reply-no-wake, the Rust edition listened only with that option, so a
 reply stored without it waited for the next reconciliation or a restart; the
 Python edition always listened.) After it stores a reply that is not sent
@@ -1223,11 +1240,11 @@ binds the socket by the same absolute path that the prompt's command names, so
 a service whose state directory has an absolute path longer than 96 bytes, not
 counting a trailing slash, cannot listen: it logs why and runs on without the
 socket, as does a service that finds something other than a socket of its own
-user at that path. The prompt offers the command only with
-`--offer-reply-command`, because
-the agent must be able to run the service's executable and write the state
-directory. Like `--ignore-text-prefix`, the option applies only to the run it
-is given to.
+user at that path. A reminder or notice prints the exact command only with
+`--offer-reply-command`, because the agent must be able to run the service's
+executable and write the state directory; the command itself works
+un-offered. Like `--ignore-text-prefix`, the option applies only to the run
+it is given to.
 
 An owner or operator can explicitly publish a new root message through the
 configured outbound helper without pretending it is a reply:
@@ -2192,27 +2209,55 @@ second copy could reach the agent.
 
 ### How a prompt asks for replies
 
-Each prompt asks for replies the way the bridge can read them, decided when
-that prompt is composed for the target served then, so a `chat repoint` takes
-effect at the next prompt (#896 chat-receipt-needs-evidence):
+Marker lines are the default for every target the bridge itself reads, on
+every provider (#3055 chat-reply-harvesting-default). Slack and Discord share
+one prompt; only the header's provider word differs. The source is read when
+each prompt is composed, for the target served then, so a `chat repoint` and
+a transcript or log that appears or goes away take effect at the next prompt
+(#896 chat-receipt-needs-evidence), but no source switches the prompt to a
+file:
 
-- **Marker lines** (plus the `chat reply` command where it is offered), where
-  the bridge follows a transcript (Claude Code, Codex or Muse with the
-  transcript found), a headless agent's event log (#1974), or an agentcloud
-  session's history, and, before the
-  transcript reader's first look, for a harness agentctl reads.
-- **The `chat reply` command only**, with no marker lines, where it follows
-  none: a headless agent whose event log is not followed yet, a target adopted with `--harness unknown` (such as an
-  agentterm pane), or one whose transcript was looked for and not found,
-  including one lost mid-session. The footer reads `Nothing you print reaches
-  the chat: send each reply by writing it to a file and running this, once per
-  reply: ...` and, where the bridge is found by caller lookup, `then check it
-  with agentctl chat sent ID`. Blocks such a target prints on its screen anyway
-  are still captured as before; they are never asked for.
+- Muse, Claude Code or Codex with the transcript found, not looked for yet,
+  not found or lost mid-session. Without a transcript the screen is read, and
+  the reader keeps looking.
+- Another named harness, and a target adopted with `--harness unknown`, from
+  the screen.
+- A headless agent with its event log followed, and one whose log is not
+  followed yet or cannot be read now (#1974). The pending log directory is
+  rechecked on every poll and a first open reads the recent tail, so a log
+  that appears after the prompt can still yield that request's blocks.
+- An agentcloud session, from its session history, including an unknown pane
+  viewing one.
+
+A marker prompt never names `agentctl chat reply`, with or without
+`--offer-reply-command`. That option is reminder-and-notice-only: a reminder
+and a mid-turn notice print the exact command only as a fallback for a reply
+the bridge did not capture, or one that must land before the turn ends, and
+`chat help` always gives it in the same terms.
+
+The `chat reply` command only, with no marker lines, is for a bound-thread
+agent, which the bridge never reads (#3073 bound-thread-reply-reader), and
+for the operator-forced mode below. Its footer reads `Nothing you print
+reaches the chat: send each reply by writing it to a file and running this,
+once per reply: ...` and, where the bridge is found by caller lookup, `then
+check it with agentctl chat sent ID`. A bound prompt always gives the explicit
+command. Outbound off asks for neither.
 
 The mode of each request's latest prompt is kept in its request record as
 `reply_mode` (`blocks` or `command`), and `chat status` gives the last prompt's
-as `reply_path`: `command_only`, the `reason`, the agent and when.
+as `reply_path`: `command_only`, the `reason`, the agent and when. The reason
+names the source, such as the screen with no transcript found or the headless
+event log when it appears. `chat help` follows a recorded mode where capture
+is still on, so a request an older build prompted command-only keeps matching
+help. Forced bridge configuration outranks a recorded marker mode, because
+nothing printed is captured then; with none recorded it defaults to the
+marker lines, forced bridge configuration and a bound request excepted.
+
+Harvesting can still miss or delay one reply. A screen may collapse, mangle,
+scroll or redraw a block before a capture reads it, a headless log may never
+appear, and a block written before a tool call may wait for a settled or
+recovery read. Those are per-reply recovery cases for the reminder, the
+notice and `chat help`, not reasons to switch every prompt to a file.
 
 An operator can force the command-only mode whatever the target is, to restart
 a bridge safely while transcript capture is distrusted: `chat run
@@ -2220,8 +2265,9 @@ a bridge safely while transcript capture is distrusted: `chat run
 bridge configuration (`bridge.json`) for every run (the flag overrides the
 key). While forced, prompts give only the `chat reply` command and no reply
 block is captured from the transcript or the screen, including the startup
-recovery scan; blocks printed anyway are not captured, unlike the
-auto-detected command-only modes above, and the capture-miss watch warns
+recovery scan; blocks printed anyway are not captured, and a reminder and a
+mid-turn notice give the command as the way to reply instead of asking for
+marker lines. The capture-miss watch warns
 about such a block and directs the coordinator to the `chat reply` command
 instead of posting the block from the transcript. A `chat repoint` keeps
 the forced mode, whichever switch forced it. Replies sent with `chat
@@ -2395,13 +2441,14 @@ the turn is interrupted, waits in the queue again and earns its receipt only
 when the model does start it. A prompt the queue sets aside untyped, because
 it was cancelled or expired, earns none: the request is `delivery_uncertain`
 and `chat status` gives its stage as `cancelled`. The bridge never reads a screen; it follows the
-wrapper's event log as the agent's transcript (#1974), so while that log is
-followed the prompt gives the marker lines as a TUI target's prompt does, and
-the `chat reply` command remains as the fallback (named where
-`--offer-reply-command` offers it). Only while no log is followed does the
-prompt name the `chat reply` command as the only way to reply. The mode is
-decided when each prompt is composed, so a wrapper that starts after the
-bridge switches the next prompt with no `chat run` restart.
+wrapper's event log as the agent's transcript (#1974), so the prompt gives
+the marker lines as a TUI target's prompt does, with the log followed or not
+followed yet (#3055 chat-reply-harvesting-default). The pending directory is
+rechecked on every poll, so a wrapper that starts after the bridge is followed
+with no `chat run` restart, and its recent tail can still hold a request
+prompted before the log appeared. The `chat reply` command remains the
+fallback a reminder, a notice or `chat help` gives; a marker prompt never
+names it.
 `--stale-composer-clear-after` is off for a headless agent.
 
 Reply reminders work from the event log instead of a pane (#2331). A
@@ -2422,8 +2469,9 @@ latest of those tool calls must come at least 2 minutes after the request's
 input started (`--reply-notice-after DURATION`, 30s to 1h). Both are read from
 the event log's own timestamps, never the bridge's clock, so a slow host cannot
 bring a notice forward. The notice says that a reply written only in thinking
-is not delivered, names the reply IDs and their `chat reply` commands, and
-tells the agent to carry on if it is still working. The bridge records each
+is not delivered, names the reply IDs and the marker lines, gives the exact
+`chat reply` commands only as a fallback where `--offer-reply-command` is on,
+and tells the agent to carry on if it is still working. The bridge records each
 notice in `reply-notices.json` (schema `agentctl-chat-reply-notices/v1`)
 before queueing it, so it comes once per request, across restarts too. One
 the queue refuses is taken back and tried at a later check. Notices need
@@ -2963,7 +3011,7 @@ The reminder is one prompt. For one request it reads:
 ```text
 Chat reply reminder: the chat bridge has received no reply from you to the chat request with reply ID 001 (sent to you 3m ago). A reply written only in your thinking is not delivered: the bridge reads only the ordinary text you print. If you meant to reply, print the reply as ordinary text between two marker lines: an opening line made of the literal prefix `<CHAT_REPLY_`, the reply ID and `>`, and a closing line made of `</CHAT_REPLY_`, the same ID and `>`, each alone on its line and outside code fences. Before you send anything, check whether the bridge already holds a reply: one you printed shortly before this reminder can still be captured just after it was typed. Run this command for each request; a reply it lists reached the bridge, so do not send that reply again:
 001: /path/to/agentctl chat sent --bridge-state /path/to/state --request 4f0c…
-If the request's prompt printed an `agentctl chat reply` command, you can instead write the reply to a file and send it with that command. If a request needs no reply, you answered it another way, or you are still working on it, ignore this reminder; the bridge sends it only once for each request.
+If a block you already printed is not listed, printing it between the marker lines again is the normal fix; the `agentctl chat reply` command `chat help` gives is only a fallback for a reply the bridge did not capture. If a request needs no reply, you answered it another way, or you are still working on it, ignore this reminder; the bridge sends it only once for each request.
 ```
 
 It names up to 32 reply IDs, newest first, each with how long ago its prompt
@@ -2977,8 +3025,10 @@ captured after the reminder was typed from one it never received before
 sending anything again; when a command cannot be printed safely, it names the
 command in general terms instead. With `--offer-reply-command`, it also prints,
 on a line of its own for each request it names, the exact `agentctl chat reply`
-command that request's prompt offered, after the check, unless that would make
-the reminder longer than 16 KiB.
+command, only as a fallback for a reply the bridge did not capture, after the
+check, unless that would make the reminder longer than 16 KiB. Under forced
+command-only replies the reminder asks for no marker lines and gives that
+command as the way to reply.
 
 The service log records each reply as it arrives, with the reply ID its
 request is known by: `chat reply N of request KEY (reply ID ID) was captured

@@ -900,7 +900,8 @@ pub struct BridgeConfiguration {
     /// give only the `agentctl chat reply` command with no marker lines, and reply blocks
     /// read from the coordinator's transcript or screen are not captured at all, including
     /// at startup. Replies sent with `chat reply` still store and post. Absent or false,
-    /// the reply mode is decided per prompt as before; `chat run --command-only-replies`
+    /// prompts give the marker lines for every target the bridge reads (#3055);
+    /// `chat run --command-only-replies`
     /// forces the same mode for one run and overrides this key's recorded reason.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub command_only_replies: bool,
@@ -3177,7 +3178,7 @@ struct RequestRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     blocked: Option<BlockedDelivery>,
     /// How the last prompt typed for this request asked for replies: `command` (only the `chat
-    /// reply` command) or `blocks` (marker lines, and the command where offered) (#896).
+    /// reply` command) or `blocks` (the marker lines) (#896, #3055).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply_mode: Option<String>,
     /// An operator's settlement of an uncertain delivery (`chat settle`, #784).
@@ -7335,21 +7336,23 @@ pub struct BridgeState {
     config: BridgeConfiguration,
     // Admission policy belongs to this process generation, never to serialized configuration.
     ignored_text_prefixes: Arc<[String]>,
-    // Whether request prompts name the `chat reply` command; also process-local.
+    // Whether reply reminders and mid-turn notices print the `chat reply` fallback command;
+    // a request prompt never does (#3055). Also process-local.
     offer_reply_command: bool,
     // How request prompts print agentctl commands; also process-local.
     prompt_commands: PromptCommands,
-    // Whether the coordinator's screen is never read, as for a headless agent, so request prompts
-    // give only the `chat reply` command and no marker lines; also process-local.
+    // Whether prompts give only the `chat reply` command and no marker lines: an
+    // operator-forced switch, or the recorded mode of one request as `chat help`
+    // rebuilds it (#3055). Also process-local.
     command_only_replies: bool,
     // Command-only forced by an operator switch (chat-fallback-dedup), and by which one:
     // prompts give only the `chat reply` command and transcript/screen reply capture is
-    // disabled entirely, unlike the auto-detected command-only modes, whose screen blocks
-    // are still captured. `None` when no switch forces it.
+    // disabled entirely. `None` when no switch forces it.
     command_only_forced: Option<CommandOnlySource>,
     /// The target runs a harness the bridge follows no transcript of, an unknown one driven by
-    /// the generic rules: its prompts give only the `chat reply` command, though blocks seen on
-    /// its screen are still captured (#896 chat-receipt-needs-evidence).
+    /// the generic rules: its prompts give the marker lines and its blocks are captured from
+    /// its screen (#896 chat-receipt-needs-evidence, #3055). This names that source in the
+    /// recorded reply path; it never switches the prompt to the command.
     transcriptless_target: bool,
     /// The target is a headless agent (#1974): it has no composer, so a `/goal` message is
     /// never typed raw, while its replies are read from its event log when one is followed
@@ -7728,15 +7731,18 @@ impl BridgeState {
         Ok(self)
     }
 
-    /// Set whether each request prompt that gives the two marker lines, which only outbound
-    /// replies do, also gives the agent the `chat reply` command, which stores a reply from a file
-    /// at once instead of waiting for the service to read it between those lines. Like ignored
-    /// prefixes, this belongs to this process and is never saved. A prompt gives the command only
-    /// while a file is at this executable's path and every word of the command, that path
-    /// included, prints safely on one line.
+    /// Set whether a reply reminder and a mid-turn notice print the exact `chat reply`
+    /// command, as a fallback for a reply the bridge did not capture or one that must land
+    /// before the turn ends (#3055). A request prompt never names it beside the marker
+    /// lines, so harvesting never reads as one of two equal ways to reply. Like ignored
+    /// prefixes, this belongs to this process and is never saved. A reminder or notice
+    /// gives the command only while a file is at this executable's path and every word of
+    /// the command, that path included, prints safely on one line. An operator-forced
+    /// command-only bridge keeps printing it whatever this says, since the command is
+    /// then the only way to reply.
     #[must_use]
     pub fn with_reply_command_offered(mut self, offered: bool) -> Self {
-        self.offer_reply_command = offered;
+        self.offer_reply_command = offered || self.command_only_forced.is_some();
         self
     }
 
@@ -7749,17 +7755,17 @@ impl BridgeState {
     }
 
     /// Set whether request prompts give the `chat reply` command as the only way to reply, with
-    /// no marker lines, for a coordinator whose screen the service never reads, as a headless
-    /// agent's is not (#594 headless-slack-trial). It implies offering the command. When the
-    /// command cannot be printed, the prompt is refused rather than given marker lines that such
-    /// a coordinator cannot use: the request stays undelivered and each pass logs why.
+    /// no marker lines (#594 headless-slack-trial, #3055). The running service sets this only
+    /// through an operator-forced switch; `chat help` sets it from one request's recorded
+    /// mode, so an older command-only request keeps matching help. A forced switch is current
+    /// capture truth and is never cleared here: a recorded marker mode cannot promise blocks
+    /// nothing captures. It implies offering the command. When the command cannot be printed,
+    /// the prompt is refused rather than given marker lines nothing would capture: the request
+    /// stays undelivered and each pass logs why.
     #[must_use]
     pub fn with_command_only_replies(mut self, command_only: bool) -> Self {
-        self.command_only_replies = command_only;
-        if !command_only {
-            self.command_only_forced = None;
-        }
-        self.offer_reply_command |= command_only;
+        self.command_only_replies = command_only || self.command_only_forced.is_some();
+        self.offer_reply_command |= self.command_only_replies;
         self
     }
 
@@ -7783,9 +7789,9 @@ impl BridgeState {
     }
 
     /// Set whether the target runs a harness the bridge follows no transcript of (an unknown
-    /// harness, driven by the generic rules), so its prompts give only the `chat reply` command
-    /// and no marker lines; marker lines it prints anyway are still captured from its screen
-    /// (#896 chat-receipt-needs-evidence).
+    /// harness, driven by the generic rules), so the recorded reply path names its screen as
+    /// the source of the marker blocks its prompts ask for (#896 chat-receipt-needs-evidence,
+    /// #3055).
     #[must_use]
     pub fn with_transcriptless_target(mut self, transcriptless: bool) -> Self {
         self.transcriptless_target = transcriptless;
@@ -7793,8 +7799,9 @@ impl BridgeState {
     }
 
     /// Set whether the target is a headless agent (#1974): no composer takes a raw `/goal`
-    /// command from it. Its reply mode is decided per prompt by [`Self::reply_mode`] from
-    /// whether its event log is followed, never from this flag alone.
+    /// command from it. With its reader installed, as the service installs one at start and
+    /// on a repoint, its prompts give the marker lines whether its event log is followed yet
+    /// or not (#3055); [`Self::reply_mode`] names the log or the log when it appears.
     #[must_use]
     pub fn with_headless_target(mut self, headless: bool) -> Self {
         self.headless_target = headless;
@@ -8070,6 +8077,12 @@ impl BridgeState {
     pub(crate) fn with_transcript_replies(mut self, source: Box<dyn TranscriptReplies>) -> Self {
         self.transcript_replies = Some(Arc::new(std::sync::Mutex::new(source)));
         self
+    }
+
+    /// Whether a reply-text reader is installed in this process (#3055): a repoint
+    /// retargets an installed one, and installs one only where none is there.
+    pub(crate) fn has_reply_text_reader(&self) -> bool {
+        self.transcript_replies.is_some()
     }
 
     /// Install the live `!who` status probe (#2841).
@@ -13025,10 +13038,10 @@ adding one to the last number in both lines for each later reply.",
             fields.push(format!("message: :email:{number}"));
         }
         let executable = || env::current_exe();
-        // Decided for this delivery, from the target served now (#896): a target whose replies
-        // the bridge does not read from a transcript or session history gets the command only.
-        // A bound thread's agent (#917) always replies by command: the bridge reads only its
-        // own target's screen and transcript, never a bound agent's.
+        // Decided for this delivery, from the target served now (#896, #3055): every target
+        // the bridge reads gets the marker lines, whatever source it reads them from. A bound
+        // thread's agent (#917) always replies by command: the bridge reads only its own
+        // target's screen and transcript, never a bound agent's (#3073).
         let bound = record.target_agent.is_some();
         // A forced switch's reason takes precedence in the recorded reply path
         // (chat-fallback-dedup): it is why nothing is captured at all, which a bound
@@ -13041,10 +13054,13 @@ adding one to the last number in both lines for each later reply.",
             self.reply_mode()
         };
         self.record_reply_path(command_only, reply_path_reason);
+        // Only a command-only prompt names the command (#3055): offering it is
+        // reminder-and-notice-only, so a marker prompt never presents a file as an
+        // equal alternative to harvesting.
         let command = if bound {
             self.explicit_reply_command(key, &reply_id)
         } else {
-            (self.offer_reply_command || command_only)
+            command_only
                 .then(|| self.reply_command(executable(), key, &reply_id))
                 .flatten()
         };
@@ -13075,8 +13091,7 @@ adding one to the last number in both lines for each later reply.",
                 return Err(ChatRuntimeError::invalid(
                     "the `agentctl chat reply` command cannot be printed for this request (no \
                      executable at this process's path, or a word of the command is not \
-                     printable), and a coordinator whose replies the bridge does not read has no \
-                     other way to reply",
+                     printable), and this request has no other way to reply",
                 ));
             };
             if let Some(short) = &short_command {
@@ -13101,10 +13116,7 @@ and running this, once per reply: {command}{sent}"
             // reads an inline `<CHAT_REPLY_N>` there as a malformed reply
             // block and posts false "Chat reply not sent" notices. The
             // marker lines themselves are named in the footer below.
-            fields.push(match &short_command {
-                Some(short) => format!("reply: CHAT_REPLY_{reply_id} or {short}"),
-                None => format!("reply: CHAT_REPLY_{reply_id}"),
-            });
+            fields.push(format!("reply: CHAT_REPLY_{reply_id}"));
             // A reply written only in thinking never reaches the transcript, the event log or
             // the screen, so the bridge has nothing to capture; the prompt says so up front, in
             // the reminder's words (#2386 headless-reply-in-thinking, #292).
@@ -13124,14 +13136,18 @@ and running this, once per reply: {command}{sent}"
     }
 
     /// Whether this bridge's prompts give only the `chat reply` command, and why (#896
-    /// chat-receipt-needs-evidence), decided for each prompt as it is composed, from the
-    /// target served then and what the reader follows now (#1974, owner 241): yes for a target
-    /// driven by the generic rules, a headless target whose event log is not followed yet, or
-    /// one whose transcript the reader looked for and did not find; no where the bridge follows
-    /// a transcript, a headless event log, or an agentcloud session's history, whose reply
-    /// blocks it captures. Before the reader's first look, a target with a harness agentctl
-    /// reads gets blocks. No bridge restart is needed for the mode to switch: the reader
-    /// re-looks on every poll, and this is read again for every prompt.
+    /// chat-receipt-needs-evidence, #3055), decided for each prompt as it is composed, from
+    /// the target served then and what the reader follows now (#1974, owner 241). An
+    /// operator-forced switch says yes here, as does a headless state with no reader at all,
+    /// which the service never serves; a bound thread is decided in the prompt, which
+    /// knows the request. Every target the bridge reads gets the marker lines: a transcript
+    /// found, not looked for yet, not found or lost, a harness driven by the generic rules,
+    /// a headless event log followed or not followed yet, and an agentcloud session's
+    /// history. Capture already read all of those, so the reason names the source instead of
+    /// switching the prompt to a file: the screen where no transcript is followed, and the
+    /// headless log when it appears, whose pending directory the reader rechecks on every
+    /// poll. No bridge restart is needed for the source to change: the reader re-looks, and
+    /// this is read again for every prompt.
     pub(crate) fn reply_mode(&self) -> (bool, &'static str) {
         if let Some(source) = self.command_only_forced {
             return (true, source.reason());
@@ -13142,12 +13158,6 @@ and running this, once per reply: {command}{sent}"
                 "replies are commanded only: the bridge does not read this target's replies",
             );
         }
-        if self.transcriptless_target {
-            return (
-                true,
-                "the target's harness is unknown: no transcript of it is followed",
-            );
-        }
         match self.reply_source() {
             Some(source) if source.headless_log => (
                 false,
@@ -13156,11 +13166,20 @@ and running this, once per reply: {command}{sent}"
             Some(source) if source.path.is_none() && !source.session_history => {
                 if source.evidence == crate::chat_transcript::HEADLESS_NO_LOG_EVIDENCE {
                     (
-                        true,
-                        "the target is headless and its event log is not followed yet",
+                        false,
+                        "replies are read from the target's headless event log when it appears",
+                    )
+                } else if self.transcriptless_target {
+                    (
+                        false,
+                        "replies are read from the target's screen (unknown harness: no \
+                         transcript is followed)",
                     )
                 } else {
-                    (true, "no transcript of the target was found")
+                    (
+                        false,
+                        "replies are read from the target's screen (no transcript found)",
+                    )
                 }
             }
             Some(source) if source.session_history => (
@@ -13171,6 +13190,18 @@ and running this, once per reply: {command}{sent}"
             None if self.transcript_replies.is_some() => {
                 (false, "the transcript reader has not looked yet")
             }
+            // No reader and no source it shared: no poll will open the log, so markers
+            // would promise capture this state does not have (#3055).
+            None if self.headless_target => (
+                true,
+                "replies are commanded only: no reader follows the headless target's event \
+                 log; restart the bridge to harvest",
+            ),
+            None if self.transcriptless_target => (
+                false,
+                "replies are read from the target's screen (unknown harness: no transcript \
+                 is followed)",
+            ),
             None => (false, "replies are read from the target's screen"),
         }
     }
@@ -13178,7 +13209,8 @@ and running this, once per reply: {command}{sent}"
     /// The reply mode the prompt of request `key` recorded when its delivery was submitted
     /// (`true`: it asked only for the `chat reply` command; `false`: it gave the marker
     /// lines), or `None` when no prompt of that request has been recorded. `chat help`
-    /// follows this, so its instructions match the prompt the agent actually got (#1974).
+    /// follows this where capture is still on, so an older command-only prompt keeps
+    /// matching help; forced bridge configuration outranks it (#1974, #3055).
     pub fn recorded_reply_mode(&self, key: &str) -> Option<bool> {
         self.read_request(key)
             .ok()?
@@ -15064,21 +15096,32 @@ write no reply markers and send no replies.\n",
         } else {
             "For each later reply to this request, add one to the last number in both lines"
         };
-        let reply = self
-            .reply_command(executable(), key, reply_id)
-            .unwrap_or_else(|| "(the command cannot be printed for this request)".to_owned());
-        if self.command_only_replies {
+        // A bound thread's agent is never read by this bridge (#3073), recorded mode or
+        // none, and caller lookup names the bridge's own target, so its command is the
+        // explicit one its prompt gave.
+        let bound = self
+            .read_request(key)
+            .is_ok_and(|record| record.target_agent.is_some());
+        let reply = if bound {
+            self.explicit_reply_command(key, reply_id)
+        } else {
+            self.reply_command(executable(), key, reply_id)
+        }
+        .unwrap_or_else(|| "(the command cannot be printed for this request)".to_owned());
+        if bound || self.command_only_replies {
+            let why = if self.command_only_forced.is_some() {
+                "This bridge captures no printed reply blocks: nothing you print reaches \
+                 the chat."
+            } else if bound {
+                "This bridge never reads a bound agent's screen or transcript: nothing you \
+                 print reaches the chat."
+            } else {
+                "This request's prompt gave only the reply command."
+            };
             page.push_str(&format!(
-                "This bridge never reads your screen: nothing you print reaches the chat. Send \
-each reply by writing it to a file and running:\n  {reply}\nRunning it again with the same text \
-sends that text once. If it fails, read its error, fix the cause and run it again.\n"
-            ));
-        } else if self.reply_mode().0 {
-            page.push_str(&format!(
-                "This bridge follows no transcript of yours, so it cannot be relied on to read \
-your replies. Send each reply by writing it to a file and running:\n  {reply}\nRunning it \
-again with the same text sends that text once. If it fails, read its error, fix the cause and run \
-it again.\n"
+                "{why} Send each reply by writing it to a file and running:\n  {reply}\n\
+                 Running it again with the same text sends that text once. If it fails, read \
+                 its error, fix the cause and run it again.\n"
             ));
         } else {
             page.push_str(&format!(
@@ -15107,7 +15150,7 @@ the lines at the end of your turn instead.\n"
                 page.push_str(&format!("Earlier messages in this thread:\n  {command}\n"));
             }
         }
-        if self.prompt_commands.discoverable {
+        if self.prompt_commands.discoverable && !bound {
             if let Some(explicit) = self.explicit_reply_command(key, reply_id) {
                 page.push_str(&format!(
                     "\nIf `agentctl` cannot find this bridge from where you run it, the explicit \
@@ -57150,8 +57193,9 @@ is unknown\n"
 
     #[test]
     fn a_command_only_prompt_gives_the_reply_command_and_no_marker_lines() {
-        // A headless coordinator's screen is never read, so its prompt names only the command,
-        // which sends every reply under the same ID (#594 headless-slack-trial).
+        // A command-only prompt names only the command, which sends every reply under the
+        // same ID (#594 headless-slack-trial). Since #3055 the running service reaches this
+        // shape only by an operator-forced switch or a bound thread, never by target kind.
         let root = temporary("command-only-prompt");
         let state = BridgeState::initialize(&root, config())
             .expect("initialize state")
@@ -57258,7 +57302,10 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         // The prompt gives only the command, and the reply path names the run flag.
         let prompt = state.prompt(&key, "").expect("prompt");
         assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
-        assert!(prompt.contains("chat reply"), "{prompt}");
+        assert!(
+            prompt.contains("chat reply") && prompt.contains("--file"),
+            "{prompt}"
+        );
         let recorded = state.recorded_reply_path().expect("reply path recorded");
         assert_eq!(recorded["command_only"], true, "{recorded}");
         assert_eq!(
@@ -57334,6 +57381,32 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         assert!(state.capture_snapshot("").expect("scan").replies.is_empty());
         let prompt = state.prompt(&key, "").expect("prompt");
         assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        assert!(
+            prompt.contains("chat reply") && prompt.contains("--file"),
+            "{prompt}"
+        );
+        // A run without `--offer-reply-command` does not take the command out of a
+        // config-forced bridge's reminders (#3055).
+        let reminder = state
+            .clone()
+            .with_reply_command_offered(false)
+            .reminder_prompt(
+                &[ReminderCandidate {
+                    key: key.clone(),
+                    reply_id: "001".to_owned(),
+                    delivered_at_millis: 1,
+                }],
+                61_000,
+            );
+        assert!(
+            reminder.contains("captures no printed reply blocks"),
+            "{reminder}"
+        );
+        assert!(
+            reminder.contains(" chat reply --bridge-state "),
+            "{reminder}"
+        );
+        assert!(!reminder.contains("marker lines:"), "{reminder}");
         let recorded = state.recorded_reply_path().expect("reply path recorded");
         assert_eq!(recorded["command_only"], true, "{recorded}");
         assert_eq!(
@@ -57384,8 +57457,19 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
                 .as_deref(),
             Some("worker")
         );
-        // Unforced, the bound thread's own reason is recorded.
-        state.prompt(&key, "").expect("bound prompt");
+        // With no mode recorded yet, help already gives a bound agent the explicit
+        // command (#3055): nobody reads its screen or transcript.
+        let page = state.help_page("001", &key);
+        assert!(page.contains("never reads a bound agent"), "{page}");
+        assert!(page.contains(" chat reply --bridge-state "), "{page}");
+        assert!(page.contains("--file FILE"), "{page}");
+        assert!(!page.contains("The normal way to reply"), "{page}");
+        // Unforced, the bound thread's own reason is recorded, and the prompt is the
+        // one unforced `--file` prompt.
+        let prompt = state.prompt(&key, "").expect("bound prompt");
+        assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        assert!(prompt.contains(" chat reply --bridge-state "), "{prompt}");
+        assert!(prompt.contains("--file FILE"), "{prompt}");
         assert_eq!(
             state.recorded_reply_path().expect("reply path")["reason"],
             "bound thread: replies by the chat reply command"
@@ -57441,6 +57525,12 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
                 "{prompt}"
             );
             assert!(prompt.contains(" chat reply "), "{prompt}");
+            assert!(prompt.contains("--file"), "{prompt}");
+        } else {
+            // Harvesting is the default (#3055): a marker prompt never presents the
+            // reply command or a file as an equal alternative.
+            assert!(!prompt.contains("chat reply"), "{prompt}");
+            assert!(!prompt.contains("--file"), "{prompt}");
         }
         // Only a prompt that asks for printed reply blocks warns that one written in thinking is
         // not delivered (#2386); a command-only prompt already says nothing printed is.
@@ -57459,29 +57549,31 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
     }
 
     #[test]
-    fn an_unknown_harness_gets_a_command_only_prompt_and_its_blocks_are_still_captured() {
-        // #896 chat-receipt-needs-evidence: no transcript of an unknown harness is followed, so
-        // its prompt asks only for `chat reply`. A block it prints anyway is still captured.
+    fn an_unknown_harness_gets_the_marker_prompt_and_its_blocks_are_captured() {
+        // #896 chat-receipt-needs-evidence, #3055: no transcript of an unknown harness is
+        // followed, but its screen is read, so its prompt asks for the marker lines capture
+        // already took. No mode recorded yet, help says the same.
         let root = temporary("transcriptless-prompt");
         let state = BridgeState::initialize(&root, config())
             .expect("initialize state")
             .with_transcriptless_target(true);
         let key = admitted(&state, 1).remove(0);
+        assert_eq!(state.recorded_reply_mode(&key), None);
+        let page = state.help_page("001", &key);
+        assert!(page.contains("The normal way to reply"), "{page}");
         let prompt = prompted(&state, &key);
         let (command_only, mode, status) = reply_mode_of(&state, &key, &prompt);
-        assert!(command_only, "{prompt}");
-        assert_eq!(mode, "command");
-        assert_eq!(status["command_only"], true, "{status}");
-        assert!(
-            status["reason"]
-                .as_str()
-                .unwrap()
-                .contains("harness is unknown"),
+        assert!(!command_only, "{prompt}");
+        assert_eq!(mode, "blocks");
+        assert_eq!(status["command_only"], false, "{status}");
+        assert_eq!(
+            status["reason"],
+            "replies are read from the target's screen (unknown harness: no transcript is followed)",
             "{status}"
         );
         assert_eq!(
             state
-                .capture_snapshot(&reply_block("001", "Printed anyway."))
+                .capture_snapshot(&reply_block("001", "Printed between the lines."))
                 .expect("capture")
                 .replies,
             [(key, vec![1])]
@@ -57490,10 +57582,10 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
     }
 
     #[test]
-    fn a_followed_transcript_gets_the_block_prompt_and_losing_it_switches_to_the_command() {
-        // #896: Claude Code with its transcript found keeps today's prompt; when the transcript is
-        // lost mid-session, the next prompt asks only for `chat reply`, and finding it again
-        // brings the blocks back.
+    fn a_followed_transcript_gets_the_block_prompt_and_losing_it_keeps_it_from_the_screen() {
+        // #896, #3055: with its transcript found a known harness gets the marker prompt; lost
+        // mid-session, the next prompt still does, from the screen capture already read, and a
+        // block printed then is captured. Finding it again names the transcript.
         let root = temporary("transcript-lost-prompt");
         let source = reply_source(Some("/t/s-1.jsonl"), false);
         let state = BridgeState::initialize(&root, config())
@@ -57508,11 +57600,18 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         set_reply_source(&source, None, false);
         let prompt = prompted(&state, &keys[1]);
         let (command_only, mode, status) = reply_mode_of(&state, &keys[1], &prompt);
-        assert!(command_only, "{prompt}");
-        assert_eq!(mode, "command");
-        assert!(
-            status["reason"].as_str().unwrap().contains("no transcript"),
+        assert!(!command_only, "{prompt}");
+        assert_eq!(mode, "blocks");
+        assert_eq!(
+            status["reason"], "replies are read from the target's screen (no transcript found)",
             "{status}"
+        );
+        assert_eq!(
+            state
+                .capture_snapshot(&reply_block("002", "From the screen."))
+                .expect("capture")
+                .replies,
+            [(keys[1].clone(), vec![1])]
         );
         set_reply_source(&source, Some("/t/s-2.jsonl"), false);
         let prompt = prompted(&state, &keys[2]);
@@ -57524,7 +57623,7 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         );
         assert_eq!(
             state.read_request(&keys[1]).unwrap().reply_mode.as_deref(),
-            Some("command")
+            Some("blocks")
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
@@ -57545,11 +57644,11 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
     }
 
     #[test]
-    fn a_headless_targets_prompt_switches_per_prompt_with_its_event_log() {
-        // #1974 (owner 241): a headless target's reply mode is decided when each prompt is
-        // composed, with no bridge restart: no event log followed yet asks only for
-        // `chat reply`; once the log is followed the marker prompt returns; losing it switches
-        // back. Each request keeps the mode its own prompt had.
+    fn a_headless_target_gets_markers_before_and_after_its_event_log_is_followed() {
+        // #1974 (owner 241), #3055: the source is read when each prompt is composed, with no
+        // bridge restart, and every prompt gives the marker lines: no log followed yet names
+        // the log when it appears, whose pending directory is rechecked on every poll; once
+        // followed it names the log; losing it names the log when it appears again.
         let root = temporary("headless-per-prompt-mode");
         let source = crate::chat_transcript::SharedReplySource::default();
         set_headless_source(&source, false);
@@ -57560,13 +57659,11 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         let keys = admitted(&state, 3);
         let prompt = prompted(&state, &keys[0]);
         let (command_only, mode, status) = reply_mode_of(&state, &keys[0], &prompt);
-        assert!(command_only, "{prompt}");
-        assert_eq!(mode, "command");
-        assert!(
-            status["reason"]
-                .as_str()
-                .unwrap()
-                .contains("event log is not followed"),
+        assert!(!command_only, "{prompt}");
+        assert_eq!(mode, "blocks");
+        assert_eq!(
+            status["reason"],
+            "replies are read from the target's headless event log when it appears",
             "{status}"
         );
         set_headless_source(&source, true);
@@ -57583,74 +57680,213 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         );
         set_headless_source(&source, false);
         let prompt = prompted(&state, &keys[2]);
-        assert!(reply_mode_of(&state, &keys[2], &prompt).0, "{prompt}");
+        assert!(!reply_mode_of(&state, &keys[2], &prompt).0, "{prompt}");
         assert_eq!(
             state.read_request(&keys[1]).unwrap().reply_mode.as_deref(),
             Some("blocks")
+        );
+        // The service installs that reader at start and on a repoint to a headless target.
+        // A state with none at all must not promise a log no poll will open.
+        let mut unread = state.clone();
+        unread.reply_source = None;
+        unread.transcript_replies = None;
+        assert_eq!(
+            unread.reply_mode(),
+            (
+                true,
+                "replies are commanded only: no reader follows the headless target's event \
+                 log; restart the bridge to harvest"
+            )
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
     fn a_request_records_the_reply_mode_its_prompt_used_for_chat_help() {
-        // #1974: `chat help` follows the request's recorded mode, not the target's kind:
-        // a headless target whose log is followed records `blocks`, one without records
-        // `command`, and a request never submitted records none.
+        // #1974, #3055: `chat help` follows the request's recorded mode only where capture
+        // is still on. A headless target records `blocks` with its log followed or not, and
+        // with none recorded help already gives the marker lines; a request an older build
+        // prompted command-only keeps matching help, but forced bridge configuration outranks
+        // a recorded marker request, because nothing printed is captured then.
         let root = temporary("headless-recorded-mode");
         let source = crate::chat_transcript::SharedReplySource::default();
-        set_headless_source(&source, true);
+        set_headless_source(&source, false);
         let state = BridgeState::initialize(&root, config())
             .expect("initialize state")
             .with_headless_target(true)
             .with_reply_source(source.clone());
-        let keys = admitted(&state, 2);
+        let keys = admitted(&state, 4);
         assert_eq!(state.recorded_reply_mode(&keys[0]), None);
+        let page = state.help_page("001", &keys[0]);
+        assert!(page.contains("The normal way to reply"), "{page}");
         let _ = prompted(&state, &keys[0]);
         assert_eq!(state.recorded_reply_mode(&keys[0]), Some(false));
-        // The help page a `chat help` that follows the recorded mode builds names markers.
-        let page = state
-            .clone()
-            .with_command_only_replies(state.recorded_reply_mode(&keys[0]).expect("mode"))
-            .help_page("001", &keys[0]);
-        assert!(page.contains("The normal way to reply"), "{page}");
-        set_headless_source(&source, false);
+        set_headless_source(&source, true);
         let _ = prompted(&state, &keys[1]);
-        assert_eq!(state.recorded_reply_mode(&keys[1]), Some(true));
+        assert_eq!(state.recorded_reply_mode(&keys[1]), Some(false));
+        // The help page a `chat help` that follows the recorded mode builds names markers
+        // while capture is on, but a forced switch applied afterwards outranks that record:
+        // applying the recorded marker mode cannot clear the switch, as the command does it.
         let page = state
             .clone()
             .with_command_only_replies(state.recorded_reply_mode(&keys[1]).expect("mode"))
             .help_page("002", &keys[1]);
+        assert!(page.contains("The normal way to reply"), "{page}");
+        let page = state
+            .clone()
+            .with_forced_command_only_replies(CommandOnlySource::BridgeConfig)
+            .with_command_only_replies(state.recorded_reply_mode(&keys[1]).expect("mode"))
+            .help_page("002", &keys[1]);
         assert!(
-            page.contains("nothing you print reaches the chat"),
+            page.contains("captures no printed reply blocks: nothing you print reaches the chat"),
+            "{page}"
+        );
+        assert!(page.contains("--file"), "{page}");
+        assert!(!page.contains("The normal way to reply"), "{page}");
+        // An older command-only prompt, as its delivery record says.
+        let older = state.clone().with_command_only_replies(true);
+        let _ = prompted(&older, &keys[2]);
+        assert_eq!(state.recorded_reply_mode(&keys[2]), Some(true));
+        let page = state
+            .clone()
+            .with_command_only_replies(state.recorded_reply_mode(&keys[2]).expect("mode"))
+            .help_page("003", &keys[2]);
+        assert!(
+            page.contains("This request's prompt gave only the reply command"),
+            "{page}"
+        );
+        assert!(page.contains("--file"), "{page}");
+        assert!(!page.contains("The normal way to reply"), "{page}");
+        // None recorded, forced: the command, and why.
+        assert_eq!(state.recorded_reply_mode(&keys[3]), None);
+        let page = state
+            .clone()
+            .with_forced_command_only_replies(CommandOnlySource::BridgeConfig)
+            .help_page("004", &keys[3]);
+        assert!(
+            page.contains("captures no printed reply blocks: nothing you print reaches the chat"),
             "{page}"
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
     #[test]
-    fn a_repoint_from_an_agentcloud_session_to_an_unknown_pane_switches_the_next_prompt() {
-        // #896: the consumer's bridge served an agentcloud session, whose replies come from its
-        // history, then was repointed at runtime to an agentterm pane (an unknown harness). The
-        // next prompt asks only for `chat reply`; repointed back, the blocks return.
+    fn a_repoint_from_an_agentcloud_session_to_an_unknown_pane_keeps_the_marker_prompt() {
+        // #896, #3055: a bridge served an agentcloud session, whose replies come from its
+        // history, then was repointed at runtime to a pane running an unknown harness. Every
+        // prompt gives the marker lines; only the recorded source changes, to the screen and
+        // back to the session history. An unknown pane viewing a session keeps the history.
         let root = temporary("repoint-cloud-unknown-prompt");
         let source = reply_source(None, true);
         let cloud = BridgeState::initialize(&root, config())
             .expect("initialize state")
-            .with_reply_source(source)
+            .with_reply_source(source.clone())
             .serving("coordinator", false, true, false);
-        let keys = admitted(&cloud, 3);
+        let keys = admitted(&cloud, 4);
         let prompt = prompted(&cloud, &keys[0]);
-        assert!(!reply_mode_of(&cloud, &keys[0], &prompt).0, "{prompt}");
+        let (command_only, _, status) = reply_mode_of(&cloud, &keys[0], &prompt);
+        assert!(!command_only, "{prompt}");
+        assert_eq!(
+            status["reason"], "replies are read from the agentcloud session's history",
+            "{status}"
+        );
+        // The reader a repoint retargets shares the new agent's source; this fixture has no
+        // reader, so it shares what that look leaves.
         let pane = cloud.serving("coordinator-tui", false, false, true);
+        set_reply_source(&source, None, false);
         let prompt = prompted(&pane, &keys[1]);
         let (command_only, mode, status) = reply_mode_of(&pane, &keys[1], &prompt);
-        assert!(command_only, "{prompt}");
-        assert_eq!(mode, "command");
+        assert!(!command_only, "{prompt}");
+        assert_eq!(mode, "blocks");
         assert_eq!(status["agent_name"], "coordinator-tui", "{status}");
+        assert!(
+            status["reason"]
+                .as_str()
+                .unwrap()
+                .contains("unknown harness"),
+            "{status}"
+        );
+        // An unknown pane viewing an agentcloud session is read from that history.
+        set_reply_source(&source, None, true);
+        let prompt = prompted(&pane, &keys[2]);
+        let (command_only, _, status) = reply_mode_of(&pane, &keys[2], &prompt);
+        assert!(!command_only, "{prompt}");
+        assert_eq!(
+            status["reason"], "replies are read from the agentcloud session's history",
+            "{status}"
+        );
         let back = pane.serving("coordinator", false, true, false);
-        let prompt = prompted(&back, &keys[2]);
-        assert!(!reply_mode_of(&back, &keys[2], &prompt).0, "{prompt}");
+        let prompt = prompted(&back, &keys[3]);
+        assert!(!reply_mode_of(&back, &keys[3], &prompt).0, "{prompt}");
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn marker_prompts_are_provider_independent_for_each_known_harness() {
+        // #3055: Slack and Discord share one prompt, so for Muse, Claude Code and Codex the
+        // found-transcript and no-transcript prompts differ only in the header's provider
+        // word. The command is offered for reminders throughout and never appears. The state
+        // itself is harness-blind past the reader's source, which is what this pins: each
+        // named harness is one the shared library reads a transcript of.
+        let normalize = |prompt: &str, provider: &str| {
+            let prompt = prompt.replace(&format!("via {provider} "), "via PROVIDER ");
+            // The header's delivered-later words are read from the clock at typing.
+            match prompt.find(", delivered ") {
+                Some(at) => match prompt[at..].find(" · ") {
+                    Some(end) => format!("{}{}", &prompt[..at], &prompt[at + end..]),
+                    None => prompt,
+                },
+                None => prompt,
+            }
+        };
+        for harness in ["muse", "claude", "codex"] {
+            assert!(
+                agent_harness::transcript(harness).is_some(),
+                "{harness} has a transcript reader"
+            );
+            let mut prompts = Vec::new();
+            for provider in ["slack", "discord"] {
+                let root = temporary(&format!("harvesting-{harness}-{provider}"));
+                let mut configuration = config();
+                configuration.subscription_plugin = provider.to_owned();
+                let path = format!("/t/{harness}.jsonl");
+                let source = reply_source(Some(&path), false);
+                let state = BridgeState::initialize(&root, configuration)
+                    .expect("initialize state")
+                    .with_reply_source(source.clone())
+                    .with_reply_command_offered(true)
+                    .with_prompt_commands(PromptCommands {
+                        bare: true,
+                        discoverable: true,
+                    });
+                let keys = admitted(&state, 2);
+                let found = prompted(&state, &keys[0]);
+                let (command_only, mode, status) = reply_mode_of(&state, &keys[0], &found);
+                assert!(!command_only, "{found}");
+                assert_eq!(mode, "blocks");
+                assert_eq!(
+                    status["reason"], "replies are read from the target's transcript",
+                    "{status}"
+                );
+                set_reply_source(&source, None, false);
+                let lost = prompted(&state, &keys[1]);
+                let (command_only, mode, status) = reply_mode_of(&state, &keys[1], &lost);
+                assert!(!command_only, "{lost}");
+                assert_eq!(mode, "blocks");
+                assert!(lost.contains("<CHAT_REPLY_002>"), "{lost}");
+                assert_eq!(
+                    status["reason"],
+                    "replies are read from the target's screen (no transcript found)",
+                    "{status}"
+                );
+                prompts.push((normalize(&found, provider), normalize(&lost, provider)));
+                fs::remove_dir_all(root).expect("cleanup");
+            }
+            assert_eq!(
+                prompts[0], prompts[1],
+                "{harness}: slack and discord differ"
+            );
+        }
     }
 
     /// A registry holding `record` as the bridge's agent (`coordinator`), with `profiles` as its
@@ -57882,7 +58118,10 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
     }
 
     #[test]
-    fn a_prompt_gives_the_reply_command_only_when_offered_and_printable() {
+    fn a_marker_prompt_never_names_the_reply_command_even_when_it_is_offered() {
+        // #3055: `--offer-reply-command` is reminder-and-notice-only. Offered or not,
+        // discoverable or not, a marker prompt asks for the two lines and nothing else;
+        // `chat help` still gives the exact fallback command.
         let root = temporary("reply-command-prompt");
         let state = BridgeState::initialize(&root, config())
             .expect("initialize state")
@@ -57903,8 +58142,7 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
                 .expect("UTF-8 test executable"),
         )
         .expect("printable test executable");
-        // The explicit command is long, so the prompt leaves it to `chat help` (#707
-        // chat-prompt-anatomy).
+        // The prompt leaves the command to `chat help` (#707 chat-prompt-anatomy, #3055).
         assert!(
             prompt.ends_with(&format!(
                 "each in its own pair of the same two lines (the same reply ID for every reply to this request). {THINKING_NOT_SENT}\nIf you have trouble, run: {program} chat \
@@ -57926,7 +58164,8 @@ help --bridge-state {root_word} 001"
         }
         fs::remove_dir_all(root).expect("cleanup");
 
-        // Found by caller lookup, the header and footer name the short commands.
+        // Found by caller lookup, the header names only the markers and the footer the short
+        // help command: never `CHAT_REPLY_001 or agentctl chat reply 001`.
         let root = temporary("reply-command-short-prompt");
         let state = BridgeState::initialize(&root, config())
             .expect("initialize state")
@@ -57938,7 +58177,7 @@ help --bridge-state {root_word} 001"
         let key = admitted(&state, 1).remove(0);
         let prompt = prompted(&state, &key);
         assert!(
-            prompt.contains(" · reply: CHAT_REPLY_001 or agentctl chat reply 001]\n"),
+            prompt.contains(" · reply: CHAT_REPLY_001]\n") && !prompt.contains("chat reply"),
             "{prompt}"
         );
         assert!(
@@ -57964,7 +58203,7 @@ help 001"
         }
         fs::remove_dir_all(root).expect("cleanup");
 
-        // Not offered, or without outbound chat, no prompt names the command.
+        // Not offered either, or without outbound chat, no prompt names the command.
         let (state, key, _, root) = open_request("reply-command-not-offered");
         let prompt = prompted(&state, &key);
         assert!(prompt.contains("<CHAT_REPLY_001>"), "{prompt}");

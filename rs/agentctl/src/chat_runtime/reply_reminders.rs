@@ -433,7 +433,9 @@ then start again from that time",
     /// the `agentctl chat sent --request` command that lists that request's replies, since a reply
     /// printed shortly before the reminder can be captured just after it was typed (#260
     /// reminder-capture-race). With `chat run --offer-reply-command` it also prints, for each
-    /// request it names, the `agentctl chat reply` command that request's prompt offered. A
+    /// request it names, the exact `agentctl chat reply` command, only as a fallback for a
+    /// reply the bridge did not capture (#3055); under forced command-only replies it gives
+    /// that command as the way to reply and asks for no marker lines. A
     /// command that cannot be printed, or a text longer than its bound, falls back to general
     /// terms. It spells the marker lines out in parts, so that no row of it forms a marker
     /// however the terminal wraps it.
@@ -463,15 +465,28 @@ then start again from that time",
             }
             format!("the chat requests with reply IDs {ids}")
         };
-        let lead = format!(
-            "Chat reply reminder: the chat bridge has received no reply from you to {subject}. A \
+        let command_only = self.reply_mode().0;
+        let lead = if command_only {
+            format!(
+                "Chat reply reminder: the chat bridge has received no reply from you to \
+                 {subject}. This bridge captures no printed reply blocks, so nothing you print \
+                 reaches the chat."
+            )
+        } else {
+            format!(
+                "Chat reply reminder: the chat bridge has received no reply from you to {subject}. A \
 reply written only in your thinking is not delivered: the bridge reads only the ordinary text you \
 print. If you meant to reply, print the reply as ordinary text between two marker lines: an \
 opening line made of the literal prefix `<CHAT_REPLY_`, the reply ID and `>`, and a closing line \
 made of `</CHAT_REPLY_`, the same ID and `>`, each alone on its line and outside code fences."
-        );
-        let check_lead = "Before you send anything, check whether the bridge already holds a \
-reply: one you printed shortly before this reminder can still be captured just after it was typed.";
+            )
+        };
+        let check_lead = if command_only {
+            "Before you send anything, check whether the bridge already holds a reply."
+        } else {
+            "Before you send anything, check whether the bridge already holds a \
+reply: one you printed shortly before this reminder can still be captured just after it was typed."
+        };
         let general_check = format!(
             "{check_lead} `agentctl chat sent --bridge-state DIR --request KEY` lists the replies the \
 bridge holds for a request; a reply it lists reached the bridge, so do not send that reply again."
@@ -497,10 +512,15 @@ bridge, so do not send that reply again:\n{lines}\n"
             );
         let generic_with = |check: &str| {
             let separator = if check.ends_with('\n') { "" } else { " " };
-            format!(
-                "{lead} {check}{separator}If the request's prompt printed an `agentctl chat reply` \
-command, you can instead write the reply to a file and send it with that command. {close}"
-            )
+            let tail = if command_only {
+                "Send each reply by writing it to a file and running the `agentctl chat reply` \
+                 command `chat help` gives."
+            } else {
+                "If a block you already printed is not listed, printing it between the marker \
+                 lines again is the normal fix; the `agentctl chat reply` command `chat help` \
+                 gives is only a fallback for a reply the bridge did not capture."
+            };
+            format!("{lead} {check}{separator}{tail} {close}")
         };
         // The composed prompt also carries the bridge tag (#2817).
         let budget = MAX_REPLY_REMINDER_PROMPT_BYTES - super::BRIDGE_TAG.len() - "NOTICE: ".len();
@@ -526,11 +546,16 @@ command, you can instead write the reply to a file and send it with that command
         } else {
             "PATH_TO_YOUR_REPLY"
         };
-        let offered = format!(
-            "{lead} {check}{separator}Otherwise you can write the reply to a file, without the two \
-lines, and send it with `agentctl chat reply`, putting the file's path in place of \
-{placeholder}:\n{commands}\n{close}"
-        );
+        let intro = if command_only {
+            "Write each reply to a file and send it with `agentctl chat reply`, putting the \
+             file's path in place of"
+        } else {
+            "Only as a fallback for a reply the bridge did not capture, you can write the \
+             reply to a file, without the two lines, and send it with `agentctl chat reply`, \
+             putting the file's path in place of"
+        };
+        let offered =
+            format!("{lead} {check}{separator}{intro} {placeholder}:\n{commands}\n{close}");
         if offered.len() <= budget {
             offered
         } else {
@@ -1422,6 +1447,13 @@ request with reply ID 001 (sent to you 3m ago)."
             "{one}"
         );
         assert!(one.contains("`agentctl chat reply`"), "{one}");
+        // Markers first (#3055): the command is a fallback `chat help` gives, never one
+        // the prompt printed beside them.
+        assert!(
+            one.contains("only a fallback for a reply the bridge did not capture"),
+            "{one}"
+        );
+        assert!(!one.contains("prompt printed"), "{one}");
         assert!(one.contains("only once for each request"), "{one}");
         // It says to check what the bridge holds before sending anything, with the exact
         // command for the request (#260 reminder-capture-race).
@@ -1476,9 +1508,14 @@ request with reply ID 001 (sent to you 3m ago)."
             "{listed}"
         );
 
-        // With `chat run --offer-reply-command`, each named request's command is printed.
+        // With `chat run --offer-reply-command`, each named request's exact command is
+        // printed here and only here, as that fallback (#3055).
         let offering = state.clone().with_reply_command_offered(true);
         let offered = offering.reminder_prompt(&[request(7, now - 60_000)], now);
+        assert!(
+            offered.contains("Only as a fallback for a reply the bridge did not capture"),
+            "{offered}"
+        );
         assert!(
             offered.contains("send it with `agentctl chat reply`"),
             "{offered}"

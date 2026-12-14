@@ -21477,8 +21477,8 @@ its drain would also type, so it was not queued",
     ) -> Result<String> {
         let _lock = self.lock_with_runtime(agent_name, runtime)?;
         let record = self.load(agent_name)?;
-        // A headless agent has no screen: the bridge reads none of its replies, which it sends
-        // only through `agentctl chat reply`, and no screen holds a reply block.
+        // A headless agent has no screen: the bridge reads its replies from its event log,
+        // and no screen holds a reply block.
         if record.is_headless() {
             return Ok(String::new());
         }

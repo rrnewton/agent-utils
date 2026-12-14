@@ -55,6 +55,8 @@ const NOTICE_MESSAGE_PREFIX: &str = "chat-capture-miss-";
 const HELD_NOTICE_PREFIX: &str = "chat-held-replies-";
 /// Most held replies a notice names, with their commands.
 const MAX_HELD_LISTED: usize = 10;
+/// Most untimed blocks remembered as first seen before the memory starts over.
+const MAX_UNTIMED_SEEN: usize = 4_096;
 
 /// A notice to the coordinator that is typed as a reply reminder is, until it is given.
 #[derive(Debug)]
@@ -299,6 +301,9 @@ pub(crate) struct ReplySourceWatch {
     grace: Duration,
     /// The misses known, by request key.
     told: BTreeMap<String, Told>,
+    /// Untimed transcript blocks, by request key and body digest: when this
+    /// watch first saw each, in Unix milliseconds (#3055).
+    untimed_seen: BTreeMap<(String, String), u64>,
     /// The last failure to bind, logged once until it changes.
     bind_problem: Option<String>,
     /// The record last written, written again only when it changes.
@@ -333,6 +338,7 @@ impl Default for ReplySourceWatch {
         Self {
             grace: CAPTURE_MISS_GRACE,
             told: BTreeMap::new(),
+            untimed_seen: BTreeMap::new(),
             bind_problem: None,
             written: None,
             held_told: BTreeSet::new(),
@@ -487,7 +493,7 @@ impl ReplySourceWatch {
         // Asked, worked on, never printed (#2205, second cause): no block exists to post
         // from the transcript, so the owner and the coordinator are only told, and nothing
         // is held, dropped or delayed (warn-and-deliver).
-        let never_printed = find_never_printed(
+        let mut never_printed = find_never_printed(
             &candidates,
             &state.transcript_blocks(),
             &state.transcript_tool_times(),
@@ -696,6 +702,11 @@ impl ReplySourceWatch {
                 },
             );
         }
+        // The scans and posts above can take long enough for the coordinator to
+        // print the reply while they run, with capture still behind this step
+        // (#3055, reply 126). Recheck a fresh transcript poll before any warning
+        // is built, and again before a coordinator notice is typed.
+        self.drop_settled_never_printed(state, &mut never_printed);
         for miss in &never_printed {
             if self.told.contains_key(&told_key(miss)) {
                 continue;
@@ -904,6 +915,140 @@ impl ReplySourceWatch {
         }
     }
 
+    /// Drop the never-printed misses in `pending` and among those already told
+    /// that a fresh transcript poll settles (#3055, reply 126): the transcript
+    /// now holds a timed block for the request, which the delayed capture will
+    /// store, or the request is no longer delivered and unanswered. Capture can
+    /// be a whole slow owner-loop step behind the transcript, so a miss judged
+    /// at the start of a step must not warn at its end without this recheck. An
+    /// uncaptured block is not judged here: this step already tried to post it,
+    /// and forced command-only replies capture nothing by design.
+    ///
+    /// A block with no time only defers its warning, one grace from when this
+    /// watch first saw it. A headless log always stamps its text, but a Muse,
+    /// Claude Code or Codex line whose time is missing or unreadable has none,
+    /// and transcript capture skips it: its ID alone cannot date it, so it may
+    /// be an old block, and settling on it for good would erase the only
+    /// recovery when the screen never shows it. The grace outlasts the screen
+    /// fallback, so a screen capture still behind it can answer the request
+    /// first; still unanswered after it, the warning goes out. Forced
+    /// command-only replies defer nothing, because they capture no screen
+    /// block either. A miss already told to the owner is kept while deferred,
+    /// so the owner is not warned again when the grace runs out; the deferred
+    /// keys are returned, so the coordinator is not typed to meanwhile.
+    fn drop_settled_never_printed(
+        &mut self,
+        state: &BridgeState,
+        pending: &mut Vec<Miss>,
+    ) -> BTreeSet<String> {
+        if pending.is_empty()
+            && !self
+                .told
+                .values()
+                .any(|told| told.kind == Kind::NeverPrinted)
+        {
+            return BTreeSet::new();
+        }
+        let blocks = state.transcript_blocks();
+        let candidates = state
+            .reply_reminder_candidates()
+            .ok()
+            .map(|found| found.candidates);
+        if let Some(found) = &candidates {
+            self.untimed_seen
+                .retain(|(key, _), _| found.iter().any(|candidate| candidate.key == *key));
+        }
+        if self.untimed_seen.len() > MAX_UNTIMED_SEEN {
+            // A bound: forgetting only restarts a deferral.
+            self.untimed_seen.clear();
+        }
+        let now = chat_runtime::unix_millis();
+        let grace = u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX);
+        let untimed_blocks = if state.forced_command_only().is_some() {
+            &[][..]
+        } else {
+            &blocks[..]
+        };
+        // Each miss judged once, however it is held.
+        #[derive(Clone, Copy)]
+        enum Recheck {
+            Settled,
+            /// Deferred, and whether this scan first saw the block: a deferral
+            /// already logged is rejudged at every scan, silently.
+            Deferred(bool),
+        }
+        let mut dropped: BTreeMap<String, (String, Recheck)> = BTreeMap::new();
+        let mut misses: BTreeMap<String, Miss> = BTreeMap::new();
+        for miss in pending.iter().chain(
+            self.told
+                .values()
+                .filter(|told| told.kind == Kind::NeverPrinted)
+                .map(|told| &told.miss),
+        ) {
+            misses.entry(told_key(miss)).or_insert_with(|| miss.clone());
+        }
+        for (key, miss) in misses {
+            let printed = blocks.iter().any(|block| {
+                block.identifier == miss.reply_id
+                    && block.at_millis.is_some_and(|at| at >= miss.block_at_millis)
+            });
+            let answered = candidates
+                .as_ref()
+                .is_some_and(|found| !found.iter().any(|candidate| candidate.key == miss.key));
+            if printed || answered {
+                dropped.insert(key, (miss.reply_id, Recheck::Settled));
+                continue;
+            }
+            let mut deferred = false;
+            let mut fresh = false;
+            for block in untimed_blocks
+                .iter()
+                .filter(|block| block.identifier == miss.reply_id && block.at_millis.is_none())
+            {
+                let seen = (
+                    miss.key.clone(),
+                    chat_runtime::transcript_digest_hex(&miss.key, &block.body),
+                );
+                let (first, new) = match self.untimed_seen.entry(seen) {
+                    std::collections::btree_map::Entry::Occupied(held) => (*held.get(), false),
+                    std::collections::btree_map::Entry::Vacant(held) => (*held.insert(now), true),
+                };
+                if now.saturating_sub(first) < grace {
+                    deferred = true;
+                    fresh |= new;
+                }
+            }
+            if deferred {
+                dropped.insert(key, (miss.reply_id, Recheck::Deferred(fresh)));
+            }
+        }
+        pending.retain(|miss| !dropped.contains_key(&told_key(miss)));
+        self.told.retain(|key, told| {
+            told.kind != Kind::NeverPrinted
+                || !matches!(dropped.get(key), Some((_, Recheck::Settled)))
+        });
+        for (reply_id, recheck) in dropped.values() {
+            match recheck {
+                Recheck::Deferred(true) => service_log(format_args!(
+                    "agentctl: capture-miss warning for reply ID {reply_id} deferred: the \
+                     transcript holds a block for it with no time, which no transcript capture \
+                     stores, so a screen capture is given the grace first"
+                )),
+                Recheck::Settled => service_log(format_args!(
+                    "agentctl: capture-miss warning for reply ID {reply_id} settled before it was \
+                     sent: the transcript or the request record now holds its reply"
+                )),
+                Recheck::Deferred(false) => {}
+            }
+        }
+        dropped
+            .into_iter()
+            .filter_map(|(key, (_, recheck))| {
+                matches!(recheck, Recheck::Deferred(_)).then_some(key)
+            })
+            .collect()
+    }
+
     /// Give the coordinator each notice it has not been given, as a reply reminder is typed.
     fn tell_coordinator<A: ManagedApi + ?Sized>(
         &mut self,
@@ -914,7 +1059,10 @@ impl ReplySourceWatch {
         now: u64,
     ) {
         let retry = u64::try_from(NOTICE_RETRY.as_millis()).unwrap_or(u64::MAX);
-        for told in self.told.values_mut() {
+        for key in self.told.keys().cloned().collect::<Vec<_>>() {
+            let Some(told) = self.told.get(&key) else {
+                continue;
+            };
             if told.coordinator
                 || told
                     .tried_at_millis
@@ -923,6 +1071,20 @@ impl ReplySourceWatch {
             {
                 continue;
             }
+            // Posting the owner's warnings, and typing an earlier notice, can
+            // take long enough for this reply to be printed meanwhile (#3055,
+            // reply 126): recheck immediately before this notice is typed.
+            let never_printed = told.kind == Kind::NeverPrinted;
+            if never_printed
+                && self
+                    .drop_settled_never_printed(state, &mut Vec::new())
+                    .contains(&key)
+            {
+                continue;
+            }
+            let Some(told) = self.told.get_mut(&key) else {
+                continue;
+            };
             told.tried_at_millis = Some(now);
             told.attempts += 1;
             let notice = PendingReminder {

@@ -228,13 +228,13 @@ pub(super) fn apply_pending<A: ManagedApi + ?Sized>(
     };
     // Whether the new agent is headless or agentcloud, learned while validating it, so the
     // retargeted state does not depend on a second registry read after the outcome is recorded.
-    // A headless target replies only by command and is receipted when its wrapper starts a
-    // prompt; a cloud target prints reply markers in its session output (which the bridge
-    // reads) and is receipted when its prompt is journaled, so it is not command-only.
+    // A headless target's marker replies are read from its event log and it is receipted
+    // when its wrapper starts a prompt; a cloud target prints reply markers in its session
+    // output (which the bridge reads) and is receipted when its prompt is journaled.
     let headless = std::cell::Cell::new(false);
     let cloud = std::cell::Cell::new(false);
-    // A target driven by the generic rules has no transcript the bridge reads, so it replies by
-    // command (#896 chat-receipt-needs-evidence).
+    // A target driven by the generic rules has no transcript the bridge reads, so its marker
+    // blocks are captured from its screen (#896 chat-receipt-needs-evidence, #3055).
     let unknown = std::cell::Cell::new(false);
     let validate = |agent: &str, pane: Option<&str>| {
         cloud.set(manager.is_cloud(agent).unwrap_or(false));
@@ -279,6 +279,14 @@ pub(super) fn apply_pending<A: ManagedApi + ?Sized>(
     }
     let headless = headless.get();
     let next = state.serving(&outcome.agent_name, headless, cloud.get(), unknown.get());
+    // A screen-setting pane start installed no reader to retarget (#3055), and a
+    // headless target's event log is its only source: install one now, whatever that
+    // setting said. An installed reader was already retargeted and is kept.
+    let next = if headless {
+        super::with_reply_text_reader(next, manager.registry().to_path_buf(), true, None)
+    } else {
+        next
+    };
     Ok(Some((outcome, Some(next))))
 }
 

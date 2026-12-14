@@ -2125,7 +2125,7 @@ impl ReplyWakeListener {
 
 /// Whether `chat run` listens on the state directory's wake socket: whenever its configuration
 /// lets `chat reply` store a reply, which needs `outbound_enabled`. It does not depend on
-/// `--offer-reply-command`, which only decides whether prompts print the command: an agent or
+/// `--offer-reply-command`, which only decides whether reminders and notices print it: an agent or
 /// operator can run `chat reply` without being offered it, as when a reply printed between the
 /// marker lines was not captured, and a service that did not listen then sent that reply only at
 /// its next reconciliation or restart (live finding 2026-10-19, #392 chat-reply-no-wake).
@@ -2386,7 +2386,7 @@ pub fn run_with_ignored_text_prefixes<A: ManagedApi + ?Sized>(
 pub struct RunSettings {
     /// Admission exclusions: owner messages whose text starts with one of these are not admitted.
     pub ignored_text_prefixes: Vec<String>,
-    /// Name `agentctl chat reply` in each request prompt that gives the two reply marker lines,
+    /// Print `agentctl chat reply` in a reply reminder and a mid-turn notice, as a fallback,
     /// as [`BridgeState::with_reply_command_offered`] describes. The service listens on the state
     /// directory's wake socket either way: see [`listens_for_reply_wakes`].
     pub offer_reply_command: bool,
@@ -2432,9 +2432,9 @@ fn register_for_discovery(state_root: &Path, registry: &Path) -> PromptCommands 
         Ok(entry) => {
             let bare = crate::chat_lookup::agentctl_on_path_is_this_build_cached();
             service_log(format!(
-                "agentctl: bridge registered for discovery in {}; prompts print `{} chat reply \
-                 ID` and the other short commands (plain `agentctl` while the one on PATH is \
-                 this build, checked every minute)",
+                "agentctl: bridge registered for discovery in {}; prompts print the short `{} \
+                 chat` commands (plain `agentctl` while the one on PATH is this build, checked \
+                 every minute)",
                 entry.display(),
                 if bare {
                     "agentctl"
@@ -2455,6 +2455,52 @@ fn register_for_discovery(state_root: &Path, registry: &Path) -> PromptCommands 
             PromptCommands::default()
         }
     }
+}
+
+/// `state` with the reader that finds its target's reply text, unless `setting`
+/// (`AGENTCTL_CHAT_REPLY_TEXT`) is `screen` for a pane target. A headless target keeps
+/// the reader whatever the setting says (#3055): its event log is its only source, and
+/// screen text would leave the marker lines its prompts ask for with nothing to capture
+/// them. An installed reader is kept as it is: a repoint retargets it to the new agent's
+/// source (#852), and this installs one only where a headless target has none, as after
+/// a screen-setting pane start.
+fn with_reply_text_reader(
+    state: BridgeState,
+    registry: PathBuf,
+    headless: bool,
+    setting: Option<&str>,
+) -> BridgeState {
+    if state.has_reply_text_reader() || (!headless && setting == Some("screen")) {
+        return state;
+    }
+    let agent = Some(state.config().agent_name.clone());
+    let records = state.clone();
+    let source = crate::chat_transcript::SharedReplySource::default();
+    let marks = crate::chat_transcript::SharedTurnMarks::default();
+    state
+        .with_transcript_replies(Box::new(
+            crate::chat_transcript::CoordinatorTranscript::for_agent(
+                registry,
+                agent,
+                Box::new(service_log),
+                Box::new(move || {
+                    records
+                        .reply_reminder_candidates()
+                        .map(|found| {
+                            found
+                                .candidates
+                                .into_iter()
+                                .map(|candidate| candidate.reply_id)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                }),
+                source.clone(),
+            )
+            .with_turn_marks(marks.clone()),
+        ))
+        .with_reply_source(source)
+        .with_turn_marks(marks)
 }
 
 /// Run with process-local settings; the saved configuration remains unchanged.
@@ -2503,19 +2549,18 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
         None => state,
     };
     // A headless coordinator has no screen to read or composer to type into: its requests go to
-    // its queue, which its wrapper drains. Its replies are read from its event log when one is
-    // followed, exactly as a TUI target's are read from its transcript, and only then fall back
-    // to `chat reply` alone (#594 headless-slack-trial, #1974
-    // agentctl-headless-chat-transcript-parity: the mode is decided per prompt, so this start
-    // never pins it).
+    // its queue, which its wrapper drains. Its replies are read from its event log, followed
+    // now or when it appears, exactly as a TUI target's are read from its transcript (#594
+    // headless-slack-trial, #1974 agentctl-headless-chat-transcript-parity, #3055: the source
+    // is read per prompt, so this start never pins it).
     let headless = manager.is_headless(&state.config().agent_name)?;
     // A cloud target is not command-only (its markers are read from its
     // session output), but its prompt is journaled at submission, which is
     // when its receipt belongs, as with a headless target's started prompt.
     let cloud = manager.is_cloud(&state.config().agent_name)?;
     // A target driven by the generic rules (`--harness unknown`) has no transcript the bridge
-    // reads, and its pane may not show reply blocks as written, so its prompts ask for `chat
-    // reply` instead of blocks the bridge could not capture (#896 chat-receipt-needs-evidence).
+    // reads, so its marker blocks are captured from its screen, which may not show them as
+    // written (#896 chat-receipt-needs-evidence, #3055).
     let unknown = manager.is_unknown_harness(&state.config().agent_name)?;
     let prompt_commands = settings
         .registry
@@ -2554,40 +2599,16 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     }
     // A coordinator's reply text comes from its transcript where that holds it (#710
     // chat-transcript-extraction): a headless coordinator's event log is that transcript
-    // (#1974), and a repoint retargets the reader to the new agent's source (#852
-    // unknown-tui-bridge). AGENTCTL_CHAT_REPLY_TEXT=screen keeps the screen's text.
-    let state = if std::env::var("AGENTCTL_CHAT_REPLY_TEXT").is_ok_and(|value| value == "screen") {
-        state
-    } else {
-        let agent = Some(state.config().agent_name.clone());
-        let records = state.clone();
-        let source = crate::chat_transcript::SharedReplySource::default();
-        let marks = crate::chat_transcript::SharedTurnMarks::default();
-        state
-            .with_transcript_replies(Box::new(
-                crate::chat_transcript::CoordinatorTranscript::for_agent(
-                    manager.registry().to_owned(),
-                    agent,
-                    Box::new(service_log),
-                    Box::new(move || {
-                        records
-                            .reply_reminder_candidates()
-                            .map(|found| {
-                                found
-                                    .candidates
-                                    .into_iter()
-                                    .map(|candidate| candidate.reply_id)
-                                    .collect()
-                            })
-                            .unwrap_or_default()
-                    }),
-                    source.clone(),
-                )
-                .with_turn_marks(marks.clone()),
-            ))
-            .with_reply_source(source)
-            .with_turn_marks(marks)
-    };
+    // (#1974), and a repoint retargets the reader to the new agent's source, or installs
+    // one for a headless target that has none (#852 unknown-tui-bridge, #3055).
+    // AGENTCTL_CHAT_REPLY_TEXT=screen keeps a pane target's screen text, and never removes
+    // a headless target's only source.
+    let state = with_reply_text_reader(
+        state,
+        manager.registry().to_owned(),
+        headless,
+        std::env::var("AGENTCTL_CHAT_REPLY_TEXT").ok().as_deref(),
+    );
     // A stale reply is sent with a late tag, never held back (#2420 D3, owner decision:
     // warning at most, never delay; it replaces #781's hold at start). Replies an older build
     // held are released now, and go out tagged too.
@@ -2625,8 +2646,8 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     if headless {
         service_log(format!(
             "agentctl: {} is headless: requests go to its queue, each earns its receipt when \
-             the model starts it, replies are read from its event log when one is followed \
-             (else only through `agentctl chat reply`); a request still unanswered 20 s after \
+             the model starts it, replies are read from its event log, followed now or when \
+             it appears; a request still unanswered 20 s after \
              the turn that took it ends is reminded once; the stale composer guard is off",
             state.config().agent_name
         ));
@@ -19685,6 +19706,34 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fn settle(&mut self, _identifiers: &[String]) {}
     }
 
+    /// A followed transcript whose block appears at poll `from`, with any
+    /// blocks put in `later` after it (#3055).
+    #[derive(Debug)]
+    struct BlocksFromPoll {
+        polls: Arc<AtomicU64>,
+        from: u64,
+        block: chat_runtime::TranscriptBlock,
+        later: Arc<Mutex<Vec<chat_runtime::TranscriptBlock>>>,
+    }
+
+    impl chat_runtime::TranscriptReplies for BlocksFromPoll {
+        fn blocks(&mut self) -> Vec<chat_runtime::TranscriptBlock> {
+            if self.polls.fetch_add(1, AtomicOrdering::SeqCst) + 1 >= self.from {
+                let mut blocks = vec![self.block.clone()];
+                blocks.extend(self.later.lock().unwrap().iter().cloned());
+                blocks
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn settle(&mut self, _identifiers: &[String]) {}
+
+        fn following(&self) -> bool {
+            true
+        }
+    }
+
     /// A followed transcript that holds no reply blocks.
     #[derive(Debug)]
     struct FollowedEmpty;
@@ -20599,6 +20648,351 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(record["capture_misses"][0]["reply_id"], candidate.reply_id);
         watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_block_printed_while_a_never_printed_warning_is_prepared_settles_it() {
+        // #3055, reply 126: a slow owner-loop step judged a request never printed,
+        // the coordinator then printed its block while that step still ran, and the
+        // not-sent notice reached it before the delayed capture. It reprinted the
+        // reply with another paragraph, so both posted. A warning is rechecked
+        // against a fresh transcript poll before the owner or the coordinator is
+        // told; no contained-text dedup is added, so a distinct later reply is
+        // still a reply.
+        #[derive(Debug)]
+        struct LateBlock {
+            polls: Arc<AtomicU64>,
+            block: chat_runtime::TranscriptBlock,
+        }
+        impl chat_runtime::TranscriptReplies for LateBlock {
+            fn blocks(&mut self) -> Vec<chat_runtime::TranscriptBlock> {
+                // The step polls for candidate misses, printed-but-unsent blocks,
+                // never-printed misses and the uncaptured blocks. The reply is
+                // printed after those decisions, so only the settled recheck sees it.
+                if self.polls.fetch_add(1, AtomicOrdering::SeqCst) + 1 >= 5 {
+                    vec![self.block.clone()]
+                } else {
+                    Vec::new()
+                }
+            }
+            fn settle(&mut self, _identifiers: &[String]) {}
+            fn following(&self) -> bool {
+                true
+            }
+        }
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let delivered = candidate.delivered_at_millis;
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let marks = crate::chat_transcript::SharedTurnMarks::default();
+        {
+            let mut held = marks.lock().unwrap();
+            held.following = true;
+            held.tools.push_back(delivered + 1_000);
+            held.ends.push_back(delivered + 2_000);
+        }
+        let polls = Arc::new(AtomicU64::new(0));
+        let state = state
+            .with_transcript_replies(Box::new(LateBlock {
+                polls: Arc::clone(&polls),
+                block: chat_runtime::TranscriptBlock {
+                    identifier: candidate.reply_id.clone(),
+                    body: "the delayed reply".into(),
+                    at_millis: Some(delivered + 3_000),
+                },
+            }))
+            .with_reply_source(source)
+            .with_turn_marks(marks);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert!(
+            polls.load(AtomicOrdering::SeqCst) >= 5,
+            "the recheck polled"
+        );
+        assert!(
+            roots.posts.is_empty(),
+            "no warning for a printed reply: {:?}",
+            roots.posts
+        );
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(record["capture_misses"], json!([]), "{record}");
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn a_block_printed_after_the_owner_warning_is_dropped_before_the_coordinator_is_typed() {
+        // #3055, second recheck: the reply arrives only after the warning was
+        // built and posted to the owner, while that posting ran. The recheck
+        // immediately before the coordinator notice must still drop the notice,
+        // because that notice is what made the coordinator reprint reply 126.
+        // No contained-text dedup follows from settling it: a distinct later
+        // reply under the same ID, even one holding the first reply and another
+        // paragraph, is captured as its own reply.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let _ = state.prompt(&key, "").expect("prompt assigns the alias");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let delivered = candidate.delivered_at_millis;
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let marks = crate::chat_transcript::SharedTurnMarks::default();
+        {
+            let mut held = marks.lock().unwrap();
+            held.following = true;
+            held.tools.push_back(delivered + 1_000);
+            held.ends.push_back(delivered + 2_000);
+        }
+        let first = "The delayed reply: the build is green and every check \
+                     passed on the shared host this morning.";
+        let polls = Arc::new(AtomicU64::new(0));
+        let later = Arc::new(Mutex::new(Vec::new()));
+        let state = state
+            // Polls 1-4 judge candidate, printed-but-unsent, never-printed
+            // and uncaptured blocks; 5 is the recheck before the warning is
+            // built. Only 6, the recheck before typing, sees the reply.
+            .with_transcript_replies(Box::new(BlocksFromPoll {
+                polls: Arc::clone(&polls),
+                from: 6,
+                block: chat_runtime::TranscriptBlock {
+                    identifier: candidate.reply_id.clone(),
+                    body: first.into(),
+                    at_millis: Some(delivered + 3_000),
+                },
+                later: Arc::clone(&later),
+            }))
+            .with_reply_source(source)
+            .with_turn_marks(marks);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(polls.load(AtomicOrdering::SeqCst), 6, "the typing recheck");
+        // The owner warning had already posted before the block existed here;
+        // the coordinator notice is the part the second recheck can stop, and
+        // a miss it had typed would still be recorded.
+        assert_eq!(roots.posts.len(), 1, "owner warning: {:?}", roots.posts);
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(record["capture_misses"], json!([]), "{record}");
+        // The delayed capture stores the reply the notice would have denied.
+        assert_eq!(
+            state.capture_snapshot("").expect("capture").replies,
+            [(key.clone(), vec![1])]
+        );
+        assert_eq!(state.reply_body(&key, 1).expect("first"), first);
+        // A distinct later reply is not suppressed for holding that text.
+        let distinct = format!(
+            "{first}\n\nA distinct later paragraph: the deploy is answering \
+             health checks again now."
+        );
+        later.lock().unwrap().push(chat_runtime::TranscriptBlock {
+            identifier: candidate.reply_id.clone(),
+            body: distinct.clone(),
+            at_millis: Some(delivered + 4_000),
+        });
+        assert_eq!(
+            state.capture_snapshot("").expect("later capture").replies,
+            [(key.clone(), vec![2])]
+        );
+        assert_eq!(state.reply_body(&key, 2).expect("distinct"), distinct);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn an_untimed_block_defers_a_never_printed_warning_but_never_erases_it() {
+        // #3055: a headless log always stamps its text, but a Muse, Claude Code
+        // or Codex line whose time is missing or unreadable yields a block with
+        // no time. Transcript capture skips such a block, so its ID alone must
+        // not settle a warning for good -- it may be an old block, and the
+        // warning is the only recovery when the screen never shows it. It
+        // defers the warning one grace from when this watch first saw it, so a
+        // screen capture still behind it can answer the request first.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let _ = state.prompt(&key, "").expect("prompt assigns the alias");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let delivered = candidate.delivered_at_millis;
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let marks = crate::chat_transcript::SharedTurnMarks::default();
+        {
+            let mut held = marks.lock().unwrap();
+            held.following = true;
+            held.tools.push_back(delivered);
+            held.ends.push_back(delivered + 1);
+        }
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(vec![chat_runtime::TranscriptBlock {
+                identifier: candidate.reply_id.clone(),
+                body: "a reply with no time".into(),
+                at_millis: None,
+            }])))
+            .with_reply_source(source)
+            .with_turn_marks(marks);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let grace = Duration::from_millis(50);
+        let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(grace, 0);
+        let mut roots = RecordingRoots::default();
+        // Past the turn-end grace: the untimed block defers, so nobody is told
+        // a reply in the transcript was never printed yet.
+        std::thread::sleep(Duration::from_millis(80));
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert!(roots.posts.is_empty(), "deferred: {:?}", roots.posts);
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(record["capture_misses"], json!([]), "{record}");
+        // Past the deferral, still unanswered: the warning goes out once,
+        // because no capture will ever store the untimed transcript block.
+        std::thread::sleep(Duration::from_millis(80));
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "warned: {:?}", roots.posts);
+        assert!(
+            roots.posts[0].1.contains("nothing was posted"),
+            "{}",
+            roots.posts[0].1
+        );
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn an_untimed_block_at_the_typing_recheck_keeps_the_told_miss_until_its_grace_runs_out() {
+        // #3055: the owner has already been warned when the untimed block
+        // appears, at the recheck before typing. The coordinator is not typed
+        // to during the grace, and the told miss is kept, so the owner is not
+        // warned again when the notice does go out.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let _ = state.prompt(&key, "").expect("prompt assigns the alias");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let delivered = candidate.delivered_at_millis;
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let marks = crate::chat_transcript::SharedTurnMarks::default();
+        {
+            let mut held = marks.lock().unwrap();
+            held.following = true;
+            held.tools.push_back(delivered);
+            held.ends.push_back(delivered + 1);
+        }
+        let polls = Arc::new(AtomicU64::new(0));
+        let state = state
+            .with_transcript_replies(Box::new(BlocksFromPoll {
+                polls: Arc::clone(&polls),
+                from: 6,
+                block: chat_runtime::TranscriptBlock {
+                    identifier: candidate.reply_id.clone(),
+                    body: "a reply with no time".into(),
+                    at_millis: None,
+                },
+                later: Arc::new(Mutex::new(Vec::new())),
+            }))
+            .with_reply_source(source)
+            .with_turn_marks(marks);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch =
+            reply_source::ReplySourceWatch::with_grace_and_began(Duration::from_millis(50), 0);
+        let mut roots = RecordingRoots::default();
+        std::thread::sleep(Duration::from_millis(80));
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(polls.load(AtomicOrdering::SeqCst), 6, "the typing recheck");
+        assert_eq!(roots.posts.len(), 1, "owner warning: {:?}", roots.posts);
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(
+            record["capture_misses"][0]["coordinator_told"], false,
+            "{record}"
+        );
+        // Past the grace the notice is tried, and the owner hears no more. A
+        // notice this fixture cannot type is still recorded as given to the
+        // queue, which is how the attempt shows here.
+        std::thread::sleep(Duration::from_millis(80));
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "warned once: {:?}", roots.posts);
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(
+            record["capture_misses"][0]["coordinator_told"], true,
+            "{record}"
+        );
         fs::remove_dir_all(root).ok();
     }
 
@@ -25256,6 +25650,136 @@ request. No open chat request has been sent to you."]
             .stop(Instant::now() + Duration::from_secs(5))
             .expect("stop the listener");
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn screen_reply_text_keeps_a_headless_targets_event_log_reader() {
+        // #3055: `AGENTCTL_CHAT_REPLY_TEXT=screen` keeps a pane target on screen text, but
+        // a headless target has no screen, so removing its reader left the marker lines its
+        // prompt asks for with nothing to capture them.
+        let root = crate::chat_runtime::tests::temporary("screen-headless-reader");
+        let registry = root.join("registry");
+        let directory = registry.join("agents/coordinator");
+        fs::create_dir_all(&directory).expect("agent directory");
+        fs::write(
+            directory.join("agent.json"),
+            json!({"harness": "claude", "adapter": "harness-wrapper", "mode": "headless",
+                   "cwd": "/work"})
+            .to_string(),
+        )
+        .expect("agent record");
+        let events = crate::headless::events::directory(&directory);
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "coordinator").expect("log");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nFrom the log.\n</CHAT_REPLY_001>"}),
+            )
+            .expect("append");
+        drop(writer);
+        let state =
+            BridgeState::initialize(&root.join("bridge"), crate::chat_runtime::tests::config())
+                .expect("state");
+        let pane = with_reply_text_reader(state.clone(), registry.clone(), false, Some("screen"));
+        assert!(pane.transcript_blocks().is_empty());
+        assert!(pane.reply_source().is_none());
+        let headless = with_reply_text_reader(state, registry, true, Some("screen"))
+            .with_headless_target(true);
+        let blocks = headless.transcript_blocks();
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0].identifier, "001");
+        assert_eq!(blocks[0].body, "From the log.");
+        assert!(headless.reply_source().expect("reply source").headless_log);
+        assert_eq!(
+            headless.reply_mode(),
+            (
+                false,
+                "replies are read from the target's headless event log"
+            )
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_screen_setting_repoint_to_a_headless_agent_installs_its_event_log_reader() {
+        // #3055: `AGENTCTL_CHAT_REPLY_TEXT=screen` installs no reader for a pane target, so
+        // a repoint has no installed reader to retarget. Applying one to a headless agent
+        // must install its event-log reader, or the marker lines its prompts ask for would
+        // have no poll that ever opens the log.
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        fixture
+            .manager()
+            .start_headless(
+                "liaison",
+                &fixture.root,
+                crate::subagents::HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    ..crate::subagents::HeadlessStart::default()
+                },
+            )
+            .expect("register a headless agent");
+        let directory = fixture.manager().agent_directory("liaison");
+        // Its wrapper answers idle, so the repoint validation accepts it.
+        let (sender, receiver) = crate::headless::control::channel();
+        crate::headless::control::serve(
+            &crate::headless::control::socket_path(&directory),
+            sender,
+            |request| request,
+        )
+        .expect("serve the control socket");
+        thread::spawn(move || {
+            for request in receiver {
+                let _ = request.reply.send(json!({"ok": true, "status": "idle"}));
+            }
+        });
+        let events = crate::headless::events::directory(&directory);
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "liaison").expect("log");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nFrom the log.\n</CHAT_REPLY_001>"}),
+            )
+            .expect("append");
+        drop(writer);
+        let mut configuration = crate::chat_runtime::tests::config();
+        configuration.agent_name = "worker".to_owned();
+        configuration.agent_label = "worker".to_owned();
+        let state = with_reply_text_reader(
+            BridgeState::initialize(&fixture.root.join("chat"), configuration).expect("state"),
+            fixture.manager().registry().to_path_buf(),
+            false,
+            Some("screen"),
+        );
+        assert!(state.transcript_blocks().is_empty());
+        assert!(state.reply_source().is_none());
+        state
+            .request_repoint("liaison", None, "test")
+            .expect("request the repoint");
+        let manager = fixture.manager();
+        let (_, next) = repoint::apply_pending(&state, &manager, &manager, None, "service", None)
+            .expect("apply the repoint")
+            .expect("a pending repoint");
+        let next = next.expect("the target changed");
+        assert_eq!(next.config().agent_name, "liaison");
+        assert!(!next.reply_mode().0, "{:?}", next.reply_mode());
+        let blocks = next.transcript_blocks();
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0].identifier, "001");
+        assert_eq!(blocks[0].body, "From the log.");
+        assert!(next.reply_source().expect("reply source").headless_log);
+        assert_eq!(
+            next.reply_mode(),
+            (
+                false,
+                "replies are read from the target's headless event log"
+            )
+        );
     }
 
     /// What the driver of `a_service_that_offers_chat_reply_sends_each_reply_it_stores_at_once`

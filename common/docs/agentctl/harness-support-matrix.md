@@ -766,15 +766,28 @@ last event, model output, open request, and tool call in flight
 - **Muse**: supported — the session journal, sub-agent sessions
   included (`rs/agentctl/src/harness/muse.rs`).
 - **Unknown TUI**: none — no transcript is known or read; the watcher
-  sees only the screen and the process tree.
+  sees only the screen and the process tree. Its chat prompts still give
+  the `CHAT_REPLY` marker lines, captured from that screen (#3055
+  chat-reply-harvesting-default).
 - **Headless**: supported — the typed event log replaces the transcript
   (`rs/agentctl/src/headless/events.rs`, `tail.rs`). The chat bridge also
   follows that log as the agent's transcript for reply capture and trace
   harvesting (#1974 agentctl-headless-chat-transcript-parity,
   `rs/agentctl/src/chat_transcript.rs`): while a log is followed its
-  prompts get the `CHAT_REPLY` marker lines as a TUI target's do, decided
-  per prompt; only with no log followed do they ask solely for
-  `agentctl chat reply --file`, which stays as the fallback either way.
+  prompts get the `CHAT_REPLY` marker lines as a TUI target's do, with the
+  log followed or not followed yet (#3055 chat-reply-harvesting-default):
+  the pending directory is rechecked on every poll, and
+  `AGENTCTL_CHAT_REPLY_TEXT=screen` does not remove the reader: one is
+  installed at start and on a repoint to a headless target that has none.
+  `agentctl chat reply --file` stays a per-reply fallback a reminder, a
+  notice or `chat help` gives.
+
+For Claude Code, Codex and Muse a transcript not found or lost likewise
+keeps the marker prompt, from the screen, while the reader keeps looking.
+A marker prompt never names the reply command, with or without
+`--offer-reply-command`, which is reminder-and-notice-only. A `--file`
+prompt is only a bound-thread agent, which no reader follows yet (#3073
+bound-thread-reply-reader), or operator-forced command-only replies.
 
 Idle measurement (#2990 agentctl-idle-measurement) reads turn ends from
 the same sources: Claude Code main-chain `turn_duration` and API-error

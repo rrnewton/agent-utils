@@ -271,8 +271,10 @@ then start again from that time",
     /// calls into the turn, at `now_millis`. It names up to `MAX_NOTICE_LISTED_IDS` reply IDs and
     /// counts the rest. It spells the marker lines out in parts, as the reminder does, so that no
     /// row of it forms a marker however the terminal wraps it. With `chat run
-    /// --offer-reply-command` it prints, for each request it names, the `agentctl chat reply`
-    /// command that request's prompt offered.
+    /// --offer-reply-command` it prints, for each request it names, the exact `agentctl chat
+    /// reply` command, only as a fallback for a reply that must land before the turn ends or
+    /// one the bridge did not capture (#3055); under forced command-only replies it gives
+    /// that command as the way to reply and asks for no marker lines.
     pub(crate) fn notice_prompt(
         &self,
         requests: &[ReminderCandidate],
@@ -300,18 +302,36 @@ then start again from that time",
             }
             format!("the chat requests with reply IDs {ids}")
         };
-        let lead = format!(
-            "Chat reply check: the chat bridge has received no reply from you yet to {subject}, \
+        let command_only = self.reply_mode().0;
+        let lead = if command_only {
+            format!(
+                "Chat reply check: the chat bridge has received no reply from you yet to \
+                 {subject}, {tool_calls} tool calls into this turn. This bridge captures no \
+                 printed reply blocks, so nothing you print reaches the chat"
+            )
+        } else {
+            format!(
+                "Chat reply check: the chat bridge has received no reply from you yet to {subject}, \
 {tool_calls} tool calls into this turn. A reply written only in your thinking is not delivered: \
 the bridge reads only the ordinary text you print. If you have answered only in thinking, print \
 the reply as ordinary text between two marker lines: an opening line made of the literal prefix \
 `<CHAT_REPLY_`, the reply ID and `>`, and a closing line made of `</CHAT_REPLY_`, the same ID and \
 `>`, each alone on its line and outside code fences"
-        );
+            )
+        };
         let close = "If you are still working on it, carry on; this check comes once per request.";
-        let generic = format!(
-            "{lead}, or send it with the `agentctl chat reply` command its prompt printed. {close}"
-        );
+        let generic = if command_only {
+            format!(
+                "{lead}. Send each reply by writing it to a file and running the `agentctl chat \
+                 reply` command `chat help` gives. {close}"
+            )
+        } else {
+            format!(
+                "{lead}. The `agentctl chat reply` command `chat help` gives is only a fallback \
+                 for a reply that must land before this turn ends or one the bridge did not \
+                 capture. {close}"
+            )
+        };
         if !self.offer_reply_command {
             return generic;
         }
@@ -330,10 +350,20 @@ the reply as ordinary text between two marker lines: an opening line made of the
         } else {
             "PATH_TO_YOUR_REPLY"
         };
+        let (fallback, write, marker_lines) = if command_only {
+            ("", "Write", "")
+        } else {
+            (
+                "Only as a fallback for a reply that must land before this turn ends or one \
+                 the bridge did not capture, ",
+                "write",
+                ", without the two lines,",
+            )
+        };
         let offered = if let [(_, command)] = commands.as_slice() {
             format!(
-                "{lead}, or write the reply to a file, without the two lines, and send it with \
-this, putting the file's path in place of {placeholder}:\n{command}\n{close}"
+                "{lead}. {fallback}{write} the reply to a file{marker_lines} and send \
+                 it with this, putting the file's path in place of {placeholder}:\n{command}\n{close}"
             )
         } else {
             let lines = commands
@@ -342,8 +372,8 @@ this, putting the file's path in place of {placeholder}:\n{command}\n{close}"
                 .collect::<Vec<_>>()
                 .join("\n");
             format!(
-                "{lead}, or write each reply to a file, without the two lines, and send it with \
-its command, putting the file's path in place of {placeholder}:\n{lines}\n{close}"
+                "{lead}. {fallback}{write} each reply to a file{marker_lines} and send \
+                 it with its command, putting the file's path in place of {placeholder}:\n{lines}\n{close}"
             )
         };
         // The composed prompt also carries the bridge tag (#2817).
@@ -479,5 +509,44 @@ mod tests {
             bad.validate().is_err(),
             "a notice id must carry the notice prefix"
         );
+    }
+
+    #[test]
+    fn a_notice_gives_the_command_only_as_a_fallback_or_when_forced() {
+        // #3055: markers first, with or without `--offer-reply-command`; the exact command
+        // appears only in the offered notice, never as one a prompt printed. Forced
+        // command-only asks for no marker lines capture would refuse.
+        let root = crate::chat_runtime::tests::temporary("notice-fallback");
+        let state =
+            BridgeState::initialize(&root, crate::chat_runtime::tests::config()).expect("state");
+        let now = 180_010;
+        let generic = state.notice_prompt(&[candidate('1')], 3, now);
+        assert!(generic.contains("between two marker lines"), "{generic}");
+        assert!(
+            generic.contains("only a fallback for a reply that must land before this turn ends"),
+            "{generic}"
+        );
+        assert!(!generic.contains("prompt printed"), "{generic}");
+        assert!(!generic.contains("--bridge-state"), "{generic}");
+        let offering = state.clone().with_reply_command_offered(true);
+        for requests in [vec![candidate('1')], vec![candidate('1'), candidate('2')]] {
+            let offered = offering.notice_prompt(&requests, 3, now);
+            assert!(
+                offered.contains("Only as a fallback for a reply that must land"),
+                "{offered}"
+            );
+            assert!(offered.contains(" chat reply --bridge-state "), "{offered}");
+            assert!(offered.contains("--file PATH_TO_YOUR_REPLY"), "{offered}");
+        }
+        let forced = state
+            .with_forced_command_only_replies(crate::chat_runtime::CommandOnlySource::RunFlag)
+            .notice_prompt(&[candidate('1')], 3, now);
+        assert!(
+            forced.contains("captures no printed reply blocks"),
+            "{forced}"
+        );
+        assert!(forced.contains(" chat reply --bridge-state "), "{forced}");
+        assert!(!forced.contains("marker lines"), "{forced}");
+        std::fs::remove_dir_all(root).expect("cleanup");
     }
 }

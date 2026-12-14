@@ -22,9 +22,10 @@
 //! following would hold the new agent's screen replies back as unpaired. A headless target's
 //! transcript is its wrapper's typed event log (#1974):
 //! the reader follows that log's `assistant.text` events exactly as it follows a harness
-//! transcript's text, and only while no log is followed does a headless target reply solely
-//! through `agentctl chat reply`. A target whose harness writes no transcript agentctl reads
-//! (`--harness unknown`) is reported as replying through its screen and `agentctl chat reply`.
+//! transcript's text. While no log is followed its prompts still give the marker lines
+//! (#3055): the pending directory is rechecked on every poll, so a log that appears after
+//! a prompt can still yield that request's blocks. A target whose harness writes no
+//! transcript agentctl reads (`--harness unknown`) is reported as replying through its screen.
 //!
 //! A record can name no conversation and no process that names one, as an adopted coordinator's
 //! can. Its transcript is then discovered (#783 chat-reply-capture-miss): first from the harness
@@ -182,7 +183,7 @@ pub(crate) const HEADLESS_EVIDENCE: &str = "the target is headless: the bridge r
 
 /// The evidence recorded while a headless target has no event log the bridge follows yet.
 pub(crate) const HEADLESS_NO_LOG_EVIDENCE: &str = "the target is headless but no event log of it \
-     is followed yet: its replies come only through `agentctl chat reply`";
+     is followed yet: its marker replies are read from the log when it appears";
 
 /// The evidence recorded while the reader follows no target agent.
 pub(crate) const RESTING_EVIDENCE: &str =
@@ -437,8 +438,8 @@ impl CoordinatorTranscript {
     /// Whether the target is headless at all is re-resolved only on the harness relocate
     /// cadence (its record is not reparsed on every poll); once its directory is known, the
     /// log's appearance is checked on every poll from the cached path, so a wrapper that
-    /// starts after the bridge switches the next prompt to marker replies with no bridge
-    /// restart (#1974, owner 241).
+    /// starts after the bridge is followed with no bridge restart, and its recent tail can
+    /// still hold a request prompted before the log appeared (#1974, owner 241, #3055).
     fn relocate_headless(&mut self, dir: PathBuf) {
         if self.headless.as_ref().is_some_and(|held| held.dir == dir) {
             return;
@@ -477,7 +478,7 @@ impl CoordinatorTranscript {
                 });
                 self.report(
                     "agentctl: the bridge serves a headless agent whose event log is not \
-                     followed yet; replies come only through `agentctl chat reply`"
+                     followed yet; its marker replies are read from the log when it appears"
                         .to_owned(),
                 );
             }
@@ -736,7 +737,7 @@ impl CoordinatorTranscript {
                         });
                         self.report(format!(
                             "agentctl: the headless agent's event log {} cannot be read \
-                             ({error}); replies come only through `agentctl chat reply`",
+                             ({error}); its marker replies are read from the log when it can be read again",
                             dir.display()
                         ));
                         return;
@@ -1357,9 +1358,10 @@ mod tests {
     #[test]
     fn a_headless_targets_event_log_is_followed_as_its_transcript() {
         // #1974: a headless agent has no harness transcript the bridge reads; its wrapper's
-        // event log is the transcript. Before any event, no log is followed (command-only
-        // prompts); once `assistant.text` events appear, their complete reply blocks are kept
-        // verbatim, and the same events feed the trace as prompt/text/tool/turn-end.
+        // event log is the transcript. Before any event, no log is followed, and the prompt
+        // still gives the marker lines (#3055); once `assistant.text` events appear, their
+        // complete reply blocks are kept verbatim, and the same events feed the trace as
+        // prompt/text/tool/turn-end.
         let root = scratch("headless-log");
         let registry = registry_with(
             &root,

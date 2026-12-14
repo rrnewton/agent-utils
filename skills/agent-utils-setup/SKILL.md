@@ -529,9 +529,12 @@ instead that `list` shows `pinned-off` with the owner's recorded reason.
 
 With chat configured, keep the coordinator registered: start it as above, then point the bridge at
 it. For Slack, run `agentctl chat run --bridge-state <state dir>` (the config's `agent_name`
-names the coordinator). Add `--offer-reply-command` for a Claude Code coordinator, whose pane
-does not show reply text written in the middle of a turn: each prompt then carries an `agentctl
-chat reply` command the coordinator can run instead. `agentctl chat health --bridge-state DIR`
+names the coordinator). No reply flag is needed: marker lines are the default for every
+coordinator the bridge reads, and a Claude Code reply written in the middle of a turn is in
+its transcript even where the pane collapses it, though capture can wait for a settled read.
+Add `--offer-reply-command` only where a reply reminder should print the exact `agentctl chat
+reply` fallback for a block the bridge did not capture; a prompt never names it, and `chat
+help` always gives it. `agentctl chat health --bridge-state DIR`
 gives a one-line verdict, and `agentctl chat repoint` moves a running bridge to another agent. For
 Google Chat, run `DAGRUN_ENGINE=python agentctl chat run` with the pane and workspace identity
 `agentctl status coordinator` reports (the agentctl chat guide's Setup section). `DAGRUN_ENGINE=python agentctl chat launch --config chat.json --harness

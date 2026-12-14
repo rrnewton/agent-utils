@@ -251,7 +251,9 @@ names. The bridge does not authorize messages from everyone in a space.
 
 ## Reply capture
 
-`reply_mode` defaults to `"tagged"` for newly ingested requests. New requests use
+`reply_mode` defaults to `"tagged"` for newly ingested requests, for every
+pane this bridge serves, with a transcript found or not; no source switches a
+prompt to a file by itself. New requests use
 reply protocol v3. Each prompt supplies an unpredictable 22-character request
 nonce and the exact first reply ID, whose numeric ordinal starts at 1. The agent
 may reply once or multiple times, including progress updates when requested.
@@ -585,7 +587,8 @@ routing. The error is not posted to chat. Repeated observations of the same bad
 ID and available destinations produce only one error, including after a bridge
 restart. Prompt echoes and quoted code examples do not trigger these errors.
 
-Set `reply_mode` to `"file"` to retain explicit file submission. Requests saved
+Set `reply_mode` to `"file"` only as the operator-forced exception, to retain
+explicit file submission. Requests saved
 before tagged capture was enabled retain their original file-reply instructions.
 `agentctl chat reply` remains available for deliberate recovery in either mode:
 

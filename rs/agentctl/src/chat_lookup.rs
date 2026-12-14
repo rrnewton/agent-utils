@@ -2,8 +2,10 @@
 //! chat-prompt-anatomy).
 //!
 //! A request prompt used to print `chat reply --bridge-state DIR --request KEY --reply-id ID`,
-//! with the service's absolute executable path. Now it prints `agentctl chat reply ID --file
-//! FILE`, and agentctl finds the bridge the way `git` finds its repository:
+//! with the service's absolute executable path. Now a marker prompt prints only its short
+//! `chat help` and thread commands, a command-only prompt the short `agentctl chat reply ID
+//! --file FILE` where lookup works (#3055), and agentctl finds the bridge the way `git`
+//! finds its repository:
 //!
 //! 1. `--bridge-state DIR`, or `--bridge NAME` for the registry's `bridges/NAME`, when given;
 //! 2. else `AGENTCTL_CHAT_BRIDGE`, a state directory, when set;
@@ -1449,8 +1451,9 @@ reaches the chat and stays in your terminal; a reply written only in your thinki
 delivered. Use the same two lines for every reply (for a long \
 ID ending in a number, add one to that number for each later reply), make no tool call between \
 them, and give each reply new wording.\n\n\
-When the marker lines cannot do the job (a reply before your turn ends, or one that did not reach \
-the chat), write the reply to a file and run:\n  agentctl chat reply {id} --file FILE\n\
+A bound-thread or operator-forced command-only prompt gives only the command; follow it. \
+Otherwise, when the marker lines cannot do the job (a reply before your turn ends, or one that \
+did not reach the chat), write the reply to a file and run:\n  agentctl chat reply {id} --file FILE\n\
 Send each reply one way only. If the command fails twice, print the reply between the lines at \
 the end of your turn instead.\n\n\
 What reached the chat:            agentctl chat sent {id}\n\

@@ -1127,6 +1127,14 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
                     "the agentcloud session's history: {}",
                     source["evidence"].as_str().unwrap_or("?")
                 ),
+                None if source["evidence"].as_str()
+                    == Some(crate::chat_transcript::HEADLESS_NO_LOG_EVIDENCE) =>
+                {
+                    format!(
+                        "the headless event log when it appears: {}",
+                        crate::chat_transcript::HEADLESS_NO_LOG_EVIDENCE
+                    )
+                }
                 None => format!(
                     "the screen only: {}",
                     source["evidence"]
@@ -1766,7 +1774,7 @@ mod tests {
         );
         assert_eq!(health.verdict, "ok", "{}", health.text);
         assert!(health.text.contains("has no native session binding"));
-        // A headless target has no transcript reader: nothing to say.
+        // A headless target needs no native session binding: nothing to say here.
         let mut headless = unbound(None);
         headless.target.0 =
             json!({"agent": "coord", "headless": true, "status": "idle", "alive": true});

@@ -1,6 +1,6 @@
 ---
 name: agentctl-chat
-description: Answer chat requests that the agentctl chat bridge types into your pane, and check what reached the chat. Use when a prompt opens with a header like "[from NAME via slack #channel · sent: ... · reply: <CHAT_REPLY_007>]" and holds a <chat_message> block (older bridges said "The user's request arrived through the configured chat bridge"), when you need to reply to a chat user, or when you need to confirm that a reply was sent.
+description: Answer chat requests that the agentctl chat bridge types into your pane, and check what reached the chat. Use when a prompt opens with a header like "[from NAME via slack #channel · sent: ... · reply: CHAT_REPLY_007]" and holds a <chat_message> block (older bridges said "The user's request arrived through the configured chat bridge"), when you need to reply to a chat user, or when you need to confirm that a reply was sent.
 ---
 
 # agentctl chat bridge: answering requests
@@ -21,7 +21,7 @@ header line, the message between `<chat_message>` and `</chat_message>`, and a
 short footer:
 
 ```text
-[from Ada Lovelace via slack #team-chat · sent: 2026.10.30:10:51 EDT · reply: <CHAT_REPLY_007> or agentctl chat reply 007]
+[from Ada Lovelace via slack #team-chat · sent: 2026.10.30:10:51 EDT · reply: CHAT_REPLY_007]
 
 <chat_message>
 the message
@@ -50,16 +50,14 @@ For the compiled bridge, use the installed command as the authority:
 
 ## When the prompt gives only the command
 
-When the bridge follows no transcript of yours (a headless agent whose
-event log it does not follow yet — a headless agent whose log it follows
-gets the marker lines as a TUI agent does — an unknown
-harness such as an agentterm pane, or a transcript it could not find), the
-prompt gives no marker lines. Its footer says `Nothing you print reaches the
-chat` and names the `chat reply` command: write each reply to a file, run that
-command once per reply, then confirm it with `agentctl chat sent ID`. Marker
-lines you print in that case are not relied on. The next prompt may switch
-back when the bridge finds your transcript, so follow each prompt's own
-instructions.
+Marker lines are the default for every agent the bridge reads, known, unknown
+or headless, with a transcript or event log found or not. Only a bound-thread
+agent, which the bridge never reads, and an operator-forced command-only
+bridge get no marker lines. That prompt's footer says `Nothing you print
+reaches the chat` and names the `chat reply` command: write each reply to a
+file, run that command once per reply, then confirm it with `agentctl chat
+sent ID`. Follow each prompt's own instructions; an older bridge may still
+switch by source.
 
 ## Reply with the two marker lines
 
@@ -93,22 +91,23 @@ by time or by topic:
   medium-sized replies, one per topic, not one combined wall of text.
 
 Make each topic reply readable on its own, and open it by naming its topic.
-Every reply uses that request's marker lines (numbered as the prompt says) or
-its reply command, with new wording each time and one way of sending it.
+Every reply uses that request's marker lines (numbered as the prompt says),
+with new wording each time. The reply command below is the exception, and each
+reply is sent one way only.
 
 Send each topic's reply as soon as it is ready rather than all at the end.
 Several blocks in one output are posted only while the screen can show that
 output from its first row through each block's closing line; when they will not
-fit, send the later ones with the reply command. Keep it to a handful at a time:
+fit, the later ones are a fallback case for the reply command. Keep it to a handful at a time:
 after 8 replies to one thread within a minute, the bridge holds that thread's
 next replies for at least 5 minutes.
 
 ## The reply command is the exception
 
-When the bridge runs with `--offer-reply-command`, the header names `agentctl
-chat reply ID` (write the reply to a file and add `--file FILE`), and `agentctl
-chat help ID` gives the exact command. Use it only when the marker lines cannot
-do the job:
+A marker prompt never names the command. When the bridge runs with
+`--offer-reply-command`, a reply reminder and a mid-turn notice print the exact
+command as a fallback, and `agentctl chat help ID` always gives it. Use it only
+when the marker lines cannot do the job:
 
 - you must send something **before your turn ends**, and the text would not
   otherwise appear until then; or

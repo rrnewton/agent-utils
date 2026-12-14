@@ -5,6 +5,35 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.10.0] - 2026-12-14
+
+### Changed
+
+- Marker lines are the chat reply default for every target the bridge reads
+  (#3055 chat-reply-harvesting-default). Muse, Claude Code and Codex with a
+  transcript found, not looked for yet, not found or lost, another named or
+  an unknown harness, a headless agent with its event log followed or not
+  followed yet, and an agentcloud session all get `CHAT_REPLY` markers, on
+  Slack and Discord alike; the recorded reply path names the transcript,
+  screen, session history, or headless log when it appears.
+  `AGENTCTL_CHAT_REPLY_TEXT=screen` no longer removes a headless target's
+  event-log reader: one is installed at start and on a repoint to a headless
+  target that has none. A `--file` prompt is only a
+  bound-thread agent (#3073 bound-thread-reply-reader) or operator-forced
+  command-only replies. Breaking prompt change: `--offer-reply-command` is
+  reminder-and-notice-only, so a marker prompt never names `chat reply`; a
+  reminder and a mid-turn notice print the exact command only as a fallback,
+  forced reminders and notices ask for no markers, and `chat help` with no
+  recorded mode defaults to markers; a recorded command-only prompt keeps
+  matching help where capture is on, and forced bridge configuration
+  outranks a recorded marker mode. A never-printed capture-miss warning is
+  rechecked against a fresh transcript poll before it is built and before
+  the coordinator notice is typed, so a timed reply printed during a slow
+  step is not called not sent and reprinted. A block with no time defers the
+  warning by one grace for the screen, never erases it. The
+  Python bridge was already tagged by default; `reply_mode: "file"` is now
+  documented as the operator-forced exception.
+
 ## [0.9.1] - 2026-12-14
 
 ### Fixed

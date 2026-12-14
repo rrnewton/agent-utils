@@ -333,11 +333,12 @@ impl BridgeState {
     /// This state, serving `agent_name`, which is `headless`, an agentcloud session (`cloud`),
     /// or neither, and driven by the generic rules (`unknown`) or not, after a repoint: every
     /// process-local setting that depends on the kind of target follows it (an unknown harness
-    /// gets command-only prompts (#896); a headless target's reply mode is decided per prompt
-    /// from whether its event log is followed (#1974); the receipt given when its prompt is
-    /// started or journaled, for a headless or cloud agent; the latency profile), and the
-    /// shared transcript reader follows the new agent's transcript or event log
-    /// (#852 unknown-tui-bridge). An operator-forced command-only switch
+    /// is read from its screen (#896); a headless target from its event log, followed now or
+    /// when it appears (#1974, #3055); the receipt given when its prompt is
+    /// started or journaled, for a headless or cloud agent; the latency profile), and an
+    /// installed transcript reader follows the new agent's transcript or event log
+    /// (#852 unknown-tui-bridge); the service installs one where a headless target has
+    /// none (#3055). An operator-forced command-only switch
     /// (chat-fallback-dedup) is not a property of the target and is preserved.
     /// Nothing keeps reading the previous agent.
     #[must_use]
@@ -353,12 +354,9 @@ impl BridgeState {
             .with_headless_target(headless)
             .with_transcriptless_target(unknown)
             .with_receipt_when_started(headless || cloud);
-        // The auto-detected command-only mode follows the new target (decided per
-        // prompt from here), but an operator-forced switch is process policy, not a
-        // property of the target: it survives the repoint, flag and bridge-config
-        // sources alike (chat-fallback-dedup). Resetting through
-        // `with_command_only_replies(false)` would clear the forced source, so the
-        // reset is spelled out here.
+        // No target kind pins command-only replies (#3055), and an operator-forced
+        // switch is process policy, not a property of the target: it survives the
+        // repoint, flag and bridge-config sources alike (chat-fallback-dedup).
         state.command_only_replies = state.command_only_forced.is_some();
         if state.command_only_forced.is_some() {
             state.offer_reply_command = true;
@@ -810,8 +808,7 @@ mod tests {
         // #852 unknown-tui-bridge: after a repoint, receipts are read from the new agent's queue
         // (a headless agent's when its model starts the prompt), and the transcript reader follows
         // the new agent, never the previous agent. Since #1974 a headless agent is followed
-        // through its event log, so serving one no longer pins command-only replies: that mode
-        // is decided per prompt from whether the log is followed.
+        // through its event log, so serving one never pins command-only replies (#3055).
         let fixture = fixture("serving");
         let followed = std::sync::Arc::new(Mutex::new(Vec::new()));
         let state = fixture

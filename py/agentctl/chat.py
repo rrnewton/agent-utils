@@ -5611,7 +5611,8 @@ Optional reaction_user: "users/OAUTH_USER_ID" lets the public REST adapter
 reconcile an existing reaction after a lost create response. This is the
 credential's user, which can differ from an allowed sender.
 
-The default reply_mode is "tagged". Set it to "file" for explicit reply files.
+The default reply_mode is "tagged" for every pane this bridge serves, transcript found or
+not. Set it to "file" only as the operator-forced exception: it is never an automatic switch.
 Set outbound_mode to "disabled" for durable inbound delivery with no reactions,
 reply capture, reply artifacts, or Chat sends.
 Herdr output subscriptions wake the bridge independently of Chat's poll interval;
