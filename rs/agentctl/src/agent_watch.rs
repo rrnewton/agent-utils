@@ -13996,6 +13996,63 @@ mod tests {
         assert_eq!(third["health_sweep"]["due"], true);
     }
 
+    struct HealthSweepProbe {
+        coordinator: Observation,
+        lanes: Vec<Observation>,
+    }
+    impl Probe for HealthSweepProbe {
+        fn observe(&mut self) -> Result<Vec<Observation>> {
+            Ok(self.lanes.clone())
+        }
+        fn coordinator_observation(&mut self) -> Option<Observation> {
+            Some(self.coordinator.clone())
+        }
+    }
+
+    #[test]
+    fn a_healthy_sweep_is_silent_and_two_dead_lanes_wake_the_monitor() {
+        use crate::harness::transcript::{Activity, TurnEnd};
+        let mut options = options();
+        options.health_monitor = Some("monitor".to_owned());
+        let mut coordinator = observation("coordinator", "idle", Some("❯\n"));
+        coordinator.transcript = Some(Activity {
+            turn_ends: vec![TurnEnd {
+                at: 900.0,
+                outcome: "completed".to_owned(),
+            }],
+            ..Activity::default()
+        });
+        let mut lane = observation("lane-a", "idle", Some("❯\n"));
+        lane.standing = true;
+        let mut probe = HealthSweepProbe {
+            coordinator: coordinator.clone(),
+            lanes: vec![lane],
+        };
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+        assert_eq!(report["health_sweep"]["findings"], 0, "{report}");
+        assert!(notifier.sent.is_empty(), "{:?}", notifier.sent);
+
+        let dead = include_str!("../testdata/stuck/muse-provider-chain.txt");
+        let mut probe = HealthSweepProbe {
+            coordinator,
+            lanes: vec![
+                observation("lane-a", "idle", Some(dead)),
+                observation("lane-b", "idle", Some(dead)),
+            ],
+        };
+        let mut state = WatchState::default();
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+        assert_eq!(report["health_sweep"]["findings"], 2, "{report}");
+        let wakes: Vec<_> = notifier
+            .sent
+            .iter()
+            .filter(|(to, _, _)| to == "monitor")
+            .collect();
+        assert_eq!(wakes.len(), 1, "{:?}", notifier.sent);
+    }
+
     #[test]
     fn a_blocked_coordinator_with_no_fallback_raises_the_owner_alarm() {
         let mut probe = CoordScreenProbe(vec![Some(QUESTION_SCREEN.to_owned())]);
