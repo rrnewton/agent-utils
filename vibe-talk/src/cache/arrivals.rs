@@ -15,6 +15,14 @@
 //! which only marks an id already recorded. Only what was queued is recorded: an offer the queue
 //! dropped never reached the file. An erase leaves the record as it was: it names ids, and only
 //! the diagnostics read it. Nothing decides on it, and it is gone when the process ends.
+//!
+//! The first offer of a recent message also writes one INFO line (`#3215 delivery-latency`):
+//! `lag_ms` from creation to the offer, source, kind and home scope, and nothing else: cache logs
+//! are numbers and names of paths, never a channel, an id, text or a person, so the lag
+//! distribution by source, kind and scope is measurable and no line can be tied to a message.
+//! Delivery lag was otherwise unmeasurable after the fact, because a row's observed time
+//! moves when it is offered again. It is the first offer THIS process recorded, so a restart
+//! re-offers recent history once; the lag and the process start together say which lines those are.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -66,10 +74,15 @@ pub struct Arrivals {
 /// ([`Arrivals::noted`]).
 #[derive(Debug, Default)]
 pub struct Noted {
-    /// Each id, its offer, and whether it may start a record of its own: a deletion only marks
-    /// an id already recorded, so a delta's list of old ids never pushes out today's.
-    ids: Vec<(String, Arrival, bool)>,
+    /// Each id, its offer, whether it may start a record of its own (a deletion only marks
+    /// an id already recorded, so a delta's list of old ids never pushes out today's), and,
+    /// for a recent message, when it was created and its home scope, for the first-offer line.
+    ids: Vec<NotedId>,
 }
+
+/// One id of a [`Noted`]: the id, its offer, whether it may start a record, and a recent
+/// message's creation time and home scope.
+type NotedId = (String, Arrival, bool, Option<(i64, &'static str)>);
 
 impl Arrivals {
     /// What `observation` offers, offered by `by` at local time `offered_ms`: built before the
@@ -84,10 +97,17 @@ impl Arrivals {
             offered_ms,
             observed_ms,
         };
-        let recent = |rows: &[super::Incoming], at: Arrival| -> Vec<(String, Arrival, bool)> {
+        let recent = |rows: &[super::Incoming], at: Arrival| {
             rows.iter()
-                .filter(|row| created_ms(&row.message).is_some_and(|ms| ms >= recent_from))
-                .map(|row| (row.message.id.as_str().to_owned(), at, true))
+                .filter_map(|row| {
+                    let created = created_ms(&row.message).filter(|ms| *ms >= recent_from)?;
+                    Some((
+                        row.message.id.as_str().to_owned(),
+                        at,
+                        true,
+                        Some((created, row.home.kind())),
+                    ))
+                })
                 .collect()
         };
         let ids = match observation {
@@ -102,17 +122,22 @@ impl Arrivals {
                     message.message.id.as_str().to_owned(),
                     arrival("push", *observed_ms),
                     true,
+                    // A push is recorded however old it is; only a recent one is a delivery.
+                    created_ms(&message.message)
+                        .filter(|ms| *ms >= recent_from)
+                        .map(|created| (created, message.home.kind())),
                 )],
                 Push::Delete { id, .. } => vec![(
                     id.as_str().to_owned(),
                     arrival("push-delete", *observed_ms),
                     false,
+                    None,
                 )],
             },
             Observation::Deleted { ids, observed_ms } => {
                 let at = arrival("delete", *observed_ms);
                 ids.iter()
-                    .map(|id| (id.as_str().to_owned(), at, false))
+                    .map(|id| (id.as_str().to_owned(), at, false, None))
                     .collect()
             }
             Observation::Threads { .. }
@@ -129,13 +154,22 @@ impl Arrivals {
         }
         let mut channels = lock(&self.channels);
         let channel = channels.entry(chan.clone()).or_default();
-        for (id, at, starts) in noted.ids {
+        for (id, at, starts, delivery) in noted.ids {
             if let Some(arrived) = channel.by_id.get_mut(&id) {
                 arrived.latest = at;
                 continue;
             }
             if !starts {
                 continue;
+            }
+            if let Some((created_ms, scope)) = delivery {
+                tracing::info!(
+                    lag_ms = at.offered_ms.saturating_sub(created_ms),
+                    source = %at.by,
+                    kind = %at.kind,
+                    scope = %scope,
+                    "message first offered to the cache"
+                );
             }
             channel.order.push_back(id.clone());
             channel.by_id.insert(
@@ -249,6 +283,58 @@ mod tests {
             arrivals.of(&chan(), "m1").expect("recorded").latest.kind,
             "delete"
         );
+    }
+
+    #[test]
+    fn a_first_offer_logs_its_lag_once_and_nothing_of_the_message() {
+        // `#3215 delivery-latency`.
+        let capture = crate::testing::LogCapture::info_only();
+        let arrivals = Arrivals::default();
+        let reply = Observation::Listing(Listing {
+            scope: Scope::Flat,
+            rows: vec![Incoming::new(
+                message("m1", "ada", "secret text", T),
+                Scope::Thread("root".to_owned()),
+            )],
+            observed_ms: T + 79_000,
+            proof: None,
+        });
+        arrivals.note(&chan(), "refresher", &reply, T + 79_454);
+        arrivals.note(&chan(), "poller", &reply, T + 90_000);
+        // An old pushed edit is recorded, but is no delivery and writes no line.
+        let old = Observation::Push {
+            push: Push::Upsert {
+                message: Box::new(Incoming::new(
+                    message("m0", "ada", "older secret", T - RECENT_MS - 1),
+                    Scope::Main,
+                )),
+                update: true,
+                partial: false,
+            },
+            observed_ms: T + 90_000,
+        };
+        arrivals.note(&chan(), "stream", &old, T + 90_000);
+        let text = capture.text();
+        let lines: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("message first offered"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{text}");
+        for field in [
+            "lag_ms=79454",
+            "source=refresher",
+            "kind=listing",
+            "scope=thread",
+        ] {
+            assert!(
+                lines[0].contains(field),
+                "{field} missing from {}",
+                lines[0]
+            );
+        }
+        for private in ["secret", "ada", "C1", "m1", "root"] {
+            assert!(!text.contains(private), "{private} reached the log: {text}");
+        }
     }
 
     #[test]

@@ -239,9 +239,10 @@ pub enum Priority {
     /// What keeps the page current without being asked: the live poller, relist, the probe.
     Live,
     /// The upstream refresh of a page already answered from this server's copy: the reader is
-    /// looking at that stale copy until this lands, so it comes before live and background
-    /// work and keeps a reserved share of each method's ceiling. `#1715
-    /// vibe-talk-refresh-refused-stale-page`.
+    /// looking at that stale copy until this lands. It once kept the whole ceiling (`#1715
+    /// vibe-talk-refresh-refused-stale-page`); measured, refresh was most of every method's
+    /// calls and spent the room the live poller needed, so live work now keeps the last quarter
+    /// (`#3215 delivery-latency`).
     Refresh,
     /// What a person is waiting on.
     Interactive,
@@ -278,18 +279,20 @@ impl Priority {
 impl Priority {
     /// How many requests of a method with `ceiling` a minute may have been sent in the last minute,
     /// by everyone, for a request at this priority to go: the whole ceiling for a person's
-    /// request and for an owner-facing refresh, three quarters for naming and summaries
-    /// and for live work, half for the page's background reads and for crawl work. Live
-    /// work's quarter below the whole is the reservation an owner-facing refresh (and a
-    /// person's read) can always spend: relist and the live poller cannot take the last
-    /// quarter of a method, however busy they are. `#1715
-    /// vibe-talk-refresh-refused-stale-page`. A write is never held to a ceiling; this is
+    /// request and for live work, three quarters for an owner-facing refresh and for naming
+    /// and summaries, half for the page's background reads and for crawl work. The quarter
+    /// refresh cannot take is live work's reservation (`#3215 delivery-latency`): refresh was
+    /// measured at most of a day's calls, re-reading threads behind every open page, and with
+    /// the whole ceiling (`#1715 vibe-talk-refresh-refused-stale-page`) it left the poller,
+    /// which is what delivers a channel nobody has open, refused unsent. The poller is one
+    /// serial read a channel an interval, so the whole ceiling in its hands is a reservation,
+    /// not a storm; the overall rate is unchanged. A write is never held to a ceiling; this is
     /// its whole for completeness.
     #[must_use]
     pub fn share(self, ceiling: usize) -> usize {
         match self {
-            Self::Write | Self::Interactive | Self::Refresh => ceiling,
-            Self::Background | Self::Live => (ceiling * 3 / 4).max(1),
+            Self::Write | Self::Interactive | Self::Live => ceiling,
+            Self::Background | Self::Refresh => (ceiling * 3 / 4).max(1),
             Self::Page | Self::Crawl => (ceiling / 2).max(1),
         }
     }
@@ -846,14 +849,15 @@ mod tests {
         for _ in 0..5 {
             sent.record(METHOD, Priority::Live, now);
         }
-        // Fifteen: naming waits too, and so does live work — its three quarters are spent,
-        // and the last quarter is reserved for an owner-facing refresh and a person's read
-        // (`#1715 vibe-talk-refresh-refused-stale-page`).
+        // Fifteen: naming waits too, and so does an owner-facing refresh — the last quarter
+        // is live work's reservation (`#3215 delivery-latency`).
         assert!(sent
             .ceiling_wait(METHOD, Priority::Background, 20, now)
             .is_some());
-        assert!(sent.ceiling_wait(METHOD, Priority::Live, 20, now).is_some());
-        assert_eq!(sent.ceiling_wait(METHOD, Priority::Refresh, 20, now), None);
+        assert!(sent
+            .ceiling_wait(METHOD, Priority::Refresh, 20, now)
+            .is_some());
+        assert_eq!(sent.ceiling_wait(METHOD, Priority::Live, 20, now), None);
         assert_eq!(
             sent.ceiling_wait(METHOD, Priority::Interactive, 20, now),
             None
@@ -890,13 +894,13 @@ mod tests {
             sent.ceiling_wait(METHOD, Priority::Interactive, 20, now),
             None
         );
-        // The shares: page and crawl half, naming and live work three quarters (live
-        // work's last quarter is an owner-facing refresh's reservation, `#1715`), and a
-        // person's read and the refresh itself the whole ceiling.
+        // The shares: page and crawl half, naming and refresh three quarters (the quarter
+        // refresh cannot take is live work's reservation, `#3215`), and a person's read and
+        // live work the whole ceiling.
         assert_eq!(Priority::Page.share(20), 10);
         assert_eq!(Priority::Background.share(20), 15);
-        assert_eq!(Priority::Live.share(20), 15);
-        assert_eq!(Priority::Refresh.share(20), 20);
+        assert_eq!(Priority::Live.share(20), 20);
+        assert_eq!(Priority::Refresh.share(20), 15);
         // Another method's allowance is its own, and a minute later the count has gone.
         assert_eq!(
             sent.ceiling_wait("conversations.history", Priority::Page, 20, now),
@@ -913,7 +917,7 @@ mod tests {
         // `#2264 vibe-talk-all-view-older-load-stuck`: the step back's older read was a
         // person's (the whole ceiling), and sixteen of them in a minute left live ingestion's
         // history reads refused. The walk behind a step back is page work: it stops at half
-        // the ceiling, and live work keeps sending up to its own three quarters past it.
+        // the ceiling, and live work keeps sending up to the whole ceiling past it.
         const METHOD: &str = "conversations.history";
         assert_eq!(Priority::of(ReadReason::OlderWalk), Priority::Page);
         assert_eq!(Priority::of(ReadReason::Older), Priority::Interactive);
@@ -939,38 +943,40 @@ mod tests {
             live += 1;
             assert!(live <= 20, "live work was never held");
         }
-        assert_eq!(live, 5, "live work lost its share to the walk");
+        assert_eq!(live, 10, "live work lost its share to the walk");
     }
 
     #[test]
-    fn a_refresh_is_admitted_in_the_share_live_and_crawl_cannot_take() {
-        // `#1715 vibe-talk-refresh-refused-stale-page`, with a fake budget: relist and
-        // backfill fill a method to live work's share; the refresh of a page the owner is
-        // looking at still goes, in the reserved quarter, and only waits once the whole
-        // ceiling — the unchanged overall rate — is spent.
+    fn refresh_cannot_take_the_last_quarter_live_work_delivers_in() {
+        // `#3215 delivery-latency`, with a fake budget: refresh re-reading threads behind open
+        // pages fills a method to its own three quarters; the live poller still goes, in the
+        // reserved quarter, and only waits once the whole ceiling -- the unchanged overall
+        // rate -- is spent. This inverts `#1715`'s reservation on the measured evidence:
+        // refresh was 62.5% of a day's calls and the poller was the work refused unsent.
         const METHOD: &str = "conversations.history";
         let now = Instant::now();
         let mut sent = Sent::default();
-        for _ in 0..10 {
-            sent.record(METHOD, Priority::Live, now);
-        }
-        for _ in 0..5 {
-            sent.record(METHOD, Priority::Crawl, now);
-        }
-        // Fifteen of twenty, all of it live or crawl work.
-        assert!(sent.ceiling_wait(METHOD, Priority::Live, 20, now).is_some());
-        assert!(sent
-            .ceiling_wait(METHOD, Priority::Crawl, 20, now)
-            .is_some());
-        assert_eq!(sent.ceiling_wait(METHOD, Priority::Refresh, 20, now), None);
-        assert!(sent.admits(METHOD, Priority::Refresh, now));
-        for _ in 0..5 {
-            sent.record(METHOD, Priority::Refresh, now);
-        }
-        // The whole ceiling spent: even a refresh waits for the oldest to leave.
-        assert!(sent
+        let mut refresh = 0;
+        while sent
             .ceiling_wait(METHOD, Priority::Refresh, 20, now)
-            .is_some_and(|wait| wait <= WINDOW));
+            .is_none()
+        {
+            sent.record(METHOD, Priority::Refresh, now);
+            refresh += 1;
+            assert!(refresh <= 20, "refresh was never held");
+        }
+        assert_eq!(refresh, 15, "refresh took more than three quarters");
+        assert_eq!(sent.ceiling_wait(METHOD, Priority::Live, 20, now), None);
+        let mut live = 0;
+        while sent.ceiling_wait(METHOD, Priority::Live, 20, now).is_none() {
+            sent.record(METHOD, Priority::Live, now);
+            live += 1;
+            assert!(live <= 20, "live work was never held");
+        }
+        assert_eq!(live, 5, "live work lost its reserved quarter");
+        // A small learned ceiling still leaves live work room refresh cannot take, and a
+        // minute on every count has gone.
+        assert!(Priority::Refresh.share(4) < Priority::Live.share(4));
         assert_eq!(
             sent.ceiling_wait(METHOD, Priority::Refresh, 20, now + WINDOW),
             None

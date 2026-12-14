@@ -163,9 +163,9 @@ pub enum ReadReason {
     /// budget. `#699 vt-send-priority`; a send's reads used to be untagged.
     Write,
     /// The server: the upstream refresh of a page it has already answered from its own copy
-    /// (owner-facing: the reader is looking at the stale copy until this lands). Placed ahead
-    /// of live and background work in Slack's shared budget, with a reserved share of each
-    /// method's ceiling. `#1715 vibe-talk-refresh-refused-stale-page`.
+    /// (owner-facing: the reader is looking at the stale copy until this lands). Held to
+    /// three quarters of each method's ceiling in Slack's shared budget, so it cannot
+    /// take the quarter live work delivers in (`#3215 delivery-latency`).
     Refresh,
     /// The server: its one walk of a view's older history, begun behind a step back it could
     /// not answer from its own copy (`#2264 vibe-talk-all-view-older-load-stuck`). Held to the

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.9 — 2026-12-14
+
+A rate-limited or failing channel no longer silences the live poller: each channel waits only for its own due instant (a rate limit's `Retry-After` plus a second, not the interval doubled), healthy channels and their hints keep the cadence, refresh cannot take the last quarter of a method's call ceiling from live work, and the first offer of a recent message logs its delivery lag (#3215).
+
 ## 0.5.8 — 2026-12-14
 
 The quote chip's touch still pauses a playing read (#3213).

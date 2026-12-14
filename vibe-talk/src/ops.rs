@@ -682,9 +682,8 @@ fn spawn_timeline_refresh(
     pending: PendingServe,
 ) {
     // `#617 cold-load-first-paint`: under the reason of the read it stands behind, which a spawned
-    // task does not inherit; it was counted as untagged. Its budget priority is already a
-    // person's (the whole ceiling), and live work now keeps a quarter of each method back
-    // for it (`#1715 vibe-talk-refresh-refused-stale-page`).
+    // task does not inherit; it was counted as untagged (`#1715
+    // vibe-talk-refresh-refused-stale-page`; the budget shares are `#3215 delivery-latency`'s).
     let reason = crate::read_reason::ReadReason::current();
     drop(tokio::spawn(reason.scope(async move {
         let _claim = claim;
@@ -3552,7 +3551,7 @@ fn spawn_behind_cache_first(
     no_copy: bool,
 ) {
     // `#1715 vibe-talk-refresh-refused-stale-page`: an owner-facing refresh, budgeted
-    // ahead of live and background work with a reserved share, and patient — a hurried
+    // at three quarters of each ceiling (`#3215 delivery-latency`), and patient — a hurried
     // read is refused at once at the ceiling, which is how the refresh starved while
     // relist and the live poller waited for room and took it. The exception is the
     // reads that fail fast by contract (the right column's and All's counts,

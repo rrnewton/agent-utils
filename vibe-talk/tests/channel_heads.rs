@@ -979,7 +979,9 @@ async fn a_poller_reads_every_channel_a_head_cannot_vouch_for() {
 }
 
 /// A channel whose page failed keeps being read, whatever its head says, so its backoff and its
-/// recovery are what they always were.
+/// recovery are what they always were — for that channel alone (`#3215 delivery-latency`): the
+/// healthy channels keep their periodic head read while it waits, where the old loop-wide backoff
+/// silenced every channel for the whole doubling.
 #[tokio::test(start_paused = true)]
 async fn a_failing_channel_is_read_rather_than_skipped_on_its_head() {
     let (state, fake, headed, counting) = ten_channel_server(true);
@@ -1004,9 +1006,22 @@ async fn a_failing_channel_is_read_rather_than_skipped_on_its_head() {
         ["channel_heads", "fetch_page"]
     );
 
-    // Backed off for two intervals, then read again even though nothing newer has arrived since
-    // the failure, and with every other channel still answered by one head read.
-    tokio::time::sleep(POLL * 2).await;
+    // Backed off for two intervals. One interval on, the healthy channels still get their
+    // periodic head read — the failing one is neither asked about nor read before its due
+    // instant — and at that instant it is read again even though nothing newer has arrived
+    // since the failure, with every other channel still answered by one head read.
+    tokio::time::sleep(POLL).await;
+    assert_eq!(
+        tick_calls(&counting, &mut seen),
+        ["channel_heads"],
+        "a failing channel silenced its neighbours, or was retried early"
+    );
+    assert_eq!(
+        headed.asked().last().map(Vec::len),
+        Some(9),
+        "the backed-off channel was asked about"
+    );
+    tokio::time::sleep(POLL).await;
     assert_eq!(
         tick_calls(&counting, &mut seen),
         ["channel_heads", "fetch_page"]

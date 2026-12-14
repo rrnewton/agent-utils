@@ -65,9 +65,11 @@
 //! events remain refused for a provider this server polls, while content-free hints safely wake
 //! that poller without bypassing its backoff.
 //!
-//! The two waits nest rather than compete: the client's is the inner, precise one Discord asked
-//! for, and [`backoff`] is the outer one, which never waits LESS than Discord's outstanding
-//! request. There is one notion of "slow down" here, applied at two scales.
+//! A rate limit and any other failure slow down differently, and each slows only its own channel
+//! (`#3215 delivery-latency`): a rate-limited channel is due again one second after the
+//! `Retry-After` the provider named, never an exponential multiple of the poll interval, while
+//! any other failure takes [`backoff`]'s capped doubling for that channel alone. Healthy channels
+//! keep the configured cadence and hints for them are not held behind a failing neighbour.
 //!
 //! **The backoff is not decoration, and it is not left to be read.** [`poll_forever`] sleeping longer
 //! after a failure is pinned by a test that measures the loop's own elapsed time against a healthy
@@ -3338,6 +3340,16 @@ async fn poll_loop(
     .await;
 }
 
+/// One pass of the poll loop (`#3215 delivery-latency`): the periodic read of every channel not
+/// in backoff, a hinted read of healthy channels, or the retries whose per-channel due instants
+/// arrived before the next periodic pass. A retry or hint moves neither the periodic deadline
+/// nor another channel's due instant.
+enum PollPass {
+    Full,
+    Hinted,
+    Retry,
+}
+
 struct LoopConfig<'a> {
     limit: u16,
     interval: Duration,
@@ -3362,52 +3374,111 @@ async fn poll_loop_with_channels(
         hints.map_or((None, None), |(hub, provider)| (Some(hub), provider));
     let max_backoff = interval.saturating_mul(MAX_BACKOFF_INTERVALS);
     let mut failures: BTreeMap<ChannelId, u32> = BTreeMap::new();
+    // `#3215 delivery-latency`: the instant each failing channel may be read again. Only that
+    // channel waits for it; the loop wakes for the earliest of these, the periodic pass and any
+    // hint a healthy channel is owed.
+    let mut dues: BTreeMap<ChannelId, tokio::time::Instant> = BTreeMap::new();
     let mut behind: BTreeMap<ChannelId, bool> = BTreeMap::new();
     let mut replies_behind: BTreeMap<ChannelId, bool> = BTreeMap::new();
     let mut heads_failing = false;
     let mut remaining = ticks;
-    let mut hinted_only: Option<BTreeSet<ChannelId>> = None;
+    let mut pending_hints: BTreeSet<ChannelId> = BTreeSet::new();
     let mut hint_generation = hint_hub.map(LiveHub::subscribe_hints);
-    // Hinted reads must not move this deadline. Otherwise a busy channel can keep resetting an
-    // interval-shaped sleep and starve reconciliation for every quieter channel on its provider.
-    let mut next_reconciliation = hint_hub.map(|_| tokio::time::Instant::now());
+    // Hinted and retry reads must not move this deadline. Otherwise a busy or failing channel
+    // can keep resetting an interval-shaped sleep and starve reconciliation for every quieter
+    // channel on its provider.
+    let mut next_reconciliation = tokio::time::Instant::now();
     // The first hint is latency-sensitive and may run immediately. Once it does, subsequent
     // hint-driven reads respect the same five-second floor as configured polling.
-    let mut next_hint_read = hint_hub.map(|_| tokio::time::Instant::now());
+    let mut next_hint_read = tokio::time::Instant::now();
     loop {
-        let all_channels = channels();
-        let current: BTreeSet<_> = all_channels.iter().cloned().collect();
-        // Removal is durable state, not a pause. If the same channel is added later it must seed
-        // from Discord again instead of resuming an old cursor and publishing the intervening
-        // history as if it had just arrived.
-        cursors.retain(|channel, _| {
-            let kept = current.contains(channel);
-            if !kept {
-                hub.forget_seeded(channel);
+        // Choose the next pass, waiting until one is due. The allowlist is re-read at every
+        // wake, so removal discards a channel's state before any pass could read it again.
+        let (pass, channels) = loop {
+            let all_channels = channels();
+            let current: BTreeSet<_> = all_channels.iter().cloned().collect();
+            // Removal is durable state, not a pause. If the same channel is added later it must
+            // seed from Discord again instead of resuming an old cursor and publishing the
+            // intervening history as if it had just arrived.
+            cursors.retain(|channel, _| {
+                let kept = current.contains(channel);
+                if !kept {
+                    hub.forget_seeded(channel);
+                }
+                kept
+            });
+            failures.retain(|channel, _| current.contains(channel));
+            dues.retain(|channel, _| current.contains(channel));
+            behind.retain(|channel, _| current.contains(channel));
+            replies_behind.retain(|channel, _| current.contains(channel));
+            pending_hints.retain(|channel| current.contains(channel));
+            let now = tokio::time::Instant::now();
+            let eligible: Vec<_> = all_channels
+                .iter()
+                .filter(|channel| dues.get(*channel).is_none_or(|due| *due <= now))
+                .cloned()
+                .collect();
+            if now >= next_reconciliation && (!eligible.is_empty() || all_channels.is_empty()) {
+                // A full reconciliation already reads every channel not in backoff, and a
+                // backed-off channel is read at its own due instant. Discard hints queued
+                // before it began; anything queued after this take remains pending and wakes
+                // the next read, closing the fetch race without paying for every replayed
+                // event individually.
+                pending_hints.clear();
+                if let Some(hint_hub) = hint_hub {
+                    hint_hub.take_hints(hint_provider_key);
+                }
+                break (PollPass::Full, eligible);
             }
-            kept
-        });
-        failures.retain(|channel, _| current.contains(channel));
-        behind.retain(|channel, _| current.contains(channel));
-        replies_behind.retain(|channel, _| current.contains(channel));
-        let requested = hinted_only.take();
-        let full_reconciliation = requested.is_none();
-        // A full reconciliation already reads every channel for this provider. Discard hints
-        // queued before it began; anything queued after this take remains pending and wakes the
-        // next read, closing the fetch race without paying for every replayed event individually.
-        if requested.is_none() {
-            if let Some(hint_hub) = hint_hub {
-                hint_hub.take_hints(hint_provider_key);
+            if now >= next_reconciliation {
+                // Every channel is in backoff: no pass to run, but look at the allowlist again
+                // an interval on, so a channel added meanwhile is not held for a whole backoff.
+                next_reconciliation = now + interval;
             }
-        }
-        let channels: Vec<_> = match requested {
-            Some(requested) => all_channels
-                .into_iter()
-                .filter(|channel| requested.contains(channel))
-                .collect(),
-            None => all_channels,
+            let due_now: BTreeSet<_> = dues
+                .iter()
+                .filter(|(_, due)| **due <= now)
+                .map(|(channel, _)| channel.clone())
+                .collect();
+            if !due_now.is_empty() {
+                let retry = all_channels
+                    .into_iter()
+                    .filter(|channel| due_now.contains(channel))
+                    .collect();
+                break (PollPass::Retry, retry);
+            }
+            // A hint never shortens a channel's backoff, and needs no keeping: that channel is
+            // read at its due instant anyway.
+            pending_hints.retain(|channel| eligible.contains(channel));
+            if !pending_hints.is_empty() && now >= next_hint_read {
+                let hinted = std::mem::take(&mut pending_hints);
+                let read = all_channels
+                    .into_iter()
+                    .filter(|channel| hinted.contains(channel))
+                    .collect();
+                break (PollPass::Hinted, read);
+            }
+            let mut wake = next_reconciliation;
+            if let Some(due) = dues.values().min() {
+                wake = wake.min(*due);
+            }
+            if !pending_hints.is_empty() {
+                wake = wake.min(next_hint_read);
+            }
+            match (hint_hub, hint_generation.as_mut()) {
+                (Some(hint_hub), Some(hint_generation)) => {
+                    if let Some(hinted) =
+                        wait_for_hints(hint_hub, hint_provider_key, hint_generation, wake).await
+                    {
+                        tokio::time::sleep(Duration::from_millis(HINT_COALESCE_MILLIS)).await;
+                        pending_hints.extend(hinted);
+                        pending_hints.extend(hint_hub.take_hints(hint_provider_key));
+                    }
+                }
+                _ => tokio::time::sleep_until(wake).await,
+            }
         };
-        let mut wait = interval;
+        let full_reconciliation = matches!(pass, PollPass::Full);
         // remote-ops-audit W12 `#287 bulk-reads`. Only on a full pass: a hinted read was asked for
         // because something changed, so it reads.
         let quiet = if full_reconciliation {
@@ -3450,6 +3521,7 @@ async fn poll_loop_with_channels(
             }
             match polled {
                 Ok(tick) => {
+                    dues.remove(channel);
                     if *failed > 0 {
                         tracing::info!(
                             channel = %channel,
@@ -3528,17 +3600,18 @@ async fn poll_loop_with_channels(
                         );
                     }
                     *failed = failed.saturating_add(1);
-                    // Two slow-downs would be one too many, so they NEST: the client has already
-                    // waited out whatever `Retry-After` it could afford (see
-                    // `crate::discord::ratelimit`), and what reaches here is a limit that did not
-                    // clear. Taking the larger of Discord's own outstanding request and this
-                    // loop's doubling means the outer wait can be longer than Discord asked for
-                    // but never shorter — which is the one direction that would keep hammering a
-                    // limiter that has already said no.
-                    let asked_for = error.retry_after().unwrap_or_default();
-                    wait = wait
-                        .max(backoff(interval, *failed, max_backoff))
-                        .max(asked_for);
+                    // `#3215 delivery-latency`: only this channel waits, until its own due
+                    // instant. A rate limit already names that instant -- the client waited
+                    // out what it could afford, and what reaches here is the provider's
+                    // outstanding `Retry-After` -- so the channel is due one second after it,
+                    // never the interval doubled per failure: a twelve-second limit at a
+                    // two-minute interval used to silence every channel for eight minutes.
+                    // Any other failure keeps the capped doubling, for this channel alone.
+                    let wait = match error.retry_after() {
+                        Some(asked_for) => asked_for + Duration::from_secs(1),
+                        None => backoff(interval, *failed, max_backoff),
+                    };
+                    dues.insert(channel.clone(), tokio::time::Instant::now() + wait);
                 }
             }
         }
@@ -3548,44 +3621,13 @@ async fn poll_loop_with_channels(
                 return;
             }
         }
-        if full_reconciliation {
-            next_reconciliation = Some(tokio::time::Instant::now() + interval);
-        } else {
-            next_hint_read =
-                Some(tokio::time::Instant::now() + Duration::from_secs(MIN_POLL_SECONDS));
-        }
-        // A failing provider already asked this loop to back off. A hint must not turn that
-        // protection into a hammering path, so wake-ups shorten only the ordinary healthy wait.
-        if wait > interval {
-            tokio::time::sleep(wait).await;
-            continue;
-        }
-        let (Some(hint_hub), Some(hint_generation)) = (hint_hub, hint_generation.as_mut()) else {
-            tokio::time::sleep(wait).await;
-            continue;
-        };
-        let reconciliation_deadline =
-            next_reconciliation.expect("a hint receiver always has a reconciliation deadline");
-        hinted_only = wait_for_hints(
-            hint_hub,
-            hint_provider_key,
-            hint_generation,
-            reconciliation_deadline,
-        )
-        .await;
-        if hinted_only.is_some() {
-            tokio::time::sleep(Duration::from_millis(HINT_COALESCE_MILLIS)).await;
-            let next_wake = next_hint_read
-                .expect("a hint receiver always has a hint-read deadline")
-                .min(reconciliation_deadline);
-            tokio::time::sleep_until(next_wake).await;
-            if tokio::time::Instant::now() >= reconciliation_deadline {
-                // The full pass consumes every pending hint for this provider and reads every
-                // channel, so prefer it once due instead of paying for a hinted read first.
-                hinted_only = None;
-            } else if let Some(hinted) = hinted_only.as_mut() {
-                hinted.extend(hint_hub.take_hints(hint_provider_key));
+        match pass {
+            PollPass::Full => next_reconciliation = tokio::time::Instant::now() + interval,
+            PollPass::Hinted => {
+                next_hint_read =
+                    tokio::time::Instant::now() + Duration::from_secs(MIN_POLL_SECONDS);
             }
+            PollPass::Retry => {}
         }
     }
 }
@@ -4535,8 +4577,9 @@ mod tests {
         // The seam that keeps this loop's backoff and the client's `Retry-After` from being two
         // rival notions of "slow down". The client waits out what it can afford; what arrives
         // here is a limit it could NOT clear, still carrying Discord's outstanding request. This
-        // loop must not come back sooner than that — its own doubling says 20s after one failure,
-        // and 20s is less than Discord asked for.
+        // loop comes back one second after that (`#3215 delivery-latency`) — not its own doubling,
+        // which says 20s after one failure and is less than Discord asked for here, and far more
+        // than a short limit asks for.
         //
         // Coming back early is not merely impolite. The client refuses to SEND before the window
         // opens, so an early tick does not become a request; it becomes a tick that accomplishes
@@ -4568,7 +4611,7 @@ mod tests {
         let elapsed = elapsed_over(fake.as_ref(), &hub, &channel, interval, 2).await;
         assert_eq!(
             elapsed,
-            Duration::from_secs(45),
+            Duration::from_secs(46),
             "the loop came back before Discord said it could: the two waits are fighting rather \
              than nesting"
         );
@@ -4577,6 +4620,100 @@ mod tests {
             2,
             "and the tick after the wait must actually READ — a loop that wakes early is held by \
              the client and recovers nothing"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rate_limited_channel_waits_only_its_retry_after_while_the_rest_keep_polling() {
+        // `#3215 delivery-latency`, the measured case in miniature: the provider asked one
+        // channel for twelve seconds, twice, and the old loop-wide wait took the interval doubled
+        // per failure over every channel. The clock is paused, so the schedule is exact whatever
+        // the machine's load: full passes at 0/10/20/30s for the healthy channel, and the
+        // limited one retried at 13s and 26s (each `Retry-After` plus one second), never at the
+        // 20s/40s doubling, and read again by the full pass at 30s.
+        let interval = Duration::from_secs(10);
+        let limited = ChannelId("1111".to_owned());
+        let healthy = ChannelId("2222".to_owned());
+        let fake = Arc::new(FakeDiscord::with_retry_policy(
+            crate::discord::ratelimit::RetryPolicy {
+                max_attempts: 1,
+                max_total_wait: Duration::from_secs(1),
+            },
+        ));
+        fake.register_channel(&limited);
+        fake.register_channel(&healthy);
+        fake.rate_limit_channel_next(&limited, 2, Duration::from_secs(12));
+        let hub = LiveHub::new();
+        let mut cursors = BTreeMap::new();
+        let started = tokio::time::Instant::now();
+        // Six passes: full, full, retry, full, retry, full.
+        poll_loop(
+            fake.as_ref(),
+            &hub,
+            &[limited.clone(), healthy.clone()],
+            50,
+            interval,
+            &mut cursors,
+            Some(6),
+        )
+        .await;
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(30),
+            "a twelve-second limit stretched the loop past its ordinary cadence"
+        );
+        assert_eq!(
+            fake.fetch_count_for(&healthy),
+            4,
+            "the healthy channel missed a periodic pass behind its neighbour's limit"
+        );
+        assert_eq!(
+            fake.fetch_count_for(&limited),
+            4,
+            "the limited channel was not retried at each Retry-After and then read as usual"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hint_for_a_healthy_channel_is_not_held_behind_a_failing_one() {
+        // `#3215 delivery-latency`: hints used to be refused for the whole loop-wide backoff.
+        let failing = ChannelId("1111".to_owned());
+        let healthy = ChannelId("2222".to_owned());
+        // Only the healthy channel is registered, so the other fails its read outright.
+        let fake = fake_with(&healthy);
+        let hub = Arc::new(LiveHub::new());
+        let task_fake = Arc::clone(&fake);
+        let task_hub = Arc::clone(&hub);
+        let task_channels = [failing.clone(), healthy.clone()];
+        let poller = tokio::spawn(async move {
+            let mut cursors = BTreeMap::new();
+            poll_loop_with_channels(
+                task_fake.as_ref(),
+                task_hub.as_ref(),
+                || task_channels.to_vec(),
+                &mut cursors,
+                LoopConfig {
+                    limit: 50,
+                    interval: Duration::from_secs(3_600),
+                    ticks: Some(2),
+                    hints: Some((task_hub.as_ref(), None)),
+                },
+            )
+            .await;
+        });
+        while fake.fetch_count() < 2 {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(hub.queue_hint(None, &healthy));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(HINT_COALESCE_MILLIS)).await;
+        poller.await.expect("poll task");
+        assert_eq!(fake.fetch_count_for(&healthy), 2, "the hint was not read");
+        assert_eq!(
+            fake.fetch_count_for(&failing),
+            1,
+            "the failing channel was retried before its own backoff"
         );
     }
 

@@ -71,25 +71,35 @@ export function mountQuickReplyListeners(deps: QuickReplyListenersDependencies):
   const left = (id: string): HTMLElement => deps.leftById(id);
   listen<Event>(document, "selectionchange", () => deps.noteQuoteSelection());
   // `#726 vt-selection-chip`, and its twin in the paused read's strip (`#819`).
+  // `#3213 vt-android-quote-reply`: the click behind a chip touch is that
+  // press's, claimed below wherever it lands. Let go at the next press
+  // (the capture `pointerdown` under the box), so a touch sent no click
+  // cannot claim a later one.
+  let chipTouchClick = false;
   for (const id of ["selection-chip", "read-steer-quote"]) {
     listen<Event>(left(id), "mousedown", keepSelection);
-    // `#3213 vt-android-quote-reply`: Android Chrome collapses the selection
-    // on the tap and may send no click at all, so a finger acts on its way
-    // down, with the held snapshot; the click behind it is claimed. Mouse
-    // and keys keep the click.
-    let touched = false;
+    // `#3213`: Android Chrome collapses the selection on the tap and may
+    // send no click at all, so a finger acts on its way down, with the held
+    // snapshot. Mouse and keys keep the click.
     listen<PointerEvent>(left(id), "pointerdown", (event) => {
       if (!event || (event.pointerType !== "touch" && event.pointerType !== "pen")) return;
-      touched = true;
+      chipTouchClick = true;
       event.preventDefault();
-      // No stopPropagation: the read's composer-pause paths must see the tap.
       deps.pressSelectionChip();
     });
-    listen<Event>(left(id), "click", (event) => {
-      if (touched) { touched = false; event.preventDefault(); event.stopPropagation(); return; }
-      deps.pressSelectionChip();
-    });
+    listen<Event>(left(id), "click", () => deps.pressSelectionChip());
   }
+  // Opening on the way down takes the chip away on the next frame, so a
+  // click a frame behind the touch is retargeted to whatever now stands
+  // under the finger -- claiming it on the chip alone let a held read's
+  // strip Quote start the row under it reading over the open box. Heard
+  // before anything it lands on; a keyboard click (no detail) is never it.
+  listen<MouseEvent>(document, "click", (event) => {
+    if (!chipTouchClick || !event || !(event.detail > 0)) return;
+    chipTouchClick = false;
+    event.preventDefault();
+    event.stopPropagation();
+  }, { capture: true });
   // `#1717 vibe-talk-quote-reply-dismiss-x`. The X beside the chip: no focus taken on the way down,
   // and the press stopped there, so it never reaches the card under it (which a tap would fold)
   // nor any list handler that could move the reader's place.
@@ -152,6 +162,8 @@ export function mountQuickReplyListeners(deps: QuickReplyListenersDependencies):
   // unfold the tall folded row it landed on, which would carry the box just opened below the list's foot.
   let putDownPress = false;
   listen<PointerEvent>(document, "pointerdown", (event) => {
+    // A new press ends a chip touch's claim (`chipTouchClick`); a chip's own sets it again below.
+    chipTouchClick = false;
     if (!deps.quickReplyOpen()) return;
     const target = (event && event.target) as Node | null;
     if (target && (nodeWithin(el("quick-reply"), target) || nodeWithin(left("selection-chip"), target) ||

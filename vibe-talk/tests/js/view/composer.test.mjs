@@ -657,7 +657,7 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
       placeSelectionChip: () => log.push("place chip"),
     });
     assert.deepStrictEqual(log, ["listen document selectionchange",
-      "listen left:selection-chip mousedown", "listen left:selection-chip pointerdown", "listen left:selection-chip click", "listen left:read-steer-quote mousedown", "listen left:read-steer-quote pointerdown", "listen left:read-steer-quote click",
+      "listen left:selection-chip mousedown", "listen left:selection-chip pointerdown", "listen left:selection-chip click", "listen left:read-steer-quote mousedown", "listen left:read-steer-quote pointerdown", "listen left:read-steer-quote click", "listen document click capture",
       "listen left:selection-chip-dismiss mousedown", "listen left:selection-chip-dismiss pointerdown", "listen left:selection-chip-dismiss click",
       "listen quick-reply-dock click", "listen quick-reply-send click", "listen quick-reply-cancel click", "listen quick-reply-discard-yes click",
       "listen quick-reply-discard-yes keydown", "listen quick-reply-discard-no keydown", "listen quick-reply-discard-no click",
@@ -719,6 +719,21 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
     held = true;
     fire("document", "scroll", { target: "side" });
     assert.deepStrictEqual(log, ["put down", "put down", "claim click", "list moved channel", "place box", "list moved side", "place chip"]);
+    log.length = 0;
+    // `#3213`: opening on the finger's way down takes the chip away on the next frame, so the
+    // click behind the touch can be retargeted to the row (or control) now under the finger --
+    // in a held read that row's click started its read over the open box. That click is the
+    // chip press's, wherever it lands, once. A keyboard click (no detail) is never it, and
+    // where no click follows (Android) the next press lets the claim go before its own click.
+    fire("left:read-steer-quote", "pointerdown", event({ n: 7, pointerType: "touch" }));
+    fire("document", "click", event({ n: 8, detail: 1, target: target("row-under") }));
+    fire("document", "click", event({ n: 9, detail: 1, target: target("row-under") }));
+    fire("left:selection-chip", "pointerdown", event({ n: 10, pointerType: "pen" }));
+    fire("document", "click", event({ n: 11, detail: 0 }));
+    fire("document", "pointerdown", { target: target("elsewhere") });
+    fire("document", "click", event({ n: 12, detail: 1, target: target("elsewhere") }));
+    assert.deepStrictEqual(log, ["prevent 7", "chip 0", "prevent 8", "stop 8", "prevent 10", "chip 0"],
+      "the click behind a chip touch was not claimed exactly once, wherever it landed");
     mounted.unmount();
     assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
   } finally {

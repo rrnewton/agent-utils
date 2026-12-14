@@ -178,6 +178,11 @@ struct State {
     /// Queued rate-limit answers. Each one is spent by the next request that is actually SENT, so
     /// a request the limiter held back does not consume one.
     rate_limits: VecDeque<RateLimit>,
+    /// Queued per-channel rate-limit answers for page fetches (`#3215 delivery-latency`):
+    /// one channel's bucket, spent only by a sent fetch of that channel.
+    channel_rate_limits: BTreeMap<ChannelId, VecDeque<RateLimit>>,
+    /// Sent page fetches by channel, beside `fetches` in all.
+    fetches_by_channel: BTreeMap<ChannelId, usize>,
     /// The `X-RateLimit-*` accounting successful answers carry, when a test asked for any.
     bucket_headers: Headers,
 }
@@ -220,6 +225,29 @@ impl FakeDiscord {
                 global,
                 bucket: None,
                 scope: Some(if global { "global" } else { "user" }.to_owned()),
+            });
+        }
+    }
+
+    /// Answer the next `count` sent page fetches of `channel` alone with a per-route 429
+    /// asking for `retry_after` (`#3215 delivery-latency`).
+    pub fn rate_limit_channel_next(
+        &self,
+        channel: &ChannelId,
+        count: usize,
+        retry_after: Duration,
+    ) {
+        let mut state = self.lock();
+        let queue = state
+            .channel_rate_limits
+            .entry(channel.clone())
+            .or_default();
+        for _ in 0..count {
+            queue.push_back(RateLimit {
+                retry_after,
+                global: false,
+                bucket: None,
+                scope: Some("user".to_owned()),
             });
         }
     }
@@ -810,6 +838,16 @@ impl FakeDiscord {
     #[must_use]
     pub fn fetch_count(&self) -> usize {
         self.lock().fetches
+    }
+
+    /// How many page fetches of `channel` were actually sent.
+    #[must_use]
+    pub fn fetch_count_for(&self, channel: &ChannelId) -> usize {
+        self.lock()
+            .fetches_by_channel
+            .get(channel)
+            .copied()
+            .unwrap_or_default()
     }
 
     /// Everything that has been posted through this fake, in order.
@@ -1541,7 +1579,18 @@ impl ChatClient for FakeDiscord {
             .run(request.method, &request.url, || async {
                 // Everything below here is ONE SENT REQUEST, which is what makes `fetch_count`
                 // able to prove that a preempted request really was not sent.
-                self.lock().fetches += 1;
+                {
+                    let mut state = self.lock();
+                    state.fetches += 1;
+                    *state.fetches_by_channel.entry(channel.clone()).or_default() += 1;
+                    if let Some(limit) = state
+                        .channel_rate_limits
+                        .get_mut(channel)
+                        .and_then(VecDeque::pop_front)
+                    {
+                        return Ok(Attempt::Limited(limit));
+                    }
+                }
                 if let Some(limit) = self.take_rate_limit() {
                     return Ok(Attempt::Limited(limit));
                 }
