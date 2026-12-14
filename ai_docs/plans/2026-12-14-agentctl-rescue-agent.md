@@ -132,36 +132,32 @@ is notify-only and every step up is explicit:
 
 ## Disposable drill runbook
 
-The drill proves detection and the brief without touching a real lane. It
-runs as scripted probe tests in the watcher test module, where screen,
-transcript, queue and clock are injected values, plus a scratch-registry
-pass for the brief: a coordinator scripted context-dead, a liaison, and a
-monitor. No real pane, queue or designation is involved, and production
-clock advancement is never required.
+What exists today is scripted, and it is the whole drill evidence: probe
+tests in the watcher test module where screen, transcript and clock are
+injected values. There is no mechanism to seed a scripted screen and
+transcript into a scratch registry with no real pane, and no production
+clock to advance, so no such pass is claimed. Run:
 
-1. Seed the registry: coordinator with a completed turn, a delivered prompt
-   after it, a context-length turn error and the scrubbed screen fixture;
-   one healthy lane; liaison and monitor idle. Record every file hash.
-2. Run one scripted watch pass at an injected time with the health monitor
-   named. The screen death is noticed by the slice-1 coordinator check (the
-   sweep suppresses its duplicate), so expect that fallback notice and one
-   monitor wake, the sweep row naming every proof
-   item, recheck missing, and no stop, start, designation or approval.
-3. Run a second pass inside the hour: no sweep, no second wake. Advance the
-   clock past the hour but inside six: sweep again, still no second wake
-   for the same fingerprint.
-4. Negative drills, each expecting silence or notice only: a working
-   coordinator with an old queue, a quoted model-failed row in tool output,
-   a normal reply about failures, an unproven transcript (a finding row,
-   never a wake by itself), and a completed
-   turn at recheck.
-5. The monitor writes the rescue brief from the scripted transcript: last
-   completed turn, missed prompts verbatim, exact commands a human would
-   run, and what was not recovered. A person grades the brief against the
-   seed; a wrong prompt, a missing proof item or an invented state fails
-   the drill.
-6. Teardown compares hashes: only watch state, queues for the two notices
-   and the brief may differ. Any record, designation or pane change fails.
+    cargo test -p agentctl --lib -- health_rows a_healthy_sweep the_hourly_sweep
+
+1. `health_rows_name_the_dry_run_proof_bundle`: a context-dead coordinator
+   names every proof item with recheck missing; delivered-no-turn is built
+   through the transcript `Activity` methods; working, stale-error,
+   cancelled-end, taken-over, handback and stopped-cloud rows are the
+   negatives.
+2. `the_hourly_sweep_notices_a_coordinator_transcript_death_once_an_hour`:
+   one fallback notice and one monitor wake, no sweep inside the hour, no
+   second wake inside six, check-only moves no state, and a failed wake
+   retries in five minutes without re-sending the notice.
+3. `a_healthy_sweep_is_silent_and_two_dead_lanes_wake_the_monitor`: a
+   healthy fleet sends nothing, two provider-chain lanes wake the monitor
+   once, and an absent or itself-dead monitor is never woken.
+
+Owed before any notify week, and not claimed above: a person-graded rescue
+brief from a scripted transcript (last completed turn, missed prompts
+verbatim, exact commands a human would run, what was not recovered), where
+a wrong prompt or invented state fails. That needs a brief-writing agent,
+not a unit test, and it is the remaining drill step.
 
 Passing the drill earns a healthy-fleet notify week, not unattended mode.
 The week counts false wakes; the owner sees both before any restart path is

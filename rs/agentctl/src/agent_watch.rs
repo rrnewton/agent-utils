@@ -14310,7 +14310,7 @@ mod tests {
 
         let dead = include_str!("../testdata/stuck/muse-provider-chain.txt");
         let mut probe = HealthSweepProbe {
-            coordinator,
+            coordinator: coordinator.clone(),
             lanes: vec![
                 observation("lane-a", "idle", Some(dead)),
                 observation("lane-b", "idle", Some(dead)),
@@ -14330,6 +14330,27 @@ mod tests {
             .filter(|(to, _, _)| to == "monitor")
             .collect();
         assert_eq!(wakes.len(), 1, "{:?}", notifier.sent);
+        // An absent or itself-dead monitor is never woken (#3100).
+        for monitor in ["nobody", "lane-a"] {
+            let mut options = options.clone();
+            options.health_monitor = Some(monitor.to_owned());
+            let mut probe = HealthSweepProbe {
+                coordinator: coordinator.clone(),
+                lanes: vec![
+                    observation("lane-a", "idle", Some(dead)),
+                    observation("lane-b", "idle", Some(dead)),
+                ],
+            };
+            let mut notifier = RecordingNotifier::default();
+            let mut state = WatchState::default();
+            let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+            assert_eq!(
+                report["health_sweep"]["monitor_wake"],
+                Value::Null,
+                "{monitor}"
+            );
+            assert!(state.health_wakes.is_empty(), "{monitor}");
+        }
     }
 
     #[test]
