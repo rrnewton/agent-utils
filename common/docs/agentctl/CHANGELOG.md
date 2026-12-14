@@ -5,6 +5,38 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.6.1] - 2026-12-14
+
+### Fixed
+
+- A repeated change is new again, a token can run two sessions, and
+  unreadable is not absent (#3053 lineage-state-failures). Rust session
+  lineage judges a repeat against the latest state with no time window,
+  so a concurrent end, resume, restore or turnover is written once, the
+  first end's reason stands, and a rename or rebind there and back, or
+  an end after a generation ran again, is recorded again. A generation
+  is its token and session in the archive and live fill, statuses and
+  dedupe included: only a recorded generation suppresses one, a
+  failed-adoption diagnostic is none, the live copy outranks the
+  archive and is current whatever `record_created_at` says, and that
+  time is never a session start. One transition table writes only a
+  proved change an action can cause, a named archived revive as
+  `revived`, new `revive --all` and restore names left to another
+  process, and a nonzero restore still recording its lanes; both
+  layouts, corruption, a missing token, another name's record, a link,
+  a pipe, an over-cap file and an unlistable registry warn and plan
+  nothing they cannot prove. Append order, not the clock, chooses the
+  current line; recorded files keep their order around derived records,
+  a token-matched rename cut or a named missing away entry bounds a
+  former file, an invalid rename end is not followed, and a 256-name
+  walk bound is reported. Entries and records are 16 MiB regular files
+  with no link below the registry and no pipe waited on, foreign and
+  unknown lines are shown raw, only a usable v1 known kind decides
+  anything, sequence addition is checked and a created file syncs its
+  directory. History shows torn, damaged, archive and live damage in
+  `problems` with terminal controls escaped, and `history --session`
+  refuses a partial census by name rather than answer nobody. Advisory
+  stays advisory, and no harness support cell moves.
 ## [0.6.0] - 2026-12-14
 
 ### Added

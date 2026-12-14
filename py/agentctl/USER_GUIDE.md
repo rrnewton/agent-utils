@@ -1326,31 +1326,70 @@ agentctl history --session 10154bdf-b1c8-411a-80b2-55d024f32713   # who ran it
 
 Each generation shows how it began (`relation`), its session, its record token,
 its status (`live`, `live as NEW` after a rename, how it ended, or `archived`),
-and its transcript when the
-harness keeps one. Relations are `start`, `adopt`, `resume` (revived on the
-same session), `fresh` (revived on another or no session), `rebound` (the
-record's session changed in place, by `bind-session` or `anchor`), `turnover`
-(a fresh session fed a handoff, below), `fresh-after-restore` (restore could not
-resume the conversation), `takeover` and `handback`. A *line* groups one continuous piece of work. `start` begins a
-new line, so a reused name never runs two unrelated agents together, and
-without `--all` only the current line is shown. `rename` links the two names,
-and `history NEW` includes what the agent ran as OLD.
+and its transcript when the harness keeps one. Relations are `start`, `adopt`,
+`resume` (revived on the same session), `fresh` (revived on another or no
+session), `revived` (a named revive brought an absent name back, with no
+predecessor proved), `rebound` (the record's session changed in place),
+`turnover` (a fresh session fed a handoff, below), `fresh-after-restore`
+(restore could not resume the conversation), `session-transferred`, `takeover`,
+`handback` and `unknown` for an unrecorded generation. A *line* groups one
+continuous piece of work. `start` begins a new line, so a reused name never runs
+two unrelated agents together, and without `--all` only the current line is
+shown. The current line follows append order and not the clock, so a boot clock
+set back cannot make an old line current. `rename` links the two names, and
+`history NEW` includes what the agent ran as OLD up to the away entry matching
+that token; a missing away entry is named in `problems` instead of taking a
+reused name's later agent, a rename end that is no agent name is not followed,
+and the walk loads at most 256 names and says so when that bound bites. A
+status follows place as well: an end ends the occurrence before it, so a
+revival that is live, under this name or a renamed one, never makes the ended
+occurrence before it live too.
 
-`start`, `adopt`, `attach-self`, `stop`, `retire-stale-registration`,
-`revive`, `rename`, `restore`, `takeover`, `handback`, `bind-session` and
-`anchor` append entries to
+`start`, `adopt`, `attach-self`, `stop`, `retire-stale-registration`, `revive`,
+`rename`, `restore`, `takeover`, `handback`, `bind-session`, `bind-profile`,
+`rebind-slot` and `anchor` append entries to
 `REGISTRY/.lineage/NAME/entries.jsonl` after they run. The file is append-only,
 one JSON object per line, schema `agentctl-lineage/v1`. The leading dot keeps
 the directory out of every build's scan for agents. The lineage is advisory:
 routing, liveness and locks read `agent.json` only, and an entry that cannot be
-written is a warning that changes no command's outcome. Generations that
-nothing recorded are filled in from `REGISTRY/archive/` and the live record and
-shown as unrecorded: anything from before this build, or run by a build without
-lineage. In the default view these appear when they are newer than the start of
-the current line. A change two commands record at once (a boot restore and a
-manual revive) is written once. Readers ignore keys and kinds they do not know.
-A writer refuses to add to a file that holds entries of a newer major schema,
-and gives up with a warning after waiting 5 seconds for another writer's lock.
+written is a warning that changes no command's outcome. Only a proved change of
+a shape the action can cause is written: start and adopt take absent to present,
+stop and retire present to absent, a bind a session change on one token,
+takeover and handback the same token and session on success, and revive and
+restore the token and session changes of a name they saw, on a nonzero exit too,
+with new names in `revive --all` and restore left to another process. Rename
+requires the target absent before and the same token after. An unreadable
+record is not an absent one: both layouts, corruption, a missing token, another
+name's record, a link, a pipe or an over-cap file plans nothing for that name and
+warns, and an unlistable registry plans nothing at all. A concurrent change of a
+shape the action could have caused can still be attributed to it, and a command
+with no observation relies on the fill below.
+
+A change two commands record at once (a boot restore and a manual revive) is
+written once, judged against the latest state with no time window, so a repeated
+rename or rebind is recorded again, an end is new after its token and session
+ran again, and a concurrent end keeps the first writer's reason. A generation is
+its token and session. Generations that nothing recorded are filled in from
+`REGISTRY/archive/` and the live record and shown as unrecorded, so a token that
+changed session without an entry is filled in live; only a recorded generation
+suppresses one, archive copies dedupe with the live record outranking them, and a
+failed-adoption diagnostic is none. A derived live generation is current
+whatever its record's clock says. In the default view an archived one appears
+when its record is no older than the start of the current line. That time stands
+as `record_created_at`, never as when the session began, and a time that cannot
+be read is a problem, not zero.
+
+Entries and records are regular files of at most 16 MiB, with no link followed
+below the registry and no pipe waited on. Readers ignore keys and kinds they do
+not know: foreign and unknown lines are shown raw and decide nothing, and only a
+usable v1 entry of a known kind decides a repeat, line, end, gap or session
+owner. History keeps showing what it can, with torn, damaged, archive and live
+damage in `problems` and terminal controls escaped in text. A session search
+that cannot read everything says so by name instead of naming nobody; a
+recordless archive entry is not damage. A writer refuses to add to a file that
+holds entries of a newer major schema or no next sequence, never renumbers a
+damaged one, and gives up with a warning after waiting 5 seconds for another
+writer's lock.
 
 ### Turn an agent over to a fresh session (Rust edition)
 
