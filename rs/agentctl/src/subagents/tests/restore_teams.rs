@@ -391,3 +391,47 @@ fn a_single_registry_filter_touches_only_that_registry() {
     );
     assert!(!registry_of(&second).join(".restore.lock").exists());
 }
+
+#[test]
+fn restore_teams_reads_watch_settings_from_watch_json() {
+    // #3071: restore itself starts `herdr_unit` and follows the tab
+    // duty, the bare-shell switch and the grace, so its config is the
+    // effective one. A duty turned off in watch.json must not come
+    // back on because restore only read restore.json.
+    let fixture = Fixture::new();
+    write_config(&fixture, json!({}));
+    fs::write(
+        registry_of(&fixture).join("watch.json"),
+        json!({
+            "schema": "agentctl-watch/v1",
+            "duties": {"tab_hygiene": false},
+            "herdr_unit": "herdr-server.service",
+            "bare_shell_grace_seconds": 7,
+            "close_bare_shells": false,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let host = ScriptedHost::new();
+    let seen: RefCell<Value> = RefCell::new(Value::Null);
+    let outcome = restore_teams(
+        &host,
+        &[entry(registry_of(&fixture))],
+        &teams_options(),
+        |_entry, config, _options| {
+            *seen.borrow_mut() = json!([
+                config.duties.tab_hygiene,
+                config.herdr_unit,
+                config.bare_shell_grace_seconds,
+                config.close_bare_shells,
+            ]);
+            Ok(json!({"complete": true, "refused": 0, "agents": []}))
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.exit_code, 0, "{}", outcome.report);
+    assert_eq!(
+        *seen.borrow(),
+        json!([false, "herdr-server.service", 7, false])
+    );
+}

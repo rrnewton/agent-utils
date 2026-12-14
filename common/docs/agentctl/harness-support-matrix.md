@@ -963,7 +963,14 @@ agentctl-restore-replaces-dead-named-tabs): a proven idle shell is
 reused, dead panes and zero-pane tabs close, and live, composer-held
 or unproven tabs are kept and reported. That sweep is
 harness-neutral terminal mechanics, identical for every harness
-below, so it changes no cell.
+below, so it changes no cell. Restore reads the effective
+configuration, `restore.json` plus `watch.json` (#3071
+watch-settings-migration), because it starts `herdr_unit` and
+follows the tab duty, the bare-shell switch and the grace;
+`restore --migrate-watch-settings` moves those keys home in the
+Rust edition, the Python edition refusing `restore` whole. That is
+registry configuration, identical for every harness, so it changes
+no cell either.
 
 - **Claude Code**: supported — selectors (`--session-id`, `--resume`,
   `--continue`, `-r`, `-c`) are split, refused when ambiguous, and

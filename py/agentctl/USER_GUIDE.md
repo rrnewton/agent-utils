@@ -1620,11 +1620,16 @@ a newer `agentctl` does not stop an older one:
   "certificate_fetch": "fetch-cert --user",
   "certificate_wait_seconds": 300,
   "report_dir": "/home/me/.local/state/agentctl/restore",
-  "herdr_unit": "herdr-server.service",
-  "timers": [{"unit": "health-tick.timer", "max_age_seconds": 5400}],
   "scheduled": [{"name": "nightly-backup", "on_calendar": "daily", "command": ["/home/me/bin/backup", "--quiet"]}]
 }
 ```
+
+The watch settings (`duties`, `herdr_unit`, `timers`,
+`bare_shell_grace_seconds`, `close_bare_shells`) live in
+`REGISTRY/watch.json`, below; restore reads both files, because it starts
+`herdr_unit` and follows the tab duty. Keys still in `restore.json` keep
+working with a warning, and `agentctl restore --migrate-watch-settings`
+moves them.
 
 `early_units` is for a unit that must not wait for each serial revive, such
 as an owner-facing bridge; name only a unit that tolerates dead lanes,
@@ -2028,9 +2033,14 @@ Watch settings read on every pass live in `REGISTRY/watch.json` (schema
 `agentctl-watch/v1`): `duties`, `herdr_unit`, `timers`,
 `bare_shell_grace_seconds` (default 600), and `close_bare_shells` (default
 true). The same keys in `restore.json` still work as a fallback with a
-warning naming `watch.json`; a key set in both files is refused naming both
-paths. `restore.json` is read once per boot by `restore`, which ignores
-`watch.json`; it still gives watch its `coordinator`, `early_units` and `units`. Each duty
+warning naming the command that moves them; a key set in both files is
+refused naming both paths. `restore` reads both files at boot (#3071),
+because it starts `herdr_unit` when Herdr is down and follows the tab duty,
+the bare-shell switch and the grace, so a setting that moved home does not
+change what a boot does, and a `watch.json` that cannot be read refuses a
+restore as a broken `restore.json` does rather than closing tabs under
+defaults an operator turned off. `restore.json` still gives watch its
+`coordinator`, `early_units` and `units`. Each duty
 — `notify`, `status_requests`, `tab_hygiene`, `unit_repair`, `herdr`,
 `slot_images`, `restore_check`, `queue_drain` — defaults on, exactly as
 before duties existed. An off duty is `skipped-by-config` in every pass
@@ -2054,6 +2064,30 @@ is not probed for that warning.
   "timers": [{"unit": "health-tick.timer", "max_age_seconds": 5400}]
 }
 ```
+
+`agentctl restore --migrate-watch-settings` is the supported move for keys
+still in `restore.json`, and it restores nothing. It previews the keys it
+would move and the identical copies it would drop, and changes nothing,
+unless `--apply` is also given, as `--migrate-reports` does. Both files and
+the pair the move would leave are judged first, in a preview as on an apply,
+so a key set in both files with differing values, or a corrupt,
+wrong-schema, unknown-key or unusable file, refuses at exit 75 and writes
+nothing, even when nothing would move. An apply backs every file that
+stands up under `REGISTRY/backups/watch-settings-<unix seconds>/` (private,
+the original bytes), writes `watch.json` atomically before it trims
+`restore.json`, and proves each file unchanged before rewriting it, so a
+setting is never in neither file: a crash between the writes leaves it in
+both with one value, and a rerun finishes that state; between the two
+writes a watch pass can refuse the doubled keys, and its next pass reads the finished pair. Values move as
+written, so a partial `duties` object stays partial and a key this build
+does not know, at the top or inside a timer, is kept, and every other key
+keeps its value in both files. The rewritten files are pretty JSON, so their
+formatting and key order are not kept. Running it again changes nothing and
+backs nothing up. Run it only after every agentctl that restores the registry
+is at 0.8.0 or later: an older restore ignores `watch.json`, so it would
+start no `herdr_unit` and follow the default duties. Nothing moves a live
+registry by itself; the fallback and its warning stand until an operator
+runs this.
 
 ### Refresh long-running services onto a compiled build (Rust edition)
 

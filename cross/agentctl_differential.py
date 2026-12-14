@@ -4810,7 +4810,8 @@ def _restore_team(harness: Harness, report: Report) -> None:
         "restore/help",
         python.returncode == rust.returncode == 0
         and "Rust edition only" in python.stdout
-        and "--dry-run" in rust.stdout and "--write-agents" in rust.stdout,
+        and "--dry-run" in rust.stdout and "--write-agents" in rust.stdout
+        and "--migrate-watch-settings" in rust.stdout,
         f"restore help diverged: python={python!r} rust={rust!r}",
     )
     rust = _rust_only(harness, report, case, "restore/dry-run-empty",
@@ -4917,6 +4918,92 @@ def _restore_team(harness: Harness, report: Report) -> None:
         and value.get("schema") == "agentctl-restore-report/v1"
         and value.get("report") == f"<ROOT>/restore-reports/{value.get('boot_id')}.json",
         f"a second restore for the same boot diverged: {rust!r}",
+    )
+    # #3071: the warning's command moves the watch keys, and the
+    # restore that follows reads them where they now live.
+    moving = harness.case("restore-watch-settings")
+    seeded = _seed_restore_config(moving, {
+        "schema": "agentctl-restore/v1", "report_dir": "<ROOT>/restore-reports",
+        "duties": {"tab_hygiene": False}, "herdr_unit": "herdr-server.service",
+    })
+    rust = _rust_only(harness, report, moving, "restore/watch-settings-preview",
+                      ("restore", "--migrate-watch-settings", *_COMMON))
+    value = _json(rust)
+    report.require(
+        "restore/watch-settings-preview/report",
+        rust.returncode == 0 and value == {
+            "registry": "<ROOT>/registry", "apply": False,
+            "source": "<ROOT>/registry/restore.json",
+            "destination": "<ROOT>/registry/watch.json", "backup": None,
+            "would_move": ["duties", "herdr_unit"], "would_remove_duplicates": [],
+        }
+        and all((root / "registry" / "restore.json").read_bytes() == payload
+                for root, payload in seeded.items())
+        and not (moving.rust_root / "registry" / "watch.json").exists()
+        and not (moving.rust_root / "registry" / "backups").exists(),
+        f"restore --migrate-watch-settings preview diverged or wrote: {rust!r}",
+    )
+    rust = _rust_only(harness, report, moving, "restore/watch-settings-apply",
+                      ("restore", "--migrate-watch-settings", "--apply", *_COMMON))
+    value = _json(rust)
+    backup = Path(str(value.get("backup")).replace("<ROOT>", str(moving.rust_root))) \
+        if isinstance(value, dict) else Path()
+    try:
+        moved_watch = json.loads(
+            (moving.rust_root / "registry" / "watch.json").read_text(encoding="utf-8"))
+        trimmed = json.loads(
+            (moving.rust_root / "registry" / "restore.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        moved_watch, trimmed = None, None
+    report.require(
+        "restore/watch-settings-apply/report",
+        rust.returncode == 0 and isinstance(value, dict)
+        and value.get("apply") is True
+        and value.get("moved") == ["duties", "herdr_unit"]
+        and value.get("duplicates_removed") == []
+        and str(value.get("backup", "")).startswith(
+            "<ROOT>/registry/backups/watch-settings-")
+        and (backup / "restore.json").read_bytes() == seeded[moving.rust_root]
+        and moved_watch == {"schema": "agentctl-watch/v1",
+                            "duties": {"tab_hygiene": False},
+                            "herdr_unit": "herdr-server.service"}
+        and trimmed == {"schema": "agentctl-restore/v1",
+                        "report_dir": str(moving.rust_root / "restore-reports")}
+        and (moving.python_root / "registry" / "restore.json").read_bytes()
+        == seeded[moving.python_root]
+        and not (moving.python_root / "registry" / "watch.json").exists(),
+        f"restore --migrate-watch-settings --apply diverged: {rust!r}",
+    )
+    rust = _rust_only(harness, report, moving, "restore/watch-settings-boot",
+                      ("restore", *_COMMON))
+    value = _json(rust)
+    report.require(
+        "restore/watch-settings-boot/report",
+        rust.returncode == 0 and isinstance(value, dict)
+        and value.get("complete") is True
+        and isinstance(value.get("tab_hygiene"), dict)
+        and value["tab_hygiene"].get("action") == "skipped"
+        and value["tab_hygiene"].get("reason") == "tab_hygiene duty off",
+        f"a restore ignored the duty watch.json turns off: {rust!r}",
+    )
+    conflict = harness.case("restore-watch-conflict")
+    seeded = _seed_restore_config(conflict, {
+        "schema": "agentctl-restore/v1", "herdr_unit": "a.service",
+    })
+    held = b'{"schema": "agentctl-watch/v1", "herdr_unit": "b.service"}'
+    for root in (conflict.python_root, conflict.rust_root):
+        (root / "registry" / "watch.json").write_bytes(held)
+    rust = _rust_only(harness, report, conflict, "restore/watch-settings-conflict",
+                      ("restore", "--migrate-watch-settings", "--apply", *_COMMON))
+    report.require(
+        "restore/watch-settings-conflict/rust",
+        rust.returncode == 75 and not rust.stdout
+        and "herdr_unit" in rust.stderr and "differing values" in rust.stderr
+        and all((root / "registry" / "restore.json").read_bytes() == payload
+                and (root / "registry" / "watch.json").read_bytes() == held
+                for root, payload in seeded.items())
+        and not (conflict.rust_root / "registry" / "backups").exists(),
+        f"differing watch values were not refused whole: {rust!r}",
     )
     invalid = harness.case("restore-invalid-config")
     _seed_restore_config(invalid, {"schema": "nope/v9"})

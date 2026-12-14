@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -550,7 +550,12 @@ impl RestoreConfig {
                 return Err(fail(format!("cannot read {}: {error}", path.display())));
             }
         };
-        let config: Self = serde_json::from_str(&text)
+        Self::parse(&text, &path, warn_unknown)
+    }
+
+    /// Parse and validate one `restore.json` document already read.
+    fn parse(text: &str, path: &Path, warn_unknown: bool) -> Result<Self> {
+        let config: Self = serde_json::from_str(text)
             .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
         let unknown = config.unknown_paths();
         if warn_unknown && !unknown.is_empty() {
@@ -561,15 +566,66 @@ impl RestoreConfig {
                 unknown.join(", ")
             );
         }
-        config.validate(&path)?;
+        config.validate(path)?;
         Ok(config)
     }
 
-    /// Effective configuration for `agentctl watch`: `restore.json` plus
-    /// `watch.json` (#1145). `watch.json` wins per key; a watch key set in both
-    /// files is refused naming both paths; keys only in `restore.json` still
-    /// work with one warning naming `watch.json` as their home. `restore`
-    /// itself uses [`Self::load`] and ignores `watch.json`.
+    /// Parse one `watch.json` document: its schema, no unknown key,
+    /// and every value of the type its key takes. What the values may
+    /// name (a plain unit, a `.timer`) is [`Self::validate`] on the
+    /// effective configuration, as in [`Self::load_for_watch`].
+    fn parse_watch(text: &str, path: &Path) -> Result<WatchFile> {
+        let watch: WatchFile = serde_json::from_str(text)
+            .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
+        if watch.schema != WATCH_CONFIG_SCHEMA {
+            return Err(fail(format!(
+                "invalid {} (schema must be {WATCH_CONFIG_SCHEMA})",
+                path.display()
+            )));
+        }
+        Ok(watch)
+    }
+
+    /// Take the watch keys `keys` names from `watch`. Presence comes
+    /// from the raw document, so a key set to null in `watch.json`
+    /// still answers for itself where null is a value.
+    fn apply_watch(&mut self, watch: WatchFile, keys: &[&str]) {
+        if keys.contains(&"duties") {
+            if let Some(duties) = watch.duties {
+                self.duties = duties;
+            }
+        }
+        if keys.contains(&"herdr_unit") {
+            self.herdr_unit = watch.herdr_unit;
+        }
+        if keys.contains(&"timers") {
+            if let Some(timers) = watch.timers {
+                self.timers = timers;
+            }
+        }
+        if keys.contains(&"bare_shell_grace_seconds") {
+            if let Some(seconds) = watch.bare_shell_grace_seconds {
+                self.bare_shell_grace_seconds = seconds;
+            }
+        }
+        if keys.contains(&"close_bare_shells") {
+            if let Some(close) = watch.close_bare_shells {
+                self.close_bare_shells = close;
+            }
+        }
+    }
+
+    /// Effective configuration: `restore.json` plus `watch.json`
+    /// (#1145). `watch.json` wins per key; a watch key set in both
+    /// files is refused naming both paths; keys only in
+    /// `restore.json` still work with one warning naming the command
+    /// that moves them. `watch` reads it on every pass and `restore`
+    /// reads it too (#3071): restore starts `herdr_unit` and follows
+    /// the tab duty, the bare-shell switch and the grace, so a
+    /// setting that moved home must not change what a boot does. A
+    /// `watch.json` that cannot be read therefore refuses a restore
+    /// as a broken `restore.json` does, rather than closing tabs
+    /// under defaults an operator turned off.
     pub fn load_for_watch(registry: &Path) -> Result<Self> {
         let restore_path = registry.join(CONFIG_FILE);
         let watch_path = registry.join(WATCH_CONFIG_FILE);
@@ -595,52 +651,21 @@ impl RestoreConfig {
         };
         let Some(watch_text) = watch_text else {
             if !restore_keys.is_empty() {
-                eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); move them there", restore_keys.join(", "), restore_path.display(), watch_path.display());
+                eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); agentctl restore --migrate-watch-settings previews the move for this registry, and --apply makes it", restore_keys.join(", "), restore_path.display(), watch_path.display());
             }
             return Ok(config);
         };
         let watch_keys = keys_in(&watch_path);
         for key in &watch_keys {
             if restore_keys.contains(key) {
-                return Err(fail(format!("{key} is set in both {} and {}; keep it in one file ({WATCH_CONFIG_FILE} is its home)", watch_path.display(), restore_path.display())));
+                return Err(fail(format!("{key} is set in both {} and {}; keep it in one file ({WATCH_CONFIG_FILE} is its home; agentctl restore --migrate-watch-settings drops an identical copy and refuses differing values)", watch_path.display(), restore_path.display())));
             }
         }
         if !restore_keys.is_empty() {
-            eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); move them there", restore_keys.join(", "), restore_path.display(), watch_path.display());
+            eprintln!("agentctl: warning: watch settings ({}) are in {}; their home is now {} (schema {WATCH_CONFIG_SCHEMA}); agentctl restore --migrate-watch-settings previews the move for this registry, and --apply makes it", restore_keys.join(", "), restore_path.display(), watch_path.display());
         }
-        let watch: WatchFile = serde_json::from_str(&watch_text)
-            .map_err(|e| fail(format!("invalid {}: {e}", watch_path.display())))?;
-        if watch.schema != WATCH_CONFIG_SCHEMA {
-            return Err(fail(format!(
-                "invalid {} (schema must be {WATCH_CONFIG_SCHEMA})",
-                watch_path.display()
-            )));
-        }
-        // Presence comes from the raw document, so an explicit null/absent
-        // distinction for herdr_unit is not needed: Some in file wins.
-        if watch_keys.contains(&"duties") {
-            if let Some(d) = watch.duties {
-                config.duties = d;
-            }
-        }
-        if watch_keys.contains(&"herdr_unit") {
-            config.herdr_unit = watch.herdr_unit;
-        }
-        if watch_keys.contains(&"timers") {
-            if let Some(t) = watch.timers {
-                config.timers = t;
-            }
-        }
-        if watch_keys.contains(&"bare_shell_grace_seconds") {
-            if let Some(v) = watch.bare_shell_grace_seconds {
-                config.bare_shell_grace_seconds = v;
-            }
-        }
-        if watch_keys.contains(&"close_bare_shells") {
-            if let Some(v) = watch.close_bare_shells {
-                config.close_bare_shells = v;
-            }
-        }
+        let watch = Self::parse_watch(&watch_text, &watch_path)?;
+        config.apply_watch(watch, &watch_keys);
         config.validate(&watch_path)?;
         Ok(config)
     }
@@ -2219,6 +2244,289 @@ pub fn migrate_reports(registry: &Path, config: &RestoreConfig, apply: bool) -> 
     });
     report[moved_key] = json!(moved);
     Ok(report)
+}
+
+/// One configuration file's bytes, or `None` when it is not there.
+fn read_config_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(fail(format!("cannot read {}: {error}", path.display()))),
+    }
+}
+
+/// One configuration file's text and the raw object the migration
+/// edits, beside its typed parse: values move as written, so a partial
+/// `duties` object stays partial and a key this build does not know,
+/// at the top or inside a timer, is kept.
+fn config_document(bytes: &[u8], path: &Path) -> Result<(String, serde_json::Map<String, Value>)> {
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
+    let object = document
+        .as_object()
+        .cloned()
+        .ok_or_else(|| fail(format!("invalid {} (not a JSON object)", path.display())))?;
+    Ok((text, object))
+}
+
+/// Back the files a watch-settings move judges up under
+/// `REGISTRY/backups/watch-settings-<unix seconds>/`, the directory
+/// `redact` already keeps its backups in, private and synced before
+/// any rewrite. A name already taken takes a suffix, so two moves in
+/// one second keep two backups.
+fn backup_watch_settings(registry: &Path, restore: &[u8], watch: Option<&[u8]>) -> Result<PathBuf> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|error| fail(error.to_string()))?
+        .as_secs();
+    let root = registry.join("backups");
+    let root_existed = fs::symlink_metadata(&root).is_ok();
+    crate::agent::create_private_directory(&root, "watch-settings backups directory", false, true)?;
+    if !root_existed {
+        crate::agent::sync_directory(registry)?;
+    }
+    let mut directory = None;
+    for suffix in 0..1000 {
+        let name = if suffix == 0 {
+            format!("watch-settings-{now}")
+        } else {
+            format!("watch-settings-{now}-{suffix}")
+        };
+        let candidate = root.join(name);
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700)).map_err(
+                    |error| fail(format!("cannot create {}: {error}", candidate.display())),
+                )?;
+                crate::agent::sync_directory(&root)?;
+                directory = Some(candidate);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(fail(format!(
+                    "cannot create a backup directory in {}: {error}",
+                    root.display()
+                )))
+            }
+        }
+    }
+    let directory = directory.ok_or_else(|| {
+        fail(format!(
+            "cannot create a backup directory in {}: every name is taken",
+            root.display()
+        ))
+    })?;
+    for (name, bytes) in [(CONFIG_FILE, Some(restore)), (WATCH_CONFIG_FILE, watch)] {
+        let Some(bytes) = bytes else { continue };
+        let path = directory.join(name);
+        let write = (|| -> std::io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            // On the descriptor, so a restrictive umask cannot leave
+            // the promised 0600 backup unreadable.
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            file.write_all(bytes)?;
+            file.sync_all()
+        })();
+        write.map_err(|error| fail(format!("cannot create backup {}: {error}", path.display())))?;
+        crate::agent::sync_directory(&directory)?;
+    }
+    Ok(directory)
+}
+
+/// Refuse when `path` no longer holds the bytes the move was judged
+/// from, so a hand edit that landed meanwhile is never overwritten.
+fn ensure_config_unchanged(path: &Path, expected: Option<&[u8]>, detail: &str) -> Result<()> {
+    if read_config_bytes(path)?.as_deref() == expected {
+        Ok(())
+    } else {
+        Err(fail(format!(
+            "{} changed while its watch settings were being moved; {detail}",
+            path.display()
+        )))
+    }
+}
+
+/// Move the watch settings still in `restore.json` into `watch.json`
+/// (#3071): `agentctl restore --migrate-watch-settings`, previewing
+/// unless `apply`, as `--migrate-reports` and `--write-agents` do.
+///
+/// Both files are judged whole before anything is written, and so is
+/// the pair the move would leave, in a preview as on an apply: a
+/// corrupt, wrong-schema, unknown-key or unusable file refuses even
+/// when nothing would move, and a key set in both files with
+/// differing values refuses naming every such key. A key set in both
+/// with one value is a copy to drop, which is also the state a crash
+/// between the two writes leaves. Other keys keep their values in
+/// both files; the rewritten files are pretty JSON, so their
+/// formatting and key order are not kept, and the backup holds the
+/// originals. An absent `restore.json`, and one holding no watch
+/// key, change nothing and back nothing up.
+///
+/// An apply backs every file that stands up first, writes
+/// `watch.json` atomically, then trims `restore.json` atomically, so
+/// a crash never leaves a setting in neither file; between the two
+/// writes a watch pass can refuse the doubled keys, and its next
+/// pass reads the finished pair. Each file is proved unchanged
+/// before it is rewritten. Running it again changes nothing.
+pub fn migrate_watch_settings(registry: &Path, apply: bool) -> Result<Value> {
+    let restore_path = registry.join(CONFIG_FILE);
+    let watch_path = registry.join(WATCH_CONFIG_FILE);
+    let restore_bytes = read_config_bytes(&restore_path)?;
+    let watch_bytes = read_config_bytes(&watch_path)?;
+    let restore_doc = match &restore_bytes {
+        Some(bytes) => {
+            let (text, document) = config_document(bytes, &restore_path)?;
+            RestoreConfig::parse(&text, &restore_path, true)?;
+            Some(document)
+        }
+        None => None,
+    };
+    let watch_doc = match &watch_bytes {
+        Some(bytes) => {
+            let (text, document) = config_document(bytes, &watch_path)?;
+            RestoreConfig::parse_watch(&text, &watch_path)?;
+            Some(document)
+        }
+        None => None,
+    };
+    let (mut moved, mut duplicates, mut conflicts) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(restore) = &restore_doc {
+        for key in WATCH_KEYS {
+            let Some(value) = restore.get(key) else {
+                continue;
+            };
+            match watch_doc.as_ref().and_then(|watch| watch.get(key)) {
+                None => moved.push(key),
+                Some(held) if held == value => duplicates.push(key),
+                Some(_) => conflicts.push(key),
+            }
+        }
+    }
+    if !conflicts.is_empty() {
+        return Err(fail(format!(
+            "watch settings ({}) are set in both {} and {} with differing values; \
+             nothing was written; keep the value you mean in {} and drop the other, \
+             then rerun agentctl restore --migrate-watch-settings",
+            conflicts.join(", "),
+            watch_path.display(),
+            restore_path.display(),
+            watch_path.display()
+        )));
+    }
+    let trimmed = restore_doc.clone().map(|mut document| {
+        for key in moved.iter().chain(&duplicates) {
+            document.remove(*key);
+        }
+        document
+    });
+    let candidate = if watch_doc.is_some() || !moved.is_empty() {
+        let mut document = watch_doc.clone().unwrap_or_else(|| {
+            json!({"schema": WATCH_CONFIG_SCHEMA})
+                .as_object()
+                .expect("an object")
+                .clone()
+        });
+        if let Some(restore) = &restore_doc {
+            for key in &moved {
+                document.insert((*key).to_owned(), restore[*key].clone());
+            }
+        }
+        Some(document)
+    } else {
+        None
+    };
+    // The pair the move would leave, judged as a load would judge it:
+    // a watch value no load can use refuses here, not at the next pass.
+    let mut effective = match &trimmed {
+        Some(document) => RestoreConfig::parse(
+            &Value::Object(document.clone()).to_string(),
+            &restore_path,
+            false,
+        )?,
+        None => RestoreConfig::empty(),
+    };
+    if let Some(document) = &candidate {
+        let watch =
+            RestoreConfig::parse_watch(&Value::Object(document.clone()).to_string(), &watch_path)?;
+        let keys: Vec<&str> = WATCH_KEYS
+            .iter()
+            .copied()
+            .filter(|key| document.contains_key(*key))
+            .collect();
+        effective.apply_watch(watch, &keys);
+        effective.validate(&watch_path)?;
+    }
+    let report = |backup: Option<&PathBuf>| {
+        let mut report = json!({
+            "registry": registry.display().to_string(),
+            "apply": apply,
+            "source": restore_path.display().to_string(),
+            "destination": watch_path.display().to_string(),
+            "backup": backup.map(|path| path.display().to_string()),
+        });
+        report[if apply { "moved" } else { "would_move" }] = json!(moved);
+        report[if apply {
+            "duplicates_removed"
+        } else {
+            "would_remove_duplicates"
+        }] = json!(duplicates);
+        report
+    };
+    if !apply || (moved.is_empty() && duplicates.is_empty()) {
+        return Ok(report(None));
+    }
+    let original = restore_bytes
+        .as_deref()
+        .expect("a key to move or drop stands in restore.json");
+    let backup = backup_watch_settings(registry, original, watch_bytes.as_deref())?;
+    let unwritten = format!(
+        "nothing was written (the backup is at {}); rerun agentctl restore \
+         --migrate-watch-settings",
+        backup.display()
+    );
+    ensure_config_unchanged(&restore_path, Some(original), &unwritten)?;
+    ensure_config_unchanged(&watch_path, watch_bytes.as_deref(), &unwritten)?;
+    if !moved.is_empty() {
+        let document = candidate.expect("a moved key has a watch.json to land in");
+        crate::agent::atomic_json(&watch_path, &Value::Object(document)).map_err(|error| {
+            fail(format!(
+                "{error}; the backup is at {}; rerun agentctl restore \
+                 --migrate-watch-settings",
+                backup.display()
+            ))
+        })?;
+    }
+    ensure_config_unchanged(
+        &restore_path,
+        Some(original),
+        &format!(
+            "{} already holds the moved settings and the backup is at {}; rerun \
+             agentctl restore --migrate-watch-settings to judge the current file",
+            watch_path.display(),
+            backup.display()
+        ),
+    )?;
+    let document = trimmed.expect("a key to move or drop stands in restore.json");
+    crate::agent::atomic_json(&restore_path, &Value::Object(document)).map_err(|error| {
+        fail(format!(
+            "{error}; {} already holds the moved settings and the backup is at {}; \
+             rerun agentctl restore --migrate-watch-settings",
+            watch_path.display(),
+            backup.display()
+        ))
+    })?;
+    // The finished pair must load; anything else is reported, with
+    // the backup named, rather than claimed as a move.
+    RestoreConfig::load_for_watch(registry)
+        .map_err(|error| fail(format!("{error}; the backup is at {}", backup.display())))?;
+    Ok(report(Some(&backup)))
 }
 
 /// Read a previous report for this boot, if one exists and parses.
@@ -12897,7 +13205,8 @@ mod tests {
             Some("a.service"),
             "restore fallback per key"
         );
-        // Restore command ignores watch.json.
+        // The plain load is restore.json alone; the commands above
+        // take the effective one.
         assert_eq!(
             RestoreConfig::load(&dir).unwrap().bare_shell_grace_seconds,
             600
@@ -12949,6 +13258,290 @@ mod tests {
         let mut duties = WatchDuties::default();
         duties.apply_override("unit_repair=off").unwrap();
         assert!(!duties.unit_repair && duties.notify);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn watch_migration_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "watch-settings-migration-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn watch_settings_migration_previews_moves_backs_up_and_reruns() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = watch_migration_dir("move");
+        let restore = r#"{"schema":"agentctl-restore/v1","coordinator":"coordinator","early_units":["early.service"],"units":["late.service"],"startup_delay_seconds":3,"future_restore":{"keep":[1,2]},"duties":{"tab_hygiene":false,"notify":false},"herdr_unit":"herdr-server.service","timers":[{"unit":"health.timer","max_age_seconds":60,"repair_stopped":true,"future":{"keep":1}}],"bare_shell_grace_seconds":7,"close_bare_shells":false}"#;
+        fs::write(dir.join("restore.json"), restore).unwrap();
+
+        let preview = migrate_watch_settings(&dir, false).unwrap();
+        assert_eq!(preview["apply"], false);
+        assert_eq!(preview["would_move"], json!(WATCH_KEYS));
+        assert_eq!(preview["would_remove_duplicates"], json!([]));
+        assert_eq!(preview["backup"], Value::Null);
+        assert_eq!(
+            preview["source"],
+            dir.join("restore.json").display().to_string()
+        );
+        assert_eq!(
+            preview["destination"],
+            dir.join("watch.json").display().to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("restore.json")).unwrap(),
+            restore
+        );
+        assert!(!dir.join("watch.json").exists());
+        assert!(!dir.join("backups").exists());
+
+        let applied = migrate_watch_settings(&dir, true).unwrap();
+        assert_eq!(applied["apply"], true);
+        assert_eq!(applied["moved"], json!(WATCH_KEYS));
+        assert_eq!(applied["duplicates_removed"], json!([]));
+        let backup = PathBuf::from(applied["backup"].as_str().unwrap());
+        assert_eq!(backup.parent().unwrap(), dir.join("backups"));
+        assert_eq!(
+            fs::read_to_string(backup.join("restore.json")).unwrap(),
+            restore,
+            "the backup holds the original bytes"
+        );
+        assert!(!backup.join("watch.json").exists());
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(backup.join("restore.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        // Raw values move: a partial duties object is not expanded to
+        // defaults and a timer key this build does not know is kept.
+        let watch: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("watch.json")).unwrap()).unwrap();
+        assert_eq!(
+            watch,
+            json!({
+                "schema": "agentctl-watch/v1",
+                "duties": {"tab_hygiene": false, "notify": false},
+                "herdr_unit": "herdr-server.service",
+                "timers": [{"unit": "health.timer", "max_age_seconds": 60,
+                            "repair_stopped": true, "future": {"keep": 1}}],
+                "bare_shell_grace_seconds": 7,
+                "close_bare_shells": false,
+            })
+        );
+        let trimmed: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("restore.json")).unwrap()).unwrap();
+        assert_eq!(
+            trimmed,
+            json!({
+                "schema": "agentctl-restore/v1",
+                "coordinator": "coordinator",
+                "early_units": ["early.service"],
+                "units": ["late.service"],
+                "startup_delay_seconds": 3,
+                "future_restore": {"keep": [1, 2]},
+            }),
+            "every other restore key, known or not, stays"
+        );
+        let effective = RestoreConfig::load_for_watch(&dir).unwrap();
+        assert!(!effective.duties.tab_hygiene && !effective.duties.notify);
+        assert_eq!(
+            effective.herdr_unit.as_deref(),
+            Some("herdr-server.service")
+        );
+        assert_eq!(effective.timers.len(), 1);
+        assert_eq!(effective.bare_shell_grace_seconds, 7);
+        assert!(!effective.close_bare_shells);
+
+        let restore_bytes = fs::read(dir.join("restore.json")).unwrap();
+        let watch_bytes = fs::read(dir.join("watch.json")).unwrap();
+        let again = migrate_watch_settings(&dir, true).unwrap();
+        assert_eq!(again["moved"], json!([]));
+        assert_eq!(again["duplicates_removed"], json!([]));
+        assert_eq!(again["backup"], Value::Null);
+        assert_eq!(fs::read(dir.join("restore.json")).unwrap(), restore_bytes);
+        assert_eq!(fs::read(dir.join("watch.json")).unwrap(), watch_bytes);
+        assert_eq!(fs::read_dir(dir.join("backups")).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watch_settings_migration_keeps_disjoint_and_drops_identical_copies() {
+        let dir = watch_migration_dir("disjoint");
+        let restore = r#"{"schema":"agentctl-restore/v1","units":["late.service"],"herdr_unit":"a.service","bare_shell_grace_seconds":9}"#;
+        let watch =
+            r#"{"schema":"agentctl-watch/v1","herdr_unit":"a.service","close_bare_shells":false}"#;
+        fs::write(dir.join("restore.json"), restore).unwrap();
+        fs::write(dir.join("watch.json"), watch).unwrap();
+        let preview = migrate_watch_settings(&dir, false).unwrap();
+        assert_eq!(preview["would_move"], json!(["bare_shell_grace_seconds"]));
+        assert_eq!(preview["would_remove_duplicates"], json!(["herdr_unit"]));
+        let applied = migrate_watch_settings(&dir, true).unwrap();
+        let backup = PathBuf::from(applied["backup"].as_str().unwrap());
+        assert_eq!(
+            fs::read_to_string(backup.join("restore.json")).unwrap(),
+            restore
+        );
+        assert_eq!(
+            fs::read_to_string(backup.join("watch.json")).unwrap(),
+            watch
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(dir.join("watch.json")).unwrap())
+                .unwrap(),
+            json!({"schema": "agentctl-watch/v1", "herdr_unit": "a.service",
+                   "close_bare_shells": false, "bare_shell_grace_seconds": 9})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(dir.join("restore.json")).unwrap())
+                .unwrap(),
+            json!({"schema": "agentctl-restore/v1", "units": ["late.service"]})
+        );
+        fs::remove_dir_all(&dir).unwrap();
+
+        // The crash window: watch.json was written and restore.json was
+        // not yet trimmed, so every key stands in both files with one
+        // value. A rerun finishes it without rewriting watch.json.
+        let dir = watch_migration_dir("crash");
+        fs::write(
+            dir.join("restore.json"),
+            r#"{"schema":"agentctl-restore/v1","herdr_unit":"a.service"}"#,
+        )
+        .unwrap();
+        let watch = "{ \"schema\": \"agentctl-watch/v1\", \"herdr_unit\": \"a.service\" }\n";
+        fs::write(dir.join("watch.json"), watch).unwrap();
+        let applied = migrate_watch_settings(&dir, true).unwrap();
+        assert_eq!(applied["moved"], json!([]));
+        assert_eq!(applied["duplicates_removed"], json!(["herdr_unit"]));
+        assert_eq!(fs::read_to_string(dir.join("watch.json")).unwrap(), watch);
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(dir.join("restore.json")).unwrap())
+                .unwrap(),
+            json!({"schema": "agentctl-restore/v1"})
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watch_settings_migration_refusals_change_nothing() {
+        let herdr = r#"{"schema":"agentctl-restore/v1","herdr_unit":"a.service"}"#;
+        // (label, restore.json, watch.json, a word the refusal names)
+        let cases: &[(&str, &str, Option<&str>, &str)] = &[
+            (
+                "differing",
+                herdr,
+                Some(r#"{"schema":"agentctl-watch/v1","herdr_unit":"b.service"}"#),
+                "herdr_unit",
+            ),
+            ("corrupt-watch", herdr, Some("{not json"), "watch.json"),
+            (
+                "watch-schema",
+                herdr,
+                Some(r#"{"schema":"nope/v9"}"#),
+                "agentctl-watch/v1",
+            ),
+            (
+                "watch-unknown",
+                herdr,
+                Some(r#"{"schema":"agentctl-watch/v1","surprise":1}"#),
+                "surprise",
+            ),
+            (
+                "watch-duty",
+                herdr,
+                Some(r#"{"schema":"agentctl-watch/v1","duties":{"nope":false}}"#),
+                "nope",
+            ),
+            (
+                "watch-unit",
+                r#"{"schema":"agentctl-restore/v1","duties":{"notify":false}}"#,
+                Some(r#"{"schema":"agentctl-watch/v1","herdr_unit":"--now"}"#),
+                "watch.json",
+            ),
+            ("corrupt-restore", "{not json", None, "restore.json"),
+            (
+                "restore-timer",
+                r#"{"schema":"agentctl-restore/v1","timers":[{"unit":"x.service","max_age_seconds":60}]}"#,
+                None,
+                "timers",
+            ),
+            (
+                "duplicate-key",
+                r#"{"schema":"agentctl-restore/v1","herdr_unit":"a.service","herdr_unit":"a.service"}"#,
+                None,
+                "herdr_unit",
+            ),
+        ];
+        for (label, restore, watch, needle) in cases {
+            let dir = watch_migration_dir(label);
+            fs::write(dir.join("restore.json"), restore).unwrap();
+            if let Some(watch) = watch {
+                fs::write(dir.join("watch.json"), watch).unwrap();
+            }
+            for apply in [false, true] {
+                let error = migrate_watch_settings(&dir, apply).unwrap_err().to_string();
+                assert!(error.contains(needle), "{label} apply={apply}: {error}");
+                assert_eq!(
+                    fs::read_to_string(dir.join("restore.json")).unwrap(),
+                    *restore
+                );
+                match watch {
+                    Some(watch) => {
+                        assert_eq!(fs::read_to_string(dir.join("watch.json")).unwrap(), *watch)
+                    }
+                    None => assert!(!dir.join("watch.json").exists(), "{label}"),
+                }
+                assert!(!dir.join("backups").exists(), "{label} apply={apply}");
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn watch_settings_migration_absent_and_already_home() {
+        let dir = watch_migration_dir("absent");
+        let applied = migrate_watch_settings(&dir, true).unwrap();
+        assert_eq!(applied["moved"], json!([]));
+        assert_eq!(applied["backup"], Value::Null);
+        assert!(!dir.join("restore.json").exists());
+        assert!(!dir.join("watch.json").exists());
+        assert!(!dir.join("backups").exists());
+
+        // A corrupt watch.json refuses even when nothing would move.
+        fs::write(
+            dir.join("restore.json"),
+            r#"{"schema":"agentctl-restore/v1"}"#,
+        )
+        .unwrap();
+        fs::write(dir.join("watch.json"), "{not json").unwrap();
+        assert!(migrate_watch_settings(&dir, true)
+            .unwrap_err()
+            .to_string()
+            .contains("watch.json"));
+
+        // An explicit null is a setting, and it moves as one.
+        fs::remove_file(dir.join("watch.json")).unwrap();
+        fs::write(
+            dir.join("restore.json"),
+            r#"{"schema":"agentctl-restore/v1","herdr_unit":null}"#,
+        )
+        .unwrap();
+        let applied = migrate_watch_settings(&dir, true).unwrap();
+        assert_eq!(applied["moved"], json!(["herdr_unit"]));
+        assert_eq!(
+            serde_json::from_str::<Value>(&fs::read_to_string(dir.join("watch.json")).unwrap())
+                .unwrap(),
+            json!({"schema": "agentctl-watch/v1", "herdr_unit": null})
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }

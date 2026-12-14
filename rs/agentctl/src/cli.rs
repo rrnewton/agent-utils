@@ -164,7 +164,7 @@ enum Commands {
     Promote(Promote),
     /// Bring the coordinator team back after the host restarts: remount slot images, wait for Herdr, start the early units, revive the coordinator and then every dead agent from its launch spec, managers before the agents they manage, register the coordinator's new pane in other registries, start the late configured units, and queue one recovery notice. Idempotent; writes a JSON report for the boot
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl restore --dry-run\n  agentctl --registry ~/project/.agentctl restore --boot\n\nConfiguration is REGISTRY/restore.json (schema agentctl-restore/v1): coordinator (default: the\nregistry's designated coordinator; when both are set and disagree, restore.json wins and the report\nsays so under designation_problem), also_registered\n([{registry, name}]), early_units (optional user units reset and started right after the Herdr wait and any herdr_unit start, before any revive, recorded under early_units; name only a unit that tolerates dead lanes), units (user units started after the agents), exclude (names to leave alone), agents (an optional pinned desired-state list: when present, only those agents plus the coordinator are restored; when absent, the desired set is registry-derived — every record that was running at shutdown, stopped records skipped, an undecidable record refused with its evidence; the report names the choice under desired_state_source), resume_brief (an optional template queued once per revived or promoted lane under a per-epoch message ID (the boot's first 8 characters, plus a short hash of the full boot and user manager when known; the coordinator notice, bridge summary and catch-ups share the key), recorded in resume_briefs; variables only {{boot_id}}, {{boot_time}}, {{finished_at}}, {{agent}}, {{coordinator}}, {{slot}}, {{slot_outcome}}, {{report}} — an unknown variable refuses the config; absent or blank means no briefs. Suggested text: \"[agentctl restore] {{agent}}: restore ran for this epoch (boot {{boot_id}}, kernel boot at Unix time {{boot_time}}; restore finished at {{finished_at}}). Slot {{slot}}: {{slot_outcome}}. Check wrkslots status and your slot tip against your notes, restart only the step the restart interrupted, and leave earlier admission tickets to their reaper — never delete them by hand. Coordinator: {{coordinator}}. Report: {{report}}.\"), startup_delay_seconds (default 20), herdr_wait_seconds (default 300),\nreport_dir (default REGISTRY/restore/reports; reports at the old REGISTRY/restore-reports and REGISTRY/agents/restore-reports locations are still read until 2027-02-12, and restore --migrate-reports moves them, previewing unless --apply), herdr_unit, timers (watch settings whose home is REGISTRY/watch.json, read every watch pass; restore reads this file once per boot and ignores watch.json), certificate_file, certificate_fetch and certificate_wait_seconds (default herdr_wait_seconds; restore waits for a usable certificate, then revives nothing and names the fetch), and scheduled ([{name, on_calendar, command}], rendered as persistent timer units by install-units --scheduled).\nThe slot manager is AGENTCTL_WRKSLOTS_BIN, then profiles.json \"wrkslots\", then the team folder's bin/wrkslots (PATH is never consulted); restore runs\n`wrkslots image status` once per wrkslots project (the restore project and every distinct project recorded by a slotted agent; each result is in slot_images_by_project, with the restore project's row also in slot_images), before any agent starts, so image-backed slots are mounted.\nA completed restore for this epoch (the kernel boot plus the user manager's identity; a user-manager restart begins a new epoch in the same boot) makes a rerun replay the recorded report (action already-restored, replayed true, naming the replayed report and epoch) and exit by that recorded class, unless --force. Exit 0 when\nthe restore completed with no refusal; 74 when it completed except for refused lanes (named in\nthe report's refused_lanes; not a failure a boot unit should retry); 75 otherwise. Every step\nand refusal is in the report."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl restore --dry-run\n  agentctl --registry ~/project/.agentctl restore --boot\n\nConfiguration is REGISTRY/restore.json (schema agentctl-restore/v1): coordinator (default: the\nregistry's designated coordinator; when both are set and disagree, restore.json wins and the report\nsays so under designation_problem), also_registered\n([{registry, name}]), early_units (optional user units reset and started right after the Herdr wait and any herdr_unit start, before any revive, recorded under early_units; name only a unit that tolerates dead lanes), units (user units started after the agents), exclude (names to leave alone), agents (an optional pinned desired-state list: when present, only those agents plus the coordinator are restored; when absent, the desired set is registry-derived — every record that was running at shutdown, stopped records skipped, an undecidable record refused with its evidence; the report names the choice under desired_state_source), resume_brief (an optional template queued once per revived or promoted lane under a per-epoch message ID (the boot's first 8 characters, plus a short hash of the full boot and user manager when known; the coordinator notice, bridge summary and catch-ups share the key), recorded in resume_briefs; variables only {{boot_id}}, {{boot_time}}, {{finished_at}}, {{agent}}, {{coordinator}}, {{slot}}, {{slot_outcome}}, {{report}} — an unknown variable refuses the config; absent or blank means no briefs. Suggested text: \"[agentctl restore] {{agent}}: restore ran for this epoch (boot {{boot_id}}, kernel boot at Unix time {{boot_time}}; restore finished at {{finished_at}}). Slot {{slot}}: {{slot_outcome}}. Check wrkslots status and your slot tip against your notes, restart only the step the restart interrupted, and leave earlier admission tickets to their reaper — never delete them by hand. Coordinator: {{coordinator}}. Report: {{report}}.\"), startup_delay_seconds (default 20), herdr_wait_seconds (default 300),\nreport_dir (default REGISTRY/restore/reports; reports at the old REGISTRY/restore-reports and REGISTRY/agents/restore-reports locations are still read until 2027-02-12, and restore --migrate-reports moves them, previewing unless --apply), duties, herdr_unit, timers, bare_shell_grace_seconds, close_bare_shells (watch settings whose home is REGISTRY/watch.json, read every watch pass and by restore at boot, which starts herdr_unit and follows the tab duty, the bare-shell switch and the grace; a key in both files is refused, and restore --migrate-watch-settings moves keys still here, previewing unless --apply), certificate_file, certificate_fetch and certificate_wait_seconds (default herdr_wait_seconds; restore waits for a usable certificate, then revives nothing and names the fetch), and scheduled ([{name, on_calendar, command}], rendered as persistent timer units by install-units --scheduled).\nThe slot manager is AGENTCTL_WRKSLOTS_BIN, then profiles.json \"wrkslots\", then the team folder's bin/wrkslots (PATH is never consulted); restore runs\n`wrkslots image status` once per wrkslots project (the restore project and every distinct project recorded by a slotted agent; each result is in slot_images_by_project, with the restore project's row also in slot_images), before any agent starts, so image-backed slots are mounted.\nA completed restore for this epoch (the kernel boot plus the user manager's identity; a user-manager restart begins a new epoch in the same boot) makes a rerun replay the recorded report (action already-restored, replayed true, naming the replayed report and epoch) and exit by that recorded class, unless --force. Exit 0 when\nthe restore completed with no refusal; 74 when it completed except for refused lanes (named in\nthe report's refused_lanes; not a failure a boot unit should retry); 75 otherwise. Every step\nand refusal is in the report."
     )]
     Restore(Restore),
     /// Restore every team named by a teams file and/or repeated --registry filters, in order, in one deterministic host command: bounded wait for each registry's configured user certificate, then that registry's own `restore`, then one aggregated JSON report and one per-agent table. With no --config and no --registry it is a usage error: there is no host-wide discovery
@@ -199,7 +199,7 @@ enum Commands {
     Services(Services),
     /// Check and repair, every interval: the Herdr server (start herdr_unit), each configured unit (reset-failed and start), each configured timer (restart it when its schedule is broken; never start a timer an operator stopped — reported once as stopped by operator — unless its entry sets repair_stopped; start its service when it still never fires; report, never repair, a service that failed on its last run), slot images (wrkslots image status, on the first pass and every tenth), this boot's restore, and the coordinator's harness. A unit or timer that systemctl could not check, even after one retry 5 seconds later, is a warning: never repaired and never alerted on. Writes health.json and tells the coordinator, at most hourly per problem, about anything it could not repair
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused. restore.json gives\nwatch its coordinator and its early and late units, and is read once per boot by restore, which ignores watch.json.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nUnit repair honours turnover pins, REGISTRY/turnover.pin or\nREGISTRY/turnover-pins/<unit>.pin (per-unit wins; the services global.pin pins only the\nglobal binary), read fresh for each subject after probing: a confirmed problem whose only\nrepair is pinned is an ok held finding (pinned, pin_path, the pin and its bounded reason),\nnoticed on stderr once per pin (pin_notice, persisted as pin_noted in health.json) and never\ncoordinator-alerted. A timer restart can itself trigger its service (a Persistent=true\ntimer catches up a missed run on activation), so Triggers is resolved before any pin read\nand a pinned triggered service holds the whole stale or schedule-broken repair, with no\nrestart and no cooldown. Schedule-broken with Triggers unusable: could-not-check\nunpinned, held by a valid timer pin, failed by an invalid one; a stale timer whose\nTriggers cannot be read is could-not-check before any pin read, so no pin holds it.\nTriggers naming no one checkable unit stays failing, unrepaired. An empty or unreadable\npin fails the row and starts nothing it gates; an active or healthy pin is named,\ncould-not-check stays could-not-check, and --check-only mutates no pin state. Only unit_repair is gated: the herdr\nduty's start and restore's boot unit starts are not.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties and unprocessed_workspaces: tab hygiene runs every pass\nwhether this boot's restore completed, refused its lanes, or never ran, and each part it\ncould not process (tab_order, closes, label_sync, viewers, promotion, or the whole tab_hygiene pass) is named\nthere with its workspace and reason. Tab hygiene also proves every running headless agent's\nrecorded console viewer from a complete own-workspace census and recreates a proven-dead\none, with a headless_viewer finding per affected agent (recreated, dead, or failed, carrying\nthe viewer row); --check-only, a tab_hygiene duty off, and a pin report it report-only and\ntype nothing. A viewer the census budget never probed is could-not-check (ok null): never a\nfailing finding and never alerted. With --once, exit 0 when every check passed and 1 otherwise,\nso an unproven viewer still exits 1. Without it the watch runs until stopped.\nA long-running watch with tab_hygiene on (not --once or --check-only, and not inside\nagent-watch.service) records itself after each pass in REGISTRY/tab-hygiene-foreground.json\n(pid, start ticks, boot id, last pass, interval): on a host without systemd, run it under any\nsupervisor and tabs check proves it as the foreground runner (#3208)."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused; agentctl restore\n--migrate-watch-settings moves them into watch.json, previewing unless --apply. restore.json gives\nwatch its coordinator and its early and late units, and restore reads both files at boot, since it\nstarts herdr_unit and follows the tab duty, the bare-shell switch and the grace.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nUnit repair honours turnover pins, REGISTRY/turnover.pin or\nREGISTRY/turnover-pins/<unit>.pin (per-unit wins; the services global.pin pins only the\nglobal binary), read fresh for each subject after probing: a confirmed problem whose only\nrepair is pinned is an ok held finding (pinned, pin_path, the pin and its bounded reason),\nnoticed on stderr once per pin (pin_notice, persisted as pin_noted in health.json) and never\ncoordinator-alerted. A timer restart can itself trigger its service (a Persistent=true\ntimer catches up a missed run on activation), so Triggers is resolved before any pin read\nand a pinned triggered service holds the whole stale or schedule-broken repair, with no\nrestart and no cooldown. Schedule-broken with Triggers unusable: could-not-check\nunpinned, held by a valid timer pin, failed by an invalid one; a stale timer whose\nTriggers cannot be read is could-not-check before any pin read, so no pin holds it.\nTriggers naming no one checkable unit stays failing, unrepaired. An empty or unreadable\npin fails the row and starts nothing it gates; an active or healthy pin is named,\ncould-not-check stays could-not-check, and --check-only mutates no pin state. Only unit_repair is gated: the herdr\nduty's start and restore's boot unit starts are not.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties and unprocessed_workspaces: tab hygiene runs every pass\nwhether this boot's restore completed, refused its lanes, or never ran, and each part it\ncould not process (tab_order, closes, label_sync, viewers, promotion, or the whole tab_hygiene pass) is named\nthere with its workspace and reason. Tab hygiene also proves every running headless agent's\nrecorded console viewer from a complete own-workspace census and recreates a proven-dead\none, with a headless_viewer finding per affected agent (recreated, dead, or failed, carrying\nthe viewer row); --check-only, a tab_hygiene duty off, and a pin report it report-only and\ntype nothing. A viewer the census budget never probed is could-not-check (ok null): never a\nfailing finding and never alerted. With --once, exit 0 when every check passed and 1 otherwise,\nso an unproven viewer still exits 1. Without it the watch runs until stopped.\nA long-running watch with tab_hygiene on (not --once or --check-only, and not inside\nagent-watch.service) records itself after each pass in REGISTRY/tab-hygiene-foreground.json\n(pid, start ticks, boot id, last pass, interval): on a host without systemd, run it under any\nsupervisor and tabs check proves it as the foreground runner (#3208)."
     )]
     Watch(Watch),
     /// List this registry's Herdr tabs, run one tab-hygiene pass, or turn tab gardening on, off, and check it: `tabs enable` installs and starts the keeper (the watch daemon, or the timer pair with --timer) after a dry run, `tabs disable --reason TEXT` records the opt-out pin, and `tabs check` proves the tab invariants read-only
@@ -689,12 +689,15 @@ struct Restore {
     #[arg(long, default_value = "30", value_parser = startup_seconds, value_name = "SECONDS")]
     startup_timeout: f64,
     /// Write the desired-state agents list in restore.json from the live non-coordinator records: previews the change and writes nothing unless --apply is also given. Example: agentctl restore --write-agents --apply
-    #[arg(long, conflicts_with_all = ["boot", "force", "dry_run", "migrate_reports"])]
+    #[arg(long, conflicts_with_all = ["boot", "force", "dry_run", "migrate_reports", "migrate_watch_settings"])]
     write_agents: bool,
     /// Move restore reports from the old registry locations (REGISTRY/restore-reports, REGISTRY/agents/restore-reports) into REGISTRY/restore/reports: previews the move and changes nothing unless --apply is also given. Run it only after every agentctl that touches this registry is at the #1359 build (b73d2163) or later: an older build's layout migration moves the new restore/ directory into agents/. Example: agentctl restore --migrate-reports --apply
-    #[arg(long, conflicts_with_all = ["boot", "force", "dry_run", "write_agents"])]
+    #[arg(long, conflicts_with_all = ["boot", "force", "dry_run", "write_agents", "migrate_watch_settings"])]
     migrate_reports: bool,
-    /// Actually write (with --write-agents) or move the reports (with --migrate-reports); without it the change is only previewed
+    /// Move the watch settings (duties, herdr_unit, timers, bare_shell_grace_seconds, close_bare_shells) still in REGISTRY/restore.json into REGISTRY/watch.json (schema agentctl-watch/v1): previews the move and changes nothing unless --apply is also given, and restores nothing either way. Both files and the pair the move would leave are judged first, so a key in both files with differing values, or a corrupt or unusable file, refuses and writes nothing; an identical copy is dropped. An apply backs the originals up under REGISTRY/backups/watch-settings-<unix seconds>/, writes watch.json atomically before trimming restore.json, keeps every other key's value in both files, and a rerun changes nothing. Run it only after every agentctl that restores this registry is at 0.8.0 or later: an older restore ignores watch.json, so it would start no herdr_unit and follow the default duties. Prints {registry, apply, source, destination, backup, moved | would_move, duplicates_removed | would_remove_duplicates}; exit 0, or 75 when it refuses. Example: agentctl restore --migrate-watch-settings --apply
+    #[arg(long, conflicts_with_all = ["boot", "force", "dry_run", "write_agents", "migrate_reports"])]
+    migrate_watch_settings: bool,
+    /// Actually write (with --write-agents), move the reports (with --migrate-reports), or move the watch settings (with --migrate-watch-settings); without it the change is only previewed
     #[arg(long)]
     apply: bool,
 }
@@ -5492,7 +5495,10 @@ fn refresh_direct_report_warnings_after_designation<A: crate::subagents::Managed
 /// are not agents' state (chat, inbox, hold, progress), leaves the registry's layout alone.
 fn writes_registry(command: &Commands) -> bool {
     match command {
-        Commands::Restore(value) => !value.dry_run && !(value.migrate_reports && !value.apply),
+        Commands::Restore(value) => {
+            !value.dry_run
+                && !((value.migrate_reports || value.migrate_watch_settings) && !value.apply)
+        }
         Commands::Revive(value) => !value.dry_run,
         Commands::Delegate(value) => !value.dry_run,
         Commands::RetireStaleRegistration(value) => !value.dry_run,
@@ -5878,9 +5884,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             .map_err(Failure::Inbox);
         }
         Commands::Restore(value) => {
-            if value.apply && !value.write_agents && !value.migrate_reports {
+            if value.apply
+                && !value.write_agents
+                && !value.migrate_reports
+                && !value.migrate_watch_settings
+            {
                 return Err(Failure::Usage(
-                    "--apply needs --write-agents or --migrate-reports".to_owned(),
+                    "--apply needs --write-agents, --migrate-reports or --migrate-watch-settings"
+                        .to_owned(),
                 ));
             }
             let herdr_bin = resolve_herdr_bin(&args.registry, &args.herdr_bin);
@@ -5898,7 +5909,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 write_json(&report).map_err(Failure::Output)?;
                 return Ok(0);
             }
-            let mut config = crate::restore::RestoreConfig::load(&args.registry)?;
+            if value.migrate_watch_settings {
+                let report = crate::restore::migrate_watch_settings(&args.registry, value.apply)?;
+                write_json(&report).map_err(Failure::Output)?;
+                return Ok(0);
+            }
+            // The effective config (#3071): restore starts herdr_unit
+            // and follows the tab duty, so watch.json answers too.
+            let mut config = crate::restore::RestoreConfig::load_for_watch(&args.registry)?;
             let designation_problem = designation_problem(&client, &args.registry, &mut config);
             let mut report = crate::restore::restore(
                 &client,
@@ -9267,7 +9285,8 @@ fn team_driver_prep(
 > {
     let herdr_bin = resolve_herdr_bin(registry, herdr_global);
     let client = HerdrClient::with_executable("direct", &herdr_bin).map_err(AgentError::from)?;
-    let mut config = crate::restore::RestoreConfig::load(registry)?;
+    // Effective, as restore's own load is (#3071): the driver restores.
+    let mut config = crate::restore::RestoreConfig::load_for_watch(registry)?;
     let designation_problem = designation_problem(&client, registry, &mut config);
     let escalation = match &flags.escalation_config {
         Some(path) => crate::team_escalate::load_escalation_config(path)?,
@@ -13729,6 +13748,55 @@ fn ordinary_session_control_does_not_discover_plugins() {
         show_argv: false,
         message: None,
     })));
+}
+
+#[test]
+fn watch_settings_migration_flag_previews_conflicts_and_documents_its_floor() {
+    // #3071: a preview writes no registry, layout included; the apply
+    // is the restore write its siblings are.
+    for (arguments, writes) in [
+        (
+            vec!["agentctl", "restore", "--migrate-watch-settings"],
+            false,
+        ),
+        (
+            vec!["agentctl", "restore", "--migrate-watch-settings", "--apply"],
+            true,
+        ),
+    ] {
+        let command = Cli::try_parse_from(arguments).unwrap().command.unwrap();
+        let Commands::Restore(value) = &command else {
+            panic!("restore");
+        };
+        assert!(value.migrate_watch_settings);
+        assert_eq!(writes_registry(&command), writes);
+    }
+    for mode in [
+        "--boot",
+        "--force",
+        "--dry-run",
+        "--write-agents",
+        "--migrate-reports",
+    ] {
+        assert!(
+            Cli::try_parse_from(["agentctl", "restore", "--migrate-watch-settings", mode]).is_err(),
+            "{mode} must conflict"
+        );
+    }
+    let help = Cli::try_parse_from(["agentctl", "restore", "--help"])
+        .err()
+        .unwrap()
+        .to_string();
+    let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "--migrate-watch-settings",
+        "backups/watch-settings-<unix seconds>/",
+        "differing values",
+        "0.8.0 or later",
+        "exit 0, or 75",
+    ] {
+        assert!(flat.contains(needle), "restore help lacks {needle}: {flat}");
+    }
 }
 
 #[test]

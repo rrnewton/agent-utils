@@ -464,7 +464,8 @@ where
             .herdr_bin
             .clone()
             .unwrap_or_else(|| options.herdr_bin.clone());
-        let mut config = match RestoreConfig::load(registry) {
+        // Effective, as a standalone restore's load is (#3071).
+        let mut config = match RestoreConfig::load_for_watch(registry) {
             Ok(config) => config,
             Err(error) => {
                 any_incomplete = true;

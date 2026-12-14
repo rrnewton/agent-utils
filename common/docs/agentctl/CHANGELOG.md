@@ -5,6 +5,35 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.8.0] - 2026-12-14
+
+### Added
+
+- `agentctl restore --migrate-watch-settings` moves the watch
+  settings (`duties`, `herdr_unit`, `timers`,
+  `bare_shell_grace_seconds`, `close_bare_shells`) still in
+  `restore.json` into `watch.json`, which the fallback warning now
+  names (#3071 watch-settings-migration). It previews and changes
+  nothing unless `--apply`, as `--migrate-reports` does, and
+  restores nothing either way. Both files and the pair the move
+  would leave are judged first, so differing values in both files,
+  or a corrupt, wrong-schema, unknown-key or unusable file, refuse
+  at exit 75 and write nothing, even when nothing would move; an
+  identical copy is dropped. An apply backs the originals up under
+  `REGISTRY/backups/watch-settings-<unix seconds>/`, writes
+  `watch.json` atomically before trimming `restore.json`, proves
+  each file unchanged before rewriting it, and keeps every other
+  key's value, unknown keys and partial `duties` included; a rerun
+  changes nothing. Restore, restore-teams and the team driver now
+  read the effective configuration, because restore starts
+  `herdr_unit` and follows the tab duty, the bare-shell switch and
+  the grace: before, a duty turned off in `watch.json` came back on
+  at boot, and a `watch.json` that cannot be read now refuses a
+  restore instead. Move a registry only once every build that
+  restores it is at this release or later, since an older restore
+  ignores `watch.json`. Rust edition; the Python edition refuses
+  `restore` whole, as before, and no harness cell moves.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

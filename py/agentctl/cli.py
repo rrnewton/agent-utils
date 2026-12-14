@@ -554,7 +554,7 @@ def parser() -> argparse.ArgumentParser:
     attach_self.add_argument("--startup-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="viewer startup deadline, greater than 0 and at most 300 seconds (default: 30)")
     for rust_only, purpose, example in (
-        ("restore", "Bring the coordinator team back after the host restarts (Rust edition only; this edition refuses).",
+        ("restore", "Bring the coordinator team back after the host restarts, and move the watch settings still in restore.json into watch.json with restore --migrate-watch-settings (previewing unless --apply) (Rust edition only; this edition refuses).",
          "agentctl --registry ~/project/.agentctl restore --dry-run"),
         ("restore-teams", "Restore every team a teams file or repeated --registry filters name, in one host "
          "command (Rust edition only; this edition refuses).",
