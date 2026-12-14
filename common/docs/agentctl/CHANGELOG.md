@@ -5,6 +5,33 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.1] - 2026-12-13
+
+### Fixed
+
+- A thread is not a process, an unproved unit list refuses, and the log
+  opens before the signal (#3051 kill-pid-state-failures), in both
+  editions. `kill-pid` reads its leader and signals through a pinned
+  pidfd where the kernel has them, a numeric signal only where pidfds
+  do not exist and never for a refused descriptor, and requires the
+  host PID namespace, a canonical registry
+  whose root is not `/`, and the registry facts it uses: restore schema,
+  early and late units and `herdr_unit`, watch schema and `herdr_unit`,
+  with stray and future keys granting and blocking nothing. One coherent
+  snapshot is read, then the user-manager list in one bounded query,
+  then the process again; a query that cannot run, times out, fails,
+  runs past a cap or does not parse whole refuses `units-unproved`,
+  never as no units, and a large valid list still works. The manager is
+  its exact program and first argument or `init.scope` cgroup, a
+  configured Herdr unit refuses however renamed, a nested marked team
+  is another team, and a deleted directory follows the proved suffix
+  rule. The private kill log is opened without following a link, proved
+  and locked before the full identity recheck and signal, then one line
+  is written in full and synced with its directory; `log-unproved` sent
+  nothing and `log-failed` says the signal was sent. The v2 fields and
+  lossy argv digest stand, no refusal echoes a command line or raw unit
+  output, and a unit role can still change after the list is read.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

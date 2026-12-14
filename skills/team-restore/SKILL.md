@@ -233,10 +233,17 @@ agentctl --registry R kill-pid PID --expect-cmdline 'TEXT' --expect-start TICKS
 ```
 
 It refuses — printing what it refused and why — unless the command line and start time still match
-(so a reused PID is refused), and it always refuses the user manager (`systemd --user`), any
-`user@UID.service` main process, the Herdr server, the main PID of a unit this team doesn't own,
-and any process whose working directory sits in another team's registry or slots or outside this
-team's root. Every kill it performs is logged to `REGISTRY/kill-pid.jsonl`. A refusal is the
+(so a reused PID is refused), and it always refuses a thread, the user manager (the `user@` main
+process, proved by its exact program and first argument or its `init.scope` cgroup), the Herdr
+server (its configured unit included, however renamed), the main PID of a unit this team doesn't
+own, and any process that is not a unit this team names whose working directory sits in another
+team's registry or slots, a nested team's included, or outside this team's root. Run it in the
+host PID namespace, or queue the team driver's action with `team act`. A damaged registry or
+relevant configuration, an unproved process
+and a unit list that cannot be proved refuse before any signal, never as empty state, and
+`REGISTRY/kill-pid.jsonl` is opened, proved and locked before the signal: `log-unproved` sent
+nothing, `log-failed` says the signal was sent. A unit role can still change after the list is read:
+a pidfd, where the kernel has them, proves the same process, not the same role. A refusal is the
 answer: identify the process properly or hand it to the team that owns it; never work around the
 guard with a raw signal.
 

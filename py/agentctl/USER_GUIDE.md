@@ -1797,7 +1797,9 @@ candidates are never bound or picked), `start-unit UNIT`, `reset-unit
 UNIT` (configured units only, turnover pins refused, a bridge only with
 its coordinator explicitly live), `drain AGENT` (bounded), `kill-pid PID
 --expect-cmdline TEXT --expect-start TICKS --boot-id ID [--signal NAME]`
-(the unchanged guarded-kill checks), `declare-done` (full verify plus
+(the guarded-kill checks: a thread, an unproved registry, configuration,
+process or unit list and a descendant PID namespace refuse before any
+signal, and the kill log opens and locks first), `declare-done` (full verify plus
 the explicit lead/bridge/ack YES judgement), and `escalate TEXT`
 (1000 chars at most, through the usual routes, once per incident). A
 request is a create-only file bound to the incident, driver epoch, and

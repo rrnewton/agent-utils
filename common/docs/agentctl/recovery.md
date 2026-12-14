@@ -163,6 +163,27 @@ proves:
 | Revive refuses "death unverifiable" or "pane/cwd changed" | `agentctl stop NAME`, then `agentctl start NAME --profile P --resume SESSION`. |
 | A lane came back at a lower effort | `agentctl restart NAME --when-idle` relaunches it from its profile on the same session, at an idle turn boundary. |
 
+## Killing one stuck process
+
+Use `agentctl --registry "$R" kill-pid PID --expect-cmdline TEXT --expect-start TICKS`, never a raw
+signal, from the host PID namespace. In a descendant namespace it refuses `pid-namespace`, because
+the user manager's main PIDs name host processes there; run it on the host or queue the team
+driver's `kill-pid` action with `team act`. A thread refuses as `not-a-process`, however owned its
+leader's directory is, and a dead process is named as dead. The user manager is the `user@` main
+process, proved by its exact program and first argument or its `init.scope` cgroup, and the
+configured `herdr_unit` main process refuses however it is renamed or also listed as owned.
+
+State the guard cannot prove is a refusal before any signal, never empty state: a damaged registry
+or relevant `restore.json` or `watch.json` fact, an unproved process snapshot, and a unit list that
+cannot be run, timed out, failed, ran past a cap or did not parse whole (`units-unproved`). Only the
+configuration facts the guard uses are proved, so a typo elsewhere and a future key do not block an
+emergency kill, and stray `bridges` or watch unit lists grant nothing. `kill-pid.jsonl` is opened,
+proved private and locked before the signal, the full identity is rechecked, through a pinned
+pidfd where the kernel has them (a numeric signal only where pidfds do not exist), and one line is
+written and synced after it. `log-unproved` sent nothing; `log-failed` says in its detail that the
+signal was sent, so do not retry it as a refusal. A unit role can still change after the list is
+read: a pidfd proves the same process, not the same role, so the guard is not atomic.
+
 ## Don't
 
 - Don't run two restorers on one team: no manual `restore` while a driver or boot unit runs, and

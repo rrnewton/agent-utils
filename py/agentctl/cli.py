@@ -665,11 +665,22 @@ def parser() -> argparse.ArgumentParser:
         "moved agents and refuse the registry: upgrade every agentctl and agent-teams that uses it, and the wrkslots\n"
         "liveness probe copies, before migrating. The old layout stays readable until 2026-11-26.")
     kill_pid = command("kill-pid", "Signal one PID only when its command line and start time match what you "
-        "recorded, and never the user manager, a user@ service, the Herdr server, another unit's main "
-        "process, or a process this team cannot prove it owns. Refusals print the reason; every kill is "
-        "logged to REGISTRY/kill-pid.jsonl. A command-line mismatch names only pid and comm, and the "
-        "success report and log record pid, comm and a command-line SHA-256, never the command "
-        "line. Use this instead of a raw kill.",
+        "recorded, and never a thread, the user manager, the Herdr server, another unit's main "
+        "process, or a process this team cannot prove it owns. Refusals print the reason and exit 1. "
+        "Run it in the host PID namespace, or queue the team driver's kill-pid action with team act: "
+        "a descendant namespace, a damaged registry or relevant configuration, an unproved process "
+        "and a user-manager unit list that cannot be run, timed out, failed, ran past a cap or did "
+        "not parse whole all refuse before any signal, never as empty state. The user manager is "
+        "the user@ main process, proved by its exact program and first argument or its init.scope "
+        "cgroup; the configured herdr_unit main process refuses however it is renamed or listed. "
+        "REGISTRY/kill-pid.jsonl is opened, proved private and locked before the signal, the full "
+        "process identity is rechecked, through a pinned pidfd where the kernel has them (a "
+        "numeric signal only where pidfds do not exist), and one line is written and synced "
+        "after it: log-unproved sent nothing, log-failed says the signal was sent. A unit role can "
+        "still change after the list is read, because the pidfd proves the same process, not the "
+        "same role, and this direct command carries no boot id (the team action does). A "
+        "command-line mismatch names only pid and comm, and the success report and log record pid, "
+        "comm and a command-line SHA-256, never the command line. Use this instead of a raw kill.",
         "agentctl kill-pid 1234 --expect-cmdline 'sleep 60' --expect-start 987654")
     kill_pid.add_argument("pid", type=_u64, metavar="PID", help="the single process to signal")
     kill_pid.add_argument("--expect-cmdline", required=True, metavar="TEXT",

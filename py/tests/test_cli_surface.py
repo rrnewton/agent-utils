@@ -22,6 +22,7 @@ PRIVATE_ENTRY_POINTS = frozenset({
     ("agentctl._command_supervisor", "main"),
     ("agentctl._event_command_supervisor", "main"),
     ("agentctl._launch_gate", "main"),
+    ("agentctl._unit_query_supervisor", "main"),
 })
 
 

@@ -297,9 +297,14 @@ that window. The same rule is in the agentctl-chat skill for chat requests.
   processes. Stop only processes you started, by recorded identity.
 - When a process must be stopped by PID, use `agentctl kill-pid PID --expect-cmdline TEXT
   --expect-start TICKS` (the command line from `/proc/PID/cmdline`, the start time from field 22
-  of `/proc/PID/stat`), never a raw `kill`. It refuses the user manager (`systemd --user`), any
-  `user@UID.service` main process, the Herdr server, another unit's main PID, and any process
-  outside your team's root, and it logs every kill to `REGISTRY/kill-pid.jsonl`. A refusal is the
+  of `/proc/PID/stat`), never a raw `kill`. It refuses a thread, the user manager (the `user@`
+  main process, by exact program and first argument or its `init.scope` cgroup), the Herdr server
+  (its configured unit included), another unit's main PID, and any process that is not a unit
+  your team names in another or a nested team or outside your team's root. It needs the host PID
+  namespace (else queue the team driver's action), an unproved registry, configuration, process
+  or unit list refuses before any signal,
+  and the kill log is opened, proved and locked first: `log-unproved` sent nothing, `log-failed`
+  says the signal was sent. A unit role can still change after the list is read. A refusal is the
   answer; never work around it with a raw signal.
 - Close only terminal tabs and remove only files that you created.
 - Do not change host configuration (mounts, fstab, system services) to make a tool work. The
