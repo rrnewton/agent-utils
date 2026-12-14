@@ -184,6 +184,9 @@ pub struct WatchAgentsOptions {
     /// Agents treated as standing for this watcher only (`--standing NAME`), besides those whose
     /// record says so (#901 watch-standing-agents).
     pub standing: Vec<String>,
+    /// Agent woken with health-sweep findings (#3100 slice 3); None is off.
+    /// Notify only: the sweep never stops, restarts or designates anyone.
+    pub health_monitor: Option<String>,
 }
 
 /// The auto-interrupt policy (#574 harness-adapters): the watcher interrupts an agent's turn
@@ -1329,6 +1332,8 @@ struct WatchState {
     /// When the hourly health sweep last ran (#3100).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     health_sweep_at: Option<f64>,
+    #[serde(default)]
+    health_wakes: BTreeMap<String, f64>,
 }
 
 /// One agent's recovery-ladder episode: when blockage was first seen,
@@ -5286,6 +5291,47 @@ fn health_sweep(
             .unwrap_or_else(|error| json!({"error": error.to_string()}));
         }
     }
+    // Monitor wake (#3100 slice 3): off unless named; one wake per finding
+    // fingerprint per six hours, a brief that forbids stop/restart/designate.
+    let mut wake = Value::Null;
+    if let Some(monitor) = &options.health_monitor {
+        let coord = rows.iter().any(|r| {
+            r["coordinator"] == true
+                && matches!(
+                    r["verdict"].as_str(),
+                    Some("failure-typed" | "delivered-no-turn" | "unreachable")
+                )
+        });
+        let lanes = rows
+            .iter()
+            .filter(|r| r["coordinator"] != true && r["verdict"] == "failure-typed")
+            .count();
+        if (coord || lanes >= 2) && !options.check_only {
+            let fingerprint = findings
+                .iter()
+                .map(|r| format!("{}:{}", r["agent"], r["verdict"]))
+                .collect::<Vec<_>>()
+                .join(",");
+            if state
+                .health_wakes
+                .get(&fingerprint)
+                .is_none_or(|at| now - at >= 21600.0)
+            {
+                state.health_wakes.insert(fingerprint.clone(), now);
+                let text = format!("[agentctl health monitor] Sweep findings {fingerprint}. Read status, panes and transcript tails read-only first; report to a healthy coordinator or prepare a rescue brief and stop. You may retry a transient lane once. Do not stop, restart, designate, or answer approvals. Rows: {}", json!(findings));
+                wake = match notifier.notify_expiring(
+                    monitor,
+                    &text,
+                    &format!("agent-watch-health-monitor-{}", now as u64),
+                    Some(Duration::from_secs(21600)),
+                    Some("health-monitor"),
+                ) {
+                    Ok(row) => json!({"monitor": monitor, "outcome": row}),
+                    Err(error) => json!({"error": error.to_string()}),
+                };
+            }
+        }
+    }
     json!({
         "due": true,
         "at": now,
@@ -5294,6 +5340,7 @@ fn health_sweep(
         "rows": rows,
         "findings": findings.len(),
         "notice": notice,
+        "monitor_wake": wake,
     })
 }
 
@@ -10993,6 +11040,7 @@ mod tests {
             queue_stale: Duration::from_secs(600),
             notice_fallback: Vec::new(),
             standing: Vec::new(),
+            health_monitor: None,
         }
     }
 
@@ -13911,6 +13959,7 @@ mod tests {
         use crate::harness::transcript::{Activity, TurnEnd, TurnError};
         let mut options = options();
         options.notice_fallback = vec!["liaison".to_owned()];
+        options.health_monitor = Some("monitor".to_owned());
         let mut dead = observation("coordinator", "idle", Some("❯\n"));
         dead.transcript = Some(Activity {
             prompt_at: Some(1000.0),
@@ -13933,12 +13982,16 @@ mod tests {
         let first = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
         assert_eq!(first["health_sweep"]["due"], true, "{first}");
         assert_eq!(first["health_sweep"]["rows"][0]["verdict"], "failure-typed");
-        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
         assert_eq!(notifier.sent[0].0, "liaison");
         assert!(notifier.sent[0].1.contains("dry-run only"));
+        assert_eq!(notifier.sent[1].0, "monitor");
+        assert!(notifier.sent[1]
+            .1
+            .contains("Do not stop, restart, designate"));
         let second = watch_agents_once(&mut probe, &mut notifier, &mut state, 3600.0, &options);
         assert_eq!(second["health_sweep"]["due"], false);
-        assert_eq!(notifier.sent.len(), 1, "one sweep an hour");
+        assert_eq!(notifier.sent.len(), 2, "one sweep an hour");
         let third = watch_agents_once(&mut probe, &mut notifier, &mut state, 6600.0, &options);
         assert_eq!(third["health_sweep"]["due"], true);
     }

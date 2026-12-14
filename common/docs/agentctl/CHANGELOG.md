@@ -155,6 +155,8 @@ the change that earns it, with every version copy (manifests, runtime constants,
   An hourly dry-run health sweep in the watch report reads the
   coordinator's transcript and queue as well, one verdict row per agent
   with the rescue proof bundle named present or missing.
+  --health-monitor NAME wakes that agent with sweep findings, off by
+  default, rate-limited, and forbidden to stop or restart anyone.
 
 ## [0.5.2] - 2026-12-14
 

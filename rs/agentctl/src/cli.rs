@@ -1894,6 +1894,9 @@ struct WatchAgents {
     /// Treat this agent as standing for this watcher, as `agentctl set NAME --standing` does for every watcher: no idle-without-verdict notice, every other notice as before; repeatable (default: only agents whose record says standing)
     #[arg(long = "standing", value_name = "NAME")]
     standing: Vec<String>,
+    /// Agent woken with hourly health-sweep findings (#3100); default off. Notify only: the sweep never stops, restarts or designates anyone, and one wake per finding fingerprint per six hours
+    #[arg(long = "health-monitor", value_name = "NAME")]
+    health_monitor: Option<String>,
     /// Chat bridge state directory whose outbound helper posts the watcher's owner alarm, one per episode, to the bridge's first channel when no agent can be told (default: none; the alarm is then only logged)
     #[arg(long, value_name = "DIR")]
     owner_alarm_bridge: Option<PathBuf>,
@@ -6711,6 +6714,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 queue_stale: queue_stale(&args.registry, value.queue_stale_minutes),
                 notice_fallback: value.notice_fallback,
                 standing: value.standing,
+                health_monitor: value.health_monitor,
             };
             let mut probe = crate::agent_watch::ManagedProbe::new(
                 &observer,
