@@ -3197,7 +3197,8 @@ timeout running past `--untimed-tool-minutes` (default 60). The pass report's
 
 A **blocked** agent is news at once (#675 watch-blocked-fast-alerts): one at a
 harness approval, permission or trust prompt, or refused by a guardrail
-(`unsafe-command`, `safety-refusal`), cannot go on until someone acts, unlike
+(`unsafe-command`, `safety-refusal`), or dead on a Muse context-length,
+provider-failure-chain or incomplete-response row, cannot go on until someone acts, unlike
 one that is merely idle. Its notice is sent in the pass that sees it (with the
 default `--approval-minutes 0`) and is not held by `--min-notice-interval`,
 though each agent passes that limit at most once per interval, so a prompt
@@ -3219,9 +3220,14 @@ reported within about a minute, not fifteen. A prompt answered and raised
 again before the next full pass is still the same episode.
 
 Typed harness failures are due immediately, and ride the next digest (a guardrail refusal bypasses the interval), as `model-capacity`, `api-rate-limit`,
-`unsafe-command`, `safety-refusal`, `out-of-quota`, or `goal-stalled`. Detection uses
+`unsafe-command`, `safety-refusal`, `out-of-quota`, `goal-stalled`,
+`context-length`, `provider-failure-chain`, or `incomplete-response`. Detection uses
 anchored error rows in the current response; a newer turn clears the old error.
-Unrecognised error wording still falls back to ordinary idle/stall monitoring.
+The last three are Muse model-failed rows at column zero (#3100), repeated rows
+in the last window are counted in the notice, none is auto-recovered, and the
+designated coordinator's own check notices them past its queue instead of
+prompts alone. Nothing restarts anybody. Unrecognised error wording still
+falls back to ordinary idle/stall monitoring.
 
 `--auto-recover NAME` (repeatable, default none) opts that agent into recovery
 for model capacity and API rate limits only. It waits 60 seconds, then retries

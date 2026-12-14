@@ -1342,8 +1342,12 @@ whose verified status still says working.
   from that run's task status record (its external-attempt facet's
   `http_status`, #2838), else a reason naming `API error NNN`; the
   terminal's `failure_retryable` is the transient flag
-  (`read_transcript` in `rs/agentctl/src/harness/muse.rs`). The Python
-  edition has no watcher or turn-error surface.
+  (`read_transcript` in `rs/agentctl/src/harness/muse.rs`). On screen, its
+  model-failed rows classify as `context-length`,
+  `provider-failure-chain` or `incomplete-response` (#3100
+  agentctl-rescue-agent), repeated rows are counted, and the dedicated
+  coordinator check notices them; notify-only, never auto-recovered. The
+  Python edition has no watcher or turn-error surface.
 - **Unknown TUI**: none — no transcript adapter.
 - **Headless**: none — the watcher skips headless agents by record.
 

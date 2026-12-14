@@ -1,0 +1,2 @@
+◆ model failed after 11m52s: incomplete response from the model provider.
+❯

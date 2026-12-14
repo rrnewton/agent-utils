@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.6.0] - 2026-12-14
+
+### Added
+
+- The watcher recognises Muse context-length, provider-failure-chain and
+  incomplete-response deaths, counts repeated model-failed rows, and the
+  dedicated coordinator check notices them instead of prompts alone
+  (#3100 agentctl-rescue-agent, notify-only first slice; nothing restarts
+  anybody).
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed
@@ -56,6 +66,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
   nothing and `log-failed` says the signal was sent. The v2 fields and
   lossy argv digest stand, no refusal echoes a command line or raw unit
   output, and a unit role can still change after the list is read.
+
 
 ## [0.5.0] - 2026-12-14
 

@@ -18,6 +18,12 @@ pub enum StuckCause {
     OutOfQuota,
     /// Native goal stopped without a more specific visible reason.
     GoalStalled,
+    /// The turn no longer fits the model context window (#3100).
+    ContextLength,
+    /// A provider retry chain gave up, such as repeated server errors (#3100).
+    ProviderFailureChain,
+    /// The provider returned an incomplete response (#3100).
+    IncompleteResponse,
 }
 
 impl StuckCause {
@@ -30,6 +36,9 @@ impl StuckCause {
             Self::SafetyRefusal => "safety-refusal",
             Self::OutOfQuota => "out-of-quota",
             Self::GoalStalled => "goal-stalled",
+            Self::ContextLength => "context-length",
+            Self::ProviderFailureChain => "provider-failure-chain",
+            Self::IncompleteResponse => "incomplete-response",
         }
     }
 
@@ -56,9 +65,13 @@ pub fn classify(screen: &str) -> Option<StuckCause> {
                     && !crate::harness::composer_placeholders().contains(&rest)
             })
         });
-        if user_turn
-            || (line.starts_with(crate::harness::reply_bullets())
-                || line.starts_with(crate::harness::tool_output_glyphs()))
+        // A Muse failure row wears the reply bullet, so it must be read
+        // before that bullet clears the current error (#3100).
+        let muse_failure = muse_failure_row(raw);
+        if muse_failure.is_none()
+            && (user_turn
+                || (line.starts_with(crate::harness::reply_bullets())
+                    || line.starts_with(crate::harness::tool_output_glyphs())))
         {
             error_text.clear();
             active_error = false;
@@ -69,11 +82,12 @@ pub fn classify(screen: &str) -> Option<StuckCause> {
         if tool_output && raw.starts_with(char::is_whitespace) {
             continue;
         }
-        let error = line
-            .strip_prefix('■')
-            .map(str::trim)
-            .or_else(|| line.strip_prefix("API Error:").map(str::trim))
-            .or_else(|| line.strip_prefix("Error:").map(str::trim));
+        let error = muse_failure.or_else(|| {
+            line.strip_prefix('■')
+                .map(str::trim)
+                .or_else(|| line.strip_prefix("API Error:").map(str::trim))
+                .or_else(|| line.strip_prefix("Error:").map(str::trim))
+        });
         if let Some(error) = error {
             error_text.clear();
             error_text.push_str(error);
@@ -90,8 +104,43 @@ pub fn classify(screen: &str) -> Option<StuckCause> {
     classify_error(&error_text).or(goal_stalled.then_some(StuckCause::GoalStalled))
 }
 
+/// One anchored Muse model-failure row, without its bullet. Ordinary replies
+/// wear the same bullet, so only the failure openings count.
+fn muse_failure_row(raw: &str) -> Option<&str> {
+    // Column zero and the exact openings: an indented quote, a prompt
+    // continuation, tool output whose glyph scrolled off, or a normal reply
+    // about model-failed rows is not a harness failure.
+    let rest = raw.strip_prefix('◆').map(str::trim)?;
+    (rest.starts_with("model failed: ")
+        || (rest.starts_with("model failed after ") && rest.contains(": "))
+        || rest.starts_with("This turn could not fit within the model's context window"))
+    .then_some(rest)
+}
+
+/// How many Muse model-failure rows the last window shows, at column zero so
+/// quoted or tool-output copies do not count. Two or more is the repeated
+/// pink-message heuristic: one failure may be a blip, a stack is a dead lane.
+pub fn repeated_model_failures(screen: &str) -> usize {
+    screen
+        .lines()
+        .filter(|line| muse_failure_row(line).is_some())
+        .count()
+}
+
 fn classify_error(error: &str) -> Option<StuckCause> {
     let text = error.to_ascii_lowercase();
+    // A full context never recovers by retrying, so it wins over every hint.
+    if [
+        "could not fit within the model's context window",
+        "context_length_exceeded",
+        "exceeds the context window",
+        "context window of",
+    ]
+    .iter()
+    .any(|s| text.contains(s))
+    {
+        return Some(StuckCause::ContextLength);
+    }
     // Quota, permissions and refusals win over availability hints in a compound error.
     if [
         "insufficient_quota",
@@ -132,6 +181,14 @@ fn classify_error(error: &str) -> Option<StuckCause> {
     .any(|s| text.contains(s))
     {
         Some(StuckCause::ApiRateLimit)
+    } else if text.contains("incomplete response") {
+        Some(StuckCause::IncompleteResponse)
+    } else if text.contains("model call chain")
+        || text.contains("wall-clock ceiling")
+        || (text.contains("failed attempts") && text.contains("[server]"))
+        || text.contains("503")
+    {
+        Some(StuckCause::ProviderFailureChain)
     } else {
         None
     }
@@ -180,6 +237,18 @@ mod tests {
         (
             include_str!("../testdata/stuck/goal-stalled.txt"),
             StuckCause::GoalStalled,
+        ),
+        (
+            include_str!("../testdata/stuck/muse-context-length.txt"),
+            StuckCause::ContextLength,
+        ),
+        (
+            include_str!("../testdata/stuck/muse-provider-chain.txt"),
+            StuckCause::ProviderFailureChain,
+        ),
+        (
+            include_str!("../testdata/stuck/muse-incomplete-response.txt"),
+            StuckCause::IncompleteResponse,
         ),
     ];
 
@@ -240,6 +309,9 @@ mod tests {
             StuckCause::UnsafeCommand,
             StuckCause::SafetyRefusal,
             StuckCause::GoalStalled,
+            StuckCause::ContextLength,
+            StuckCause::ProviderFailureChain,
+            StuckCause::IncompleteResponse,
         ] {
             assert!(!cause.recoverable());
         }
@@ -251,5 +323,28 @@ mod tests {
             classify("Approaching rate limits\n› 1. Switch models\n  2. Keep current model"),
             None
         );
+    }
+
+    #[test]
+    fn repeated_pink_rows_count_only_anchored_failures() {
+        let screen = include_str!("../testdata/stuck/muse-provider-chain.txt");
+        assert_eq!(repeated_model_failures(screen), 2);
+        assert_eq!(
+            repeated_model_failures("◆ A normal reply.\n  ◆ model failed: quoted tool output\n"),
+            0
+        );
+        // The negatives the count alone did not prove: no unanchored row
+        // classifies, so none can page anyone or enter transient recovery.
+        for screen in [
+            "  ◆ model failed: server error 503\n❯",
+            "model failed: server error 503\n❯",
+            "❯ summarize this\n  model failed: server error 503\n",
+            "◆ model failed rows are counted, 503 and all.\n❯",
+            "◆ model failed rows mentioned a 429 rate limit.\n❯",
+            "    ◆ model failed: 429 rate_limit_error\n❯",
+            "This turn could not fit within the model's context window.\n❯",
+        ] {
+            assert_eq!(classify(screen), None, "{screen}");
+        }
     }
 }

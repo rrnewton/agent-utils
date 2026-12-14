@@ -1,0 +1,3 @@
+◆ model failed: server error 503. model call chain gave up after repeated provider requests.
+◆ model failed: model call chain exceeded the 12m wall-clock ceiling during live-tail recovery (4 failed attempts (40 provider requests) over 21m57s, all [server] errors); stopping here rather than auto-continuing.
+❯

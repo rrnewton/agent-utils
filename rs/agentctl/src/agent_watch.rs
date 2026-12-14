@@ -324,6 +324,9 @@ impl EpisodeKind {
                 | Self::Stuck(
                     crate::stuck::StuckCause::UnsafeCommand
                         | crate::stuck::StuckCause::SafetyRefusal
+                        | crate::stuck::StuckCause::ContextLength
+                        | crate::stuck::StuckCause::ProviderFailureChain
+                        | crate::stuck::StuckCause::IncompleteResponse
                 )
         )
     }
@@ -481,7 +484,18 @@ pub(crate) fn blocked_finding(
     harness: Option<&str>,
 ) -> Option<(EpisodeKind, String)> {
     if let Some(cause) = crate::stuck::classify(screen) {
-        return Some((EpisodeKind::Stuck(cause), cause.as_str().to_owned()));
+        // Repeated pink rows are the dead-lane shape (#3100): name the count
+        // so a notice distinguishes a blip from a stack of failures.
+        let repeated = crate::stuck::repeated_model_failures(screen);
+        let detail = if repeated >= 2 {
+            format!(
+                "{} ({repeated} model-failed rows in the last window)",
+                cause.as_str()
+            )
+        } else {
+            cause.as_str().to_owned()
+        };
+        return Some((EpisodeKind::Stuck(cause), detail));
     }
     approval_prompt_line(screen, harness).map(|line| (EpisodeKind::ApprovalPrompt, line))
 }
@@ -5194,14 +5208,23 @@ fn report_coordinator_blocked(
         row["due"] = json!(true);
         return Some(row);
     }
-    let text = format!(
-        "[agentctl watch-agents] {coordinator} is waiting at a question or permission \
-         prompt in its TUI (blocked {}): {detail}. The designated coordinator cannot \
-         read its queue while blocked, so this notice bypasses it. Answer the prompt \
-         at its pane (agentctl prompts {coordinator}; agentctl answer {coordinator} \
-         --option N), or tell it over chat to ask there instead.",
-        ago(now, since)
-    );
+    let text = match kind {
+        EpisodeKind::Stuck(_) => format!(
+            "[agentctl watch-agents] {coordinator} has a typed harness failure \
+             in its TUI (blocked {}): {detail}. The designated coordinator may not \
+             be able to read its queue, so this notice bypasses it. Inspect its pane \
+             and transcript; nothing was restarted.",
+            ago(now, since)
+        ),
+        _ => format!(
+            "[agentctl watch-agents] {coordinator} is waiting at a question or permission \
+             prompt in its TUI (blocked {}): {detail}. The designated coordinator cannot \
+             read its queue while blocked, so this notice bypasses it. Answer the prompt \
+             at its pane (agentctl prompts {coordinator}; agentctl answer {coordinator} \
+             --option N), or tell it over chat to ask there instead.",
+            ago(now, since)
+        ),
+    };
     let message_id = format!(
         "agent-watch-coordinator-blocked-{coordinator}-{}",
         since as u64
@@ -5223,13 +5246,13 @@ fn report_coordinator_blocked(
             row["reported"] = json!(true);
             row["outcome"] = outcome;
             log(format_args!(
-                "coordinator {coordinator} is blocked at a TUI prompt ({detail}); told past it"
+                "coordinator {coordinator} is blocked ({detail}); told past it"
             ));
         }
         Err(error) => {
             row["error"] = json!(error.to_string());
             log(format_args!(
-                "coordinator {coordinator} blocked at a TUI prompt but nobody could be told: {error}"
+                "coordinator {coordinator} blocked but nobody could be told: {error}"
             ));
         }
     }
@@ -12967,6 +12990,29 @@ mod tests {
     }
 
     #[test]
+    fn a_muse_context_death_is_a_coordinator_blocked_finding() {
+        // #3100: the dedicated coordinator check saw only prompts, so a
+        // context-dead coordinator raised nothing all night. Notify-only:
+        // this finding restarts nobody.
+        let screen = include_str!("../testdata/stuck/muse-context-length.txt");
+        let (kind, detail) =
+            blocked_finding_for(screen, Some("muse")).expect("context death blocks");
+        assert_eq!(
+            kind,
+            EpisodeKind::Stuck(crate::stuck::StuckCause::ContextLength)
+        );
+        assert!(detail.contains("context-length"), "{detail}");
+        let chain = include_str!("../testdata/stuck/muse-provider-chain.txt");
+        let (kind, detail) =
+            blocked_finding_for(chain, Some("muse")).expect("a provider chain blocks");
+        assert!(kind.is_blocked());
+        assert!(
+            detail.contains("2 model-failed rows"),
+            "repeated pink rows are named: {detail}"
+        );
+    }
+
+    #[test]
     fn a_question_dialog_is_a_blocked_finding_for_its_harness() {
         let (kind, detail) = blocked_finding_for(QUESTION_SCREEN, Some("claude"))
             .expect("a Claude question form blocks");
@@ -13606,6 +13652,28 @@ mod tests {
                 .expect("a cleared row");
         assert_eq!(row["blocked"], false);
         assert!(state.coordinator_blocked_since.is_none());
+    }
+
+    #[test]
+    fn a_context_dead_coordinator_is_not_told_to_answer_a_prompt() {
+        // #3100: the notice names a typed failure, never a prompt to answer.
+        let mut probe = CoordScreenProbe(vec![Some(
+            include_str!("../testdata/stuck/muse-context-length.txt").to_owned(),
+        )]);
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        let mut options = options();
+        options.notice_fallback = vec!["liaison".to_owned()];
+        let row =
+            report_coordinator_blocked(&mut probe, &mut notifier, &mut state, 1000.0, &options)
+                .expect("a blocked row");
+        assert_eq!(row["blocked"], true);
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        let text = &notifier.sent[0].1;
+        assert!(text.contains("typed harness failure"), "{text}");
+        assert!(text.contains("context-length"), "{text}");
+        assert!(text.contains("nothing was restarted"), "{text}");
+        assert!(!text.contains("Answer the prompt"), "{text}");
     }
 
     #[test]

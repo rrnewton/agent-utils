@@ -1,0 +1,3 @@
+◆ model failed: the model provider rejected the request (400 invalid_request_error): input exceeds the context window of 1048576 tokens.
+◆ This turn could not fit within the model's context window. You can start a new session.
+❯
