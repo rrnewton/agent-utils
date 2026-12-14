@@ -150,7 +150,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
   incomplete-response deaths, counts repeated model-failed rows, and the
   dedicated coordinator check notices them instead of prompts alone
   (#3100 agentctl-rescue-agent, notify-only first slice; nothing restarts
-  anybody).
+  anybody). An hourly dry-run health sweep in the watch report reads the
+  coordinator's transcript and queue as well, one verdict row per agent
+  with the rescue proof bundle named present or missing.
 
 ## [0.5.2] - 2026-12-14
 

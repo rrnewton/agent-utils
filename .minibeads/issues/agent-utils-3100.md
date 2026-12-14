@@ -55,3 +55,14 @@ restart stays off until the owner has seen that design.
 - Unattended restart requires explicit config, the full proof bundle and a
   rate limit, and a second failure of the same harness tries a different
   one. Default remains notify-only.
+
+# Notes
+
+Slice 2 defaults, with rationale: the sweep lives in watch-agents, which
+already owns screens and transcripts, not a second daemon; 60 minutes bounds
+a dead coordinator with the 20-minute grace to about eighty minutes while a
+healthy fleet costs no model turn; grace is 20 minutes because a slow turn
+start and a provider retry fit inside it; no notice fallback means the
+existing owner alarm; the health-monitor agent wake is slice 3, because a
+deterministic finding notice is enough until a drill proves the brief.
+Modes are notify and dry-run in effect: there is no unattended value.

@@ -1326,6 +1326,9 @@ struct WatchState {
     /// so a pane nobody answers does not page the owner every pass.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     hook_owner_alarmed: BTreeMap<String, f64>,
+    /// When the hourly health sweep last ran (#3100).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health_sweep_at: Option<f64>,
 }
 
 /// One agent's recovery-ladder episode: when blockage was first seen,
@@ -1866,6 +1869,12 @@ pub trait Probe {
     /// episodes, but its screen is still read so a prompt it is parked on can page
     /// the owner instead of queueing behind itself. The default reads none.
     fn coordinator_screen(&mut self) -> Option<(String, Option<String>, String)> {
+        None
+    }
+    /// The coordinator's full observation for the health sweep (#3100):
+    /// transcript and queue as well as screen. It still gets no ordinary
+    /// episodes. The default reads none.
+    fn coordinator_observation(&mut self) -> Option<Observation> {
         None
     }
     /// Sleep for `duration` on `clock`, ending early, with `true`, when a status file changes.
@@ -5140,6 +5149,154 @@ fn tell_about_expiring(
     }
 }
 
+/// Hourly deterministic health sweep (#3100 slice 2, dry-run): the coordinator
+/// first, then every observed lane, one verdict row each and, for a finding,
+/// the rescue proof bundle with every item named present or missing. It
+/// restarts nobody and there is no unattended mode to configure; lane
+/// episodes and the coordinator blocked check own their notices, so the
+/// sweep itself only notices a coordinator transcript or liveness finding
+/// the screen check could not see. Grace is 20 minutes: long enough for a
+/// slow turn start and a provider retry, short enough that an hour cadence
+/// bounds a dead coordinator to about eighty minutes.
+const HEALTH_SWEEP_SECONDS: f64 = 3600.0;
+const HEALTH_GRACE_SECONDS: f64 = 1200.0;
+
+fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
+    let cause = row.screen.as_deref().and_then(crate::stuck::classify);
+    let transcript = row.transcript.as_ref();
+    let turn_error = transcript.and_then(|t| t.turn_error.as_ref());
+    let completed = transcript.and_then(|t| {
+        t.turn_ends
+            .iter()
+            .filter(|end| end.outcome == "completed")
+            .map(|end| end.at)
+            .fold(None, |best: Option<f64>, at| {
+                Some(best.map_or(at, |b| b.max(at)))
+            })
+    });
+    let prompt_at = transcript.and_then(|t| t.prompt_at);
+    let delivered_after = match (prompt_at, completed) {
+        (Some(prompt), Some(done)) => prompt > done,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    let grace =
+        delivered_after && prompt_at.is_some_and(|prompt| now - prompt >= HEALTH_GRACE_SECONDS);
+    let working = row.status == "working";
+    let verdict = if row.status == "gone" {
+        "unreachable"
+    } else if cause.is_some() || turn_error.is_some() {
+        "failure-typed"
+    } else if grace && !working {
+        "delivered-no-turn"
+    } else if working {
+        "working"
+    } else if row.screen.is_none() && transcript.is_none() {
+        "unproven"
+    } else if row.standing || !row.has_pending {
+        "idle-expected"
+    } else {
+        "healthy"
+    };
+    json!({
+        "agent": row.name,
+        "coordinator": coordinator,
+        "verdict": verdict,
+        "status": row.status,
+        "cause": cause.map(|c| c.as_str()),
+        "turn_error": turn_error.map(|e| json!({"at": e.at, "status": e.status, "kind": e.kind})),
+        "last_completed_turn_at": completed,
+        "prompt_at": prompt_at,
+        "queue_waiting": row.backlog.waiting,
+        "oldest_waiting_seconds": row.backlog.oldest_waiting_seconds,
+        "proof": {
+            "typed_error": cause.is_some() || turn_error.is_some(),
+            "delivered_after_completed": delivered_after,
+            "no_completed_since": delivered_after,
+            "grace_elapsed": grace,
+            "recheck": false,
+        },
+        "decision": if matches!(verdict, "failure-typed" | "delivered-no-turn" | "unreachable") {
+            "dry-run: notify only; would not restart (recheck missing, unattended mode does not exist)"
+        } else { "none" },
+    })
+}
+
+fn health_sweep(
+    probe: &mut dyn Probe,
+    notifier: &mut dyn Notifier,
+    state: &mut WatchState,
+    observations: &[Observation],
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> Value {
+    if state
+        .health_sweep_at
+        .is_some_and(|at| now - at < HEALTH_SWEEP_SECONDS)
+    {
+        return json!({"due": false, "last_at": state.health_sweep_at});
+    }
+    state.health_sweep_at = Some(now);
+    let coordinator = probe.coordinator_observation();
+    let mut rows = Vec::new();
+    if let Some(row) = &coordinator {
+        rows.push(health_row(row, true, now));
+    }
+    rows.extend(observations.iter().map(|row| health_row(row, false, now)));
+    let findings: Vec<&Value> = rows
+        .iter()
+        .filter(|row| {
+            matches!(
+                row["verdict"].as_str(),
+                Some("failure-typed" | "delivered-no-turn" | "unreachable" | "unproven")
+            )
+        })
+        .collect();
+    // Only a coordinator finding the screen check could not see is noticed
+    // here; lanes and screen deaths already have their episodes.
+    let mut notice = Value::Null;
+    if !options.check_only {
+        if let Some(row) = rows.first().filter(|row| {
+            row["coordinator"] == true
+                && row["cause"].is_null()
+                && matches!(
+                    row["verdict"].as_str(),
+                    Some("failure-typed" | "delivered-no-turn")
+                )
+        }) {
+            let name = row["agent"].as_str().unwrap_or_default().to_owned();
+            let text = format!(
+                "[agentctl watch-agents] health sweep: {name} is {} (proof {}); \
+                 dry-run only, nothing was restarted.",
+                row["verdict"].as_str().unwrap_or_default(),
+                row["proof"]
+            );
+            let message_id = format!("agent-watch-health-sweep-{name}-{}", now as u64);
+            let jammed = BTreeSet::from([name.clone()]);
+            notice = tell_about_expiring(
+                notifier,
+                &name,
+                &jammed,
+                &text,
+                &message_id,
+                options,
+                Some(Duration::from_secs(3600)),
+                Some(&format!("health-sweep:{name}")),
+            )
+            .unwrap_or_else(|error| json!({"error": error.to_string()}));
+        }
+    }
+    json!({
+        "due": true,
+        "at": now,
+        "mode": "dry-run",
+        "grace_seconds": HEALTH_GRACE_SECONDS,
+        "rows": rows,
+        "findings": findings.len(),
+        "notice": notice,
+    })
+}
+
 /// Tell the fallback (or, with none reachable, the owner) that the designated
 /// coordinator itself is parked at a prompt in its TUI (#1158
 /// coordinator-never-blocks): the coordinator is exempt from ordinary episodes,
@@ -5845,6 +6002,11 @@ fn watch_agents_once(
     } else {
         None
     };
+    let health = if probe_error.is_null() {
+        health_sweep(probe, notifier, state, &observations, now, options)
+    } else {
+        Value::Null
+    };
     // An owner-only hook confirmation pages the owner in chat at once
     // (#1784): the coordinator cannot answer it, so its blocked notice
     // alone left the pane frozen for hours.
@@ -6039,6 +6201,7 @@ fn watch_agents_once(
             .collect::<Vec<_>>(),
     });
     report["sender_states"] = json!(sender_states);
+    report["health_sweep"] = health;
     report
 }
 
@@ -8819,6 +8982,7 @@ struct Checked {
     /// For the designated coordinator only: its harness and recent screen, read
     /// for the blocked-prompt check (#1158); it gets no ordinary observation.
     coordinator_screen: Option<(Option<String>, String)>,
+    coordinator_observation: Option<Observation>,
 }
 
 /// The production probe: one registry, read through Herdr. The coordinator itself,
@@ -8858,6 +9022,7 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     /// The coordinator's latest read screen (agent, harness, screen) for
     /// [`Probe::coordinator_screen`]; refreshed by each pass and quick check.
     coordinator_latest: Option<(String, Option<String>, String)>,
+    coordinator_observation_latest: Option<Observation>,
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
@@ -8881,6 +9046,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             teams_state: crate::subagents::agent_teams_state_dir(),
             status_watch: None,
             coordinator_latest: None,
+            coordinator_observation_latest: None,
         }
     }
 
@@ -8962,12 +9128,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             } else {
                 (None, None, false)
             };
+            let coordinator_observation = if is_coordinator && live {
+                let screen = coordinator_screen
+                    .as_ref()
+                    .map(|(_, screen)| screen.clone());
+                Some(self.observation(row.clone(), name, false, screen, proc_view))
+            } else {
+                None
+            };
             return (!expired()).then_some(Checked {
                 row,
                 observation: None,
                 kept,
                 reused,
                 coordinator_screen,
+                coordinator_observation,
             });
         }
         let headless = row["adapter"].as_str() == Some(crate::headless::ADAPTER);
@@ -8989,6 +9164,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             kept,
             reused,
             coordinator_screen: None,
+            coordinator_observation: None,
         })
     }
 
@@ -9630,6 +9806,10 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
         self.coordinator_latest.clone()
     }
 
+    fn coordinator_observation(&mut self) -> Option<Observation> {
+        self.coordinator_observation_latest.clone()
+    }
+
     fn status_requests(
         &mut self,
         skip: &BTreeSet<String>,
@@ -9938,6 +10118,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                         self.coordinator_latest = checked
                             .coordinator_screen
                             .map(|(harness, screen)| (self.coordinator.clone(), harness, screen));
+                        self.coordinator_observation_latest = checked.coordinator_observation;
                     }
                     if let Some(observation) = checked.observation {
                         if let Some(kept) = checked.kept {
@@ -13674,6 +13855,92 @@ mod tests {
         assert!(text.contains("context-length"), "{text}");
         assert!(text.contains("nothing was restarted"), "{text}");
         assert!(!text.contains("Answer the prompt"), "{text}");
+    }
+
+    #[test]
+    fn health_rows_name_the_dry_run_proof_bundle() {
+        use crate::harness::transcript::{Activity, TurnEnd};
+        let mut dead = observation(
+            "coordinator",
+            "idle",
+            Some(include_str!("../testdata/stuck/muse-context-length.txt")),
+        );
+        dead.transcript = Some(Activity {
+            prompt_at: Some(1000.0),
+            turn_ends: vec![TurnEnd {
+                at: 900.0,
+                outcome: "completed".to_owned(),
+            }],
+            ..Activity::default()
+        });
+        let row = health_row(&dead, true, 3000.0);
+        assert_eq!(row["verdict"], "failure-typed");
+        assert_eq!(row["proof"]["typed_error"], true);
+        assert_eq!(row["proof"]["delivered_after_completed"], true);
+        assert_eq!(row["proof"]["grace_elapsed"], true);
+        assert_eq!(row["proof"]["recheck"], false);
+        assert!(row["decision"].as_str().unwrap().contains("dry-run"));
+        // No error row, but a delivered prompt and no completed turn past grace.
+        dead.screen = Some("❯".to_owned());
+        assert_eq!(
+            health_row(&dead, true, 3000.0)["verdict"],
+            "delivered-no-turn"
+        );
+        // A working agent with the same queue is not a finding.
+        dead.status = "working".to_owned();
+        assert_eq!(health_row(&dead, true, 3000.0)["verdict"], "working");
+        // Nothing read is unproven, never clean.
+        let blank = observation("lane", "idle", None);
+        assert_eq!(health_row(&blank, false, 3000.0)["verdict"], "unproven");
+    }
+
+    /// A probe whose coordinator observation carries a transcript death the
+    /// screen cannot see (#3100).
+    struct CoordObservationProbe(Observation);
+    impl Probe for CoordObservationProbe {
+        fn observe(&mut self) -> Result<Vec<Observation>> {
+            Ok(Vec::new())
+        }
+        fn coordinator_observation(&mut self) -> Option<Observation> {
+            Some(self.0.clone())
+        }
+    }
+
+    #[test]
+    fn the_hourly_sweep_notices_a_coordinator_transcript_death_once_an_hour() {
+        use crate::harness::transcript::{Activity, TurnEnd, TurnError};
+        let mut options = options();
+        options.notice_fallback = vec!["liaison".to_owned()];
+        let mut dead = observation("coordinator", "idle", Some("❯\n"));
+        dead.transcript = Some(Activity {
+            prompt_at: Some(1000.0),
+            turn_ends: vec![TurnEnd {
+                at: 900.0,
+                outcome: "completed".to_owned(),
+            }],
+            turn_error: Some(TurnError {
+                at: 1100.0,
+                status: Some(400),
+                kind: Some("context_length_exceeded".to_owned()),
+                transient: Some(false),
+                detail: "context window".to_owned(),
+            }),
+            ..Activity::default()
+        });
+        let mut probe = CoordObservationProbe(dead);
+        let mut notifier = RecordingNotifier::default();
+        let mut state = WatchState::default();
+        let first = watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
+        assert_eq!(first["health_sweep"]["due"], true, "{first}");
+        assert_eq!(first["health_sweep"]["rows"][0]["verdict"], "failure-typed");
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        assert_eq!(notifier.sent[0].0, "liaison");
+        assert!(notifier.sent[0].1.contains("dry-run only"));
+        let second = watch_agents_once(&mut probe, &mut notifier, &mut state, 3600.0, &options);
+        assert_eq!(second["health_sweep"]["due"], false);
+        assert_eq!(notifier.sent.len(), 1, "one sweep an hour");
+        let third = watch_agents_once(&mut probe, &mut notifier, &mut state, 6600.0, &options);
+        assert_eq!(third["health_sweep"]["due"], true);
     }
 
     #[test]
