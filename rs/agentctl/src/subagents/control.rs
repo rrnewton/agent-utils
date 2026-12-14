@@ -2207,6 +2207,74 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
+    /// Who this process is in this registry, for a chat lookup that must not act on a
+    /// partial answer (#3049 chat-lookup-state-failures): the agentcloud session's agent,
+    /// a relay proof for a record of this registry, or the nearest pinned ancestor, over
+    /// every record. A registry that cannot be inspected, a record that cannot be read,
+    /// a session two records answer to, or an ambiguous nearest pin is an error naming
+    /// it, never nobody here; an absent registry and a process no record pins are nobody.
+    pub(crate) fn caller_agent_checked(
+        &self,
+        cloud_session: Option<&str>,
+    ) -> std::result::Result<Option<String>, String> {
+        self.caller_agent_checked_with_proof(cloud_session, crate::relay::current_proof())
+    }
+
+    /// [`Self::caller_agent_checked`] with the relay proof given, so a
+    /// test can present one without a host relay send standing.
+    pub(super) fn caller_agent_checked_with_proof(
+        &self,
+        cloud_session: Option<&str>,
+        proof: Option<crate::relay::RelayProof>,
+    ) -> std::result::Result<Option<String>, String> {
+        let records = every_record_at(&self.registry).map_err(|error| error.to_string())?;
+        if let Some(session) = cloud_session.filter(|session| !session.is_empty()) {
+            let mut matches = records.iter().filter(|record| {
+                record.is_cloud() && record.session_value.as_deref() == Some(session)
+            });
+            if let Some(record) = matches.next() {
+                if matches.next().is_some() {
+                    return Err(
+                        "more than one registered agent answers to this agentcloud session"
+                            .to_owned(),
+                    );
+                }
+                return Ok(Some(record.name.clone()));
+            }
+        }
+        if let Some(proof) = proof {
+            // The proof was captured against one registry's record, so
+            // it names a caller only where that exact generation —
+            // name, token, acting identity and slot, as the delivery
+            // lock re-asserts it — still stands. In every other
+            // registry the proved sender is nobody, never its name
+            // lent to a same-named record and never the host process's
+            // own ancestry.
+            return Ok(records
+                .iter()
+                .map(RelaySenderRecord::of)
+                .find(|record| {
+                    record.name == proof.sender
+                        && record.token == proof.sender_token
+                        && record.identity == Some(proof.sender_identity)
+                        && record.slot == proof.slot
+                })
+                .map(|record| record.name));
+        }
+        let Some(ancestry) = self.caller_ancestry() else {
+            return Ok(None);
+        };
+        match nearest_pinned(&records, &ancestry) {
+            NearestPinned::None => Ok(None),
+            NearestPinned::One(record) => Ok(Some(record.name.clone())),
+            NearestPinned::Ambiguous => Err(
+                "more than one registered agent pins the nearest harness ancestor, \
+                 so the caller is ambiguous"
+                    .to_owned(),
+            ),
+        }
+    }
+
     /// The registered agent a relay proof-pipe holder acts for (#2935),
     /// by the same nearest-pin check a local caller takes. The holder is
     /// a process generation, not a bare pid: an ancestry whose first link

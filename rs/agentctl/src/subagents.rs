@@ -750,11 +750,21 @@ fn read_record_at(registry: &Path, agent_name: &str) -> Result<AgentRecord> {
     Ok(record)
 }
 
-/// The registered agent names of `registry`, sorted; a registry that
-/// is absent has none, and one that is not private is refused.
+/// The registered agent names of `registry`, sorted. Absence alone has
+/// none (#3049 chat-lookup-state-failures): a registry below a sealed
+/// ancestor or a file, in a link loop, or otherwise uninspectable is a
+/// named error, never nobody there, and one that is not private is
+/// refused. `exists()` cannot tell those from absence.
 fn registered_names_at(registry: &Path) -> Result<Vec<String>> {
-    if !registry.exists() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(registry) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot inspect the agent registry {}: {error}",
+                agent_queue::error::display_path(registry)
+            )))
+        }
     }
     agent::validate_private_directory(registry, "agent registry", false)?;
     agent_queue::registry::names(registry).map_err(|error| fail(error.to_string()))
@@ -762,9 +772,6 @@ fn registered_names_at(registry: &Path) -> Result<Vec<String>> {
 
 /// Every record of `registry` this build can read, by name.
 fn readable_records_at(registry: &Path) -> Result<Vec<AgentRecord>> {
-    if !registry.exists() {
-        return Ok(Vec::new());
-    }
     let names = registered_names_at(registry)?;
     Ok(names
         .iter()
@@ -780,9 +787,6 @@ fn readable_records_at(registry: &Path) -> Result<Vec<AgentRecord>> {
 /// [`readable_records_at`], where one corrupt record must not hide the
 /// fleet.
 fn every_record_at(registry: &Path) -> Result<Vec<AgentRecord>> {
-    if !registry.exists() {
-        return Ok(Vec::new());
-    }
     registered_names_at(registry)?
         .iter()
         .map(|name| {
@@ -12126,9 +12130,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// `name`/`tokens` (#2818 agentctl-rename-binding-guard): bridges
     /// registered for discovery in this registry, plus `explicit`
     /// state directories. A bridge whose bindings cannot be read
-    /// refuses the scan; a registered bridge discovery cannot inspect
-    /// (a `bridges/` entry or an index entry naming this registry) is
-    /// reported unchecked, never as empty.
+    /// refuses the scan; damaged, crowded or conflicting discovery
+    /// evidence and a bridge it cannot inspect are reported unchecked,
+    /// never as empty (#3049).
     fn scan_chat_bindings(
         &self,
         name: &str,

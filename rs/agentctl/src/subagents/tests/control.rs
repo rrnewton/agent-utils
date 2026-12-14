@@ -2097,3 +2097,134 @@ fn raw_slash_authorizes_after_the_delivery_lock_wait_not_before_it() {
         );
     }
 }
+
+#[test]
+fn a_checked_caller_proves_the_registry_or_names_why_not() {
+    // #3049 chat-lookup-state-failures, directly: absence alone is
+    // nobody. A registry that cannot be inspected, a public or corrupt
+    // one, an ambiguous pin and a session two records answer to are
+    // named errors, never an empty pool another bridge can win.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let at = |path: &Path| ManagedAgents::new(&fixture.client, path).unwrap();
+    assert_eq!(
+        at(&fixture.root.join("absent")).caller_agent_checked(None),
+        Ok(None)
+    );
+    let sealed = fixture.root.join("sealed");
+    fs::create_dir_all(sealed.join("registry")).unwrap();
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+    let file = fixture.root.join("file");
+    fs::write(&file, b"x").unwrap();
+    let loop_path = fixture.root.join("loop");
+    std::os::unix::fs::symlink(&loop_path, &loop_path).unwrap();
+    let dangling = fixture.root.join("dangling");
+    std::os::unix::fs::symlink(fixture.root.join("gone"), &dangling).unwrap();
+    for (label, path) in [
+        ("sealed ancestor", sealed.join("registry")),
+        ("below a file", file.join("registry")),
+        ("link loop", loop_path.join("registry")),
+        ("dangling link", dangling),
+    ] {
+        let error = at(&path).caller_agent_checked(None).unwrap_err();
+        assert!(
+            error.contains(&path.display().to_string()),
+            "{label}: {error}"
+        );
+    }
+    fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
+
+    register(&fixture, "worker", 77);
+    let mut manager = fixture.manager();
+    manager.caller_ancestry = called_from(&[77]);
+    assert_eq!(
+        manager.caller_agent_checked(None).unwrap().as_deref(),
+        Some("worker")
+    );
+    fs::set_permissions(registry(&fixture), fs::Permissions::from_mode(0o755)).unwrap();
+    let error = manager.caller_agent_checked(None).unwrap_err();
+    assert!(error.contains("not private"), "{error}");
+    fs::set_permissions(registry(&fixture), fs::Permissions::from_mode(0o700)).unwrap();
+
+    register(&fixture, "broken", 88);
+    fs::write(agent_directory(&fixture, "broken").join("agent.json"), b"{").unwrap();
+    let error = manager.caller_agent_checked(None).unwrap_err();
+    assert!(error.contains("broken"), "{error}");
+    fs::remove_dir_all(agent_directory(&fixture, "broken")).unwrap();
+
+    register(&fixture, "rival", 77);
+    let error = manager.caller_agent_checked(None).unwrap_err();
+    assert!(error.contains("ambiguous"), "{error}");
+    fs::remove_dir_all(agent_directory(&fixture, "rival")).unwrap();
+
+    // A relay proof names its sender only where that exact generation
+    // stands: another registry, or a same-named replacement, is
+    // nobody rather than the name or this process's ancestry.
+    let proof = crate::relay::RelayProof {
+        holder_pid: 999,
+        holder_start_ticks: 999,
+        sender: "worker".to_owned(),
+        sender_token: "worker-generation".to_owned(),
+        sender_identity: (77, 77),
+        slot: None,
+    };
+    assert_eq!(
+        manager
+            .caller_agent_checked_with_proof(None, Some(proof.clone()))
+            .unwrap()
+            .as_deref(),
+        Some("worker")
+    );
+    assert_eq!(
+        at(&fixture.root.join("absent")).caller_agent_checked_with_proof(None, Some(proof.clone())),
+        Ok(None)
+    );
+    let replacement = crate::relay::RelayProof {
+        sender_token: "another-generation".to_owned(),
+        ..proof
+    };
+    assert_eq!(
+        manager.caller_agent_checked_with_proof(None, Some(replacement)),
+        Ok(None)
+    );
+
+    let session = "11111111-2222-3333-4444-555555555555";
+    let cloud = |name: &str, pid: u64| {
+        register(&fixture, name, pid);
+        let mut record = manager.load(name).unwrap();
+        record.adapter = "agentcloud".to_owned();
+        record.harness = "agentcloud".to_owned();
+        record.foreign_shell_identity = None;
+        record.harness_identity = None;
+        record.anchor_rule = None;
+        record.launch_spec = None;
+        record.session_agent = Some("agentcloud".to_owned());
+        record.session_value = Some(session.to_owned());
+        record.native_session = Some(NativeSession::new("agentcloud", session, "observed"));
+        record.agentcloud = Some(cloud::CloudRecord {
+            unknown: Default::default(),
+            launch: cloud::CloudLaunch::default(),
+            agentterm: "/agentterm".to_owned(),
+            endpoint: Some("wss://example.invalid/ws".to_owned()),
+            create_exit: Some(0),
+            verified: Some(true),
+            create_note: None,
+            terminal_identity: None,
+            halted: false,
+            attached_self: false,
+        });
+        manager.save(&record).unwrap();
+    };
+    cloud("cloud-one", 91);
+    assert_eq!(
+        manager
+            .caller_agent_checked(Some(session))
+            .unwrap()
+            .as_deref(),
+        Some("cloud-one")
+    );
+    cloud("cloud-two", 92);
+    let error = manager.caller_agent_checked(Some(session)).unwrap_err();
+    assert!(error.contains("more than one"), "{error}");
+}

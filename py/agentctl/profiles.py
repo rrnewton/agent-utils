@@ -14,7 +14,7 @@ import stat
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -55,22 +55,28 @@ DIRECT_REPORT_WARNING_AT = 6
 MAX_DIRECT_REPORT_CAP = 1000000
 #: Largest ``settings.json`` read for the cap, as in the Rust edition.
 _MAX_SETTINGS_BYTES = 64 * 1024
-#: Nested JSON containers accepted in ``settings.json``: the Rust
-#: edition's ``serde_json``, without ``unbounded_depth``, refuses the
-#: 128th, so this edition refuses it too rather than honouring a cap
-#: the other edition falls back from.
-_MAX_SETTINGS_NESTING = 127
+#: Nested JSON containers serde accepts: the Rust edition's
+#: ``serde_json``, without ``unbounded_depth``, refuses the 128th, so
+#: this edition refuses it too rather than reading a document the
+#: other edition calls damaged.
+_MAX_SERDE_NESTING = 127
 
 
-def _settings_json(text: str) -> object:
-    """``settings.json`` parsed as the Rust edition parses it (#3015).
+def _serde_json(
+    text: str,
+    object_pairs_hook: Callable[[list[tuple[str, object]]], object] | None = None,
+) -> object:
+    """JSON parsed as the Rust edition's ``serde_json`` parses it.
 
     Plain ``json.loads`` accepts files ``serde_json`` refuses, so the
-    editions could read different caps from one registry: nesting past
-    127 containers, a lone surrogate escape in any key or string, and a
-    number outside the finite ``f64`` range are unusable here too. An
-    integer past ``u64``/``i64``, and ``-0``, read as the float
-    ``serde_json`` makes them, so neither is an integer cap.
+    editions could read different documents from one file (#3015,
+    #3049): a non-standard constant, nesting past 127 containers, a
+    lone surrogate escape in any key or string, and a number outside
+    the finite ``f64`` range are unusable here too. An integer past
+    ``u64``/``i64``, and ``-0``, read as the float ``serde_json``
+    makes them, so neither is an integer. Duplicate keys are the
+    caller's hook: settings keep serde's last value, an index entry
+    refuses them at every depth.
     """
     def refuse_constant(value: str) -> object:
         raise ValueError(value)
@@ -102,7 +108,7 @@ def _settings_json(text: str) -> object:
         index += 1
         if character in "{[":
             depth += 1
-            if depth > _MAX_SETTINGS_NESTING:
+            if depth > _MAX_SERDE_NESTING:
                 raise ValueError("nesting is too deep")
         elif character in "}]":
             depth = max(0, depth - 1)
@@ -138,8 +144,14 @@ def _settings_json(text: str) -> object:
                     raise ValueError("lone surrogate in hex escape")
     document: object = json.loads(
         text, parse_constant=refuse_constant,
-        parse_float=parse_float, parse_int=parse_int)
+        parse_float=parse_float, parse_int=parse_int,
+        object_pairs_hook=object_pairs_hook)
     return document
+
+
+def _settings_json(text: str) -> object:
+    """``settings.json`` as the Rust edition parses it (#3015)."""
+    return _serde_json(text)
 
 
 def direct_report_cap(registry: Path) -> tuple[int, str | None]:

@@ -84,6 +84,7 @@ from agentctl.profiles import (
     launch_env_for_registry,
     workspace_for_registry,
     wrkslots_for_registry,
+    _serde_json,
 )
 from agentctl.prompt_time import _civil_from_days
 from agentctl.submission import (
@@ -7716,15 +7717,18 @@ class ManagedAgents:
 
     @staticmethod
     def _bridge_index_directory() -> Path | None:
-        """The chat-bridge index directory, as the Rust lookup resolves it."""
+        """The chat-bridge index directory, as the Rust lookup resolves
+        it: a derived index needs an absolute base, so an empty or
+        relative HOME is no home (#3049)."""
         value = os.environ.get("AGENTCTL_CHAT_BRIDGE_INDEX")
         if value is not None:
             return None if value in ("off", "") else Path(value)
         xdg = os.environ.get("XDG_STATE_HOME")
+        home = os.environ.get("HOME")
         if xdg and Path(xdg).is_absolute():
             state = Path(xdg)
-        elif os.environ.get("HOME"):
-            state = Path(os.environ["HOME"]) / ".local" / "state"
+        elif home and Path(home).is_absolute():
+            state = Path(home) / ".local" / "state"
         else:
             return None
         return state / "agentctl" / "chat-bridges"
@@ -8040,85 +8044,204 @@ class ManagedAgents:
             return None
         return self._bridge_config_agent(document)
 
+    @staticmethod
+    def _bridge_path_key(path: Path) -> tuple[str, int, int, str]:
+        """Physical identity, as the Rust lookup's: a present path is
+        its (device, inode), so bind-mount and link spellings are one
+        thing; an absent path is its longest present ancestor and the
+        rest below it, after links resolve lexically (#3049)."""
+        try:
+            found = os.stat(path)
+            return ("present", found.st_dev, found.st_ino, "")
+        except (OSError, ValueError):
+            pass
+        try:
+            resolved = Path(os.path.realpath(path))
+        except (OSError, ValueError):
+            resolved = path
+        try:
+            found = os.stat(resolved)
+            return ("present", found.st_dev, found.st_ino, "")
+        except (OSError, ValueError):
+            pass
+        for ancestor in resolved.parents:
+            try:
+                found = os.stat(ancestor)
+            except (OSError, ValueError):
+                continue
+            return ("absent", found.st_dev, found.st_ino,
+                    str(resolved.relative_to(ancestor)))
+        return ("absent", -1, -1, str(resolved))
+
+    @staticmethod
+    def _bridge_listed_names(
+            directory: Path, private: bool,
+            attribution: tuple[Path, ...] | None,
+            unchecked: list[tuple[Path, tuple[Path, ...] | None]],
+    ) -> list[str] | None:
+        """Sorted names in one evidence directory. Absence is empty; a
+        link, file, damaged or unreadable directory is one unchecked
+        path, and private also requires this user's own directory."""
+        try:
+            found = os.lstat(directory)
+        except FileNotFoundError:
+            return []
+        except (OSError, ValueError):
+            unchecked.append((directory, attribution))
+            return None
+        if not stat.S_ISDIR(found.st_mode) or (private and (
+                found.st_uid != os.geteuid() or found.st_mode & 0o077)):
+            unchecked.append((directory, attribution))
+            return None
+        names: list[str] = []
+        try:
+            with os.scandir(directory) as listing:
+                while True:
+                    try:
+                        entry = next(listing)
+                    except StopIteration:
+                        break
+                    except OSError:
+                        unchecked.append((directory, attribution))
+                        break
+                    names.append(entry.name)
+        except (OSError, ValueError):
+            unchecked.append((directory, attribution))
+            return None
+        return sorted(names, key=os.fsencode)
+
+    @staticmethod
+    def _bridge_index_entry(path: Path) -> tuple[Path, Path] | None:
+        """One proved index entry, as (state, registry): this user's
+        private regular file whole at most the bound, strict JSON as
+        the Rust edition's serde reads it with no duplicate key at any
+        depth, this schema, absolute paths with no NUL, and a u64
+        time."""
+        try:
+            descriptor = os.open(
+                path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            try:
+                before = os.fstat(descriptor)
+                if not stat.S_ISREG(before.st_mode) \
+                        or before.st_uid != os.geteuid() \
+                        or before.st_mode & 0o077 \
+                        or before.st_size > 16 * 1024:
+                    return None
+                chunks: list[bytes] = []
+                while chunk := os.read(descriptor, 16 * 1024 + 1):
+                    chunks.append(chunk)
+                    if sum(len(part) for part in chunks) > 16 * 1024:
+                        return None
+                after = os.fstat(descriptor)
+            finally:
+                os.close(descriptor)
+            raw = b"".join(chunks)
+            if len(raw) != before.st_size or after.st_size != before.st_size \
+                    or (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+                return None
+
+            def strict(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                if len({key for key, _ in pairs}) != len(pairs):
+                    raise ValueError("duplicate key")
+                return dict(pairs)
+
+            entry = _serde_json(raw.decode("utf-8"), object_pairs_hook=strict)
+        except Exception:
+            return None
+        if not isinstance(entry, dict) \
+                or entry.get("schema") != "agentctl-chat-bridge-index/v1":
+            return None
+        state, registry = entry.get("state"), entry.get("registry")
+        updated = entry.get("updated_at_millis")
+        if not isinstance(state, str) or not isinstance(registry, str) \
+                or not isinstance(updated, int) or isinstance(updated, bool) \
+                or not 0 <= updated <= 2**64 - 1 \
+                or any(not Path(value).is_absolute() or "\0" in value
+                       for value in (state, registry)):
+            return None
+        return (Path(state), Path(registry))
+
     def _bridge_candidates(self) -> list[tuple[Path, str]]:
         return self._bridge_discovery()[0]
 
     def _bridge_discovery(self) -> tuple[list[tuple[Path, str]], list[Path]]:
         """Discovered bridges serving this registry, as (state
-        directory, target agent), with the registered bridges of this
-        registry discovery could not inspect: the registry's bridges/
-        entries, then the per-user index's, each state once, found or
-        skipped — and, as the Rust ordering facts filter, only bridges
-        whose recorded registry is this one (canonical equality), so a
-        bridge serving another registry cannot mark or pin a
-        same-named local agent. A skipped bridge is unchecked, never
-        silently dropped (#2818)."""
-        found: list[tuple[Path, str, str]] = []
-        skipped: list[tuple[Path, str]] = []
-        seen: list[Path] = []
-
-        def add(state: Path, registry: str) -> None:
-            try:
-                canonical = Path(os.path.realpath(state))
-            except (OSError, ValueError):
-                # A state path that cannot be canonicalised (a NUL
-                # byte in an index entry) is skipped, as the Rust
-                # lookup skips a state it cannot canonicalise.
-                if state not in seen:
-                    seen.append(state)
-                    skipped.append((state, registry))
-                return
-            if canonical in seen:
-                return
-            seen.append(canonical)
-            target = self._bridge_agent(canonical)
-            if target is not None:
-                found.append((canonical, target, registry))
-            else:
-                skipped.append((state, registry))
-
+        directory, target agent), with the evidence discovery could
+        not check for it, exactly as the Rust lookup (#2818, #3049):
+        absence is empty, but a sealed, linked, file or crowded
+        bridges/ or index, a corrupt, public, linked, pipe or
+        oversize entry, a gone or unreadable state and one physical
+        state claimed for two registries are unchecked, never empty
+        and never raised. Names sort before either 256 cap, every
+        bridges/ entry is evidence, index temporary names are noise,
+        and an unattributable entry is every registry's. Only bridges
+        whose registry is this one by physical identity count, so a
+        foreign bridge cannot mark or pin a same-named agent."""
+        claims: list[tuple[Path, Path]] = []
+        evidence: list[tuple[Path, tuple[Path, ...] | None]] = []
         bridges = self.registry / "bridges"
-        if bridges.is_dir():
-            for entry in sorted(bridges.iterdir(), key=lambda path: path.name):
-                add(entry, str(self.registry))
+        names = self._bridge_listed_names(
+            bridges, False, (self.registry,), evidence)
+        if names is not None:
+            if len(names) > 256:
+                evidence.append((bridges, (self.registry,)))
+            claims.extend((bridges / name, self.registry) for name in names[:256])
         index = self._bridge_index_directory()
-        if index is not None and index.is_dir():
-            entries: list[Path] = []
-            for path in index.iterdir():
-                if len(entries) >= 256:
+        if index is not None:
+            listed = self._bridge_listed_names(index, True, None, evidence)
+            if listed is not None:
+                listed = [name for name in listed if name.endswith(".json")]
+                if len(listed) > 256:
+                    evidence.append((index, None))
+                for name in listed[:256]:
+                    claim = self._bridge_index_entry(index / name)
+                    if claim is None:
+                        evidence.append((index / name, None))
+                    else:
+                        claims.append(claim)
+        groups: list[tuple[tuple[str, int, int, str], list[tuple[Path, Path]]]] = []
+        for claim in claims:
+            key = self._bridge_path_key(claim[0])
+            for known, group in groups:
+                if known == key:
+                    group.append(claim)
                     break
-                if path.suffix == ".json":
-                    entries.append(path)
-            for path in sorted(entries, key=lambda candidate: str(candidate)):
-                try:
-                    descriptor = os.open(
-                        path,
-                        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_NONBLOCK", 0))
-                    try:
-                        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                            continue
-                        raw = os.read(descriptor, 16 * 1024)
-                    finally:
-                        os.close(descriptor)
-                    entry = json.loads(raw.decode("utf-8"))
-                except Exception:
-                    continue
-                if isinstance(entry, dict) \
-                        and entry.get("schema") == "agentctl-chat-bridge-index/v1" \
-                        and isinstance(entry.get("state"), str) \
-                        and isinstance(entry.get("registry"), str) \
-                        and isinstance(entry.get("updated_at_millis"), int) \
-                        and not isinstance(entry.get("updated_at_millis"), bool) \
-                        and entry["updated_at_millis"] >= 0:
-                    add(Path(entry["state"]), entry["registry"])
-        own = self._realpath_or_spelled(self.registry)
+            else:
+                groups.append((key, [claim]))
+        found: list[tuple[Path, str, Path]] = []
+        for _key, group in groups:
+            registries: list[Path] = []
+            for _state, registry in group:
+                if all(self._bridge_path_key(known) != self._bridge_path_key(registry)
+                       for known in registries):
+                    registries.append(registry)
+            if len(registries) > 1:
+                evidence.append((group[0][0], tuple(registries)))
+                continue
+            spelling = next(
+                (state for state, _registry in group if os.path.exists(state)),
+                group[0][0])
+            try:
+                canonical = Path(os.path.realpath(spelling))
+            except (OSError, ValueError):
+                canonical = spelling
+            target = self._bridge_agent(canonical)
+            if target is None:
+                evidence.append((group[0][0], tuple(registries)))
+            else:
+                found.append((canonical, target, group[0][1]))
+        own = self._bridge_path_key(self.registry)
+        unchecked: list[Path] = []
+        for path, attribution in evidence:
+            if (attribution is None or any(
+                    self._bridge_path_key(known) == own for known in attribution)) \
+                    and path not in unchecked:
+                unchecked.append(path)
         return (
-            [(Path(state), target) for state, target, registry in found
-             if self._realpath_or_spelled(registry) == own],
-            [state for state, registry in skipped
-             if self._realpath_or_spelled(registry) == own],
+            [(state, target) for state, target, registry in found
+             if self._bridge_path_key(registry) == own],
+            unchecked,
         )
 
     def _thread_pinned_names(

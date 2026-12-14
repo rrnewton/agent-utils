@@ -4556,9 +4556,16 @@ NEW inside the rename journal, token unchanged, and queues one
 coordinator. An interrupted rename is rerun with the same flag, and
 the binding step finishes exactly once. A bridge whose bindings cannot be read
 refuses the rename, naming the path. The result reports `chat_bindings` and
-lists any bridge the scan could not check in `chat_bindings_unchecked`, also as
-a warning on standard error, never as empty; bridges not registered for
-discovery and not named with `--bridge-state` were not checked. wrkslots slots
+lists any evidence the scan could not check in `chat_bindings_unchecked`, also
+as a warning on standard error, never as empty (#3049
+chat-lookup-state-failures): a sealed, linked, file or crowded `bridges/` or
+bridge index, a corrupt, public, linked, pipe or oversize index entry, a
+gone or unreadable state, or one physical state claimed for two registries,
+in both editions and without a sealed directory raising. Names sort before
+either 256-entry cap, every `bridges/` entry is evidence, index temporary
+names are noise, and bind-mount and link spellings of one bridge are one
+bridge. Bridges not registered for discovery and not named with
+`--bridge-state` were not checked. wrkslots slots
 and scheduled prompts that name OLD are not changed.
 
 `agentctl doctor` compares every record with Herdr and prints one JSON report:

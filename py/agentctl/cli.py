@@ -46,22 +46,28 @@ def resolve_registry(
 ) -> str:
     """Resolve the registry every command uses (#1169 slot-registry-discovery).
 
-    One precedence: an explicit ``--registry`` wins; then ``AGENTCTL_REGISTRY``
-    when set and nonempty; then, for the unset default ``.agentctl``, the nearest
-    ``.agentctl`` in the working directory's ancestors; with no registry in any
-    ancestor the default stands, exactly as before discovery existed. The walk
-    is lexical — it never consults mounts or the Git worktree a directory
+    One precedence: an explicit ``--registry`` other than the bare unset
+    spelling wins; then ``AGENTCTL_REGISTRY`` when set and nonempty; then,
+    for the unset default ``.agentctl``, the nearest ``.agentctl`` in the
+    working directory's ancestors; with no registry in any ancestor the
+    default stands, exactly as before discovery existed. The walk is
+    lexical — it never consults mounts or the Git worktree a directory
     belongs to — so it crosses a wrkslots slot's bind mount and worktree
     boundaries and reaches the harness registry above it. A Git-root lookup
     could not: a slot is its own worktree, so its toplevel is the slot itself.
+    A deleted working directory decides nothing: explicit and environment
+    registries answer, and the bare default stands (#3049).
 
     The walk stops before the user's home directory: ``~/.agentctl`` is the
-    plugin home (the ``AGENTCTL_HOME`` default), never a project registry, so a
-    command anywhere under home must not silently join it. Comparison is by
-    resolved path, so a trailing slash or a symlink in ``HOME`` still stops
-    the walk. With no home to stop at (``HOME`` unset or empty) only the
-    working directory itself is checked, rather than walking to the filesystem
-    root and picking up a stray ``/.agentctl``.
+    plugin home (the ``AGENTCTL_HOME`` default), never a project registry,
+    so a command anywhere under home, or a nearer link to the plugin home,
+    must not silently join it. Comparison is by physical identity, so a
+    trailing slash, a symlink or a bind-mount spelling of ``HOME`` still
+    stops the walk. With no home to stop at (``HOME`` unset or empty) only
+    the working directory itself is checked, rather than walking to the
+    filesystem root and picking up a stray ``/.agentctl``. A nearer
+    ``.agentctl`` that is a file or cannot be inspected does not stop this
+    infallible walk, and ``./.agentctl`` names this directory's own.
     """
     if registry != ".agentctl":
         return registry
@@ -69,20 +75,27 @@ def resolve_registry(
     override = environment.get("AGENTCTL_REGISTRY")
     if override:
         return override
-    start = Path.cwd() if cwd is None else cwd
+    if cwd is None:
+        try:
+            start = Path.cwd()
+        except OSError:
+            return registry
+    else:
+        start = cwd
     stop = home
     if stop is None:
         named = environment.get("HOME")
         stop = Path(named) if named else None
-    resolved_stop = stop.resolve() if stop is not None else None
+    stop_key = Sessions._bridge_path_key(stop) if stop is not None else None
+    plugin = Sessions._bridge_path_key(stop / ".agentctl") if stop is not None else None
     for depth, directory in enumerate((start, *start.parents)):
-        if resolved_stop is None:
+        if stop_key is None:
             if depth > 0:
                 break
-        elif directory.resolve() == resolved_stop:
+        elif Sessions._bridge_path_key(directory) == stop_key:
             break
         candidate = directory / ".agentctl"
-        if candidate.is_dir():
+        if candidate.is_dir() and Sessions._bridge_path_key(candidate) != plugin:
             return str(candidate)
     return registry
 

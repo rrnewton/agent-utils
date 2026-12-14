@@ -593,12 +593,17 @@ is followed.
 
 `agentctl chat migrate-state --bridge-state OLD [--name NAME] [--apply]`
 moves an existing state there: with the bridge's `chat run` stopped, one
-rename to `REGISTRY/bridges/NAME` (NAME defaults to the agent the bridge
-targets) and a link left at OLD, so a systemd unit, a `services` snapshot, an
-older prompt's command and `--bridge-state OLD` keep working unchanged. Without
-`--apply` it prints the plan; it refuses while the runner lock is held, when
-the target exists, or when the move would cross filesystems. Then start the
-bridge again. Upgrade every agentctl that reads the registry first (watchers,
+no-replace rename to `REGISTRY/bridges/NAME` (NAME defaults to the agent the
+bridge targets) and an absolute canonical link left at OLD, so a relative
+registry, a systemd unit, a `services` snapshot, an older prompt's command
+and `--bridge-state OLD` keep working unchanged. Without `--apply` it prints
+the plan, creates nothing, and proves the same private real `bridges/`,
+target, filesystem and stopped runner the move will; it refuses while the
+runner lock is held, when the target exists, or when the move would cross
+filesystems, with the copy steps. Already migrated means an inspected bridge
+under a valid name, by link or in place. An index failure after the move
+exits 1 and says where the state stands; the index turned off is named in
+the report. Then start the bridge again. Upgrade every agentctl that reads the registry first (watchers,
 the team `bin`, a shared build on `PATH`): a build from before #707 lists
 `REGISTRY/bridges` as an agent with no record (`record_error`), and a watcher
 on such a build reports it.
@@ -909,25 +914,46 @@ token.
 and `--registry` in the per-user bridge index,
 `$XDG_STATE_HOME/agentctl/chat-bridges/` (default `~/.local/state`; one JSON
 file per state directory, schema `agentctl-chat-bridge-index/v1`;
-`AGENTCTL_CHAT_BRIDGE_INDEX` names another directory, or `off`). Once it has,
-its prompts print the short commands, `agentctl chat reply ID --file FILE`,
+`AGENTCTL_CHAT_BRIDGE_INDEX` names another directory, or `off`), and reads
+its entry back through discovery. Once discovery can prove it, its prompts
+print the short commands, `agentctl chat reply ID --file FILE`,
 `agentctl chat thread ID`, `agentctl chat sent ID` and `agentctl chat help ID`,
 and those find the bridge the way `git` finds its repository: `--bridge-state
 DIR`, or `--bridge NAME` for `REGISTRY/bridges/NAME`, when given; else
 `$AGENTCTL_CHAT_BRIDGE`; else every bridge in `REGISTRY/bridges/` and the
-index. Of those it keeps the bridges whose `bridge.json` targets the calling
-agent (the registered agent whose pinned harness is the caller's nearest
-ancestor, as `agentctl send` finds its sender, else `$AGENTCTL_AGENT`), and of
-those the one that gave the reply ID: bridges that type into one pane already
-have disjoint `reply_alias_range`s. REGISTRY is `--registry`, or, when that is
-the default `.agentctl` and the working directory has none, the nearest
-`.agentctl` above it. None or several fitting is an error naming the bridges
-considered. The program is plain `agentctl` when the `agentctl` on the
-service's `PATH` is the service's own executable, or a program whose
-`--version` output is that build's (for a build that names its commit);
-otherwise it is the service's absolute executable path, so an older build on
-`PATH` never receives syntax it does not know. A service that cannot write the
-index logs why and prints the explicit forms, as releases before #707 did:
+index. Discovery proves its pool (#3049 chat-lookup-state-failures): absence
+is empty, but a sealed, linked, file or crowded `bridges/` or index, a
+corrupt, public, linked, pipe or oversize entry, an unreadable state, or one
+physical state claimed for two registries is named unchecked, in rename and
+`chat bindings` too. Names sort before either 256-entry cap, every `bridges/`
+entry is evidence, index temporary names are noise, and identity is physical,
+so bind-mount and link spellings are one bridge. A lookup refuses on
+unchecked evidence that could target the caller rather than prove uniqueness
+from a partial pool, a proved-gone state alone excepted, and names
+`--bridge-state DIR` as the remedy; ordering and `!who` display facts still
+read the proved bridges. Of the proved bridges it keeps those whose
+`bridge.json` targets the calling agent (the registered agent whose pinned
+harness is the caller's nearest ancestor, over every record of each registry
+asked, else `$AGENTCTL_AGENT` in the working registry when ancestry names
+nobody there), and asks the reply ID first: a stopped bridge that gave it
+outranks a running one, liveness, an exclusive runner lease, only narrows
+several that fit, and a corrupt alias or request record is its own error,
+never no such ID. Bridges that type into one pane already have disjoint
+`reply_alias_range`s. A named or environment state is attributed to a
+registry by its placement or the proved index, or not at all. REGISTRY is
+`--registry`, or, when that is the bare default `.agentctl` and the working
+directory has none, the nearest `.agentctl` above it; `./.agentctl` names
+this directory's own, a nearer file does not stop the walk, a link to the
+home plugin home never joins it, and a deleted working directory keeps the
+explicit or environment registry. None or several fitting is an error naming
+the bridges considered. The program is plain `agentctl` only when no
+relative or empty `PATH` entry precedes an absolute program this user can
+execute that is the service's own file, or a wrapper whose bounded
+`--version` probe, in its own process group inside one deadline, is this
+build's (for a build that names its commit); otherwise it is the service's
+absolute executable path, so an older build on `PATH` never receives syntax
+it does not know. A service that cannot write or prove the index logs why
+and prints the explicit forms, as releases before #707 did:
 
 ```sh
 /opt/agentctl/bin/agentctl chat thread \

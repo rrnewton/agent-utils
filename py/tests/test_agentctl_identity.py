@@ -943,7 +943,7 @@ def test_rename_chat_bindings_explicit_scope_and_index_unchecked(
     third.mkdir()
     manager, _fake, _pane = _started(third, monkeypatch, "old")
     index = third / "index"
-    index.mkdir()
+    index.mkdir(mode=0o700)
     monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
     for label, registry in (("own", manager.registry), ("other", third / "other-registry")):
         broken = third / f"{label}-indexed"
@@ -952,6 +952,7 @@ def test_rename_chat_bindings_explicit_scope_and_index_unchecked(
             "schema": "agentctl-chat-bridge-index/v1", "state": str(broken),
             "registry": str(registry), "updated_at_millis": 1,
         }), encoding="utf-8")
+        (index / f"{label}.json").chmod(0o600)
     result = manager.rename("old", "new")
     assert result["chat_bindings_unchecked"] == [str(third / "own-indexed")]
 

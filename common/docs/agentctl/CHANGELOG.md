@@ -5,6 +5,33 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.7] - 2026-12-14
+
+### Fixed
+
+- Bridge discovery proves its pool, a reply ID outranks liveness, and
+  `migrate-state` leaves a working link (#3049
+  chat-lookup-state-failures). In both editions absence alone is empty: a
+  sealed, linked, file or crowded `bridges/` or bridge index, a corrupt,
+  public, linked, pipe, relative, trailing or oversize entry, a gone or
+  unreadable state, and one physical state claimed for two registries are
+  named unchecked in rename and `chat bindings`, never empty and never
+  raised; names sort before either 256-entry cap, every `bridges/` entry is
+  evidence, index temporary names are noise, identity is physical across
+  bind mounts and links, and registration reads its entry back before
+  prompts print short commands. A lookup refuses on unchecked evidence that
+  could target the caller, a proved-gone state alone excepted, asks every
+  caller record and `AGENTCTL_AGENT` in the working registry, and asks the
+  reply ID before an exclusive runner lease, so a stopped bridge's request
+  answers beside a running one and corrupt aliases are their own error. The
+  `PATH` probe drains bounded output in its own process group inside one
+  deadline and refuses relative entries before the proved program, and
+  `migrate-state` proves its dry run, creates nothing, renames without
+  replacing, leaves an absolute canonical link for a relative registry, and
+  reports a partial move or index failure where the state stands. A deleted
+  working directory keeps explicit and environment registries, and a link
+  to the home plugin home never joins it.
+
 ## [0.4.6] - 2026-12-13
 
 ### Fixed

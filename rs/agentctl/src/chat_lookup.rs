@@ -14,14 +14,21 @@
 //!    nearest ancestor, else `AGENTCTL_AGENT`), and with a reply ID only those that gave it.
 //!
 //! Exactly one bridge must remain. The index only says where to look: each state's own
-//! `bridge.json` and its registry decide, and an entry whose state is gone is skipped.
+//! `bridge.json` and its registry decide. Discovery proves its pool (#3049
+//! chat-lookup-state-failures): absence is empty, but damaged, unreadable, conflicting or
+//! crowded-out evidence is named unchecked, never as empty, and a lookup refuses rather than
+//! prove uniqueness from a partial pool. A reply ID outranks liveness, which only narrows
+//! several bridges that fit.
 
+use std::collections::VecDeque;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, Read as _};
-use std::os::unix::fs::{
-    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _,
-};
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -40,10 +47,105 @@ pub const BRIDGE_VARIABLE: &str = "AGENTCTL_CHAT_BRIDGE";
 pub const INDEX_VARIABLE: &str = "AGENTCTL_CHAT_BRIDGE_INDEX";
 /// The schema of an index entry.
 pub const INDEX_SCHEMA: &str = "agentctl-chat-bridge-index/v1";
-/// Index entries read at most, so a flooded directory cannot stall a command.
+/// Index `.json` entries read at most, so a flooded directory cannot stall a command. Names
+/// are enumerated and sorted first, so a flood past this is a deterministic proved part and a
+/// named truncation, never an exact pool; other names (a writer's temporary files) are noise.
 const MAX_INDEX_ENTRIES: usize = 256;
+/// `bridges/` entries inspected at most, sorted first like the index. Every entry is evidence,
+/// a `README` included: no name policy may hide a state a direct `--bridge-state` can name.
+const MAX_BRIDGE_ENTRIES: usize = 256;
 /// Largest index entry read, in bytes.
 const MAX_INDEX_ENTRY_BYTES: u64 = 16 * 1_024;
+
+/// This user's effective uid, which every private index, lock and link here must belong to.
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// What one path is, for equality: a present path is its (device, inode), so bind-mount, link
+/// and hard-link spellings of one directory or file are one thing; an absent path is its
+/// longest present ancestor's identity and the rest below it, after links are resolved
+/// lexically, so two dangling links to one gone state are one thing too (#3049).
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PathKey {
+    Present(u64, u64),
+    Absent(Option<(u64, u64)>, PathBuf),
+}
+
+fn path_key(path: &Path) -> PathKey {
+    if let Ok(metadata) = fs::metadata(path) {
+        return PathKey::Present(metadata.dev(), metadata.ino());
+    }
+    let resolved = resolved_lexical(path);
+    if let Ok(metadata) = fs::metadata(&resolved) {
+        return PathKey::Present(metadata.dev(), metadata.ino());
+    }
+    for ancestor in resolved.ancestors().skip(1) {
+        if let Ok(metadata) = fs::metadata(ancestor) {
+            let rest = resolved
+                .strip_prefix(ancestor)
+                .unwrap_or(&resolved)
+                .to_path_buf();
+            return PathKey::Absent(Some((metadata.dev(), metadata.ino())), rest);
+        }
+    }
+    PathKey::Absent(None, resolved)
+}
+
+/// `path` absolute, with the links that stand resolved component by component and `.` and `..`
+/// folded, whether or not the end exists. Only identity reads this; nothing is opened by it.
+fn resolved_lexical(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    let push = |pending: &mut VecDeque<OsString>, path: &Path, front: bool| {
+        let mut words: Vec<OsString> = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir => words.push(OsString::from("/")),
+                Component::ParentDir => words.push(OsString::from("..")),
+                Component::Normal(word) => words.push(word.to_owned()),
+                Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+        if front {
+            for word in words.into_iter().rev() {
+                pending.push_front(word);
+            }
+        } else {
+            pending.extend(words);
+        }
+    };
+    push(&mut pending, &absolute, false);
+    let mut resolved = PathBuf::new();
+    let mut expansions = 0;
+    while let Some(word) = pending.pop_front() {
+        if word == "/" {
+            resolved = PathBuf::from("/");
+        } else if word == ".." {
+            resolved.pop();
+        } else {
+            let candidate = resolved.join(&word);
+            let link = (expansions < 40)
+                .then(|| fs::symlink_metadata(&candidate).ok())
+                .flatten()
+                .filter(|metadata| metadata.file_type().is_symlink())
+                .and_then(|_| fs::read_link(&candidate).ok());
+            match link {
+                Some(target) => {
+                    expansions += 1;
+                    push(&mut pending, &target, true);
+                }
+                None => resolved = candidate,
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        resolved
+    }
+}
 
 /// One index entry: where a bridge's state is, and the registry its service runs with.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -63,18 +165,34 @@ pub struct IndexEntry {
 /// known.
 #[must_use]
 pub fn index_directory() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os(INDEX_VARIABLE) {
+    index_directory_from(
+        std::env::var_os(INDEX_VARIABLE),
+        std::env::var_os("XDG_STATE_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// [`index_directory`] from the three variables, so tests need not move the process
+/// environment. A derived index needs an absolute base: the XDG specification says a
+/// relative `XDG_STATE_HOME` is to be ignored, and an empty or relative `HOME` is no
+/// home; a relative index is a different index per working directory (#3049).
+fn index_directory_from(
+    index: Option<OsString>,
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<PathBuf> {
+    if let Some(value) = index {
         if value == "off" || value.is_empty() {
             return None;
         }
         return Some(PathBuf::from(value));
     }
-    // The XDG specification says a relative path in the variable is to be ignored.
-    let state = std::env::var_os("XDG_STATE_HOME")
+    let state = xdg
         .filter(|value| Path::new(value).is_absolute())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
+            home.filter(|value| Path::new(value).is_absolute())
+                .map(|home| PathBuf::from(home).join(".local/state"))
         })?;
     Some(state.join("agentctl").join("chat-bridges"))
 }
@@ -89,12 +207,138 @@ fn entry_name(state: &Path) -> String {
     format!("{hex}.json")
 }
 
+/// Whose unchecked evidence one item is: every registry's, when no proved entry can
+/// attribute it (a corrupt index entry, a truncation), or the registries its proved
+/// claims name.
+#[derive(Clone, Debug)]
+enum Attribution {
+    Any,
+    Registries(Vec<PathBuf>),
+}
+
+impl Attribution {
+    fn covers(&self, registry: &Path) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Registries(paths) => paths.iter().any(|path| same_registry(path, registry)),
+        }
+    }
+}
+
+/// One piece of discovery evidence that could not be checked, with why. `gone` is a state
+/// proved absent: a rename still names it, but it cannot serve a lookup, so it alone does
+/// not make a pool partial.
+#[derive(Clone, Debug)]
+struct Unchecked {
+    path: PathBuf,
+    attribution: Attribution,
+    reason: String,
+    gone: bool,
+}
+
+impl Unchecked {
+    fn any(path: PathBuf, reason: String) -> Self {
+        Self {
+            path,
+            attribution: Attribution::Any,
+            reason,
+            gone: false,
+        }
+    }
+
+    fn describe(&self) -> String {
+        format!("{} ({})", self.path.display(), self.reason)
+    }
+}
+
+/// One proved claim that the state at `state` serves `registry`: a `bridges/` entry or a
+/// proved index entry.
+#[derive(Clone, Debug)]
+struct Claim {
+    state: PathBuf,
+    registry: PathBuf,
+    source: &'static str,
+}
+
+/// The names in one evidence directory, sorted, with what could not be listed named.
+/// Absence is empty; a link, a file, a dangling link or an unreadable listing is one
+/// unchecked directory, and an entry the listing itself cannot read is named too.
+/// `private` also requires this user's own directory with no group or other access, the
+/// shape the writer makes; `bridges/` keeps only the real-directory rule, because each
+/// state inside it proves its own privacy.
+fn listed_names(
+    directory: &Path,
+    private: bool,
+    attribution: &Attribution,
+    unchecked: &mut Vec<Unchecked>,
+) -> Option<Vec<OsString>> {
+    let metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(error) => {
+            unchecked.push(Unchecked {
+                path: directory.to_path_buf(),
+                attribution: attribution.clone(),
+                reason: format!("cannot inspect it: {error}"),
+                gone: false,
+            });
+            return None;
+        }
+    };
+    if !metadata.file_type().is_dir()
+        || (private && (metadata.uid() != euid() || metadata.mode() & 0o077 != 0))
+    {
+        unchecked.push(Unchecked {
+            path: directory.to_path_buf(),
+            attribution: attribution.clone(),
+            reason: if private {
+                "not a private real directory of this user; a link is never followed".to_owned()
+            } else {
+                "not a real directory; a link is never followed".to_owned()
+            },
+            gone: false,
+        });
+        return None;
+    }
+    let listing = match fs::read_dir(directory) {
+        Ok(listing) => listing,
+        Err(error) => {
+            unchecked.push(Unchecked {
+                path: directory.to_path_buf(),
+                attribution: attribution.clone(),
+                reason: format!("cannot list it: {error}"),
+                gone: false,
+            });
+            return None;
+        }
+    };
+    let mut names = Vec::new();
+    for entry in listing {
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
+            Err(error) => unchecked.push(Unchecked {
+                path: directory.to_path_buf(),
+                attribution: attribution.clone(),
+                reason: format!("cannot read an entry of it: {error}"),
+                gone: false,
+            }),
+        }
+    }
+    names.sort_by(|left, right| left.as_bytes().cmp(right.as_bytes()));
+    Some(names)
+}
+
 /// Record in the index that the bridge whose state is `state` runs with `registry`, and remove
-/// entries whose state directory is gone. Both paths are made absolute and canonical first.
+/// proved entries whose state is proved gone. Both paths are made absolute and canonical
+/// first, the state must inspect as a bridge, and the entry is read back through discovery:
+/// prompts may print the short commands only when a lookup will really use this entry, so a
+/// corrupt, conflicting, crowded-out or otherwise unchecked pool is an error here, with the
+/// entry left written for when the pool is repaired (#3049).
 ///
 /// # Errors
 ///
-/// The index is turned off, or its directory or entry cannot be written.
+/// The index is turned off, the state is not a bridge, its directory or entry cannot be
+/// written, or discovery cannot prove the entry.
 pub fn register(state: &Path, registry: &Path) -> io::Result<PathBuf> {
     let directory = index_directory().ok_or_else(|| {
         io::Error::other(format!("the bridge index is turned off ({INDEX_VARIABLE})"))
@@ -105,6 +349,18 @@ pub fn register(state: &Path, registry: &Path) -> io::Result<PathBuf> {
 /// [`register`] in the index directory `directory`.
 fn register_in(directory: &Path, state: &Path, registry: &Path) -> io::Result<PathBuf> {
     let state = fs::canonicalize(state)?;
+    BridgeState::inspect(&state).map_err(|error| {
+        io::Error::other(format!(
+            "{} is not a bridge state directory: {error}",
+            state.display()
+        ))
+    })?;
+    if fs::metadata(registry).is_ok_and(|metadata| !metadata.is_dir()) {
+        return Err(io::Error::other(format!(
+            "the registry {} is not a directory",
+            registry.display()
+        )));
+    }
     let registry = fs::canonicalize(registry).or_else(|_| std::path::absolute(registry))?;
     if let Some(parent) = directory.parent() {
         fs::create_dir_all(parent)?;
@@ -116,9 +372,7 @@ fn register_in(directory: &Path, state: &Path, registry: &Path) -> io::Result<Pa
     }
     // The index must be this user's own private directory, not a link to another.
     let metadata = fs::symlink_metadata(directory)?;
-    // SAFETY: geteuid has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
+    if !metadata.is_dir() || metadata.uid() != euid() || metadata.mode() & 0o077 != 0 {
         return Err(io::Error::other(format!(
             "the bridge index {} is not a private directory of this user (mode 0700)",
             directory.display()
@@ -128,29 +382,98 @@ fn register_in(directory: &Path, state: &Path, registry: &Path) -> io::Result<Pa
     let entry = IndexEntry {
         schema: INDEX_SCHEMA.to_owned(),
         state: state.clone(),
-        registry,
+        registry: registry.clone(),
         updated_at_millis: crate::chat_runtime::unix_millis(),
     };
     let path = directory.join(entry_name(&state));
-    let temporary = directory.join(format!(
-        ".{}.{}.tmp",
-        entry_name(&state),
-        std::process::id()
-    ));
-    {
-        let _ = fs::remove_file(&temporary);
-        let mut file = fs::OpenOptions::new()
+    // One temporary per attempt in this process, never a PID-only name threads of one
+    // process collide on, and never another writer's file removed to reuse its name.
+    static ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let attempt = ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temporary = directory.join(format!(
+            ".{}.{}.{attempt}.tmp",
+            entry_name(&state),
+            std::process::id()
+        ));
+        match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| -> io::Result<()> {
         serde_json::to_writer_pretty(&mut file, &entry).map_err(io::Error::other)?;
         io::Write::write_all(&mut file, b"\n")?;
-        file.sync_all()?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = written.and_then(|()| fs::rename(&temporary, &path)) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
     }
-    fs::rename(&temporary, &path)?;
+    sync_directory(directory)?;
+    // Read it back as a lookup will: this entry proved, this state one candidate serving
+    // this registry, and nothing unchecked that could make the pool partial. A proved-gone
+    // state a `bridges/` link names is the one unchecked item that cannot serve anyone.
+    // Bounded second looks while a concurrent registration can explain a torn read; what
+    // still stands after them is the answer.
+    let look = || {
+        let mut unchecked = Vec::new();
+        let entries = index_entries_in(directory, &mut unchecked);
+        let recorded = entries.iter().any(|(found, found_entry)| {
+            *found == path
+                && path_key(&found_entry.state) == path_key(&state)
+                && same_registry(&found_entry.registry, &registry)
+        });
+        let (found, pool_unchecked) = discovery_with_index(&registry, Some(directory));
+        let partial: Vec<String> = pool_unchecked
+            .iter()
+            .filter(|item| !item.gone)
+            .map(Unchecked::describe)
+            .collect();
+        let usable = found.iter().any(|candidate| {
+            path_key(&candidate.state) == path_key(&state)
+                && same_registry(&candidate.registry, &registry)
+        });
+        (recorded, usable, partial)
+    };
+    let (mut recorded, mut usable, mut partial) = look();
+    for _ in 0..5 {
+        if recorded && usable && partial.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        (recorded, usable, partial) = look();
+    }
+    if !recorded || !usable || !partial.is_empty() {
+        return Err(io::Error::other(format!(
+            "the bridge index entry {} was written, but discovery cannot prove it{}; \
+             short chat commands would refuse, so explicit commands stand until it is repaired",
+            path.display(),
+            if partial.is_empty() {
+                String::new()
+            } else {
+                format!(": unchecked {}", partial.join("; "))
+            }
+        )));
+    }
     Ok(path)
+}
+
+/// Make a directory's entries durable, without following a link at its path.
+fn sync_directory(directory: &Path) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(directory)?
+        .sync_all()
 }
 
 /// The registry the index records for the bridge whose state directory is `state`, if any
@@ -161,61 +484,130 @@ pub fn registry_for_state(state: &Path) -> Option<PathBuf> {
     registry_for_state_in(&directory, state)
 }
 
-/// [`registry_for_state`] in the index directory `directory`.
+/// [`registry_for_state`] in the index directory `directory`: the one registry every proved
+/// entry for this physical state names. A conflict, or index evidence no entry can be
+/// attributed from, is unknown, never first in filename order (#3049).
 fn registry_for_state_in(directory: &Path, state: &Path) -> Option<PathBuf> {
-    let state = fs::canonicalize(state).ok()?;
-    index_entries_in(directory)
-        .into_iter()
-        .find(|(_, entry)| entry.state == state)
-        .map(|(_, entry)| entry.registry)
+    let mut unchecked = Vec::new();
+    let entries = index_entries_in(directory, &mut unchecked);
+    if !unchecked.is_empty() {
+        return None;
+    }
+    let key = path_key(state);
+    let mut registry: Option<PathBuf> = None;
+    for (_, entry) in entries {
+        if path_key(&entry.state) != key {
+            continue;
+        }
+        match &registry {
+            None => registry = Some(entry.registry),
+            Some(known) if same_registry(known, &entry.registry) => {}
+            Some(_) => return None,
+        }
+    }
+    registry
 }
 
-/// Remove index entries whose state directory no longer holds a `bridge.json`.
+/// Remove proved index entries whose state is proved gone: no file at its path at all. A
+/// state whose `bridge.json` is momentarily absent or a pipe, a dangling link, and every
+/// unproved or crowded-out entry stand for a reader to name (#3049).
 fn prune(directory: &Path) {
-    for (path, entry) in index_entries_in(directory) {
-        if !entry.state.join("bridge.json").is_file() {
+    let mut unchecked = Vec::new();
+    for (path, entry) in index_entries_in(directory, &mut unchecked) {
+        if fs::symlink_metadata(&entry.state)
+            .err()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
             let _ = fs::remove_file(path);
         }
     }
 }
 
-fn index_entries_in(directory: &Path) -> Vec<(PathBuf, IndexEntry)> {
-    let Ok(listing) = fs::read_dir(directory) else {
+/// The proved entries of one index, with every other `.json` name, a damaged directory and
+/// a truncation past [`MAX_INDEX_ENTRIES`] in `unchecked`, attributed to every registry:
+/// no corrupt entry can be assigned to nobody. Neither the hash filename nor a fresh time
+/// is required, because neither is documented and a copy would break.
+fn index_entries_in(
+    directory: &Path,
+    unchecked: &mut Vec<Unchecked>,
+) -> Vec<(PathBuf, IndexEntry)> {
+    let Some(names) = listed_names(directory, true, &Attribution::Any, unchecked) else {
         return Vec::new();
     };
+    let names: Vec<OsString> = names
+        .into_iter()
+        .filter(|name| name.as_bytes().ends_with(b".json"))
+        .collect();
+    if names.len() > MAX_INDEX_ENTRIES {
+        unchecked.push(Unchecked::any(
+            directory.to_path_buf(),
+            format!(
+                "{} index entries, over the {MAX_INDEX_ENTRIES} read; the rest are not checked",
+                names.len()
+            ),
+        ));
+    }
     let mut entries = Vec::new();
-    for item in listing.flatten().take(MAX_INDEX_ENTRIES) {
-        let path = item.path();
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        // A FIFO or a link planted in the index is skipped, never waited on or followed.
-        let Ok(file) = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-        else {
-            continue;
-        };
-        if !file.metadata().is_ok_and(|metadata| metadata.is_file()) {
-            continue;
-        }
-        let mut text = String::new();
-        if file
-            .take(MAX_INDEX_ENTRY_BYTES)
-            .read_to_string(&mut text)
-            .is_err()
-        {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<IndexEntry>(&text) {
-            if entry.schema == INDEX_SCHEMA {
-                entries.push((path, entry));
-            }
+    for name in names.into_iter().take(MAX_INDEX_ENTRIES) {
+        let path = directory.join(&name);
+        match read_index_entry(&path) {
+            Ok(entry) => entries.push((path, entry)),
+            Err(reason) => unchecked.push(Unchecked::any(path, reason)),
         }
     }
-    entries.sort_by(|left, right| left.0.cmp(&right.0));
     entries
+}
+
+/// One index entry in the shape [`register`] writes: this user's private regular file, no
+/// link followed and no pipe waited on, the whole file at most the bound and unchanged in
+/// length while read, strict JSON with no duplicate key at any depth, this schema, absolute
+/// paths with no NUL, and a `u64` time. The Python edition reads the same contract, so an
+/// unknown field a newer build added stands in both and damaged JSON is unchecked in both.
+fn read_index_entry(path: &Path) -> Result<IndexEntry, String> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| format!("cannot open it: {error}"))?;
+    let before = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect it: {error}"))?;
+    if !before.is_file() || before.uid() != euid() || before.mode() & 0o077 != 0 {
+        return Err("not a private regular file of this user".to_owned());
+    }
+    if before.len() > MAX_INDEX_ENTRY_BYTES {
+        return Err(format!(
+            "{} bytes, over the {MAX_INDEX_ENTRY_BYTES}-byte entry bound",
+            before.len()
+        ));
+    }
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(MAX_INDEX_ENTRY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot read it: {error}"))?;
+    let after = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect it again: {error}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != before.len()
+        || after.len() != before.len()
+        || (after.dev(), after.ino()) != (before.dev(), before.ino())
+    {
+        return Err("it changed length while it was read".to_owned());
+    }
+    // The strict reader, never a plain derive: serde alone refuses a
+    // duplicate known field but ignores a duplicate unknown one.
+    let entry: IndexEntry = chat_subscription_plugin::decode_strict_json(&bytes)
+        .map_err(|error| format!("not one bridge index entry: {}", error.detail()))?;
+    if entry.schema != INDEX_SCHEMA {
+        return Err(format!("schema {:?}, not {INDEX_SCHEMA}", entry.schema));
+    }
+    for (label, value) in [("state", &entry.state), ("registry", &entry.registry)] {
+        if !value.is_absolute() || value.as_os_str().as_bytes().contains(&0) {
+            return Err(format!("its {label} is not an absolute path"));
+        }
+    }
+    Ok(entry)
 }
 
 /// The environment variable naming the registry when `--registry` is not given. It outranks
@@ -250,50 +642,68 @@ fn home_from(value: Option<std::ffi::OsString>) -> Option<PathBuf> {
 /// belongs to — so it crosses the bind mount and worktree boundaries of a wrkslots slot and
 /// reaches the harness registry above it (#1169 slot-registry-discovery). A Git-root lookup
 /// could not: a slot is its own worktree, so its toplevel is the slot itself. The walk stops
-/// before `home` (see [`home_from`]), comparing canonical paths so a trailing slash or a
-/// symlink in `HOME` still stops it; with no home to stop at it checks only `start` itself
-/// rather than walking to the filesystem root and picking up a stray `/.agentctl`.
+/// before `home` (see [`home_from`]), comparing physical identity so a trailing slash, a
+/// symlink or a bind-mount spelling of `HOME` still stops it, and a nearer `.agentctl` link
+/// to the home plugin home never joins it; with no home to stop at it checks only `start`
+/// itself rather than walking to the filesystem root and picking up a stray `/.agentctl`.
+/// The resolver is infallible and pervasive, so its damaged shapes are deliberate (#3049):
+/// a nearer `.agentctl` that is a file or cannot be inspected does not stop the walk, a
+/// sealed `.agentctl` directory is the registry and its commands name the refusal, and the
+/// bare spelling `.agentctl` is the unset default however it was given — `./.agentctl`
+/// names this directory's own.
 #[must_use]
 pub fn find_registry_from(start: &Path, given: &Path, home: Option<&Path>) -> PathBuf {
     if given != Path::new(".agentctl") {
         return given.to_path_buf();
     }
-    let stop = home.map(|home| fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf()));
+    let stop = home.map(path_key);
+    let plugin = home.map(|home| path_key(&home.join(".agentctl")));
     for (depth, directory) in start.ancestors().enumerate() {
         match &stop {
-            Some(home) => {
-                let here = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
-                if here == *home {
-                    break;
-                }
-            }
+            Some(home) if path_key(directory) == *home => break,
+            Some(_) => {}
             None if depth > 0 => break,
             None => {}
         }
         let candidate = directory.join(".agentctl");
-        if candidate.is_dir() {
+        if candidate.is_dir() && plugin.as_ref() != Some(&path_key(&candidate)) {
             return candidate;
         }
     }
     given.to_path_buf()
 }
 
-/// The registry every command uses, with one precedence: an explicit `--registry` wins; then
-/// `AGENTCTL_REGISTRY` when set and nonempty; then, for the unset default `.agentctl`, the
-/// nearest `.agentctl` in the working directory's ancestors ([`find_registry_from`]); with no
-/// registry in any ancestor the default stands, exactly as before discovery existed.
+/// The registry every command uses, with one precedence: an explicit `--registry` other than
+/// the bare unset spelling wins; then `AGENTCTL_REGISTRY` when set and nonempty; then, for
+/// the unset default `.agentctl`, the nearest `.agentctl` in the working directory's
+/// ancestors ([`find_registry_from`]); with no registry in any ancestor the default stands,
+/// exactly as before discovery existed. A deleted working directory decides nothing: the
+/// explicit and environment registries still answer, and the bare default stands (#3049).
 #[must_use]
 pub fn resolve_registry(given: &Path, environment: &dyn Fn(&str) -> Option<String>) -> PathBuf {
-    let Ok(start) = std::env::current_dir() else {
-        return given.to_path_buf();
-    };
     let home = home_from(environment("HOME").map(std::ffi::OsString::from));
-    resolve_registry_from(
-        &start,
+    resolve_registry_with_start(
+        std::env::current_dir().ok().as_deref(),
         given,
         environment(REGISTRY_VARIABLE).as_deref(),
         home.as_deref(),
     )
+}
+
+/// [`resolve_registry`] with no working directory standing for a deleted one.
+fn resolve_registry_with_start(
+    start: Option<&Path>,
+    given: &Path,
+    environment: Option<&str>,
+    home: Option<&Path>,
+) -> PathBuf {
+    match start {
+        Some(start) => resolve_registry_from(start, given, environment, home),
+        None if given != Path::new(".agentctl") => given.to_path_buf(),
+        None => environment
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| given.to_path_buf(), PathBuf::from),
+    }
 }
 
 /// [`resolve_registry`] from an explicit start directory and environment value.
@@ -329,8 +739,9 @@ pub struct Candidate {
     pub agent: String,
 }
 
-/// Every bridge registered for discovery: the registry's `bridges/` entries, then the index's,
-/// each state directory once (by canonical path), skipping any without a readable `bridge.json`.
+/// Every proved bridge registered for discovery: the registry's `bridges/` entries, then the
+/// index's, each physical state once. Display facts read these alone; a caller that must not
+/// act on a partial pool reads the unchecked evidence beside them.
 #[must_use]
 pub fn candidates(registry: &Path) -> Vec<Candidate> {
     candidates_with_index(registry, index_directory().as_deref())
@@ -342,77 +753,138 @@ fn candidates_with_index(registry: &Path, index: Option<&Path>) -> Vec<Candidate
     discovery_with_index(registry, index).0
 }
 
-/// One registered bridge discovery could not inspect, with the
-/// registry its registration names.
-struct SkippedBridge {
-    state: PathBuf,
-    registry: PathBuf,
-}
-
-/// Discovery with its skipped bridges kept: a `bridges/` entry or a
-/// valid index entry whose state cannot be canonicalised or inspected
-/// is skipped, never silently dropped, so a caller that must report
-/// what it did not check (a rename's binding scan, #2818
-/// agentctl-rename-binding-guard) can name it. Each state appears
-/// once, found or skipped, by canonical path when it has one.
-fn discovery_with_index(
-    registry: &Path,
-    index: Option<&Path>,
-) -> (Vec<Candidate>, Vec<SkippedBridge>) {
-    let mut found: Vec<Candidate> = Vec::new();
-    let mut skipped: Vec<SkippedBridge> = Vec::new();
-    let mut seen: Vec<PathBuf> = Vec::new();
-    let mut add = |state: PathBuf, registry: PathBuf, source: &'static str| {
-        let canonical = fs::canonicalize(&state).ok();
-        let key = canonical.clone().unwrap_or_else(|| state.clone());
-        if seen.contains(&key) {
-            return;
+/// Discovery with its unchecked evidence kept (#2818 agentctl-rename-binding-guard, #3049):
+/// absence is empty, but a `bridges/` or index directory that is sealed, a file, a link or
+/// past its cap, a corrupt, public, linked, pipe or oversize index entry, a state that is
+/// gone or cannot be inspected, and one physical state claimed for two registries are all
+/// named, never silently dropped or resolved by read order. Each physical state appears
+/// once, found or unchecked.
+fn discovery_with_index(registry: &Path, index: Option<&Path>) -> (Vec<Candidate>, Vec<Unchecked>) {
+    let mut claims: Vec<Claim> = Vec::new();
+    let mut unchecked: Vec<Unchecked> = Vec::new();
+    let bridges = registry.join(BRIDGES);
+    let own = Attribution::Registries(vec![registry.to_path_buf()]);
+    if let Some(names) = listed_names(&bridges, false, &own, &mut unchecked) {
+        if names.len() > MAX_BRIDGE_ENTRIES {
+            unchecked.push(Unchecked {
+                path: bridges.clone(),
+                attribution: own,
+                reason: format!(
+                    "{} bridges entries, over the {MAX_BRIDGE_ENTRIES} inspected; \
+                     the rest are not checked",
+                    names.len()
+                ),
+                gone: false,
+            });
         }
-        seen.push(key);
-        let Some(canonical) = canonical else {
-            skipped.push(SkippedBridge { state, registry });
-            return;
-        };
-        let Ok(bridge) = BridgeState::inspect(&canonical) else {
-            skipped.push(SkippedBridge { state, registry });
-            return;
-        };
-        let agent = bridge.config().agent_name.clone();
-        found.push(Candidate {
-            state: canonical,
-            registry,
-            source,
-            agent,
-        });
-    };
-    if let Ok(listing) = fs::read_dir(registry.join(BRIDGES)) {
-        let mut names = listing
-            .flatten()
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        names.sort();
-        for path in names {
-            add(path, registry.to_path_buf(), "registry");
+        for name in names.into_iter().take(MAX_BRIDGE_ENTRIES) {
+            claims.push(Claim {
+                state: bridges.join(name),
+                registry: registry.to_path_buf(),
+                source: "registry",
+            });
         }
     }
     if let Some(directory) = index {
-        for (_, entry) in index_entries_in(directory) {
-            add(entry.state, entry.registry, "index");
+        for (_, entry) in index_entries_in(directory, &mut unchecked) {
+            claims.push(Claim {
+                state: entry.state,
+                registry: entry.registry,
+                source: "index",
+            });
         }
     }
-    (found, skipped)
+    let mut found = Vec::new();
+    judge_claims(claims, &mut found, &mut unchecked);
+    (found, unchecked)
 }
 
-/// Whether two registry paths name the same registry: canonical
-/// equality, so a symlinked spelling still matches; a path that cannot
-/// be canonicalised compares as given.
+/// Group proved claims by physical state and judge each group: two registries is a named
+/// conflict, a state proved absent is gone, and a state that cannot be inspected is
+/// unchecked with the inspection's reason.
+fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut Vec<Unchecked>) {
+    let mut groups: Vec<(PathKey, Vec<Claim>)> = Vec::new();
+    for claim in claims {
+        let key = path_key(&claim.state);
+        match groups.iter_mut().find(|(known, _)| *known == key) {
+            Some((_, group)) => group.push(claim),
+            None => groups.push((key, vec![claim])),
+        }
+    }
+    for (_, group) in groups {
+        let first = group[0].clone();
+        let mut registries: Vec<PathBuf> = Vec::new();
+        for claim in &group {
+            if !registries
+                .iter()
+                .any(|known| same_registry(known, &claim.registry))
+            {
+                registries.push(claim.registry.clone());
+            }
+        }
+        // Gone only when every spelling proves absence; a sealed ancestor proves nothing.
+        let gone = group.iter().all(|claim| {
+            fs::metadata(&claim.state)
+                .err()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+        });
+        if registries.len() > 1 {
+            unchecked.push(Unchecked {
+                path: first.state,
+                reason: format!(
+                    "claimed for {} registries ({}); no read order may choose one",
+                    registries.len(),
+                    registries
+                        .iter()
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                attribution: Attribution::Registries(registries),
+                gone,
+            });
+            continue;
+        }
+        let attribution = Attribution::Registries(registries);
+        if gone {
+            unchecked.push(Unchecked {
+                path: first.state,
+                attribution,
+                reason: "the state is gone".to_owned(),
+                gone: true,
+            });
+            continue;
+        }
+        let canonical = group
+            .iter()
+            .find_map(|claim| fs::canonicalize(&claim.state).ok())
+            .unwrap_or_else(|| first.state.clone());
+        match BridgeState::inspect(&canonical) {
+            Ok(bridge) => found.push(Candidate {
+                state: canonical,
+                registry: first.registry,
+                source: first.source,
+                agent: bridge.config().agent_name.clone(),
+            }),
+            Err(error) => unchecked.push(Unchecked {
+                path: first.state,
+                attribution,
+                reason: format!("cannot inspect the bridge: {error}"),
+                gone: false,
+            }),
+        }
+    }
+}
+
+/// Whether two registry paths name the same registry: physical identity,
+/// so a symlinked or bind-mount spelling still matches, with the absent
+/// rule of [`PathKey`] for a registry that does not stand.
 fn same_registry(left: &Path, right: &Path) -> bool {
-    let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canonical(left) == canonical(right)
+    path_key(left) == path_key(right)
 }
 
 /// The discovered bridges that serve `registry`: [`candidates`] filtered
-/// to those whose recorded registry is this one (canonical equality).
+/// to those whose recorded registry is this one (physical identity).
 /// Ordering facts read only these, so a bridge serving another registry
 /// cannot mark a same-named local agent as lead or pin it with its
 /// thread bindings (#2950 agentctl-tab-ordering-policy).
@@ -421,17 +893,18 @@ pub fn candidates_for_registry(registry: &Path) -> Vec<Candidate> {
     serving_registry(candidates(registry), registry)
 }
 
-/// The bridges serving `registry`, with the registered bridges of
-/// this registry that discovery could not inspect (#2818
-/// agentctl-rename-binding-guard): a `bridges/` entry or an index
-/// entry naming this registry whose state is gone or unreadable is
-/// unchecked, while another registry's skipped bridge is not this
-/// registry's to report.
+/// The bridges serving `registry`, with the evidence discovery could not
+/// check for it (#2818 agentctl-rename-binding-guard, #3049): a damaged
+/// `bridges/` or index, an unattributable index entry, a truncation, a
+/// conflict naming this registry, or a state of this registry gone or
+/// unreadable is unchecked, while another registry's proved bridge is not
+/// this registry's to report. The public shape stays paths, each once;
+/// a lookup refusal names the reasons from the same evidence.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegistryDiscovery {
     /// Inspectable bridges serving the registry.
     pub candidates: Vec<Candidate>,
-    /// Registered state directories of this registry not inspected.
+    /// Evidence of this registry not checked: a state, entry or directory.
     pub unchecked: Vec<PathBuf>,
 }
 
@@ -442,14 +915,16 @@ pub fn discovery_for_registry(registry: &Path) -> RegistryDiscovery {
 }
 
 fn discovery_for_registry_with_index(registry: &Path, index: Option<&Path>) -> RegistryDiscovery {
-    let (found, skipped) = discovery_with_index(registry, index);
+    let (found, evidence) = discovery_with_index(registry, index);
+    let mut unchecked: Vec<PathBuf> = Vec::new();
+    for item in evidence {
+        if item.attribution.covers(registry) && !unchecked.contains(&item.path) {
+            unchecked.push(item.path);
+        }
+    }
     RegistryDiscovery {
         candidates: serving_registry(found, registry),
-        unchecked: skipped
-            .into_iter()
-            .filter(|bridge| same_registry(&bridge.registry, registry))
-            .map(|bridge| bridge.state)
-            .collect(),
+        unchecked,
     }
 }
 
@@ -486,24 +961,46 @@ pub struct Query<'a> {
 }
 
 /// Find the bridge for `query`: see the module documentation. `caller` names the registered
-/// agent whose pinned harness is the caller's nearest ancestor in a registry, or `None`;
-/// `agent_variable` is `AGENTCTL_AGENT`, which names the caller only in the working registry
-/// ([`find_registry`]), and only when `caller` names nobody there; `environment` is
-/// `AGENTCTL_CHAT_BRIDGE`.
+/// agent whose pinned harness is the caller's nearest ancestor in a registry, `None` for
+/// nobody there, or an error when that registry cannot be proved; `agent_variable` is
+/// `AGENTCTL_AGENT`, which names the caller only in the working registry ([`find_registry`]),
+/// and only when `caller` names nobody there, however well known the caller is elsewhere;
+/// `environment` is `AGENTCTL_CHAT_BRIDGE`.
 ///
 /// When the caller is known in any registry, only bridges that target it are considered; only
-/// when it is known nowhere are all of them. Of those, when any is live (a `chat run` holds its
-/// runner lock), only the live ones are, so a reply never goes to a stopped bridge whose state
-/// is kept while a running one serves the caller.
+/// when it is known nowhere are all of them. Unchecked evidence that could target the caller
+/// refuses the lookup rather than prove uniqueness from a partial pool, a proved-gone state
+/// alone excepted. A reply ID is asked first, so a stopped bridge's request still answers
+/// beside a running bridge; liveness, an exclusive runner lease, only narrows several
+/// bridges that fit, and a request or alias record that cannot be read refuses naming it
+/// (#3049 chat-lookup-state-failures).
 ///
 /// # Errors
 ///
-/// No bridge, or more than one, fits; or the reply ID names no request of the bridge named.
+/// Discovery or a caller registry is incomplete, no bridge or more than one fits, a fitting
+/// pool cannot be read, or the reply ID names no request of the bridge named.
 pub fn resolve(
     query: &Query<'_>,
     environment: Option<PathBuf>,
     agent_variable: Option<&str>,
-    caller: &dyn Fn(&Path) -> Option<String>,
+    caller: &dyn Fn(&Path) -> Result<Option<String>, String>,
+) -> Result<Resolved, String> {
+    resolve_with_index(
+        query,
+        environment,
+        agent_variable,
+        caller,
+        index_directory().as_deref(),
+    )
+}
+
+/// [`resolve`] with the index directory given, so tests need not move the environment.
+fn resolve_with_index(
+    query: &Query<'_>,
+    environment: Option<PathBuf>,
+    agent_variable: Option<&str>,
+    caller: &dyn Fn(&Path) -> Result<Option<String>, String>,
+    index: Option<&Path>,
 ) -> Result<Resolved, String> {
     let registry = find_registry(query.registry);
     if let Some(name) = query.name {
@@ -515,6 +1012,7 @@ pub fn resolve(
             ));
         }
     }
+    let by_name = query.state.is_none() && query.name.is_some();
     let named = query
         .state
         .map(Path::to_path_buf)
@@ -534,40 +1032,84 @@ pub fn resolve(
             None => None,
         };
         return Ok(Resolved {
+            registry: named_registry(&state, &registry, by_name, index),
             state,
             request,
-            registry: Some(registry),
         });
     }
-    let all = candidates(&registry);
+    let (all, evidence) = discovery_with_index(&registry, index);
+    // Who the caller is in the working registry, every candidate's, and every registry
+    // unchecked evidence is attributed to, by physical identity. A registry that cannot
+    // be proved refuses: nobody there is an answer, an unreadable registry is not.
+    let mut asked: Vec<PathBuf> = vec![registry.clone()];
+    asked.extend(all.iter().map(|candidate| candidate.registry.clone()));
+    for item in evidence.iter().filter(|item| !item.gone) {
+        if let Attribution::Registries(paths) = &item.attribution {
+            asked.extend(paths.iter().cloned());
+        }
+    }
+    let mut callers: Vec<(PathKey, Option<String>)> = Vec::new();
+    for path in asked {
+        let key = path_key(&path);
+        if callers.iter().any(|(known, _)| *known == key) {
+            continue;
+        }
+        let who = caller(&path).map_err(|error| {
+            format!(
+                "cannot tell who you are in registry {}: {error}; pass --bridge-state DIR \
+                 to name the bridge",
+                path.display()
+            )
+        })?;
+        callers.push((key, who));
+    }
+    if let Some(name) = agent_variable {
+        let working = path_key(&registry);
+        if let Some((_, who)) = callers.iter_mut().find(|(key, _)| *key == working) {
+            if who.is_none() {
+                *who = Some(name.to_owned());
+            }
+        }
+    }
+    let caller_named = |path: &Path| {
+        let key = path_key(path);
+        callers
+            .iter()
+            .find(|(known, _)| *known == key)
+            .and_then(|(_, who)| who.clone())
+    };
+    let caller_in = |candidate: &Candidate| caller_named(&candidate.registry);
+    let known = callers.iter().any(|(_, who)| who.is_some());
+    // Evidence that could target the caller: unattributable always; attributed when the
+    // caller is known nowhere, or named in one of its registries. A proved bridge of a
+    // registry the caller is nobody in could not have served them either.
+    let partial: Vec<String> = evidence
+        .iter()
+        .filter(|item| !item.gone)
+        .filter(|item| match &item.attribution {
+            Attribution::Any => true,
+            Attribution::Registries(paths) => {
+                !known || paths.iter().any(|path| caller_named(path).is_some())
+            }
+        })
+        .map(Unchecked::describe)
+        .collect();
+    if !partial.is_empty() {
+        return Err(format!(
+            "chat bridge discovery is incomplete, so no bridge can be proved the one \
+             serving you: unchecked {}; repair it or pass --bridge-state DIR (the \
+             --bridge-state of the bridge's `chat run`)",
+            partial.join("; ")
+        ));
+    }
     if all.is_empty() {
         return Err(format!(
             "no chat bridge is registered for discovery: none under {} and none in the index {}; \
              pass --bridge-state DIR (the --bridge-state of the bridge's `chat run`)",
             registry.join(BRIDGES).display(),
-            index_directory().map_or_else(|| "(off)".to_owned(), |path| path.display().to_string()),
+            index.map_or_else(|| "(off)".to_owned(), |path| path.display().to_string()),
         ));
     }
-    let working = fs::canonicalize(&registry).unwrap_or_else(|_| registry.clone());
-    let mut callers = std::collections::BTreeMap::new();
-    for candidate in &all {
-        let key =
-            fs::canonicalize(&candidate.registry).unwrap_or_else(|_| candidate.registry.clone());
-        callers
-            .entry(key)
-            .or_insert_with(|| caller(&candidate.registry));
-    }
-    if !callers.values().any(Option::is_some) {
-        if let Some(name) = agent_variable {
-            callers.insert(working.clone(), Some(name.to_owned()));
-        }
-    }
-    let caller_in = |candidate: &Candidate| {
-        let key =
-            fs::canonicalize(&candidate.registry).unwrap_or_else(|_| candidate.registry.clone());
-        callers.get(&key).cloned().flatten()
-    };
-    let known = callers.values().any(Option::is_some);
     let targeted = all
         .iter()
         .filter(|candidate| caller_in(candidate).as_deref() == Some(candidate.agent.as_str()))
@@ -589,9 +1131,8 @@ pub fn resolve(
     };
     if known && targeted.is_empty() {
         let names = callers
-            .values()
-            .flatten()
-            .cloned()
+            .iter()
+            .filter_map(|(_, who)| who.clone())
             .collect::<std::collections::BTreeSet<_>>();
         return Err(format!(
             "no chat bridge targets you ({}); bridges considered: {}; pass --bridge-state DIR to \
@@ -601,24 +1142,43 @@ pub fn resolve(
         ));
     }
     let pool = if known { targeted } else { all.clone() };
-    let live = pool
-        .iter()
-        .filter(|candidate| {
-            crate::lock_wait::holder_of(&candidate.state.join(".run.lock")).is_some()
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let pool = if live.is_empty() { pool } else { live };
+    // The reply ID first: a stopped bridge that gave it outranks every running one, and
+    // a record that cannot be read is that bridge's error, never no such ID.
     let mut fitting = Vec::new();
     for candidate in &pool {
         let request = match query.reply_id {
             Some(reply_id) => match request_in(&candidate.state, reply_id) {
                 Ok(Some(key)) => Some(key),
-                Ok(None) | Err(_) => continue,
+                Ok(None) => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "{error}; no other bridge can be proved the one that gave the \
+                         reply ID {reply_id:?}, so repair it or pass --bridge-state DIR"
+                    ));
+                }
             },
             None => None,
         };
         fitting.push((candidate.clone(), request));
+    }
+    if fitting.len() > 1 {
+        // Liveness only narrows several that fit, so a kept stopped state never takes a
+        // command a running bridge serves, and never hides one only it gave an ID for.
+        let mut live = Vec::new();
+        for (candidate, request) in &fitting {
+            let bridge = BridgeState::inspect(&candidate.state).map_err(|error| {
+                format!(
+                    "cannot read bridge state {}: {error}; pass --bridge-state DIR",
+                    candidate.state.display()
+                )
+            })?;
+            if bridge.runner_lease_held() {
+                live.push((candidate.clone(), request.clone()));
+            }
+        }
+        if !live.is_empty() {
+            fitting = live;
+        }
     }
     match fitting.len() {
         1 => {
@@ -655,6 +1215,31 @@ pub fn resolve(
     }
 }
 
+/// The registry a named or environment state serves, as far as proved evidence knows it:
+/// its placement under the working registry's `bridges/` (or `--bridge NAME`), the proved
+/// index, or unknown when neither stands or they conflict. The working registry alone is
+/// never a guess a `chat help` reply mode may be decided from (#3049).
+fn named_registry(
+    state: &Path,
+    registry: &Path,
+    by_name: bool,
+    index: Option<&Path>,
+) -> Option<PathBuf> {
+    let placed = by_name
+        || state
+            .parent()
+            .is_some_and(|parent| path_key(parent) == path_key(&registry.join(BRIDGES)));
+    let recorded = index.and_then(|directory| registry_for_state_in(directory, state));
+    match (placed, recorded) {
+        (true, Some(recorded)) if same_registry(&recorded, registry) => {
+            Some(registry.to_path_buf())
+        }
+        (true, Some(_)) => None,
+        (true, None) => Some(registry.to_path_buf()),
+        (false, recorded) => recorded,
+    }
+}
+
 fn request_in(state: &Path, reply_id: &str) -> Result<Option<String>, String> {
     let bridge = BridgeState::inspect(state)
         .map_err(|error| format!("cannot read bridge state {}: {error}", state.display()))?;
@@ -672,8 +1257,7 @@ pub fn agentctl_on_path_is_this_build() -> bool {
     let Some(found) = on_path("agentctl") else {
         return false;
     };
-    let this = std::env::current_exe().and_then(fs::canonicalize).ok();
-    if this.is_some() && fs::canonicalize(&found).ok() == this {
+    if std::env::current_exe().is_ok_and(|this| path_key(&found) == path_key(&this)) {
         return true;
     }
     if crate::build_info::SOURCE_COMMIT.is_none() {
@@ -692,60 +1276,155 @@ const PATH_CHECK_TTL: Duration = Duration::from_secs(60);
 #[must_use]
 pub fn agentctl_on_path_is_this_build_cached() -> bool {
     static LAST: std::sync::Mutex<Option<(Instant, bool)>> = std::sync::Mutex::new(None);
-    let mut last = LAST
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((at, answer)) = *last {
-        if at.elapsed() < PATH_CHECK_TTL {
-            return answer;
+    cached_path_answer(&LAST, PATH_CHECK_TTL, agentctl_on_path_is_this_build)
+}
+
+/// One cached `PATH` answer. No lock is held across the probe, so a slow
+/// wrapper stalls only its own caller; the time stored is when the probe
+/// started, never when it finished, so an older-started probe that ends
+/// last can neither overwrite a later probe's answer nor look fresher
+/// than the `PATH` it saw.
+fn cached_path_answer(
+    cache: &std::sync::Mutex<Option<(Instant, bool)>>,
+    ttl: Duration,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    let started = Instant::now();
+    {
+        let last = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, answer)) = *last {
+            if at.elapsed() < ttl {
+                return answer;
+            }
         }
     }
-    let answer = agentctl_on_path_is_this_build();
-    *last = Some((Instant::now(), answer));
+    let answer = probe();
+    let mut last = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((at, standing)) = *last {
+        if at >= started {
+            return standing;
+        }
+    }
+    *last = Some((started, answer));
     answer
 }
 
 fn on_path(program: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .filter(|directory| directory.is_absolute())
-        .map(|directory| directory.join(program))
-        .find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
-        })
+    on_path_in(program, &std::env::var_os("PATH")?)
 }
 
+/// The first absolute `PATH` program a shell would certainly run: a relative or empty
+/// entry before it is read in the agent's working directory, which the bridge cannot
+/// know, so it disqualifies plain spelling altogether. The candidate is a regular file
+/// this user can execute, not any execute bit (#3049).
+fn on_path_in(program: &str, path: &OsStr) -> Option<PathBuf> {
+    for directory in std::env::split_paths(path) {
+        if !directory.is_absolute() {
+            return None;
+        }
+        let candidate = directory.join(program);
+        if fs::metadata(&candidate).is_ok_and(|metadata| metadata.is_file())
+            && executable(&candidate)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn executable(path: &Path) -> bool {
+    let Ok(word) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: word is one NUL-terminated path for the length of the call.
+    unsafe { libc::access(word.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// One `--version` probe inside one deadline, in its own process group: stdout is drained
+/// while the child runs, bounded, so a wrapper that fills the pipe is answered rather than
+/// blocked, a descendant holding stdout after the child exits cannot hang the read, and
+/// the whole group is ended on every way out (#3049).
 fn version_output(program: &Path, timeout: Duration) -> Option<String> {
+    const BOUND: usize = 64 * 1_024;
     let mut child = Command::new(program)
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+    let group = i32::try_from(child.id()).unwrap_or(0);
+    let end_group = |child: &mut std::process::Child| {
+        if group > 0 {
+            // SAFETY: the probe's own process group, made at spawn above.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        let _ = child.wait();
+    };
+    let Some(mut stdout) = child.stdout.take() else {
+        end_group(&mut child);
+        return None;
+    };
+    // SAFETY: F_GETFL and F_SETFL on the pipe this process owns.
+    unsafe {
+        let flags = libc::fcntl(stdout.as_raw_fd(), libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(stdout.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
-    let mut output = String::new();
-    child
-        .stdout
-        .take()?
-        .take(64 * 1_024)
-        .read_to_string(&mut output)
-        .ok()?;
-    Some(output)
+    let deadline = Instant::now() + timeout;
+    let mut output: Vec<u8> = Vec::new();
+    let mut status: Option<std::process::ExitStatus> = None;
+    loop {
+        let mut chunk = [0_u8; 8 * 1_024];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(read) => {
+                    output.extend_from_slice(&chunk[..read]);
+                    if output.len() > BOUND {
+                        end_group(&mut child);
+                        return None;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    end_group(&mut child);
+                    return None;
+                }
+            }
+        }
+        if let Some(status) = status {
+            // One drain ran after the exit was seen, so the pipe holds all the child
+            // wrote; anything a descendant writes later is not its version.
+            end_group(&mut child);
+            return status
+                .success()
+                .then(|| String::from_utf8(output).ok())
+                .flatten();
+        }
+        match child.try_wait() {
+            Ok(found) => status = found,
+            Err(_) => {
+                end_group(&mut child);
+                return None;
+            }
+        }
+        if status.is_some() {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            end_group(&mut child);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// The page `agentctl chat help` prints without a request to describe: with no reply ID, or when
@@ -823,17 +1502,32 @@ pub const MIGRATE_SCHEMA: &str = "agentctl-chat-migrate-state/v1";
 
 /// Move the bridge state directory `old` to `REGISTRY/bridges/NAME` and leave a link at `old`
 /// pointing there (#707 chat-prompt-anatomy). `name` defaults to the agent the bridge targets.
-/// Without `apply` it only reports the plan. Refused while a `chat run` holds the state (its
-/// runner lock, which this takes for the move), when the target exists, or when the move would
-/// cross filesystems: a rename keeps every file, lock inode and permission as it was. Returns
-/// the report and the exit status: 0 for a plan that can be applied or a move made (or already
-/// made), 1 for a refusal.
+/// Without `apply` it only reports the plan, creates nothing, and proves the same
+/// `bridges/`, target, filesystem and stopped runner the move will; the link is absolute
+/// and canonical, so a relative registry still leaves a working old path (#3049
+/// chat-lookup-state-failures). Refused while a `chat run` holds the state (its runner lock,
+/// which an applied move takes and holds through the index update), when the target exists,
+/// or when the move would cross filesystems: a no-replace rename keeps every file, lock
+/// inode and permission as it was. Returns the report and the exit status: 0 for a proved
+/// plan or a move made (or already made, an inspected bridge under a valid name), 1 for a
+/// refusal or a partial move, whose report says where the state stands.
 #[must_use]
 pub fn migrate_state(
     old: &Path,
     registry: &Path,
     name: Option<&str>,
     apply: bool,
+) -> (serde_json::Value, i32) {
+    migrate_state_with_index(old, registry, name, apply, index_directory().as_deref())
+}
+
+/// [`migrate_state`] with the index directory given; `None` is the index turned off.
+fn migrate_state_with_index(
+    old: &Path,
+    registry: &Path,
+    name: Option<&str>,
+    apply: bool,
+    index: Option<&Path>,
 ) -> (serde_json::Value, i32) {
     let registry = find_registry(registry);
     let refuse = |reason: String, target: Option<&Path>| {
@@ -848,31 +1542,73 @@ pub fn migrate_state(
             1,
         )
     };
+    let already = |target: &Path| {
+        (
+            serde_json::json!({
+                "schema": MIGRATE_SCHEMA,
+                "state": old,
+                "target": target,
+                "applied": false,
+                "already_migrated": true,
+            }),
+            0,
+        )
+    };
     let bridges = registry.join(BRIDGES);
     let old_metadata = match fs::symlink_metadata(old) {
         Ok(metadata) => metadata,
         Err(error) => return refuse(format!("cannot inspect {}: {error}", old.display()), None),
     };
     if old_metadata.file_type().is_symlink() {
-        let resolved = follow_own_link(old);
-        let canonical_bridges = fs::canonicalize(&bridges).ok();
-        if canonical_bridges.is_some() && resolved.parent() == canonical_bridges.as_deref() {
-            return (
-                serde_json::json!({
-                    "schema": MIGRATE_SCHEMA,
-                    "state": old,
-                    "target": resolved,
-                    "applied": false,
-                    "already_migrated": true,
-                }),
-                0,
-            );
+        let recorded = fs::read_link(old).unwrap_or_else(|_| old.to_path_buf());
+        if old_metadata.uid() == euid() {
+            if let Ok(resolved) = fs::canonicalize(old) {
+                if resolved
+                    .parent()
+                    .is_some_and(|parent| path_key(parent) == path_key(&bridges))
+                {
+                    if let Err(reason) = proved_bridges(&bridges) {
+                        return refuse(reason, Some(&resolved));
+                    }
+                    let standing =
+                        resolved
+                            .file_name()
+                            .and_then(OsStr::to_str)
+                            .filter(|standing| {
+                                is_bridge_name(standing)
+                                    && name.is_none_or(|wanted| wanted == *standing)
+                            });
+                    return match standing {
+                        Some(_) => match BridgeState::inspect(&resolved) {
+                            Ok(_) => already(&resolved),
+                            Err(error) => refuse(
+                                format!(
+                                    "{} links into {} but {} is not a bridge state \
+                                     directory: {error}",
+                                    old.display(),
+                                    bridges.display(),
+                                    resolved.display()
+                                ),
+                                Some(&resolved),
+                            ),
+                        },
+                        None => refuse(
+                            format!(
+                                "{} links to {}, which is not the valid bridge name asked for",
+                                old.display(),
+                                resolved.display()
+                            ),
+                            Some(&resolved),
+                        ),
+                    };
+                }
+            }
         }
         return refuse(
             format!(
                 "{} is a link to {}, not a state directory to move",
                 old.display(),
-                resolved.display()
+                recorded.display()
             ),
             None,
         );
@@ -894,41 +1630,106 @@ pub fn migrate_state(
         );
     }
     let target = bridges.join(&name);
-    if !registry.is_dir() {
-        return refuse(
-            format!(
-                "the registry {} does not exist; pass --registry",
-                registry.display()
-            ),
-            Some(&target),
-        );
+    let registry_metadata = match fs::metadata(&registry) {
+        Ok(metadata) if metadata.is_dir() => metadata,
+        Ok(_) => {
+            return refuse(
+                format!("the registry {} is not a directory", registry.display()),
+                Some(&target),
+            )
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return refuse(
+                format!(
+                    "the registry {} does not exist; pass --registry",
+                    registry.display()
+                ),
+                Some(&target),
+            )
+        }
+        Err(error) => {
+            return refuse(
+                format!(
+                    "cannot inspect the registry {}: {error}",
+                    registry.display()
+                ),
+                Some(&target),
+            )
+        }
+    };
+    let bridges_metadata = match proved_bridges(&bridges) {
+        Ok(metadata) => metadata,
+        Err(reason) => return refuse(reason, Some(&target)),
+    };
+    // Absence alone is an absent target: a private bridges/ with no
+    // search bit fails this lstat whether or not a target stands, so
+    // every other error refuses the plan and the move alike.
+    match fs::symlink_metadata(&target) {
+        Ok(_) if path_key(&target) == path_key(old) => return already(&target),
+        Ok(_) => {
+            return refuse(
+                format!("{} already exists", target.display()),
+                Some(&target),
+            )
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return refuse(
+                format!(
+                    "cannot inspect the target {}: {error}; a move needs an absent \
+                     target it can prove",
+                    target.display()
+                ),
+                Some(&target),
+            )
+        }
     }
-    if fs::symlink_metadata(&target).is_ok() {
-        return refuse(
-            format!("{} already exists", target.display()),
-            Some(&target),
-        );
-    }
-    let registry_device = fs::metadata(&registry).map(|metadata| metadata.dev());
-    if registry_device.ok() != Some(old_metadata.dev()) {
+    let destination_device = bridges_metadata
+        .as_ref()
+        .map_or_else(|| registry_metadata.dev(), fs::Metadata::dev);
+    if destination_device != old_metadata.dev() {
         return refuse(
             format!(
                 "{} and {} are on different filesystems; stop the bridge, copy the directory \
                  with its permissions (cp -a), check it with `agentctl chat status --bridge-state \
                  NEW`, and point the service at the copy",
                 old.display(),
-                registry.display()
+                bridges.display()
             ),
             Some(&target),
         );
     }
-    let lease = match bridge.acquire_runner_lease() {
-        Ok(lease) => lease,
+    // The link an applied move leaves, made now so the plan promises the same path: the
+    // canonical registry, never a relative spelling read from the old state's directory.
+    let canonical_target = match fs::canonicalize(&registry) {
+        Ok(registry) => registry.join(BRIDGES).join(&name),
         Err(error) => {
             return refuse(
-                format!("stop the bridge's `chat run` first: {error}"),
+                format!(
+                    "cannot resolve the registry {}: {error}",
+                    registry.display()
+                ),
                 Some(&target),
             )
+        }
+    };
+    // A dry run creates nothing: an absent runner lock is a stopped bridge, never a file
+    // made to ask. An applied move takes the lease whether the lock stood or not.
+    let lease = if !apply
+        && fs::symlink_metadata(old.join(".run.lock"))
+            .err()
+            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        None
+    } else {
+        match bridge.acquire_runner_lease() {
+            Ok(lease) => Some(lease),
+            Err(error) => {
+                return refuse(
+                    format!("stop the bridge's `chat run` first: {error}"),
+                    Some(&target),
+                )
+            }
         }
     };
     let plan = serde_json::json!({
@@ -940,8 +1741,12 @@ pub fn migrate_state(
         "steps": [
             format!("create {} (mode 0700) if it is missing", bridges.display()),
             format!("rename {} to {}", old.display(), target.display()),
-            format!("link {} to {}", old.display(), target.display()),
-            "record the new place in the per-user bridge index".to_owned(),
+            format!("link {} to {}", old.display(), canonical_target.display()),
+            if index.is_some() {
+                "record the new place in the per-user bridge index".to_owned()
+            } else {
+                "the per-user bridge index is off, so no entry is recorded".to_owned()
+            },
         ],
         "next": "start the bridge again: a unit's --bridge-state OLD keeps working through the \
     link, or use --bridge NAME",
@@ -951,22 +1756,35 @@ pub fn migrate_state(
         return (plan, 0);
     }
     let old_canonical = fs::canonicalize(old).ok();
-    let moved = (|| -> io::Result<()> {
+    if bridges_metadata.is_none() {
         match fs::DirBuilder::new().mode(0o700).create(&bridges) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                return refuse(
+                    format!("the move failed and nothing moved: {error}"),
+                    Some(&target),
+                )
+            }
         }
-        fs::rename(old, &target)?;
-        if let Err(error) = std::os::unix::fs::symlink(&target, old) {
-            // Without the link, units naming the old path would not find the state: put it back.
-            fs::rename(&target, old)?;
-            return Err(error);
-        }
-        Ok(())
-    })();
-    drop(lease);
-    if let Err(error) = moved {
+    }
+    if let Err(reason) = proved_bridges(&bridges) {
+        return refuse(reason, Some(&target));
+    }
+    // The inspected directory itself, still, at the rename.
+    if !fs::symlink_metadata(old).is_ok_and(|metadata| {
+        !metadata.file_type().is_symlink()
+            && (metadata.dev(), metadata.ino()) == (old_metadata.dev(), old_metadata.ino())
+    }) {
+        return refuse(
+            format!(
+                "{} is no longer the bridge state directory inspected; nothing moved",
+                old.display()
+            ),
+            Some(&target),
+        );
+    }
+    if let Err(error) = rename_no_replace(old, &target) {
         return refuse(
             format!("the move failed and nothing moved: {error}"),
             Some(&target),
@@ -974,21 +1792,185 @@ pub fn migrate_state(
     }
     let mut report = plan;
     report["applied"] = serde_json::json!(true);
-    if let Some(directory) = index_directory() {
-        // The entry `chat run` wrote names the old place; the new one replaces it.
-        if let Some(canonical) = &old_canonical {
-            let _ = fs::remove_file(directory.join(entry_name(canonical)));
-        }
-        report["index"] = match register_in(&directory, &target, &registry) {
-            Ok(entry) => serde_json::json!(entry),
-            Err(error) => serde_json::json!(format!("not updated: {error}")),
+    if let Err(link_error) = std::os::unix::fs::symlink(&canonical_target, old) {
+        // Without the link, units naming the old path would not find the state: put it
+        // back, or say exactly where it stands.
+        return match rename_no_replace(&target, old) {
+            Ok(()) => refuse(
+                format!("the move failed and nothing moved: {link_error}"),
+                Some(&target),
+            ),
+            Err(rollback) => {
+                report["partial"] = serde_json::json!(format!(
+                    "the state stands at {} with no link at {} ({link_error}), and putting \
+                     it back failed too ({rollback}); point the service at the target or \
+                     link the old path to it by hand",
+                    target.display(),
+                    old.display()
+                ));
+                (report, 1)
+            }
         };
     }
-    (report, 0)
+    let parent = old
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    if let Err(error) = sync_directory(&bridges).and_then(|()| sync_directory(&parent)) {
+        report["partial"] = serde_json::json!(format!(
+            "the state stands at {} and the link at {} stands, but a directory could \
+             not be made durable: {error}",
+            target.display(),
+            old.display()
+        ));
+        return (report, 1);
+    }
+    let mut code = 0;
+    match index {
+        Some(directory) => {
+            // The entry `chat run` wrote names the old place; the new
+            // one replaces it. The hash filename is no proof, though:
+            // only a proved entry naming that exact old state goes, so
+            // a copy for another state or corrupt evidence at the name
+            // stands for registration's read-back to judge.
+            if let Some(canonical) = &old_canonical {
+                let old_entry = directory.join(entry_name(canonical));
+                if read_index_entry(&old_entry).is_ok_and(|entry| entry.state == *canonical) {
+                    let _ = fs::remove_file(&old_entry);
+                }
+            }
+            report["index"] = match register_in(directory, &target, &registry) {
+                Ok(entry) => serde_json::json!(entry),
+                Err(error) => {
+                    code = 1;
+                    serde_json::json!(format!(
+                        "not updated: {error}; the state stands at {} and the old link works",
+                        target.display()
+                    ))
+                }
+            };
+        }
+        None => {
+            report["index"] = serde_json::json!("off: no per-user bridge index entry was recorded");
+        }
+    }
+    drop(lease);
+    (report, code)
+}
+
+/// `bridges/` proved for a move: absent, or this user's own private real directory. A link
+/// elsewhere, a file and a public directory are refusals in a plan and a move alike.
+fn proved_bridges(bridges: &Path) -> Result<Option<fs::Metadata>, String> {
+    match fs::symlink_metadata(bridges) {
+        Ok(metadata)
+            if metadata.file_type().is_dir()
+                && metadata.uid() == euid()
+                && metadata.mode() & 0o077 == 0 =>
+        {
+            Ok(Some(metadata))
+        }
+        Ok(_) => Err(format!(
+            "{} is not a private real directory of this user (mode 0700); a link is never \
+             followed, so check what stands there and repair it by hand",
+            bridges.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("cannot inspect {}: {error}", bridges.display())),
+    }
+}
+
+/// Rename without replacing anything at the target, so a directory created between the
+/// plan and the move is a refusal, never silently replaced.
+fn rename_no_replace(old: &Path, new: &Path) -> io::Result<()> {
+    let old_word = CString::new(old.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("the old state path holds a NUL byte"))?;
+    let new_word = CString::new(new.as_os_str().as_bytes())
+        .map_err(|_| io::Error::other("the target path holds a NUL byte"))?;
+    // SAFETY: both words are NUL-terminated paths for the length of the call;
+    // RENAME_NOREPLACE is 1, and AT_FDCWD reads both from the working directory.
+    let answer = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            old_word.as_ptr(),
+            libc::AT_FDCWD,
+            new_word.as_ptr(),
+            1_u32,
+        )
+    };
+    if answer == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn scratch(label: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-lookup-3049-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn bridge(state: &Path, agent: &str) -> BridgeState {
+        let mut config = crate::chat_runtime::tests::config();
+        config.agent_name = agent.to_owned();
+        BridgeState::initialize(state, config).unwrap()
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn private_index(index: &Path) {
+        fs::create_dir_all(index).unwrap();
+        chmod(index, 0o700);
+    }
+
+    fn put_entry(index: &Path, name: &str, state: &Path, registry: &Path) -> PathBuf {
+        private_index(index);
+        let path = index.join(name);
+        fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": INDEX_SCHEMA,
+                "state": state,
+                "registry": registry,
+                "updated_at_millis": 1,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        chmod(&path, 0o600);
+        path
+    }
+
+    fn put_raw(index: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        private_index(index);
+        let path = index.join(name);
+        fs::write(&path, bytes).unwrap();
+        chmod(&path, 0o600);
+        path
+    }
+
+    fn proved(index: &Path) -> Vec<(PathBuf, IndexEntry)> {
+        let mut unchecked = Vec::new();
+        let entries = index_entries_in(index, &mut unchecked);
+        assert!(unchecked.is_empty(), "{unchecked:?}");
+        entries
+    }
 
     #[test]
     fn the_index_names_the_registry_a_bridge_state_runs_with() {
@@ -997,8 +1979,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let index = root.join("index");
         let state = root.join("state");
-        fs::create_dir_all(&state).unwrap();
-        fs::write(state.join("bridge.json"), "{}").unwrap();
+        bridge(&state, "coordinator");
         fs::create_dir_all(root.join("team/.agentctl")).unwrap();
         assert_eq!(registry_for_state_in(&index, &state), None);
         register_in(&index, &state, &root.join("team/.agentctl")).unwrap();
@@ -1009,7 +1990,6 @@ mod tests {
         assert_eq!(registry_for_state_in(&index, &root.join("other")), None);
         let _ = fs::remove_dir_all(&root);
     }
-    use super::*;
 
     #[test]
     fn registering_writes_one_private_entry_per_state_and_prunes_gone_ones() {
@@ -1018,19 +1998,18 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         let (index, state, gone) = (root.join("index"), root.join("state"), root.join("gone"));
         for directory in [&state, &gone] {
-            fs::create_dir_all(directory).expect("state directory");
-            fs::write(directory.join("bridge.json"), b"{}").expect("bridge.json");
+            bridge(directory, "coordinator");
         }
         let first = register_in(&index, &state, &root.join("registry")).expect("register");
         let again = register_in(&index, &state, &root.join("registry")).expect("register again");
         assert_eq!(first, again, "one entry per state directory");
         register_in(&index, &gone, &root.join("registry")).expect("register another");
-        assert_eq!(index_entries_in(&index).len(), 2);
+        assert_eq!(proved(&index).len(), 2);
         let mode = fs::metadata(&index).expect("index").permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let mode = fs::metadata(&first).expect("entry").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
-        let (_, entry) = &index_entries_in(&index)
+        let (_, entry) = &proved(&index)
             .into_iter()
             .find(|(path, _)| *path == first)
             .expect("the entry");
@@ -1039,7 +2018,7 @@ mod tests {
         // The next registration removes the entry of a state directory that is gone.
         fs::remove_dir_all(&gone).expect("remove a state");
         register_in(&index, &state, &root.join("registry")).expect("register once more");
-        assert_eq!(index_entries_in(&index).len(), 1);
+        assert_eq!(proved(&index).len(), 1);
         fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -1189,13 +2168,13 @@ mod tests {
         let index = root.join("index");
         fs::create_dir_all(own.join("bridges/broken")).unwrap();
         fs::create_dir_all(&other).unwrap();
-        for (state, registry) in [
-            (root.join("own-indexed"), &own),
-            (root.join("other-indexed"), &other),
+        for (label, state, registry) in [
+            ("own.json", root.join("own-indexed"), &own),
+            ("other.json", root.join("other-indexed"), &other),
         ] {
             fs::create_dir_all(&state).unwrap();
             fs::write(state.join("bridge.json"), "{}").unwrap();
-            register_in(&index, &state, registry).unwrap();
+            put_entry(&index, label, &state, registry);
         }
         let discovery = discovery_for_registry_with_index(&own, Some(&index));
         assert!(discovery.candidates.is_empty(), "{discovery:?}");
@@ -1224,7 +2203,998 @@ mod tests {
                 reply_id: None,
                 registry: Path::new("/nonexistent-registry"),
             };
-            assert!(resolve(&query, None, None, &|_| None).is_err(), "{name:?}");
+            assert!(
+                resolve(&query, None, None, &|_| Ok(None)).is_err(),
+                "{name:?}"
+            );
         }
+    }
+
+    fn case(label: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = scratch(label);
+        let registry = root.join("registry");
+        fs::create_dir_all(&registry).unwrap();
+        (root.clone(), registry, root.join("index"))
+    }
+
+    #[test]
+    fn damaged_discovery_evidence_is_unchecked_never_empty() {
+        // #3049: every probed damaged shape names its path; absence alone is empty.
+        let named = |registry: &Path, index: &Path, path: &Path| {
+            let discovery = discovery_for_registry_with_index(registry, Some(index));
+            assert!(
+                discovery.unchecked.iter().any(|found| found == path),
+                "{path:?} in {discovery:?}"
+            );
+            discovery
+        };
+        let (root, registry, index) = case("absent");
+        assert_eq!(
+            discovery_for_registry_with_index(&registry, Some(&index)),
+            RegistryDiscovery {
+                candidates: Vec::new(),
+                unchecked: Vec::new()
+            }
+        );
+        let _ = fs::remove_dir_all(&root);
+        // bridges/: sealed over a valid bridge, a file, a dangling link, a link elsewhere.
+        for label in ["sealed", "file", "dangling", "linked"] {
+            let (root, registry, index) = case(label);
+            let bridges = registry.join("bridges");
+            match label {
+                "sealed" => {
+                    bridge(&bridges.join("slack"), "coordinator");
+                    chmod(&bridges, 0o000);
+                }
+                "file" => fs::write(&bridges, b"x").unwrap(),
+                "dangling" => {
+                    std::os::unix::fs::symlink(root.join("gone"), &bridges).unwrap();
+                }
+                _ => {
+                    fs::create_dir_all(root.join("elsewhere")).unwrap();
+                    std::os::unix::fs::symlink(root.join("elsewhere"), &bridges).unwrap();
+                }
+            }
+            assert!(named(&registry, &index, &bridges).candidates.is_empty());
+            let _ = fs::set_permissions(&bridges, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&root);
+        }
+        // The index directory itself: sealed, a file, linked, public.
+        for label in ["index-sealed", "index-file", "index-linked", "index-public"] {
+            let (root, registry, index) = case(label);
+            match label {
+                "index-sealed" => {
+                    private_index(&index);
+                    chmod(&index, 0o000);
+                }
+                "index-file" => fs::write(&index, b"x").unwrap(),
+                "index-linked" => {
+                    let real = root.join("real");
+                    fs::create_dir_all(&real).unwrap();
+                    chmod(&real, 0o755);
+                    std::os::unix::fs::symlink(&real, &index).unwrap();
+                }
+                _ => {
+                    fs::create_dir_all(&index).unwrap();
+                    chmod(&index, 0o755);
+                }
+            }
+            named(&registry, &index, &index);
+            let _ = fs::set_permissions(&index, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&root);
+        }
+        // Entries: corrupt, wrong schema, relative, NUL, a time past u64, trailing
+        // garbage at and past the bound, public and sealed.
+        let (root, registry, index) = case("entries");
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        let whole = |state: serde_json::Value, time: serde_json::Value| {
+            serde_json::json!({"schema": INDEX_SCHEMA, "state": state,
+                "registry": registry, "updated_at_millis": time})
+            .to_string()
+        };
+        let mut paths = vec![
+            put_raw(&index, "a.json", b"{"),
+            put_raw(
+                &index,
+                "b.json",
+                br#"{"schema":"x/v1","state":"/s","registry":"/r","updated_at_millis":1}"#,
+            ),
+            put_raw(
+                &index,
+                "c.json",
+                whole("relative".into(), 1.into()).as_bytes(),
+            ),
+            put_raw(
+                &index,
+                "d.json",
+                whole("/s\u{0}x".into(), 1.into()).as_bytes(),
+            ),
+            put_raw(
+                &index,
+                "e.json",
+                whole(state.to_str().unwrap().into(), 1.into())
+                    .replace(":1}", ":36893488147419103232}")
+                    .as_bytes(),
+            ),
+        ];
+        let valid = whole(state.to_str().unwrap().into(), 1.into());
+        paths.push(put_raw(
+            &index,
+            "f.json",
+            format!("{valid} GARBAGE").as_bytes(),
+        ));
+        let padded = format!("{valid}{}GARBAGE", " ".repeat(16_384 - valid.len()));
+        paths.push(put_raw(&index, "g.json", padded.as_bytes()));
+        let public = put_entry(&index, "h.json", &state, &registry);
+        chmod(&public, 0o644);
+        paths.push(public);
+        let sealed = put_entry(&index, "i.json", &state, &registry);
+        chmod(&sealed, 0o000);
+        paths.push(sealed);
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(discovery.candidates.is_empty(), "{discovery:?}");
+        for path in &paths {
+            assert!(
+                discovery.unchecked.contains(path),
+                "{path:?} in {discovery:?}"
+            );
+        }
+        // A pipe and a link are named, never waited on or followed.
+        let pipe = index.join("j.json");
+        let word = CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: one NUL-terminated scratch path.
+        assert_eq!(unsafe { libc::mkfifo(word.as_ptr(), 0o600) }, 0);
+        std::os::unix::fs::symlink(&paths[0], index.join("k.json")).unwrap();
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(discovery.unchecked.contains(&pipe), "{discovery:?}");
+        assert!(discovery.unchecked.contains(&index.join("k.json")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn index_entry_json_is_one_strict_cross_edition_contract() {
+        // #3049: the same fixtures as the Python edition. Unknown fields
+        // stand for a newer build, but neither edition may prove an
+        // entry the other calls unchecked: duplicate keys at any depth
+        // (an escaped spelling included), non-standard or out-of-range
+        // numbers, a lone surrogate, nesting past serde's limit, and a
+        // time that is no u64 are all one refusal.
+        let (root, registry, index) = case("entries-strict");
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        let valid = serde_json::json!({"schema": INDEX_SCHEMA, "state": state,
+            "registry": registry, "updated_at_millis": 1})
+        .to_string();
+        let with = |extra: &str| format!("{},{extra}}}", &valid[..valid.len() - 1]);
+        for (label, raw) in [
+            ("unknown", with(r#""x":{"y":[1,2.5,true,null]}"#)),
+            ("past-u64-unknown", with(r#""x":36893488147419103232"#)),
+            ("minus-zero-unknown", with(r#""x":-0"#)),
+            (
+                "deepest",
+                with(&format!(r#""x":{}1{}"#, "[".repeat(126), "]".repeat(126))),
+            ),
+        ] {
+            let path = put_raw(&index, &format!("ok-{label}.json"), raw.as_bytes());
+            assert!(read_index_entry(&path).is_ok(), "{label}");
+            fs::remove_file(&path).unwrap();
+        }
+        let damaged = [
+            ("duplicate-unknown", with(r#""x":1,"x":2"#)),
+            ("duplicate-escaped", with(r#""x":1,"\u0078":2"#)),
+            ("duplicate-nested", with(r#""x":{"y":1,"y":2}"#)),
+            ("duplicate-known", with(r#""state":"/other""#)),
+            ("nan", with(r#""x":NaN"#)),
+            ("infinity", with(r#""x":Infinity"#)),
+            ("minus-infinity", with(r#""x":-Infinity"#)),
+            ("surrogate-value", with(r#""x":"\ud800""#)),
+            ("surrogate-key", with(r#""\ud800":1"#)),
+            ("out-of-range", with(r#""x":1e999"#)),
+            (
+                "huge-integer",
+                with(&format!(r#""x":1{}"#, "0".repeat(400))),
+            ),
+            (
+                "too-deep",
+                with(&format!(r#""x":{}1{}"#, "[".repeat(127), "]".repeat(127))),
+            ),
+            (
+                "minus-zero-time",
+                valid.replace("\"updated_at_millis\":1", "\"updated_at_millis\":-0"),
+            ),
+            (
+                "float-time",
+                valid.replace("\"updated_at_millis\":1", "\"updated_at_millis\":1.0"),
+            ),
+        ];
+        let mut paths = Vec::new();
+        for (label, raw) in damaged {
+            assert_ne!(raw, valid, "{label} fixture");
+            let path = put_raw(&index, &format!("{label}.json"), raw.as_bytes());
+            assert!(read_index_entry(&path).is_err(), "{label}");
+            paths.push(path);
+        }
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(discovery.candidates.is_empty(), "{discovery:?}");
+        for path in &paths {
+            assert!(
+                discovery.unchecked.contains(path),
+                "{path:?} in {discovery:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn caps_are_sorted_named_and_registration_reads_itself_back() {
+        // Temporary names are noise however many stand; one valid entry is found.
+        let (root, registry, index) = case("flood-tmp");
+        private_index(&index);
+        for number in 0..600 {
+            fs::write(index.join(format!(".t{number}.tmp")), b"x").unwrap();
+        }
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        put_entry(&index, "zzzz.json", &state, &registry);
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert_eq!(discovery.candidates.len(), 1, "{discovery:?}");
+        assert!(discovery.unchecked.is_empty(), "{discovery:?}");
+        let _ = fs::remove_dir_all(&root);
+        // Past either cap the directory itself is unchecked, and registration into a
+        // flooded index errors instead of printing short commands nobody can resolve.
+        let (root, registry, index) = case("flood-json");
+        for number in 0..300 {
+            put_raw(&index, &format!("a{number:04}.json"), b"{");
+        }
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        put_entry(&index, "zzzz.json", &state, &registry);
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(discovery.candidates.is_empty(), "{discovery:?}");
+        assert!(discovery.unchecked.contains(&index), "{discovery:?}");
+        let error = register_in(&index, &state, &registry).unwrap_err();
+        assert!(error.to_string().contains("cannot prove it"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+        let (root, registry, index) = case("flood-bridges");
+        for number in 0..300 {
+            fs::create_dir_all(registry.join(format!("bridges/a{number:04}"))).unwrap();
+        }
+        fs::write(registry.join("bridges/README"), b"x").unwrap();
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(
+            discovery.unchecked.contains(&registry.join("bridges")),
+            "{discovery:?}"
+        );
+        assert_eq!(discovery.unchecked.len(), MAX_BRIDGE_ENTRIES + 1);
+        let _ = fs::remove_dir_all(&root);
+        // A regular file is no state; threads of one process register one state cleanly.
+        let (root, registry, index) = case("register");
+        fs::write(root.join("file"), b"x").unwrap();
+        assert!(register_in(&index, &root.join("file"), &registry).is_err());
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        let threads: Vec<_> = (0..16)
+            .map(|_| {
+                let (index, state, registry) = (index.clone(), state.clone(), registry.clone());
+                std::thread::spawn(move || register_in(&index, &state, &registry))
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap().unwrap();
+        }
+        assert_eq!(proved(&index).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_removes_only_proved_gone_states() {
+        let (root, registry, index) = case("prune");
+        let broken = root.join("broken");
+        fs::create_dir_all(&broken).unwrap();
+        let kept = put_entry(&index, "a.json", &broken, &registry);
+        let corrupt = put_raw(&index, "b.json", b"{");
+        let gone = put_entry(&index, "c.json", &root.join("gone"), &registry);
+        let dangling_state = root.join("dangling");
+        std::os::unix::fs::symlink(root.join("nowhere"), &dangling_state).unwrap();
+        let dangling = put_entry(&index, "d.json", &dangling_state, &registry);
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        // The pool is unchecked, so registration errors; pruning still proved only one.
+        assert!(register_in(&index, &state, &registry).is_err());
+        assert!(!gone.exists() && kept.exists() && corrupt.exists() && dangling.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflicts_are_named_and_identity_is_physical() {
+        let (root, registry, index) = case("conflict");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        put_entry(&index, "000.json", &state, &other);
+        put_entry(&index, "zzz.json", &state, &registry);
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(discovery.candidates.is_empty(), "{discovery:?}");
+        assert_eq!(discovery.unchecked, vec![state.clone()]);
+        assert_eq!(registry_for_state_in(&index, &state), None);
+        assert!(register_in(&index, &state, &registry).is_err());
+        // Placement against the index is a conflict too, never read order.
+        let _ = fs::remove_dir_all(&index);
+        fs::create_dir_all(registry.join("bridges")).unwrap();
+        std::os::unix::fs::symlink(&state, registry.join("bridges/slack")).unwrap();
+        put_entry(&index, "a.json", &state, &other);
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert!(discovery.candidates.is_empty(), "{discovery:?}");
+        assert_eq!(discovery.unchecked.len(), 1, "{discovery:?}");
+        // One registry through a link spelling of the state and of itself is one bridge,
+        // and health finds the registry by the canonical path.
+        let _ = fs::remove_dir_all(&index);
+        let alias = root.join("state-alias");
+        std::os::unix::fs::symlink(&state, &alias).unwrap();
+        let registry_alias = root.join("registry-alias");
+        std::os::unix::fs::symlink(&registry, &registry_alias).unwrap();
+        put_entry(&index, "a.json", &alias, &registry_alias);
+        let discovery = discovery_for_registry_with_index(&registry, Some(&index));
+        assert_eq!(discovery.candidates.len(), 1, "{discovery:?}");
+        assert!(discovery.unchecked.is_empty(), "{discovery:?}");
+        assert!(registry_for_state_in(&index, &state)
+            .is_some_and(|found| same_registry(&found, &registry)));
+        // The identity seam a bind mount exercises: hard links are one present thing,
+        // and every spelling of one gone state is one absent thing.
+        fs::write(root.join("one"), b"x").unwrap();
+        fs::hard_link(root.join("one"), root.join("two")).unwrap();
+        assert_eq!(path_key(&root.join("one")), path_key(&root.join("two")));
+        let (found, unchecked) = {
+            let _ = fs::remove_dir_all(&index);
+            let _ = fs::remove_dir_all(registry.join("bridges"));
+            fs::create_dir_all(registry.join("bridges")).unwrap();
+            for name in ["a", "b"] {
+                std::os::unix::fs::symlink(root.join("gone"), registry.join("bridges").join(name))
+                    .unwrap();
+            }
+            put_entry(&index, "a.json", &root.join("gone"), &registry);
+            discovery_with_index(&registry, Some(&index))
+        };
+        assert!(found.is_empty());
+        assert_eq!(unchecked.len(), 1, "{unchecked:?}");
+        assert!(unchecked[0].gone);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn request_bridge(state: &Path, alias: u64, number: u64) -> (BridgeState, String) {
+        let bridge = bridge(state, "coordinator");
+        let key = bridge
+            .admit_batch(&crate::chat_runtime::tests::indexed_delivery(1, number))
+            .unwrap()
+            .new_request_keys
+            .remove(0);
+        let path = state.join("reply-aliases.json");
+        fs::write(
+            &path,
+            serde_json::json!({"version": 1, "next_alias": alias + 1,
+                "aliases": [{"alias": alias, "request_key": key}]})
+            .to_string(),
+        )
+        .unwrap();
+        chmod(&path, 0o600);
+        (bridge, key)
+    }
+
+    fn lookup(
+        registry: &Path,
+        index: &Path,
+        reply_id: Option<&str>,
+        caller: &dyn Fn(&Path) -> Result<Option<String>, String>,
+    ) -> Result<Resolved, String> {
+        resolve_with_index(
+            &Query {
+                state: None,
+                name: None,
+                reply_id,
+                registry,
+            },
+            None,
+            None,
+            caller,
+            Some(index),
+        )
+    }
+
+    #[test]
+    fn a_reply_id_outranks_liveness_and_read_errors_refuse() {
+        let (root, registry, index) = case("reply-first");
+        let stopped = registry.join("bridges/a");
+        let running = registry.join("bridges/b");
+        let (_a, key) = request_bridge(&stopped, 1, 1);
+        let (b, _) = request_bridge(&running, 501, 2);
+        let lease = b.acquire_runner_lease().unwrap();
+        let caller = |_: &Path| Ok(Some("coordinator".to_owned()));
+        let found = lookup(&registry, &index, Some("001"), &caller).unwrap();
+        assert_eq!(found.state, fs::canonicalize(&stopped).unwrap());
+        assert_eq!(found.request.as_deref(), Some(key.as_str()));
+        assert_eq!(
+            lookup(&registry, &index, Some("501"), &caller)
+                .unwrap()
+                .state,
+            fs::canonicalize(&running).unwrap()
+        );
+        assert_eq!(
+            lookup(&registry, &index, None, &caller).unwrap().state,
+            fs::canonicalize(&running).unwrap(),
+            "liveness narrows several that fit"
+        );
+        drop(lease);
+        // A corrupt alias record beside the bridge that gave the ID, then alone, is its
+        // own unusable-record error, never another bridge proved unique or no such ID.
+        fs::write(running.join("reply-aliases.json"), b"{").unwrap();
+        chmod(&running.join("reply-aliases.json"), 0o600);
+        let error = lookup(&registry, &index, Some("001"), &caller).unwrap_err();
+        assert!(error.contains("unusable"), "{error}");
+        let _ = fs::remove_dir_all(&stopped);
+        let error = lookup(&registry, &index, Some("501"), &caller).unwrap_err();
+        assert!(error.contains("unusable"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+        // Shared and linked runner locks are stopped: two bridges stay ambiguous.
+        for label in ["shared", "linked-lock"] {
+            let (root, registry, index) = case(label);
+            let first = registry.join("bridges/a");
+            bridge(&first, "coordinator");
+            bridge(&registry.join("bridges/b"), "coordinator");
+            let held = if label == "shared" {
+                let path = first.join(".run.lock");
+                fs::write(&path, b"").unwrap();
+                chmod(&path, 0o600);
+                let file = fs::File::open(&path).unwrap();
+                fs2::FileExt::try_lock_shared(&file).unwrap();
+                file
+            } else {
+                let elsewhere = root.join("locked");
+                fs::write(&elsewhere, b"").unwrap();
+                chmod(&elsewhere, 0o600);
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&elsewhere)
+                    .unwrap();
+                fs2::FileExt::try_lock_exclusive(&file).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, first.join(".run.lock")).unwrap();
+                file
+            };
+            let error = lookup(&registry, &index, None, &caller).unwrap_err();
+            assert!(error.contains("2 chat bridges fit"), "{label}: {error}");
+            drop(held);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_partial_pool_or_unproved_caller_refuses_and_env_names_the_working_registry() {
+        let (root, registry, index) = case("partial");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        bridge(&registry.join("bridges/slack"), "coordinator");
+        fs::create_dir_all(registry.join("bridges/broken")).unwrap();
+        let caller = |_: &Path| Ok(Some("coordinator".to_owned()));
+        let error = lookup(&registry, &index, None, &caller).unwrap_err();
+        assert!(
+            error.contains("incomplete")
+                && error.contains("broken")
+                && error.contains("--bridge-state"),
+            "{error}"
+        );
+        // A proved-gone link cannot serve anyone, and another registry's broken bridge
+        // cannot target a caller who is nobody there.
+        let _ = fs::remove_dir_all(registry.join("bridges/broken"));
+        std::os::unix::fs::symlink(root.join("gone"), registry.join("bridges/gone")).unwrap();
+        let elsewhere = root.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        put_entry(&index, "a.json", &elsewhere, &other);
+        let own = registry.clone();
+        let caller = move |path: &Path| Ok((path == own).then(|| "coordinator".to_owned()));
+        assert!(lookup(&registry, &index, None, &caller).is_ok());
+        // A caller registry that cannot be proved is named.
+        let other_again = other.clone();
+        let caller = move |path: &Path| {
+            if path == other_again {
+                Err("a record cannot be read".to_owned())
+            } else {
+                Ok(Some("coordinator".to_owned()))
+            }
+        };
+        let error = lookup(&registry, &index, None, &caller).unwrap_err();
+        assert!(error.contains("cannot tell who you are"), "{error}");
+        let _ = fs::remove_dir_all(&root);
+        // AGENTCTL_AGENT names the working registry when ancestry names nobody there,
+        // although the caller is a stranger in another registry.
+        let (root, registry, index) = case("env-caller");
+        let other = root.join("other");
+        fs::create_dir_all(&other).unwrap();
+        bridge(&registry.join("bridges/slack"), "coordinator");
+        let elsewhere = root.join("elsewhere");
+        bridge(&elsewhere, "other-agent");
+        put_entry(&index, "a.json", &elsewhere, &other);
+        let other_path = other.clone();
+        let caller = move |path: &Path| Ok((path == other_path).then(|| "stranger".to_owned()));
+        let found = resolve_with_index(
+            &Query {
+                state: None,
+                name: None,
+                reply_id: None,
+                registry: &registry,
+            },
+            None,
+            Some("coordinator"),
+            &caller,
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(
+            found.state,
+            fs::canonicalize(registry.join("bridges/slack")).unwrap()
+        );
+        // A named or environment state is attributed by evidence or not at all.
+        fn query<'a>(
+            registry: &'a Path,
+            state: Option<&'a Path>,
+            name: Option<&'a str>,
+        ) -> Query<'a> {
+            Query {
+                state,
+                name,
+                reply_id: None,
+                registry,
+            }
+        }
+        let nobody = |_: &Path| Ok(None);
+        let found = resolve_with_index(
+            &query(&registry, None, None),
+            Some(elsewhere.clone()),
+            None,
+            &nobody,
+            Some(&index),
+        )
+        .unwrap();
+        assert!(found
+            .registry
+            .is_some_and(|found| same_registry(&found, &other)));
+        let _ = fs::remove_dir_all(&index);
+        let found = resolve_with_index(
+            &query(&registry, Some(&elsewhere), None),
+            None,
+            None,
+            &nobody,
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(found.registry, None);
+        let found = resolve_with_index(
+            &query(&registry, None, Some("slack")),
+            None,
+            None,
+            &nobody,
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(found.registry, Some(registry.clone()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_answer_is_dated_by_its_probe_start() {
+        // #3049: a later probe that answered while an older one ran
+        // stands, and a slow probe is no fresher than its start.
+        let cache = std::sync::Mutex::new(None);
+        let answer = cached_path_answer(&cache, Duration::from_secs(60), || {
+            std::thread::sleep(Duration::from_millis(5));
+            *cache.lock().unwrap() = Some((Instant::now(), false));
+            true
+        });
+        assert!(!answer, "the later-started probe stands");
+        assert!(!cached_path_answer(&cache, Duration::from_secs(60), || {
+            panic!("a fresh answer is not probed again")
+        }));
+        let cache = std::sync::Mutex::new(None);
+        assert!(cached_path_answer(
+            &cache,
+            Duration::from_millis(40),
+            || {
+                std::thread::sleep(Duration::from_millis(70));
+                true
+            }
+        ));
+        assert!(
+            !cached_path_answer(&cache, Duration::from_millis(40), || false),
+            "the ttl runs from the probe start, not its finish"
+        );
+    }
+
+    #[test]
+    fn the_path_probe_is_bounded_and_proves_the_program_a_shell_runs() {
+        let root = scratch("path");
+        let absolute = root.join("bin");
+        fs::create_dir_all(&absolute).unwrap();
+        let program = absolute.join("agentctl");
+        fs::write(&program, "#!/bin/sh\necho 'agentctl 1'\n").unwrap();
+        chmod(&program, 0o755);
+        // A relative or empty entry before the absolute one is another cwd's answer.
+        for spelling in [
+            format!("rel:{}", absolute.display()),
+            format!(":{}", absolute.display()),
+        ] {
+            assert_eq!(on_path_in("agentctl", OsStr::new(&spelling)), None);
+        }
+        assert_eq!(
+            on_path_in("agentctl", absolute.as_os_str()),
+            Some(program.clone())
+        );
+        // A mode only others can execute is not executable by this user.
+        chmod(&program, 0o001);
+        assert_eq!(on_path_in("agentctl", absolute.as_os_str()), None);
+        chmod(&program, 0o755);
+        let wrapper = |name: &str, body: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            chmod(&path, 0o755);
+            path
+        };
+        // A descendant holding stdout cannot hang the read past the child's exit.
+        let held = wrapper("held", "echo 'agentctl 1'; sleep 6 & exit 0");
+        let started = Instant::now();
+        assert_eq!(
+            version_output(&held, Duration::from_secs(3)).as_deref(),
+            Some("agentctl 1\n")
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // More than the pipe and the bound is drained and refused, never blocked.
+        let big = wrapper(
+            "big",
+            "i=0; while [ $i -lt 5000 ]; do echo 0123456789012345678901234567890123456789; \
+             i=$((i+1)); done",
+        );
+        let started = Instant::now();
+        assert_eq!(version_output(&big, Duration::from_secs(3)), None);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        // A timeout ends the whole group, background sleep included.
+        let pid_file = root.join("sleep.pid");
+        let slow = wrapper(
+            "slow",
+            &format!("sleep 30 & echo $! > {}; sleep 30", pid_file.display()),
+        );
+        assert_eq!(version_output(&slow, Duration::from_millis(300)), None);
+        let pid: u32 = fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Path::new(&format!("/proc/{pid}")).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "sleep {pid} stands"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn relative_to_cwd(path: &Path) -> PathBuf {
+        let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let path = fs::canonicalize(path).unwrap();
+        let here: Vec<_> = cwd.components().collect();
+        let there: Vec<_> = path.components().collect();
+        let shared = here
+            .iter()
+            .zip(&there)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let mut relative = PathBuf::new();
+        for _ in shared..here.len() {
+            relative.push("..");
+        }
+        for component in &there[shared..] {
+            relative.push(component.as_os_str());
+        }
+        relative
+    }
+
+    #[test]
+    fn migrate_state_proves_its_plan_and_leaves_a_working_link() {
+        // A relative registry and a state elsewhere: the link is absolute and works.
+        let (root, registry, _index) = case("migrate-relative");
+        let state = root.join("other/state");
+        bridge(&state, "coordinator");
+        let (plan, code) = migrate_state_with_index(
+            &relative_to_cwd(&state),
+            &relative_to_cwd(&registry),
+            Some("slack"),
+            false,
+            None,
+        );
+        assert_eq!(code, 0, "{plan}");
+        assert!(
+            !state.join(".run.lock").exists(),
+            "a dry run creates nothing"
+        );
+        assert!(!registry.join("bridges").exists());
+        let (report, code) = migrate_state_with_index(
+            &relative_to_cwd(&state),
+            &relative_to_cwd(&registry),
+            Some("slack"),
+            true,
+            None,
+        );
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(report["applied"], serde_json::json!(true));
+        assert!(
+            report["index"].as_str().unwrap().contains("off"),
+            "{report}"
+        );
+        let link = fs::read_link(&state).unwrap();
+        assert!(link.is_absolute(), "{link:?}");
+        assert!(state.join("bridge.json").is_file());
+        // Again is already migrated; the real state there is too.
+        let (report, code) = migrate_state_with_index(&state, &registry, Some("slack"), true, None);
+        assert_eq!(
+            (code, &report["already_migrated"]),
+            (0, &serde_json::json!(true))
+        );
+        let (report, code) = migrate_state_with_index(
+            &registry.join("bridges/slack"),
+            &registry,
+            Some("slack"),
+            true,
+            None,
+        );
+        assert_eq!(
+            (code, &report["already_migrated"]),
+            (0, &serde_json::json!(true))
+        );
+        let _ = fs::remove_dir_all(&root);
+        // A file, a broken directory and a dangling link are refusals naming the target.
+        let (root, registry, _) = case("migrate-already");
+        fs::create_dir_all(registry.join("bridges")).unwrap();
+        chmod(&registry.join("bridges"), 0o700);
+        fs::write(registry.join("bridges/Not_A_Bridge"), b"x").unwrap();
+        fs::create_dir_all(registry.join("bridges/broken")).unwrap();
+        for (label, target) in [
+            ("file", registry.join("bridges/Not_A_Bridge")),
+            ("broken", registry.join("bridges/broken")),
+            ("dangling", root.join("gone-state")),
+        ] {
+            let old = root.join(label);
+            std::os::unix::fs::symlink(&target, &old).unwrap();
+            let (report, code) = migrate_state_with_index(&old, &registry, None, false, None);
+            assert_eq!(code, 1, "{label}: {report}");
+            assert!(
+                report["refused"]
+                    .as_str()
+                    .unwrap()
+                    .contains(target.file_name().unwrap().to_str().unwrap()),
+                "{label}: {report}"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+        // bridges/ as a link, a public directory or a file refuses the dry run itself.
+        for label in ["bridges-link", "bridges-public", "bridges-file"] {
+            let (root, registry, _) = case(label);
+            let state = root.join("state");
+            bridge(&state, "coordinator");
+            match label {
+                "bridges-link" => {
+                    fs::create_dir_all(root.join("elsewhere")).unwrap();
+                    chmod(&root.join("elsewhere"), 0o755);
+                    std::os::unix::fs::symlink(root.join("elsewhere"), registry.join("bridges"))
+                        .unwrap();
+                }
+                "bridges-public" => {
+                    fs::create_dir_all(registry.join("bridges")).unwrap();
+                    chmod(&registry.join("bridges"), 0o755);
+                }
+                _ => fs::write(registry.join("bridges"), b"x").unwrap(),
+            }
+            for apply in [false, true] {
+                let (report, code) = migrate_state_with_index(&state, &registry, None, apply, None);
+                assert_eq!(code, 1, "{label} apply={apply}: {report}");
+                assert!(state.join("bridge.json").is_file());
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+        // No-replace is the rename itself; an index failure is a partial truth, exit 1.
+        let (root, registry, index) = case("migrate-partial");
+        fs::create_dir_all(root.join("standing")).unwrap();
+        assert!(rename_no_replace(&root.join("standing"), &registry).is_err());
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        put_raw(&index, "a.json", b"{");
+        let (report, code) =
+            migrate_state_with_index(&state, &registry, Some("slack"), true, Some(&index));
+        assert_eq!(code, 1, "{report}");
+        assert_eq!(report["applied"], serde_json::json!(true));
+        assert!(
+            report["index"].as_str().unwrap().contains("not updated"),
+            "{report}"
+        );
+        assert!(state.join("bridge.json").is_file(), "the old link works");
+        let _ = fs::remove_dir_all(&root);
+        // Another filesystem gets the copy remedy in the plan, where one stands.
+        let (root, registry, _) = case("migrate-cross");
+        let shm = Path::new("/dev/shm");
+        if shm.is_dir() && fs::metadata(shm).unwrap().dev() != fs::metadata(&root).unwrap().dev() {
+            // Shared memory outlives a PID namespace, so no PID-only
+            // name and nothing standing removed to reuse one: a unique
+            // name made create-new, or the next attempt.
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let state = (0_u64..)
+                .find_map(|attempt| {
+                    let state = shm.join(format!(
+                        "agentctl-3049-{}-{unique}-{attempt}",
+                        std::process::id()
+                    ));
+                    match fs::DirBuilder::new().mode(0o700).create(&state) {
+                        Ok(()) => Some(state),
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => None,
+                        Err(error) => panic!("cross-filesystem state: {error}"),
+                    }
+                })
+                .unwrap();
+            bridge(&state, "coordinator");
+            let (report, code) = migrate_state_with_index(&state, &registry, None, false, None);
+            assert_eq!(code, 1, "{report}");
+            assert!(
+                report["refused"].as_str().unwrap().contains("cp -a"),
+                "{report}"
+            );
+            let _ = fs::remove_dir_all(&state);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_state_proves_the_target_absent_and_keeps_other_index_evidence() {
+        // #3049: a private bridges/ with no search bit cannot prove its
+        // target absent, however the lstat fails, in a plan or a move.
+        for mode in [0o000, 0o400] {
+            let (root, registry, _) = case(&format!("migrate-sealed-{mode:o}"));
+            let state = root.join("state");
+            bridge(&state, "coordinator");
+            let bridges = registry.join("bridges");
+            fs::create_dir_all(bridges.join("slack")).unwrap();
+            chmod(&bridges, mode);
+            for apply in [false, true] {
+                let (report, code) =
+                    migrate_state_with_index(&state, &registry, Some("slack"), apply, None);
+                assert_eq!(code, 1, "mode {mode:o} apply={apply}: {report}");
+                assert!(
+                    report["refused"]
+                        .as_str()
+                        .unwrap()
+                        .contains(&bridges.join("slack").display().to_string()),
+                    "mode {mode:o} apply={apply}: {report}"
+                );
+                assert!(state.join("bridge.json").is_file(), "nothing moved");
+            }
+            chmod(&bridges, 0o700);
+            let _ = fs::remove_dir_all(&root);
+        }
+        // The old hash name is no proof: a proved entry for the old state
+        // is the one replaced, while a copied entry for another state
+        // and corrupt evidence stand for registration to judge.
+        let (root, registry, index) = case("migrate-index-own");
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        let old_entry = register_in(&index, &state, &registry).unwrap();
+        let (report, code) =
+            migrate_state_with_index(&state, &registry, Some("slack"), true, Some(&index));
+        assert_eq!(code, 0, "{report}");
+        assert!(!old_entry.exists(), "its own old entry was replaced");
+        assert_eq!(proved(&index).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+
+        let (root, registry, index) = case("migrate-index-copied");
+        let (state, other) = (root.join("state"), root.join("other"));
+        bridge(&state, "coordinator");
+        bridge(&other, "other");
+        let copied = put_entry(
+            &index,
+            &entry_name(&fs::canonicalize(&state).unwrap()),
+            &fs::canonicalize(&other).unwrap(),
+            &registry,
+        );
+        let copy = fs::read(&copied).unwrap();
+        let (report, code) =
+            migrate_state_with_index(&state, &registry, Some("slack"), true, Some(&index));
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(
+            fs::read(&copied).unwrap(),
+            copy,
+            "another state's entry stands"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let (root, registry, index) = case("migrate-index-corrupt");
+        let state = root.join("state");
+        bridge(&state, "coordinator");
+        let corrupt = put_raw(
+            &index,
+            &entry_name(&fs::canonicalize(&state).unwrap()),
+            b"{",
+        );
+        let (report, code) =
+            migrate_state_with_index(&state, &registry, Some("slack"), true, Some(&index));
+        assert_eq!(code, 1, "{report}");
+        assert!(
+            report["index"].as_str().unwrap().contains("not updated"),
+            "{report}"
+        );
+        assert_eq!(fs::read(&corrupt).unwrap(), b"{", "corrupt evidence stands");
+        assert!(state.join("bridge.json").is_file(), "the old link works");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn registry_and_index_location_edges_are_deliberate() {
+        // A deleted working directory: environment and explicit answer, default stands.
+        assert_eq!(
+            resolve_registry_with_start(None, Path::new(".agentctl"), Some("/env/reg"), None),
+            PathBuf::from("/env/reg")
+        );
+        assert_eq!(
+            resolve_registry_with_start(None, Path::new(".agentctl"), None, None),
+            PathBuf::from(".agentctl")
+        );
+        assert_eq!(
+            resolve_registry_with_start(None, Path::new("/given"), Some("/env"), None),
+            PathBuf::from("/given")
+        );
+        // No derived index from an empty or relative home.
+        for home in ["", "relative-home"] {
+            assert_eq!(
+                index_directory_from(None, None, Some(OsString::from(home))),
+                None
+            );
+        }
+        assert_eq!(
+            index_directory_from(None, Some(OsString::from("rel")), None),
+            None
+        );
+        let root = scratch("registry-edges");
+        let home = root.join("home");
+        let work = home.join("work");
+        fs::create_dir_all(home.join(".agentctl")).unwrap();
+        fs::create_dir_all(work.join(".agentctl")).unwrap();
+        let project = work.join("project");
+        fs::create_dir_all(&project).unwrap();
+        // A nearer link to the plugin home never joins it; the outer registry answers.
+        std::os::unix::fs::symlink(home.join(".agentctl"), project.join(".agentctl")).unwrap();
+        assert_eq!(
+            find_registry_from(&project, Path::new(".agentctl"), Some(&home)),
+            work.join(".agentctl")
+        );
+        // A nearer file does not stop the infallible walk, as documented.
+        let _ = fs::remove_file(project.join(".agentctl"));
+        fs::write(project.join(".agentctl"), b"x").unwrap();
+        assert_eq!(
+            find_registry_from(&project, Path::new(".agentctl"), Some(&home)),
+            work.join(".agentctl")
+        );
+        // The bare spelling is unset; ./.agentctl is explicit.
+        assert_eq!(
+            find_registry_from(&project, Path::new("./.agentctl"), Some(&home)),
+            PathBuf::from("./.agentctl")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

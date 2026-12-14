@@ -436,7 +436,7 @@ def test_cross_registry_bridge_does_not_mark_or_pin(
     import os as _os
 
     index = tmp_path / "index"
-    index.mkdir()
+    index.mkdir(mode=0o700)
     monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
     sessions, _fake, _panes = _fleet(
         tmp_path, monkeypatch, ["lead", "aardvark", "leaf", "aa-worker"])
@@ -457,6 +457,7 @@ def test_cross_registry_bridge_does_not_mark_or_pin(
             "registry": _os.path.realpath(serving),
             "updated_at_millis": 1,
         }))
+        (index / f"{name}.json").chmod(0o600)
 
     register_index(tmp_path / "other-registry")
     assert _listed_names(sessions) == ["lead", "aa-worker", "aardvark", "leaf"]
@@ -885,7 +886,7 @@ def test_bridge_candidates_skip_nul_index_entries(
     import os as _os
 
     index = tmp_path / "index"
-    index.mkdir()
+    index.mkdir(mode=0o700)
     monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
     sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["lead", "aardvark"])
     registry = tmp_path / "registry"
@@ -899,6 +900,7 @@ def test_bridge_candidates_skip_nul_index_entries(
             "state": state_value, "registry": registry_value,
             "updated_at_millis": 1,
         }))
+        (index / f"{name}.json").chmod(0o600)
 
     write_index("nul-state", "x\u0000y", _os.path.realpath(registry))
     write_index("nul-registry", _os.path.realpath(state), "x\u0000y")
@@ -907,3 +909,210 @@ def test_bridge_candidates_skip_nul_index_entries(
     write_index("nul-registry", _os.path.realpath(state),
                 _os.path.realpath(registry))
     assert _listed_names(sessions) == ["aardvark", "lead"]
+
+
+def _discovery_sessions(registry: Path) -> Sessions:
+    registry.mkdir(parents=True, exist_ok=True)
+    return Sessions(cast(HerdrClient, FakeManagedClient()), registry)
+
+
+def _put_index(index: Path, name: str, raw: bytes) -> Path:
+    import os as _os
+
+    index.mkdir(mode=0o700, exist_ok=True)
+    _os.chmod(index, 0o700)
+    path = index / name
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    return path
+
+
+def _entry_bytes(state: object, registry: object, updated: object = 1) -> bytes:
+    import json as _json
+
+    return _json.dumps({
+        "schema": "agentctl-chat-bridge-index/v1", "state": state,
+        "registry": registry, "updated_at_millis": updated}).encode()
+
+
+def test_damaged_bridge_discovery_is_unchecked_never_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3049 chat-lookup-state-failures: the Rust fixtures in this
+    edition — sealed directories do not raise, and damaged entries
+    are named unchecked for every registry."""
+    import os as _os
+
+    # Sealed bridges/ over a valid bridge, then a file and links.
+    for label in ("sealed", "file", "dangling", "linked"):
+        root = tmp_path / label
+        registry, index = root / "registry", root / "index"
+        sessions = _discovery_sessions(registry)
+        monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
+        bridges = registry / "bridges"
+        if label == "sealed":
+            _ordering_bridge(bridges / "slack", "lead", [])
+            bridges.chmod(0o000)
+        elif label == "file":
+            bridges.write_text("x")
+        elif label == "dangling":
+            bridges.symlink_to(root / "gone")
+        else:
+            (root / "elsewhere").mkdir(parents=True)
+            bridges.symlink_to(root / "elsewhere", target_is_directory=True)
+        assert sessions._bridge_discovery() == ([], [bridges]), label
+        if label == "sealed":
+            bridges.chmod(0o700)
+    # A sealed index, then every damaged entry shape at once.
+    registry, index = tmp_path / "entries" / "registry", tmp_path / "entries" / "index"
+    sessions = _discovery_sessions(registry)
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
+    index.mkdir(mode=0o700, parents=True)
+    index.chmod(0o000)
+    assert sessions._bridge_discovery() == ([], [index])
+    index.chmod(0o700)
+    state = tmp_path / "entries" / "state"
+    _ordering_bridge(state, "lead", [])
+    valid = _entry_bytes(str(state), str(registry))
+    paths = [
+        _put_index(index, "a.json", b"{"),
+        _put_index(index, "b.json", _entry_bytes("relative", str(registry))),
+        _put_index(index, "c.json", _entry_bytes(str(state), str(registry), 2**65)),
+        _put_index(index, "d.json", valid + b" GARBAGE"),
+        _put_index(index, "e.json", valid + b" " * (16384 - len(valid)) + b"GARBAGE"),
+        _put_index(index, "f.json", b'{"schema":"x/v1","state":"/s",'
+                   b'"registry":"/r","updated_at_millis":1}'),
+    ]
+    public = _put_index(index, "g.json", valid)
+    public.chmod(0o644)
+    paths.append(public)
+    _os.mkfifo(index / "h.json", 0o600)
+    paths.append(index / "h.json")
+    (index / "i.json").symlink_to(paths[0])
+    paths.append(index / "i.json")
+    found, unchecked = sessions._bridge_discovery()
+    assert found == []
+    assert all(path in unchecked for path in paths), unchecked
+
+
+def test_bridge_index_entry_json_is_one_strict_cross_edition_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3049: the same fixtures as the Rust edition. Unknown fields
+    stand for a newer build, but neither edition may prove an entry
+    the other calls unchecked: duplicate keys at any depth (an
+    escaped spelling included), non-standard or out-of-range numbers,
+    a lone surrogate, nesting past serde's limit, and a time that is
+    no u64 are all one refusal."""
+    registry, index = tmp_path / "registry", tmp_path / "index"
+    sessions = _discovery_sessions(registry)
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
+    state = tmp_path / "state"
+    _ordering_bridge(state, "lead", [])
+    valid = _entry_bytes(str(state), str(registry))
+
+    def with_extra(extra: bytes) -> bytes:
+        return valid[:-1] + b"," + extra + b"}"
+
+    accepted = [
+        ("unknown", with_extra(b'"x":{"y":[1,2.5,true,null]}')),
+        ("past-u64-unknown", with_extra(b'"x":36893488147419103232')),
+        ("minus-zero-unknown", with_extra(b'"x":-0')),
+        ("deepest", with_extra(b'"x":' + b"[" * 126 + b"1" + b"]" * 126)),
+    ]
+    for label, raw in accepted:
+        path = _put_index(index, f"ok-{label}.json", raw)
+        assert Sessions._bridge_index_entry(path) is not None, label
+        path.unlink()
+    damaged = [
+        ("duplicate-unknown", with_extra(b'"x":1,"x":2')),
+        ("duplicate-escaped", with_extra(rb'"x":1,"\u0078":2')),
+        ("duplicate-nested", with_extra(b'"x":{"y":1,"y":2}')),
+        ("duplicate-known", with_extra(b'"state":"/other"')),
+        ("nan", with_extra(b'"x":NaN')),
+        ("infinity", with_extra(b'"x":Infinity')),
+        ("minus-infinity", with_extra(b'"x":-Infinity')),
+        ("surrogate-value", with_extra(rb'"x":"\ud800"')),
+        ("surrogate-key", with_extra(rb'"\ud800":1')),
+        ("out-of-range", with_extra(b'"x":1e999')),
+        ("huge-integer", with_extra(b'"x":1' + b"0" * 400)),
+        ("too-deep", with_extra(b'"x":' + b"[" * 127 + b"1" + b"]" * 127)),
+        ("minus-zero-time",
+         valid.replace(b'"updated_at_millis": 1', b'"updated_at_millis": -0')),
+        ("float-time",
+         valid.replace(b'"updated_at_millis": 1', b'"updated_at_millis": 1.0')),
+    ]
+    paths = []
+    for label, raw in damaged:
+        assert raw != valid, label
+        path = _put_index(index, f"{label}.json", raw)
+        assert Sessions._bridge_index_entry(path) is None, label
+        paths.append(path)
+    found, unchecked = sessions._bridge_discovery()
+    assert found == []
+    assert all(path in unchecked for path in paths), unchecked
+
+
+def test_bridge_discovery_caps_conflicts_and_physical_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3049: temporary flood is noise, JSON and bridges floods name
+    their truncation, conflicts choose nobody, and link spellings of
+    one state or one gone state are one thing."""
+    import os as _os
+    import shutil
+
+    registry, index = tmp_path / "registry", tmp_path / "index"
+    sessions = _discovery_sessions(registry)
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
+    index.mkdir(mode=0o700)
+    for number in range(600):
+        (index / f".t{number}.tmp").write_text("x")
+    state = tmp_path / "state"
+    _ordering_bridge(state, "lead", [])
+    _put_index(index, "zzzz.json", _entry_bytes(str(state), str(registry)))
+    found, unchecked = sessions._bridge_discovery()
+    assert len(found) == 1 and unchecked == []
+    for number in range(300):
+        _put_index(index, f"a{number:04}.json", b"{")
+    found, unchecked = sessions._bridge_discovery()
+    assert found == [] and index in unchecked
+    shutil.rmtree(index)
+    for number in range(300):
+        (registry / "bridges" / f"a{number:04}").mkdir(parents=True)
+    found, unchecked = sessions._bridge_discovery()
+    assert registry / "bridges" in unchecked and len(unchecked) == 257
+    shutil.rmtree(registry / "bridges")
+    # Duplicate and placement conflicts, then one bridge by link spellings.
+    other = tmp_path / "other"
+    other.mkdir()
+    _put_index(index, "000.json", _entry_bytes(str(state), str(other)))
+    _put_index(index, "zzz.json", _entry_bytes(str(state), str(registry)))
+    assert sessions._bridge_discovery() == ([], [state])
+    shutil.rmtree(index)
+    (registry / "bridges").mkdir()
+    (registry / "bridges" / "slack").symlink_to(state, target_is_directory=True)
+    _put_index(index, "a.json", _entry_bytes(str(state), str(other)))
+    found, unchecked = sessions._bridge_discovery()
+    assert found == [] and len(unchecked) == 1
+    shutil.rmtree(index)
+    alias, registry_alias = tmp_path / "alias", tmp_path / "registry-alias"
+    alias.symlink_to(state, target_is_directory=True)
+    registry_alias.symlink_to(registry, target_is_directory=True)
+    _put_index(index, "a.json", _entry_bytes(str(alias), str(registry_alias)))
+    found, unchecked = sessions._bridge_discovery()
+    assert len(found) == 1 and unchecked == []
+    # Hard links are the identity seam a bind mount exercises; every
+    # spelling of one gone state is one unchecked path.
+    (tmp_path / "one").write_text("x")
+    _os.link(tmp_path / "one", tmp_path / "two")
+    assert Sessions._bridge_path_key(tmp_path / "one") \
+        == Sessions._bridge_path_key(tmp_path / "two")
+    shutil.rmtree(index)
+    shutil.rmtree(registry / "bridges")
+    (registry / "bridges").mkdir()
+    for name in ("a", "b"):
+        (registry / "bridges" / name).symlink_to(tmp_path / "gone")
+    _put_index(index, "a.json", _entry_bytes(str(tmp_path / "gone"), str(registry)))
+    found, unchecked = sessions._bridge_discovery()
+    assert found == [] and len(unchecked) == 1

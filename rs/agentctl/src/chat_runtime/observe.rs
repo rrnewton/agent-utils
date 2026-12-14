@@ -528,22 +528,41 @@ impl BridgeState {
     }
 
     /// The process holding this state's runner lease, that is the running `chat run`, if any.
+    /// Exclusive contention is proved first ([`Self::runner_lease_held`]), so a shared probe
+    /// lock or a link at `.run.lock` to an unrelated locked file names no runner (#3049
+    /// chat-lookup-state-failures); `/proc/locks` then only names the holder it can see.
     #[must_use]
     pub fn runner_pid(&self) -> Option<u64> {
-        crate::lock_wait::holder_of(&self.root.join(".run.lock"))
+        self.runner_lease_held()
+            .then(|| crate::lock_wait::holder_of(&self.root.join(".run.lock")))
+            .flatten()
     }
 
-    /// Whether this state's runner lease is held, when [`Self::runner_pid`] found no holder.
+    /// Whether this state's runner lease is held exclusively.
     /// `/proc/locks` leaves out a lock whose holder is in a PID namespace the reader cannot see,
     /// as from a sandboxed shell with its own `/proc`, so `chat health` there called a running
-    /// bridge down (#2338). This tries a shared lock on the lease without waiting and releases
-    /// it at once: refused means a runner holds the lease. A runner starting in that instant
-    /// tries its lease again ([`BridgeState::acquire_runner_lease`]).
+    /// bridge down (#2338). This tries a shared lock without waiting on a proved private
+    /// regular `.run.lock` of this user, no link followed and no pipe waited on, and releases
+    /// it at once: refused means an exclusive holder, the only kind a runner takes. An absent
+    /// or damaged lock is stopped, because no runner could have taken its lease through it.
+    /// A runner starting in that instant tries its lease again
+    /// ([`BridgeState::acquire_runner_lease`]).
     #[must_use]
     pub fn runner_lease_held(&self) -> bool {
-        let Ok(file) = fs::File::open(self.root.join(".run.lock")) else {
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.root.join(".run.lock"))
+        else {
             return false;
         };
+        // SAFETY: geteuid has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        if !file.metadata().is_ok_and(|metadata| {
+            metadata.is_file() && metadata.uid() == uid && metadata.mode() & 0o077 == 0
+        }) {
+            return false;
+        }
         match fs2::FileExt::try_lock_shared(&file) {
             Ok(()) => {
                 let _ = fs2::FileExt::unlock(&file);

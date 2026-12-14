@@ -1217,8 +1217,9 @@ pub struct BindingsListing {
 /// read-only: active bindings oldest first, plus ended ones when
 /// `all`. With `state_root` the listing covers that one bridge;
 /// without it, every bridge registered for discovery in `registry`,
-/// with any registered bridge discovery could not inspect named
-/// unchecked. A bridge whose bindings cannot be read fails the
+/// with damaged, crowded or conflicting discovery evidence and any
+/// bridge it could not inspect named unchecked (#3049). A bridge whose
+/// bindings cannot be read fails the
 /// listing naming its path — a check-first command never reports
 /// "none" from an unreadable file. Matching is by name or generation
 /// token, so a binding stranded under a pre-rename name lists under

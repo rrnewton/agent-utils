@@ -2048,6 +2048,45 @@ def test_registry_discovery_stops_at_a_symlinked_or_slashed_home(tmp_path: Path)
     assert cli.resolve_registry(".agentctl", cwd=repo, environ={}, home=alias) == ".agentctl"
 
 
+def test_registry_and_index_location_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3049: a deleted cwd keeps explicit and environment registries,
+    a nearer plugin-home link or file does not join or stop the walk,
+    the bare spelling is unset, and no relative home derives an index."""
+    here = Path.cwd()
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    os.chdir(gone)
+    gone.rmdir()
+    try:
+        assert cli.resolve_registry(
+            ".agentctl", environ={"AGENTCTL_REGISTRY": "/env/reg"}) == "/env/reg"
+        assert cli.resolve_registry(".agentctl", environ={}) == ".agentctl"
+        assert cli.resolve_registry("/given", environ={}) == "/given"
+    finally:
+        os.chdir(here)
+    home, work = tmp_path / "home", tmp_path / "home" / "work"
+    (home / ".agentctl").mkdir(parents=True)
+    (work / ".agentctl").mkdir(parents=True)
+    project = work / "project"
+    project.mkdir()
+    (project / ".agentctl").symlink_to(home / ".agentctl", target_is_directory=True)
+    assert cli.resolve_registry(
+        ".agentctl", cwd=project, environ={}, home=home) == str(work / ".agentctl")
+    (project / ".agentctl").unlink()
+    (project / ".agentctl").write_text("x")
+    assert cli.resolve_registry(
+        ".agentctl", cwd=project, environ={}, home=home) == str(work / ".agentctl")
+    assert cli.resolve_registry(
+        "./.agentctl", cwd=project, environ={}, home=home) == "./.agentctl"
+    monkeypatch.delenv("AGENTCTL_CHAT_BRIDGE_INDEX", raising=False)
+    monkeypatch.delenv("XDG_STATE_HOME", raising=False)
+    for value in ("", "relative-home"):
+        monkeypatch.setenv("HOME", value)
+        assert Sessions._bridge_index_directory() is None
+
+
 def _write_required_env_config(tmp_path: Path, document: dict[str, object]) -> Path:
     subprocess.run(["/usr/bin/git", "init", "-q", str(tmp_path)], check=True)
     (tmp_path / ".gitignore").write_text(".agentctl/\n", encoding="utf-8")

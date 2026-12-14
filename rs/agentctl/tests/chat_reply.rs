@@ -468,9 +468,11 @@ fn chat_reply_exits_75_when_a_short_reply_id_waits_for_an_unusable_alias_record(
 fn index_naming(scratch: &Scratch, states: &[&Path]) -> PathBuf {
     let index = scratch.root.join("index");
     fs::create_dir_all(&index).expect("index directory");
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o700)).expect("private index");
     for (number, state) in states.iter().enumerate() {
+        let entry = index.join(format!("{number:016x}.json"));
         fs::write(
-            index.join(format!("{number:016x}.json")),
+            &entry,
             serde_json::to_vec(&json!({
                 "schema": agentctl::chat_lookup::INDEX_SCHEMA,
                 "state": fs::canonicalize(state).expect("canonical state"),
@@ -480,6 +482,7 @@ fn index_naming(scratch: &Scratch, states: &[&Path]) -> PathBuf {
             .expect("entry JSON"),
         )
         .expect("write index entry");
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).expect("private entry");
     }
     index
 }
@@ -610,6 +613,11 @@ fn a_bridge_under_the_registrys_bridges_directory_is_found_without_the_index() {
         .join("registry")
         .join(agentctl::chat_lookup::BRIDGES);
     fs::create_dir_all(&bridges).expect("bridges directory");
+    fs::set_permissions(
+        scratch.root.join("registry"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("private registry");
     std::os::unix::fs::symlink(&scratch.state, bridges.join("worker")).expect("link the state");
     assert_stored(
         &scratch.chat(
@@ -660,6 +668,11 @@ fn migrate_state_moves_the_state_into_the_registry_and_the_old_path_keeps_workin
         .as_str()
         .is_some_and(|reason| reason.contains("does not exist")));
     fs::create_dir(scratch.root.join("registry")).expect("registry");
+    fs::set_permissions(
+        scratch.root.join("registry"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("private registry");
     // A dry run prints the plan and moves nothing.
     let plan = scratch.chat(&["migrate-state", "--bridge-state", &state], &[]);
     assert_eq!(plan.code, Some(0), "{}{}", plan.stdout, plan.stderr);
@@ -731,6 +744,11 @@ fn migrate_state_never_replaces_an_existing_bridge() {
     let state = scratch.state.to_str().expect("UTF-8 state").to_owned();
     let taken = scratch.root.join("registry").join("bridges").join("worker");
     fs::create_dir_all(&taken).expect("an existing bridge");
+    fs::set_permissions(
+        taken.parent().expect("bridges"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("private bridges");
     let refused = scratch.chat(&["migrate-state", "--bridge-state", &state, "--apply"], &[]);
     assert_eq!(refused.code, Some(1), "{}", refused.stdout);
     assert!(
