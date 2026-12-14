@@ -1,12 +1,13 @@
 ---
 title: 'wrkslots-missing-sidecar-red-control: the missing-sidecar regression test could not fail on a broken compare'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-11-21T10:15:00-05:00
-updated_at: 2026-11-21T10:15:00-05:00
+updated_at: 2026-12-14T22:00:00+00:00
+closed_at: 2026-12-14T22:00:00+00:00
 ---
 
 # Description
@@ -41,3 +42,7 @@ exercise the public reload (`_load_prepared_private_finish`) as before.
 
 Follow-up to #2041 wrkslots-deferred-finish-journal-race; the sidecarred
 inventories themselves are #1757.
+
+## Close note
+
+Test already calls _finish_journals_equal directly on shrunk journal after unlink and asserts StateError sidecar, then reload; passes. Always-equal/swallow stubs necessarily fail that raises assertion.
