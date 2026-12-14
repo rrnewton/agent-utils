@@ -657,7 +657,7 @@ test("`#624 voice-page-modularity`: the quoted words' and the quick-reply box's 
       placeSelectionChip: () => log.push("place chip"),
     });
     assert.deepStrictEqual(log, ["listen document selectionchange",
-      "listen left:selection-chip mousedown", "listen left:selection-chip click", "listen left:read-steer-quote mousedown", "listen left:read-steer-quote click",
+      "listen left:selection-chip mousedown", "listen left:selection-chip pointerdown", "listen left:selection-chip click", "listen left:read-steer-quote mousedown", "listen left:read-steer-quote pointerdown", "listen left:read-steer-quote click",
       "listen left:selection-chip-dismiss mousedown", "listen left:selection-chip-dismiss pointerdown", "listen left:selection-chip-dismiss click",
       "listen quick-reply-dock click", "listen quick-reply-send click", "listen quick-reply-cancel click", "listen quick-reply-discard-yes click",
       "listen quick-reply-discard-yes keydown", "listen quick-reply-discard-no keydown", "listen quick-reply-discard-no click",

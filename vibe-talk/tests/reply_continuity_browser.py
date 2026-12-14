@@ -1545,8 +1545,8 @@ def drafts_walk(walk: Walk) -> None:
     walk.wait_for("() => !document.getElementById('drafts-list').hidden", "drafts: list did not open for trash")
     trash = "#drafts-list-rows .drafts-list-row:has(.drafts-list-words:has-text(\"quick draft\")) .drafts-list-trash"
     walk.check(page.locator(trash).count() == 1, "drafts: no trashcan on the quick row")
-    box = page.locator(trash).bounding_box()
-    walk.check(bool(box) and box["width"] >= 44 and box["height"] >= 44, f"drafts: trash target {box}")
+    trash_box = page.locator(trash).bounding_box()
+    walk.check(trash_box is not None and trash_box["width"] >= 44 and trash_box["height"] >= 44, f"drafts: trash target {trash_box}")
     walk.press(trash)
     walk.wait_for("() => !document.getElementById('drafts-list').hidden && document.querySelectorAll('#drafts-list-rows .drafts-list-row').length === 1",
                   "drafts: trash closed the menu or left both rows")

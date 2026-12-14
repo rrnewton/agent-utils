@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.6 — 2026-12-14
+
+Test inventories for the quote chip's touch listener and drafts trash.
+
 ## 0.5.5 — 2026-12-14
 
 Each row of the prior-drafts menu has a trashcan (and Delete on a focused row) that deletes that draft in place (#3214).
