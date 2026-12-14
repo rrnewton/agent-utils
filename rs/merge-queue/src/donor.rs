@@ -1980,9 +1980,21 @@ impl Store {
             // The job is queued again for the sweep to cancel (or, if the
             // base settles, to run), and the donor is neither probed nor
             // paused for it (donor side, in `Worker::validate`).
-            let stale_job = crate::validate::stale_base_refusal(&receipt.log_tail).is_some()
-                || cause_field
-                    .is_some_and(|field| crate::validate::stale_base_refusal(field).is_some());
+            let bad_row = receipt.log_tail.contains("bad line in ")
+                || receipt.log_tail.contains("unknown outcome in ")
+                || receipt.log_tail.contains("invalid test id in ")
+                || receipt.log_tail.contains("non-UTF-8 results in ")
+                || receipt.log_tail.contains("unreadable results in ");
+            if bad_row {
+                job.history.push(format!(
+                    "bad-result-row parsed rows: {:?}",
+                    receipt.results.results
+                ));
+            }
+            let stale_job = !bad_row
+                && (crate::validate::stale_base_refusal(&receipt.log_tail).is_some()
+                    || cause_field
+                        .is_some_and(|field| crate::validate::stale_base_refusal(field).is_some()));
             if stale_job {
                 job.lease = None;
                 job.state = if job.candidate_gone.is_some() {
@@ -2033,8 +2045,14 @@ impl Store {
             // it blocks every validation on the host until an attested
             // recovery, so it records a host fault at once (the donor
             // pauses claiming) instead of counting as transient.
-            if let Some(quarantine) = crate::validate::validate_quarantine(&receipt.log_tail)
-                .or_else(|| cause_field.and_then(crate::validate::validate_quarantine))
+            if let Some(quarantine) = (!bad_row)
+                .then(|| crate::validate::validate_quarantine(&receipt.log_tail))
+                .flatten()
+                .or_else(|| {
+                    (!bad_row)
+                        .then(|| cause_field.and_then(crate::validate::validate_quarantine))
+                        .flatten()
+                })
             {
                 job.lease = None;
                 job.state = if job.candidate_gone.is_some() {
@@ -2060,8 +2078,9 @@ impl Store {
                      no strike, the donor is paused"
                 ));
             }
-            let paced_receipt = crate::validate::gh_paced_refusal(&receipt.log_tail)
-                || cause_field.is_some_and(crate::validate::gh_paced_refusal);
+            let paced_receipt = !bad_row
+                && (crate::validate::gh_paced_refusal(&receipt.log_tail)
+                    || cause_field.is_some_and(crate::validate::gh_paced_refusal));
             if paced_receipt {
                 job.lease = None;
                 job.state = if job.candidate_gone.is_some() {
@@ -2086,7 +2105,7 @@ impl Store {
                      no strike (pacing), the job is queued again"
                 ));
             }
-            if !paced_receipt {
+            if !paced_receipt && !bad_row {
                 if let Some((true, reason)) =
                     crate::validate::could_not_run_scope(&receipt.log_tail)
                 {
@@ -3992,7 +4011,11 @@ impl Worker<'_> {
             }
             // A validator this host cannot execute says nothing about the candidate: no
             // receipt, and another donor (or this one, once fixed) takes the job.
-            if let Some(why) = &ran.cannot_execute {
+            if let Some(why) = ran
+                .cannot_execute
+                .as_ref()
+                .filter(|why| !why.starts_with("bad-result-row:"))
+            {
                 *backoff
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -5607,6 +5630,33 @@ mod unit {
             .unwrap_err();
         assert!(error.contains("queued again"), "{error}");
         assert!(store.host_fault_list().is_empty());
+    }
+
+    #[test]
+    fn a_bad_row_receipt_counts_to_the_bound_despite_probe_pass_and_markers() {
+        let mut store = Store::new(&temp("bad-row-bound"));
+        store.could_not_run_limit = 2;
+        publish(&store, "c1");
+        for round in 0..2 {
+            store.record_probe_result("d1", true);
+            let claimed = store.claim("d1", "h1", 1).unwrap().expect("a job");
+            let token = claimed.lease.as_ref().unwrap().token.clone();
+            let mut receipt = refused_receipt(&claimed, "d1",
+                "GH-PACED REFUSED validate quarantine busy\nMQ_COULD_NOT_RUN_SCOPE: host bad line in results line 2: expected value");
+            receipt.results.record(crate::tests::TestResult {
+                id: crate::tests::TestId::step("t0"),
+                outcome: crate::tests::Outcome::Fail,
+                duration_ms: None,
+                log: None,
+            });
+            let _ = store.report(&claimed.id, &token, receipt).unwrap_err();
+            let after = store.read(&claimed.id).unwrap();
+            assert_eq!(after.could_not_run.len(), round + 1, "{after:?}");
+            assert!(after.history.join("\n").contains("t0"), "{after:?}");
+            if round == 1 {
+                assert_eq!(after.state, JobState::Cancelled, "{after:?}");
+            }
+        }
     }
 
     #[test]

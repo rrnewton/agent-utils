@@ -5,6 +5,23 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.1] - 2026-12-13
+
+### Fixed
+
+- A bad results row now outranks an early-red verdict instead of being
+  dropped by it, and present-but-non-UTF-8 or unreadable results are
+  refused as host-scope could-not-run rather than ignored (an absent
+  file is still absent; the valid prefix of non-UTF-8 results is kept).
+  Bad-row details no longer embed the raw row, outcome, or test id, so
+  marker-like text cannot be reclassified as pacing, quarantine, or a
+  stale base. A donor sends the refusal on the existing
+  `merge-queue-receipt/v1` receipt instead of declining without one: the
+  queue records the parsed rows and counts the refusal toward the
+  could-not-run bound despite probe-pass, pacing, quarantine, and flap
+  markers. Partial fix; #929 merge-queue-unparseable-result-row stays
+  open for its diagnosis edges and causal early/donor tests.
+
 ## [0.1.0] - 2026-12-13
 
 ### Changed

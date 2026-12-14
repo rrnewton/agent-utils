@@ -20,3 +20,5 @@ Any unparseable row (bad line, unknown outcome, invalid test id) makes validatio
 Bad row: could-not-run host scope, run does not stop, not ejected/struck. Same bad row every attempt parked after bound with notification. One good fail + one bad: could-not-run not red, good row in record. Unknown outcome and invalid id same.
 
 [spacecraft-preview] Audit: basic bad-row test passes, but early-red, donor receipt and non-UTF8/unreadable results remain. Owner-sized.
+
+[spacecraft-preview] Partial: early/nonUTF8/sanitized bad rows and donor receipt bound. Remainder: diagnosis edges (bad-JSON/overflow mislabelled invalid test id with no parse error, synthesized selection rows on empty bad/non-UTF8 results, non-UTF-8 in a killed unterminated tail, untruncated unreadable detail) and causal early/donor CLI tests (donor bound hand-crafts a never-produced string; early test sleeps 30s with no elapsed/trigger/good-row assertion, no early-verdict case).

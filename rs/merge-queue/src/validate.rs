@@ -1375,7 +1375,34 @@ impl Validator for CommandValidator {
         // it makes this validation could-not-run (host scope), with the rows
         // that did parse kept for diagnosis and no verdict from any of them.
         let mut bad_row: Option<String> = None;
-        if let Ok(text) = std::fs::read_to_string(&results_path) {
+        let results_text = match std::fs::read(&results_path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(text) => Some(text),
+                Err(error) => {
+                    bad_row = Some(truncate_detail(&format!(
+                        "non-UTF-8 results in {}",
+                        results_path.display()
+                    )));
+                    Some(String::from_utf8_lossy(&error.into_bytes()).into_owned())
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                bad_row = Some(format!(
+                    "unreadable results in {}: {error}",
+                    results_path.display()
+                ));
+                None
+            }
+        };
+        if let Some(text) = results_text.map(|text| {
+            if finished.early_red && !text.ends_with('\n') {
+                text.rfind('\n')
+                    .map_or_else(String::new, |i| text[..=i].to_owned())
+            } else {
+                text
+            }
+        }) {
             for (index, line) in text.lines().enumerate() {
                 if line.trim().is_empty() {
                     continue;
@@ -1383,10 +1410,10 @@ impl Validator for CommandValidator {
                 let line_no = index + 1;
                 let parsed: ResultLine = match serde_json::from_str(line) {
                     Ok(parsed) => parsed,
-                    Err(error) => {
+                    Err(_) => {
                         bad_row.get_or_insert_with(|| {
                             truncate_detail(&format!(
-                                "bad line in {} line {line_no}: {error}: {line}",
+                                "invalid test id in {} line {line_no}",
                                 results_path.display()
                             ))
                         });
@@ -1396,8 +1423,7 @@ impl Validator for CommandValidator {
                 let Some(outcome) = Outcome::parse(&parsed.outcome) else {
                     bad_row.get_or_insert_with(|| {
                         truncate_detail(&format!(
-                            "unknown outcome {:?} in {} line {line_no}",
-                            parsed.outcome,
+                            "unknown outcome in {} line {line_no}",
                             results_path.display()
                         ))
                     });
@@ -1405,10 +1431,10 @@ impl Validator for CommandValidator {
                 };
                 let id = match TestId::parse(&parsed.id) {
                     Ok(id) => id,
-                    Err(error) => {
+                    Err(_) => {
                         bad_row.get_or_insert_with(|| {
                             truncate_detail(&format!(
-                                "bad line in {} line {line_no}: {error}",
+                                "invalid test id in {} line {line_no}",
                                 results_path.display()
                             ))
                         });
@@ -1445,7 +1471,7 @@ impl Validator for CommandValidator {
         } = finished;
         let early_red = finished.early_red;
         let interrupted = finished.interrupted.clone();
-        if early_red {
+        if early_red && bad_row.is_none() {
             // Stopped at the first streamed deterministic failure or at the runner's early
             // verdict: the verdicts seen so far are the result, with the verdict's test failed;
             // unreported tests carry no outcome and are not required.
@@ -1525,10 +1551,8 @@ impl Validator for CommandValidator {
         let bad_refused = bad_row.is_some() && !cancelled;
         if bad_refused {
             refused = true;
-            if cannot_execute.is_none() {
-                if let Some(detail) = &bad_row {
-                    cannot_execute = Some(format!("could not run: {detail}"));
-                }
+            if let Some(detail) = &bad_row {
+                cannot_execute = Some(format!("bad-result-row: could not run: {detail}"));
             }
             if let Some(detail) = &bad_row {
                 if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&log) {
@@ -2465,6 +2489,11 @@ mod unit {
                 "badid",
                 r#"echo '{"id":"::x","outcome":"fail"}' >> "$MQ_RESULTS"; exit 1"#,
             ),
+            ("nonutf8", r#"printf '\377\n' >> "$MQ_RESULTS"; exit 0"#),
+            (
+                "early",
+                r#"echo 'not json' >> "$MQ_RESULTS"; echo 'RERUN-EXEMPT: t0'; echo '{"id":"t0","outcome":"fail"}' >> "$MQ_RESULTS"; sleep 30"#,
+            ),
             (
                 "mixed",
                 r#"echo '{"id":"t0","outcome":"fail"}' >> "$MQ_RESULTS"; echo 'not json' >> "$MQ_RESULTS"; exit 1"#,
@@ -2484,7 +2513,7 @@ mod unit {
             let why = ran.cannot_execute.as_deref().unwrap_or_default();
             assert!(why.contains("could not run"), "{tag}: {why}");
             assert!(
-                why.contains("line 1") || why.contains("line 2"),
+                why.contains("line 1") || why.contains("line 2") || why.contains("non-UTF-8"),
                 "{tag}: {why}"
             );
             assert!(why.len() <= 340, "{tag}: {why}");
