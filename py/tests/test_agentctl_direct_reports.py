@@ -697,3 +697,15 @@ def test_refusal_shell_quotes_the_registry(
     with pytest.raises(AgentRefused) as raised:
         manager._check_direct_report_cap("ninth")
     assert f"--registry '{manager.registry}' stop report-a" in str(raised.value)
+
+
+def test_status_names_the_owner_principal_only_for_the_coordinator(
+    tmp_path: Path,
+) -> None:
+    registry = tmp_path / "registry"
+    _record(registry, "coord", lifecycle="stopped")
+    _record(registry, "lane", lifecycle="stopped")
+    _designate(registry, "coord")
+    manager = ManagedAgents(cast(HerdrClient, FakeManagedClient()), registry)
+    assert manager.status("coord")["owner_principal"] == "owner"
+    assert "owner_principal" not in manager.status("lane")

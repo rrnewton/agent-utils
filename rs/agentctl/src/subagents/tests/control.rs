@@ -543,6 +543,15 @@ fn the_tree_hangs_every_agent_under_its_manager_and_the_rest_under_the_coordinat
     let tree = manager.tree().unwrap();
     assert_eq!(tree["coordinator"], "coordinator");
     assert_eq!(tree["owner_principal"], "owner");
+    assert_eq!(
+        manager.status("coordinator").unwrap()["owner_principal"],
+        "owner"
+    );
+    assert!(manager
+        .status("worker")
+        .unwrap()
+        .get("owner_principal")
+        .is_none());
     assert_eq!(tree["agents"], 4);
     let roots = tree["roots"].as_array().unwrap();
     assert_eq!(roots.len(), 1);

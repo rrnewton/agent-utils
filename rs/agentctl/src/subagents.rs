@@ -16534,6 +16534,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // Direct children in this registry (#1904), beside the managed_by
         // edge record_row already carries, for a per-lieutenant scan.
         result["children_count"] = json!(self.children_count(agent_name));
+        // Display only (#2987 owner-principal-marker): the designated
+        // coordinator names its principal; no record or edge is created.
+        if self.designated_coordinator().ok().flatten().as_deref() == Some(agent_name) {
+            result["owner_principal"] = json!("owner");
+        }
         // A lean or guarded agent says so (#2322/#2994), from its profile's current setting,
         // which every launch renders.
         if let Some(profile) = self.profile_for_record(&record) {

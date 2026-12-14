@@ -3319,8 +3319,9 @@ The last three are Muse model-failed rows at column zero (#3100), repeated rows
 in the last window are counted in the notice, none is auto-recovered, and the
 designated coordinator's own check notices them past its queue instead of
 prompts alone. Nothing restarts anybody. `agentctl tree` shows an owner-principal
-marker above the designated coordinator, display only; the status half
-remains in #2987. An hourly dry-run health sweep in the watch
+marker above the designated coordinator, display only, and status names
+the principal for that coordinator; the notify edge remains in #2987. An
+hourly dry-run health sweep in the watch
 report reads the coordinator first; `--health-monitor NAME` (off by default)
 wakes that agent with findings, rate-limited, and forbids stop or restart.
 Unrecognised error wording still

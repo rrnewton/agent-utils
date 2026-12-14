@@ -7058,6 +7058,10 @@ class ManagedAgents:
             deadline=deadline, timeout=timeout)
         # Name a terminal another registry also records (#1683): two registries
         # driving one pane is easy to miss from either side.
+        # Display only (#2987 owner-principal-marker): the designated
+        # coordinator names its principal; no record or edge is created.
+        if self._designated_name(self._ordering_documents()) == name:
+            result["owner_principal"] = "owner"
         shared_terminals = self._shared_terminal_findings([record])
         if shared_terminals:
             result["shared_terminals"] = shared_terminals
