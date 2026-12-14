@@ -1611,7 +1611,19 @@ Confinement does not rest on allow-lists: installed plugin hooks can
 answer `allow` and bypass them. A hook `deny` and a settings `deny`
 rule hold even under `--dangerously-skip-permissions`, so the profile
 keeps its bypass flag (#1822) and nothing parks on a prompt (measured
-with Claude Code 2.1.319).
+with Claude Code 2.1.319). The hook reads the plain forms as the tools
+do (#3052 lean-hook-shell-escapes): the rendered settings pin one
+absolute `AGENTCTL_REGISTRY` and `GIT_OPTIONAL_LOCKS=0`, a registry
+global stands only before the subcommand and names only that registry,
+GNU abbreviations, a writing `file` or `uniq` operand, a `/dev/tcp`
+redirection and the program-naming git options refuse, an extra
+command is exact, and a queued bare slash command may name an own lane
+or the children. It is an opt-in guard for a cooperative coordinator,
+not a security boundary: what an expansion or a glob becomes (the
+`uniq` count excepted), which binary a path or backend option names,
+and configuration the policy does not know (a bridge or teams state,
+repository and tool drivers) are named residuals in the guide. No
+harness cell moves.
 
 - **Claude Code**: supported. It is rendered at `start`, and again at
   every relaunch through `finish_launch_plan` (revive, restore, restart,

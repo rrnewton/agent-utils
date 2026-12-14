@@ -18,7 +18,14 @@
 //!
 //! The classifier here is conservative on purpose: it understands a small, safe subset of shell
 //! (words, quotes, pipes, `&&`, `||`, `;`, and redirection to `/dev/null`) and refuses anything
-//! it does not understand.
+//! it does not understand. It is an opt-in guard for a cooperative coordinator, not a security
+//! boundary (#3052 lean-hook-shell-escapes, under #2994's bound): it stops the plainly spelled
+//! long, writing and other-team commands a coordinator reaches for by habit -- a GNU abbreviation
+//! read as the option it names, a registry named after the subcommand, an output operand a glob
+//! would supply -- and it does not model what an expansion or a glob becomes, prove which binary
+//! a path or a caller-chosen backend option names, or pin configuration the policy does not know
+//! (a bridge state, a teams file, repository and tool drivers). The Bash ceiling is the part the
+//! harness enforces whatever the words mean.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -245,6 +252,14 @@ pub(crate) fn shell_quote(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
 
+/// The registry as one absolute path (#3052): the hook and the rendered
+/// `AGENTCTL_REGISTRY` name the same directory whatever working directory
+/// a Bash call stands in, so a bare `agentctl` means the registry the hook
+/// checked rather than the nearest ancestor or an ambient value.
+fn absolute_registry(registry: &Path) -> PathBuf {
+    std::path::absolute(registry).unwrap_or_else(|_| registry.to_path_buf())
+}
+
 /// The hook command line the settings run before every tool call. It ends in `|| exit 2`, so a
 /// hook that cannot run (a missing binary exits 127, a non-blocking error to Claude Code) blocks
 /// the call instead of letting it through.
@@ -252,7 +267,7 @@ pub(crate) fn hook_command(launch: &LeanLaunch<'_>) -> String {
     let mut words = vec![
         launch.agentctl.display().to_string(),
         "--registry".to_owned(),
-        launch.registry.display().to_string(),
+        absolute_registry(launch.registry).display().to_string(),
         "lean-hook".to_owned(),
         "--agent".to_owned(),
         launch.agent.to_owned(),
@@ -284,6 +299,10 @@ pub(crate) fn lean_settings(launch: &LeanLaunch<'_>) -> Value {
             "BASH_DEFAULT_TIMEOUT_MS": milliseconds,
             "BASH_MAX_TIMEOUT_MS": milliseconds,
             "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+            // #3052: a bare agentctl means this registry, and a git read
+            // refreshes no index. The lean environment wins the merge.
+            "AGENTCTL_REGISTRY": absolute_registry(launch.registry).display().to_string(),
+            "GIT_OPTIONAL_LOCKS": "0",
         },
         "permissions": {"deny": deny},
         "hooks": {"PreToolUse": [{
@@ -666,13 +685,30 @@ fn decide_bash(
         .as_str()
         .ok_or("the Bash call has no command")?;
     let limit = policy.bash_timeout_seconds;
-    if input["run_in_background"].as_bool() == Some(true) {
+    // A present field of the wrong type is input the hook cannot read
+    // (#3052), like a missing command; null stands for the absent field.
+    // Claude Code's own ceiling still holds either way, so this is
+    // fail-closed hygiene, not a second limit.
+    let background = match &input["run_in_background"] {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        _ => return Err("the Bash call's run_in_background is not a boolean".to_owned()),
+    };
+    let timeout = match &input["timeout"] {
+        Value::Null => None,
+        value => Some(
+            value
+                .as_u64()
+                .ok_or("the Bash call's timeout is not a whole number of milliseconds")?,
+        ),
+    };
+    if background {
         return Ok(Decision::Deny(format!(
             "coordinator-lean: background Bash is off for a lean coordinator. {}",
             policy.way_out()
         )));
     }
-    if let Some(timeout) = input["timeout"].as_u64() {
+    if let Some(timeout) = timeout {
         if timeout > limit * 1000 {
             return Ok(Decision::Deny(format!(
                 "coordinator-lean: Bash calls are limited to {limit} s (this one asked for {} ms). \
@@ -693,10 +729,21 @@ fn decide_bash(
     }
 }
 
+/// What a word's text alone does not say (#3052): an unquoted expansion
+/// can become several words and an unquoted glob can become several names,
+/// where the quoted forms stay one word. Only a rule whose operand count
+/// decides a write (`uniq`) reads it; the classifier does not model what
+/// either becomes.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct WordShape {
+    unquoted_expansion: bool,
+    glob: bool,
+}
+
 /// One lexical piece of a command line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Token {
-    Word(String),
+    Word(String, WordShape),
     /// `;`, `&&`, `||` or a newline: the next command starts.
     Separator,
     /// `|`: the next command reads this one's output.
@@ -802,6 +849,14 @@ fn redirection(chars: &[char], index: usize, descriptor: Option<&str>) -> Result
                 if target.is_empty() {
                     return Err("an input redirection needs a plain file name".to_owned());
                 }
+                // Bash, not the filesystem, owns these two paths (#3052):
+                // reading one connects. /dev/stdin stays, since a pipe is
+                // an ordinary input.
+                if target.starts_with("/dev/tcp/") || target.starts_with("/dev/udp/") {
+                    return Err("a /dev/tcp or /dev/udp redirection is a network \
+                                command"
+                        .to_owned());
+                }
                 next = after;
                 Ok(next)
             }
@@ -817,24 +872,41 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
     let mut word = String::new();
     let mut in_word = false;
     let mut quoted = false;
-    let flush =
-        |tokens: &mut Vec<Token>, word: &mut String, in_word: &mut bool, quoted: &mut bool| {
-            if *in_word {
-                tokens.push(Token::Word(std::mem::take(word)));
-            }
-            *in_word = false;
-            *quoted = false;
-        };
+    let mut shape = WordShape::default();
+    let flush = |tokens: &mut Vec<Token>,
+                 word: &mut String,
+                 in_word: &mut bool,
+                 quoted: &mut bool,
+                 shape: &mut WordShape| {
+        if *in_word {
+            tokens.push(Token::Word(std::mem::take(word), *shape));
+        }
+        *in_word = false;
+        *quoted = false;
+        *shape = WordShape::default();
+    };
     let mut index = 0;
     while index < chars.len() {
         let character = chars[index];
         match character {
             ' ' | '\t' => {
-                flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+                flush(
+                    &mut tokens,
+                    &mut word,
+                    &mut in_word,
+                    &mut quoted,
+                    &mut shape,
+                );
                 index += 1;
             }
             '\n' => {
-                flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+                flush(
+                    &mut tokens,
+                    &mut word,
+                    &mut in_word,
+                    &mut quoted,
+                    &mut shape,
+                );
                 tokens.push(Token::Separator);
                 index += 1;
             }
@@ -909,10 +981,17 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 let end = check_dollar(&chars, index)?;
                 word.extend(&chars[index..end]);
                 in_word = true;
+                shape.unquoted_expansion = true;
                 index = end;
             }
             '|' => {
-                flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+                flush(
+                    &mut tokens,
+                    &mut word,
+                    &mut in_word,
+                    &mut quoted,
+                    &mut shape,
+                );
                 match chars.get(index + 1) {
                     Some('|') => {
                         tokens.push(Token::Separator);
@@ -926,7 +1005,13 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 }
             }
             '&' => {
-                flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+                flush(
+                    &mut tokens,
+                    &mut word,
+                    &mut in_word,
+                    &mut quoted,
+                    &mut shape,
+                );
                 if chars.get(index + 1) == Some(&'&') {
                     tokens.push(Token::Separator);
                     index += 2;
@@ -935,7 +1020,13 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 }
             }
             ';' => {
-                flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+                flush(
+                    &mut tokens,
+                    &mut word,
+                    &mut in_word,
+                    &mut quoted,
+                    &mut shape,
+                );
                 if chars.get(index + 1) == Some(&';') {
                     return Err(";; is not allowed".to_owned());
                 }
@@ -952,7 +1043,13 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                     in_word = false;
                     Some(digits)
                 } else {
-                    flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+                    flush(
+                        &mut tokens,
+                        &mut word,
+                        &mut in_word,
+                        &mut quoted,
+                        &mut shape,
+                    );
                     None
                 };
                 index = redirection(&chars, index, descriptor.as_deref())?;
@@ -965,13 +1062,22 @@ fn tokenize(command: &str) -> Result<Vec<Token>, String> {
                 return Err("! negation and history expansion are not allowed".to_owned())
             }
             _ => {
+                if "*?[".contains(character) {
+                    shape.glob = true;
+                }
                 word.push(character);
                 in_word = true;
                 index += 1;
             }
         }
     }
-    flush(&mut tokens, &mut word, &mut in_word, &mut quoted);
+    flush(
+        &mut tokens,
+        &mut word,
+        &mut in_word,
+        &mut quoted,
+        &mut shape,
+    );
     Ok(tokens)
 }
 
@@ -1003,9 +1109,13 @@ fn classify(
 ) -> Result<(), String> {
     let tokens = tokenize(command)?;
     let mut segment: Vec<String> = Vec::new();
+    let mut shapes: Vec<WordShape> = Vec::new();
     let mut previous_pipe = false;
     let mut any = false;
-    let mut finish = |segment: &mut Vec<String>, piped: bool| -> Result<(), String> {
+    let mut finish = |segment: &mut Vec<String>,
+                      shapes: &mut Vec<WordShape>,
+                      piped: bool|
+     -> Result<(), String> {
         if segment.is_empty() {
             if piped {
                 return Err("a pipe with no command on one side".to_owned());
@@ -1014,22 +1124,26 @@ fn classify(
         }
         any = true;
         let words = std::mem::take(segment);
-        check_command(&words, policy, own_lane)
+        let shapes = std::mem::take(shapes);
+        check_command(&words, &shapes, policy, own_lane)
     };
     for token in tokens {
         match token {
-            Token::Word(word) => segment.push(word),
+            Token::Word(word, shape) => {
+                segment.push(word);
+                shapes.push(shape);
+            }
             Token::Separator => {
-                finish(&mut segment, previous_pipe)?;
+                finish(&mut segment, &mut shapes, previous_pipe)?;
                 previous_pipe = false;
             }
             Token::Pipe => {
-                finish(&mut segment, true)?;
+                finish(&mut segment, &mut shapes, true)?;
                 previous_pipe = true;
             }
         }
     }
-    finish(&mut segment, previous_pipe)?;
+    finish(&mut segment, &mut shapes, previous_pipe)?;
     if any {
         Ok(())
     } else {
@@ -1042,16 +1156,40 @@ fn basename(program: &str) -> &str {
 }
 
 /// Programs that only read, accepted with any arguments.
-const READ_ONLY_PROGRAMS: [&str; 32] = [
-    "cat", "head", "wc", "ls", "stat", "file", "basename", "dirname", "realpath", "readlink",
-    "pwd", "id", "whoami", "echo", "printf", "true", "false", "nproc", "uptime", "df", "du", "cut",
-    "tr", "comm", "diff", "jq", "grep", "egrep", "fgrep", "ps", "pgrep", "column",
+const READ_ONLY_PROGRAMS: [&str; 30] = [
+    "cat", "head", "wc", "ls", "stat", "basename", "dirname", "realpath", "readlink", "pwd", "id",
+    "whoami", "echo", "true", "false", "nproc", "uptime", "df", "du", "cut", "tr", "comm", "diff",
+    "jq", "grep", "egrep", "fgrep", "ps", "pgrep", "column",
 ];
 
 /// Programs with argument rules of their own.
-const RULED_PROGRAMS: [&str; 9] = [
-    "tail", "sort", "uniq", "rg", "find", "sed", "date", "git", "agentctl",
+const RULED_PROGRAMS: [&str; 11] = [
+    "tail", "sort", "uniq", "rg", "find", "sed", "date", "file", "printf", "git", "agentctl",
 ];
+
+/// Whether `word` names the GNU long option `option` (written without its
+/// dashes), in full or as an abbreviation of it, with or without `=VALUE`
+/// (#3052). GNU getopt accepts any unambiguous abbreviation, so the word
+/// is a prefix of the option rather than the other way round. An ambiguous
+/// spelling (`sort --c`) refuses too, as the tool itself would, and a safe
+/// neighbour (`sort --ch`, `file --ch`) is no prefix of the writing option.
+fn gnu_option(word: &str, option: &str) -> bool {
+    let Some(name) = word.strip_prefix("--") else {
+        return false;
+    };
+    let name = name.split('=').next().unwrap_or(name);
+    !name.is_empty() && option.starts_with(name)
+}
+
+/// Whether `word` is `option` exactly, or `option=VALUE`, for a tool that
+/// takes no abbreviation (#3052): `rg --pretty` is not `--pre`, and
+/// `git log --output-indicator-new=x` is not `--output`.
+fn exact_option(word: &str, option: &str) -> bool {
+    word == option
+        || word
+            .strip_prefix(option)
+            .is_some_and(|rest| rest.starts_with('='))
+}
 
 fn short_cluster_has(word: &str, letters: &str) -> bool {
     word.starts_with('-')
@@ -1063,6 +1201,7 @@ fn short_cluster_has(word: &str, letters: &str) -> bool {
 
 fn check_command(
     words: &[String],
+    shapes: &[WordShape],
     policy: &HookPolicy,
     own_lane: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
@@ -1080,23 +1219,38 @@ fn check_command(
         }
     }
     let words = &words[start..];
+    let shapes = &shapes[start..];
     let Some(program) = words.first() else {
         return Err("a variable assignment on its own is not allowed".to_owned());
     };
+    // An extra command is the operator's own prefix, spelt as configured
+    // (#3052): a program of that name in another directory, bare or under
+    // `./`, is not the command the profile listed. Its trailing arguments
+    // stay the operator's choice.
     for extra in &policy.extra_commands {
-        if words.len() >= extra.len()
-            && extra
-                .iter()
-                .zip(words)
-                .enumerate()
-                .all(|(position, (want, have))| {
-                    want == have || (position == 0 && basename(want) == basename(have))
-                })
-        {
+        if !extra.is_empty() && words.len() >= extra.len() && words[..extra.len()] == extra[..] {
             return Ok(());
         }
     }
     let name = basename(program);
+    // A name the classifier already judges is judged below, extra or not.
+    if !READ_ONLY_PROGRAMS.contains(&name)
+        && !RULED_PROGRAMS.contains(&name)
+        && name != "agent-teams"
+    {
+        for extra in &policy.extra_commands {
+            if !extra.is_empty()
+                && words.len() >= extra.len()
+                && basename(&extra[0]) == name
+                && words[1..extra.len()] == extra[1..]
+            {
+                return Err(format!(
+                    "the configured extra command is {}; spell it as configured",
+                    extra.join(" ")
+                ));
+            }
+        }
+    }
     if program.contains('/') {
         let trusted_directory = ["/usr/bin/", "/bin/", "/usr/local/bin/"]
             .iter()
@@ -1123,7 +1277,9 @@ fn check_command(
     match name {
         "tail" => {
             if rest.iter().any(|word| {
-                word.starts_with("--follow") || word == "--retry" || short_cluster_has(word, "fF")
+                gnu_option(word, "follow")
+                    || gnu_option(word, "retry")
+                    || short_cluster_has(word, "fF")
             }) {
                 return Err("tail -f / --follow is not allowed (it never ends)".to_owned());
             }
@@ -1131,26 +1287,20 @@ fn check_command(
         }
         "sort" => {
             if rest.iter().any(|word| {
-                word.starts_with("--output")
-                    || word.starts_with("--compress-program")
+                gnu_option(word, "output")
+                    || gnu_option(word, "compress-program")
                     || short_cluster_has(word, "o")
             }) {
                 return Err("sort -o / --output / --compress-program is not allowed".to_owned());
             }
             Ok(())
         }
-        "uniq" => {
-            let operands = rest.iter().filter(|word| !word.starts_with('-')).count();
-            if operands > 1 {
-                return Err("uniq with an output file is not allowed".to_owned());
-            }
-            Ok(())
-        }
+        "uniq" => check_uniq(rest, &shapes[1..]),
         "rg" => {
             if rest.iter().any(|word| {
-                word.starts_with("--pre")
+                exact_option(word, "--pre")
                     || word == "--search-zip"
-                    || word.starts_with("--hostname-bin")
+                    || exact_option(word, "--hostname-bin")
                     || short_cluster_has(word, "z")
             }) {
                 return Err(
@@ -1173,9 +1323,27 @@ fn check_command(
         "date" => {
             if rest
                 .iter()
-                .any(|word| word.starts_with("--set") || short_cluster_has(word, "s"))
+                .any(|word| gnu_option(word, "set") || short_cluster_has(word, "s"))
             {
                 return Err("date -s / --set is not allowed".to_owned());
+            }
+            Ok(())
+        }
+        "file" => {
+            if rest
+                .iter()
+                .any(|word| gnu_option(word, "compile") || short_cluster_has(word, "C"))
+            {
+                return Err("file -C / --compile writes a magic file".to_owned());
+            }
+            Ok(())
+        }
+        "printf" => {
+            // The builtin's one assignment spelling (#3052), refused on the
+            // terms a plain assignment already is. Only the first word can
+            // be it: a format and its arguments are text.
+            if rest.first().is_some_and(|word| word.starts_with("-v")) {
+                return Err("printf -v sets a variable, which is not allowed".to_owned());
             }
             Ok(())
         }
@@ -1184,6 +1352,61 @@ fn check_command(
         "agent-teams" => check_agent_teams(rest),
         _ => Err(format!("{name} is not a lean read-only command")),
     }
+}
+
+/// `uniq [OPTION]... [INPUT [OUTPUT]]` (#3052): its second operand is an
+/// output file, so an option's value must not count as one (`uniq -w 5 in`
+/// is a read) and a word that can become several must not supply one
+/// (`uniq *` in a two-file directory truncates the second file, and an
+/// unquoted expansion splits the same way). A quoted expansion or pattern
+/// stays one word and stays allowed.
+fn check_uniq(rest: &[String], shapes: &[WordShape]) -> Result<(), String> {
+    if shapes
+        .iter()
+        .any(|shape| shape.glob || shape.unquoted_expansion)
+    {
+        return Err(
+            "uniq takes one plain file name: a glob or an unquoted expansion can \
+             supply its output file (quote a variable, or read the files with cat)"
+                .to_owned(),
+        );
+    }
+    let mut operands = 0;
+    let mut options = true;
+    let mut index = 0;
+    while index < rest.len() {
+        let word = rest[index].as_str();
+        if options && word == "--" {
+            options = false;
+        } else if options && word.starts_with("--") {
+            // The value options, abbreviations included; an attached
+            // `=VALUE` needs no next word.
+            if !word.contains('=')
+                && ["skip-fields", "skip-chars", "check-chars"]
+                    .iter()
+                    .any(|option| gnu_option(word, option))
+            {
+                index += 1;
+            }
+        } else if options && word.starts_with('-') && word.len() > 1 {
+            // A cluster ends at a letter taking a value, attached or next.
+            for (offset, letter) in word[1..].char_indices() {
+                if "fsw".contains(letter) {
+                    if offset + letter.len_utf8() == word.len() - 1 {
+                        index += 1;
+                    }
+                    break;
+                }
+            }
+        } else {
+            operands += 1;
+        }
+        index += 1;
+    }
+    if operands > 1 {
+        return Err("uniq with an output file is not allowed".to_owned());
+    }
+    Ok(())
 }
 
 fn sed_range_script(script: &str) -> bool {
@@ -1238,10 +1461,23 @@ fn check_sed(rest: &[String]) -> Result<(), String> {
                 return Err(format!("sed option {word} is not allowed"));
             }
         } else if word.starts_with('-') && word.len() > 1 {
-            for letter in word[1..].chars() {
+            // A cluster may end in its expression (#3052): `sed -ne 1p f`,
+            // or carry the script attached, `sed -n -e1p f`.
+            for (offset, letter) in word[1..].char_indices() {
                 match letter {
                     'n' => quiet = true,
                     'E' | 'r' | 's' | 'z' | 'u' => {}
+                    'e' => {
+                        let attached = &word[1 + offset + letter.len_utf8()..];
+                        if attached.is_empty() {
+                            let script = rest.get(index + 1).ok_or("sed -e needs a script")?;
+                            scripts.push(script);
+                            index += 1;
+                        } else {
+                            scripts.push(attached);
+                        }
+                        break;
+                    }
                     _ => return Err(format!("sed option -{letter} is not allowed")),
                 }
             }
@@ -1270,6 +1506,29 @@ fn check_sed(rest: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `word` is a `git grep` short cluster that reaches `-O`, the
+/// pager program (#3052): `-nOscript` and `-2Oscript` name it as plainly
+/// as `-Oscript`, a digit being a context count Git reads past. A letter
+/// taking a value ends the cluster instead, its attached rest the value,
+/// so `-eTODO` searches for TODO and `-fTODO` reads patterns from it.
+fn git_grep_pager_cluster(word: &str) -> bool {
+    let Some(cluster) = word.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.starts_with('-') {
+        return false;
+    }
+    for letter in cluster.chars() {
+        match letter {
+            'O' => return true,
+            // Context counts, a pattern, a pattern file, a match count.
+            'A' | 'B' | 'C' | 'e' | 'f' | 'm' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn check_git(rest: &[String]) -> Result<(), String> {
     let mut index = 0;
     while let Some(word) = rest.get(index) {
@@ -1292,13 +1551,26 @@ fn check_git(rest: &[String]) -> Result<(), String> {
         .map(String::as_str)
         .ok_or("git needs a subcommand")?;
     let arguments = &rest[index + 1..];
+    // The plain options that write or name a program (#3052), exact so a
+    // safe neighbour stays a read. `grep -O` takes its program attached as
+    // readily as separate and can end a cluster, where a diff `-O` is only
+    // an order file. A driver a repository configures and no word names is
+    // a residual: no diff here has to spell `--no-textconv`.
+    const PROGRAM_OPTIONS: [&str; 8] = [
+        "--output",
+        "--ext-diff",
+        "--upload-pack",
+        "--exec",
+        "--open-files-in-pager",
+        "--textconv",
+        "--filters",
+        "--show-signature",
+    ];
     if let Some(bad) = arguments.iter().find(|word| {
-        word.starts_with("--output")
-            || word.starts_with("--ext-diff")
-            || word.starts_with("--upload-pack")
-            || word.starts_with("--exec")
-            || word.starts_with("--open-files-in-pager")
-            || word.as_str() == "-O"
+        PROGRAM_OPTIONS
+            .iter()
+            .any(|option| exact_option(word, option))
+            || (subcommand == "grep" && git_grep_pager_cluster(word))
     }) {
         return Err(format!("git {subcommand} {bad} is not allowed"));
     }
@@ -1417,7 +1689,7 @@ fn check_agentctl(
             None => (word.as_str(), None),
         };
         match name {
-            "--registry" => {
+            "--registry" | "--state" => {
                 let value = match inline {
                     Some(value) => {
                         index += 1;
@@ -1432,11 +1704,26 @@ fn check_agentctl(
                 };
                 if value != policy.registry {
                     return Err(
-                        "agentctl --registry may name only this agent's own registry".to_owned(),
+                        "agentctl --registry may name only this agent's own registry \
+                         (drop it: the rendered settings already name that one)"
+                            .to_owned(),
                     );
                 }
             }
-            "--herdr-bin" => index += if inline.is_some() { 1 } else { 2 },
+            "--show-tokens" => return Err("agentctl --show-tokens is debugging only".to_owned()),
+            // The other value globals name a backend or a binary the policy
+            // does not know (#3052): a custom Herdr, a tmux socket or a
+            // cloud endpoint is an ordinary team, so they parse here rather
+            // than passing only by standing after the subcommand. Which
+            // binary one names is a residual, not a proof this hook makes.
+            "--herdr-bin"
+            | "--term-backend"
+            | "--tmux-bin"
+            | "--tmux-socket"
+            | "--agentcloudctl-bin"
+            | "--agentterm-bin"
+            | "--agentcloud-url"
+            | "--from-session" => index += if inline.is_some() { 1 } else { 2 },
             "--help" | "-h" | "--version" | "-V" => return Ok(()),
             _ => return Err(format!("agentctl option {word} is not allowed")),
         }
@@ -1446,6 +1733,28 @@ fn check_agentctl(
         .map(String::as_str)
         .ok_or("agentctl needs a subcommand")?;
     let arguments = &rest[index + 1..];
+    // Every global is clap-global, so the registry check cannot be
+    // positional (#3052): `interrupt lane --registry /other` would
+    // interrupt, in another team, a lane proved in this one. The registry
+    // may stand only before the subcommand, on the terms above; words
+    // after `--` are text, as clap reads them.
+    for word in arguments {
+        if word == "--" {
+            break;
+        }
+        match word.split('=').next().unwrap_or(word) {
+            "--registry" | "--state" => {
+                return Err(
+                    "agentctl --registry may stand only before the subcommand and \
+                     name only this agent's own registry (drop it: the rendered \
+                     settings already name that one)"
+                        .to_owned(),
+                )
+            }
+            "--show-tokens" => return Err("agentctl --show-tokens is debugging only".to_owned()),
+            _ => {}
+        }
+    }
     match subcommand {
         "status" | "list" | "read" | "capabilities" | "profiles" | "tree" | "approvals"
         | "requests" | "help" | "quickstart" | "userguide" => Ok(()),
@@ -1505,6 +1814,8 @@ fn check_send(
 ) -> Result<(), String> {
     let mut queue_only = false;
     let mut relationship = false;
+    let mut to_manager = false;
+    let mut raw_slash = false;
     let mut positionals: Vec<&str> = Vec::new();
     let mut index = 0;
     while index < arguments.len() {
@@ -1521,7 +1832,12 @@ fn check_send(
             let name = format!("--{name}");
             match name.as_str() {
                 "--queue-only" => queue_only = true,
-                "--to-manager" | "--to-children" => relationship = true,
+                "--to-manager" => {
+                    relationship = true;
+                    to_manager = true;
+                }
+                "--to-children" => relationship = true,
+                "--raw-slash" => raw_slash = true,
                 "--deliver-while-working" => {}
                 "--urgent" => {
                     return Err(
@@ -1551,6 +1867,17 @@ fn check_send(
                 .to_owned(),
         );
     }
+    // A bare slash command is steering, decided rather than accidental
+    // (#3052): it takes the send terms already proved below -- queued, to
+    // an own lane or the children, with agentctl's own proved-sender check
+    // still to pass -- and never goes to the manager.
+    if raw_slash && to_manager {
+        return Err(
+            "agentctl send --raw-slash may name an own lane or --to-children, \
+             not --to-manager"
+                .to_owned(),
+        );
+    }
     if relationship {
         return Ok(());
     }
@@ -1561,12 +1888,16 @@ fn check_send(
 }
 
 fn check_agent_teams(rest: &[String]) -> Result<(), String> {
+    // The globals its own parser extracts (#3052), leading `--json`
+    // included. A teams file, routes or state directory is configuration
+    // this policy does not know, so none of them is pinned here; a send
+    // still proves its sender against that state.
     let mut index = 0;
     while let Some(word) = rest.get(index) {
         match word.as_str() {
-            "--teams" | "--routes" => index += 2,
-            word if word.starts_with("--teams=") || word.starts_with("--routes=") => index += 1,
-            "--help" | "-h" => return Ok(()),
+            "--teams" | "--routes" | "--state-dir" => index += 2,
+            "--json" => index += 1,
+            "--help" | "-h" | "--version" => return Ok(()),
             _ => break,
         }
     }
@@ -1754,6 +2085,147 @@ mod tests {
     }
 
     #[test]
+    fn plain_writing_forms_refuse_and_ordinary_reads_stay() {
+        // #3052: the plainly spelled forms a cooperative coordinator
+        // reaches for by habit. GNU reads an unambiguous abbreviation as
+        // the option it names, `uniq`'s second operand is an output file,
+        // and Bash owns /dev/tcp in a redirection.
+        for command in [
+            "sort --o=out in",
+            "sort --out=out in",
+            "sort --co=script in",
+            "sort --compress-prog=script in",
+            "tail --f log",
+            "tail --fol log",
+            "tail --ret log",
+            "date --s @0",
+            "file -C -m magic",
+            "file -cC -m magic",
+            "file --comp -m magic",
+            "uniq *",
+            "uniq *.txt",
+            "uniq $FILES",
+            "uniq -w 5 in out",
+            "printf -v X %s y",
+            "printf -vX %s y",
+            "head -c 20 < /dev/tcp/127.0.0.1/80",
+            "head -c 20 < /dev/udp/127.0.0.1/53",
+            "git grep -Oscript needle",
+            "git grep -O script needle",
+            "git grep -nOscript needle",
+            "git grep -nO script needle",
+            "git grep -2Oscript needle",
+            "git cat-file --textconv HEAD:f.txt",
+            "git cat-file --filters HEAD:f.txt",
+            "git log --show-signature -1",
+            "git diff --ext-diff",
+            "git log --output=out -1",
+        ] {
+            refused(command);
+        }
+        for command in [
+            "sort --ch in",
+            "file --ch -m magic",
+            "tail -n 5 log",
+            "rg --pretty x",
+            "rg --pre-glob '*.rs' x src/",
+            "rg x *.rs",
+            "uniq -w 5 in",
+            "uniq -w5 in",
+            "uniq --skip-fields 1 in",
+            "uniq --skip-fields=1 in",
+            "uniq -cf 1 in",
+            "uniq -c \"$FILE\"",
+            "uniq '*.txt'",
+            "sed -ne 1p f",
+            "sed -n -e1p f",
+            "printf '%s' -v",
+            "printf -- -v",
+            "cat *.md",
+            "ls ~/x",
+            "find . -name '*.rs'",
+            "git -C \"$REPO\" log -1",
+            "git log --output-indicator-new=x -1",
+            "git diff --no-textconv",
+            "git grep -eTODO",
+            "git grep -neTODO",
+            "git grep -fTODO",
+            "git diff -O order",
+            "git branch --sort=-committerdate",
+            "git status --short",
+            "head -n 5 < /dev/stdin",
+        ] {
+            allowed(command);
+        }
+    }
+
+    #[test]
+    fn the_registry_is_the_rendered_one_and_an_extra_command_is_exact() {
+        for command in [
+            "agentctl interrupt lane-a --registry /other/.agentctl",
+            "agentctl status lane-a --registry /other/.agentctl",
+            "agentctl status lane-a --state /other/.agentctl",
+            "agentctl chat status --registry /other/.agentctl",
+            "agentctl status lane-a --registry=/team/.agentctl",
+            "agentctl --state /other/.agentctl status lane-a",
+            "agentctl status lane-a --show-tokens",
+            "agentctl --show-tokens status lane-a",
+            "agentctl send stranger --queue-only --raw-slash /compact",
+            "agentctl send --queue-only --to-manager --raw-slash /compact",
+            "/probe/report prompts --hours 2",
+            "./report prompts x",
+            "report prompts",
+        ] {
+            refused(command);
+        }
+        let reason = refused("/probe/report prompts --hours 2");
+        assert!(reason.contains("/opt/tool/report prompts"), "{reason}");
+        for command in [
+            "agentctl --registry /team/.agentctl status lane-a",
+            "agentctl --state /team/.agentctl status lane-a",
+            "agentctl --herdr-bin /custom/herdr status lane-a",
+            "agentctl --term-backend tmux --tmux-socket work status lane-a",
+            "agentctl send lane-a --queue-only --raw-slash /compact",
+            "agentctl send --queue-only --to-children --raw-slash /compact",
+            "agentctl send lane-a --queue-only -- --registry",
+            "agent-teams --json status",
+            "agent-teams status --json",
+            "/opt/tool/report prompts --hours 2",
+        ] {
+            allowed(command);
+        }
+    }
+
+    #[test]
+    fn rendered_settings_pin_the_registry_and_optional_git_locks() {
+        let policy = LeanPolicy::default();
+        let launch = LeanLaunch {
+            policy: &policy,
+            agentctl: Path::new("/a/agentctl"),
+            registry: Path::new("relative/.agentctl"),
+            agent: "lead",
+        };
+        let settings = lean_settings(&launch);
+        let registry = settings["env"]["AGENTCTL_REGISTRY"].as_str().unwrap();
+        assert!(Path::new(registry).is_absolute(), "{registry}");
+        assert!(registry.ends_with("relative/.agentctl"), "{registry}");
+        assert_eq!(settings["env"]["GIT_OPTIONAL_LOCKS"], "0");
+        let command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(command.contains(registry), "{command}");
+        // The lean environment wins the operator merge, by the same rule
+        // that keeps the Bash ceiling.
+        let merged = merge_settings(
+            json!({"env": {"AGENTCTL_REGISTRY": "/other", "GIT_OPTIONAL_LOCKS": "1"}}),
+            &settings,
+        )
+        .unwrap();
+        assert_eq!(merged["env"]["AGENTCTL_REGISTRY"], registry);
+        assert_eq!(merged["env"]["GIT_OPTIONAL_LOCKS"], "0");
+    }
+
+    #[test]
     fn timeouts_and_background_are_refused_before_classification() {
         let decision = decide(
             &json!({"tool_name": "Bash", "tool_input": {"command": "ls", "timeout": 120000}}),
@@ -1785,6 +2257,36 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(decision, Decision::Deny(reason) if reason.contains("background")));
+        // A present field of the wrong type is input the hook cannot read;
+        // null is the absent field it stands for.
+        for input in [
+            json!({"command": "ls", "timeout": 120000.0}),
+            json!({"command": "ls", "timeout": "120000"}),
+            json!({"command": "ls", "timeout": -1}),
+            json!({"command": "ls", "run_in_background": "true"}),
+            json!({"command": "ls", "run_in_background": 1}),
+        ] {
+            assert!(
+                decide(
+                    &json!({"tool_name": "Bash", "tool_input": input}),
+                    &policy(),
+                    &own
+                )
+                .is_err(),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            decide(
+                &json!({"tool_name": "Bash",
+                        "tool_input": {"command": "ls", "timeout": null,
+                                       "run_in_background": null}}),
+                &policy(),
+                &own,
+            )
+            .unwrap(),
+            Decision::Pass
+        );
     }
 
     #[test]

@@ -101,6 +101,19 @@ fn the_hook_passes_reads_denies_writes_and_fails_on_bad_input() {
     assert_eq!(code, Some(0));
     assert!(stdout.contains("is not one of your lanes"), "{stdout}");
 
+    // #3052: a global after the subcommand moves nothing. The lane is
+    // proved in this registry, so an interrupt naming another registry
+    // after the verb is refused by the real hook, not only in the table.
+    let (code, stdout, _) = hook(
+        &registry,
+        &json!({"tool_name": "Bash",
+                "tool_input": {"command":
+                    "agentctl interrupt lead-hands --registry /other/.agentctl"}})
+        .to_string(),
+    );
+    assert_eq!(code, Some(0));
+    assert!(stdout.contains("only before the subcommand"), "{stdout}");
+
     let (code, _, stderr) = hook(&registry, "not json");
     assert_ne!(code, Some(0), "bad input must not pass");
     assert!(stderr.contains("not JSON"), "{stderr}");

@@ -5336,6 +5336,46 @@ command substitution, writes, network commands, installers and `chat
 reply --file`. A lean coordinator replies to chat between the
 `CHAT_REPLY` marker lines.
 
+The plain forms are read as the tools read them (#3052
+lean-hook-shell-escapes). The rendered settings carry the registry as
+one absolute `AGENTCTL_REGISTRY`, so a bare `agentctl` means that
+registry whatever the working directory or an ambient value says;
+`--registry` or `--state` may stand only before the subcommand and name
+only that registry, so a lane proved here cannot be interrupted in
+another team by a global after the verb, and `--show-tokens` is
+debugging only. The other value globals (a custom Herdr, a tmux socket,
+a cloud endpoint) parse before the subcommand, because the policy does
+not know that team. A GNU abbreviation is the option it names (`sort
+--out=FILE`, `tail --fol`, `date --s`), `file -C` and `printf -v`
+refuse, `uniq` counts its option values and takes one plain file name
+rather than a glob or an unquoted expansion that could supply its
+output file, a `/dev/tcp/` or `/dev/udp/` input redirection is a
+network command, `git grep -O` refuses attached, separate or
+clustered, and `--textconv`, `--filters`, `--show-signature` and the
+other program-naming git options refuse exact, so `--pretty`,
+`--output-indicator-new`, `git grep -eTODO` and a diff order file stay
+reads. `GIT_OPTIONAL_LOCKS=0` in the rendered
+settings keeps a git read from refreshing an index. An extra command is
+spelt as configured, not by a program of that name elsewhere, and a
+bare slash command (`send --queue-only --raw-slash /compact`) takes the
+send terms already proved: an own lane or `--to-children`, never the
+manager, with agentctl's proved-sender check still to pass. Ordinary
+reads a prefix table used to refuse stay: `uniq -w 5 FILE`, `sed -ne 1p
+FILE`, `agent-teams --json status`, `cat *.md` and `rg x *.rs`.
+
+This is an opt-in guard for a cooperative coordinator, not a security
+boundary. It does not model what an expansion or a glob becomes (the
+`uniq` operand count excepted), prove which binary a path or a
+caller-chosen backend option names, or pin configuration the policy
+does not know: the team environment and `PATH`, a bridge state or a
+teams file, and the textconv, filter, external-diff and fsmonitor
+drivers a repository configures, or a ripgrep configuration naming a
+preprocessor, when no typed word names them. Reads are not confined, so
+refusing `--show-tokens` stops only the convenient spelling, and short
+is bounded rather than cheap: a wide `rg` or `cat /dev/zero` burns the
+whole ceiling and then dies. Those are named residuals, not spellings
+to model with another parser layer.
+
 The hands lane does the long work: a persistent, pinned lane on an
 ordinary profile, named for example `lead-hands`. If it is a Claude
 lane, give it the strict-MCP flags, and use the harness root as its

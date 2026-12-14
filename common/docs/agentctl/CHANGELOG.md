@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.2] - 2026-12-14
+
+### Fixed
+
+- The coordinator-lean hook reads the plain forms as the tools read them
+  (#3052 lean-hook-shell-escapes). The rendered settings pin one absolute
+  `AGENTCTL_REGISTRY` and `GIT_OPTIONAL_LOCKS=0`, so a bare `agentctl`
+  means the registry checked and a git read refreshes no index;
+  `--registry` or `--state` stands only before the subcommand and names
+  only that registry, where a global after the verb could interrupt, in
+  another team, a lane proved in this one, and `--show-tokens` refuses.
+  A custom Herdr, a tmux socket and the other value globals parse before
+  the subcommand. GNU abbreviations (`sort --out=FILE`, `tail --fol`,
+  `date --s`), `file -C`, `printf -v`, a `uniq` glob or unquoted
+  expansion that could supply its output file, a `/dev/tcp/` input
+  redirection and the program-naming git options refuse, exact where a
+  tool takes no abbreviation, so `uniq -w 5 FILE`, `rg --pretty`, `sed
+  -ne 1p FILE`, `agent-teams --json status` and a diff order file stay
+  reads. An extra command is spelt as configured, and a queued bare slash
+  command may name an own lane or the children, never the manager. It
+  stays an opt-in guard for a cooperative coordinator, not a security
+  boundary: the guide names expansion results, binary identity and
+  unknown configuration as residuals. No profile key, harness cell or
+  Bash ceiling moves.
+
 ## [0.5.1] - 2026-12-13
 
 ### Fixed
