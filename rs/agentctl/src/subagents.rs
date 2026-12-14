@@ -10586,10 +10586,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     fn dead_native_anchor(record: &AgentRecord) -> Result<()> {
+        // `stopping` is a stop that died after its durable write and
+        // before archival (#3050 stopping-recovery): its lifecycle lock
+        // is released, so the same death proof decides, no weaker.
         // `launch_failed` is the same absence proved from the other side: the
         // launch never produced a Herdr agent, so the lookup still decides.
-        if !matches!(record.lifecycle.as_str(), "running" | "launch_failed")
-            || record.mode != "interactive"
+        if !matches!(
+            record.lifecycle.as_str(),
+            "running" | "stopping" | "launch_failed"
+        ) || record.mode != "interactive"
             || record.backend != "herdr"
             || !matches!(
                 record.adapter.as_str(),
@@ -10597,7 +10602,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             )
         {
             return Err(fail(
-                "--retire-dead-native applies only to a running or launch-failed interactive herdr record",
+                "--retire-dead-native applies only to a running, stopping, or launch-failed interactive herdr record",
             ));
         }
         Ok(())
@@ -23606,12 +23611,12 @@ its drain would also type, so it was not queued",
         }
         let record = &initial.record;
         if !record.is_owned_native()
-            || record.lifecycle != "running"
+            || !matches!(record.lifecycle.as_str(), "running" | "stopping")
             || record.mode != "interactive"
             || record.backend != self.client.record_backend()
         {
             return Err(fail(format!(
-                "managed-dead retirement requires a running {} record in interactive/{} mode",
+                "managed-dead retirement requires a running or stopping {} record in interactive/{} mode",
                 self.client.record_backend(),
                 self.client.record_backend()
             )));
@@ -24409,12 +24414,8 @@ its drain would also type, so it was not queued",
                 .filter(|pane| Some(&pane.pane_id) == record.pane_id.as_ref())
                 .collect();
             if recorded.len() == 1 && self.client.pane_info(&recorded[0].pane_id)?.agent.is_none() {
-                if record.lifecycle != "running" {
-                    return Err(fail(format!(
-                        "managed-dead retirement requires a running {} record",
-                        record.backend
-                    )));
-                }
+                // Running or half-stopped (#3050): the exact shell proof
+                // inside decides, under this lifecycle lock.
                 let _pane_lock = self.pane_lock(&recorded[0].pane_id)?;
                 let pinned = self.pinned_agent_directory(agent_name)?;
                 let result =
@@ -30090,6 +30091,58 @@ fi
     }
 
     #[test]
+    fn stopping_native_status_prints_the_dead_native_command() {
+        // #3050: a half-stopped record gets the same printed command;
+        // the command re-proves death, status does not.
+        let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
+        fixture.client.started.store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .report_session
+            .store(false, Ordering::Relaxed);
+        fixture
+            .client
+            .agent_get_missing
+            .store(true, Ordering::Relaxed);
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.lifecycle = "stopping".to_owned();
+        manager.save(&record).unwrap();
+        let status = manager.status("worker").unwrap();
+        assert_eq!(status["agent_status"], "unknown", "{status}");
+        let recovery = &status["dead_native_recovery"];
+        let raw = fs::read(fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+        assert_eq!(
+            recovery["expected_record_sha256"],
+            format!("{:x}", Sha256::digest(&raw))
+        );
+        assert!(
+            recovery["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("--keep-slot"),
+            "{recovery}"
+        );
+        let stopped = manager
+            .stop_with_options(
+                "worker",
+                StopOptions {
+                    expected_token: recovery["expected_token"].as_str().map(str::to_owned),
+                    expected_record_sha256: recovery["expected_record_sha256"]
+                        .as_str()
+                        .map(str::to_owned),
+                    retire_dead_native: true,
+                    keep_slot: true,
+                    ..StopOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(stopped["retired_dead_native"], true);
+        assert_eq!(stopped["pane_closed"], false);
+        assert_eq!(fake_calls(&fixture), "");
+    }
+
+    #[test]
     fn dead_native_status_refuses_a_same_token_rewrite_and_a_non_utf8_registry() {
         let fixture = keep_slot_fixture(&blocked_json(&["dirty-checkout"]));
         let manager = fixture.manager();
@@ -34912,29 +34965,53 @@ fi
     }
 
     #[test]
-    fn managed_dead_stop_refuses_stopping_record_without_prior_proof() {
+    fn managed_dead_stop_recovers_a_stopping_record_only_on_the_shell_proof() {
+        // #3050 stopping-recovery: the pane a half-finished stop left at
+        // its idle shell may still carry a Herdr agent name, so the exact
+        // shell proof -- held under the lifecycle lock the first stop
+        // released -- is the recovery, with a running record's token.
         let fixture = Fixture::new();
-        let (_pane, token) = fixture.make_managed_dead();
+        let (pane, token) = fixture.make_managed_dead();
         let path = fixture.root.join("registry/agents/worker/agent.json");
         let mut document = agent::read_private_json(&path).unwrap();
         document["lifecycle"] = json!("stopping");
         agent::atomic_json(&path, &document).unwrap();
+        let options = || StopOptions {
+            expected_token: Some(token.clone()),
+            ..StopOptions::default()
+        };
 
-        let error = fixture
+        fixture
+            .client
+            .custom_at_idle_shell
+            .store(false, Ordering::Relaxed);
+        assert!(fixture
             .manager()
-            .stop_with_options(
-                "worker",
-                StopOptions {
-                    expected_token: Some(token),
-                    ..StopOptions::default()
-                },
-            )
-            .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("requires a running herdr record"));
+            .stop_with_options("worker", options())
+            .is_err());
         assert!(fixture.client.closed.lock().unwrap().is_empty());
         assert!(path.is_file());
+        fixture
+            .client
+            .custom_at_idle_shell
+            .store(true, Ordering::Relaxed);
+        let error = fixture.manager().stop("worker").unwrap_err();
+        assert!(error.to_string().contains("requires --expected-token"));
+        assert!(fixture.client.closed.lock().unwrap().is_empty());
+        let stopped = fixture
+            .manager()
+            .stop_with_options("worker", options())
+            .unwrap();
+        assert_eq!(stopped["managed_dead"], true);
+        assert_eq!(stopped["pane_closed"], true);
+        assert_eq!(*fixture.client.closed.lock().unwrap(), [pane]);
+        let archive = PathBuf::from(stopped["archive"].as_str().unwrap());
+        assert_eq!(
+            agent::read_private_json(&archive.join("agent.json")).unwrap()["lifecycle"],
+            "stopped"
+        );
+        assert!(archive.join("output.json").is_file());
+        assert!(!path.exists());
     }
 
     #[test]

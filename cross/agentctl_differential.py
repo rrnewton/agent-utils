@@ -3827,11 +3827,16 @@ def _managed_dead_recovery(harness: Harness, report: Report) -> None:
         )
         for path, document in original_documents:
             path.write_text(json.dumps(document), encoding="utf-8")
+    # #3050 stopping-recovery: a half-stopped record takes the same
+    # exact shell proof as a running one. Unproved it refuses; proved,
+    # the recovery below archives it (a running record's recovery is
+    # the quoted-globals case).
     for root in (case.python_root, case.rust_root):
         path = root / "registry/agents/worker/agent.json"
         document = json.loads(path.read_text(encoding="utf-8"))
         document["lifecycle"] = "stopping"
         path.write_text(json.dumps(document), encoding="utf-8")
+    _change(case, {"fail_process_info": True})
     stopping = [
         harness._invoke_one(command, root, (
             "stop", "worker", "--expected-token", token, *_COMMON,
@@ -3850,11 +3855,7 @@ def _managed_dead_recovery(harness: Harness, report: Report) -> None:
                 for root in (case.python_root, case.rust_root)),
         f"unproved stopping generation was retired: {stopping!r}",
     )
-    for root in (case.python_root, case.rust_root):
-        path = root / "registry/agents/worker/agent.json"
-        document = json.loads(path.read_text(encoding="utf-8"))
-        document["lifecycle"] = "running"
-        path.write_text(json.dumps(document), encoding="utf-8")
+    _change(case, {"fail_process_info": False})
     outcomes = []
     for command, root, arguments in zip(
         (harness.python, harness.rust), (case.python_root, case.rust_root),
@@ -3870,6 +3871,8 @@ def _managed_dead_recovery(harness: Harness, report: Report) -> None:
             _state(root).get("closed_panes") == [_fixture_identity(root)[0]]
             and not (root / "registry/agents/worker").exists()
             and len(list((root / "registry/archive").glob("*/output.json"))) == 1
+            and [json.loads(path.read_text(encoding="utf-8"))["lifecycle"]
+                 for path in (root / "registry/archive").glob("*/agent.json")] == ["stopped"]
             for root in (case.python_root, case.rust_root)
         ),
         f"managed-dead retirement diverged: {outcomes!r}",

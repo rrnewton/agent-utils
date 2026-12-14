@@ -4781,6 +4781,19 @@ digest, so rerun `status` rather than editing the command. An unknown or
 mismatched agent still present in the pane refuses identity as before:
 no flag closes a pane agentctl cannot prove it owns.
 
+A `stopping` record is a stop that died before archival (#3050
+stopping-recovery). A stop writes that lifecycle before it ends the
+harness and closes the pane, so a self-stop from inside the pane, or any
+crash there, can leave it behind once its lifecycle lock is released; a
+coordinator handover made first stays on the new coordinator. It needs
+no hand edit and no weaker proof: case 2 recovers the exact pane at its
+proved idle shell with the token, and case 3 archives the pinned bytes
+only when Herdr reports the agent gone, the previous-boot proof holds,
+or a custom pane is proved a plain shell. The same forms apply without
+`--keep-slot` when no slot is held. A live or unproved agent, a missing
+pane in the current boot with a stale Herdr object included, refuses
+both dead paths and changes nothing.
+
 `--keep-slot` bypasses only the slot judgement. Every agentctl guard
 still applies: record generation, pending move, coordinator handover,
 moved, sibling, or human panes, workspace and identity rechecks, and

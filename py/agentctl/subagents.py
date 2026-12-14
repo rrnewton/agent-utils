@@ -5102,6 +5102,16 @@ class ManagedAgents:
                             f"refusing to retire or revive over it — remedy: stop process {pid} first")
         return None
 
+    @staticmethod
+    def _dead_native_eligible(record: AgentRecord) -> bool:
+        # "stopping" is a stop that died after its durable write and
+        # before archival (#3050 stopping-recovery): its lifecycle lock
+        # is released, so the same death proof decides, no weaker.
+        # "launch_failed" never produced a Herdr agent either.
+        return (record.lifecycle in ("running", "stopping", "launch_failed")
+                and record.mode == "interactive" and record.backend == "herdr"
+                and record.adapter in ("herdr", "herdr-pane", "herdr-relay"))
+
     def _require_dead_native(
         self, record: AgentRecord, *, record_sha256: str, keep_slot: bool,
     ) -> None:
@@ -5110,10 +5120,9 @@ class ManagedAgents:
         Herdr offers no agent-object deletion, so a stale object naming a gone
         pane is ignored when the previous-boot proof holds.
         """
-        if (record.lifecycle not in ("running", "launch_failed") or record.mode != "interactive"
-                or record.backend != "herdr" or record.adapter not in ("herdr", "herdr-pane", "herdr-relay")):
+        if not self._dead_native_eligible(record):
             raise AgentDeliveryError(
-                "--retire-dead-native applies only to a running or launch-failed interactive herdr record"
+                "--retire-dead-native applies only to a running, stopping, or launch-failed interactive herdr record"
             )
         override, message = self._boot_override(record)
         if override == "refuse":
@@ -5129,6 +5138,15 @@ class ManagedAgents:
             if herdr_error_code(str(exc)) == "agent_not_found":
                 return
             raise AgentDeliveryError(f"cannot prove the recorded Herdr agent is gone: {exc}") from exc
+        if record.adapter != "herdr" and record.pane_id:
+            # Herdr restored a custom pane as a plain shell (#744), as
+            # the Rust edition proves it: the shell occupying it is
+            # proof the harness exited, not that the agent lives.
+            try:
+                if self.client.pane_is_idle_shell(record.pane_id):
+                    return
+            except Exception:
+                pass
         if self._recorded_pane_missing(record) or self._recorded_pane_gone_entry(record):
             # This caller's exact command -- registry, the Herdr probed,
             # the digest already proved, and --keep-slot when asserted
@@ -7109,9 +7127,7 @@ class ManagedAgents:
         rerun status rather than editing the command.
         """
         if (result.get("agent_status") != "unknown" or result.get("move_pending")
-                or record.lifecycle not in ("running", "launch_failed")
-                or record.mode != "interactive" or record.backend != "herdr"
-                or record.adapter not in ("herdr", "herdr-pane", "herdr-relay")):
+                or not self._dead_native_eligible(record)):
             return
         try:
             path = self._directory(record.name) / "agent.json"
@@ -9969,10 +9985,11 @@ class ManagedAgents:
                 f"refusing to retire dead managed agent {record.name!r}: registry record changed"
             )
         record = initial.record
-        if (record.adapter != "herdr" or record.lifecycle != "running"
+        if (record.adapter != "herdr"
+                or record.lifecycle not in ("running", "stopping")
                 or record.mode != "interactive" or record.backend != "herdr"):
             raise AgentDeliveryError(
-                "managed-dead retirement requires a running herdr record in "
+                "managed-dead retirement requires a running or stopping herdr record in "
                 "interactive/herdr mode"
             )
         if not expected_token_explicit or expected_token is None:
@@ -10724,10 +10741,8 @@ class ManagedAgents:
             if len(recorded) == 1:
                 observed = self.client.pane_info(record.pane_id)
                 if observed.agent is None:
-                    if record.lifecycle != "running":
-                        raise AgentDeliveryError(
-                            "managed-dead retirement requires a running herdr record"
-                        )
+                    # Running or half-stopped (#3050): the exact shell
+                    # proof inside decides, under this lifecycle lock.
                     return self._retire_managed_dead(
                         record, expected_token=expected_token,
                         expected_token_explicit=expected_token_explicit,

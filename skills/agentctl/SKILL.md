@@ -236,7 +236,10 @@ idle shell refuses with the exact `--expected-token=sha256:... --keep-slot`
 retry printed; an unknown native's `agentctl status NAME` prints
 `dead_native_recovery` with the marker, the raw record digest, and the whole
 `--retire-dead-native ... --keep-slot` command (it archives and closes no
-pane). The user guide's "Keep the slot" section is the exact sequence.
+pane). A `stopping` record, left by a stop that died before archival (a
+self-stop included), takes those two dead forms on the same proof
+(#3050); never hand-edit its lifecycle. The user guide's "Keep the slot"
+section is the exact sequence.
 
 ## Per-harness support differs; check the matrix
 

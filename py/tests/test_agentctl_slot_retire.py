@@ -407,12 +407,17 @@ def test_keep_slot_managed_dead_retry_carries_flag_then_closes(
     assert _calls(tmp_path) == ""
 
 
+@pytest.mark.parametrize("lifecycle", ["running", "stopping"])
 def test_unknown_native_status_prints_exact_dead_native_command(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    lifecycle: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A half-stopped record (#3050 stopping-recovery) gets the same
+    # printed command; the command re-proves death, status does not.
     _fake_wrkslots(tmp_path, monkeypatch, "blocked")
     manager, fake = _slotted(tmp_path, monkeypatch)
     record = manager._load("worker")
+    record.lifecycle = lifecycle
+    manager._save(record)
     assert record.pane_id
     fake.infos[record.pane_id] = replace(
         fake.infos[record.pane_id], agent=None, status="unknown",
@@ -593,6 +598,7 @@ def test_stop_help_carries_the_exact_keep_slot_sequence() -> None:
             "--retire-dead-native --expected-token=sha256:<12 hex> "
             "--expected-record-sha256=<64 hex> --keep-slot",
             "archives the pinned record bytes, and closes no pane",
+            "A stopping record -- a stop that died before archival -- takes cases 2 and 3 on the same proof (#3050).",
         ):
             assert exact in flat, f"{program} help lacks {exact!r}"
         assert "--handover-to" not in flat

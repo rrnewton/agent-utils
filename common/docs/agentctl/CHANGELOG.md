@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.6] - 2026-12-13
+
+### Fixed
+
+- A half-stopped native record retires only on the dead proof (#3050
+  stopping-recovery). A stop writes `stopping` before it ends the
+  harness and closes the pane, so a self-stop or a crash there left a
+  record every dead form refused by lifecycle alone. Under the
+  lifecycle lock it now takes the same proofs as a running record in
+  both editions: the exact idle shell with the token, closing only the
+  recorded pane, or `--retire-dead-native` with the token and raw
+  digest when Herdr reports the agent gone, the previous-boot proof
+  holds, or a custom pane is a plain shell, closing nothing. Unknown
+  status and the Rust tabs listing name that form, a coordinator
+  handover made first stays on the new coordinator, and a live or
+  unproved agent refuses unchanged. The Python edition gains the
+  custom-shell leg only the Rust edition had. No flag, configuration
+  key, record schema or harness support moves.
+
 ## [0.4.5] - 2026-12-13
 
 ### Fixed

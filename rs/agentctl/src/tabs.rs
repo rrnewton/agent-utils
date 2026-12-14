@@ -1133,7 +1133,7 @@ pub fn outside_duplicates(
 /// The retire flag that fits one record kind, when a dead-record retire
 /// form applies at all (#2733, shapes from #2716/#2662 as the stop code
 /// accepts them): an owned native record (`herdr`, `herdr-pane` or
-/// `herdr-relay` adapter, running or launch-failed, interactive) takes
+/// `herdr-relay` adapter, running, stopping or launch-failed, interactive) takes
 /// `--retire-dead-native`; an adopted record (`herdr-foreign`, running,
 /// interactive) with a valid current-rule harness anchor takes
 /// `--retire-dead-adoption`. Anything else — another lifecycle, a
@@ -1146,7 +1146,10 @@ fn pane_missing_retire_flag(agent: &AgentFacts) -> Option<&'static str> {
     }
     match agent.adapter.as_str() {
         "herdr" | "herdr-pane" | "herdr-relay"
-            if matches!(agent.lifecycle.as_str(), "running" | "launch_failed") =>
+            if matches!(
+                agent.lifecycle.as_str(),
+                "running" | "stopping" | "launch_failed"
+            ) =>
         {
             Some("--retire-dead-native")
         }
@@ -3194,6 +3197,8 @@ mod tests {
         stopped.lifecycle = "stopped".into();
         let mut beta = agent("beta", Some("w1:p2"));
         beta.lifecycle = "launch_failed".into();
+        let mut half_stopped = agent("half-stopped", Some("w1:p10"));
+        half_stopped.lifecycle = "stopping".into();
         let mut tmux_lane = agent("tmux-lane", Some("w1:p5"));
         tmux_lane.adapter = "tmux".into();
         tmux_lane.backend = "tmux".into();
@@ -3201,6 +3206,7 @@ mod tests {
             agent("zeta", Some("w1:p9")),
             agent("alpha", Some("w1:p8")),
             beta,
+            half_stopped,
             adopted,
             identityless,
             headless,
@@ -3227,6 +3233,7 @@ mod tests {
                 "adopted",
                 "alpha",
                 "beta",
+                "half-stopped",
                 "headless",
                 "identityless",
                 "stopped",
@@ -3241,6 +3248,10 @@ mod tests {
             )
         );
         assert!(shape("beta").unwrap().contains("--retire-dead-native"));
+        // #3050: as the stop code accepts it, on the same proof.
+        assert!(shape("half-stopped")
+            .unwrap()
+            .contains("--retire-dead-native"));
         for name in ["alpha", "headless", "identityless", "stopped", "zeta"] {
             assert_eq!(shape(name), None, "{name}");
         }

@@ -1469,6 +1469,10 @@ help):
    pinned record bytes, and closes no pane; an unknown or mismatched
    agent still in the pane refuses identity.
 
+A `stopping` record from a stop that died before archival takes cases
+2 and 3 on the same proof in both editions (#3050 stopping-recovery).
+That is lifecycle, not harness support: no cell here changes.
+
 ### Boxed launch (`--slot`, userns)
 
 Launching into a wrkslots slot box (`agentctl start --slot …`;

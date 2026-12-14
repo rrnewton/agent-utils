@@ -1624,3 +1624,134 @@ fn dead_native_retirement_archives_a_launch_failed_record_whose_agent_is_gone() 
     assert_eq!(result["retired_dead_native"], true);
     assert!(!path.exists());
 }
+
+#[test]
+fn dead_native_retirement_recovers_a_stopping_record_only_on_the_dead_proof() {
+    // #3050 stopping-recovery: a stop writes "stopping" before it ends
+    // the harness and closes the pane, so a caller inside that pane (a
+    // self-stop) or any crash there leaves this record with the lock
+    // released. It takes the same dead-native proof as a running record,
+    // no weaker: only the proved cases archive, and they close nothing.
+    for case in [
+        "gone",
+        "previous-boot",
+        "custom-shell",
+        "live",
+        "same-boot-missing",
+        "custom-busy",
+    ] {
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let mut record = fixture.manager().load("worker").unwrap();
+        record.lifecycle = "stopping".to_owned();
+        match case {
+            "custom-shell" | "custom-busy" => {
+                record.adapter = "herdr-pane".to_owned();
+                fixture
+                    .client
+                    .custom_at_idle_shell
+                    .store(case == "custom-shell", Ordering::Relaxed);
+            }
+            "previous-boot" => {
+                record.harness_identity.as_mut().unwrap().boot_id =
+                    "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned();
+            }
+            "same-boot-missing" => {
+                record.harness_identity.as_mut().unwrap().boot_id =
+                    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                        .unwrap()
+                        .trim()
+                        .to_owned();
+            }
+            _ => {}
+        }
+        fixture.manager().save(&record).unwrap();
+        let record = fixture.manager().load("worker").unwrap();
+        if matches!(case, "previous-boot" | "same-boot-missing") {
+            let pane = record.pane_id.clone().unwrap();
+            fixture
+                .client
+                .panes
+                .lock()
+                .unwrap()
+                .retain(|item| item.pane_id != pane);
+            fixture.client.herdr_closed.lock().unwrap().insert(pane);
+        }
+        if case == "gone" {
+            fixture
+                .client
+                .agent_get_missing
+                .store(true, Ordering::Relaxed);
+        }
+        let path = fixture.root.join("registry/agents/worker/agent.json");
+        let raw = fs::read(&path).unwrap();
+        let result = fixture
+            .manager()
+            .stop_with_options("worker", native_options(&fixture, &record));
+        if matches!(case, "gone" | "previous-boot" | "custom-shell") {
+            let result = result.unwrap();
+            assert_eq!(result["retired_dead_native"], true, "{case}");
+            assert_eq!(result["pane_closed"], false, "{case}");
+            // Exact bytes: the archive still says what was proved.
+            assert_eq!(
+                fs::read(PathBuf::from(result["archive"].as_str().unwrap()).join("agent.json"))
+                    .unwrap(),
+                raw,
+                "{case}"
+            );
+            assert!(!path.exists(), "{case}");
+        } else {
+            assert!(result.is_err(), "{case} was retired: {result:?}");
+            assert_eq!(fs::read(&path).unwrap(), raw, "{case}");
+        }
+        assert!(fixture.client.closed.lock().unwrap().is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn dead_native_recovery_of_a_stopping_coordinator_keeps_the_handover() {
+    // #3050: the designation moved before the stop that died, and
+    // recovering the old coordinator's record moves nothing back.
+    use std::os::unix::fs::DirBuilderExt;
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let manager = fixture.manager();
+    manager
+        .coordinator_set_in("worker", &fixture.root.join("none"))
+        .unwrap();
+    let mut document =
+        agent::read_private_json(&fixture.root.join("registry/agents/worker/agent.json")).unwrap();
+    document["name"] = json!("coord-new");
+    document["token"] = json!("coord-new-generation");
+    document["pane_id"] = json!("coord-new-pane");
+    document["tab_id"] = json!("coord-new-tab");
+    document["terminal_id"] = Value::Null;
+    document["native_session"] = Value::Null;
+    document["session_value"] = Value::Null;
+    let directory = fixture.root.join("registry/agents/coord-new");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .unwrap();
+    agent::atomic_json(&directory.join("agent.json"), &document).unwrap();
+    manager
+        .coordinator_set_in("coord-new", &fixture.root.join("none"))
+        .unwrap();
+    let mut record = manager.load("worker").unwrap();
+    record.lifecycle = "stopping".to_owned();
+    manager.save(&record).unwrap();
+    let record = manager.load("worker").unwrap();
+    fixture
+        .client
+        .agent_get_missing
+        .store(true, Ordering::Relaxed);
+    let result = manager
+        .stop_with_options("worker", native_options(&fixture, &record))
+        .unwrap();
+    assert_eq!(result["retired_dead_native"], true);
+    assert_eq!(
+        manager.designated_coordinator().unwrap().as_deref(),
+        Some("coord-new")
+    );
+    assert!(directory.join("agent.json").exists());
+}

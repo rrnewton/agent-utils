@@ -656,20 +656,35 @@ def test_managed_dead_stop_preflights_archive_and_snapshot_failures_before_close
         assert (manager.registry / "agents" / "worker").is_dir()
 
 
-def test_managed_dead_stop_refuses_stopping_record_without_prior_proof(
+def test_managed_dead_stop_recovers_a_stopping_record_only_on_the_shell_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # #3050 stopping-recovery: the pane a half-finished stop left at its
+    # idle shell may still carry a Herdr agent name, so the exact shell
+    # proof -- held under the lifecycle lock the first stop released --
+    # is the recovery, with the token a running record needs.
     manager, fake = setup(tmp_path, monkeypatch)
-    _pane, token = make_managed_dead(manager, fake, tmp_path)
+    pane, token = make_managed_dead(manager, fake, tmp_path)
     path = manager.registry / "agents" / "worker" / "agent.json"
     document = json.loads(path.read_text())
     document["lifecycle"] = "stopping"
     agent._atomic_json(str(path), document)
 
-    with pytest.raises(AgentDeliveryError, match="requires a running herdr record"):
+    fake.custom_at_idle_shell = False
+    with pytest.raises(AgentDeliveryError):
         manager.stop("worker", expected_token=token)
-    assert fake.closed == []
-    assert path.is_file()
+    assert fake.closed == [] and path.is_file()
+    fake.custom_at_idle_shell = True
+    with pytest.raises(AgentDeliveryError, match="requires --expected-token"):
+        manager.stop("worker")
+    assert fake.closed == [] and path.is_file()
+    result = manager.stop("worker", expected_token=token)
+    assert result["managed_dead"] is True and result["pane_closed"] is True
+    assert fake.closed == ["w1:t1"]
+    archive = Path(str(result["archive"]))
+    assert json.loads((archive / "agent.json").read_text())["lifecycle"] == "stopped"
+    assert json.loads((archive / "output.json").read_text())["pane_id"] == pane
+    assert not path.exists()
 
 
 @pytest.mark.parametrize(("field", "value"), [("mode", "headless"), ("backend", "tmux")])

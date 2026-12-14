@@ -83,7 +83,10 @@ def keep_slot_teardown(program: str) -> str:
         "   gone (or the previous-boot proof), archives the pinned record "
         "bytes, and closes no\n"
         "   pane; an unknown or mismatched agent still in the pane "
-        "refuses identity."
+        "refuses identity.\n"
+        "A stopping record -- a stop that died before archival -- takes "
+        "cases 2 and 3 on the\n"
+        "same proof (#3050)."
     )
 
 
@@ -123,7 +126,7 @@ def _parser() -> argparse.ArgumentParser:
     adoption_recovery.add_argument("--recover-legacy-adoption", action="store_true",
         help="stop only: recover an identity-less dead adopted row without changing its pane; requires token and raw digest")
     adoption_recovery.add_argument("--retire-dead-native", action="store_true",
-        help="stop only: archive a running or launch-failed native record whose Herdr agent is gone; requires token and raw digest")
+        help="stop only: archive a running, stopping, or launch-failed native record whose Herdr agent is gone; requires token and raw digest")
     adoption_recovery.add_argument("--retire-dead-adoption", action="store_true",
         help="stop only: archive a running adopted record whose pinned harness is dead, without querying Herdr; requires token and raw digest")
     parser.add_argument("--expected-record-sha256",

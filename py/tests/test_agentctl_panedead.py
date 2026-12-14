@@ -366,3 +366,57 @@ def test_revive_same_boot_missing_pane_refuses_with_remedy(
     monkeypatch.setattr(fake, "process_liveness", lambda _expected: "alive", raising=False)
     with pytest.raises(AgentDeliveryError, match="remedy"):
         manager.revive("worker", expected_token=old.token)
+
+
+def test_half_stopped_native_retires_only_on_the_dead_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3050 stopping-recovery: a stop writes "stopping" before it ends
+    # the harness and closes the pane, so a caller inside that pane (a
+    # self-stop) or any crash there leaves this record with the lock
+    # released. It takes the same dead-native proof as a running record,
+    # no weaker: only the proved cases archive, and they close nothing.
+    for case in ("gone", "previous-boot", "custom-shell", "live",
+                 "same-boot-missing", "custom-busy", "unavailable"):
+        root = tmp_path / case
+        root.mkdir()
+        manager, fake = setup(root, monkeypatch)
+        manager.start("worker", cwd=str(root))
+        record = manager.get("worker")
+        assert record.pane_id is not None and record.harness_anchor is not None
+        record.lifecycle = "stopping"
+        if case in ("custom-shell", "custom-busy"):
+            record.adapter = "herdr-pane"
+            fake.custom_at_idle_shell = case == "custom-shell"
+        if case == "previous-boot":
+            object.__setattr__(record.harness_anchor, "boot_id", OLD_BOOT)
+        if case == "same-boot-missing":
+            object.__setattr__(record.harness_anchor, "boot_id", _current_boot())
+        manager._save(record)
+        if case in ("previous-boot", "same-boot-missing"):
+            _make_pane_gone(fake, record.pane_id, monkeypatch)
+        if case == "gone":
+            def gone(_name: str) -> str:
+                raise HerdrUnavailable(
+                    'agent get: {"error":{"code":"agent_not_found"}}')
+
+            monkeypatch.setattr(fake, "agent_pane", gone)
+        if case == "unavailable":
+            def down(_name: str) -> str:
+                raise HerdrUnavailable("server unavailable")
+
+            monkeypatch.setattr(fake, "agent_pane", down)
+        path = manager._directory("worker") / "agent.json"
+        raw = path.read_bytes()
+        if case in ("gone", "previous-boot", "custom-shell"):
+            result = _retire(manager)
+            assert result["retired_dead_native"] is True, case
+            assert result["pane_closed"] is False, case
+            # Exact bytes: the archive still says what was proved.
+            assert (Path(str(result["archive"])) / "agent.json").read_bytes() == raw
+            assert not path.exists(), case
+        else:
+            with pytest.raises(AgentDeliveryError):
+                _retire(manager)
+            assert path.read_bytes() == raw, case
+        assert fake.closed == [], case

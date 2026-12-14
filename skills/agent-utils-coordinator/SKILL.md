@@ -220,7 +220,9 @@ that adds or removes support for one harness.
   when no successor uses the slot, remove it with `wrkslots remove`. Plain `agentctl stop`
   couples retirement to slot removal and refuses a handed-off, released, or
   successor-held slot; `--keep-slot` consults wrkslots not at all, keeps every agentctl
-  guard, and has no idle check, so confirm the lane is done first.
+  guard, and has no idle check, so confirm the lane is done first. A `stopping`
+  record from a stop that died before archival takes the idle-shell and
+  dead-native forms on the same proof (#3050); never hand-edit it.
 - Never move, delete, or reclaim a slot by hand, and never because it merely looks idle. Removal
   needs proof that no live process uses it; wrkslots does that check. If it refuses, report the
   refusal instead of working around it.
