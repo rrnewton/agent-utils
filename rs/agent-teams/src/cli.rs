@@ -44,6 +44,13 @@ USAGE
 
 READ-ONLY MODEL
   show [FLEET] [--json]                 Teams, hosts, routes and freshness.
+  accepts FLEET [--json]                This host's accepts_from rules for FLEET.
+  accepts FLEET add-kind SENDER KIND... Add kinds to one sender (creating it
+                                       with only those kinds if absent); other
+                                       rules and declaration fields are kept.
+  accepts FLEET remove-kind SENDER KIND...
+                                       Remove kinds from one exact sender string only; a bare/scoped sibling may still accept.
+                                       KIND is info|request|hold|resume|reply.
   check [FLEET[@HOST]]... [--strict] [--json]
                                        Verify declarations, contacts and routes,
                                        and flag unhealthy delivery targets
@@ -270,6 +277,7 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
         "userguide" => Ok(print_text(USERGUIDE)),
         "help" => Ok(print_text(HELP)),
         "show" => cmd_show(&globals, cmd_args),
+        "accepts" => cmd_accepts(&globals, cmd_args),
         "coordinators" => cmd_coordinators(&globals, cmd_args),
         "join" => cmd_join(&globals, cmd_args),
         "check" => cmd_check(&globals, cmd_args),
@@ -431,6 +439,7 @@ fn cmd_show(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         let mut value = teams.raw.clone();
         value["route_names"] = json!(routes.routes.keys().collect::<Vec<_>>());
         value["warnings"] = json!(teams.warnings);
+        value["accepts_from"] = local_accepts(globals, wanted.as_deref());
         println!("{}", serde_json::to_string_pretty(&value)?);
         return Ok(0);
     }
@@ -489,6 +498,11 @@ fn cmd_show(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                     .map(|names| format!(" routes [{}]", names.join(", ")))
                     .unwrap_or_default()
             );
+        }
+    }
+    if let Some(rules) = local_accepts(globals, wanted.as_deref()).as_object() {
+        for (team, list) in rules {
+            println!("accepts_from {team}: {list}");
         }
     }
     println!(
@@ -1046,6 +1060,189 @@ fn cmd_join(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         globals.host,
         path.display()
     );
+    Ok(0)
+}
+
+fn local_accepts(globals: &Globals, wanted: Option<&str>) -> Value {
+    let mut out = serde_json::Map::new();
+    let dir = globals.state.join("teams.d");
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let team = e.file_name().to_string_lossy().to_string();
+            if wanted.is_some_and(|w| w != team) {
+                continue;
+            }
+            if let Ok(d) = load_declaration(&declaration_path(globals, &team)) {
+                out.insert(
+                    team,
+                    d.raw
+                        .get("accepts_from")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                );
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn amend_accepts(
+    raw: &mut Value,
+    add: bool,
+    sender: &str,
+    kinds: &[String],
+) -> Result<(), DataError> {
+    const KINDS: [&str; 5] = ["info", "request", "hold", "resume", "reply"];
+    if kinds.is_empty() || kinds.iter().any(|k| !KINDS.contains(&k.as_str())) {
+        return Err(err(
+            "usage",
+            "kinds must be one or more of info|request|hold|resume|reply",
+        ));
+    }
+    if raw.get("accepts_from").is_none() {
+        raw["accepts_from"] = json!([]);
+    }
+    let list = raw["accepts_from"]
+        .as_array_mut()
+        .ok_or_else(|| err("data", "accepts_from is not a list"))?;
+    // Refuse non-string kinds on the target rather than silently narrowing all.
+    for rule in list
+        .iter()
+        .filter(|r| r.get("sender").and_then(Value::as_str) == Some(sender))
+    {
+        if let Some(k) = rule.get("kinds") {
+            if !k
+                .as_array()
+                .is_some_and(|a| a.iter().all(|v| v.is_string()))
+            {
+                return Err(err("data", "rule kinds must be a list of strings"));
+            }
+        }
+    }
+    let exact = |r: &Value| r.get("sender").and_then(Value::as_str) == Some(sender);
+    if !list.iter().any(exact) {
+        if !add {
+            return Err(err(
+                "usage",
+                format!("no accepts_from rule for sender {sender:?}"),
+            ));
+        }
+        let mut uniq: Vec<String> = Vec::new();
+        for k in kinds {
+            if !uniq.contains(k) {
+                uniq.push(k.clone());
+            }
+        }
+        list.push(json!({"sender": sender, "kinds": uniq}));
+        return Ok(());
+    }
+    // Empty kinds means all kinds, and several exact rules are a union.
+    let effective = |r: &Value| -> Vec<String> {
+        let k: Vec<String> = r["kinds"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if k.is_empty() {
+            KINDS.iter().map(|s| s.to_string()).collect()
+        } else {
+            k
+        }
+    };
+    if add {
+        if list.iter().filter(|r| exact(r)).any(|r| {
+            r.get("kinds").is_none() || r["kinds"].as_array().is_some_and(|a| a.is_empty())
+        }) {
+            return Ok(());
+        }
+        let rule = list.iter_mut().find(|r| exact(r)).unwrap();
+        let current = rule["kinds"]
+            .as_array_mut()
+            .ok_or_else(|| err("data", "rule kinds is not a list"))?;
+        for k in kinds {
+            if !current.iter().any(|v| v.as_str() == Some(k)) {
+                current.push(json!(k));
+            }
+        }
+        return Ok(());
+    }
+    let mut remaining: Vec<String> = Vec::new();
+    for r in list.iter().filter(|r| exact(r)) {
+        for k in effective(r) {
+            if !kinds.contains(&k) && !remaining.contains(&k) {
+                remaining.push(k);
+            }
+        }
+    }
+    if remaining.is_empty() {
+        return Err(err("usage", "refusing to remove a sender's last kind: empty kinds means all kinds; edit the whole policy deliberately instead"));
+    }
+    for r in list.iter_mut().filter(|r| exact(r)) {
+        let kept: Vec<String> = effective(r)
+            .into_iter()
+            .filter(|k| !kinds.contains(k))
+            .collect();
+        r["kinds"] = json!(kept);
+    }
+    list.retain(|r| !exact(r) || r["kinds"].as_array().is_some_and(|a| !a.is_empty()));
+    Ok(())
+}
+
+fn cmd_accepts(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
+    let pos = positional(args);
+    let team = pos
+        .first()
+        .ok_or_else(|| err("usage", "accepts needs FLEET"))?
+        .clone();
+    if !crate::model::valid_team_name(&team) {
+        return Err(err("usage", "invalid fleet name"));
+    }
+    let path = declaration_path(globals, &team);
+    let mut declaration = load_declaration(&path)?;
+    if pos.len() > 1 {
+        let add = match pos[1].as_str() {
+            "add-kind" => true,
+            "remove-kind" => false,
+            _ => {
+                return Err(err(
+                    "usage",
+                    "accepts FLEET [add-kind|remove-kind SENDER KIND...]",
+                ))
+            }
+        };
+        let sender = pos
+            .get(2)
+            .ok_or_else(|| err("usage", "accepts amendment needs SENDER"))?;
+        amend_accepts(&mut declaration.raw, add, sender, &pos[3.min(pos.len())..])?;
+        declaration.raw["updated_at"] = json!(format_rfc3339_ms(now_unix_ms()));
+        declaration.raw["updated_by"] = json!("agent-teams accepts");
+        write_json_atomic(&path, &declaration.raw)?;
+    }
+    let rules = declaration
+        .raw
+        .get("accepts_from")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    if globals.json || has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({"team": team, "accepts_from": rules}))?
+        );
+    } else if let Some(list) = rules.as_array() {
+        if list.is_empty() {
+            println!("{team} accepts_from: (none)");
+        }
+        for r in list {
+            println!(
+                "{team} accepts {} kinds {}",
+                r["sender"].as_str().unwrap_or("?"),
+                r["kinds"]
+            );
+        }
+    }
     Ok(0)
 }
 
@@ -4723,5 +4920,59 @@ mod url_tests {
         );
         assert_eq!(resolve_mirror_origin("https://x/y"), "https://x/y");
         let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[cfg(test)]
+mod accepts_tests {
+    use super::*;
+    #[test]
+    fn amend_one_sender_preserves_everything_else() {
+        let mut raw = json!({"comment":"keep","accepts_from":[
+            {"sender":"a","kinds":["request"],"authority":"peer"},
+            {"sender":"b","kinds":["info"]}]});
+        amend_accepts(&mut raw, true, "a", &["info".into(), "info".into()]).unwrap();
+        assert_eq!(raw["accepts_from"][0]["kinds"], json!(["request", "info"]));
+        assert_eq!(
+            raw["accepts_from"][1],
+            json!({"sender":"b","kinds":["info"]})
+        );
+        assert_eq!(raw["comment"], "keep");
+        amend_accepts(&mut raw, false, "a", &["request".into()]).unwrap();
+        assert_eq!(raw["accepts_from"][0]["kinds"], json!(["info"]));
+        assert!(amend_accepts(&mut raw, false, "a", &["info".into()]).is_err());
+        assert!(amend_accepts(&mut raw, true, "a", &["bogus".into()]).is_err());
+        amend_accepts(&mut raw, true, "c@h", &["info".into()]).unwrap();
+        assert_eq!(raw["accepts_from"][2]["kinds"], json!(["info"]));
+    }
+    #[test]
+    fn empty_kinds_all_and_union_are_honoured() {
+        let mut raw =
+            json!({"accepts_from":[{"sender":"a","kinds":[]},{"sender":"b","kinds":["info"]}]});
+        amend_accepts(&mut raw, true, "a", &["info".into()]).unwrap();
+        assert_eq!(raw["accepts_from"][0]["kinds"], json!([]));
+        amend_accepts(&mut raw, false, "a", &["info".into()]).unwrap();
+        assert_eq!(
+            raw["accepts_from"][0]["kinds"],
+            json!(["request", "hold", "resume", "reply"])
+        );
+        // Duplicate exact union, bare vs scoped exactness, legacy shapes.
+        let mut raw = json!({"accepts_from":[
+            {"sender":"a","kinds":["info"]},{"sender":"a","kinds":["request"]},
+            {"sender":"a@h","kinds":["info"]}]});
+        amend_accepts(&mut raw, false, "a", &["info".into()]).unwrap();
+        assert_eq!(
+            raw["accepts_from"],
+            json!([{"sender":"a","kinds":["request"]},{"sender":"a@h","kinds":["info"]}])
+        );
+        assert!(amend_accepts(&mut raw, false, "a", &["request".into()]).is_err());
+        let mut raw = json!({});
+        amend_accepts(&mut raw, true, "a", &["info".into()]).unwrap();
+        assert_eq!(raw["accepts_from"][0]["kinds"], json!(["info"]));
+        let mut raw = json!({"accepts_from":[{"sender":"a"}]});
+        amend_accepts(&mut raw, true, "a", &["info".into()]).unwrap();
+        assert!(raw["accepts_from"][0].get("kinds").is_none());
+        let mut raw = json!({"accepts_from":[{"sender":"a","kinds":[123]}]});
+        assert!(amend_accepts(&mut raw, true, "a", &["info".into()]).is_err());
     }
 }

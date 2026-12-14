@@ -214,6 +214,7 @@ pub fn probe(state: &Path, this_host: &str) -> Value {
                     "team": team,
                     "declaration": path.to_string_lossy(),
                     "deliverer": declaration.deliverer_kind,
+                    "accepts_from": declaration.raw.get("accepts_from").cloned().unwrap_or_else(|| json!([])),
                     "relay_peers": relay_peers,
                     "relay_pubkey": crate::relay::own_public_key(state, team, this_host),
                     "relay_channels": relay_channels,

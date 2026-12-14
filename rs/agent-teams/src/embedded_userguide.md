@@ -193,6 +193,12 @@ explicit rule.
     `sim@lead-host` cross-host, but does not count it as explicit either,
     so its same-host default can still accept that fleet locally.
     Envelopes and bare declarations are unchanged in both directions.
+    Never open declaration.json for this: `agent-teams accepts FLEET [--json]`
+    (also in `show` and `probe --json`) shows the rules, and `accepts FLEET
+    add-kind SENDER KIND...` / `remove-kind SENDER KIND...` amends one exact
+    sender, preserving every other rule and field. Add creates an absent
+    sender with only the named kinds; empty kinds still means all, so removing
+    a sender's last kind refuses rather than reopening it.
   - The ID is fixed at the outbox write and carried on every route. Without
     `--key` the key derives from (kind, topic, body), so re-running is a
     retry. Same key with a different body is refused as a conflict; a repeat
