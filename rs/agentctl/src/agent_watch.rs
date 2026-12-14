@@ -5170,6 +5170,36 @@ fn tell_about_expiring(
 const HEALTH_SWEEP_SECONDS: f64 = 3600.0;
 const HEALTH_GRACE_SECONDS: f64 = 1200.0;
 
+/// The sweep status of the designated coordinator's record (#3100).
+/// A takeover whose session is over serves no queue, so it is gone, not
+/// resting; a cloud record only passes through while it is running.
+fn coordinator_health_status(row: &Value, live: bool) -> String {
+    if row["paused"] == true {
+        "paused".to_owned()
+    } else if row["move_pending"] == true {
+        "move-pending".to_owned()
+    } else if row["agent_status"] == "taken-over" && row["takeover_needs_handback"] == true {
+        "gone".to_owned()
+    } else if matches!(
+        row["agent_status"].as_str(),
+        Some("turning-over" | "taken-over")
+    ) {
+        row["agent_status"].as_str().unwrap_or_default().to_owned()
+    } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
+        "gone".to_owned()
+    } else if row["adapter"].as_str() == Some("agentcloud") {
+        if matches!(row["lifecycle"].as_str(), Some("running" | "starting")) {
+            row["agent_status"].as_str().unwrap_or("unknown").to_owned()
+        } else {
+            "gone".to_owned()
+        }
+    } else if !live {
+        "gone".to_owned()
+    } else {
+        row["agent_status"].as_str().unwrap_or("unknown").to_owned()
+    }
+}
+
 fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
     let cause = row.screen.as_deref().and_then(crate::stuck::classify);
     let transcript = row.transcript.as_ref();
@@ -5406,7 +5436,10 @@ fn health_sweep(
         // A failed channel retries in five minutes, not next pass and not
         // in an hour; successful channels are stamped above and suppressed.
         state.health_sweep_at = Some(
-            if notice.get("error").is_some() || wake.get("error").is_some() {
+            // A budget-cut coordinator (no row) retries too, rather than
+            // consuming the hour; per-channel stamps prevent duplicates.
+            if notice.get("error").is_some() || wake.get("error").is_some() || coordinator.is_none()
+            {
                 now - HEALTH_SWEEP_SECONDS + 300.0
             } else {
                 now
@@ -9266,23 +9299,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
                     .unwrap_or_else(|| self.registry.join("agents").join(&name).join("queue"));
                 Observation {
                     name: name.clone(),
-                    status: if row["paused"] == true {
-                        "paused".to_owned()
-                    } else if row["move_pending"] == true {
-                        "move-pending".to_owned()
-                    } else if matches!(
-                        row["agent_status"].as_str(),
-                        Some("turning-over" | "taken-over")
-                    ) && row["takeover_needs_handback"] != true
-                    {
-                        row["agent_status"].as_str().unwrap_or_default().to_owned()
-                    } else if !live && row["adapter"].as_str() != Some("agentcloud") {
-                        "gone".to_owned()
-                    } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
-                        "gone".to_owned()
-                    } else {
-                        row["agent_status"].as_str().unwrap_or("unknown").to_owned()
-                    },
+                    status: coordinator_health_status(&row, live),
                     screen: coordinator_screen
                         .as_ref()
                         .map(|(_, screen)| screen.clone()),
@@ -10371,23 +10388,10 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             let row = rows
                 .iter()
                 .find(|row| row["name"].as_str() == Some(self.coordinator.as_str()));
-            let status = match row {
-                None => "gone".to_owned(),
-                Some(row) if row["paused"] == true => "paused".to_owned(),
-                Some(row) if row["move_pending"] == true => "move-pending".to_owned(),
-                Some(row)
-                    if matches!(
-                        row["agent_status"].as_str(),
-                        Some("turning-over" | "taken-over")
-                    ) && row["takeover_needs_handback"] != true =>
-                {
-                    row["agent_status"].as_str().unwrap_or_default().to_owned()
-                }
-                Some(row) if row["adapter"].as_str() == Some("agentcloud") => {
-                    row["agent_status"].as_str().unwrap_or("unknown").to_owned()
-                }
-                Some(_) => "gone".to_owned(),
-            };
+            let status = row.map_or_else(
+                || "gone".to_owned(),
+                |row| coordinator_health_status(row, false),
+            );
             self.coordinator_observation_latest = Some(Observation {
                 name: self.coordinator.clone(),
                 status,
@@ -14144,6 +14148,28 @@ mod tests {
                 3000.0
             )["verdict"],
             "idle-expected"
+        );
+        assert_eq!(
+            coordinator_health_status(
+                &json!({"agent_status": "taken-over", "takeover_needs_handback": true}),
+                true
+            ),
+            "gone",
+            "nothing serves a handback coordinator's queue"
+        );
+        assert_eq!(
+            coordinator_health_status(
+                &json!({"adapter": "agentcloud", "lifecycle": "stopped"}),
+                false
+            ),
+            "gone"
+        );
+        assert_eq!(
+            coordinator_health_status(
+                &json!({"adapter": "agentcloud", "lifecycle": "running"}),
+                false
+            ),
+            "unknown"
         );
     }
 
