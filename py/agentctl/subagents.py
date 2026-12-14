@@ -4248,10 +4248,12 @@ class ManagedAgents:
             for name, parent in parents.items():
                 if parent is None and name != root:
                     parents[name] = root
+        # #3103: unowned/other-registry lanes (no resolved edge) count
+        # for nobody; the start/adopt subject is added by its caller.
         reports = {
             manager: tuple(sorted(
                 child for child, parent in parents.items()
-                if parent == manager
+                if resolved.get(child) is not None and parent == manager
                 and documents[child].get("lifecycle") in ("running", "starting")
             ))
             for manager in sorted(documents)

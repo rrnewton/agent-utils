@@ -2277,28 +2277,30 @@ plain `start`, `manage`, or `adopt` prints no cap warning at all;
 an unresolved designation, because they judge a move in a tree read
 without it.
 
-Counted reports are `running` or `starting` records whose effective parent
-is the manager, in exactly the tree `agentctl tree` prints. An edge
-resolves only in this registry, by the manager's current or former token,
-and never to the agent itself. So a free-floating agent counts at the
-designated coordinator: no edge, a stale token or other edge no record
-here answers to, another registry's edge, and the member a cycle is cut at
-(the first member in name order; an agent that merely leads into a cycle
-keeps its parent). The coordinator never counts under itself, and a
-sub-coordinator's reports do not count at the root. A stopped readable
-parent keeps its live children, so they count under it rather than at the
-root. Stopped, stopping, and launch-failed records count nowhere. An
-unreadable record counts for nobody and is named in a warning rather than
-guessed. With no designated coordinator, free-floating agents have no root
-to count under; a designation file that exists but does not resolve to a
-readable record is named in a warning and designates nobody for the cap.
-Each change is judged on the whole simulated graph, because moving one
-lane can move a cycle cut and other lanes with it.
+Counted reports are `running` or `starting` records with a resolved
+in-registry `managed_by` edge whose effective parent is the manager
+(#3103 direct-report-unowned). An edge resolves only in this registry, by
+the manager's current or former token, and never to the agent itself. An
+unowned lane counts for nobody: no edge, a stale token or other edge no
+record here answers to, and another registry's edge alike, so a shared
+registry never charges one coordinator for another team's lanes. The
+member a cycle is cut at still counts at the root (the first member in
+name order; an agent that merely leads into a cycle keeps its parent), and
+the agent a start or adopt itself adds counts once for its own check. The
+coordinator never counts under itself, and a sub-coordinator's reports do
+not count at the root. A stopped readable parent keeps its live children.
+Stopped, stopping, and launch-failed records count nowhere. An unreadable
+record counts for nobody and is named in a warning rather than guessed. A
+designation file that exists but does not resolve to a readable record is
+named in a warning and designates nobody for the cap. Each change is
+judged on the whole simulated graph, because moving one lane can move a
+cycle cut and other lanes with it.
 
 The effective manager of a Rust create is an explicit `--managed-by`, else
 the ancestry-proved caller when edges are recorded, else the designated
 coordinator. `--no-edges`, `"record_edges": false`, and an unproved caller
-still count at the root, because that is who reads the notices; an explicit
+still count the new agent once at the root for that check; the unowned
+lane it leaves counts for nobody afterwards. An explicit
 manager whose token no longer resolves refuses the start rather than
 counting it at the root. With no proved or explicit manager and no root
 there is nobody to cap. The Python edition records no edge and never

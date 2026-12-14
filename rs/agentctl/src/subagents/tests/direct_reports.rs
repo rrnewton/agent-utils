@@ -57,6 +57,7 @@ fn lanes(fixture: &Fixture, template: &Value, prefix: &str, count: usize) -> Vec
         .map(|index| {
             let name = format!("{prefix}-{}", (b'a' + index as u8) as char);
             put(fixture, template, &name);
+            managed(fixture, &name, "coord");
             name
         })
         .collect()
@@ -315,7 +316,9 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
         warnings.iter().any(|w| w.contains("now has 6 effective")),
         "{warnings:?}"
     );
+    managed(&fixture, "sixth", "coord");
     put(&fixture, &template, "seventh");
+    managed(&fixture, "seventh", "coord");
     manager
         .start(
             "worker",
@@ -333,6 +336,7 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
         "{warnings:?}"
     );
 
+    managed(&fixture, "worker", "coord");
     let panes = fixture.client.panes.lock().unwrap().len();
     let runs = fixture.client.runs.lock().unwrap().len();
     let project = fixture.root.join("project");
@@ -391,7 +395,7 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
 }
 
 #[test]
-fn direct_report_counting_hangs_free_stale_foreign_and_cycle_cut_at_the_root() {
+fn direct_report_counting_ignores_free_stale_foreign_and_counts_cycle_cut() {
     let fixture = Fixture::new();
     let template = template();
     for name in [
@@ -445,18 +449,19 @@ fn direct_report_counting_hangs_free_stale_foreign_and_cycle_cut_at_the_root() {
     .unwrap();
     // A queue-only directory holds no agent.json and is no agent.
     fs::create_dir_all(registry(&fixture).join("agents/queue-only/queue")).unwrap();
-    settings(&fixture, "{\"direct_report_cap\": 5}");
+    settings(&fixture, "{\"direct_report_cap\": 2}");
     let manager = fixture.manager();
     manager.coordinator_set("coord").unwrap();
     let error = manager
         .start_headless("new-lane", &fixture.root, headless(None))
         .unwrap_err()
         .to_string();
-    // Root: sub, free, stale, foreign, cycle-a. Not sub-lane (sub's),
+    // Root: sub and cycle-a only (#3103). Not free, stale, foreign,
+    // sub-lane (sub's),
     // cycle-b (cycle-a's), old-child (a stopped parent keeps it),
     // stopped, or failed.
     assert!(
-        error.contains("has 5 effective direct reports (cycle-a, foreign, free, stale, sub)"),
+        error.contains("has 2 effective direct reports (cycle-a, sub)"),
         "{error}"
     );
     assert!(
@@ -647,7 +652,7 @@ fn direct_report_manage_cap_clear_and_no_increase() {
         .unwrap_err();
     assert!(error.to_string().contains("would make a cycle"), "{error}");
 
-    // Clear to a full root refuses.
+    // Clearing un-owns a lane and is never refused by the root (#3103).
     let fixture = Fixture::new();
     put(&fixture, &template, "coord");
     put(&fixture, &template, "sub");
@@ -657,13 +662,12 @@ fn direct_report_manage_cap_clear_and_no_increase() {
     lanes(&fixture, &template, "free", 7);
     let manager = fixture.manager();
     manager.coordinator_set("coord").unwrap();
-    let error = manager.manage("lane", ManageAction::Clear).unwrap_err();
-    assert_eq!(error.exit_code(), 1, "{error}");
-    assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "sub");
+    manager.manage("lane", ManageAction::Clear).unwrap();
+    assert!(document(&fixture, "lane").get("managed_by").is_none());
 }
 
 #[test]
-fn direct_report_concurrent_headless_starts_cannot_both_pass() {
+fn direct_report_concurrent_unowned_starts_do_not_count_each_other() {
     let fixture = Fixture::new();
     let template = template();
     put(&fixture, &template, "coord");
@@ -710,13 +714,13 @@ fn direct_report_concurrent_headless_starts_cannot_both_pass() {
             .map(|h| h.join().unwrap())
             .collect::<Vec<_>>()
     });
+    // Each subject counts for its own check; the unowned record it
+    // leaves counts for nobody (#3103).
     assert_eq!(
         results.iter().filter(|r| r.is_ok()).count(),
-        1,
+        2,
         "{results:?}"
     );
-    let error = results.iter().find_map(|r| r.as_ref().err()).unwrap();
-    assert_eq!(error.exit_code(), 1, "{error}");
 }
 
 fn all_files(root: &Path) -> BTreeSet<PathBuf> {
@@ -788,10 +792,7 @@ fn direct_report_delegate_dry_run_writes_nothing_and_bad_subset_moves_nothing() 
         .unwrap_err();
     assert_eq!(error.exit_code(), 1, "{error}");
     for name in &names {
-        assert!(
-            document(&fixture, name).get("managed_by").is_none(),
-            "{name} moved"
-        );
+        assert_eq!(document(&fixture, name)["managed_by"]["agent"], "coord");
     }
     assert!(queued(&fixture, "sub").is_empty());
 }
@@ -806,6 +807,11 @@ fn direct_report_delegate_moves_free_floating_with_one_brief_and_repeat_is_safe(
     let template = template();
     put(&fixture, &template, "coord");
     let names = lanes(&fixture, &template, "lane", 3);
+    for name in &names {
+        edit(&fixture, name, |d| {
+            d.as_object_mut().unwrap().remove("managed_by");
+        });
+    }
     // Free-floating lanes answer to the root; one keeps provenance.
     let created = edge(&fixture, "coord");
     edit(&fixture, "lane-a", |d| {
@@ -1016,8 +1022,9 @@ fn direct_report_takes_reports_creates_the_exit_while_over_the_cap() {
         .start_headless("sub", &fixture.root, headless(Some(text)))
         .unwrap();
     let delegation = &started["delegation"];
-    // Ten reports, plus the sub-coordinator, minus three taken.
-    assert_eq!(delegation["counts"]["source"]["after"], 8, "{started}");
+    // Ten recorded reports minus three taken; the unowned
+    // sub-coordinator counts for nobody in the counts (#3103).
+    assert_eq!(delegation["counts"]["source"]["after"], 7, "{started}");
     assert_eq!(delegation["counts"]["target"]["after"], 3);
     assert_eq!(delegation["moved"].as_array().unwrap().len(), 3);
     let items = queued(&fixture, "sub");
@@ -1066,7 +1073,10 @@ fn direct_report_takes_reports_refusals_and_launch_failure_move_nothing() {
             .unwrap_err();
         assert_eq!(error.exit_code(), 1, "count {count} takes {takes}: {error}");
         assert!(!directory(&fixture, "sub").exists());
-        assert!(document(&fixture, &names[0]).get("managed_by").is_none());
+        assert_eq!(
+            document(&fixture, &names[0])["managed_by"]["agent"],
+            "coord"
+        );
     }
     // A launch failure (the slot manager refuses) moves nothing.
     let fixture = Fixture::new();
@@ -1101,10 +1111,7 @@ fn direct_report_takes_reports_refusals_and_launch_failure_move_nothing() {
         .unwrap_err();
     assert!(!error.to_string().is_empty());
     for name in &names[..2] {
-        assert!(
-            document(&fixture, name).get("managed_by").is_none(),
-            "{name} moved"
-        );
+        assert_eq!(document(&fixture, name)["managed_by"]["agent"], "coord");
     }
 }
 
@@ -1259,7 +1266,7 @@ fn direct_report_interactive_delegate_and_transformed_size() {
     assert_eq!(error.exit_code(), 1, "{error}");
     assert!(error.to_string().contains("shown as"), "{error}");
     for name in &names {
-        assert!(document(&fixture, name).get("managed_by").is_none());
+        assert_eq!(document(&fixture, name)["managed_by"]["agent"], "coord");
     }
     fs::write(&brief, "Take them.\n").unwrap();
     let result = manager
@@ -1295,8 +1302,7 @@ fn direct_report_manage_stale_edge_and_designated_root_warnings() {
     assert_eq!(error.exit_code(), 1, "{error}");
     assert!(error.to_string().contains("token is stale"), "{error}");
 
-    // A root designated over free-floating agents warns for the span
-    // the designation itself created.
+    // A root designated over unowned agents gains no span (#3103).
     let fixture = Fixture::new();
     put(&fixture, &template, "root");
     lanes(&fixture, &template, "lane", 8);
@@ -1304,13 +1310,7 @@ fn direct_report_manage_stale_edge_and_designated_root_warnings() {
     let manager = fixture.manager();
     assert!(manager.designated_direct_report_warnings("root").is_empty());
     manager.coordinator_set("root").unwrap();
-    let warnings = manager.designated_direct_report_warnings("root");
-    assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("now has 9 effective") && w.contains("over direct_report_cap 8")),
-        "{warnings:?}"
-    );
+    assert!(manager.designated_direct_report_warnings("root").is_empty());
 }
 
 #[test]

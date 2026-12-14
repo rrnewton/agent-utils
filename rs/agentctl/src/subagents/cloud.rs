@@ -5729,7 +5729,7 @@ exit 0
         // Copy the running record for a coordinator and eight reports.
         let template = fixture.record();
         for name in [
-            "coord", "lane-a", "lane-b", "lane-c", "lane-d", "lane-e", "lane-f", "lane-g",
+            "coord", "lane-a", "lane-b", "lane-c", "lane-d", "lane-e", "lane-f", "lane-g", "lane-h",
         ] {
             let mut value = template.clone();
             value["name"] = json!(name);
@@ -5740,6 +5740,13 @@ exit 0
             value["native_session"] = Value::Null;
             value.as_object_mut().unwrap().remove("managed_by");
             value.as_object_mut().unwrap().remove("created_by");
+            if name != "coord" {
+                value["managed_by"] = json!({
+                    "agent": "coord",
+                    "registry": fs::canonicalize(fixture.root.join("registry")).unwrap().display().to_string(),
+                    "token": "coord-generation", "proof": "assigned",
+                });
+            }
             let directory = fixture.root.join(format!("registry/agents/{name}"));
             DirBuilder::new().mode(0o700).create(&directory).unwrap();
             agent::atomic_json(&directory.join("agent.json"), &value).unwrap();

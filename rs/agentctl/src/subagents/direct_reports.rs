@@ -1,11 +1,11 @@
 //! The direct-report cap and delegation (#3015
 //! agentctl-direct-report-cap).
 //!
-//! Counted reports are `running` or `starting` records whose effective
-//! parent in [`control::effective_tree`] — the tree `agentctl tree`
-//! prints — is the manager, so free-floating, stale-token,
-//! other-registry, and cycle-cut agents count at the designated
-//! coordinator, a stopped parent keeps its live children, and a
+//! Counted reports are `running` or `starting` records with a resolved
+//! in-registry edge whose effective parent is the manager (#3103
+//! direct-report-unowned): unowned and other-registry lanes the tree
+//! merely hangs at the root count for nobody, cycle cuts count, a
+//! stopped parent keeps its live children, and a
 //! corrupt record counts for nobody and is named. Every change is
 //! judged by simulating the whole graph, because moving one lane can
 //! move a cycle cut and other lanes with it.
@@ -120,16 +120,33 @@ impl Snapshot {
     }
 }
 
-/// Live (`running` or `starting`) effective direct reports of
-/// `manager`, in name order.
+/// Live owned direct reports of `manager`, in name order (#3103):
+/// unmanaged and manager-not-here records count for nobody.
 fn live_reports(nodes: &[ControlNode], tree: &EffectiveTree, manager: &str) -> Vec<String> {
     let mut reports: Vec<String> = nodes
         .iter()
         .filter(|node| node.reachable && node.name != manager)
+        .filter(|node| {
+            !matches!(
+                tree.notes.get(&node.name).copied(),
+                Some("unmanaged" | "manager-not-here")
+            )
+        })
         .filter(|node| tree.parents.get(&node.name).cloned().flatten().as_deref() == Some(manager))
         .map(|node| node.name.clone())
         .collect();
     reports.sort();
+    reports
+}
+
+/// `reports` plus the agent a start or adopt itself adds (#3103): the
+/// subject counts once against its effective manager, edge or no edge,
+/// so no-edges is not a bypass while existing unowned lanes are free.
+fn with_subject(mut reports: Vec<String>, subject: &str) -> Vec<String> {
+    if !reports.iter().any(|name| name == subject) {
+        reports.push(subject.to_owned());
+        reports.sort();
+    }
     reports
 }
 
@@ -553,7 +570,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             let current = snapshot.tree(&nodes);
             let before = live_reports(&nodes, &current, &manager);
-            let after = live_reports(&plain_nodes, &plain_tree, &manager);
+            let after = with_subject(
+                live_reports(&plain_nodes, &plain_tree, &manager),
+                agent_name,
+            );
             if let Some(cap) = cap {
                 if after.len() > cap {
                     return Err(self.cap_refusal(
@@ -643,7 +663,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let current = snapshot.tree(&nodes);
         let source_before = live_reports(&nodes, &current, &source);
-        let source_after = live_reports(&after_nodes, &after_tree, &source);
+        let source_after =
+            with_subject(live_reports(&after_nodes, &after_tree, &source), agent_name);
         let target_after = live_reports(&after_nodes, &after_tree, agent_name);
         if let Some(cap) = cap {
             if source_after.len() > cap || target_after.len() > cap {
@@ -718,7 +739,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let nodes = snapshot.nodes();
         let tree = snapshot.tree(&nodes);
         if let Some(manager) = tree.parents.get(&record.name).cloned().flatten() {
-            let after = live_reports(&nodes, &tree, &manager).len();
+            let after = with_subject(live_reports(&nodes, &tree, &manager), &record.name).len();
             match cap {
                 Some(cap) if after > cap => warnings.push(format!(
                     "direct reports: adopt leaves manager {manager:?} with {after} effective \

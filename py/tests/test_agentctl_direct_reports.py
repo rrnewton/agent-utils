@@ -78,12 +78,12 @@ def _settings(registry: Path, text: str) -> None:
 
 
 def _reports(registry: Path, count: int) -> list[str]:
-    """A designated coordinator with `count` free-floating reports."""
+    """A designated coordinator with `count` recorded reports (#3103)."""
     _record(registry, "coord")
     _designate(registry, "coord")
     names = [f"report-{chr(ord('a') + index)}" for index in range(count)]
     for name in names:
-        _record(registry, name)
+        _record(registry, name, managed_by=_edge(registry, "coord"))
     return names
 
 
@@ -195,7 +195,7 @@ def test_direct_report_cap_settings_parse_as_the_rust_edition(
                 "; using the default direct-report cap of 8"), text
 
 
-def test_effective_tree_counts_free_stale_foreign_cycle_and_live_only(
+def test_effective_tree_counts_owned_cycle_and_live_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, _fake = setup(tmp_path, monkeypatch)
@@ -238,8 +238,9 @@ def test_effective_tree_counts_free_stale_foreign_cycle_and_live_only(
     assessment = manager._direct_report_assessment()
     assert assessment.root == "coord" and assessment.cap == 8
     assert assessment.corrupt == ("both", "corrupt")
-    assert assessment.reports["coord"] == (
-        "cycle-a", "foreign", "free", "selfy", "stale", "starting-one", "sub")
+    # #3103: free, stale, foreign, self-edge and starting-unowned lanes
+    # count for nobody; the cycle cut and recorded sub count.
+    assert assessment.reports["coord"] == ("cycle-a", "sub")
     assert assessment.reports["sub"] == ("leaf",)
     assert assessment.reports["cycle-a"] == ("cycle-b", "cycle-c")
     assert assessment.reports["stopped-sub"] == ("kept-child",)
@@ -259,7 +260,7 @@ def test_layout_conflicts_match_the_rust_snapshot(
     _record(registry, "coord")
     _designate(registry, "coord")
     # A layout-1 stray beside a layout-2 record reads that record.
-    _record(registry, "stray")
+    _record(registry, "stray", managed_by=_edge(registry, "coord"))
     (registry / "stray" / "queue").mkdir(mode=0o700, parents=True)
     # The mirror is no stray: a layout-1 record beside a layout-2
     # queue-only directory is a both-layout conflict, unreadable.
@@ -312,7 +313,7 @@ def test_designated_root_parent_is_cleared(
     _record(registry, "other")
     _designate(registry, "top")
     assessment = manager._direct_report_assessment()
-    assert assessment.reports["top"] == ("other",)
+    assert assessment.reports["top"] == ()  # other is unowned (#3103)
     assert assessment.reports["other"] == ()
 
 
@@ -332,10 +333,10 @@ def test_nested_and_scan_only_records_count(
     directory.mkdir(mode=0o700)
     (directory / "agent.json").write_text(json.dumps(nested), encoding="utf-8")
     os.chmod(directory / "agent.json", 0o600)
-    _record(registry, "cloud-one", adapter="agentcloud", backend="none")
-    _record(registry, "wrapper-one", adapter="harness-wrapper", mode="headless")
-    _record(registry, "tmux-one", adapter="tmux", backend="tmux")
-    _record(registry, "tmux-foreign", adapter="tmux-foreign", backend="tmux")
+    _record(registry, "cloud-one", managed_by=_edge(registry, "coord"), adapter="agentcloud", backend="none")
+    _record(registry, "wrapper-one", managed_by=_edge(registry, "coord"), adapter="harness-wrapper", mode="headless")
+    _record(registry, "tmux-one", managed_by=_edge(registry, "coord"), adapter="tmux", backend="tmux")
+    _record(registry, "tmux-foreign", managed_by=_edge(registry, "coord"), adapter="tmux-foreign", backend="tmux")
     assessment = manager._direct_report_assessment()
     assert assessment.corrupt == ()
     assert assessment.reports["sub"] == ("leaf", "nested-leaf")
@@ -470,6 +471,9 @@ def test_headless_eighth_warns_and_ninth_refuses_before_worker(
     warnings = cast(list[str], result["direct_report_warnings"])
     assert len(warnings) == 1 and "now has 8 effective direct reports" in warnings[0]
     assert warnings[0] in capsys.readouterr().err
+    # The eighth is unowned and counts for nobody (#3103); an eighth
+    # recorded report is what refuses the next start.
+    _record(sessions.registry, "report-h", managed_by=_edge(sessions.registry, "coord"))
     before = list(calls)
     with pytest.raises(AgentRefused, match="would make 9"):
         sessions.start_session("ninth", cwd=str(tmp_path), mode="headless", brief="no")
@@ -539,7 +543,7 @@ def test_revive_is_exempt_over_the_cap(
     assert result["revived"] is True
 
 
-def test_concurrent_starts_at_the_boundary_cannot_both_pass(
+def test_concurrent_unowned_starts_do_not_count_each_other(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     manager, fake = setup(tmp_path, monkeypatch)
@@ -568,9 +572,12 @@ def test_concurrent_starts_at_the_boundary_cannot_both_pass(
     for thread in threads:
         thread.join(timeout=30)
     assert not any(thread.is_alive() for thread in threads)
-    assert sorted(outcomes) == ["refused", "started"]
-    assert len(fake.launched) == 1
-    assert len(manager._direct_report_assessment().reports["coord"]) == 8
+    # Each subject counts once for its own check (#3103), but an unowned
+    # record counts for nobody afterwards, so both starts pass and the
+    # recorded span is still seven.
+    assert sorted(outcomes) == ["started", "started"]
+    assert len(fake.launched) == 2
+    assert len(manager._direct_report_assessment().reports["coord"]) == 7
     assert (manager.registry / ".direct_reports.lock").exists()
 
 
@@ -678,7 +685,7 @@ def test_authoritative_recheck_under_the_cap_lock(
     thread.start()
     try:
         assert entered.wait(timeout=10)
-        _record(manager.registry, "report-h")
+        _record(manager.registry, "report-h", managed_by=_edge(manager.registry, "coord"))
     finally:
         fcntl.flock(held, fcntl.LOCK_UN)
         held.close()

@@ -158,6 +158,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
   --health-monitor NAME wakes that agent with sweep findings, off by
   default, rate-limited, and forbidden to stop or restart anyone.
 
+### Fixed
+
+- The direct-report cap counts only resolved in-registry edges, so unowned
+  and other teams' lanes in a shared registry no longer fill a
+  coordinator's span (#3103 direct-report-unowned).
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed
