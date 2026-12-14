@@ -81,7 +81,7 @@ fn a_bad_row_is_could_not_run_bounded_and_never_strikes() {
     assert!(r["ejected"].as_array().unwrap().is_empty(), "{r}");
     assert_eq!(r["deferred"][0]["prs"], serde_json::json!([1]), "{r}");
     let reason = r["deferred"][0]["reason"].as_str().unwrap();
-    assert!(reason.contains("bad line"), "{reason}");
+    assert!(reason.contains("bad-result-row"), "{reason}");
     assert!(reason.contains("results"), "{reason}");
     // Not an Err stop: validations are refused, none green or red.
     for v in r["validations"].as_array().unwrap() {
