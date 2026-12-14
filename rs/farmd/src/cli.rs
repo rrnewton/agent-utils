@@ -14,7 +14,9 @@ admission from its config, veto file, current accounting, and, for governed
 profiles, foreground presence. Jobs name a worker-configured profile,
 never a command. Linux; the reference queue is numeric loopback or a Unix
 socket only, no TLS, and HTCondor is the wide-area-shaped backend
-(HTCONDOR.md). No second-machine proof yet. Host or pinned-container profiles.
+(HTCONDOR.md). One bounded second-machine SSH trial (0.2.0, 4/4 jobs)
+and a passive install reported at 38 jobs, breakdown unreconciled;
+the runbook as written is unproven. Host or pinned-container profiles.
 
 Usage: farmd <command> [options]     (farmd help <command> for details)
   quickstart   install and run the local demo, limits first

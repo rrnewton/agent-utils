@@ -1,11 +1,14 @@
 # farmd OSS handoff
 
 Status first: a working single-binary prototype with measured local
-proof, not a fleet system and not a release. No second machine has run
-it in the records that ship here, no signed static binary exists, Docker
-is unproven live, and HTCondor runs one loopback container job behind
-the same CLI (HTCONDOR.md);
-untrusted donors are a different system.
+proof, not a fleet system and not a release. One bounded second-machine
+SSH trial ran 4/4 jobs on farmd 0.2.0, with the departures below, and
+a remote passive 0.2.0 install since 2026-12-13 is reported at 38 jobs
+with its breakdown unreconciled (below); no
+signed static binary exists, Docker is unproven live, and HTCondor's
+shipped demo is one loopback container job, beside a scratch loopback
+run of 3 simultaneous container jobs on HTCondor 26.1.0 (HTCONDOR.md). Untrusted donors
+are a different system.
 
 ## Problem and ceiling
 
@@ -19,8 +22,9 @@ RAM under caps; see RELATED_WORK.md for why this exists beside HTCondor
 and other schedulers, and when to use them instead.
 
 Trust tiers: 0 loopback/Unix on one box; 1 SSH between trusted
-machines (stream-local forwarding code and runbook, second machine unrun;
-forced-command stdio designed); 2 trusted mTLS (not
+machines (stream-local forwarding code and runbook, one bounded
+second-machine trial but not the runbook as written; forced-command
+stdio designed); 2 trusted mTLS (not
 built); 3 untrusted donors — public work, quorum or a checker, never a
 green check on one result. Wide-area transport, enrollment, a registry,
 and release packaging are not built yet.
@@ -73,11 +77,65 @@ default — affinity may still show the host — and a per-profile opt-in
 cpuset, real container `nproc` 1 at 500 millicores and 2 at 1500). See
 [the reproducible-build measurement](../../../ai_docs/reports/measurements/2026-12-13-farmd-reproducible-build.md).
 
+The runs below are redacted summaries of scratch records that do not
+ship here — neutral boxes, with versions, counts, and departures kept.
+Farmd 0.2.0 evidence was not rerun as current evidence. On 0.2.0, one
+host, loopback and ungoverned, this repository's real
+`validate.py --self-test` step at a pinned commit ran from a
+103,365,796-byte bundle in a digest-pinned networkless container:
+1 job in 10.643 s, 4/4 in 13.661 s, for a step of about 0.85 s, with
+commit, tree, and hash exact; the host-side clone took 5.266 s and
+37.535 CPU-s, outside any container or governor quota. That proves one
+real validation step, not a CI service or a speedup — setup dominated.
+Also on 0.2.0, one box and 4 workers, a stress run accounted for 182
+jobs exactly (177 succeeded, 3 failed, 1 aborted, 1 could-not-run),
+including 160/160 queued jobs in 29.539 s and cancel, timeout, veto,
+worker SIGKILL, and server SIGTERM cases. It did not run shed
+induction, server SIGKILL, or disk and artifact hogs, and one box is
+not scale or fleet evidence.
+
+The second-machine trial, also 0.2.0, ran 4/4 jobs on a second Linux
+box: a Unix socket (mode-700 directory, mode-600 socket) carried by
+SSH stream-local reverse forwarding over an existing interactive mux
+master, rootless Podman on the remote box, the validation slice in
+21.640 s and 2 concurrent jobs in 28.185 s, normalized stdout
+identical, residue measured and cleaned. Its departures bound it: a
+300 s connection deadline rather than the 30 s default,
+`StrictHostKeyChecking false`, an unrestricted shell credential,
+placement pinned by labels, ungoverned, and no systemd unit, linger,
+or governor. Still unproven are the runbook as written, strict host
+keys, linger and login state, tunnel drop and rejoin, mixed placement,
+and the 30 s default. It is trusted-personal-machines proof of shape,
+not wide-area safety.
+
+Separately reported, not a record that ships here: a remote passive
+box has run farmd 0.2.0 since 2026-12-13, at 38 jobs as reported. The
+identical/differed/failed breakdown does not yet sum to that headline,
+so no breakdown, success rate, or speedup is claimed from it, and 8
+jobs reported failed on a single-id user-namespace mapping are an open
+classification question (which layer owns the mapping is unknown).
+What it proves is an old binary installed by hand on one box, not the
+current governed, cache, or HTCondor code, a named tier, a watcher, or
+an upgrade and rejoin; a per-job table that sums, an upgrade, and a
+re-run come before any stronger claim.
+
+Health and the bundle cache are landed code with narrower evidence.
+`farmd health` (0.3.0) prints one read-only `farmd/health/v1` snapshot
+for either backend, exit 0 ok, 2 degraded, 3 unavailable, 1 usage;
+that is test evidence only — no tray application exists and no
+live-pool poll is recorded. The opt-in bundle cache (0.5.0,
+`bundle_cache_bytes` default 0) rehashes on every hit, single-flights
+fetches, and evicts under quota, with unit and acceptance tests
+including a no-fetch hit; no wall-clock A/B was measured, the
+per-attempt clone remains, and the cache is not a speedup claim.
+Bundle-cache eviction is wired; image GC is not.
+
 ## Missing for OSS
 
-A proved second-machine SSH trial (forwarding and key policy, linger and
-login state, rootless Podman without a login session, storage, clock
-steps, and tunnel loss) and an intended-network HTCondor run; a
+The second-machine runbook as written (strict host keys and key
+policy, units, linger and login state, rootless Podman without a login
+session, storage, clock steps, tunnel loss and rejoin, mixed
+placement, and the 30 s default) and an intended-network HTCondor run; a
 clean-clone, clean-prefix install record; signed, reproducible static
 releases (x86_64 and aarch64; `git` and a runtime stay external), a
 commit identity for a plain-Cargo or archive build and in `ping` (a
@@ -86,8 +144,9 @@ mixed-version upgrade, state
 migration, and proved backup and restore; SSH host-key provisioning, an
 enrollment ledger and uninstall, token expiry and capacity binding,
 server-key rotation, SIGTERM drain, and config reload; image pull,
-distribution, and wired cache eviction (the GC policy module has no
-runtime adapter or worker pass); streamed or resumable blobs and warm
+distribution, and wired image GC (bundle-cache eviction is wired; the
+image-GC policy module has no runtime adapter or worker pass);
+streamed or resumable blobs and warm
 clones (reference have/want only skips re-uploading a bundle the server
 already stores for that submitter); governed Docker/egress/host-network containers and a hard
 ungoverned-container disk quota, IO/GPU caps, vacate-after-freeze; metrics and an
@@ -102,10 +161,25 @@ for one command.
 
 On HTCondor: disposable spikes proved keyless execute boxes (advertise+read
 IDTOKEN, never POOL or DAEMON), revocation, loopback CCB reversal, and a
-CAS transfer plugin; the backend now behind the trait ran one real
-networkless container job on a loopback pool through the exact CLI
-(HTCONDOR.md, with digest-pinned official images and the gap list). The
-intended-network run, governor integration, and enrollment remain gates.
+CAS transfer plugin; the backend now behind the trait ships a demo of
+one real networkless container job on a loopback pool through the exact
+CLI (observed on HTCondor 25.0.15). A scratch loopback run on HTCondor
+26.1.0, with the farmd code that landed as 0.5.1 except version and
+changelog, passed 48 checks in a 95.9 s pool: CCB reversals in the job
+phase, a shared port, `IN_LOWPORT` on both halves, and 3 container jobs
+simultaneous at 1 attempt each. Loopback is still loopback — the
+intended network, NAT, and link drops remain gates, as do governor
+integration and enrollment. A further scratch loopback run on 26.1.0
+and landed farmd found two defects measured at 0.5.1, named in
+HTCONDOR.md: a hand-inserted impersonator ad owned the `farmd queue`
+view, and a poll in the roughly 2 s exiting window of a scratch retry
+experiment permanently wedged that job record. The wedge is fixed in
+0.5.2 and 0.6.0 drops and names a listed node whose ads disagree;
+both fixes are fake-schedd tested, not live re-proven, and
+HTCONDOR.md gap 6 names the residuals. Collector identity is
+self-asserted there, so farmd claims no node authentication, cached-
+image advertisement, readiness, or HTCondor retries; retries are not
+product code.
 The bundled demo is a local host-profile check: one loopback server, two
 workers, and eight synthetic jobs. Its split and wall time are scheduling
 outcomes on that machine, not container, SSH, governor, or scale evidence. One real

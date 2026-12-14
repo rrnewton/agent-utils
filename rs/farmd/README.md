@@ -19,11 +19,24 @@ the reference server already has for that submitter), and
 `htcondor-demo.py` (one container job on a loopback IDTOKENS pool).
 
 Honest scope: loopback or Unix socket, optionally forwarded by SSH
-stream-local units (`farmd unit-templates`), and one loopback HTCondor
-job. That is WAN-shaped trusted transport, not public WAN safety. No
-mTLS, enrollment automation, untrusted donors, quorum/checker, signed
-releases or HA yet. See `common/docs/farmd/OSS_HANDOFF.md` for proofs,
-threat model and gaps.
+stream-local units (`farmd unit-templates`). One bounded
+second-machine trial ran 4/4 jobs on farmd 0.2.0 over an existing
+interactive SSH master — ungoverned, a 300 s deadline rather than the
+30 s default, without strict host keys, units, or linger, so the
+runbook as written is still unproven, as a passive 0.2.0 install
+reported at 38 jobs with its breakdown unreconciled also leaves it.
+HTCondor's shipped demo is one
+loopback job, beside scratch loopback runs on 26.1.0 of 3 simultaneous
+container jobs and two defects measured at 0.5.1 — the
+exiting-window wedge fixed in 0.5.2, the impersonator queue view
+filtered in 0.6.0, neither live re-proven, residuals in HTCONDOR.md. `farmd health` is a
+read-only JSON snapshot with test evidence only and no tray; the
+opt-in bundle cache has wired eviction, no measured wall-clock A/B, and
+image GC stays unwired. That is WAN-shaped trusted transport, not
+public WAN safety, a fleet, or a speedup. No mTLS, enrollment
+automation, untrusted donors, quorum/checker, signed releases or HA
+yet. See `common/docs/farmd/OSS_HANDOFF.md` for proofs, threat model
+and gaps.
 
 ```bash
 ~/.local/share/farmd/bundle-demo.sh ~/.local/bin/farmd "$(mktemp -d)"

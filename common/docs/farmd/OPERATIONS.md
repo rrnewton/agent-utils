@@ -2,8 +2,14 @@
 
 Manual on purpose. No command moves credentials, edits `authorized_keys`,
 pulls images, or installs and starts units (governor recovery only stops
-its own dead scope), until this path has run once and a
-ledger/uninstall design exists. Nothing here has run on a fleet yet.
+its own dead scope), until this runbook has run as written and a
+ledger/uninstall design exists. One bounded second-machine trial has
+run (farmd 0.2.0, 4/4 jobs over an existing interactive SSH master,
+with the departures in OSS_HANDOFF.md); nothing here has run on a
+fleet, and that trial is not this runbook proven. A remote passive
+0.2.0 install since 2026-12-13 is also reported, at 38 jobs with its
+identical/differed/failed breakdown unreconciled; it is an old binary
+installed by hand, not this runbook, an upgrade, or a watcher proven.
 
 ## Transport choice
 
@@ -19,7 +25,7 @@ later designs, not flags. Discovery stays absent: a fixed SSH host alias,
 the pinned farmd key, and the SSH host key are the enrollment record.
 
 Unverified per-box gates, in order: systemd user manager and
-linger/logout survival; SSH forwarding and key policy (whether
+linger/logout survival; SSH key policy beyond that one trial (whether
 `authorized_keys` restrictions, stream-local forwarding, or
 certificate-only auth apply — an unrestricted key on a worker is a shell
 credential and must be named as such); local versus network home/state
@@ -56,7 +62,21 @@ restart the client with the new file.
 3. `farmd unit-templates` prints server, tunnel, and worker user units;
    edit absolute binary/config/state/socket paths and `PATH`, install by
    hand. The tunnel wants `BatchMode`, `ExitOnForwardFailure=yes`,
-   `StreamLocalBindUnlink=yes`, server-alive, strict host keys.
+   `StreamLocalBindUnlink=yes`, server-alive, strict host keys. Do not
+   trust that option alone: in the second-machine trial, which used SSH
+   reverse forwarding, it left a stale socket on the remote (worker)
+   box. The printed tunnel runs the other way — on the worker, `-L`
+   binds the worker-side `--socket` path (default `%t/farmd/farmd.sock`)
+   and forwards to `--remote-socket` on the server — and as printed it
+   has no unlink step, only the `install -d` `ExecStartPre`. The
+   operator must add one before the `ssh` bind: a second
+   `ExecStartPre=/usr/bin/rm -f "<worker-side --socket path>"` in the
+   worker's tunnel unit, the left side of `-L`, substituted if
+   `--socket` was changed. Never `rm` the right side:
+   `--remote-socket` (default `/run/user/UID/farmd/farmd.sock`) is the
+   server's live listening socket on the server box, even where the
+   two defaults spell the same path on different machines. The state
+   directory must be mode 700; farmd refuses a mode-755 one by name.
 4. `farmd doctor --config FILE`, then `farmd ping --server
    unix:/abs/path --server-key HEX --token-file FILE` with the worker
    token (claims nothing; substitute the forwarded socket, pinned key,
@@ -98,12 +118,19 @@ Toolchains and dependencies must be in the image or the checkout:
 `--pull=never`, no network by default, two host bind mounts (`/work`
 writable, `/checkout` read-only), a read-only image root, and a bounded
 tmpfs `/tmp`. A container job must declare CPU and at least 8 MiB of
-memory, and container disk has no hard quota. Use a versioned
+memory, and ungoverned container disk has no hard quota (a governed
+`/work` is a sized ext4 image, below). Use a versioned
 profile name per image per box (config never reloads), keep the previous
-digest for rollback, and budget disk for root plus attempt work; farmd
-owns no wired cache eviction. Unproven: whether `save`/`load` archives preserve
-the digest naming farmd requires, cached-digest advertisement, and
-cold-cost measurement. A governed donor may run host profiles and Podman
+digest for rollback, and budget disk for root plus attempt work;
+bundle-cache eviction is wired, image GC is not. Archive seeding has a
+measured trap: OCI `save`/`load` changed the manifest digest in both
+recorded trials (the config id was preserved), and saving by digest
+reference made the remote `podman load` refuse outright. So save by
+tag, re-record the digest the remote box actually has, and judge
+equivalence by config id plus archive hash — or pull from a registry
+by digest, as above. Do not carry one box's digest into another box's
+profile on faith. Cached-digest advertisement and cold-cost
+measurement remain unproven. A governed donor may run host profiles and Podman
 `network: "none"` profiles in one config (`--cgroups=split` inside the
 job cgroup, payload memory the declaration minus 128 MiB); Docker,
 `oci-runner`, and `egress`/`host` containers refuse, `CONTAINER_HOST`

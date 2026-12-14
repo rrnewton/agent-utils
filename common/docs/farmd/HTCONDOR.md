@@ -7,7 +7,10 @@ traversal, and daemon authentication; farmd owns job records and
 idempotency, profile containment (the per-job sibling container, through
 the same executor the reference worker uses), the upload quarantine and
 CAS, and every explanation. This is a working cut with named gaps below,
-not a fleet claim: the live proof is one container job on a loopback pool.
+not a fleet claim: the shipped demo is one container job on a loopback
+pool, and the larger live proof is a scratch loopback run of 3
+simultaneous container jobs; two defects that run found are named
+below with what fixed them and what remains.
 
 ## Demo: one real container job, WAN-shaped
 
@@ -28,6 +31,31 @@ nothing, submits through the farmd CLI, and collects the output. Observed
 `ifs=lo, memory.max=536870912 cpu.max=150000 100000 socket=0` — networkless
 sibling container, exact 512 MiB and 1.5-core quotas, no runtime socket,
 artifact in the CAS, container removal proven in the record.
+
+That one job is what ships, not the whole record. A scratch run that
+does not ship here, on loopback with an HTCondor 26.1.0 tarball and the
+farmd code that landed as 0.5.1 except version and changelog, passed
+48 checks with no failures over a 95.9 s pool: CCB reversals in the job
+phase, a shared port, `IN_LOWPORT` on both halves, 3 container jobs
+simultaneous at 1 attempt each, and an unlisted fake node invisible to
+farmd. A further scratch loopback run on 26.1.0 and landed farmd
+bounded it from the other side. Collector identity was self-asserted —
+a spoofed identity was accepted — and a hand-inserted impersonator ad
+for a listed node, claiming 999 CPUs, burned no starts but owned the
+`farmd queue` view outright. In a scratch retry experiment (retries are
+not product code, below), a farmd poll in the roughly 2 s window where
+an exiting start still reads as running with its start already counted
+opened the next generation for the exiting box and permanently wedged
+that job record. Both defects were measured at 0.5.1. The
+exiting-window wedge is fixed in 0.5.2 (the ended count settles it; a
+transient phantom can still show inside the window), and 0.6.0 drops
+and names a listed node whose ads do not all parse to one `Name` root
+instead of the largest ad winning. Both fixes are fake-schedd tested,
+not live re-proven on a pool, and gap 6 names what root-checking cannot
+see (a same-root inflated ad, a copied exact `Name`, a real startd
+impersonator). So farmd still claims no node authentication,
+cached-image advertisement, readiness, or retries on this backend, and
+the intended network remains unproven either way.
 
 Official images for a real deployment, pin by digest never tag: base
 26.1.0-el9 manifest
@@ -143,10 +171,11 @@ own, and `queue` carries the name meanwhile.
 
 ## Gaps, in the order they will bite
 
-1. **Intended network unproven.** Loopback only; CCB is connection
-   reversal, not a relay (the access point must accept inbound TCP,
-   private-to-private unsupported), and shared-port behaviour, link drops,
-   and a real NAT execute box are the production gate.
+1. **Intended network unproven.** Loopback only — shared-port and CCB
+   reversal behaviour are proven there, on 26.1.0, and nowhere else.
+   CCB is connection reversal, not a relay (the access point must accept
+   inbound TCP, private-to-private unsupported), and link drops and a
+   real NAT execute box are the production gate.
 2. **Grant-before-bytes does not exist.** Declaration and bundle ride one
    schedd transfer, so the capability is spent before any CAS write, not
    before the bytes travel; the spool is pre-bounded only by `request_disk`
@@ -161,7 +190,10 @@ own, and `queue` carries the name meanwhile.
 4. **No retries of farmd's, no submit adoption.** The wrapper, not the
    periodically evaluated `periodic_remove`, is the `max_attempts` bound
    (an extra start runs nothing), but a could-not-run result is terminal,
-   where the reference retries. An unconfirmed submission is not adopted
+   where the reference retries. The exiting-window wedge above is
+   fixed in 0.5.2, so it no longer blocks retries; retry policy
+   itself is still not product code. An unconfirmed submission is
+   not adopted
    back by `FarmdJobId` query yet; the operator reconciles it, and health
    therefore reports `last-reconciled` jobs until a batched live query is
    proven against a real pool. Held jobs wait for an operator. Queue-depth quotas, retention

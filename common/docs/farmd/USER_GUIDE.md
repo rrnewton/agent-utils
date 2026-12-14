@@ -3,8 +3,14 @@
 `farmd` spreads whole runs over pull workers. The farm decides placement;
 the box decides admission. This experimental prototype has one binary, a
 durable file-per-record queue, token authentication, loopback or Unix
-transport, no root requirement, and no second-machine proof yet
-(HTCondor has run one loopback job; HTCONDOR.md). The binary is the
+transport, no root requirement, and one bounded second-machine trial
+(farmd 0.2.0, 4/4 jobs over an existing interactive SSH master, with
+the departures in OSS_HANDOFF.md, plus a passive 0.2.0 install
+reported at 38 jobs with its breakdown unreconciled; HTCondor's
+shipped demo is one loopback job, beside scratch loopback runs on
+26.1.0 of 3 simultaneous jobs and two defects measured at 0.5.1, the
+wedge fixed in 0.5.2 and the queue view filtered in 0.6.0, neither
+live re-proven, HTCONDOR.md). The binary is the
 product; the Rust library may change without a stable API promise.
 Governed host jobs receive `FARMD_DELEGATED_CGROUP`;
 `DAGRUN_DELEGATED_CGROUP` carries the same value for compatibility with
@@ -734,13 +740,23 @@ did (governed custody is the job cgroup, `setsid` included); a persistent local 
 ACL beyond the active-job quota; `queue` shows worker records to any
 submitter; wall-clock steps move leases.
 
-Not yet, and not smuggled in as flags: a proven second-machine trial
-(the Unix/SSH shape and runbook exist; no fleet has run it), TLS or SSH
-forced-command stdio, HTCondor on an intended network (the loopback backend and demo exist), Docker live, deterministic-runner jobs,
-governed Docker/egress/host-network containers, IO/GPU caps, CI-service integration, real
-validation, runner populations, step-level distribution, macOS or
-Windows, unowned boxes, high availability. A full bundle of a large
-repository is knowingly wasteful — the opt-in bundle cache kills repeat
-transfer, not the per-attempt clone; origin fetch or warm clones are a
-prerequisite for real validation. See RELATED_WORK.md for why this exists
+Not yet, and not smuggled in as flags: the second-machine runbook as
+written (one bounded 0.2.0 trial over an interactive SSH master ran
+4/4 and a passive install is reported at 38 jobs, breakdown
+unreconciled; strict host keys, units, linger, tunnel drop and rejoin, mixed
+placement, and the 30 s default are unproven, and no fleet has run it),
+TLS or SSH forced-command stdio, HTCondor on an intended network (the
+loopback backend, demo, and scratch runs exist, with the
+impersonator-view and exiting-window defects measured at 0.5.1,
+fixed or filtered in 0.5.2/0.6.0 and not live re-proven), Docker
+live, deterministic-runner jobs, governed Docker/egress/host-network
+containers, IO/GPU caps, CI-service integration (one real
+`validate.py --self-test` step ran on 0.2.0, 4/4 loopback jobs in
+13.661 s for a step of about 0.85 s, setup dominant; that is not a CI
+service or a speedup), runner populations, step-level distribution,
+macOS or Windows, unowned boxes, high availability. A full bundle of a
+large repository is knowingly wasteful — the opt-in bundle cache kills
+repeat transfer, not the per-attempt clone, and no wall-clock A/B for
+it was measured; origin fetch or warm clones are a prerequisite for
+validation at a useful speed. See RELATED_WORK.md for why this exists
 beside HTCondor and other schedulers.

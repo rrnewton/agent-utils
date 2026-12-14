@@ -23,6 +23,18 @@ the change that earns it, with every version copy (manifests, runtime constants,
   submit; health counts drop the node without naming it. Collector
   identity is self-asserted on the pinned HTCondor, so this is a
   filter, not authentication (HTCONDOR.md gap 6).
+- The front door matches the measured proof: top help, the embedded
+  quickstart and user guide, crate docs, and the farmd documents name
+  the bounded 0.2.0 second-machine trial and its departures, a passive
+  0.2.0 install with 38 jobs as reported and its breakdown
+  unreconciled, one real validation step and the 182-job stress run,
+  HTCondor's shipped demo versus scratch loopback runs, health as
+  tests-only, the bundle cache without a speedup claim, save-by-tag
+  image seeding, Rust 1.85 install guidance, and which forwarded
+  socket a tunnel operator must unlink. That text changes no
+  behaviour, wire, or state, and the 0.2.0 evidence was not rerun; it
+  rides 0.6.0 rather than claiming the text-only 0.5.2 its source
+  branch used, because 0.5.2 here is the exiting-window fix.
 
 ## [0.5.2] - 2026-12-14
 

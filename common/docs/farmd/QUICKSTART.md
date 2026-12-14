@@ -8,11 +8,16 @@ presence. Jobs name a worker-configured profile, never a command. Fenced
 leases, capped durable logs, and declared artifacts bring the result back.
 
 This is an experimental trusted-machine prototype for Linux. Local queue,
-bundle, container, and governor paths have local proof, and one HTCondor
-container job has run on a loopback pool (HTCONDOR.md). There is no TLS
+bundle, container, and governor paths have local proof; HTCondor's
+shipped demo is one loopback container job, beside a scratch loopback
+run of 3 simultaneous container jobs on HTCondor 26.1.0 (HTCONDOR.md). There is no TLS
 and no public listener: the reference server listens on numeric loopback
-or a Unix socket only. No second machine has run the SSH socket shape in
-the records that ship with this text, so a first SSH run is a trial. A
+or a Unix socket only. One bounded second-machine trial ran 4/4 jobs on
+farmd 0.2.0 over an existing interactive SSH master — ungoverned, a
+300 s deadline rather than the 30 s default, and without strict host
+keys, units, or linger — so your first SSH run is still a trial, not a
+runbook anyone has followed as written; a passive 0.2.0 install
+reported at 38 jobs, breakdown unreconciled, proves no more. A
 worker is trusted to run the job and report the result honestly. Submitted
 code is trusted too: a profile name is not provenance, and a container
 does not make hostile code safe. Do not use this for public or untrusted
@@ -28,14 +33,35 @@ resume. Every attempt's reason times setup (`fetch`, `hash`, `clone`,
 `checkout`, `verify`); `bundle_cache_bytes` in a worker config (default 0,
 off, at most `disk_bytes`) opts a trusted pull worker into a quota-bounded
 cache under `state_dir/bundles/`, where plaintext bundles then persist
-until evicted or purged — see the user guide before turning it on. The server connection deadline bounds each ordinary transfer
+until evicted or purged — see the user guide before turning it on. No
+wall-clock A/B for that cache was measured and the per-attempt clone
+remains, so it is not a speedup claim. The server connection deadline bounds each ordinary transfer
 phase; it defaults to 30 seconds.
 
 You need Linux, Git, Bash, GNU coreutils, a linker, and Rust 1.85 or
-newer. There is no crates.io package or static binary release yet. A
-first build needs the locked crates in a cache or on the network. A
-The install script pins its target directory and the rustc host triple,
-so Cargo configuration cannot move the binary it copies.
+newer. There is no crates.io package or static binary release yet, and
+no distribution has a clean-clone, clean-prefix install record yet —
+the steps here are the known requirements, not a tested clean install.
+Ubuntu 24.04's apt Rust is 1.75, below the floor, so take Rust from
+[rustup](https://rustup.rs) there (toolchain 1.85.0 or newer) rather
+than from apt; the system packages are the linker and its headers, Git,
+and certificates:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y git gcc libc6-dev ca-certificates curl
+# then install rustup from https://rustup.rs; afterwards, in this same
+# shell, put it on PATH and select 1.85.0 or newer:
+. "$HOME/.cargo/env"
+rustup toolchain install 1.85.0
+rustup default 1.85.0
+rustc --version
+```
+
+Other distributions need the equivalents. A first build needs the
+locked crates in a cache or on the network. The install script pins its
+target directory and the rustc host triple, so Cargo configuration
+cannot move the binary it copies.
 
 ```bash
 git clone https://github.com/rrnewton/agent-utils
@@ -66,10 +92,20 @@ run, as here; a reused directory already holds the demo token IDs.
 There is deliberately no copy-and-paste manual farm here: a server, a
 worker, a strict-JSON worker config naming a real profile program, a
 container image chosen and seeded by exact digest where one is used, and
-tokens each live in their own terminal or unit, and no such sequence has
-been followed end to end on a second machine. OPERATIONS.md is the
-enrollment runbook, labelled as the unrun trial it is; USER_GUIDE.md has
-the config shape, whose totals are examples to lower, not detected facts.
+tokens each live in their own terminal or unit, and the one
+second-machine trial used a harness over an existing interactive SSH
+master, not a manual sequence anyone followed end to end; no tested
+one-box manual sequence ships either, so an unrun copy-paste would be a
+guess. OPERATIONS.md is the enrollment runbook, labelled with what that
+trial did and did not prove; USER_GUIDE.md has the config shape, whose
+totals are examples to lower, not detected facts. Two profile traps are
+worth knowing before you assemble one: argv placeholders are
+`{checkout}`, `{work}`, and `{job_id}` only, so an inline script
+containing any other `{...}` or an unclosed `{` refuses (a lone `}`
+passes) — bake the runner into the image or a script file — and OCI
+`save`/`load` archive seeding changed the manifest digest in both
+recorded trials (OPERATIONS.md), so record the digest on the box that
+will run it.
 When you follow it, mint tokens non-destructively — a plain
 `farmd token mint ... > me.token` truncates the only copy before a rerun
 is refused:
@@ -101,10 +137,18 @@ with the new file.
 The same six client verbs also run on HTCondor, picked by one config file
 (`--backend-config FILE` instead of the reference options), with the
 execute box running only its own configured profiles through
-`farmd htcondor wrapper`. One real container job on a loopback
-IDTOKENS pool, keyless execute box. It needs rootless Podman, `cc`, and
-an unpacked upstream HTCondor tarball at the last argument
-(`usr/{bin,sbin,lib64,libexec,share}` and `etc/condor`); it builds a
+`farmd htcondor wrapper`. The shipped demo is one real container job on
+a loopback IDTOKENS pool, keyless execute box, observed on HTCondor
+25.0.15; scratch loopback runs on 26.1.0 ran 3 container jobs
+simultaneous and found two defects measured at 0.5.1, the
+exiting-window wedge fixed in 0.5.2 and the impersonator queue view
+filtered in 0.6.0, both fake-schedd tested and not live re-proven,
+with residuals named (HTCONDOR.md).
+The demo needs rootless Podman, `cc`, Python 3, and an unpacked
+upstream HTCondor tarball at the last argument
+(`usr/{bin,sbin,lib64,libexec,share}` and `etc/condor`). Bring your own
+tarball: no fetch URL, version pin, or hash for it ships here yet,
+unlike the digest-pinned official images in HTCONDOR.md. It builds a
 scratch guest image locally and pulls nothing:
 
 ```bash
@@ -112,8 +156,8 @@ python3 rs/farmd/htcondor-demo.py ~/.local/bin/farmd "$(mktemp -d)" /path/to/con
 ```
 
 common/docs/farmd/HTCONDOR.md has the wiring, data path, and gaps
-(intended-network CCB first). That loopback job is wide-area-shaped, not
-wide-area proof.
+(the intended network first). Those loopback runs are wide-area-shaped,
+not wide-area proof.
 
 ## What to know next
 
@@ -148,5 +192,11 @@ wide-area proof.
   nothing. It inspects configured runtimes and images and names the gaps
   it can see. It does not prove SSH, the server, Git, a profile program,
   or a real job.
+- `farmd health`, with the reference options or `--backend-config FILE`,
+  prints one bounded, read-only `farmd/health/v1` JSON snapshot (exit 0
+  ok, 2 degraded, 3 unavailable, 1 usage). Poll it no oftener than every
+  5 s and never overlap polls. No tray application ships, health is
+  test-proven rather than live-pool-proven, and it does not prove a job
+  can run.
 - `farmd userguide` has the detailed rules, defaults, limits, and
   non-claims. `farmd help <command>` has the exact options for one command.

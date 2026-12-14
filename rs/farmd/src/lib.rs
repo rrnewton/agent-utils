@@ -7,9 +7,12 @@
 //! renew a fenced lease, and return logs and declared artifacts. The same
 //! client verbs also run on HTCondor (see `htcondor`). No wide-area safety
 //! is claimed for the reference transport: there is no TLS and no public
-//! listener, numeric loopback or a Unix socket only, and no second-machine
-//! proof yet in the records that ship with this text, so a first SSH run
-//! is a trial. See
+//! listener, numeric loopback or a Unix socket only. One bounded
+//! second-machine trial ran 4/4 jobs on 0.2.0 over an existing
+//! interactive SSH master, with departures named in
+//! `common/docs/farmd/OSS_HANDOFF.md`, plus a passive install reported
+//! at 38 jobs with its breakdown unreconciled, so a first SSH run is
+//! still a trial. See
 //! `ai_docs/plans/2026-12-12-job-farm-prototype.md`.
 //!
 //! Deliberate simplifications, all inside the plan's seams: connections are
