@@ -1275,8 +1275,8 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
     retirement = retirement[: retirement.index("Authentication is Sapling")]
     assert "--coordinator-authorized" in retirement
     assert "live owner" in retirement
-    assert "unaccounted drafts only" in retirement
-    assert "no bundle or patch" in retirement
+    assert "unaccounted and trailer-only open drafts" in retirement
+    assert "landed drafts get no bundle" in retirement
     parser = wrkslots_cli._build_parser()
     subparsers = next(
         action for action in parser._actions
