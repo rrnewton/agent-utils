@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-13 (Dec 13-19)
+
+**docs**
+- A dreaming and wiki plan, [`ai_docs/plans/2026-12-14-dreaming-wiki.md`](ai_docs/plans/2026-12-14-dreaming-wiki.md), proposes four memory layers, markdown in git with owned FTS5 paragraph/section/article search, archived/ with the sliding window as an index, stable plus capped mutable AGENTS.md, and an eval before any claim it helps (#3101 dreaming-wiki).
+
 ## Week of 2026-12-06 (Dec 6-12)
 
 **agentctl**
