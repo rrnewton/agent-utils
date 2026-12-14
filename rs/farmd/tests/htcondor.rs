@@ -218,6 +218,24 @@ impl Farm {
             std::fs::copy(scratch.join(f), spool.join(f)).unwrap();
         }
     }
+    fn set_ads(&self, ads: Value) {
+        let mut d = self.fake();
+        d["ads"] = ads;
+        std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
+    }
+    /// `None` removes the field, as a config written before it was
+    /// required would arrive.
+    fn set_inventory(&self, inventory: Option<Value>) {
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&self.backend).unwrap()).unwrap();
+        match inventory {
+            Some(v) => cfg["inventory"] = v,
+            None => {
+                cfg.as_object_mut().unwrap().remove("inventory");
+            }
+        }
+        std::fs::write(&self.backend, cfg.to_string()).unwrap();
+    }
     fn submit(&self, key: &str) -> Value {
         self.ok(&[
             "submit",
@@ -239,6 +257,21 @@ impl Farm {
             "empty.txt",
         ])
     }
+}
+
+/// One startd ad claiming `node`, the harness box's shape; callers
+/// mutate the fields their case is about.
+fn startd_ad(name: Option<&str>, node: &str) -> Value {
+    let mut ad = json!({"FarmNode": node,
+        "FarmProfiles": "check:ci:none,check:batch:none",
+        "FarmLabels": "linux", "Cpus": 4, "TotalCpus": 4,
+        "Memory": 8192, "TotalMemory": 8192, "Disk": 20000000,
+        "TotalDisk": 20000000, "State": "Unclaimed",
+        "LastHeardFrom": 1760000000});
+    if let Some(name) = name {
+        ad["Name"] = json!(name);
+    }
+    ad
 }
 
 /// Whether a caller-visible record carries the fake schedd's first
@@ -811,4 +844,137 @@ fn exiting_window_poll_never_wedges_the_record() {
     let st = status("job-000004");
     assert_eq!(st["job"]["state"], "aborted", "{st}");
     assert_eq!(shapes(&st), json!([[1, "ep2", "aborted"]]), "{st}");
+}
+
+#[test]
+fn inventory_is_required_and_an_ambiguous_node_is_dropped_and_named() {
+    // Live on 26.1.0 (farm registry R0): collector identity is
+    // self-asserted, and a hand-inserted ad claiming a listed node
+    // with inflated capacity owned `queue` through biggest-ad-wins,
+    // while the negotiator skipped it and the real box ran the job.
+    // So the view drops a node whose ads do not all share one `Name`
+    // root and names it, ambiguity is never an error, and there is
+    // no empty-inventory discovery mode to fall back to.
+    let inflated = |name: Option<&str>, node: &str| {
+        let mut ad = startd_ad(name, node);
+        ad["Cpus"] = json!(999);
+        ad["TotalCpus"] = json!(999);
+        ad
+    };
+
+    // Empty and absent both refuse by the inventory's own name, for
+    // health as for a client verb: no verb reads a refused config.
+    let f = Farm::new("inventory");
+    for inventory in [Some(json!([])), None] {
+        f.set_inventory(inventory);
+        for args in [&["queue"][..], &["health"][..]] {
+            let (ok, _, err) = f.cli(args);
+            assert!(
+                !ok && err.contains("bad-config: inventory is empty"),
+                "{args:?}: {err}"
+            );
+        }
+    }
+
+    // The impersonator inside the inventory: no record for ep1, the
+    // node named, no root or claimed capacity beside the name, and
+    // neither the queue nor a submit held hostage to one inserted
+    // ad (the only node ambiguous is the no-veto case).
+    let f = Farm::new("ambiguous");
+    f.set_ads(json!([
+        startd_ad(Some("slot1@ep"), "ep1"),
+        inflated(Some("slot1@fake"), "ep1"),
+    ]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "{q}");
+    assert!(!q.to_string().contains("slot1@fake"), "{q}");
+    let body = f.submit("despite-the-fake");
+    assert_eq!(body["workers_registered"], 0, "{body}");
+    let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
+    assert!(sub.contains("member(FarmNode, {\"ep1\"})"), "{sub}");
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["jobs"].as_array().unwrap().len(), 1, "{q}");
+    assert_eq!(q["jobs"][0]["job"]["state"], "queued", "{q}");
+    assert_eq!(q["workers"], json!([]), "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "{q}");
+
+    // The honest collapse control, without which the case above
+    // passes vacuously if the root parse splits real slots: a
+    // partitionable slot and its claimed dynamic slot share a root
+    // (the suffix after the last `@`), totals come from the largest,
+    // the claimed slot is counted running, and the empty list is
+    // present rather than omitted.
+    let f = Farm::new("collapse");
+    let mut partitionable = startd_ad(Some("slot1@ep"), "ep1");
+    partitionable["Cpus"] = json!(2);
+    let mut dynamic = startd_ad(Some("slot1_1@ep"), "ep1");
+    dynamic["State"] = json!("Claimed");
+    dynamic["Cpus"] = json!(2);
+    dynamic["TotalCpus"] = json!(2);
+    dynamic["TotalMemory"] = json!(4096);
+    f.set_ads(json!([partitionable, dynamic]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"].as_array().unwrap().len(), 1, "{q}");
+    assert_eq!(q["workers"][0]["id"], "ep1", "{q}");
+    assert_eq!(q["workers"][0]["ad"]["cpus"], 4, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["memory_bytes"], 8192u64 << 20, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["free_cpus"], 2, "{q}");
+    assert_eq!(q["workers"][0]["ad"]["running"], 1, "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!([]), "{q}");
+    // The last `@`, not the first.
+    f.set_ads(json!([
+        startd_ad(Some("slot1@ep"), "ep1"),
+        startd_ad(Some("slot2@nested@ep"), "ep1"),
+    ]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"].as_array().unwrap().len(), 1, "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!([]), "{q}");
+
+    // A missing or malformed `Name` beside an honest ad counts
+    // against the node: ignored, the inflated ad would either win
+    // the view or leave the operator hearing nothing about it.
+    for name in [
+        None,
+        Some(json!("")),
+        Some(json!("slot1")),
+        Some(json!("@ep")),
+        Some(json!("slot1@")),
+        Some(json!(7)),
+    ] {
+        let mut bad = inflated(None, "ep1");
+        if let Some(name) = &name {
+            bad["Name"] = name.clone();
+        }
+        f.set_ads(json!([startd_ad(Some("slot1@ep"), "ep1"), bad]));
+        let q = f.ok(&["queue"]);
+        assert_eq!(q["workers"], json!([]), "{name:?}: {q}");
+        assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "{name:?}: {q}");
+    }
+
+    // Two nodes: ambiguous names sorted whatever order the config
+    // and the collector use, and the honest node beside an ambiguous
+    // one is still shown and fittable (a non-empty view that did not
+    // fit would refuse the submit by name).
+    let f = Farm::new("two-nodes");
+    f.set_inventory(Some(json!(["ep2", "ep1"])));
+    f.set_ads(json!([
+        startd_ad(Some("slot1@two"), "ep2"),
+        inflated(Some("slot1@fake"), "ep2"),
+        startd_ad(Some("slot1@one"), "ep1"),
+        inflated(Some("slot1@fake"), "ep1"),
+    ]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"], json!([]), "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!(["ep1", "ep2"]), "{q}");
+    f.set_ads(json!([
+        startd_ad(Some("slot1@two"), "ep2"),
+        startd_ad(Some("slot1@one"), "ep1"),
+        inflated(Some("slot1@fake"), "ep1"),
+    ]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"].as_array().unwrap().len(), 1, "{q}");
+    assert_eq!(q["workers"][0]["id"], "ep2", "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "{q}");
+    assert_eq!(f.submit("fits-elsewhere")["workers_registered"], 1);
 }

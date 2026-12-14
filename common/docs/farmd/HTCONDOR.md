@@ -70,10 +70,26 @@ trailing token, option-shaped or not, can redirect it):
 a job names a profile, and argv, image, and network come only from the
 execute box's config, rechecked there (class, network, labels, resources,
 veto, allowed submitters) because ads are claims and config changes after
-matching. `inventory` is the node list of record: jobs require a listed
-`FarmNode` and `queue` shows no other ad, since collector ads are not bound
-to identities by default. This must be a dedicated pool whose schedd WRITE
-policy admits only the coordinator (and HTCondor itself): the transferred
+matching. `inventory` is the node list of record, required non-empty with
+no discovery opt-out: an empty or absent list refuses by name at load
+(`bad-config: inventory is empty`) for every verb, `health` included, jobs
+require a listed `FarmNode`, and `queue` shows no other ad. Collector
+identity is self-asserted on the pinned HTCondor — observed on 26.1.0, a
+hand-inserted ad spoofing another box's identity was accepted and retained
+verbatim — so farmd ships no identity clause in any expression, and the
+inventory is a filter, not authentication; a real startd claiming a listed
+node is untested. What the view can do honestly is refuse to pick a winner:
+a listed node is shown only if every ad claiming it parses to one and the
+same `Name` root (the suffix after the last `@`, non-empty on both sides,
+so a partitionable slot and its dynamic slots share one). More than one
+root, or any missing or malformed `Name`, drops the node and names it in
+`queue`'s `ambiguous_nodes` — always present, names only, never roots or
+claimed capacities. Ambiguity is never an error and never a matchmaking
+veto: live, the negotiator ignored the hand-inserted ad and the real box
+ran the job, so a submit whose only node is ambiguous still submits, and
+one inserted ad buys no submit, queue, or health denial of service.
+This must be a dedicated pool whose schedd WRITE policy admits only the
+coordinator (and HTCondor itself): the transferred
 farmd envelope is not farmd-authenticated, so `allowed_submitters` in it is
 only as strong as that WRITE policy — anyone else who can submit can name
 any submitter and profile. The demo's ALLOW_WRITE is that shape.
@@ -121,7 +137,9 @@ scan (spool excluded), then one `condor_status` given only the remaining
 health deadline, which is also checked inside the record, storage, and
 ad loops (records capped in count and size). It never calls `condor_q`,
 reconciles, or promotes an upload, and it degrades by name while any
-job is non-terminal.
+job is non-terminal. An ambiguous node drops out of its worker counts
+without being named there; naming it is a health-schema change of its
+own, and `queue` carries the name meanwhile.
 
 ## Gaps, in the order they will bite
 
@@ -159,3 +177,13 @@ job is non-terminal.
    not prove an untrusted box computed honestly. Result trust (quorum,
    Sybil) is a separate problem, and worker capacity in `queue` is ad
    claims collapsed per node, an operator view, not matchmaking's input.
+   Collector identity is self-asserted on the pinned HTCondor (a spoofed
+   ad accepted, observed), so the inventory and `ambiguous_nodes` are a
+   filter, not authentication, and node authentication is not claimed:
+   an extra inflated ad under the real root (`slot9@` the real host)
+   still wins the view, untested live, and root-checking cannot see it;
+   a copied exact `Name` is a collector-key question nobody has asked
+   yet; and a real startd claiming a listed node — also untested —
+   would have a claim id and could take work its wrapper config allows.
+   Expected capacity or host in the inventory would be theatre until
+   identity exists.

@@ -777,9 +777,11 @@ fn htcondor_last_reconciled_one_status_call_and_deadline() {
         "health waited for pipe EOF {:?}",
         started.elapsed()
     );
-    // Output far past a pipe buffer still arrives whole.
+    // Output far past a pipe buffer still arrives whole. The name
+    // keeps its `@` root: an unparseable one would make the node
+    // ambiguous and drop it, which is a different test.
     let mut big = ads.clone();
-    big[0]["Name"] = json!("x".repeat(300_000));
+    big[0]["Name"] = json!(format!("{}@ep", "x".repeat(300_000)));
     write(&d.0.join("big-ads.json"), &big.to_string());
     tool(
         "condor_status",

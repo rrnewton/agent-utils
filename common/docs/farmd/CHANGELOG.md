@@ -5,6 +5,25 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.6.0] - 2026-12-14
+
+### Changed
+
+- **Breaking:** the HTCondor backend's `inventory` is required
+  non-empty, with no discovery opt-out. A config that relied on an
+  empty or absent list now refuses by name at load
+  (`bad-config: inventory is empty`) for every verb, `health`
+  included; the submit requirement, ad filter, and worker claims no
+  longer have an empty-list branch.
+- A listed node whose collector ads do not all parse to one `Name`
+  root (more than one root, or any missing or malformed `Name`) is
+  dropped from the worker view and named in `queue`'s new
+  always-present `ambiguous_nodes`, names only, instead of the
+  largest ad winning. Ambiguity is never an error and never blocks a
+  submit; health counts drop the node without naming it. Collector
+  identity is self-asserted on the pinned HTCondor, so this is a
+  filter, not authentication (HTCONDOR.md gap 6).
+
 ## [0.5.2] - 2026-12-14
 
 ### Fixed

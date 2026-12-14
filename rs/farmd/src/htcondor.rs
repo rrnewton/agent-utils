@@ -84,9 +84,11 @@ pub struct CondorConfig {
     /// Schedd name (`-name`), when the config does not pick one.
     #[serde(default)]
     pub schedd: Option<String>,
-    /// Execute nodes of record (`FarmNode` values). Non-empty means
-    /// jobs require one of them and `queue` shows no other ad:
-    /// collector ads are claims, inventory is ours.
+    /// Execute nodes of record (`FarmNode` values), required
+    /// non-empty: jobs require one of them and `queue` shows no
+    /// other ad. Collector ads are claims, inventory is ours, and
+    /// there is no discovery opt-out. The serde default stays only
+    /// so an absent field is refused by that name at load.
     #[serde(default)]
     pub inventory: Vec<String>,
     /// Single-upload quota, bytes. Explicit policy, no default.
@@ -108,6 +110,13 @@ pub fn load_config(path: &Path) -> Result<CondorConfig, String> {
             .map_err(|e| format!("backend config {}: {e}", path.display()))?,
     )
     .map_err(|e| format!("backend config {}: {e}", path.display()))?;
+    if cfg.inventory.is_empty() {
+        return Err(
+            "bad-config: inventory is empty; list the execute nodes of record \
+             (collector ads are claims, not a roster)"
+                .into(),
+        );
+    }
     if cfg.backend != "htcondor"
         || !safe_id(&cfg.submitter)
         || cfg.upload_quota_bytes == 0
@@ -475,22 +484,43 @@ fn ad_u64(ad: &Value, keys: &[&str]) -> u64 {
         .unwrap_or(0)
 }
 
+/// The operator view of the startd ads: the records that can be
+/// shown, and the listed nodes that cannot, by our name only.
+/// Roots and claimed capacities are ad claims and site detail, so
+/// neither leaves here.
+struct WorkerView {
+    workers: Vec<WorkerRecord>,
+    /// Listed nodes whose ads do not all parse to one `Name` root,
+    /// sorted (nodes iterate sorted). Never an error: the view must
+    /// not become a matchmaking veto.
+    ambiguous_nodes: Vec<String>,
+}
+
 impl HtCondorScheduler {
     /// Worker records from startd ads, cross-checked against the
-    /// inventory. Ads are claims by some token holder (the spike
-    /// inserted a fake), so an unlisted node never appears, numbers
-    /// are clamped to what a record may hold, and the wrapper
-    /// rechecks its own config before running anything. Partitionable
-    /// slots collapse to one record per node: totals from the largest
-    /// ad, free from the largest unclaimed one, running from claimed
-    /// dynamic slots — an operator view, not matchmaking's input.
-    fn workers(&self) -> Result<Vec<WorkerRecord>, String> {
+    /// inventory. Ads are claims by some token holder (a hand-inserted
+    /// ad claiming a listed node, with inflated capacity, owned this
+    /// view live; collector identity is self-asserted, so no identity
+    /// clause earns its keep), so an unlisted node never appears,
+    /// numbers are clamped to what a record may hold, and the wrapper
+    /// rechecks its own config before running anything. A listed node
+    /// is shown only if every ad claiming it parses to one and the
+    /// same `Name` root (the suffix after the last `@`, non-empty on
+    /// both sides: partitionable `slot1@ep` and dynamic `slot1_1@ep`
+    /// share one); more than one root, or any missing or unparseable
+    /// `Name`, drops the node and names it ambiguous instead -- a
+    /// filter, not authentication, since an inflated ad under the
+    /// real root still wins. Partitionable slots then collapse to one
+    /// record per node: totals from the largest ad, free from the
+    /// largest unclaimed one, running from claimed dynamic slots —
+    /// an operator view, not matchmaking's input.
+    fn workers(&self) -> Result<WorkerView, String> {
         self.workers_within(None)
     }
     /// With health's deadline: the tool gets only the time remaining,
     /// and the ad loops check it as they go. Ads group by node in one
     /// pass, not a filter of every ad per node.
-    fn workers_within(&self, deadline: Option<Instant>) -> Result<Vec<WorkerRecord>, String> {
+    fn workers_within(&self, deadline: Option<Instant>) -> Result<WorkerView, String> {
         let bound = match deadline {
             Some(d) => d
                 .checked_duration_since(Instant::now())
@@ -513,7 +543,7 @@ impl HtCondorScheduler {
         for ad in &ads {
             health::check_deadline(deadline, "parsing ads")?;
             if let Some(n) = ad["FarmNode"].as_str() {
-                if safe_id(n) && (inventory.is_empty() || inventory.contains(n)) {
+                if safe_id(n) && inventory.contains(n) {
                     by_node.entry(n.to_string()).or_default().push(ad);
                 }
             }
@@ -521,9 +551,33 @@ impl HtCondorScheduler {
         let mut nodes: Vec<String> = by_node.keys().cloned().collect();
         nodes.sort();
         let mut out = Vec::new();
+        let mut ambiguous_nodes = Vec::new();
         for node in nodes {
             health::check_deadline(deadline, "parsing ads")?;
             let mine = &by_node[&node];
+            // Exactly one ad root, before biggest-ad-wins. An
+            // unparseable `Name` counts against the node rather
+            // than being ignored: dropping the malformed ad alone
+            // would show the honest box beside a claimant the
+            // operator never hears about.
+            let mut root: Option<&str> = None;
+            let mut ambiguous = false;
+            for ad in mine {
+                health::check_deadline(deadline, "parsing ads")?;
+                match ad["Name"]
+                    .as_str()
+                    .and_then(|n| n.rsplit_once('@'))
+                    .filter(|(slot, root)| !slot.is_empty() && !root.is_empty())
+                    .map(|(_, root)| root)
+                {
+                    Some(r) if root.is_none_or(|seen| seen == r) => root = Some(r),
+                    _ => ambiguous = true,
+                }
+            }
+            if ambiguous {
+                ambiguous_nodes.push(node);
+                continue;
+            }
             // One pass, last maximum winning as `max_by_key` did.
             let (mut biggest, mut free, mut running) = (mine[0], None, 0u64);
             for ad in mine {
@@ -618,7 +672,10 @@ impl HtCondorScheduler {
                 out.push(rec);
             }
         }
-        Ok(out)
+        Ok(WorkerView {
+            workers: out,
+            ambiguous_nodes,
+        })
     }
 
     /// Health sections, read-only: records as last reconciled (no
@@ -654,7 +711,10 @@ impl HtCondorScheduler {
             "none",
             Some(deadline),
         )?;
-        let workers = self.workers_within(Some(deadline))?;
+        // Workers only: an ambiguous node drops out of the counts
+        // without being named here. Naming it is a health-schema
+        // change of its own; `queue` already carries the name.
+        let workers = self.workers_within(Some(deadline))?.workers;
         health::check_deadline(Some(deadline), "rolling up")?;
         let rows: Vec<(&Job, &str)> = records
             .iter()
@@ -708,15 +768,14 @@ impl HtCondorScheduler {
         for l in &s.requirements {
             reqs.push(format!("member(\"{l}\", split(FarmLabels, \",\"))"));
         }
-        if !self.cfg.inventory.is_empty() {
-            let set: Vec<String> = self
-                .cfg
-                .inventory
-                .iter()
-                .map(|n| format!("\"{n}\""))
-                .collect();
-            reqs.push(format!("member(FarmNode, {{{}}})", set.join(", ")));
-        }
+        // Unconditional: the inventory is non-empty at load.
+        let set: Vec<String> = self
+            .cfg
+            .inventory
+            .iter()
+            .map(|n| format!("\"{n}\""))
+            .collect();
+        reqs.push(format!("member(FarmNode, {{{}}})", set.join(", ")));
         let disk_kb = if r.disk_bytes > 0 {
             r.disk_bytes.div_ceil(1024)
         } else {
@@ -1119,9 +1178,7 @@ impl HtCondorScheduler {
             rec.job.updated_ms = now;
             return;
         };
-        let worker = if worker == "unknown-worker"
-            && (self.cfg.inventory.is_empty() || self.cfg.inventory.contains(&r.worker))
-        {
+        let worker = if worker == "unknown-worker" && self.cfg.inventory.contains(&r.worker) {
             // No machine attribute in the ad: the wrapper's node is a
             // claim, accepted only inside the inventory.
             if let Some(a) = rec.job.attempts.last_mut() {
@@ -1231,10 +1288,7 @@ impl HtCondorScheduler {
         };
         let worker = ad["MachineAttrFarmNode0"]
             .as_str()
-            .filter(|n| {
-                safe_id(n)
-                    && (self.cfg.inventory.is_empty() || self.cfg.inventory.iter().any(|i| i == n))
-            })
+            .filter(|n| safe_id(n) && self.cfg.inventory.iter().any(|i| i == n))
             .unwrap_or("unknown-worker")
             .to_string();
         // NumJobStarts counts only starts already ended, in the
@@ -1365,7 +1419,12 @@ impl Scheduler for HtCondorScheduler {
         if input_blob.len() as u64 > BLOB_CAP {
             return Err(format!("blob-too-large: {} bytes", input_blob.len()));
         }
-        let workers = self.workers()?;
+        // Workers only, ambiguity never an error: if the only node
+        // is ambiguous this is empty and the fit guard below lets
+        // the job submit, as it must -- live, the negotiator ignored
+        // the hand-inserted ad and the real box ran the job, and one
+        // inserted ad must not buy a submit denial of service.
+        let workers = self.workers()?.workers;
         let _lock = self.lock()?;
         let all = self.records()?;
         let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
@@ -1519,7 +1578,7 @@ impl Scheduler for HtCondorScheduler {
         Ok(json!({"job": rec.job, "explain": explain}))
     }
     fn queue(&self) -> Result<Value, String> {
-        let workers = self.workers()?;
+        let view = self.workers()?;
         let _lock = self.lock()?;
         let mut jobs = Vec::new();
         for mut rec in self.records()? {
@@ -1529,7 +1588,10 @@ impl Scheduler for HtCondorScheduler {
             let explain = self.reconcile(&mut rec)?;
             jobs.push(json!({"job": rec.job, "explain": explain}));
         }
-        Ok(json!({"jobs": jobs, "workers": workers}))
+        // Always present, empty list included: absent and none are
+        // different answers. Names only, never roots or capacities.
+        Ok(json!({"jobs": jobs, "workers": view.workers,
+                  "ambiguous_nodes": view.ambiguous_nodes}))
     }
     fn cancel(&self, job_id: &str) -> Result<Value, String> {
         let _lock = self.lock()?;
@@ -1988,7 +2050,7 @@ mod tests {
         let backend = HtCondorScheduler::new(
             serde_json::from_value(json!({
                 "backend": "htcondor", "state_dir": dir, "submitter": "me",
-                "condor_config": "/nonexistent",
+                "condor_config": "/nonexistent", "inventory": ["ep1"],
                 "upload_quota_bytes": 1, "upload_quota_files": 1}))
             .unwrap(),
         );

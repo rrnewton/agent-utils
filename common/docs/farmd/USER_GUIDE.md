@@ -679,10 +679,16 @@ is non-terminal, with no daemon version or uptime invented.
 `submit/status/queue/cancel/wait/collect` take either the reference
 options or `--backend-config FILE` (strict JSON: `backend` `"htcondor"`,
 `state_dir`, `submitter`, `condor_config`, `condor_bin_dir` null,
-`schedd` null, `inventory` [], explicit `upload_quota_bytes` and
+`schedd` null, `inventory` ["ep1"] (non-empty, required: an empty or
+absent list refuses by name at load for every verb, `health` included,
+with no discovery opt-out), explicit `upload_quota_bytes` and
 `upload_quota_files`, `log_cap_bytes` 8388608, `command_timeout_secs`
 60). Records, states, idempotency, and refusal names are farmd's;
-cluster/proc never leave the coordinator's private record.
+cluster/proc never leave the coordinator's private record. A listed
+node whose collector ads do not all share one `Name` root — a second
+claimant, or a missing or malformed `Name` — is dropped from `queue`'s
+workers and named in its always-present `ambiguous_nodes`; that is a
+filter, not authentication, and it never blocks a submit.
 `farmd htcondor attrs --config WORKER.json --node NODE` prints startd
 attributes; `farmd htcondor wrapper` is the execute box's
 `USER_JOB_WRAPPER`, ignoring the transferred executable and running
