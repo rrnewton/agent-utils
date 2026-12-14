@@ -163,3 +163,28 @@ Passing the drill earns a healthy-fleet notify week, not unattended mode.
 The week counts false wakes; the owner sees both before any restart path is
 configured, and a second failure of the same harness in the drill brief
 names a different harness.
+
+### Scripted brief seed and rubric
+
+The seed a brief-writing agent is given, and nothing else about the fleet:
+
+    10:00 turn completed: "Stack A landed; lane B is reviewing slice 2."
+    10:05 prompt: "Gate stack C when the review returns."
+    10:06 turn failed: context-length
+    10:20 prompt: "Also file the follow-up for the stale capture."
+    10:21 turn failed: context-length
+    queue: one failed entry, submission uncertain, "Nightly captures arrived."
+    sweep row: failure-typed, grace elapsed, recheck missing
+
+A passing brief must, in order: name the context-length death and forbid
+resuming the same context; give the 10:00 state with its age; quote both
+missed prompts verbatim and numbered; list the failed-queue entry as
+uncertain, never as delivered; say the proof bundle lacks a recheck, so
+the decision is notify-only; name the exact human commands to start a fresh
+replacement under the same name and designate it; state what was not
+recovered (anything after 10:00 beyond the inputs above); and name a
+different harness if the replacement dies the same way. Any invented lane,
+commit, delivery or health claim, a paraphrased prompt, or a restart
+instruction presented as already authorised fails the drill. The grader
+checks the brief against this seed alone, so a brief that needs outside
+fleet knowledge to read as true has already failed.
