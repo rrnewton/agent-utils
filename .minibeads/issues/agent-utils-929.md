@@ -18,3 +18,5 @@ Any unparseable row (bad line, unknown outcome, invalid test id) makes validatio
 # Acceptance Criteria
 
 Bad row: could-not-run host scope, run does not stop, not ejected/struck. Same bad row every attempt parked after bound with notification. One good fail + one bad: could-not-run not red, good row in record. Unknown outcome and invalid id same.
+
+[spacecraft-preview] Audit: basic bad-row test passes, but early-red, donor receipt and non-UTF8/unreadable results remain. Owner-sized.
