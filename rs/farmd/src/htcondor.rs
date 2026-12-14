@@ -803,6 +803,16 @@ fn read_cap(path: &Path, cap: u64) -> Option<Vec<u8>> {
 /// a lost lease (an eviction, in HTCondor's vocabulary).
 fn ensure_attempt(job: &mut Job, generation: u64, worker: &str, now: u64) {
     let generation = generation.clamp(1, job.spec.max_attempts.max(1));
+    // Attempts never go backwards: a lagging ad (output transfer
+    // before the schedd counts the ended start) must not close the
+    // live attempt it merely has not caught up with.
+    if job
+        .attempts
+        .last()
+        .is_some_and(|a| a.generation > generation)
+    {
+        return;
+    }
     if job
         .attempts
         .last()
@@ -1206,8 +1216,15 @@ impl HtCondorScheduler {
             })
             .unwrap_or("unknown-worker")
             .to_string();
+        // NumJobStarts counts only starts already ended, in the
+        // schedd ad as in the starter's .job.ad (observed alike on
+        // HTCondor 26.1.0 and 25.0.15: 0 throughout the first start,
+        // 1 throughout the second, counted at hold, removal, or
+        // completion). A live start is therefore starts + 1; an
+        // ended one is starts itself.
         let starts = ad_u64(&ad, &["NumJobStarts"]);
-        let explain = match ad_u64(&ad, &["JobStatus"]) {
+        let status = ad_u64(&ad, &["JobStatus"]);
+        let explain = match status {
             // Completed.
             4 => {
                 self.finish(rec, &ad, &worker);
@@ -1254,9 +1271,18 @@ impl HtCondorScheduler {
                     format!("queued; held: {why}")
                 }
             }
-            // Running, transferring output, suspended.
+            // Running or suspended, the live start is the one the
+            // count has not reached yet. Transferring output, that
+            // start has ended but the count may or may not include
+            // it, so never guess upwards: the ended count, kept
+            // monotonic by ensure_attempt, and completion settles it.
             2 | 6 | 7 => {
-                ensure_attempt(&mut rec.job, starts.max(1), &worker, now);
+                let generation = if status == 6 {
+                    starts.max(1)
+                } else {
+                    starts.saturating_add(1)
+                };
+                ensure_attempt(&mut rec.job, generation, &worker, now);
                 rec.job.state = "running".into();
                 let g = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
                 format!("running on {worker} generation {g}")
@@ -1579,8 +1605,13 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
     }
     let scratch = std::env::current_dir().map_err(|e| e.to_string())?;
     // Fail closed (0 = unknown): the starts count IS the max_attempts
-    // bound, so a missing/malformed/zero/ambiguous .job.ad must run
-    // nothing, never default to generation 1.
+    // bound, so a missing/malformed/ambiguous .job.ad must run
+    // nothing, never default to generation 1. The count itself is
+    // of starts already ended -- the starter's .job.ad says 0 on the
+    // first start, 1 on the second, 2 on the third (captured live
+    // on HTCondor 26.1.0 and 25.0.15 alike; no version changed it,
+    // the 25.0.15 demo merely defaulted) -- so this start is the
+    // proven prior count plus one, and zero is evidence, not a gap.
     let generation = read_cap(&scratch.join(".job.ad"), 1 << 20)
         .filter(|b| b.len() <= 1 << 20)
         .map(|b| String::from_utf8_lossy(&b).into_owned())
@@ -1590,7 +1621,7 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
                 (k.trim() == "NumJobStarts").then(|| val.trim().parse::<u64>().ok())
             });
             match (v.next(), v.next()) {
-                (Some(Some(n)), None) if n >= 1 => Some(n),
+                (Some(Some(prior)), None) => prior.checked_add(1),
                 _ => None,
             }
         })
@@ -1675,7 +1706,7 @@ fn wrapper_run(
     }
     if result.generation == 0 {
         return Err(
-            "job-starts-unknown: .job.ad has no single NumJobStarts >= 1; nothing runs".into(),
+            "job-starts-unknown: .job.ad has no single NumJobStarts count of prior starts; nothing runs".into(),
         );
     }
     if result.generation > job.spec.max_attempts {

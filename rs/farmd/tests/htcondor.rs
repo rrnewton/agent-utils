@@ -32,14 +32,16 @@ elif name in ("condor_q", "condor_rm"):
     jid = next(a for a in args if re.fullmatch(r"\d+\.\d+", a))
     c, p = jid.split("."); j = d["jobs"].get(c)
     if name == "condor_rm":
-        if j: j["status"] = 3; save()
+        # NumJobStarts counts only starts already ended: removing a
+        # live start is what counts it (live pool, 26.1.0 and 25.0.15).
+        if j: j["starts"] += j["status"] in (2, 6, 7); j["status"] = 3; save()
         print(f"Job {jid} marked for removal")
     elif not j:
         print("[]")
     else:
         ad = {"ClusterId": int(c), "ProcId": int(p), "JobStatus": j["status"],
               "NumJobStarts": j["starts"], "FarmdJobId": j["id"], "ExitCode": 0}
-        if j["starts"]: ad["MachineAttrFarmNode0"] = "ep1"
+        if j["starts"] or j["status"] in (2, 6, 7): ad["MachineAttrFarmNode0"] = "ep1"
         if "hold" in j: ad["HoldReason"] = j["hold"]
         print(json.dumps([ad]))
 "#;
@@ -155,9 +157,11 @@ impl Farm {
         std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
     }
     /// Run the real wrapper in a fresh scratch, as the starter would,
-    /// and transfer its three files back to the spool.
-    fn run_wrapper(&self, id: &str, starts: u64) {
-        self.run_wrapper_ad(id, Some(&format!("NumJobStarts = {starts}\n")));
+    /// and transfer its three files back to the spool. `prior` is the
+    /// starter .job.ad count of starts already ended: 0 on the first
+    /// start, captured live on HTCondor 26.1.0 and 25.0.15 alike.
+    fn run_wrapper(&self, id: &str, prior: u64) {
+        self.run_wrapper_ad(id, Some(&format!("NumJobStarts = {prior}\n")));
     }
     fn run_wrapper_ad(&self, id: &str, ad: Option<&str>) {
         let spool = self.dir.join("state/spool").join(id);
@@ -319,7 +323,7 @@ fn exact_cli_one_upload_and_cas() {
     assert_eq!(q["workers"].as_array().unwrap().len(), 1);
     assert_eq!(q["jobs"][0]["job"]["state"], "queued");
 
-    f.schedd("job-000001", 2, 1);
+    f.schedd("job-000001", 2, 0);
     let st = f.ok(&["status", "--job", "job-000001"]);
     assert_eq!(st["job"]["state"], "running");
     assert_eq!(st["job"]["attempts"][0]["worker"], "ep1");
@@ -328,7 +332,7 @@ fn exact_cli_one_upload_and_cas() {
         "{st}"
     );
 
-    f.run_wrapper("job-000001", 1);
+    f.run_wrapper("job-000001", 0);
     f.schedd("job-000001", 4, 1);
     let done = f.ok(&["wait", "--job", "job-000001", "--timeout-ms", "5000"]);
     assert_eq!(done["job"]["state"], "succeeded", "{done}");
@@ -418,7 +422,7 @@ fn tampered_upload_rejects_whole_and_cancels_map() {
     }
 
     f.submit("tamper");
-    f.run_wrapper("job-000001", 1);
+    f.run_wrapper("job-000001", 0);
     let bundle = f.dir.join("state/spool/job-000001/farmd-upload.bin");
     let mut bytes = std::fs::read(&bundle).unwrap();
     *bytes.last_mut().unwrap() ^= 1;
@@ -448,7 +452,7 @@ fn tampered_upload_rejects_whole_and_cancels_map() {
     let c = f.ok(&["cancel", "--job", "job-000002"]);
     assert_eq!(c["job"]["state"], "cancelled");
     f.submit("r-cancel");
-    f.schedd("job-000003", 2, 1);
+    f.schedd("job-000003", 2, 0);
     assert_eq!(
         f.ok(&["status", "--job", "job-000003"])["job"]["state"],
         "running"
@@ -499,7 +503,7 @@ fn wrapper_rechecks_the_box_not_the_ad() {
     cfg["veto_file"] = json!(f.dir.join("veto"));
     std::fs::write(&f.worker, cfg.to_string()).unwrap();
     std::fs::write(f.dir.join("veto"), "").unwrap();
-    f.run_wrapper("job-000001", 1);
+    f.run_wrapper("job-000001", 0);
     f.schedd("job-000001", 4, 1);
     let st = f.ok(&["status", "--job", "job-000001"]);
     assert_eq!(st["job"]["state"], "could_not_run", "{st}");
@@ -530,7 +534,8 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
         "--output",
         "out.txt",
     ]);
-    f.run_wrapper("job-000001", 2);
+    // One start already ended, so this extra start is generation 2.
+    f.run_wrapper("job-000001", 1);
     assert!(
         !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
         "extra start ran the profile"
@@ -556,7 +561,7 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
     let (ok, _, err) = f.cli(&["status", "--job", "x", "--server", "127.0.0.1:1"]);
     assert!(!ok && err.contains("bad-backend"), "{err}");
     f.submit("crash");
-    f.run_wrapper("job-000001", 1);
+    f.run_wrapper("job-000001", 0);
     f.schedd("job-000001", 4, 1);
     assert_eq!(
         f.ok(&["status", "--job", "job-000001"])["job"]["state"],
@@ -596,8 +601,9 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
 
 #[test]
 fn unknown_starts_run_nothing() {
-    // B2: missing, zero, malformed or ambiguous NumJobStarts is
-    // could-not-run by name, never generation 1.
+    // B2: a missing, malformed, negative, overflowing or ambiguous
+    // NumJobStarts is could-not-run by name, never generation 1.
+    // Zero is none of those: it is the proven first start, below.
     // Over the 1 MiB cap the duplicate sits past the truncation point:
     // a capped read alone would see one valid count and run.
     let oversize = format!(
@@ -606,8 +612,10 @@ fn unknown_starts_run_nothing() {
     );
     for (name, ad) in [
         ("absent", None),
-        ("zero", Some("NumJobStarts = 0\n")),
+        ("no-count", Some("JobStatus = 2\nNumShadowStarts = 1\n")),
         ("junk", Some("NumJobStarts = soon\n")),
+        ("negative", Some("NumJobStarts = -1\n")),
+        ("overflow", Some("NumJobStarts = 18446744073709551615\n")),
         ("twice", Some("NumJobStarts = 1\nNumJobStarts = 1\n")),
         ("oversize", Some(oversize.as_str())),
     ] {
@@ -629,4 +637,54 @@ fn unknown_starts_run_nothing() {
             "{name}: {st}"
         );
     }
+}
+
+#[test]
+fn prior_starts_are_the_generation() {
+    // Captured live on HTCondor 26.1.0 and 25.0.15 alike, schedd ad
+    // and starter .job.ad both: NumJobStarts is 0 throughout the
+    // first start, 1 throughout the second, counted only when a
+    // start ends (hold, removal, completion). No version changed
+    // it; farmd read the prior count as the generation itself, so
+    // its fail-closed wrapper refused every first start.
+    let f = Farm::new("prior");
+    f.submit("restart");
+    f.schedd("job-000001", 2, 0);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    assert_eq!(st["job"]["attempts"][0]["generation"], 1, "{st}");
+    assert_eq!(st["job"]["attempts"][0]["worker"], "ep1", "{st}");
+    // Evicted back to the queue: that start has ended, and is counted.
+    f.schedd("job-000001", 1, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(st["job"]["attempts"][0]["outcome"], "lease_expired", "{st}");
+    f.schedd("job-000001", 2, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["attempts"][1]["generation"], 2, "{st}");
+    f.run_wrapper("job-000001", 1);
+    // Output transfer before the schedd counts this start must not
+    // close or renumber the live attempt; completion settles it.
+    f.schedd("job-000001", 6, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 2, "{st}");
+    assert_eq!(st["job"]["attempts"][1]["generation"], 2, "{st}");
+    assert_eq!(st["job"]["attempts"][1]["outcome"], Value::Null, "{st}");
+    f.schedd("job-000001", 4, 2);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(st["job"]["attempts"][1]["outcome"], "succeeded", "{st}");
+    assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2, "{st}");
+
+    // First seen in transfer with the start already counted: the
+    // same generation, never one past it.
+    f.submit("transfer");
+    f.run_wrapper("job-000002", 0);
+    f.schedd("job-000002", 6, 1);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["attempts"][0]["generation"], 1, "{st}");
+    f.schedd("job-000002", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 1, "{st}");
 }

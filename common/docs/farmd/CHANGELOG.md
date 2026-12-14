@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.1] - 2026-12-13
+
+### Fixed
+
+- HTCondor `NumJobStarts` counts ended starts, not the live generation:
+  the fail-closed wrapper now derives the generation as the proven prior
+  count plus one, so zero runs the first start while a missing, malformed,
+  duplicate, or oversize `.job.ad` count (and a start past `max_attempts`)
+  still runs nothing. The coordinator maps running/suspended to the live
+  generation, ended states to the counted one, and output transfer never
+  guesses upwards, keeping attempts monotonic.
+
 ## [0.5.0] - 2026-12-13
 
 ### Added
