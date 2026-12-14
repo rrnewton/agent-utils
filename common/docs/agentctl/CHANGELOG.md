@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.11.0] - 2026-12-14
+
+### Added
+
+- An hourly dry-run health sweep in the watch report reads the
+  coordinator first, one verdict row per agent with the rescue proof
+  bundle named present or missing (#3100 agentctl-rescue-agent).
+  --health-monitor NAME wakes that agent with sweep findings, off by
+  default, rate-limited, and forbidden to stop or restart anyone.
+  Nothing restarts anybody; no unattended mode exists.
+- `agentctl tree` shows an owner-principal marker above the designated
+  coordinator and status names the principal, display only (#2987
+  owner-principal-marker).
+
+### Fixed
+
+- The direct-report cap counts only resolved in-registry edges, so unowned
+  and other teams' lanes in a shared registry no longer fill a
+  coordinator's span (#3103 direct-report-unowned).
+
 ## [0.10.0] - 2026-12-14
 
 ### Changed
@@ -150,19 +170,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
   incomplete-response deaths, counts repeated model-failed rows, and the
   dedicated coordinator check notices them instead of prompts alone
   (#3100 agentctl-rescue-agent, notify-only first slice; nothing restarts
-  anybody). `agentctl tree` shows an owner-principal marker above the
-  designated coordinator, display only (#2987 owner-principal-marker).
-  An hourly dry-run health sweep in the watch report reads the
-  coordinator's transcript and queue as well, one verdict row per agent
-  with the rescue proof bundle named present or missing.
-  --health-monitor NAME wakes that agent with sweep findings, off by
-  default, rate-limited, and forbidden to stop or restart anyone.
-
-### Fixed
-
-- The direct-report cap counts only resolved in-registry edges, so unowned
-  and other teams' lanes in a shared registry no longer fill a
-  coordinator's span (#3103 direct-report-unowned).
+  anybody).
 
 ## [0.5.2] - 2026-12-14
 
