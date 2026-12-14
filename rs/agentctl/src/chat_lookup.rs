@@ -561,7 +561,7 @@ fn index_entries_in(
 /// One index entry in the shape [`register`] writes: this user's private regular file, no
 /// link followed and no pipe waited on, the whole file at most the bound and unchanged in
 /// length while read, strict JSON with no duplicate key at any depth, this schema, absolute
-/// paths with no NUL, and a `u64` time. The Python edition reads the same contract, so an
+/// paths with no NUL, and a `u64` time. The other edition reads the same contract, so an
 /// unknown field a newer build added stands in both and damaged JSON is unchecked in both.
 fn read_index_entry(path: &Path) -> Result<IndexEntry, String> {
     let mut file = fs::OpenOptions::new()
