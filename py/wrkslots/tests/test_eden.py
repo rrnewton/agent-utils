@@ -2757,6 +2757,27 @@ def test_classify_drafts_counts_landed_and_unaccounted() -> None:
     assert [node for node, _s in entry["landed"]] == [landed_node]  # type: ignore[attr-defined]
     assert [node for node, _s in entry["open"]] == [open_node]  # type: ignore[attr-defined]
     assert [node for node, _s in entry["unaccounted"]] == [loose_node]  # type: ignore[attr-defined]
+    # #2072: a local bookmark without a revision is not open.
+    def bookmarked(argv: Sequence[str]) -> tuple[int, str, str]:
+        args = list(argv)
+        if "draft() & ::." in args:
+            return (0, f"{loose_node}\n", "")
+        if "bookmark()" in args:
+            return (0, f"{loose_node}\n", "")
+        return (0, "loose work\n", "")
+    entry = eden.classify_drafts(bookmarked, "/slot/checkout", "main", "d" * 40)
+    assert entry["open"] == [] and len(entry["unaccounted"]) == 1  # type: ignore[arg-type]
+    # Stale/prose trailer: open by the weaker contract, and salvage
+    # bundles open as well as unaccounted (cli draft_nodes).
+    def trailer(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "draft() & ::." in list(argv):
+            return (0, f"{loose_node}\n", "")
+        if any("public()" in x for x in argv):
+            return (0, "", "")
+        return (0, "see Differential Revision: D999 in prose\n", "")
+    entry = eden.classify_drafts(trailer, "/slot/checkout", "main", "d" * 40)
+    assert [n for n, _s in entry["open"]] == [loose_node]  # type: ignore[attr-defined]
+    assert wrkslots_cli._eden_salvage_nodes(entry) == (loose_node,)
 
 
 def test_finish_accounting_counts_eden_drafts(

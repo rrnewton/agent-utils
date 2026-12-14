@@ -2085,8 +2085,9 @@ def classify_drafts(
     and their current successors are classified.  A draft is landed
     when its Differential Revision already appears in public
     history, or when the node itself is public (landed without a
-    revision), open when it carries a bookmark (published for
-    review), and unaccounted otherwise. A ledger node whose
+    revision), open when it carries a Differential Revision not seen in
+    the last 1000 public commits (weaker than current-node publication;
+    local bookmarks are not evidence, #2072), unaccounted otherwise. A ledger node whose
     successors are gone is reported as hidden (and stays
     unaccounted) when the store still knows it hidden, and refuses
     as unknown otherwise. With ``own_author`` given, unaccounted
@@ -2142,13 +2143,6 @@ def classify_drafts(
     landed_revs = {
         match.group(1) for match in _DIFFREV_RE.finditer(public_text)
     }
-    open_nodes = {
-        line.strip()
-        for line in run(
-            ["sl", "-R", mount, "log", "-r", "bookmark()", "-T", "{node}\n"]
-        ).splitlines()
-        if line.strip()
-    }
     landed: list[tuple[str, str]] = []
     opened: list[tuple[str, str]] = []
     unaccounted: list[tuple[str, str]] = list(hidden)
@@ -2161,7 +2155,7 @@ def classify_drafts(
             landed.append((node, subject))
         elif own_nodes is not None and node_is_public(runner, mount, node):
             landed.append((node, subject))
-        elif node in open_nodes:
+        elif rev is not None:
             opened.append((node, subject))
         else:
             unaccounted.append((node, subject))

@@ -39977,8 +39977,7 @@ def _eden_salvage_draft_nodes(
     drafts the failed capture may have missed, hidden ones included,
     and archiving them closes the gap preservation-wise. The result
     feeds `classify_drafts` as its own set, whose landed/open
-    reading still keeps bookmarked and landed drafts out of the
-    salvage set.
+    reading still keeps landed drafts out; trailer-only open drafts are bundled too.
     """
 
     runner = _accounting_runner(runner)
@@ -40358,6 +40357,15 @@ def _eden_expanded_entries(
     return expanded
 
 
+def _eden_salvage_nodes(accounting: dict[str, object]) -> tuple[str, ...]:
+    """Unaccounted plus trailer-only open drafts (#2072)."""
+    return tuple(sorted({
+        node
+        for key in ("unaccounted", "open")
+        for node, _subject in _as_commit_pairs(accounting.get(key))
+    }))
+
+
 def _enumerate_eden_manifest(
     config: Config,
     record: ActiveRecord,
@@ -40371,7 +40379,7 @@ def _enumerate_eden_manifest(
     the working-copy parent; entries from ``sl status --print0
     --copies`` plus ignored entries; own drafts from the salvage
     census (the ledger capture plus store drafts no slot's ledger
-    accounts for) and ``classify_drafts``, whose unaccounted set is
+    accounts for) and ``classify_drafts``, whose unaccounted and open sets are
     the salvage set. A stack built and abandoned between ledger
     captures is salvaged, not missed, before anything is copied.
     """
@@ -40559,9 +40567,7 @@ def _enumerate_eden_manifest(
         )
     except eden.EdenError as exc:
         raise Refusal(str(exc)) from exc
-    draft_nodes = tuple(sorted({
-        node for node, _subject in _as_commit_pairs(accounting.get("unaccounted"))
-    }))
+    draft_nodes = _eden_salvage_nodes(accounting)
     try:
         draft_info = eden.draft_parents(runner, str(mount), draft_nodes)
         bases = eden.maximal_public_ancestors(runner, str(mount), draft_nodes)

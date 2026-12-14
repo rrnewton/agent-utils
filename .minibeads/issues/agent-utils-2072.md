@@ -24,3 +24,5 @@ Count a draft as open only on evidence it is published (remote bookmark or revie
 # Notes
 
 Filed by the coordinator so the issue link resolves on main; the owning lane refines this file as it works.
+
+[spacecraft-preview] Partial: trailer weaker contract, salvage includes open; current-node publication and salvage CLI test remain.
