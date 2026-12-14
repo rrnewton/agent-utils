@@ -1683,7 +1683,26 @@ argv, whose first element is an absolute path) and
 so a period missed while the host was off fires at the next boot), both with
 `ConditionHost` set to the installing host so a unit directory shared with
 another host stays inert there. Enable the timers with
-`systemctl --user enable --now agentctl-scheduled-NAME.timer`. It refuses to replace a file that
+`systemctl --user enable --now agentctl-scheduled-NAME.timer`. A command argument holding plain
+spaces is double-quoted, so a `--notify` value holding a command renders as written. With
+`--daily-turnover --from CHECKOUT` (#3072 daily-turnover-enablement) it writes the daily
+services-turnover entry itself, the one a successor host otherwise had to hand-edit while the old
+host's `ConditionHost` pair stood inert: `--from` names the checkout or bare mirror turnover
+builds from, proved to hold `--revision` (default `main`) first, and keeping it current stays the
+host's step (its own mirror feed, ordered with `--after UNIT`, or a pull), since no source is
+guessed. The `scheduled` entry named `turnover` (05:30 America/New_York unless `--on-calendar`, a
+two-hour timeout, `HOME`, a built `PATH`, the installing shell's XDG roots and
+`AGENTCTL_AGENT=turnover-timer`, exits 0 and 74 as success, `services turnover-notify` as the
+notify command, and the global `~/.local/bin/agentctl` turnover moves rather than the snapshot
+running the install) goes into `restore.json` atomically, every other key and entry kept, and
+only its pair is written, bound to this host. A differing entry or pair refuses unless `--force`,
+an identical rerun changes no configuration, and `--dry-run` writes neither. One registry per
+host schedules it. The watch guards it report-only under `unit_repair`: an entry whose pair is
+absent, bound to another host, disabled, inactive, without a next elapse, failed on its last run,
+or different on disk from the entry rendered here is a failing `daily-turnover` finding naming
+the remedy, and so is a loaded pair naming this registry with no entry behind it; nothing is
+repaired or started from a pass, no entry and no pair of this registry's is silence, and whether
+the source is itself current is not judged, since its feed is the host's. It refuses to replace a file that
 differs unless `--force`, supports `--dry-run`, and never enables, starts, or
 reloads anything; its output lists the `systemctl --user` commands to run after
 review. `--force` never overrides a unit whose one direct `ExecStart` names

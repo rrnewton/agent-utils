@@ -559,9 +559,9 @@ def parser() -> argparse.ArgumentParser:
         ("restore-teams", "Restore every team a teams file or repeated --registry filters name, in one host "
          "command (Rust edition only; this edition refuses).",
          "agentctl restore-teams --registry ~/project/.agentctl"),
-        ("install-units", "Write the user units that restore the team at boot (Rust edition only; this edition refuses).",
+        ("install-units", "Write the user units that restore the team at boot, and with --daily-turnover the daily services-turnover entry and its timer pair (Rust edition only; this edition refuses).",
          "agentctl install-units --dest ~/.config/systemd/user --dry-run"),
-        ("watch", "Check and repair Herdr, configured units and timers, and slot images (Rust edition only; this "
+        ("watch", "Check and repair Herdr, configured units and timers, the daily turnover timer, and slot images (Rust edition only; this "
          "edition refuses).", "agentctl watch --once --check-only"),
         ("watch-agents", "Watch every registered agent and tell the coordinator when one finished its turn with a "
          "verdict, is at a prompt, idle without a verdict, stalled, or dead (Rust edition only; this edition refuses).",

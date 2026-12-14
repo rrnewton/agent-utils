@@ -187,9 +187,9 @@ enum Commands {
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl start-recovery\n  agentctl --registry ~/project/.agentctl start-recovery --foreground\n\nOne incident per registry per restore epoch: a second live call returns already-running (exit 75) and starts nothing; a claim from a previous boot never blocks. Default returns once restore and the supervisor are launched; --foreground waits with the supervisor (manual and supervised runs on the agents host; the host PID namespace is required, so a descendant container namespace is refused). No service manager is assumed. Prints schema agentctl-start-recovery/v1."
     )]
     StartRecovery(StartRecovery),
-    /// Write the user units that restore the team at boot: a persistent herdr-server.service, the agent-restore.service boot hook, agent-watch.service, and a drop-in that orders the chat bridge after Herdr and restarts it on failure (start limits stay with the bridge's own policy). With --bridge NAME, write only that bridge's persistent unit (agentctl-bridge-NAME.service) instead of a transient. With --scheduled, write only the persistent timer/service pairs the team spec names. With --teams-config PATH, write only agent-restore-teams.service, the boot unit that restores every team that teams file names. Never enables, starts, or reloads anything
+    /// Write the user units that restore the team at boot: a persistent herdr-server.service, the agent-restore.service boot hook, agent-watch.service, and a drop-in that orders the chat bridge after Herdr and restarts it on failure (start limits stay with the bridge's own policy). With --bridge NAME, write only that bridge's persistent unit (agentctl-bridge-NAME.service) instead of a transient. With --scheduled, write only the persistent timer/service pairs the team spec names. With --daily-turnover --from CHECKOUT, write the daily services-turnover scheduled entry into restore.json and only its timer pair. With --teams-config PATH, write only agent-restore-teams.service, the boot unit that restores every team that teams file names. Never enables, starts, or reloads anything
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl --herdr-bin ~/bin/herdr install-units --dest ~/.config/systemd/user --bridge-unit chat-bridge.service --dry-run\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --bridge coordinator\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --scheduled\n  agentctl install-units --dest ~/.config/systemd/user --teams-config ~/.config/agentctl/teams.json\n\nWith --teams-config PATH, only agent-restore-teams.service is written: a oneshot after\nherdr-server.service that runs `restore-teams --config PATH --boot`, treats exit 74 as\nsuccess, and retries only temporary failures, bounded. With --scheduled, every `scheduled` entry in REGISTRY/restore.json ({name, on_calendar,\ncommand}, command an argv whose first element is an absolute path; on_calendar may name a timezone such as *-*-* 05:30:00 America/New_York, and an entry may also declare timeout_start_seconds, environment, after and success_exit_status, rendered into the service) renders as\nagentctl-scheduled-NAME.service plus agentctl-scheduled-NAME.timer under --dest, each with\nConditionHost set to this host and the timer Persistent=true, so the pair replaces a\nsystemd-run transient and survives reboots. Paths are rendered absolute: --agentctl\n(default: this executable), --herdr-bin (looked up on PATH when it is a bare name), and\n--registry. A file that exists with different contents is refused unless --force, and --force never\noverrides a unit whose one direct ExecStart names another registry, or a file that could\nnot be read. The other-registry refusal names both registries; either refusal applies\non a dry run too and writes none of the set. The\noutput lists the files and the systemctl commands an operator runs next."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl --herdr-bin ~/bin/herdr install-units --dest ~/.config/systemd/user --bridge-unit chat-bridge.service --dry-run\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --bridge coordinator\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --scheduled\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --daily-turnover --from ~/project/agent-utils-mirror.git --after agent-utils-mirror-feed.service\n  agentctl install-units --dest ~/.config/systemd/user --teams-config ~/.config/agentctl/teams.json\n\nWith --teams-config PATH, only agent-restore-teams.service is written: a oneshot after\nherdr-server.service that runs `restore-teams --config PATH --boot`, treats exit 74 as\nsuccess, and retries only temporary failures, bounded. With --scheduled, every `scheduled` entry in REGISTRY/restore.json ({name, on_calendar,\ncommand}, command an argv whose first element is an absolute path; on_calendar may name a timezone such as *-*-* 05:30:00 America/New_York, and an entry may also declare timeout_start_seconds, environment, after and success_exit_status, rendered into the service) renders as\nagentctl-scheduled-NAME.service plus agentctl-scheduled-NAME.timer under --dest, each with\nConditionHost set to this host and the timer Persistent=true, so the pair replaces a\nsystemd-run transient and survives reboots. A command argument holding plain spaces is double-quoted, so turnover's --notify value renders\nas written; quotes, a backslash, a control character, $, ; and a backtick still refuse. With\n--daily-turnover, --from CHECKOUT is required and names the checkout or bare mirror turnover\nbuilds from, proved to hold --revision (default main) before anything is written; keeping that\nsource current stays the host's step (a mirror feed, ordered with --after UNIT, or a pull), and\nno source is guessed. It writes the scheduled turnover entry (05:30 America/New_York unless\n--on-calendar, a two-hour timeout, HOME, a built PATH, the XDG roots this shell sets and\nAGENTCTL_AGENT=turnover-timer, exits 0 and 74 as success, and services turnover-notify as the\nnotify command) into REGISTRY/restore.json atomically, keeping every other key and entry, then\nwrites only that pair for this host. A differing turnover entry or pair is refused unless\n--force, an identical rerun changes no configuration, and --dry-run writes neither. There\n--agentctl defaults to ~/.local/bin/agentctl, the global binary turnover moves, never the\nsnapshot running the install. Paths are rendered absolute: --agentctl\n(default: this executable, the global binary above for --daily-turnover), --herdr-bin (looked up on PATH when it is a bare name), and\n--registry. A file that exists with different contents is refused unless --force, and --force never\noverrides a unit whose one direct ExecStart names another registry, or a file that could\nnot be read. The other-registry refusal names both registries; either refusal applies\non a dry run too and writes none of the set. The\noutput lists the files and the systemctl commands an operator runs next."
     )]
     InstallUnits(InstallUnits),
     /// Build compiled snapshots of agentctl and move this registry's long-running services (chat bridges, the agent watcher, headless wrappers run as systemd user units) onto them: list, build, refresh, prune, turnover
@@ -199,7 +199,7 @@ enum Commands {
     Services(Services),
     /// Check and repair, every interval: the Herdr server (start herdr_unit), each configured unit (reset-failed and start), each configured timer (restart it when its schedule is broken; never start a timer an operator stopped — reported once as stopped by operator — unless its entry sets repair_stopped; start its service when it still never fires; report, never repair, a service that failed on its last run), slot images (wrkslots image status, on the first pass and every tenth), this boot's restore, and the coordinator's harness. A unit or timer that systemctl could not check, even after one retry 5 seconds later, is a warning: never repaired and never alerted on. Writes health.json and tells the coordinator, at most hourly per problem, about anything it could not repair
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused; agentctl restore\n--migrate-watch-settings moves them into watch.json, previewing unless --apply. restore.json gives\nwatch its coordinator and its early and late units, and restore reads both files at boot, since it\nstarts herdr_unit and follows the tab duty, the bare-shell switch and the grace.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nUnit repair honours turnover pins, REGISTRY/turnover.pin or\nREGISTRY/turnover-pins/<unit>.pin (per-unit wins; the services global.pin pins only the\nglobal binary), read fresh for each subject after probing: a confirmed problem whose only\nrepair is pinned is an ok held finding (pinned, pin_path, the pin and its bounded reason),\nnoticed on stderr once per pin (pin_notice, persisted as pin_noted in health.json) and never\ncoordinator-alerted. A timer restart can itself trigger its service (a Persistent=true\ntimer catches up a missed run on activation), so Triggers is resolved before any pin read\nand a pinned triggered service holds the whole stale or schedule-broken repair, with no\nrestart and no cooldown. Schedule-broken with Triggers unusable: could-not-check\nunpinned, held by a valid timer pin, failed by an invalid one; a stale timer whose\nTriggers cannot be read is could-not-check before any pin read, so no pin holds it.\nTriggers naming no one checkable unit stays failing, unrepaired. An empty or unreadable\npin fails the row and starts nothing it gates; an active or healthy pin is named,\ncould-not-check stays could-not-check, and --check-only mutates no pin state. Only unit_repair is gated: the herdr\nduty's start and restore's boot unit starts are not.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties and unprocessed_workspaces: tab hygiene runs every pass\nwhether this boot's restore completed, refused its lanes, or never ran, and each part it\ncould not process (tab_order, closes, label_sync, viewers, promotion, or the whole tab_hygiene pass) is named\nthere with its workspace and reason. Tab hygiene also proves every running headless agent's\nrecorded console viewer from a complete own-workspace census and recreates a proven-dead\none, with a headless_viewer finding per affected agent (recreated, dead, or failed, carrying\nthe viewer row); --check-only, a tab_hygiene duty off, and a pin report it report-only and\ntype nothing. A viewer the census budget never probed is could-not-check (ok null): never a\nfailing finding and never alerted. With --once, exit 0 when every check passed and 1 otherwise,\nso an unproven viewer still exits 1. Without it the watch runs until stopped.\nA long-running watch with tab_hygiene on (not --once or --check-only, and not inside\nagent-watch.service) records itself after each pass in REGISTRY/tab-hygiene-foreground.json\n(pid, start ticks, boot id, last pass, interval): on a host without systemd, run it under any\nsupervisor and tabs check proves it as the foreground runner (#3208)."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused; agentctl restore\n--migrate-watch-settings moves them into watch.json, previewing unless --apply. restore.json gives\nwatch its coordinator and its early and late units, and restore reads both files at boot, since it\nstarts herdr_unit and follows the tab duty, the bare-shell switch and the grace.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nUnit repair honours turnover pins, REGISTRY/turnover.pin or\nREGISTRY/turnover-pins/<unit>.pin (per-unit wins; the services global.pin pins only the\nglobal binary), read fresh for each subject after probing: a confirmed problem whose only\nrepair is pinned is an ok held finding (pinned, pin_path, the pin and its bounded reason),\nnoticed on stderr once per pin (pin_notice, persisted as pin_noted in health.json) and never\ncoordinator-alerted. A timer restart can itself trigger its service (a Persistent=true\ntimer catches up a missed run on activation), so Triggers is resolved before any pin read\nand a pinned triggered service holds the whole stale or schedule-broken repair, with no\nrestart and no cooldown. Schedule-broken with Triggers unusable: could-not-check\nunpinned, held by a valid timer pin, failed by an invalid one; a stale timer whose\nTriggers cannot be read is could-not-check before any pin read, so no pin holds it.\nTriggers naming no one checkable unit stays failing, unrepaired. An empty or unreadable\npin fails the row and starts nothing it gates; an active or healthy pin is named,\ncould-not-check stays could-not-check, and --check-only mutates no pin state. Only unit_repair is gated: the herdr\nduty's start and restore's boot unit starts are not.\nThe daily turnover is guarded report-only under unit_repair (#3072): a scheduled turnover entry\nwhose pair is absent or not loaded, bound by ConditionHost to another host, disabled, inactive,\nwithout a next elapse, failed on its last run, or different on disk from the entry rendered for\nthis host is a failing daily-turnover finding naming the remedy, and so is a loaded pair naming\nthis registry with no entry behind it, which is how a successor host's inert copied units\nspeak. Nothing there is repaired, enabled, or started, no entry and no pair of this registry's\nis silent, and a pair systemctl cannot answer for is could-not-check only when an entry names\nit. Whether the source a timer builds from is itself current is not judged: its feed is the\nhost's.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties and unprocessed_workspaces: tab hygiene runs every pass\nwhether this boot's restore completed, refused its lanes, or never ran, and each part it\ncould not process (tab_order, closes, label_sync, viewers, promotion, or the whole tab_hygiene pass) is named\nthere with its workspace and reason. Tab hygiene also proves every running headless agent's\nrecorded console viewer from a complete own-workspace census and recreates a proven-dead\none, with a headless_viewer finding per affected agent (recreated, dead, or failed, carrying\nthe viewer row); --check-only, a tab_hygiene duty off, and a pin report it report-only and\ntype nothing. A viewer the census budget never probed is could-not-check (ok null): never a\nfailing finding and never alerted. With --once, exit 0 when every check passed and 1 otherwise,\nso an unproven viewer still exits 1. Without it the watch runs until stopped.\nA long-running watch with tab_hygiene on (not --once or --check-only, and not inside\nagent-watch.service) records itself after each pass in REGISTRY/tab-hygiene-foreground.json\n(pid, start ticks, boot id, last pass, interval): on a host without systemd, run it under any\nsupervisor and tabs check proves it as the foreground runner (#3208)."
     )]
     Watch(Watch),
     /// List this registry's Herdr tabs, run one tab-hygiene pass, or turn tab gardening on, off, and check it: `tabs enable` installs and starts the keeper (the watch daemon, or the timer pair with --timer) after a dry run, `tabs disable --reason TEXT` records the opt-out pin, and `tabs check` proves the tab invariants read-only
@@ -1257,7 +1257,7 @@ struct InstallUnits {
     /// Directory to write the units into, normally ~/.config/systemd/user (required)
     #[arg(long, value_name = "DIR")]
     dest: PathBuf,
-    /// The agentctl executable the units run (default: this executable)
+    /// The agentctl executable the units run (default: this executable; with --daily-turnover, ~/.local/bin/agentctl, the global binary turnover moves)
     #[arg(long, value_name = "PATH")]
     agentctl: Option<PathBuf>,
     /// The chat bridge unit to order after the Herdr server; writes UNIT.d/zz-agentctl-after-herdr.conf, named to sort after numbered drop-ins
@@ -1302,6 +1302,21 @@ struct InstallUnits {
     /// Write only this registry's agentctl-shepherd-<key>.service, the always-on boot unit that runs `agentctl start-recovery` for this registry (#1559), instead of the restore units. Writes the file only and never enables, starts, or reloads anything: the operator enables it deliberately. Example: agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --shepherd
     #[arg(long, conflicts_with_all = ["bridge_unit", "bridge", "headless", "scheduled", "teams_config"])]
     shepherd: bool,
+    /// Write the daily services-turnover entry into REGISTRY/restore.json (`scheduled` name turnover: 05:30 America/New_York, a two-hour timeout, HOME, a built PATH, this shell's XDG roots and AGENTCTL_AGENT=turnover-timer, exits 0 and 74 as success, services turnover-notify as the notify command) and only its agentctl-scheduled-turnover timer pair, bound to this host, instead of the restore units (#3072). --from is required; a differing entry or pair is refused unless --force, an identical rerun changes no configuration, and nothing is enabled, started, or reloaded. Example: agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --daily-turnover --from ~/project/agent-utils-mirror.git
+    #[arg(long, requires = "from", conflicts_with_all = ["bridge_unit", "bridge", "headless", "scheduled", "teams_config", "tab_hygiene", "shepherd"])]
+    daily_turnover: bool,
+    /// With --daily-turnover (required there): the Git checkout or bare mirror turnover resolves and builds from, proved to hold --revision before anything is written. Keeping it current stays the host's step, a mirror feed or a pull; no source is guessed
+    #[arg(long = "from", value_name = "CHECKOUT", requires = "daily_turnover")]
+    from: Option<PathBuf>,
+    /// With --daily-turnover: the revision turnover turns over to, any revision Git accepts in --from (default: main)
+    #[arg(long, value_name = "REV", requires = "daily_turnover")]
+    revision: Option<String>,
+    /// With --daily-turnover: the systemd OnCalendar value, which may name a timezone (default: *-*-* 05:30:00 America/New_York)
+    #[arg(long, value_name = "SCHEDULE", requires = "daily_turnover")]
+    on_calendar: Option<String>,
+    /// With --daily-turnover: a user unit the turnover service is ordered after, such as the mirror feed that keeps --from current; repeat for several (default: none; ordering only, so the feed must be started by its own timer)
+    #[arg(long, value_name = "UNIT", requires = "daily_turnover")]
+    after: Vec<String>,
 }
 
 #[derive(Args)]
@@ -7070,12 +7085,63 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 std::path::absolute(path).map_err(|error| Failure::Usage(error.to_string()))
             };
             let herdr = unit_herdr_path(&args.herdr_bin)?;
+            // The daily timer is an inactive oneshot no turnover ever
+            // refreshes (#3072), so it must run the global binary a
+            // turnover moves last, never the snapshot installing it.
+            let home = std::env::var_os("HOME")
+                .filter(|home| !home.is_empty())
+                .map(PathBuf::from);
             let agentctl = match value.agentctl {
                 Some(path) => absolute(&path)?,
+                None if value.daily_turnover => home
+                    .as_ref()
+                    .map(|home| home.join(".local/bin/agentctl"))
+                    .ok_or_else(|| {
+                        Failure::Usage(
+                            "HOME is not set; pass --agentctl with the global binary".to_owned(),
+                        )
+                    })?,
                 None => {
                     std::env::current_exe().map_err(|error| Failure::Usage(error.to_string()))?
                 }
             };
+            if value.daily_turnover {
+                let home = home.ok_or_else(|| {
+                    Failure::Usage("HOME is not set; the daily turnover entry names it".to_owned())
+                })?;
+                let environment = ["XDG_STATE_HOME", "XDG_CONFIG_HOME"]
+                    .into_iter()
+                    .filter_map(|name| {
+                        std::env::var(name)
+                            .ok()
+                            .filter(|value| Path::new(value).is_absolute())
+                            .map(|value| (name.to_owned(), value))
+                    })
+                    .collect();
+                write_json(&crate::units::install_daily_turnover(
+                    &crate::units::InstallOptions {
+                        dest: value.dest,
+                        agentctl,
+                        herdr,
+                        registry: absolute(&args.registry)?,
+                        bridge_unit: None,
+                        dry_run: value.dry_run,
+                        force: value.force,
+                    },
+                    &crate::units::DailyTurnover {
+                        source: absolute(&value.from.expect("--daily-turnover requires --from"))?,
+                        revision: value.revision.unwrap_or_else(|| "main".to_owned()),
+                        on_calendar: value
+                            .on_calendar
+                            .unwrap_or_else(|| crate::units::DAILY_TURNOVER_SCHEDULE.to_owned()),
+                        after: value.after,
+                        home,
+                        environment,
+                    },
+                )?)
+                .map_err(Failure::Output)?;
+                return Ok(0);
+            }
             if let Some(name) = value.headless {
                 // The unit runs with the installer's PATH and Claude Code, so the harness and
                 // the agent's tools resolve as they do here.
@@ -10581,6 +10647,84 @@ mod tests {
             "3601"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn daily_turnover_needs_its_source_and_no_other_install_mode() {
+        // #3072: the source is never guessed, and its arguments belong
+        // to no other install-units mode.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "install-units",
+            "--dest",
+            "/units",
+            "--daily-turnover",
+            "--from",
+            "/mirror.git",
+            "--after",
+            "feed.service",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::InstallUnits(units)) => {
+                assert!(units.daily_turnover);
+                assert_eq!(units.from, Some(PathBuf::from("/mirror.git")));
+                assert_eq!(units.revision, None);
+                assert_eq!(units.after, ["feed.service"]);
+            }
+            _ => panic!("expected install-units"),
+        }
+        for refused in [
+            vec![
+                "agentctl",
+                "install-units",
+                "--dest",
+                "/units",
+                "--daily-turnover",
+            ],
+            vec![
+                "agentctl",
+                "install-units",
+                "--dest",
+                "/units",
+                "--from",
+                "/m.git",
+            ],
+            vec![
+                "agentctl",
+                "install-units",
+                "--dest",
+                "/units",
+                "--scheduled",
+                "--daily-turnover",
+                "--from",
+                "/m.git",
+            ],
+            vec![
+                "agentctl",
+                "install-units",
+                "--dest",
+                "/units",
+                "--revision",
+                "main",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(refused.clone()).is_err(), "{refused:?}");
+        }
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("install-units")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for needle in [
+            "--daily-turnover",
+            "05:30 America/New_York",
+            "global binary turnover moves",
+            "keeping that",
+        ] {
+            assert!(help.contains(needle), "{needle}: {help}");
+        }
     }
 
     #[test]

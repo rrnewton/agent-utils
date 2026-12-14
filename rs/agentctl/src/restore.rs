@@ -554,7 +554,7 @@ impl RestoreConfig {
     }
 
     /// Parse and validate one `restore.json` document already read.
-    fn parse(text: &str, path: &Path, warn_unknown: bool) -> Result<Self> {
+    pub(crate) fn parse(text: &str, path: &Path, warn_unknown: bool) -> Result<Self> {
         let config: Self = serde_json::from_str(text)
             .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
         let unknown = config.unknown_paths();
@@ -7132,6 +7132,293 @@ fn service_failure(host: &dyn Host, timer: &TimerWatch) -> Check {
     )
 }
 
+/// The properties the daily-turnover guard reads (#3072), one list per
+/// unit kind: systemd omits a property a kind does not carry, and
+/// [`show`] reads an omission as no answer.
+const DAILY_TIMER_KEYS: [&str; 6] = [
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "UnitFileState",
+    "FragmentPath",
+    "NextElapseUSecRealtime",
+];
+const DAILY_SERVICE_KEYS: [&str; 7] = [
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "UnitFileState",
+    "FragmentPath",
+    "Result",
+    "ExecMainStatus",
+];
+
+/// One loaded unit's fragment as text, or why it cannot be read.
+fn fragment_text(
+    unit: &str,
+    state: &BTreeMap<String, String>,
+) -> Option<std::result::Result<String, String>> {
+    if state.get("LoadState").map(String::as_str) != Some("loaded") {
+        return None;
+    }
+    let path = state.get("FragmentPath").filter(|path| !path.is_empty())?;
+    Some(
+        fs::read_to_string(path)
+            .map_err(|error| format!("{unit} fragment {path} cannot be read: {error}")),
+    )
+}
+
+/// Every confirmed way the daily-turnover pair is not the pair an entry
+/// (or, with no entry, this registry's own loaded service) calls for
+/// (#3072). A second value names what could not be judged at all, which
+/// only speaks when nothing confirmed did.
+fn daily_turnover_problems(
+    entry: Option<&ScheduledUnit>,
+    hostname: Option<&str>,
+    timer: &BTreeMap<String, String>,
+    service: &BTreeMap<String, String>,
+) -> (Vec<String>, Option<String>) {
+    use crate::units::{DAILY_TURNOVER_SERVICE, DAILY_TURNOVER_TIMER};
+    let mut problems = Vec::new();
+    let mut unjudged = None;
+    let mut contents: Vec<Option<String>> = Vec::new();
+    for (unit, state) in [
+        (DAILY_TURNOVER_SERVICE, service),
+        (DAILY_TURNOVER_TIMER, timer),
+    ] {
+        let load = state.get("LoadState").map_or("", String::as_str);
+        if load != "loaded" {
+            problems.push(format!(
+                "{unit} is not loaded (LoadState={})",
+                if load.is_empty() { "unknown" } else { load }
+            ));
+            contents.push(None);
+            continue;
+        }
+        let text = match fragment_text(unit, state) {
+            Some(Ok(text)) => Some(text),
+            Some(Err(problem)) => {
+                problems.push(problem);
+                None
+            }
+            None => {
+                problems.push(format!("{unit} is loaded and names no fragment file"));
+                None
+            }
+        };
+        // The fragment, by name: a copied pair bound to the old host is
+        // the incident. `ConditionResult` is not read, because it is
+        // the last start attempt's answer and `no` for a oneshot this
+        // manager has not run yet, conditions met or not.
+        let bound: Vec<&str> = text
+            .as_deref()
+            .map(|text| {
+                text.lines()
+                    .filter_map(|line| line.trim().strip_prefix("ConditionHost="))
+                    .filter(|value| !value.starts_with(['!', '|']))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(hostname) = hostname {
+            if bound.iter().any(|value| *value != hostname) {
+                problems.push(format!(
+                    "{unit} has ConditionHost={} and this host is {hostname}, so it is inert here",
+                    bound.join(", ")
+                ));
+            }
+        }
+        contents.push(text);
+    }
+    if timer.get("LoadState").map(String::as_str) == Some("loaded") {
+        let unit_file = timer.get("UnitFileState").map_or("", String::as_str);
+        if unit_file != "enabled" {
+            problems.push(format!(
+                "{DAILY_TURNOVER_TIMER} is not enabled (UnitFileState={})",
+                if unit_file.is_empty() {
+                    "unknown"
+                } else {
+                    unit_file
+                }
+            ));
+        }
+        let active = timer.get("ActiveState").map_or("", String::as_str);
+        if active != "active" {
+            problems.push(format!("{DAILY_TURNOVER_TIMER} is {active}"));
+        } else if timer.get("SubState").map(String::as_str) != Some("running")
+            && timer
+                .get("NextElapseUSecRealtime")
+                .is_none_or(|next| next.is_empty() || next == "0" || next == "infinity")
+        {
+            problems.push(format!(
+                "{DAILY_TURNOVER_TIMER} is active but will never fire again (no next elapse)"
+            ));
+        }
+    }
+    if service.get("LoadState").map(String::as_str) == Some("loaded") {
+        let result = service.get("Result").map_or("", String::as_str);
+        if service.get("ActiveState").map(String::as_str) == Some("failed")
+            || !matches!(result, "" | "success")
+        {
+            problems.push(format!(
+                "{DAILY_TURNOVER_SERVICE} failed on its last run (Result={}, exit status {})",
+                if result.is_empty() { "unknown" } else { result },
+                service
+                    .get("ExecMainStatus")
+                    .filter(|status| !status.is_empty())
+                    .map_or("unknown", String::as_str)
+            ));
+        }
+    }
+    // Drift is the pair on disk against the entry rendered for this
+    // host, so a hand edit, an old template, and an entry changed
+    // without a reinstall all speak. What the source holds is not
+    // judged here: a feed that froze leaves a timer that runs and a
+    // candidate that does not move, which this check cannot tell from
+    // a quiet repository.
+    if let Some(entry) = entry {
+        match hostname {
+            None => unjudged = Some("this host's name cannot be determined".to_owned()),
+            Some(hostname) => match crate::units::rendered_scheduled(entry, hostname) {
+                Err(error) => problems.push(format!(
+                    "the scheduled turnover entry cannot be rendered: {error}"
+                )),
+                Ok(files) => {
+                    for ((name, rendered), held) in files.iter().zip(&contents) {
+                        if held.as_deref().is_some_and(|held| held != rendered) {
+                            problems.push(format!(
+                                "{} on disk differs from the scheduled turnover entry rendered for this host",
+                                name.display()
+                            ));
+                        }
+                    }
+                }
+            },
+        }
+    }
+    (problems, unjudged)
+}
+
+/// The daily turnover, guarded report-only (#3072
+/// daily-turnover-enablement). Turnover is host-wide and one registry
+/// schedules it, so silence is the answer for a registry with no entry
+/// and no pair of its own: every other team on the host would otherwise
+/// alert for a timer it never owned. An entry is guarded whole
+/// ([`daily_turnover_problems`]), and so is a loaded service whose one
+/// direct `ExecStart` names this registry with no entry behind it, which
+/// is the successor host's copied pair. A pair naming another registry,
+/// or proving none, is that registry's to guard.
+///
+/// Nothing is repaired: enabling a timer needs a source only the
+/// operator can name, and starting one from a watch pass would refresh
+/// bridges at whatever hour the pass ran. A turnover pin therefore
+/// holds nothing here either, as it holds no other reported fact. With
+/// no entry the probes are unretried: no answer proves no pair,
+/// and a host without systemd pays no retry sleep a pass for a job it
+/// never scheduled.
+fn daily_turnover_finding(
+    host: &dyn Host,
+    registry: &Path,
+    config: &RestoreConfig,
+    hostname: Option<&str>,
+) -> Option<Value> {
+    use crate::units::{DAILY_TURNOVER_NAME, DAILY_TURNOVER_SERVICE, DAILY_TURNOVER_TIMER};
+    let entry = config
+        .scheduled
+        .iter()
+        .find(|held| held.name == DAILY_TURNOVER_NAME);
+    let Some(entry) = entry else {
+        let service = show_once(host, DAILY_TURNOVER_SERVICE, &DAILY_SERVICE_KEYS).ok()?;
+        let text = match fragment_text(DAILY_TURNOVER_SERVICE, &service) {
+            Some(Ok(text)) => text,
+            _ => return None,
+        };
+        let named = crate::units::direct_registry(&text)?;
+        if crate::services::discover::registry_identity(&named)
+            != crate::services::discover::registry_identity(registry)
+        {
+            return None;
+        }
+        let mut problems = vec![format!(
+            "{DAILY_TURNOVER_SERVICE} names this registry and {CONFIG_FILE} names no \
+             scheduled {DAILY_TURNOVER_NAME:?} entry"
+        )];
+        match show_once(host, DAILY_TURNOVER_TIMER, &DAILY_TIMER_KEYS) {
+            Ok(timer) => {
+                problems.extend(daily_turnover_problems(None, hostname, &timer, &service).0)
+            }
+            Err(reason) => problems.push(format!(
+                "{DAILY_TURNOVER_TIMER} could not be checked: {reason}"
+            )),
+        }
+        return Some(finding(
+            "daily-turnover",
+            DAILY_TURNOVER_TIMER,
+            false,
+            format!(
+                "{}; remedy: agentctl --registry {} install-units --dest \
+                 ~/.config/systemd/user --daily-turnover --from A-CHECKOUT-OR-MIRROR-KEPT-CURRENT \
+                 --force, then systemctl --user daemon-reload and systemctl --user \
+                 enable --now {DAILY_TURNOVER_TIMER}",
+                problems.join("; "),
+                registry.display()
+            ),
+            Value::Null,
+        ));
+    };
+    let (timer, service) = match (
+        show(host, DAILY_TURNOVER_TIMER, &DAILY_TIMER_KEYS),
+        show(host, DAILY_TURNOVER_SERVICE, &DAILY_SERVICE_KEYS),
+    ) {
+        (Ok(timer), Ok(service)) => (timer, service),
+        (Err(reason), _) | (_, Err(reason)) => {
+            return Some(unchecked(
+                "daily-turnover",
+                DAILY_TURNOVER_TIMER,
+                reason,
+                Value::Null,
+            ))
+        }
+    };
+    let (problems, unjudged) = daily_turnover_problems(Some(entry), hostname, &timer, &service);
+    if !problems.is_empty() {
+        return Some(finding(
+            "daily-turnover",
+            DAILY_TURNOVER_TIMER,
+            false,
+            format!(
+                "{}; remedy: agentctl --registry {} install-units --dest \
+                 ~/.config/systemd/user --scheduled --force, then systemctl --user \
+                 daemon-reload and systemctl --user enable --now {DAILY_TURNOVER_TIMER}",
+                problems.join("; "),
+                registry.display()
+            ),
+            Value::Null,
+        ));
+    }
+    if let Some(reason) = unjudged {
+        return Some(unchecked(
+            "daily-turnover",
+            DAILY_TURNOVER_TIMER,
+            reason,
+            Value::Null,
+        ));
+    }
+    Some(finding(
+        "daily-turnover",
+        DAILY_TURNOVER_TIMER,
+        true,
+        format!(
+            "enabled and active, on {} (next elapse {})",
+            entry.on_calendar,
+            timer
+                .get("NextElapseUSecRealtime")
+                .filter(|next| !next.is_empty())
+                .map_or("while its service runs", String::as_str)
+        ),
+        Value::Null,
+    ))
+}
+
 /// One pass of checks, repairs, and findings.
 ///
 /// Only a problem the service manager confirmed is repaired. A unit or timer that systemctl could
@@ -7537,6 +7824,15 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     json!({"actions": repair}),
                 ),
             });
+        }
+        // Report-only (#3072): see `daily_turnover_finding`.
+        if let Some(row) = daily_turnover_finding(
+            host,
+            registry,
+            config,
+            crate::subagents::local_hostname().as_deref(),
+        ) {
+            findings.push(row);
         }
     }
     let project = registry.parent().unwrap_or(registry);
@@ -13179,6 +13475,276 @@ mod tests {
         .unwrap();
         assert_eq!(config.unknown_paths(), ["scheduled[0].surprise"]);
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn daily_turnover_guard_names_every_way_the_pair_is_not_running() {
+        // #3072: entry and pair judged together, the inert copied pair
+        // included, and silence for a registry that owns neither.
+        use crate::units::{DAILY_TURNOVER_SERVICE, DAILY_TURNOVER_TIMER};
+        struct DailyHost {
+            states: RefCell<BTreeMap<String, Option<BTreeMap<String, String>>>>,
+            calls: RefCell<Vec<Vec<String>>>,
+        }
+        impl Host for DailyHost {
+            fn boot_id(&self) -> Result<String> {
+                Ok("boot".to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn now(&self) -> f64 {
+                2_000_000_000.0
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn run(&self, argv: &[String], _cwd: Option<&Path>, _t: Duration) -> CommandOutcome {
+                self.calls.borrow_mut().push(argv.to_vec());
+                match self.states.borrow().get(&argv[3]) {
+                    Some(Some(state)) => CommandOutcome {
+                        status: Some(0),
+                        stdout: state
+                            .iter()
+                            .map(|(key, value)| format!("{key}={value}\n"))
+                            .collect(),
+                        stderr: String::new(),
+                    },
+                    _ => CommandOutcome {
+                        status: Some(1),
+                        stdout: String::new(),
+                        stderr: "no user manager".to_owned(),
+                    },
+                }
+            }
+        }
+        let directory = std::env::temp_dir().join(format!(
+            "restore-daily-turnover-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let registry = directory.join("registry");
+        let units = directory.join("units");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(&units).unwrap();
+        let entry = |named: &Path| ScheduledUnit {
+            name: "turnover".to_owned(),
+            on_calendar: "*-*-* 05:30:00 America/New_York".to_owned(),
+            command: [
+                "/home/me/.local/bin/agentctl",
+                "--registry",
+                &named.display().to_string(),
+                "services",
+                "turnover",
+                "--notify",
+                "/home/me/.local/bin/agentctl services turnover-notify",
+            ]
+            .iter()
+            .map(|word| word.to_string())
+            .collect(),
+            timeout_start_seconds: Some(7200),
+            environment: BTreeMap::new(),
+            after: Vec::new(),
+            success_exit_status: vec![0, 74],
+            unknown: Default::default(),
+        };
+        let mut config = RestoreConfig::empty();
+        config.scheduled = vec![entry(&registry)];
+        let install = |named: &Path, host: &str| {
+            for (name, contents) in crate::units::rendered_scheduled(&entry(named), host).unwrap() {
+                fs::write(units.join(name), contents).unwrap();
+            }
+        };
+        let state = |pairs: &[(&str, &str)]| {
+            pairs
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let healthy_timer = |unit_file: &str, active: &str, next: &str| {
+            state(&[
+                ("LoadState", "loaded"),
+                ("ActiveState", active),
+                ("SubState", "waiting"),
+                ("UnitFileState", unit_file),
+                (
+                    "FragmentPath",
+                    &units.join(DAILY_TURNOVER_TIMER).display().to_string(),
+                ),
+                ("NextElapseUSecRealtime", next),
+                ("LastTriggerUSec", "@1999990000"),
+            ])
+        };
+        let healthy_service = |result: &str, status: &str| {
+            state(&[
+                ("LoadState", "loaded"),
+                ("ActiveState", "inactive"),
+                ("SubState", "dead"),
+                ("UnitFileState", "static"),
+                (
+                    "FragmentPath",
+                    &units.join(DAILY_TURNOVER_SERVICE).display().to_string(),
+                ),
+                ("Result", result),
+                ("ExecMainStatus", status),
+            ])
+        };
+        let host = DailyHost {
+            states: RefCell::new(BTreeMap::new()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let set = |timer: Option<BTreeMap<String, String>>,
+                   service: Option<BTreeMap<String, String>>| {
+            *host.states.borrow_mut() = BTreeMap::from([
+                (DAILY_TURNOVER_TIMER.to_owned(), timer),
+                (DAILY_TURNOVER_SERVICE.to_owned(), service),
+            ]);
+        };
+        let row = |config: &RestoreConfig| {
+            daily_turnover_finding(&host, &registry, config, Some("host-one.example"))
+        };
+        let detail = |row: &Value| row["detail"].as_str().unwrap().to_owned();
+
+        install(&registry, "host-one.example");
+        set(
+            Some(healthy_timer("enabled", "active", "@2000003600")),
+            Some(healthy_service("success", "0")),
+        );
+        let healthy = row(&config).unwrap();
+        assert_eq!(healthy["ok"], true, "{healthy}");
+        assert!(
+            detail(&healthy).contains("05:30:00 America/New_York"),
+            "{healthy}"
+        );
+
+        // Absent, disabled and inactive, no next elapse, a failed last
+        // run, and drift on disk each fail by name.
+        let absent = |keys: &[&str]| {
+            state(
+                &keys
+                    .iter()
+                    .map(|key| {
+                        (
+                            *key,
+                            match *key {
+                                "LoadState" => "not-found",
+                                "ActiveState" => "inactive",
+                                "SubState" => "dead",
+                                "Result" => "success",
+                                _ => "",
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        set(
+            Some(absent(&DAILY_TIMER_KEYS)),
+            Some(absent(&DAILY_SERVICE_KEYS)),
+        );
+        let missing = row(&config).unwrap();
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert!(
+            detail(&missing).contains("service is not loaded"),
+            "{missing}"
+        );
+        assert!(
+            detail(&missing).contains("timer is not loaded"),
+            "{missing}"
+        );
+        assert!(
+            detail(&missing).contains("--scheduled --force"),
+            "{missing}"
+        );
+        for (timer, service, needle) in [
+            (
+                healthy_timer("disabled", "inactive", ""),
+                healthy_service("success", "0"),
+                "not enabled (UnitFileState=disabled)",
+            ),
+            (
+                healthy_timer("enabled", "active", ""),
+                healthy_service("success", "0"),
+                "never fire again",
+            ),
+            (
+                healthy_timer("enabled", "active", "@2000003600"),
+                healthy_service("exit-code", "75"),
+                "failed on its last run (Result=exit-code, exit status 75)",
+            ),
+        ] {
+            set(Some(timer), Some(service));
+            let failing = row(&config).unwrap();
+            assert_eq!(failing["ok"], false, "{failing}");
+            assert!(detail(&failing).contains(needle), "{failing}");
+        }
+        set(
+            Some(healthy_timer("enabled", "active", "@2000003600")),
+            Some(healthy_service("success", "0")),
+        );
+        let timer_path = units.join(DAILY_TURNOVER_TIMER);
+        fs::write(
+            &timer_path,
+            format!(
+                "{}# a hand edit\n",
+                fs::read_to_string(&timer_path).unwrap()
+            ),
+        )
+        .unwrap();
+        let drifted = row(&config).unwrap();
+        assert_eq!(drifted["ok"], false, "{drifted}");
+        assert!(
+            detail(&drifted).contains("differs from the scheduled"),
+            "{drifted}"
+        );
+        // No answer is could-not-check, never a failure or a repair.
+        set(None, None);
+        let unchecked = row(&config).unwrap();
+        assert_eq!(unchecked["ok"], Value::Null, "{unchecked}");
+        assert_eq!(unchecked["warning"], "could-not-check", "{unchecked}");
+
+        // The incident: no entry, and this registry's pair bound to the
+        // old host, disabled and inactive.
+        let bare = RestoreConfig::empty();
+        install(&registry, "host-old.example");
+        set(
+            Some(healthy_timer("disabled", "inactive", "")),
+            Some(healthy_service("success", "0")),
+        );
+        let inert = row(&bare).unwrap();
+        assert_eq!(inert["ok"], false, "{inert}");
+        for needle in [
+            "names no scheduled \"turnover\" entry",
+            "ConditionHost=host-old.example and this host is host-one.example",
+            "inert here",
+            "not enabled",
+            "--daily-turnover --from A-CHECKOUT-OR-MIRROR-KEPT-CURRENT",
+            "enable --now agentctl-scheduled-turnover.timer",
+        ] {
+            assert!(detail(&inert).contains(needle), "{needle}: {inert}");
+        }
+        // Another registry's pair, no pair, and no user manager are
+        // all silence for a registry that scheduled nothing.
+        install(&directory.join("other"), "host-old.example");
+        assert_eq!(row(&bare), None);
+        set(
+            Some(absent(&DAILY_TIMER_KEYS)),
+            Some(absent(&DAILY_SERVICE_KEYS)),
+        );
+        assert_eq!(row(&bare), None);
+        set(None, None);
+        assert_eq!(row(&bare), None);
+        // Report-only: every command any case above ran was a show.
+        assert!(
+            host.calls
+                .borrow()
+                .iter()
+                .all(|argv| argv.get(2).map(String::as_str) == Some("show")),
+            "{:?}",
+            host.calls.borrow()
+        );
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

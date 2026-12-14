@@ -5597,6 +5597,71 @@ fn script_fresh_observer(host: &ScriptedHost) {
 }
 
 #[test]
+fn watch_guards_the_daily_turnover_report_only_under_unit_repair() {
+    // #3072, through a whole pass: an entry with no pair is a failing
+    // finding the coordinator alert carries, nothing is started or
+    // enabled for it, and the duty off does not probe it at all.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    fs::create_dir_all(&registry).unwrap();
+    fs::write(
+        registry.join("restore.json"),
+        json!({
+            "schema": "agentctl-restore/v1",
+            "scheduled": [{
+                "name": "turnover",
+                "on_calendar": "*-*-* 05:30:00 America/New_York",
+                "command": ["/home/me/.local/bin/agentctl", "services", "turnover"],
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut config = RestoreConfig::load(&registry).unwrap();
+    host.answer(
+        "show agentctl-scheduled-turnover.timer",
+        0,
+        "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\nFragmentPath=\nNextElapseUSecRealtime=\nLastTriggerUSec=\n",
+        "",
+    );
+    host.answer(
+        "show agentctl-scheduled-turnover.service",
+        0,
+        "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\nFragmentPath=\nResult=success\nExecMainStatus=0\n",
+        "",
+    );
+    let mut state = PinState::default();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let row = finding_for(
+        &findings,
+        "daily-turnover",
+        "agentctl-scheduled-turnover.timer",
+    );
+    assert_eq!(row["ok"], false, "{row}");
+    assert_eq!(row["repair"], Value::Null, "{row}");
+    assert!(
+        row["detail"].as_str().unwrap().contains("is not loaded"),
+        "{row}"
+    );
+    assert!(
+        host.commands()
+            .iter()
+            .all(|command| command.contains(" show ")),
+        "shows only: {:?}",
+        host.commands()
+    );
+    config.duties.unit_repair = false;
+    let commands = host.commands().len();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert!(
+        findings.iter().all(|row| row["check"] != "daily-turnover"),
+        "{findings:?}"
+    );
+    assert_eq!(host.commands().len(), commands, "{:?}", host.commands());
+}
+
+#[test]
 fn watch_unit_repair_honours_a_pin_once_per_episode() {
     // #1422 watch-unit-repair-honours-pins: a pinned inactive unit is
     // held, not restarted, and noticed once; unpinned it is repaired.

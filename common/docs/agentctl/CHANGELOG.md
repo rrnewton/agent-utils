@@ -5,6 +5,41 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.0] - 2026-12-14
+
+### Added
+
+- `agentctl install-units --daily-turnover --from CHECKOUT` writes the
+  daily services-turnover `scheduled` entry into `restore.json` and
+  only its persistent timer pair (#3072 daily-turnover-enablement).
+  Before, no command wrote that entry, so a successor host that
+  inherited the old host's units kept a pair `ConditionHost` held
+  inert, installed nothing of its own, and was told nothing while its
+  services drifted. `--from` is required, proved to hold `--revision`
+  (default `main`) before anything is written, and never guessed:
+  keeping a mirror or checkout current stays the host's feed or pull,
+  ordered with `--after UNIT`. The entry is 05:30 America/New_York
+  unless `--on-calendar`, a two-hour timeout, a built environment, the
+  global binary a turnover moves rather than the installing snapshot,
+  exits 0 and 74 as success, and `services turnover-notify` as the
+  notify command, which a scheduled argument holding plain spaces now
+  renders double-quoted where a host script was once the only way to
+  name it. Configuration is written atomically with every other key
+  and entry kept, a differing entry or pair refuses unless `--force`,
+  an identical rerun changes no configuration, `--dry-run` writes
+  neither, and nothing is enabled, started, or reloaded.
+- The watch guards that timer report-only under `unit_repair`: an entry
+  whose pair is absent, bound to another host, disabled, inactive,
+  without a next elapse, failed on its last run, or different on disk
+  from the entry rendered here is a failing `daily-turnover` finding
+  naming the remedy, and so is a loaded pair naming this registry with
+  no entry behind it. No entry and no pair of this registry's is
+  silence, since one registry per host owns the host-wide timer, and
+  whether the source is itself current is not judged. Rust edition;
+  the Python edition refuses `install-units` and `watch` whole, as
+  before, reads the entry its config validation already accepted, and
+  no harness cell moves.
+
 ## [0.8.0] - 2026-12-14
 
 ### Added

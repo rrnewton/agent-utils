@@ -453,53 +453,56 @@ timer: with no affecting change it restarts nothing, which is what
 makes a separate global-binary timer redundant on any host running
 turnover on a timer.
 
-A daily timer is a `scheduled` entry in `restore.json` rendered by
-`install-units --scheduled`, for example `*-*-* 05:30:00
-America/New_York` (a named timezone is honoured year-round). The entry
-can declare `timeout_start_seconds` (long enough for a cold snapshot
-build plus health windows), `environment` (such as PATH, HOME and
-`AGENTCTL_AGENT=turnover-timer`, the timer's designed notify identity),
-`after` (such as the local mirror sync unit) and
-`success_exit_status`. For turnover, exits 0 and 74 are scheduled
-successes; 1 (rolled back), 4 (rollback failed) and 75 (nothing could
-move, or errors or unknowns) are failures, and a failure sends a
-`run-failed` phase through the notify command. Use
-`agentctl services turnover-notify` as that command: it formats the
-TURNOVER_* environment (phase, registry, unit, both commits, verdict)
-into a file and sends it under the timer identity to the coordinator
-of the registry each phase names: the wrapper reads TURNOVER_REGISTRY,
-takes that registry's designated coordinator (its restore.json
-`coordinator`, else the name in its coordinator.json, else
-`coordinator`) and resolves the send in that registry, so every team's
-phases reach its own coordinator with no file in its registry.
-Other-daemon rows are report-only even when their binary reports no
-commit, so a report where every agentctl service is current exits 0 or
-74. A candidate that does not descend from a unit's running commit is
-a downgrade: an apply run moves nothing, exits 75 and names each ahead
-unit with its running commit (a report also exits 75), so a stale
-`--from` checkout can never refresh a unit backwards; point it at
-current main, for example the local mirror. A legacy bridge run as `chat run --state DIR` is discovered as a
-bridge. Before a bridge restart, turnover warns the agent behind it to
-use `agentctl chat reply --file` during the window, since an inline
-reply marker emitted while the bridge is down may not be captured; the
-restarted bridge's startup recovery captures any marker left in its
-target's output or transcript. When the global binary is a symlink, no
-backup file is written and the report names the previous symlink target
-as the rollback. An empty `turnover-pins` directory is removed by an
-apply run (a kept one is made private), and `turnover-pins` is never
-scanned as an agent.
+The daily timer has a supported install (#3072
+daily-turnover-enablement), because the entry it needs was otherwise a
+hand edit and a successor host that inherited the old host's units got
+an inert pair and silence:
 
-A daily timer is a `scheduled` entry in `restore.json` rendered by
-`install-units --scheduled`, for example `*-*-* 05:30:00
-America/New_York` (a named timezone is honoured year-round). The entry
-can declare `timeout_start_seconds` (long enough for a cold snapshot
-build plus health windows), `environment` (such as PATH, HOME and
-`AGENTCTL_AGENT=turnover-timer`, the timer's designed notify identity),
-`after` (such as the local mirror sync unit) and
-`success_exit_status`. For turnover, exits 0 and 74 are scheduled
-successes; 1 (rolled back), 4 (rollback failed) and 75 (nothing could
-move, or errors or unknowns) are failures, and a failure sends a
-`run-failed` phase through the notify command. Use
+```sh
+agentctl --registry ~/project/.agentctl install-units \
+  --dest ~/.config/systemd/user --daily-turnover \
+  --from ~/project/agent-utils-mirror.git \
+  --after agent-utils-mirror-feed.service
+systemctl --user daemon-reload
+systemctl --user enable --now agentctl-scheduled-turnover.timer
+systemctl --user list-timers agentctl-scheduled-turnover.timer
+```
+
+`--from` is required and names the checkout or bare mirror turnover
+resolves and builds from, proved to hold `--revision` (default `main`)
+before anything is written, and the report names the commit it held.
+Keeping that source current is the host's step and no source is guessed:
+a mirror feed of the host's own, ordered with `--after UNIT` (ordering
+only, so the feed needs its own timer), or a checkout something pulls.
+The command writes the `scheduled` entry named `turnover` into
+`REGISTRY/restore.json` atomically, keeping every other key and entry,
+then writes only its persistent timer pair, bound by `ConditionHost` to
+this host. The entry fires at `*-*-* 05:30:00 America/New_York` unless
+`--on-calendar` says otherwise (a named timezone is honoured
+year-round), takes a two-hour `timeout_start_seconds` for a cold
+snapshot build plus the health windows, and carries `HOME`, a `PATH`
+built from the user's bin and cargo, the agentctl and Herdr directories
+and the system directories, the XDG roots the installing shell sets, and
+`AGENTCTL_AGENT=turnover-timer`, the timer's designed notify identity.
+It runs the global binary (`~/.local/bin/agentctl` unless `--agentctl`),
+never the snapshot running the install, because an inactive oneshot is
+a unit no turnover refreshes and the global binary is the one a turnover
+moves. A differing entry or pair is refused unless `--force`, which is
+also how a copied pair bound to the old host is replaced; an identical
+rerun changes no configuration, `--dry-run` writes neither file nor
+units, and nothing is enabled, started, or reloaded, so the
+`systemctl` commands above stay the operator's, in a window where a
+daemon-reload is safe. One registry per host schedules it, since
+turnover itself is host-wide. `install-units --scheduled` still renders
+every `scheduled` entry a registry names, this one included, and a
+command argument holding plain spaces is double-quoted there, so the
+notify value below renders as written where a host script was once the
+only way to name it.
+
+For turnover, exits 0 and 74 are scheduled successes; 1 (rolled back),
+4 (rollback failed) and 75 (nothing could move, or errors or unknowns)
+are failures, and a failure sends a `run-failed` phase through the
+notify command. The installed entry uses
 `agentctl services turnover-notify` as that command: it formats the
 TURNOVER_* environment (phase, registry, unit, both commits, verdict)
 into a file and sends it under the timer identity to the coordinator
@@ -508,6 +511,25 @@ takes that registry's designated coordinator (its restore.json
 `coordinator`, else the name in its coordinator.json, else
 `coordinator`) and resolves the send in that registry, so every team's
 phases reach its own coordinator with no file in its registry.
+
+The watch then guards it report-only, under the `unit_repair` duty. A
+`turnover` entry whose pair is absent or not loaded, bound by
+`ConditionHost` to another host (named), disabled, inactive, without a
+next elapse, failed on its last run, or different on disk from the entry
+rendered for this host is a failing `daily-turnover` finding naming the
+remedy, which the coordinator alert carries at most hourly. So is a
+loaded pair whose one direct `ExecStart` names this registry with no
+entry behind it, which is how the copied inert units speak. Nothing is
+repaired, enabled, or started from a watch pass: enabling needs a source
+only the operator can name, and starting a turnover at whatever hour a
+pass ran would refresh bridges then. A turnover pin holds no reported
+fact here, as elsewhere. No entry and no pair of this registry's is
+silence, since one registry per host owns the timer; a pair systemctl
+cannot answer for is could-not-check only when an entry names it; and
+whether the source the timer builds from is itself current is not
+judged, because a feed that froze and a quiet repository look alike
+from here. That feed, and any alert on its age, remains the host's.
+
 Other-daemon rows are report-only even when their binary reports no
 commit, so a report where every agentctl service is current exits 0 or
 74. A candidate that does not descend from a unit's running commit is

@@ -260,19 +260,29 @@ pub fn install_bridge(options: &InstallOptions, name: &str) -> Result<Value> {
 }
 
 /// One argument of a scheduled command as systemd takes it literally in an
-/// `ExecStart=` line: no white space, quotes, backslash, control character, `$`, `;`,
-/// or backtick; `%` is escaped as `%%`.
+/// `ExecStart=` line: no quotes, backslash, control character, `$`, `;`, or
+/// backtick, and no white space but a plain space, which double quotes group
+/// (#3072: turnover's `--notify` value is one argument holding a command, so
+/// refusing its spaces made the designed notify unrenderable and left a host
+/// script as the only way to name it); `%` is escaped as `%%`.
 fn scheduled_argument(argument: &str) -> Result<String> {
     if argument.is_empty()
         || argument.chars().any(|character| {
-            character.is_whitespace() || character.is_control() || "\"'\\$;`".contains(character)
+            (character.is_whitespace() && character != ' ')
+                || character.is_control()
+                || "\"'\\$;`".contains(character)
         })
     {
         return Err(fail(format!(
             "scheduled command argument cannot be rendered literally: {argument:?}"
         )));
     }
-    Ok(argument.replace('%', "%%"))
+    let rendered = argument.replace('%', "%%");
+    Ok(if rendered.contains(' ') {
+        format!("\"{rendered}\"")
+    } else {
+        rendered
+    })
 }
 
 /// The `ConditionHost=` value: this host's name, taken literally.
@@ -375,8 +385,10 @@ pub fn install_scheduled(options: &InstallOptions) -> Result<Value> {
     let config = crate::restore::RestoreConfig::load(&options.registry)?;
     if config.scheduled.is_empty() {
         return Err(fail(
-            "the team spec (restore.json) names no scheduled entries; add a \
-             \"scheduled\" list of {name, on_calendar, command} first",
+            "the team spec (restore.json) names no scheduled entries; for the \
+             daily turnover run install-units --daily-turnover --from CHECKOUT, \
+             which writes its entry, and for another job add a \"scheduled\" list \
+             of {name, on_calendar, command} first",
         ));
     }
     let host = crate::subagents::local_hostname()
@@ -396,6 +408,290 @@ pub fn install_scheduled(options: &InstallOptions) -> Result<Value> {
             "review the files",
             "systemctl --user daemon-reload",
             format!("systemctl --user enable --now {}", timers.join(" ")),
+        ],
+    }))
+}
+
+/// The `scheduled` name the daily turnover owns (#3072), and the pair it
+/// renders as. The watch guards the same three names, so they live once.
+pub(crate) const DAILY_TURNOVER_NAME: &str = "turnover";
+pub(crate) const DAILY_TURNOVER_SERVICE: &str = "agentctl-scheduled-turnover.service";
+pub(crate) const DAILY_TURNOVER_TIMER: &str = "agentctl-scheduled-turnover.timer";
+/// When the daily turnover fires unless `--on-calendar` says otherwise:
+/// a named timezone, so the hour is the same one year-round (#1220).
+pub const DAILY_TURNOVER_SCHEDULE: &str = "*-*-* 05:30:00 America/New_York";
+
+/// What `install-units --daily-turnover` was told (#3072). Nothing about
+/// the source is guessed: `source` is the checkout or mirror the operator
+/// names, and keeping it current (a mirror feed, a pull) stays the host's
+/// step, named in the guide rather than invented here.
+#[derive(Clone, Debug)]
+pub struct DailyTurnover {
+    /// The Git checkout or bare mirror turnover resolves and builds from.
+    pub source: PathBuf,
+    /// The revision it turns over to (default `main` in the CLI).
+    pub revision: String,
+    /// The `OnCalendar=` value (default [`DAILY_TURNOVER_SCHEDULE`]).
+    pub on_calendar: String,
+    /// Units the service is ordered after, such as a mirror feed.
+    pub after: Vec<String>,
+    /// The installing user's home, for `HOME` and the rendered `PATH`.
+    pub home: PathBuf,
+    /// Extra `Environment=` pairs the installing shell had set (the XDG
+    /// roots, so the timer finds the services root the operator uses);
+    /// the fixed pairs below win over one of the same name.
+    pub environment: Vec<(String, String)>,
+}
+
+/// The `scheduled` entry the daily turnover is, as raw JSON: the shape
+/// #1220 designed and a successor host had no command to write (#3072).
+/// `PATH` is built, not copied from the installing shell, so a rerun from
+/// another shell writes the same entry: the user's own bin and cargo, the
+/// directories the agentctl and Herdr binaries live in (the notify send
+/// finds Herdr by name), then the system directories.
+fn daily_turnover_entry(options: &InstallOptions, daily: &DailyTurnover) -> Result<Value> {
+    let text = |label: &str, path: &Path| -> Result<String> {
+        if !path.is_absolute() {
+            return Err(fail(format!(
+                "{label} must be an absolute path: {}",
+                path.display()
+            )));
+        }
+        path.to_str()
+            .map(str::to_owned)
+            .ok_or_else(|| fail(format!("{label} path is not UTF-8")))
+    };
+    let agentctl = text("agentctl", &options.agentctl)?;
+    let mut directories: Vec<String> = Vec::new();
+    for directory in [
+        Some(daily.home.join(".local/bin")),
+        Some(daily.home.join(".cargo/bin")),
+        options.agentctl.parent().map(Path::to_owned),
+        options.herdr.parent().map(Path::to_owned),
+        Some(PathBuf::from("/usr/local/bin")),
+        Some(PathBuf::from("/usr/bin")),
+        Some(PathBuf::from("/bin")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(directory) = directory.to_str() {
+            if !directories.iter().any(|held| held == directory) {
+                directories.push(directory.to_owned());
+            }
+        }
+    }
+    let mut environment = serde_json::Map::new();
+    for (name, value) in &daily.environment {
+        environment.insert(name.clone(), json!(value));
+    }
+    environment.insert(
+        "AGENTCTL_AGENT".to_owned(),
+        json!(crate::services::turnover::TIMER_NOTIFY_AGENT),
+    );
+    environment.insert("HOME".to_owned(), json!(text("home", &daily.home)?));
+    environment.insert("PATH".to_owned(), json!(directories.join(":")));
+    let mut entry = json!({
+        "name": DAILY_TURNOVER_NAME,
+        "on_calendar": daily.on_calendar,
+        "command": [
+            agentctl,
+            "--registry", text("registry", &options.registry)?,
+            "services", "turnover",
+            "--from", text("--from", &daily.source)?,
+            "--revision", daily.revision,
+            "--notify", format!("{agentctl} services turnover-notify"),
+        ],
+        // A cold snapshot build plus one health window per unit (#1220).
+        "timeout_start_seconds": 7200,
+        "environment": environment,
+        // 0 current or refreshed, 74 some behind and nothing failed.
+        "success_exit_status": [0, 74],
+    });
+    if !daily.after.is_empty() {
+        entry["after"] = json!(daily.after);
+    }
+    Ok(entry)
+}
+
+/// Write the daily turnover's `scheduled` entry into `restore.json` and
+/// its timer pair under `options.dest` (#3072
+/// daily-turnover-enablement): the supported route a successor host
+/// lacked, where the old host's `ConditionHost` pair stood inert, no
+/// entry stood in the registry, and nothing said so.
+///
+/// The source is proved first (the revision must resolve to a commit
+/// there), the file standing there and the file this would leave are
+/// both judged as a load judges them, and the unit pair is classified
+/// before either write, so a refusal writes neither. Another
+/// `scheduled` entry and every other key, unknown keys included, keep
+/// their values; a differing `turnover` entry is refused unless
+/// `force`, which replaces that entry whole, and an identical one
+/// writes no configuration at all. A dry run writes nothing. An apply
+/// writes `restore.json` atomically, proved unchanged since it was
+/// judged and reloaded after, then the pair, so a crash between them
+/// leaves an entry whose units the watch names rather than units no
+/// entry explains. Only this pair is written, never another entry's,
+/// and nothing is enabled, started, or reloaded: the report's
+/// `next_steps` name the operator's commands, as every install here
+/// does. Keeping the source current is not this command's: name a
+/// mirror a host feed updates, or a checkout something pulls.
+pub fn install_daily_turnover(options: &InstallOptions, daily: &DailyTurnover) -> Result<Value> {
+    if !options.registry.is_dir() {
+        return Err(fail(format!(
+            "the registry is not a directory: {}",
+            options.registry.display()
+        )));
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !options
+            .agentctl
+            .metadata()
+            .is_ok_and(|held| held.is_file() && held.permissions().mode() & 0o111 != 0)
+        {
+            return Err(fail(format!(
+                "the agentctl the timer would run is not an executable file: {}; pass \
+                 --agentctl with the global binary turnover moves, never a snapshot \
+                 it leaves behind",
+                options.agentctl.display()
+            )));
+        }
+    }
+    if daily.revision.is_empty() || daily.revision.starts_with('-') {
+        return Err(fail(format!(
+            "--revision must name a revision, not {:?}",
+            daily.revision
+        )));
+    }
+    let source_commit = crate::services::snapshot::resolve_commit(&daily.source, &daily.revision)
+        .map_err(|error| {
+        fail(format!(
+            "--from {} at --revision {} names no commit ({error}); name a \
+                     checkout or mirror kept current, at a revision it holds",
+            daily.source.display(),
+            daily.revision
+        ))
+    })?;
+    let entry = daily_turnover_entry(options, daily)?;
+    let path = options.registry.join(crate::restore::CONFIG_FILE);
+    let original = match fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(fail(format!("cannot read {}: {error}", path.display()))),
+    };
+    let mut document = match &original {
+        Some(bytes) => {
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
+            crate::restore::RestoreConfig::parse(&text, &path, true)?;
+            serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|document| document.as_object().cloned())
+                .ok_or_else(|| fail(format!("invalid {} (not a JSON object)", path.display())))?
+        }
+        None => json!({"schema": crate::restore::CONFIG_SCHEMA})
+            .as_object()
+            .expect("an object")
+            .clone(),
+    };
+    let scheduled = document
+        .entry("scheduled".to_owned())
+        .or_insert_with(|| json!([]))
+        .as_array_mut()
+        .ok_or_else(|| {
+            fail(format!(
+                "invalid {} (scheduled is not a list)",
+                path.display()
+            ))
+        })?;
+    let changed = match scheduled
+        .iter()
+        .position(|held| held["name"] == DAILY_TURNOVER_NAME)
+    {
+        Some(index) if scheduled[index] == entry => false,
+        Some(_) if !options.force => {
+            return Err(fail(format!(
+                "{} already names a different scheduled {DAILY_TURNOVER_NAME:?} entry; \
+                 inspect it, then rerun with --force to replace that entry whole",
+                path.display()
+            )))
+        }
+        Some(index) => {
+            scheduled[index] = entry.clone();
+            true
+        }
+        None => {
+            scheduled.push(entry.clone());
+            true
+        }
+    };
+    let document = Value::Object(document);
+    let judged = crate::restore::RestoreConfig::parse(&document.to_string(), &path, false)?;
+    let typed = judged
+        .scheduled
+        .iter()
+        .find(|held| held.name == DAILY_TURNOVER_NAME)
+        .expect("the entry just written into the document")
+        .clone();
+    let host = crate::subagents::local_hostname()
+        .ok_or_else(|| fail("cannot determine this host's name for the units' ConditionHost"))?;
+    let files = rendered_scheduled(&typed, &host)?;
+    // Classified before either write, so the old host's pair standing
+    // in the way refuses with the registry untouched too.
+    let mut probe = options.clone();
+    probe.dry_run = true;
+    let classified = write_files(&probe, &files)?;
+    let (written, unchanged) = if options.dry_run {
+        classified
+    } else {
+        if changed {
+            let standing = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(fail(format!("cannot read {}: {error}", path.display()))),
+            };
+            if standing != original {
+                return Err(fail(format!(
+                    "{} changed while the daily turnover was being installed; \
+                     nothing was written; rerun install-units --daily-turnover",
+                    path.display()
+                )));
+            }
+            crate::agent::atomic_json(&path, &document)?;
+            if crate::restore::RestoreConfig::load(&options.registry)?
+                .scheduled
+                .iter()
+                .find(|held| held.name == DAILY_TURNOVER_NAME)
+                != Some(&typed)
+            {
+                return Err(fail(format!(
+                    "{} did not reload with the daily turnover entry",
+                    path.display()
+                )));
+            }
+        }
+        write_files(options, &files).map_err(|error| {
+            fail(format!(
+                "{error}; {} names the daily turnover entry, so rerun \
+                 install-units --daily-turnover with the same arguments",
+                path.display()
+            ))
+        })?
+    };
+    Ok(json!({
+        "dry_run": options.dry_run,
+        "restore_json": path.display().to_string(),
+        "restore_json_changed": changed,
+        "entry": entry,
+        "source_commit": source_commit,
+        "written": written,
+        "unchanged": unchanged,
+        "next_steps": [
+            "review restore.json and the files",
+            "systemctl --user daemon-reload",
+            format!("systemctl --user enable --now {DAILY_TURNOVER_TIMER}"),
+            format!("systemctl --user list-timers {DAILY_TURNOVER_TIMER}"),
         ],
     }))
 }
@@ -613,7 +909,7 @@ pub fn install_headless(
 /// lines, and a hand-written order are unproven, never guessed. An
 /// `@` prefix is unproven too: systemd passes the second word as
 /// argv[0], so it is no option at all.
-fn direct_registry(contents: &str) -> Option<PathBuf> {
+pub(crate) fn direct_registry(contents: &str) -> Option<PathBuf> {
     let parsed = crate::services::unit::UnitText::parse(contents);
     let commands = parsed.effective("Service", "ExecStart");
     let [command] = commands.as_slice() else {
@@ -1048,12 +1344,50 @@ mod tests {
             scheduled("ok", "daily; rm -rf /", &["/bin/true"]),
             scheduled("ok", "daily", &["true"]),
             scheduled("ok", "daily", &[]),
-            scheduled("ok", "daily", &["/bin/echo", "two words"]),
+            scheduled("ok", "daily", &["/bin/echo", "two\twords"]),
+            scheduled("ok", "daily", &["/bin/echo", "two; words"]),
+            scheduled("ok", "daily", &["/bin/echo", "\"two words\""]),
             scheduled("ok", "daily", &["/bin/echo", "$HOME"]),
         ] {
             assert!(rendered_scheduled(&entry, "host-one").is_err(), "{entry:?}");
         }
         assert!(rendered_scheduled(&scheduled("ok", "daily", &["/bin/true"]), "bad host").is_err());
+        // #3072: plain spaces group under double quotes, one argument
+        // still, which the unit parser reads back as written.
+        let files = rendered_scheduled(
+            &scheduled(
+                "ok",
+                "daily",
+                &[
+                    "/bin/echo",
+                    "--notify",
+                    "/home/me/bin/agentctl services x",
+                    "50% done",
+                ],
+            ),
+            "host-one",
+        )
+        .unwrap();
+        assert!(
+            files[0].1.contains(
+                "ExecStart=/bin/echo --notify \"/home/me/bin/agentctl services x\" \"50%% done\"\n"
+            ),
+            "{}",
+            files[0].1
+        );
+        let parsed = crate::services::unit::UnitText::parse(&files[0].1);
+        let command =
+            crate::services::unit::ExecCommand::parse(parsed.effective("Service", "ExecStart")[0])
+                .unwrap();
+        assert_eq!(
+            command.argv,
+            [
+                "/bin/echo",
+                "--notify",
+                "/home/me/bin/agentctl services x",
+                "50%% done"
+            ]
+        );
     }
 
     #[test]
@@ -1099,6 +1433,244 @@ mod tests {
         );
         let again = install_scheduled(&chosen).unwrap();
         assert_eq!(again["unchanged"].as_array().unwrap().len(), 4);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    /// One daily-turnover world (#3072): a registry, a global agentctl
+    /// file, and a real Git source holding `main`.
+    fn daily_world(name: &str) -> (PathBuf, InstallOptions, DailyTurnover, String) {
+        let dest = scratch(name);
+        let registry = dest.join("registry");
+        let home = dest.join("home");
+        let source = dest.join("mirror.git");
+        fs::create_dir_all(&registry).unwrap();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        fs::create_dir_all(&source).unwrap();
+        fs::write(home.join(".local/bin/agentctl"), "binary").unwrap();
+        fs::set_permissions(
+            home.join(".local/bin/agentctl"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&source)
+                .args(args)
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", "user.email")
+                .env("GIT_CONFIG_VALUE_0", "turnover@test")
+                .env("GIT_CONFIG_KEY_1", "user.name")
+                .env("GIT_CONFIG_VALUE_1", "turnover")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+        git(&["init", "--quiet", "--initial-branch=main"]);
+        git(&["commit", "-q", "--allow-empty", "-m", "one"]);
+        let commit = git(&["rev-parse", "HEAD"]);
+        let mut chosen = options(&dest.join("units"));
+        chosen.registry = registry;
+        chosen.agentctl = home.join(".local/bin/agentctl");
+        chosen.herdr = dest.join("herdr-bin/herdr");
+        chosen.bridge_unit = None;
+        let daily = DailyTurnover {
+            source,
+            revision: "main".to_owned(),
+            on_calendar: DAILY_TURNOVER_SCHEDULE.to_owned(),
+            after: vec!["agent-utils-mirror-feed.service".to_owned()],
+            home,
+            environment: vec![(
+                "XDG_STATE_HOME".to_owned(),
+                dest.join("state").display().to_string(),
+            )],
+        };
+        (dest, chosen, daily, commit)
+    }
+
+    #[test]
+    fn daily_turnover_writes_its_entry_and_pair_and_nothing_else() {
+        // #3072: the supported route, judged whole before either write.
+        let (dest, chosen, daily, commit) = daily_world("daily-turnover");
+        let restore = chosen.registry.join("restore.json");
+        let seeded = r#"{"schema": "agentctl-restore/v1", "coordinator": "coord",
+            "future_key": {"kept": true},
+            "scheduled": [{"name": "nightly-backup", "on_calendar": "daily",
+                           "command": ["/home/owner/bin/backup"], "future": 1}]}"#;
+        fs::write(&restore, seeded).unwrap();
+        let mut preview = chosen.clone();
+        preview.dry_run = true;
+        let report = install_daily_turnover(&preview, &daily).unwrap();
+        assert_eq!(report["dry_run"], true, "{report}");
+        assert_eq!(report["restore_json_changed"], true, "{report}");
+        assert_eq!(report["source_commit"], commit, "{report}");
+        assert_eq!(fs::read_to_string(&restore).unwrap(), seeded);
+        assert!(!chosen.dest.exists(), "a dry run wrote units");
+
+        let report = install_daily_turnover(&chosen, &daily).unwrap();
+        let document: Value = serde_json::from_str(&fs::read_to_string(&restore).unwrap()).unwrap();
+        assert_eq!(document["coordinator"], "coord");
+        assert_eq!(document["future_key"], json!({"kept": true}));
+        assert_eq!(document["scheduled"][0]["future"], 1);
+        let entry = &document["scheduled"][1];
+        assert_eq!(&report["entry"], entry, "{report}");
+        assert_eq!(entry["name"], "turnover");
+        assert_eq!(entry["on_calendar"], "*-*-* 05:30:00 America/New_York");
+        assert_eq!(entry["timeout_start_seconds"], 7200);
+        assert_eq!(entry["success_exit_status"], json!([0, 74]));
+        assert_eq!(entry["after"], json!(["agent-utils-mirror-feed.service"]));
+        assert_eq!(entry["environment"]["AGENTCTL_AGENT"], "turnover-timer");
+        assert_eq!(
+            entry["environment"]["HOME"],
+            daily.home.display().to_string()
+        );
+        assert_eq!(
+            entry["environment"]["XDG_STATE_HOME"],
+            dest.join("state").display().to_string()
+        );
+        let path = entry["environment"]["PATH"].as_str().unwrap();
+        assert!(
+            path.starts_with(&format!(
+                "{}:{}:{}:/usr/local/bin:/usr/bin:/bin",
+                daily.home.join(".local/bin").display(),
+                daily.home.join(".cargo/bin").display(),
+                dest.join("herdr-bin").display()
+            )),
+            "{path}"
+        );
+        assert_eq!(
+            entry["command"],
+            json!([
+                chosen.agentctl.display().to_string(),
+                "--registry",
+                chosen.registry.display().to_string(),
+                "services",
+                "turnover",
+                "--from",
+                daily.source.display().to_string(),
+                "--revision",
+                "main",
+                "--notify",
+                format!("{} services turnover-notify", chosen.agentctl.display()),
+            ])
+        );
+        let host = crate::subagents::local_hostname().unwrap();
+        let service = fs::read_to_string(chosen.dest.join(DAILY_TURNOVER_SERVICE)).unwrap();
+        let timer = fs::read_to_string(chosen.dest.join(DAILY_TURNOVER_TIMER)).unwrap();
+        assert!(
+            service.contains(&format!("ConditionHost={host}\n")),
+            "{service}"
+        );
+        assert!(
+            service.contains("After=agent-utils-mirror-feed.service\n"),
+            "{service}"
+        );
+        assert!(
+            service.contains(&format!(
+                "--notify \"{} services turnover-notify\"\n",
+                chosen.agentctl.display()
+            )),
+            "{service}"
+        );
+        assert!(
+            timer.contains("OnCalendar=*-*-* 05:30:00 America/New_York\n"),
+            "{timer}"
+        );
+        assert!(timer.contains("Persistent=true\n"), "{timer}");
+        assert!(
+            !chosen
+                .dest
+                .join("agentctl-scheduled-nightly-backup.timer")
+                .exists(),
+            "another entry's pair was written"
+        );
+        assert!(
+            report["next_steps"][2]
+                .as_str()
+                .unwrap()
+                .contains("enable --now agentctl-scheduled-turnover.timer"),
+            "{report}"
+        );
+        // An identical rerun changes no configuration, byte for byte.
+        let standing = fs::read(&restore).unwrap();
+        let again = install_daily_turnover(&chosen, &daily).unwrap();
+        assert_eq!(again["restore_json_changed"], false, "{again}");
+        assert_eq!(again["unchanged"].as_array().unwrap().len(), 2, "{again}");
+        assert_eq!(fs::read(&restore).unwrap(), standing);
+        // A differing entry refuses whole unless --force replaces it.
+        let mut moved = daily.clone();
+        moved.revision = "HEAD".to_owned();
+        let error = install_daily_turnover(&chosen, &moved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("different scheduled"), "{error}");
+        assert_eq!(fs::read(&restore).unwrap(), standing);
+        let mut forced = chosen.clone();
+        forced.force = true;
+        install_daily_turnover(&forced, &moved).unwrap();
+        let document: Value = serde_json::from_str(&fs::read_to_string(&restore).unwrap()).unwrap();
+        assert_eq!(document["scheduled"].as_array().unwrap().len(), 2);
+        assert!(document["scheduled"][1]["command"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("HEAD")));
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn daily_turnover_refuses_an_unproved_source_and_the_old_hosts_pair() {
+        // #3072: nothing is written for a source that names no commit,
+        // and the copied pair bound to another host refuses the registry
+        // untouched until --force, which renders this host's.
+        let (dest, chosen, daily, _) = daily_world("daily-turnover-refusals");
+        let restore = chosen.registry.join("restore.json");
+        let mut unproved = daily.clone();
+        unproved.revision = "no-such-branch".to_owned();
+        let error = install_daily_turnover(&chosen, &unproved)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("names no commit"), "{error}");
+        unproved.revision = "--upload-pack=x".to_owned();
+        assert!(install_daily_turnover(&chosen, &unproved).is_err());
+        unproved = daily.clone();
+        unproved.source = dest.join("absent.git");
+        assert!(install_daily_turnover(&chosen, &unproved).is_err());
+        assert!(!restore.exists() && !chosen.dest.exists());
+
+        let entry: crate::restore::ScheduledUnit =
+            serde_json::from_value(daily_turnover_entry(&chosen, &daily).unwrap()).unwrap();
+        fs::create_dir_all(&chosen.dest).unwrap();
+        for (name, contents) in rendered_scheduled(&entry, "host-old.example").unwrap() {
+            fs::write(chosen.dest.join(name), contents).unwrap();
+        }
+        let error = install_daily_turnover(&chosen, &daily)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--force"), "{error}");
+        assert!(!restore.exists(), "the refusal wrote the registry");
+        let mut forced = chosen.clone();
+        forced.force = true;
+        install_daily_turnover(&forced, &daily).unwrap();
+        let host = crate::subagents::local_hostname().unwrap();
+        for unit in [DAILY_TURNOVER_SERVICE, DAILY_TURNOVER_TIMER] {
+            let text = fs::read_to_string(chosen.dest.join(unit)).unwrap();
+            assert!(text.contains(&format!("ConditionHost={host}\n")), "{text}");
+        }
+        // A corrupt registry and a missing global binary refuse too.
+        fs::write(&restore, "{not json").unwrap();
+        assert!(install_daily_turnover(&forced, &daily).is_err());
+        assert_eq!(fs::read_to_string(&restore).unwrap(), "{not json");
+        let mut missing = forced.clone();
+        missing.agentctl = dest.join("absent-agentctl");
+        let error = install_daily_turnover(&missing, &daily)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("global binary"), "{error}");
         let _ = fs::remove_dir_all(&dest);
     }
 
