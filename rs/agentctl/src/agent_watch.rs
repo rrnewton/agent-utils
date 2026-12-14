@@ -5193,7 +5193,13 @@ fn coordinator_health_status(row: &Value, live: bool) -> String {
         } else {
             "gone".to_owned()
         }
-    } else if row["agent_status"] == "unknown" && !row["probe_error"].is_null() {
+    } else if matches!(
+        row["agent_status"].as_str(),
+        Some("unknown" | "dead" | "unreachable")
+    ) && !row["probe_error"].is_null()
+    {
+        // `dead`/`unreachable` is the headless shape of the same proof
+        // the lane path already maps to gone.
         "gone".to_owned()
     } else if !live {
         "gone".to_owned()
@@ -14189,6 +14195,16 @@ mod tests {
             ),
             "gone"
         );
+        for status in ["dead", "unreachable"] {
+            assert_eq!(
+                coordinator_health_status(
+                    &json!({"agent_status": status, "probe_error": "wrapper gone"}),
+                    true
+                ),
+                "gone",
+                "dead headless coordinator: {status}"
+            );
+        }
     }
 
     /// A probe whose coordinator observation carries a transcript death the
