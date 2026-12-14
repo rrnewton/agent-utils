@@ -1540,6 +1540,22 @@ def drafts_walk(walk: Walk) -> None:
     page.evaluate("() => document.getElementById('reply-text').scrollIntoView({block: 'center'})")
     walk.wait_for("() => document.getElementById('draft-chip-label').textContent === 'Drafts (2)'",
                   f"drafts: the reply scrolled back on screen is still offered: {state()}")
+    # #3214: trash one entry right from the menu; it stays open, others intact.
+    walk.press("#draft-chip")
+    walk.wait_for("() => !document.getElementById('drafts-list').hidden", "drafts: list did not open for trash")
+    trash = "#drafts-list-rows .drafts-list-row:has(.drafts-list-words:has-text(\"quick draft\")) .drafts-list-trash"
+    walk.check(page.locator(trash).count() == 1, "drafts: no trashcan on the quick row")
+    box = page.locator(trash).bounding_box()
+    walk.check(bool(box) and box["width"] >= 44 and box["height"] >= 44, f"drafts: trash target {box}")
+    walk.press(trash)
+    walk.wait_for("() => !document.getElementById('drafts-list').hidden && document.querySelectorAll('#drafts-list-rows .drafts-list-row').length === 1",
+                  "drafts: trash closed the menu or left both rows")
+    walk.check("quick draft" not in page.evaluate("() => document.getElementById('drafts-list-rows').textContent"),
+               "drafts: trashed words still listed")
+    page.reload(wait_until="load")
+    open_channel()
+    walk.check("quick draft" not in str(page.evaluate("() => JSON.stringify(localStorage)")),
+               "drafts: trashed draft back after reload")
     walk.notes.append("a draft in the box (not counted while the box is drawn), a quick reply and a reply raised the "
                       "Draft chip, which still counted the two off screen after a reload; with two offered it opened "
                       "the Drafts list (#2884), each draft opened from its row focused with its words (the quick "

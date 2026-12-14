@@ -7306,6 +7306,14 @@ const draftsList = createDraftsList({
   byId: (id) => el(id),
   offered: () => replySession.draftsOffScreen(),
   openDraft: (draft, opts) => replySession.openDraft(draft, opts),
+  deleteDraft: (draft) => {
+    const store = draft.kind === "composer" ? channelDrafts : draft.kind === "reply" ? replyDrafts : quickDrafts;
+    store.delete(draft.key);
+    store.save();
+    replySession.noteDraft(draft.kind, draft.key, String(draft.channel || ""), false);
+    replySession.renderDraftMarkers();
+    replySession.renderDraftChip();
+  },
   channelLabel: (channel) => channelLabel(channel),
   words: (draft) => String((draft.kind === "composer" ? channelDrafts.get(draft.key)
     : draft.kind === "reply" ? replyDrafts.get(draft.key) : quickDrafts.get(draft.key)) || ""),

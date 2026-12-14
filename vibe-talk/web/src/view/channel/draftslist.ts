@@ -50,6 +50,8 @@ export interface DraftsListDependencies extends DraftsListDescribing {
   offered(): DraftsListDraft[];
   /** Go to `draft` and open it in place (the reply session's `openDraft`), as asked from the list. */
   openDraft(draft: DraftsListDraft, opts: { drafts: true }): Promise<void>;
+  /** `#3214`: delete that draft from its store and the ledger. */
+  deleteDraft(draft: DraftsListDraft): void;
   /** Whether the page is a phone's width: the list goes full width at the top. */
   narrow(): boolean;
   /** The part of the page the keyboard leaves, in viewport coordinates. */
@@ -175,9 +177,23 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
       button.append(meta, words);
       button.addEventListener("click", () => pick(row.draft));
       button.addEventListener("keydown", onKey as EventListener);
-      item.append(button);
+      const trash = document.createElement("button");
+      trash.className = "drafts-list-trash";
+      trash.setAttribute("type", "button");
+      trash.setAttribute("aria-label", `Delete draft: ${row.label}`);
+      trash.setAttribute("title", "Delete draft");
+      trash.textContent = "🗑";
+      trash.addEventListener("click", (event) => { event.stopPropagation(); trashDraft(row.draft, index); });
+      trash.addEventListener("keydown", onKey as EventListener);
+      item.append(button, trash);
       return item;
     });
+    if (items.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "drafts-list-empty";
+      empty.textContent = "No drafts";
+      items.push(empty);
+    }
     el("drafts-list-rows").replaceChildren(...items);
   }
 
@@ -258,6 +274,15 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
     deps.guard(() => deps.openDraft(draft, { drafts: true }));
   }
 
+  /** `#3214`: delete in place; the menu stays, focus on the next row or its close. */
+  function trashDraft(draft: DraftsListDraft, index: number): void {
+    deps.deleteDraft(draft);
+    draw();
+    place();
+    const buttons = rowButtons();
+    (buttons[Math.min(index, buttons.length - 1)] ?? el("drafts-list-close")).focus({ preventScroll: true });
+  }
+
   function move(step: number | "first" | "last"): void {
     const buttons = rowButtons();
     if (buttons.length === 0) return;
@@ -279,6 +304,10 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       move(event.key === "ArrowDown" ? 1 : -1);
+    } else if (event.key === "Delete") {
+      const at = rowButtons().indexOf(document.activeElement as HTMLElement);
+      const row = at >= 0 ? drawn[at] : undefined;
+      if (row) { event.preventDefault(); trashDraft(row.draft, at); }
     } else if (event.key === "Home" || event.key === "End") {
       event.preventDefault();
       move(event.key === "Home" ? "first" : "last");

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.5 — 2026-12-14
+
+Each row of the prior-drafts menu has a trashcan (and Delete on a focused row) that deletes that draft in place (#3214).
+
 ## 0.5.4 — 2026-12-14
 
 The Quoted reply chip acts on a finger's way down, so Android Chrome collapsing the selection and sending no click cannot eat the tap (#3213).

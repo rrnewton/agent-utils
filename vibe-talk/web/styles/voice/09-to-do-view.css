@@ -1426,6 +1426,16 @@ li[data-labels-below] > .meta > .label-chips {
   width: min(25rem, calc(100vw - 1rem));
 }
 
+/* `#3214`: a trashcan per row, a finger-sized target. */
+.drafts-list-row { display: flex; align-items: stretch; }
+.drafts-list-row .drafts-list-open { flex: 1 1 auto; min-width: 0; }
+.drafts-list-trash {
+  flex: 0 0 auto; min-width: 48px; min-height: 48px; border: none;
+  background: transparent; color: var(--muted); font-size: 1.05rem; cursor: pointer;
+}
+.drafts-list-trash:hover, .drafts-list-trash:focus-visible { color: var(--danger, inherit); background: var(--data-rule); }
+.drafts-list-empty { padding: 0.8rem 0.6rem; color: var(--muted); }
+
 .drafts-list-row + .drafts-list-row {
   border-top: 1px solid var(--edge);
 }
