@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.5] - 2026-12-13
+
+### Fixed
+
+- A work sample sees its own scope and counts only its own tools
+  (#3048 work-state-state-failures). Background work re-parented out
+  of a harness tree is looked for in every non-root cgroup a process
+  still in the tree names, exact or a descendant — a sandbox scope or
+  a gate sub-cgroup included — plus the harness session, with
+  cgroups cached once a pass; the root cgroup is never membership, a
+  root or unreadable cgroup in the tree makes the count unverified
+  after any live evidence and suggests no restart, and a notice
+  counts scoped processes and lists at most eight PIDs. A dagrun's
+  non-zombie direct children are its gate steps in either edition,
+  its journal only an unambiguous canonical naming hint for one of
+  them, so a lost tail, a same-name end, a dead, foreign, harness or
+  malformed PID and a journal another process holds neither lose a
+  live step nor borrow another lane's counters, and one child keeps
+  one key named or not. CPU includes waited children and tree sums
+  saturate, a tool shell is read by its own arguments and options, a
+  torn process cycle ends, a journal and a step history must be
+  regular files with the history streamed, only measurement rows
+  make a p95, a byte order mark counts, and a stopped process and a
+  unix socket are named as what they are. No flag, configuration key
+  or harness support moves; the watcher is Rust-only.
+
 ## [0.4.4] - 2026-12-13
 
 ### Fixed

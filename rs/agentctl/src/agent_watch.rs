@@ -71,6 +71,10 @@ const PROMPT_WINDOW_LINES: usize = 12;
 const MARKER_WINDOW_LINES: usize = 30;
 /// Characters kept of a proving line quoted in a notice.
 const QUOTED_LINE_CHARS: usize = 160;
+/// Scoped processes one background notice lists by PID, with the
+/// whole count named (#3048): a shared cgroup can hold every lane on
+/// the host, and a notice is one line an operator can check.
+const SCOPED_PIDS_LISTED: usize = 8;
 /// Seconds a reported finish of an agent no longer listed is remembered.
 const FINISHED_MEMORY_SECONDS: f64 = 3600.0;
 /// Seconds the coordinator is given to accept a notice before it simply stays queued.
@@ -2446,36 +2450,54 @@ fn classify(
             let since = memory.screen_changed_at.max(memory.work_changed_at);
             if sample.tools().next().is_none() {
                 // Before calling the counted shell phantom, look past
-                // the harness's process tree (#2225): a background
-                // child re-parented out of it (double fork, setsid)
-                // still sits in the harness's cgroup or session, and
-                // is live work. Live scoped processes are named, so
-                // an operator can check before acting.
+                // the harness's process tree (#2225, #3048): a
+                // background child re-parented out of it (double fork,
+                // setsid) still sits in a non-root cgroup a process in
+                // the tree names, exact or a descendant, or in the
+                // harness's session. Live scoped processes are counted
+                // and the first few named, so an operator can check
+                // before acting, however many lanes a shared cgroup
+                // holds. This is checked first: live evidence stands
+                // even when another part of the scope is unverified.
                 if !sample.scoped_live.is_empty() {
                     let pids = sample
                         .scoped_live
                         .iter()
+                        .take(SCOPED_PIDS_LISTED)
                         .map(u32::to_string)
                         .collect::<Vec<_>>()
                         .join(", ");
+                    let more = sample.scoped_live.len().saturating_sub(SCOPED_PIDS_LISTED);
+                    let more = if more > 0 {
+                        format!(", and {more} more")
+                    } else {
+                        String::new()
+                    };
                     return Some(Finding::timed(
                         EpisodeKind::BackgroundWait,
                         format!(
-                            "status {} waiting on background work the screen counts ({what}); no shell runs under its harness, but live process(es) in its scope outside its tree (PID {pids}) still run, so the counted work is not phantom",
-                            observation.status
+                            "status {} waiting on background work the screen counts ({what}); no shell runs under its harness, but {} live process(es) in a scope its tree names outside its tree (PID {pids}{more}) still run, so the counted work is not called phantom",
+                            observation.status,
+                            sample.scoped_live.len()
                         ),
                         since,
                         Some(options.stall.as_secs_f64()),
                     ));
                 }
-                // Without the cgroup the scope cannot be proven
-                // empty: the count is unverified, and no restart is
-                // ever suggested from an unverified check (#2225).
-                if sample.cgroup_unreadable {
+                // A root or unreadable cgroup in the tree cannot prove
+                // the scope empty (#2225, #3048): the count is
+                // unverified, and no restart is ever suggested from an
+                // unverified check.
+                if sample.scope_unverified || sample.cgroup_unreadable {
+                    let why = if sample.cgroup_unreadable {
+                        "its harness cgroup could not be read"
+                    } else {
+                        "its harness or a process still in its tree is in the root cgroup or has no readable cgroup"
+                    };
                     return Some(Finding::timed(
                         EpisodeKind::BackgroundWait,
                         format!(
-                            "status {} waiting on background work the screen counts ({what}), but its harness cgroup could not be read, so the count is unverified and no shell can be called phantom; no restart is suggested from an unverified check",
+                            "status {} waiting on background work the screen counts ({what}), but {why}, so the count is unverified and no shell can be called phantom; no restart is suggested from an unverified check",
                             observation.status
                         ),
                         since,
@@ -14826,7 +14848,7 @@ mod tests {
         );
         let detail = flagged["episodes"][0]["detail"].to_string();
         assert!(detail.contains("PID 300"), "{detail}");
-        assert!(detail.contains("not phantom"), "{detail}");
+        assert!(detail.contains("not called phantom"), "{detail}");
         assert!(
             !only_notice(&notifier).contains("agentctl restart"),
             "{}",
@@ -14867,6 +14889,74 @@ mod tests {
             "{}",
             only_notice(&notifier)
         );
+    }
+
+    #[test]
+    fn a_scope_notice_counts_and_caps_its_pids_and_root_is_unverified() {
+        // #3048: work re-parented out of a sandbox scope only a
+        // child still in the tree names is live evidence, however
+        // many processes share it; the root cgroup proves none.
+        let footer = "● Started the gate in the background.\n\n❯\u{a0}\n\n  ⏵⏵ auto mode on · 1 shell · ↓ to manage\n";
+        let flagged = |proc: &FakeProc, at: f64| {
+            let options = options();
+            let idle = |work: Option<WorkSample>| Observation {
+                work,
+                ..observation("lane-a", "idle", Some(footer))
+            };
+            let mut probe = ScriptedProbe(vec![
+                vec![idle(sample(proc, 100, None))],
+                vec![idle(sample(proc, 100, None))],
+            ]);
+            let mut notifier = RecordingNotifier::default();
+            let mut state = WatchState::default();
+            pass(&mut probe, &mut notifier, &mut state, 0.0, &options);
+            let report = pass(&mut probe, &mut notifier, &mut state, at, &options);
+            assert_eq!(report["episodes"][0]["kind"], "background-wait", "{report}");
+            (
+                report["episodes"][0]["detail"].to_string(),
+                only_notice(&notifier).to_owned(),
+            )
+        };
+        let mut proc = FakeProc::default();
+        proc.spawn(100, 1, 'S', "claude")
+            .in_cgroup(100, "/lane.scope")
+            .spawn(150, 100, 'S', "harness-real")
+            .in_cgroup(150, "/sandbox.scope");
+        for pid in 300..312 {
+            proc.spawn(pid, 1, 'S', "shared work")
+                .in_cgroup(pid, "/sandbox.scope");
+        }
+        let (detail, notice) = flagged(&proc, 3_600.0);
+        assert!(detail.contains("12 live process(es)"), "{detail}");
+        assert!(
+            detail.contains("PID 300, 301, 302, 303, 304, 305, 306, 307, and 4 more"),
+            "{detail}"
+        );
+        assert!(!detail.contains("308"), "{detail}");
+        assert!(!notice.contains("agentctl restart"), "{notice}");
+
+        // Every lane shares the root cgroup, so it is no membership
+        // and no empty scope either.
+        let mut proc = FakeProc::default();
+        proc.spawn(100, 1, 'S', "claude")
+            .in_cgroup(100, "/")
+            .spawn(900, 1, 'S', "unrelated")
+            .in_cgroup(900, "/");
+        let (detail, notice) = flagged(&proc, 900.0);
+        assert!(detail.contains("root cgroup"), "{detail}");
+        assert!(detail.contains("unverified"), "{detail}");
+        assert!(!detail.contains("900"), "{detail}");
+        assert!(!notice.contains("agentctl restart"), "{notice}");
+
+        // Live scoped evidence is checked before the unverified rest.
+        proc.spawn(150, 100, 'S', "harness-real")
+            .in_cgroup(150, "/sandbox.scope")
+            .spawn(300, 1, 'S', "reparented")
+            .in_cgroup(300, "/sandbox.scope/gate.scope");
+        let (detail, notice) = flagged(&proc, 3_600.0);
+        assert!(detail.contains("PID 300"), "{detail}");
+        assert!(detail.contains("not called phantom"), "{detail}");
+        assert!(!notice.contains("agentctl restart"), "{notice}");
     }
 
     // Rows drawn by Claude Code at the bottom of an idle pane while two background shells
@@ -18172,8 +18262,9 @@ mod tests {
         let mut proc = FakeProc::default();
         proc.spawn(100, 1, 'S', "codex")
             .spawn(200, 100, 'S', "bash -lc dagrun run")
-            .open(200, 9, "/tmp/gate/journal.jsonl", None)
-            .spawn(300, 200, 'R', "cargo test -p agentctl");
+            .spawn(201, 200, 'S', "dagrun run --dag validation.dag.yaml")
+            .open(201, 9, "/tmp/gate/journal.jsonl", None)
+            .spawn(300, 201, 'R', "cargo test -p agentctl");
         proc.files.insert(
             "/tmp/gate/journal.jsonl".to_owned(),
             r#"{"ts":"1000.0","event":"step_start","step":"rust-agentctl","pid":"300","cmd":"cargo test"}"#.to_owned(),

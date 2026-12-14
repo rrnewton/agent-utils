@@ -3053,14 +3053,26 @@ not necessarily stuck. The watcher masks the harness's running-turn timer
 before it compares screens, so a clock that ticks every second is not new
 output (the token counter is kept: tokens moving is the model streaming). It
 also looks under the agent's pinned harness process in `/proc`: the tool
-commands the harness runs (the shells it starts them in), and the gate steps of
-any step runner among them that keeps an evidence journal (`journal.jsonl`, one
-`step_start` and `step_end` record per step) open. Between two passes a tool that used CPU or moved bytes is progressing,
-whatever the screen shows. One that did neither is blocked, and the kernel's
-wait channel and the tool's open files say on what: a file lock (the holder
-from `/proc/locks` is named by PID and comm, plus its derived subcommand
-and target agent for an agentctl process, never by its command line),
-terminal input, a network socket, a pipe, or a child that is itself idle.
+commands the harness runs (the shells it starts them in, told by their own
+arguments and the options before a script or command string, so a script
+given `-c` later is no tool and a shell path holding a space still is one),
+and the gate steps of any step runner among them. Live processes are the
+authority (#3048 work-state-state-failures): a runner's non-zombie direct
+children are its steps whether or not a journal is open, and the evidence
+journal it keeps open (`journal.jsonl`) is only a naming hint, naming and
+dating a child when one canonical start for that PID is unambiguous. A
+journal tail holding only test boundaries, a name that ended after starting
+twice, a dead, foreign or malformed PID, and another process holding a
+journal can neither lose a live step nor lend this lane another lane's
+counters or command line; one child is one step, with one key, named or not.
+CPU time includes children a process has waited for, so work that starts and
+finishes between passes still counts. Between two passes a tool that used CPU
+or moved bytes is progressing, whatever the screen shows. One that did neither
+is blocked, and the kernel's wait channel and the tool's open files say on
+what: a file lock (the holder from `/proc/locks` is named by PID and comm,
+plus its derived subcommand and target agent for an agentctl process, never
+by its command line), terminal input, a network, unix or unnamed-family
+socket, a pipe, a stopped process, or a child that is itself idle.
 A gate step is judged on its own, so one step stuck behind a lock is
 reported while its siblings run:
 
@@ -3071,14 +3083,31 @@ reported while its siblings run:
 With no tool running, a screen and token counter that have not moved for
 `--stall-minutes` is a silent stream. A step running past the p95 of its
 recorded runs (`--step-history`, a per-step profile CSV with `step` and
-`elapsed_s` columns, at least 5 runs) is `over-expected`. Where no `/proc`
-sample can be taken (no pinned harness process recorded, or that process gone),
+`elapsed_s` columns, at least 5 runs) is `over-expected`. Only measurements
+count in that history: a row whose verdict is explicitly failed, nonzero,
+timed out or OOM-killed is no duration, while a store with no verdict columns
+still counts; a byte order mark is accepted, and a journal or history must be
+a regular file, streamed where it is a history, so a pipe hangs no pass.
+Where no `/proc` sample can be taken (no pinned harness process recorded, or that process gone),
 the screen rule alone applies and the condition is `stalled`. A harness owned by
 another user is still sampled, but without its I/O counters or open files, so
 only CPU time counts as progress and wait causes that need open files (a lock's
 path and holder, a socket) are not named. Each notice is
 one line that says what is wrong; only command lines, wait channels, open-file
 targets and counters are read, never a process's environment.
+
+Background work that left the tree is looked for before a counted shell is
+called phantom. A child re-parented by a double fork or `setsid` keeps a
+cgroup a process still in the tree names — the harness's own, a sandbox scope
+its real child runs in, or a gate sub-cgroup under either — or usually the
+harness's session, and every non-root cgroup the tree names, exact or a
+descendant, is checked. The root cgroup is never membership, because every
+lane shares it: a harness or tree process in it, or with no readable cgroup,
+makes the count unverified and suggests no restart, once any live scoped
+evidence has had its say. A notice counts the live scoped processes and lists
+at most eight PIDs, with how many more; a shared service cgroup still cannot
+prove which lane owns one, so the work is not called phantom rather than
+proved this lane's.
 
 Activity is not progress either. A lane can write a status line every hour and
 still not move its goal for a day. A dispatcher that knows what progress looks

@@ -5,11 +5,15 @@
 //! process holds, or a turn that has stalled with nothing running at all. This module looks
 //! under the agent's pinned harness process in `/proc`: it finds the tool commands the harness
 //! started (the shells it runs commands in) and the gate steps a step runner among them is
-//! running (from the evidence journal it keeps open, or else its child processes), and measures
-//! each one's CPU time and I/O. Between two watcher passes a tool that used no CPU and moved no
-//! bytes is not progressing, and the kernel says why: the wait channel and open files of its
-//! processes name a file lock and its holder (`/proc/locks`), terminal input, a network socket, a
-//! pipe, or a child that is itself idle.
+//! running (its live child processes, named from the evidence journal it keeps open when that
+//! journal names one of them unambiguously), and measures each one's CPU time and I/O. Between
+//! two watcher passes a tool that used no CPU and moved no bytes is not progressing, and the
+//! kernel says why: the wait channel and open files of its processes name a file lock and its
+//! holder (`/proc/locks`), terminal input, a socket, a pipe, a stopped process, or a child that
+//! is itself idle. Live processes are the authority throughout (#3048
+//! work-state-state-failures): a journal PID is only a naming hint for a runner's own child, and
+//! background work that left the tree is looked for in every non-root cgroup the tree itself
+//! names, never in the root cgroup alone.
 //!
 //! Everything is read through [`ProcView`], so tests describe fake process trees instead of
 //! starting real ones. Only command lines, wait channels, file-descriptor targets and counters
@@ -17,8 +21,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::MetadataExt;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -39,7 +43,10 @@ pub struct ProcInfo {
     pub ppid: u32,
     /// Scheduler state letter (`R`, `S`, `D`, `Z`, ...).
     pub state: char,
-    /// User plus system CPU time, in clock ticks.
+    /// User plus system CPU time, in clock ticks, waited children
+    /// included: a child that starts and finishes between passes is
+    /// in no tree sum of its own, and a live child is outside its
+    /// parent's waited-child ticks, so nothing counts twice (#3048).
     pub cpu_ticks: u64,
     /// Start time after boot, in clock ticks: with the PID, a process generation.
     pub start_ticks: u64,
@@ -95,9 +102,12 @@ pub trait ProcView {
         None
     }
     /// The process's argument vector with its true boundaries, when
-    /// readable. Read only to derive an agentctl holder's subcommand
-    /// and target agent (#2290); never split out of [`Self::cmdline`],
-    /// whose spaces invent boundaries an argument may itself contain.
+    /// readable. Read to derive an agentctl holder's subcommand and
+    /// target agent (#2290), and to tell a tool shell and a step
+    /// runner by their own arguments (#3048); never split out of
+    /// [`Self::cmdline`], whose spaces invent boundaries an argument
+    /// may itself contain. The joined line is the fallback only when
+    /// no argument vector can be read.
     fn argv(&self, _pid: u32) -> Option<Vec<String>> {
         None
     }
@@ -108,11 +118,14 @@ pub struct LinuxProc;
 
 /// [`LinuxProc`] for one pass over many agents (#571 watch-agents-scale): the process table
 /// and `/proc/locks` are read once, when first asked for, and every agent's sample shares them;
-/// per-process facts are still read when asked for.
+/// per-process facts are still read when asked for. A cgroup is cached per process too (#3048):
+/// the background-scope check asks about nearly every host process, and without the cache it
+/// re-read `/proc/PID/cgroup` for every one of them, for every agent, every pass.
 #[derive(Default)]
 pub struct PassProc {
     processes: std::sync::OnceLock<Vec<ProcInfo>>,
     locks: std::sync::OnceLock<String>,
+    cgroups: std::sync::Mutex<BTreeMap<u32, Option<String>>>,
 }
 
 impl ProcView for PassProc {
@@ -144,7 +157,24 @@ impl ProcView for PassProc {
         LinuxProc.environ(pid)
     }
     fn cgroup(&self, pid: u32) -> Option<String> {
-        LinuxProc.cgroup(pid)
+        if let Some(cached) = self
+            .cgroups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&pid)
+        {
+            return cached.clone();
+        }
+        // Read outside the lock, so one slow `/proc` read holds up no
+        // other agent's sample; of two agents racing one process, the
+        // first answer cached is the pass's answer.
+        let read = LinuxProc.cgroup(pid);
+        self.cgroups
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .entry(pid)
+            .or_insert(read)
+            .clone()
     }
     fn comm(&self, pid: u32) -> Option<String> {
         LinuxProc.comm(pid)
@@ -158,14 +188,46 @@ fn parse_stat(pid: u32, text: &str) -> Option<ProcInfo> {
     let close = text.rfind(')')?;
     let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
     let number = |index: usize| fields.get(index)?.parse::<u64>().ok();
+    // Waited-child ticks are signed in `/proc/PID/stat` and can read
+    // negative on a kernel that adjusted them; a negative one is no
+    // ticks, never a process that vanishes from the table (#3048).
+    let waited = |index: usize| {
+        fields
+            .get(index)?
+            .parse::<i64>()
+            .ok()
+            .map(|ticks| u64::try_from(ticks.max(0)).unwrap_or(0))
+    };
     Some(ProcInfo {
         pid,
         state: fields.first()?.chars().next()?,
         ppid: u32::try_from(number(1)?).ok()?,
-        cpu_ticks: number(11)?.saturating_add(number(12)?),
+        cpu_ticks: number(11)?
+            .saturating_add(number(12)?)
+            .saturating_add(waited(13)?)
+            .saturating_add(waited(14)?),
         start_ticks: number(19)?,
         session: u32::try_from(number(3)?).ok()?,
     })
+}
+
+/// Open `path` without ever blocking on a pipe and require a regular
+/// file through the descriptor itself (#3048): a FIFO where a journal
+/// or a history should be is refused at once, and a path swapped
+/// between a check and an open is judged by what was opened. A link
+/// to a regular file stays an operator's own arrangement.
+fn open_regular(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 /// A device and inode as `/proc/locks` writes them.
@@ -284,7 +346,7 @@ impl ProcView for LinuxProc {
     }
 
     fn read_tail(&self, path: &Path, limit: u64) -> Option<String> {
-        let mut file = fs::File::open(path).ok()?;
+        let mut file = open_regular(path).ok()?;
         let length = file.metadata().ok()?.len();
         if length > limit {
             file.seek(SeekFrom::Start(length - limit)).ok()?;
@@ -298,7 +360,10 @@ impl ProcView for LinuxProc {
 /// One thing the agent is running: a tool command it started, or a gate step under it.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct WorkItem {
-    /// Stable identity across passes: `tool:PID:START` or `step:NAME:PID`.
+    /// Stable identity across passes: `tool:PID:START` or
+    /// `step:PID:START` (#3048). A step's key is its live child, so
+    /// it is unique however many steps share a name, and it stands
+    /// whether or not a journal names that child this pass.
     pub key: String,
     /// The gate step's name, for a step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -313,7 +378,9 @@ pub struct WorkItem {
     pub cpu_ticks: u64,
     /// Bytes read and written, summed over the tree.
     pub io_bytes: u64,
-    /// Unix seconds the step started, from the gate's journal.
+    /// Unix seconds the step started (#3048): a named step's journal
+    /// time, absent when that time is no finite non-negative one, and
+    /// an unnamed step's live child start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<f64>,
     /// What the tree waits on, when it sleeps: one clause naming the process and the cause.
@@ -330,17 +397,30 @@ fn is_false(value: &bool) -> bool {
 pub struct WorkSample {
     /// Tool commands and gate steps, in a stable order.
     pub items: Vec<WorkItem>,
-    /// Live processes that belong to the lane's scope — the harness's
-    /// cgroup, or the session its shells were started in — but sit OUTSIDE
-    /// its process tree (#2225): a background child that was re-parented
-    /// (double fork, setsid) away from the harness is live background
-    /// work, never a phantom.
+    /// Live processes that belong to a scope the lane's own tree names
+    /// but sit OUTSIDE its process tree (#2225, #3048): every non-root
+    /// cgroup of a process still in the tree, exact or a descendant of
+    /// it, plus the harness's session. A harness in a per-slot scope
+    /// whose real child and tool shell run in a separate sandbox scope
+    /// names that scope through the child still in the tree, and a gate
+    /// sub-cgroup is a descendant of the harness's. The root cgroup is
+    /// never membership: every lane and every kernel thread shares it.
+    /// A background child that was re-parented (double fork, setsid)
+    /// away from the harness is then live scoped evidence, and the
+    /// counted work is not called phantom.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scoped_live: Vec<u32>,
-    /// The harness's cgroup could not be read (#2225): a shell the tree
-    /// cannot find is then unverified, never phantom.
+    /// The harness's cgroup could not be read as a cgroup path (#2225):
+    /// a shell the tree cannot find is then unverified, never phantom.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cgroup_unreadable: bool,
+    /// The scope cannot be proven empty (#3048): the harness or a
+    /// process still in its tree is in the root cgroup, or its cgroup
+    /// could not be read, so work re-parented out of that process
+    /// would sit in no scope this sample can name. Checked after any
+    /// live scoped evidence, and no restart is ever suggested from it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scope_unverified: bool,
 }
 
 impl WorkSample {
@@ -360,18 +440,77 @@ fn bounded(text: &str) -> String {
     text.trim().to_owned()
 }
 
-/// Whether a command line is a shell running a command string: how Codex, Claude Code and Muse
+/// The program name an argument names, without its directory.
+fn program_name(program: &str) -> &str {
+    program.rsplit('/').next().unwrap_or(program)
+}
+
+/// A process's arguments: its true argument vector when one can be
+/// read, else the joined command line split on whitespace (#3048).
+/// A readable vector decides alone, however the joined line reads:
+/// its spaces invent boundaries, so a script argument can draw a
+/// `-c` no shell was given and a path holding a space can hide one.
+fn arguments(view: &dyn ProcView, pid: u32) -> Option<Vec<String>> {
+    if let Some(argv) = view.argv(pid).filter(|argv| !argv.is_empty()) {
+        return Some(argv);
+    }
+    view.cmdline(pid)
+        .map(|command| command.split_whitespace().map(str::to_owned).collect())
+        .filter(|words: &Vec<String>| !words.is_empty())
+}
+
+/// Whether arguments are a shell running a command string: how Codex, Claude Code and Muse
 /// run a tool command (`bash -lc '...'`, `/bin/bash -c ...`, `sh -c ...`).
-fn tool_shell(command: &str) -> bool {
-    let mut words = command.split_whitespace();
-    let Some(program) = words.next() else {
+///
+/// Options are read as a shell reads them (#3048), not searched for a
+/// `c` among the first words. Reading stops at the first non-option,
+/// which is the command string only when a `c` option came before it
+/// and a script otherwise, so `bash script.sh -c later` is no tool.
+/// An `-o` or `-O` in a cluster takes a following argument as its
+/// value, however that argument is spelled, and the long options
+/// that name a file or an emulation do the same, so `bash -O extglob
+/// -o pipefail -c gate` is a tool and `bash --rcfile -c gate` is not.
+/// A `c` with no command after the options runs nothing.
+fn tool_shell(args: &[String]) -> bool {
+    let Some(program) = args.first() else {
         return false;
     };
-    let name = program.rsplit('/').next().unwrap_or(program);
-    matches!(name, "sh" | "bash" | "zsh" | "dash")
-        && words
-            .take(4)
-            .any(|word| word.starts_with('-') && !word.starts_with("--") && word[1..].contains('c'))
+    if !matches!(program_name(program), "sh" | "bash" | "zsh" | "dash") {
+        return false;
+    }
+    let mut command = false;
+    let mut index = 1;
+    while let Some(token) = args.get(index) {
+        if token == "--" || token == "-" {
+            // What follows is the command string a `c` asked for, or
+            // a script or standard input without one.
+            return command && index + 1 < args.len();
+        }
+        if token.starts_with("--") {
+            index += 1;
+            if matches!(token.as_str(), "--rcfile" | "--init-file" | "--emulate") {
+                index += 1;
+            }
+            continue;
+        }
+        let mut characters = token.chars();
+        let sign = characters.next();
+        let cluster: Vec<char> = characters.collect();
+        if !matches!(sign, Some('-' | '+'))
+            || cluster.is_empty()
+            || !cluster.iter().all(char::is_ascii_alphabetic)
+        {
+            // The first non-option: a command string, or a script.
+            return command;
+        }
+        command |= cluster.contains(&'c');
+        let values = cluster
+            .iter()
+            .filter(|option| matches!(option, 'o' | 'O'))
+            .count();
+        index += 1 + values;
+    }
+    false
 }
 
 struct Table {
@@ -384,6 +523,10 @@ impl Table {
         let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
         for process in &processes {
             children.entry(process.ppid).or_default().push(process.pid);
+        }
+        for children in children.values_mut() {
+            children.sort_unstable();
+            children.dedup();
         }
         Self {
             by_pid: processes.into_iter().map(|row| (row.pid, row)).collect(),
@@ -501,6 +644,17 @@ fn waits_on(view: &dyn ProcView, table: &Table, pids: &[u32], locks: &str) -> Op
         let fds = || view.fds(pid);
         if state == 'Z' {
             offer(8, format!("{} exited and was not reaped", named(pid)));
+        } else if state == 'T' || state == 't' {
+            // A stopped process sleeps in no kernel function and
+            // moves again only when continued; `t` is a tracing stop.
+            offer(
+                2,
+                format!(
+                    "{} is stopped{}",
+                    named(pid),
+                    if state == 't' { " for tracing" } else { "" }
+                ),
+            );
         } else if wchan.contains("lock_inode_wait") || wchan.contains("flock") {
             offer(1, format!("{} waits on a file lock", named(pid)));
         } else if wchan.contains("tty_read") || wchan.contains("n_tty") {
@@ -509,18 +663,25 @@ fn waits_on(view: &dyn ProcView, table: &Table, pids: &[u32], locks: &str) -> Op
                 .find(|fd| fd.fd == 0)
                 .map_or_else(|| "its terminal".to_owned(), |fd| fd.target);
             offer(2, format!("{} waits for input on {tty}", named(pid)));
+        } else if wchan.contains("unix_") {
+            // A unix stream is a local peer, never the network (#3048).
+            offer(3, format!("{} waits on a unix socket", named(pid)));
         } else if [
-            "sk_wait_data",
             "inet_csk_accept",
             "tcp_recvmsg",
+            "udp_recvmsg",
             "wait_for_connect",
-            "unix_stream_read",
-            "sk_stream_wait",
         ]
         .iter()
         .any(|name| wchan.contains(name))
         {
             offer(3, format!("{} waits on a network socket", named(pid)));
+        } else if ["sk_wait_data", "sk_stream_wait", "skb_wait"]
+            .iter()
+            .any(|name| wchan.contains(name))
+        {
+            // The generic socket waits name no family.
+            offer(3, format!("{} waits on a socket", named(pid)));
         } else if ["ep_poll", "do_sys_poll", "do_select", "poll_schedule"]
             .iter()
             .any(|name| wchan.contains(name))
@@ -532,7 +693,7 @@ fn waits_on(view: &dyn ProcView, table: &Table, pids: &[u32], locks: &str) -> Op
             if sockets > 0 {
                 offer(
                     3,
-                    format!("{} waits on a network socket ({sockets} open)", named(pid)),
+                    format!("{} waits on a socket ({sockets} open)", named(pid)),
                 );
             } else {
                 offer(6, format!("{} is polling for an event", named(pid)));
@@ -576,43 +737,215 @@ fn waits_on(view: &dyn ProcView, table: &Table, pids: &[u32], locks: &str) -> Op
     best.map(|(_, text)| text)
 }
 
-/// The steps a gate's journal says started and have not ended: name, PID, start, command.
-fn running_steps(journal: &str) -> Vec<(String, Option<u32>, Option<f64>, String)> {
-    let mut running: BTreeMap<String, (Option<u32>, Option<f64>, String)> = BTreeMap::new();
+/// One canonical journal start: a naming hint for one live child.
+#[derive(Clone, Debug, PartialEq)]
+struct JournalStart {
+    step: String,
+    started_at: Option<f64>,
+}
+
+/// A journal PID as the runner writes it (#3048): a positive `u32`,
+/// a plain decimal string without a sign or a leading zero, or a JSON
+/// integer. A float, `-1`, `300.9`, `0300` and `4294967296` name no
+/// process, where a trip through `f64` once rooted a neighbour, step
+/// zero, or the largest PID there is.
+fn journal_pid(value: &serde_json::Value) -> Option<u32> {
+    if let Some(text) = value.as_str() {
+        if text.is_empty()
+            || text.starts_with('0')
+            || !text.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return None;
+        }
+        return text.parse::<u32>().ok().filter(|pid| *pid > 0);
+    }
+    u32::try_from(value.as_u64()?).ok().filter(|pid| *pid > 0)
+}
+
+/// A finite non-negative time, or none (#3048): `inf`, `NaN` and a
+/// negative journal stamp date nothing, and an uncountable process
+/// start does not either.
+fn valid_time(time: Option<f64>) -> Option<f64> {
+    time.filter(|time| time.is_finite() && *time >= 0.0)
+        .map(|time| if time == 0.0 { 0.0 } else { time })
+}
+
+/// A journal step name that can stand in a notice: present, and no
+/// control character in it.
+fn journal_step(value: &serde_json::Value) -> Option<&str> {
+    value
+        .as_str()
+        .filter(|step| !step.trim().is_empty() && !step.chars().any(char::is_control))
+}
+
+/// The canonical starts one journal still names, by PID (#3048). A
+/// `step_end` carries no PID, so it takes back every earlier start
+/// of its name: one end after a name started twice proves neither
+/// child, and both stay live and unnamed rather than vanishing. A
+/// start after the end is a new run. Test boundaries, malformed
+/// records and a tail that lost every start name nothing here, and
+/// the live children are the steps either way.
+fn journal_starts(journal: &str) -> Vec<(u32, JournalStart)> {
+    let mut starts: Vec<(u32, JournalStart)> = Vec::new();
     for line in journal.lines() {
         let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
         };
-        let Some(step) = record["step"].as_str() else {
+        let Some(step) = journal_step(&record["step"]) else {
             continue;
         };
         match record["event"].as_str() {
             Some("step_start") => {
-                let number = |key: &str| {
-                    record[key]
-                        .as_str()
-                        .and_then(|text| text.parse::<f64>().ok())
-                        .or_else(|| record[key].as_f64())
+                let Some(pid) = journal_pid(&record["pid"]) else {
+                    continue;
                 };
-                running.insert(
-                    step.to_owned(),
-                    (
-                        number("pid").map(|pid| pid as u32),
-                        number("ts"),
-                        record["cmd"].as_str().unwrap_or_default().to_owned(),
-                    ),
-                );
+                starts.push((
+                    pid,
+                    JournalStart {
+                        step: step.to_owned(),
+                        started_at: valid_time(
+                            record["ts"]
+                                .as_str()
+                                .and_then(|text| text.parse::<f64>().ok())
+                                .or_else(|| record["ts"].as_f64()),
+                        ),
+                    },
+                ));
             }
-            Some("step_end") => {
-                running.remove(step);
-            }
+            Some("step_end") => starts.retain(|(_, start)| start.step != step),
             _ => {}
         }
     }
-    running
+    starts
+}
+
+/// The unambiguous naming hints a runner's own journals give (#3048):
+/// only a journal that runner keeps open is read, so a `tail -f` of
+/// somebody else's journal names nothing, and a PID two starts name
+/// or date differently is ambiguous and keeps the unnamed fallback.
+/// An identical start repeated is one hint.
+fn runner_hints(view: &dyn ProcView, runner: u32) -> BTreeMap<u32, JournalStart> {
+    let journals: BTreeSet<String> = view
+        .fds(runner)
         .into_iter()
-        .map(|(step, (pid, started, command))| (step, pid, started, command))
+        .map(|fd| fd.target)
+        .filter(|target| target.ends_with("/journal.jsonl"))
+        .collect();
+    let mut candidates: BTreeMap<u32, Vec<JournalStart>> = BTreeMap::new();
+    for journal in journals {
+        let Some(text) = view.read_tail(Path::new(&journal), JOURNAL_TAIL_BYTES) else {
+            continue;
+        };
+        for (pid, start) in journal_starts(&text) {
+            let named = candidates.entry(pid).or_default();
+            if !named.contains(&start) {
+                named.push(start);
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(pid, mut named)| (named.len() == 1).then(|| (pid, named.remove(0))))
         .collect()
+}
+
+/// Whether a process is the suite's step runner, by its own arguments
+/// (#3048), whose steps are its children. An interpreter edition is
+/// named by its script or module: a script merely given the runner's
+/// name as an argument, and an interpreter `-c`, do not name it.
+fn step_runner(view: &dyn ProcView, pid: u32) -> bool {
+    let Some(args) = arguments(view, pid) else {
+        return false;
+    };
+    let Some(program) = args.first() else {
+        return false;
+    };
+    let name = program_name(program);
+    if name == "dagrun" {
+        return true;
+    }
+    let python = name.strip_prefix("python").is_some_and(|rest| {
+        rest.is_empty()
+            || (rest
+                .chars()
+                .next()
+                .is_some_and(|first| first.is_ascii_digit())
+                && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'))
+    });
+    if !python {
+        return false;
+    }
+    let mut index = 1;
+    while let Some(token) = args.get(index) {
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if token.starts_with("--") {
+            index += 1 + usize::from(token == "--check-hash-based-pycs");
+            continue;
+        }
+        let Some(cluster) = token.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            break;
+        };
+        let mut consumed = 1;
+        for (at, option) in cluster.char_indices() {
+            let rest = &cluster[at + option.len_utf8()..];
+            match option {
+                'm' => {
+                    let module = if rest.is_empty() {
+                        args.get(index + 1).map(String::as_str)
+                    } else {
+                        Some(rest)
+                    };
+                    return matches!(module, Some("dagrun" | "dagrun.__main__"));
+                }
+                'c' => return false,
+                'W' | 'X' | 'Q' => {
+                    consumed += usize::from(rest.is_empty());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        index += consumed;
+    }
+    args.get(index).is_some_and(|script| {
+        program_name(script) == "dagrun"
+            || (program_name(script) == "__main__.py"
+                && script
+                    .rsplit('/')
+                    .nth(1)
+                    .is_some_and(|parent| parent == "dagrun"))
+    })
+}
+
+/// What one process's cgroup proves about its scope (#3048).
+enum Scope {
+    /// A non-root cgroup path, as the kernel spells it.
+    Named(String),
+    /// The root cgroup, which names no lane at all.
+    Root,
+    /// No cgroup, or text that is no cgroup path.
+    Unreadable,
+}
+
+fn scope_of(cgroup: Option<&str>) -> Scope {
+    let Some(cgroup) = cgroup.filter(|cgroup| cgroup.starts_with('/')) else {
+        return Scope::Unreadable;
+    };
+    let cgroup = cgroup.trim_end_matches('/');
+    if cgroup.is_empty() {
+        return Scope::Root;
+    }
+    if cgroup
+        .split('/')
+        .skip(1)
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return Scope::Unreadable;
+    }
+    Scope::Named(cgroup.to_owned())
 }
 
 /// Sample what runs under the harness process `harness` (whose start time must be
@@ -625,14 +958,18 @@ pub fn sample(view: &dyn ProcView, harness: u32, harness_start: Option<u64>) -> 
     if harness_start.is_some_and(|start| start != root.start_ticks) {
         return None;
     }
-    // Tool roots: the first shells running a command string on each path down from the harness.
+    // Tool roots: the first shells running a command string on each
+    // path down from the harness. A torn `/proc` read can draw a
+    // cycle, so the walk keeps a visited set as the subtree does
+    // (#3048), and the harness itself is never a tool.
     let mut roots = Vec::new();
+    let mut visited: BTreeSet<u32> = BTreeSet::from([harness]);
     let mut stack: Vec<u32> = table.children.get(&harness).cloned().unwrap_or_default();
     while let Some(pid) = stack.pop() {
-        if view
-            .cmdline(pid)
-            .is_some_and(|command| tool_shell(&command))
-        {
+        if !visited.insert(pid) || !table.by_pid.contains_key(&pid) {
+            continue;
+        }
+        if arguments(view, pid).is_some_and(|args| tool_shell(&args)) {
             roots.push(pid);
         } else if let Some(children) = table.children.get(&pid) {
             stack.extend(children);
@@ -645,35 +982,22 @@ pub fn sample(view: &dyn ProcView, harness: u32, harness_start: Option<u64>) -> 
             .iter()
             .filter_map(|pid| table.by_pid.get(pid))
             .map(|row| row.cpu_ticks)
-            .sum::<u64>();
+            .fold(0_u64, u64::saturating_add);
         let io = pids
             .iter()
             .filter_map(|pid| view.io_bytes(*pid))
-            .sum::<u64>();
+            .fold(0_u64, u64::saturating_add);
         (cpu, io)
     };
     let mut items = Vec::new();
-    let mut journals = BTreeSet::new();
-    let mut runners = Vec::new();
+    let mut runners = BTreeSet::new();
     for root in roots {
         let pids = table.subtree(root);
         let (cpu_ticks, io_bytes) = measure(&pids);
-        for pid in &pids {
-            let mut journal = false;
-            for fd in view.fds(*pid) {
-                if fd.target.ends_with("/journal.jsonl") {
-                    journals.insert(fd.target);
-                    journal = true;
-                }
-            }
-            // A step runner that keeps no journal (no evidence directory configured) still runs
-            // each step as a child of its own.
-            if !journal
-                && view
-                    .cmdline(*pid)
-                    .is_some_and(|command| step_runner(&command))
+        for &pid in &pids {
+            if table.by_pid.get(&pid).is_some_and(|row| row.state != 'Z') && step_runner(view, pid)
             {
-                runners.push(*pid);
+                runners.insert(pid);
             }
         }
         items.push(WorkItem {
@@ -690,18 +1014,47 @@ pub fn sample(view: &dyn ProcView, harness: u32, harness_start: Option<u64>) -> 
             waits_on: waits_on(view, &table, &pids, &locks),
         });
     }
-    for journal in journals {
-        let Some(text) = view.read_tail(Path::new(&journal), JOURNAL_TAIL_BYTES) else {
-            continue;
-        };
-        for (step, pid, started_at, command) in running_steps(&text) {
-            let pids = pid.map(|pid| table.subtree(pid)).unwrap_or_default();
+    // Live processes are authority and a journal is a naming hint
+    // (#3048). Only a dagrun in a tool tree supplies steps, and its
+    // non-zombie direct children are the steps whether or not a
+    // journal is open: a journal tail holding only test boundaries, a
+    // same-name end, a dead, foreign, harness or malformed PID and a
+    // `tail -f` holder can then neither invent a step out of another
+    // lane's counters and command line nor lose a live one. A child
+    // an unambiguous start for its PID names takes that name and
+    // date, else the unnamed fallback a runner with no journal
+    // always had. One child is one step, however a torn table lists
+    // it, so item keys are unique and a duplicate can never hold the
+    // stall clock reset.
+    let mut steps = Vec::new();
+    let mut seen_steps = BTreeSet::new();
+    for runner in runners {
+        let hints = runner_hints(view, runner);
+        for &child in table.children.get(&runner).into_iter().flatten() {
+            let Some(row) = table.by_pid.get(&child) else {
+                continue;
+            };
+            if row.state == 'Z' || !seen_steps.insert(child) {
+                continue;
+            }
+            let pids = table.subtree(child);
             let (cpu_ticks, io_bytes) = measure(&pids);
-            items.push(WorkItem {
-                key: format!("step:{step}:{}", pid.unwrap_or(0)),
+            let start = row.start_ticks;
+            let command = view
+                .cmdline(child)
+                .map_or_else(String::new, |command| bounded(&command));
+            let (step, started_at) = match hints.get(&child) {
+                Some(hint) => (hint.step.clone(), hint.started_at),
+                None => (
+                    format!("`{command}` (PID {child})"),
+                    valid_time(view.started_at(start)),
+                ),
+            };
+            steps.push(WorkItem {
+                key: format!("step:{child}:{start}"),
                 step: Some(step),
-                root: pid.filter(|pid| table.by_pid.contains_key(pid)),
-                command: bounded(&command),
+                root: Some(child),
+                command,
                 processes: pids.len(),
                 cpu_ticks,
                 io_bytes,
@@ -710,42 +1063,46 @@ pub fn sample(view: &dyn ProcView, harness: u32, harness_start: Option<u64>) -> 
             });
         }
     }
-    for runner in runners {
-        for &child in table.children.get(&runner).into_iter().flatten() {
-            let pids = table.subtree(child);
-            let (cpu_ticks, io_bytes) = measure(&pids);
-            let start = table.by_pid[&child].start_ticks;
-            let command = view
-                .cmdline(child)
-                .map_or_else(String::new, |command| bounded(&command));
-            items.push(WorkItem {
-                key: format!("step:{child}:{start}"),
-                step: Some(format!("`{command}` (PID {child})")),
-                root: Some(child),
-                command,
-                processes: pids.len(),
-                cpu_ticks,
-                io_bytes,
-                started_at: view.started_at(start),
-                waits_on: waits_on(view, &table, &pids, &locks),
-            });
+    steps.sort_by(|left, right| left.step.cmp(&right.step).then(left.key.cmp(&right.key)));
+    items.extend(steps);
+    // Background work that left the tree (#2225, #3048): a child the
+    // harness's shell double-forked or setsid'd away is re-parented
+    // out of the subtree above, but it keeps a cgroup a process still
+    // in the tree names — the harness's own, a sandbox scope its real
+    // child runs in, or a gate sub-cgroup under either — or usually
+    // the harness's session. The root cgroup is never membership, and
+    // a tree process in it, or with no readable cgroup, leaves the
+    // scope unverified rather than empty.
+    let in_tree: BTreeSet<u32> = table.subtree(harness).into_iter().collect();
+    let mut scopes = BTreeSet::new();
+    let mut cgroup_unreadable = false;
+    let mut scope_unverified = false;
+    for &pid in &in_tree {
+        match scope_of(view.cgroup(pid).as_deref()) {
+            Scope::Named(cgroup) => {
+                scopes.insert(cgroup);
+            }
+            Scope::Root => scope_unverified = true,
+            Scope::Unreadable => {
+                scope_unverified = true;
+                cgroup_unreadable |= pid == harness;
+            }
         }
     }
-    // Background work that left the tree (#2225): a child the harness's
-    // shell double-forked or setsid'd away is re-parented out of the
-    // subtree above, but it keeps the harness's cgroup and usually its
-    // session. Any live process in either set, outside the tree, is
-    // scoped live work the phantom check must find first.
-    let harness_cgroup = view.cgroup(harness);
-    let in_tree: BTreeSet<u32> = table.subtree(harness).into_iter().collect();
     let mut scoped_live: Vec<u32> = table
         .by_pid
         .values()
         .filter(|row| !in_tree.contains(&row.pid) && row.state != 'Z')
         .filter(|row| {
-            (harness_cgroup.is_some()
-                && view.cgroup(row.pid).as_deref() == harness_cgroup.as_deref())
-                || (root.session != 0 && row.session == root.session)
+            (root.session != 0 && row.session == root.session)
+                || (!scopes.is_empty()
+                    && matches!(scope_of(view.cgroup(row.pid).as_deref()), Scope::Named(ref cgroup)
+                    if scopes.iter().any(|scope| {
+                        cgroup == scope
+                            || cgroup
+                                .strip_prefix(scope.as_str())
+                                .is_some_and(|rest| rest.starts_with('/'))
+                    })))
         })
         .map(|row| row.pid)
         .collect();
@@ -753,17 +1110,9 @@ pub fn sample(view: &dyn ProcView, harness: u32, harness_start: Option<u64>) -> 
     Some(WorkSample {
         items,
         scoped_live,
-        cgroup_unreadable: harness_cgroup.is_none(),
+        cgroup_unreadable,
+        scope_unverified,
     })
-}
-
-/// Whether a command line runs the suite's step runner, whose steps are its children.
-fn step_runner(command: &str) -> bool {
-    command
-        .split_whitespace()
-        .next()
-        .and_then(|program| program.rsplit('/').next())
-        .is_some_and(|name| name == "dagrun")
 }
 
 /// The p95 duration of each gate step in a recorded timing history (#27
@@ -795,23 +1144,97 @@ fn csv_fields(line: &str) -> Vec<String> {
     fields
 }
 
+/// Whether one profile row is a timing measurement rather than a
+/// record of a failed step (#3048), the step runner's own rule: an
+/// explicitly falsy `ok`, a nonzero parseable `returncode`, an
+/// affirmative `timed_out` or `cpu_timed_out`, or positive
+/// `oom_kills` rejects it. Silence is accepted, because a store may
+/// carry no verdict columns at all. A timed-out duration is the
+/// moment the guard fired and a fast failure is how long dying
+/// takes; neither is how long the work takes, so one made
+/// over-expected first false and then suppressed for an hour.
+/// Agentctl has no step-runner dependency, so this is a small local
+/// copy of that rule, not a new dependency.
+fn row_is_measurement(cell: &dyn Fn(&str) -> Option<String>) -> bool {
+    if let Some(ok) = cell("ok") {
+        let ok = ok.trim().to_ascii_lowercase();
+        if !ok.is_empty() && !matches!(ok.as_str(), "true" | "1" | "yes") {
+            return false;
+        }
+    }
+    if cell("returncode")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .is_some_and(|code| code != 0)
+    {
+        return false;
+    }
+    let truthy = |value: Option<String>| {
+        matches!(
+            value
+                .map(|value| value.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("true" | "1" | "yes")
+        )
+    };
+    if truthy(cell("timed_out")) || truthy(cell("cpu_timed_out")) {
+        return false;
+    }
+    !cell("oom_kills")
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .is_some_and(|kills| kills > 0)
+}
+
 impl StepHistory {
-    /// Add every row of one profile CSV; a file without `step` and `elapsed_s` adds nothing.
+    /// Add every measurement row of one profile CSV; a file without
+    /// `step` and `elapsed_s` adds nothing, and a byte order mark
+    /// before the header is the writer's, not a column name (#3048).
     pub fn add_csv(&mut self, text: &str) {
-        let mut lines = text.lines();
+        let _ = self.add_lines(text.lines().map(|line| Ok(line.to_owned())));
+    }
+
+    /// [`Self::add_csv`] over lines as they are read, so a recorded
+    /// history is streamed rather than held whole (#3048). No size
+    /// cap is invented: an operator's history may be large.
+    fn add_lines(&mut self, mut lines: impl Iterator<Item = io::Result<String>>) -> io::Result<()> {
         let Some(header) = lines.next() else {
-            return;
+            return Ok(());
         };
-        let header = csv_fields(header);
-        let column = |name: &str| header.iter().position(|field| field == name);
-        let (Some(step), Some(elapsed)) = (column("step"), column("elapsed_s")) else {
-            return;
+        let header = header?;
+        let header = csv_fields(header.strip_prefix('\u{feff}').unwrap_or(&header));
+        let columns: BTreeMap<&str, usize> = [
+            "step",
+            "elapsed_s",
+            "ok",
+            "returncode",
+            "timed_out",
+            "cpu_timed_out",
+            "oom_kills",
+        ]
+        .into_iter()
+        .filter_map(|name| {
+            header
+                .iter()
+                .position(|field| field == name)
+                .map(|at| (name, at))
+        })
+        .collect();
+        let (Some(&step), Some(&elapsed)) = (columns.get("step"), columns.get("elapsed_s")) else {
+            // Still read the file out, so damage in it is reported
+            // rather than a header alone deciding it was fine.
+            for line in lines {
+                line?;
+            }
+            return Ok(());
         };
         for line in lines {
-            let fields = csv_fields(line);
+            let fields = csv_fields(&line?);
             let (Some(name), Some(seconds)) = (fields.get(step), fields.get(elapsed)) else {
                 continue;
             };
+            let cell = |name: &str| columns.get(name).and_then(|at| fields.get(*at)).cloned();
+            if !row_is_measurement(&cell) {
+                continue;
+            }
             if let Ok(seconds) = seconds.parse::<f64>() {
                 if seconds.is_finite() && seconds >= 0.0 && !name.is_empty() {
                     self.durations
@@ -821,15 +1244,28 @@ impl StepHistory {
                 }
             }
         }
+        Ok(())
     }
 
-    /// Load each file in `paths`; one that cannot be read is skipped and reported on stderr.
+    /// Load each file in `paths`; one that cannot be read is skipped
+    /// and reported on stderr. Each is opened without blocking and
+    /// required regular through its descriptor, then streamed (#3048),
+    /// so a pipe where a history should be hangs no watcher start. A
+    /// file that fails part way adds nothing, as a whole-file read
+    /// that failed did, and a proved neighbour still loads.
     #[must_use]
     pub fn load(paths: &[PathBuf]) -> Self {
         let mut history = Self::default();
         for path in paths {
-            match fs::read_to_string(path) {
-                Ok(text) => history.add_csv(&text),
+            let mut one = Self::default();
+            let read =
+                open_regular(path).and_then(|file| one.add_lines(BufReader::new(file).lines()));
+            match read {
+                Ok(()) => {
+                    for (step, durations) in one.durations {
+                        history.durations.entry(step).or_default().extend(durations);
+                    }
+                }
                 Err(error) => eprintln!(
                     "agentctl watch-agents: step history {}: {error}",
                     path.display()
@@ -1024,6 +1460,35 @@ mod tests {
         proc
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("work-state-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn make_fifo(path: &Path) {
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `name` is a valid NUL-terminated path; mkfifo only
+        // creates the node.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    }
+
+    /// On a thread, so a pipe or cycle regression fails a test
+    /// instead of hanging the suite.
+    fn without_hanging<T: Send + 'static>(
+        what: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(work());
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{what} must not hang"))
+    }
+
     #[test]
     fn a_reparented_background_child_in_the_harness_scope_is_scoped_live() {
         // #2225: the background shell double-forked and exited; its long
@@ -1176,17 +1641,22 @@ mod tests {
     fn terminal_network_pipe_and_idle_children_are_told_apart() {
         // (wait channel, an open descriptor, what the notice says)
         type Case<'a> = (&'a str, Option<(u32, &'a str)>, &'a str);
-        let cases: [Case; 6] = [
+        let cases: [Case; 9] = [
             (
                 "n_tty_read",
                 Some((0, "/dev/pts/7")),
                 "waits for input on /dev/pts/7",
             ),
-            ("sk_wait_data", None, "waits on a network socket"),
+            ("sk_wait_data", None, "waits on a socket"),
+            ("tcp_recvmsg", None, "waits on a network socket"),
+            ("inet_csk_accept", None, "waits on a network socket"),
+            // A unix stream is a local peer, never the network, and
+            // an open socket descriptor names no family (#3048).
+            ("unix_stream_read_generic", None, "waits on a unix socket"),
             (
                 "ep_poll",
                 Some((5, "socket:[991]")),
-                "waits on a network socket (1 open)",
+                "waits on a socket (1 open)",
             ),
             ("ep_poll", None, "is polling for an event"),
             ("pipe_read", None, "waits on a pipe"),
@@ -1225,7 +1695,22 @@ mod tests {
     }
 
     #[test]
-    fn gate_steps_come_from_the_journal_a_dagrun_keeps_open() {
+    fn a_stopped_leaf_is_named_stopped() {
+        for (state, expected) in [('T', "is stopped"), ('t', "is stopped for tracing")] {
+            let mut proc = harness();
+            proc.spawn(201, 200, state, "leaf").sleep_in(200, "do_wait");
+            assert_eq!(
+                sample(&proc, 100, None).unwrap().items[0]
+                    .waits_on
+                    .as_deref(),
+                Some(format!("`leaf` (PID 201) {expected}").as_str()),
+                "{state}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_steps_are_live_children_named_by_the_journal() {
         let mut proc = harness();
         proc.spawn(201, 200, 'S', "dagrun run --dag validation.dag.yaml")
             .open(201, 9, "/tmp/run/journal.jsonl", None)
@@ -1301,5 +1786,614 @@ mod tests {
         assert_eq!(history.p95("unknown"), None);
         history.add_csv("no,useful,columns\n1,2,3\n");
         assert_eq!(csv_fields(r#"a,"b,c","d""e""#), vec!["a", "b,c", "d\"e"]);
+    }
+    #[test]
+    fn a_scope_is_every_non_root_cgroup_the_tree_names() {
+        // #3048: the ordinary shape on a sandboxed host. The harness
+        // is in a per-slot scope, its real child in a separate
+        // sandbox scope, and re-parented work kept either, or a gate
+        // sub-cgroup under one of them.
+        let mut proc = FakeProc::default();
+        proc.spawn(100, 1, 'S', "claude")
+            .in_cgroup(100, "/lane.scope")
+            .spawn(150, 100, 'S', "harness-real")
+            .in_cgroup(150, "/sandbox.scope")
+            .spawn(300, 1, 'S', "reparented")
+            .in_cgroup(300, "/sandbox.scope")
+            .spawn(301, 1, 'S', "gate")
+            .in_cgroup(301, "/lane.scope/gate.scope")
+            .spawn(302, 1, 'S', "exact")
+            .in_cgroup(302, "/lane.scope")
+            .spawn(303, 1, 'S', "neighbour")
+            .in_cgroup(303, "/lane.scope-other")
+            .spawn(304, 1, 'S', "sandbox gate")
+            .in_cgroup(304, "/sandbox.scope/sub.scope")
+            .spawn(305, 1, 'Z', "zombie")
+            .in_cgroup(305, "/sandbox.scope")
+            .spawn(306, 1, 'S', "by session")
+            .in_cgroup(306, "/elsewhere")
+            .spawn(307, 1, 'S', "root work")
+            .in_cgroup(307, "/")
+            .spawn(308, 1, 'S', "other lane")
+            .in_cgroup(308, "/lane-other")
+            .spawn(309, 1, 'S', "other sandbox")
+            .in_cgroup(309, "/sandbox.scope-other");
+        if let Some(row) = proc.processes.iter_mut().find(|row| row.pid == 306) {
+            row.session = 100;
+        }
+        let seen = sample(&proc, 100, None).unwrap();
+        assert_eq!(seen.scoped_live, [300, 301, 302, 304, 306], "{seen:?}");
+        assert!(!seen.scope_unverified && !seen.cgroup_unreadable);
+
+        // The root cgroup is never membership, however much sits in
+        // it, and a harness there is unverified rather than empty.
+        // Live evidence a child names still stands first.
+        let mut root = FakeProc::default();
+        root.spawn(100, 1, 'S', "claude")
+            .in_cgroup(100, "/")
+            .spawn(900, 1, 'S', "unrelated")
+            .in_cgroup(900, "/");
+        let seen = sample(&root, 100, None).unwrap();
+        assert!(seen.scoped_live.is_empty(), "{seen:?}");
+        assert!(seen.scope_unverified && !seen.cgroup_unreadable);
+        root.spawn(150, 100, 'S', "harness-real")
+            .in_cgroup(150, "/sandbox.scope")
+            .spawn(300, 1, 'S', "reparented")
+            .in_cgroup(300, "/sandbox.scope");
+        let seen = sample(&root, 100, None).unwrap();
+        assert_eq!(seen.scoped_live, [300]);
+        assert!(seen.scope_unverified, "live evidence, unverified rest");
+
+        // An unreadable harness cgroup says so, and a child in the
+        // root cgroup or with no readable one leaves the scope
+        // unverified too: work out of that child sits in no scope
+        // the sample can name.
+        let mut unreadable = FakeProc::default();
+        unreadable.spawn(100, 1, 'S', "claude");
+        unreadable.cgroup_unreadable(100);
+        unreadable
+            .spawn(150, 100, 'S', "harness-real")
+            .in_cgroup(150, "/sandbox.scope")
+            .spawn(300, 1, 'S', "reparented")
+            .in_cgroup(300, "/sandbox.scope");
+        let seen = sample(&unreadable, 100, None).unwrap();
+        assert_eq!(seen.scoped_live, [300]);
+        assert!(seen.scope_unverified && seen.cgroup_unreadable);
+        for child in [Some("/"), None] {
+            let mut proc = FakeProc::default();
+            proc.spawn(100, 1, 'S', "claude")
+                .in_cgroup(100, "/lane.scope")
+                .spawn(150, 100, 'S', "child");
+            match child {
+                Some(path) => {
+                    proc.in_cgroup(150, path);
+                }
+                None => {
+                    proc.cgroup_unreadable(150);
+                }
+            }
+            let seen = sample(&proc, 100, None).unwrap();
+            assert!(
+                seen.scope_unverified && !seen.cgroup_unreadable,
+                "{child:?}"
+            );
+        }
+        // Text that is no cgroup path proves no scope either.
+        let mut damaged = FakeProc::default();
+        damaged
+            .spawn(100, 1, 'S', "claude")
+            .in_cgroup(100, "/lane/../other")
+            .spawn(900, 1, 'S', "unrelated")
+            .in_cgroup(900, "/lane/../other");
+        let seen = sample(&damaged, 100, None).unwrap();
+        assert!(seen.scoped_live.is_empty());
+        assert!(seen.scope_unverified && seen.cgroup_unreadable);
+
+        // A shared service cgroup still cannot prove which lane owns
+        // a process; it is scoped evidence, capped in the notice,
+        // and #2225 stays open for a private-scope proof.
+        let mut shared = FakeProc::default();
+        shared
+            .spawn(100, 1, 'S', "claude")
+            .in_cgroup(100, "/user.slice/herdr.service")
+            .spawn(900, 1, 'S', "another lane")
+            .in_cgroup(900, "/user.slice/herdr.service");
+        assert_eq!(sample(&shared, 100, None).unwrap().scoped_live, [900]);
+
+        // One pass reads a cgroup once, not once an agent.
+        let pass = PassProc::default();
+        pass.cgroups
+            .lock()
+            .unwrap()
+            .insert(4_000_000_000, Some("/cached.scope".to_owned()));
+        assert_eq!(pass.cgroup(4_000_000_000).as_deref(), Some("/cached.scope"));
+        assert_eq!(pass.cgroup(3_999_999_999), None);
+        assert!(pass.cgroups.lock().unwrap().contains_key(&3_999_999_999));
+    }
+
+    #[test]
+    fn a_tool_shell_is_read_by_its_arguments_and_a_cycle_ends() {
+        let tools = |argv: &[&str]| {
+            let mut proc = FakeProc::default();
+            proc.spawn(100, 1, 'S', "claude")
+                .spawn(200, 100, 'S', "bash -c the joined line lies");
+            proc.with_argv(200, argv);
+            sample(&proc, 100, None).unwrap().tools().count()
+        };
+        for argv in [
+            vec!["bash", "-lc", "gate"],
+            vec!["/bin/bash", "-c", "gate"],
+            vec!["sh", "-c", "gate"],
+            vec!["zsh", "-c", "gate"],
+            vec!["dash", "-c", "gate"],
+            vec!["bash", "-O", "extglob", "-o", "pipefail", "-c", "gate"],
+            vec!["/my tools/bash", "-c", "gate"],
+            vec!["bash", "--login", "-c", "gate"],
+            vec!["bash", "--rcfile", "/dev/null", "-c", "gate"],
+            vec!["bash", "-cl", "gate"],
+            vec!["bash", "-lo", "pipefail", "-c", "gate"],
+            vec!["bash", "+o", "pipefail", "-c", "gate"],
+            vec!["bash", "-c", "--", "gate"],
+        ] {
+            assert_eq!(tools(&argv), 1, "{argv:?}");
+        }
+        for argv in [
+            vec!["bash", "script.sh", "-c", "later"],
+            vec!["bash", "-o", "-c", "gate"],
+            vec!["bash", "--rcfile", "-c", "gate"],
+            vec!["bash", "--init-file", "-c", "gate"],
+            vec!["zsh", "--emulate", "-c", "sh"],
+            vec!["bash", "--", "-c"],
+            vec!["bash", "-c"],
+            vec!["bash", "-l", "script.sh"],
+            vec!["cargo", "-c", "gate"],
+            vec!["bashful", "-c", "gate"],
+            vec!["bash", "-"],
+            vec!["bash"],
+        ] {
+            assert_eq!(tools(&argv), 0, "{argv:?}");
+        }
+        // The joined line is the fallback only, read the same way.
+        for (command, expected) in [
+            ("bash -O extglob -o pipefail -c gate", 1),
+            ("bash script.sh -c later", 0),
+            ("/bin/bash -lc cargo build", 1),
+        ] {
+            let mut proc = FakeProc::default();
+            proc.spawn(100, 1, 'S', "claude")
+                .spawn(200, 100, 'S', command);
+            assert_eq!(
+                sample(&proc, 100, None).unwrap().tools().count(),
+                expected,
+                "{command}"
+            );
+        }
+        // A torn process table can draw a cycle through the harness.
+        let mut cycle = FakeProc::default();
+        cycle
+            .spawn(100, 102, 'S', "claude")
+            .spawn(101, 100, 'S', "node")
+            .spawn(102, 101, 'S', "node");
+        let seen = without_hanging("a process cycle", move || sample(&cycle, 100, None));
+        assert!(seen.unwrap().items.is_empty());
+    }
+
+    #[test]
+    fn counters_keep_waited_children_and_saturate() {
+        let line = "4242 (tool (x)) S 1 4242 4242 0 -1 4194304 150 0 0 0 7 3 104 2 20 0 1 0 555 0";
+        assert_eq!(parse_stat(4242, line).unwrap().cpu_ticks, 116);
+        let adjusted = "4242 (tool) S 1 4242 4242 0 -1 4194304 150 0 0 0 7 3 -5 2 20 0 1 0 555 0";
+        assert_eq!(parse_stat(4242, adjusted).unwrap().cpu_ticks, 12);
+        let mut proc = harness();
+        proc.spawn(201, 200, 'S', "leaf")
+            .burn(200, u64::MAX)
+            .burn(201, 1);
+        proc.io.insert(200, u64::MAX);
+        proc.io.insert(201, 1);
+        let tool = &sample(&proc, 100, None).unwrap().items[0];
+        assert_eq!((tool.cpu_ticks, tool.io_bytes), (u64::MAX, u64::MAX));
+    }
+
+    /// A harness tool running one runner that keeps a journal open.
+    fn dagrun() -> FakeProc {
+        let mut proc = harness();
+        proc.spawn(201, 200, 'S', "dagrun run --dag validation.dag.yaml")
+            .open(201, 9, "/tmp/run/journal.jsonl", None);
+        proc
+    }
+
+    fn step_at(seen: &WorkSample, root: u32) -> &WorkItem {
+        seen.steps()
+            .find(|step| step.root == Some(root))
+            .unwrap_or_else(|| panic!("no step at {root}: {seen:?}"))
+    }
+
+    fn assert_unique_keys(seen: &WorkSample) {
+        let keys: BTreeSet<&str> = seen.items.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(keys.len(), seen.items.len(), "{seen:?}");
+    }
+
+    #[test]
+    fn a_journal_names_only_the_runners_own_live_children() {
+        let mut proc = dagrun();
+        proc.spawn(300, 201, 'S', "cargo test -p agentctl")
+            .burn(300, 10)
+            .spawn(310, 300, 'S', "rustc")
+            .burn(310, 5)
+            .spawn(301, 201, 'S', "helper")
+            .spawn(302, 201, 'Z', "finished")
+            .spawn(202, 200, 'S', "tail -f /other/journal.jsonl")
+            .open(202, 9, "/other/journal.jsonl", None)
+            .spawn(900, 1, 'S', "other --token SENTINEL")
+            .burn(900, 999)
+            .sleep_in(900, "locks_lock_inode_wait")
+            .in_cgroup(900, "/other.scope");
+        proc.io.insert(900, 777);
+        proc.files.insert(
+            "/tmp/run/journal.jsonl".to_owned(),
+            [
+                r#"{"ts":"1000.0","event":"step_start","step":"build","pid":"300","cmd":"stale journal text"}"#,
+                r#"{"ts":"1000.0","event":"step_start","step":"foreign","pid":"900","cmd":"gate"}"#,
+                r#"{"ts":"1000.0","event":"step_start","step":"harness","pid":"100","cmd":"gate"}"#,
+                r#"{"ts":"1000.0","event":"step_start","step":"tool","pid":"200","cmd":"gate"}"#,
+                r#"{"ts":"1000.0","event":"step_start","step":"grandchild","pid":"310","cmd":"gate"}"#,
+                r#"{"ts":"1000.0","event":"step_start","step":"dead","pid":"999","cmd":"gate"}"#,
+                r#"{"ts":"1000.0","event":"step_start","step":"zombie","pid":"302","cmd":"gate"}"#,
+            ]
+            .join("\n"),
+        );
+        proc.files.insert(
+            "/other/journal.jsonl".to_owned(),
+            r#"{"ts":"1000.0","event":"step_start","step":"stolen","pid":"301","cmd":"gate"}"#
+                .to_owned(),
+        );
+        let seen = sample(&proc, 100, None).unwrap();
+        assert_unique_keys(&seen);
+        let roots: BTreeSet<u32> = seen.steps().filter_map(|step| step.root).collect();
+        assert_eq!(roots, BTreeSet::from([300, 301]), "{seen:?}");
+        let build = step_at(&seen, 300);
+        assert_eq!(build.step.as_deref(), Some("build"));
+        assert_eq!(build.key, "step:300:3000");
+        assert_eq!(build.command, "cargo test -p agentctl");
+        assert_eq!((build.cpu_ticks, build.started_at), (15, Some(1000.0)));
+        assert_eq!(
+            step_at(&seen, 301).step.as_deref(),
+            Some("`helper` (PID 301)")
+        );
+        assert!(!format!("{:?}", seen.items).contains("SENTINEL"));
+
+        // A journal holder that is no runner supplies no step at all.
+        let mut tail = harness();
+        tail.spawn(201, 200, 'S', "tail -f /a/journal.jsonl")
+            .open(201, 9, "/a/journal.jsonl", None)
+            .spawn(900, 1, 'S', "other --token SENTINEL")
+            .in_cgroup(900, "/other.scope");
+        tail.files.insert(
+            "/a/journal.jsonl".to_owned(),
+            r#"{"ts":"1","event":"step_start","step":"foreign","pid":"900","cmd":"x"}"#.to_owned(),
+        );
+        assert_eq!(sample(&tail, 100, None).unwrap().steps().count(), 0);
+
+        // Two runners whose journals name no PID invent no duplicate.
+        let mut pair = harness();
+        pair.spawn(201, 200, 'S', "dagrun")
+            .open(201, 9, "/a/journal.jsonl", None)
+            .spawn(202, 200, 'S', "dagrun")
+            .open(202, 9, "/b/journal.jsonl", None);
+        for path in ["/a/journal.jsonl", "/b/journal.jsonl"] {
+            pair.files.insert(
+                path.to_owned(),
+                r#"{"ts":"1","event":"step_start","step":"build","cmd":"x"}"#.to_owned(),
+            );
+        }
+        let seen = sample(&pair, 100, None).unwrap();
+        assert_eq!(seen.steps().count(), 0);
+        assert_unique_keys(&seen);
+    }
+
+    #[test]
+    fn a_lost_ambiguous_or_malformed_journal_hint_stays_unnamed() {
+        let seen_with = |journal: &str| {
+            let mut proc = dagrun();
+            proc.spawn(300, 201, 'S', "outer")
+                .spawn(301, 201, 'S', "nested");
+            proc.files
+                .insert("/tmp/run/journal.jsonl".to_owned(), journal.to_owned());
+            sample(&proc, 100, None).unwrap()
+        };
+        let start = |step: &str, pid: &str, ts: &str| {
+            format!(
+                r#"{{"ts":"{ts}","event":"step_start","step":"{step}","pid":"{pid}","cmd":"x"}}"#
+            )
+        };
+        // A name started twice: both children, each its own key.
+        let both = format!(
+            "{}\n{}",
+            start("build", "300", "1"),
+            start("build", "301", "2")
+        );
+        let seen = seen_with(&both);
+        assert_unique_keys(&seen);
+        assert!(seen
+            .steps()
+            .all(|step| step.step.as_deref() == Some("build")));
+        // One end, which carries no PID, proves neither child; a
+        // tail holding only test boundaries and a start with no PID
+        // lose no live child either.
+        for journal in [
+            format!(
+                "{both}\n{}",
+                r#"{"ts":"3","event":"step_end","step":"build","ok":true}"#
+            ),
+            r#"{"ts":"9","event":"test_start","step":"build","test":"t"}"#.to_owned(),
+            r#"{"ts":"1","event":"step_start","step":"build","cmd":"x"}"#.to_owned(),
+            String::new(),
+        ] {
+            let seen = seen_with(&journal);
+            assert_unique_keys(&seen);
+            assert_eq!(seen.steps().count(), 2, "{journal}");
+            assert_eq!(
+                step_at(&seen, 300).step.as_deref(),
+                Some("`outer` (PID 300)")
+            );
+        }
+        // An end and then a new start is a new run, named again.
+        let rerun = format!(
+            "{}\n{}\n{}",
+            start("build", "300", "1"),
+            r#"{"ts":"3","event":"step_end","step":"build","ok":true}"#,
+            start("build", "300", "5")
+        );
+        assert_eq!(step_at(&seen_with(&rerun), 300).started_at, Some(5.0));
+        // Two names or two dates for one child are ambiguous; an
+        // identical start repeated is one hint.
+        for journal in [
+            format!(
+                "{}\n{}",
+                start("build", "300", "1"),
+                start("test", "300", "1")
+            ),
+            format!(
+                "{}\n{}",
+                start("build", "300", "1"),
+                start("build", "300", "2")
+            ),
+        ] {
+            assert_eq!(
+                step_at(&seen_with(&journal), 300).step.as_deref(),
+                Some("`outer` (PID 300)"),
+                "{journal}"
+            );
+        }
+        let repeated = format!("{0}\n{0}", start("build", "300", "1"));
+        assert_eq!(
+            step_at(&seen_with(&repeated), 300).step.as_deref(),
+            Some("build")
+        );
+        // A second journal the runner keeps open can make it ambiguous.
+        let mut proc = dagrun();
+        proc.spawn(300, 201, 'S', "outer")
+            .open(201, 10, "/tmp/other/journal.jsonl", None);
+        proc.files.insert(
+            "/tmp/run/journal.jsonl".to_owned(),
+            start("build", "300", "1"),
+        );
+        proc.files.insert(
+            "/tmp/other/journal.jsonl".to_owned(),
+            start("build", "300", "2"),
+        );
+        assert_eq!(
+            step_at(&sample(&proc, 100, None).unwrap(), 300)
+                .step
+                .as_deref(),
+            Some("`outer` (PID 300)")
+        );
+        // No malformed PID roots a neighbour, zero, or the largest
+        // PID there is, and no control character names a step.
+        let mut journal = String::new();
+        for (index, pid) in [
+            r#""-1""#,
+            r#""300.9""#,
+            r#""4294967296""#,
+            r#""0300""#,
+            r#""+300""#,
+            "300.0",
+            "0",
+            r#""0""#,
+            r#"" 300""#,
+            "true",
+            "-300",
+        ]
+        .iter()
+        .enumerate()
+        {
+            journal.push_str(&format!(
+                "{{\"ts\":\"1\",\"event\":\"step_start\",\"step\":\"bad{index}\",\"pid\":{pid}}}\n"
+            ));
+        }
+        journal.push_str(r#"{"ts":"1","event":"step_start","step":"bad\nname","pid":"300"}"#);
+        let seen = seen_with(&journal);
+        assert_unique_keys(&seen);
+        assert_eq!(
+            step_at(&seen, 300).step.as_deref(),
+            Some("`outer` (PID 300)")
+        );
+        // A canonical integer PID names it, and only a finite
+        // non-negative time dates it.
+        for (ts, expected) in [
+            (r#""1000.5""#, Some(1000.5)),
+            ("1000.5", Some(1000.5)),
+            (r#""0""#, Some(0.0)),
+            (r#""inf""#, None),
+            (r#""NaN""#, None),
+            (r#""-5""#, None),
+            (r#""bogus""#, None),
+            ("null", None),
+        ] {
+            let journal = format!(r#"{{"ts":{ts},"event":"step_start","step":"build","pid":300}}"#);
+            let seen = seen_with(&journal);
+            assert_eq!(step_at(&seen, 300).step.as_deref(), Some("build"), "{ts}");
+            assert_eq!(step_at(&seen, 300).started_at, expected, "{ts}");
+        }
+        let seen = seen_with(r#"{"event":"step_start","step":"build","pid":"300"}"#);
+        assert_eq!(step_at(&seen, 300).started_at, None);
+    }
+
+    #[test]
+    fn a_runner_is_its_arguments_and_a_step_key_stands() {
+        // A runner path holding a space, by its true arguments.
+        let mut proc = harness();
+        proc.spawn(201, 200, 'S', "joined lies")
+            .spawn(300, 201, 'S', "cargo test");
+        proc.with_argv(201, &["/my tools/dagrun", "run"]);
+        assert_eq!(sample(&proc, 100, None).unwrap().steps().count(), 1);
+        // A joined line drawing a dagrun its arguments deny, and a
+        // zombie runner, supply nothing.
+        proc.with_argv(201, &["tail", "-f", "dagrun"]);
+        assert_eq!(sample(&proc, 100, None).unwrap().steps().count(), 0);
+        // The Python edition under its interpreter, by script or
+        // module; a script given the word, and `-c`, are not it.
+        for (argv, expected) in [
+            (vec!["/usr/bin/python3", "/opt/bin/dagrun", "run"], 1),
+            (vec!["python3.12", "-u", "-m", "dagrun", "run"], 1),
+            (vec!["python3", "-mdagrun", "run"], 1),
+            (vec!["python3", "/opt/py/dagrun/__main__.py", "run"], 1),
+            (vec!["python3", "script.py", "dagrun"], 0),
+            (vec!["python3", "-c", "dagrun"], 0),
+            (vec!["python3", "-m", "other", "dagrun"], 0),
+        ] {
+            let mut proc = harness();
+            proc.spawn(201, 200, 'S', "joined lies")
+                .spawn(300, 201, 'S', "cargo test");
+            proc.with_argv(201, &argv);
+            assert_eq!(
+                sample(&proc, 100, None).unwrap().steps().count(),
+                expected,
+                "{argv:?}"
+            );
+        }
+        let mut zombie = harness();
+        zombie
+            .spawn(201, 200, 'Z', "dagrun run")
+            .spawn(300, 201, 'S', "cargo test");
+        assert_eq!(sample(&zombie, 100, None).unwrap().steps().count(), 0);
+
+        // The key is the live child, named this pass or not.
+        let mut proc = dagrun();
+        proc.spawn(300, 201, 'S', "cargo test");
+        let unnamed = sample(&proc, 100, None).unwrap();
+        proc.files.insert(
+            "/tmp/run/journal.jsonl".to_owned(),
+            r#"{"ts":"1","event":"step_start","step":"build","pid":"300"}"#.to_owned(),
+        );
+        let named = sample(&proc, 100, None).unwrap();
+        assert_eq!(step_at(&unnamed, 300).key, step_at(&named, 300).key);
+
+        // A runner under a step supplies its own children too.
+        let mut nested = dagrun();
+        nested
+            .spawn(300, 201, 'S', "bash -c dagrun run")
+            .spawn(301, 300, 'S', "dagrun run")
+            .spawn(400, 301, 'S', "pytest");
+        let seen = sample(&nested, 100, None).unwrap();
+        let roots: BTreeSet<u32> = seen.steps().filter_map(|step| step.root).collect();
+        assert_eq!(roots, BTreeSet::from([300, 400]));
+        assert_unique_keys(&seen);
+    }
+
+    #[test]
+    fn a_history_counts_measurements_only() {
+        let mut history = StepHistory::default();
+        let mut csv = "step,elapsed_s,ok,returncode,timed_out,cpu_timed_out,oom_kills\n".to_owned();
+        for row in [
+            "build,10,True,0,False,False,0",
+            "build,10,1,0,,,",
+            "build,10,yes,,,,",
+            "build,10,,,,,",
+            "build,10,true,bogus,no,0,bogus",
+            // Failures, fast and slow: none is a measurement.
+            "build,1,False,0,False,False,0",
+            "build,1,0,,,,",
+            "build,1,bogus,,,,",
+            "build,3600,True,2,,,",
+            "build,3600,,-1,,,",
+            "build,3600,False,,True,,",
+            "build,3600,True,,,1,",
+            "build,3600,True,,,,2",
+            "build,3600,True,,yes,,",
+        ] {
+            csv.push_str(row);
+            csv.push('\n');
+        }
+        history.add_csv(&csv);
+        assert_eq!(history.p95("build"), Some((10.0, 5)));
+        let mut failed = StepHistory::default();
+        failed.add_csv(&format!(
+            "step,elapsed_s,ok,timed_out\n{}",
+            "build,1,False,False\n".repeat(5)
+        ));
+        assert_eq!(failed.p95("build"), None);
+        let mut bom = StepHistory::default();
+        bom.add_csv(&format!(
+            "\u{feff}step,elapsed_s\n{}",
+            "build,10\n".repeat(5)
+        ));
+        assert_eq!(bom.p95("build"), Some((10.0, 5)));
+    }
+
+    #[test]
+    fn a_pipe_is_no_journal_and_no_history() {
+        let dir = scratch("pipes");
+        let fifo = dir.join("journal.jsonl");
+        make_fifo(&fifo);
+        let path = fifo.clone();
+        assert_eq!(
+            without_hanging("a pipe journal", move || LinuxProc.read_tail(&path, 1024)),
+            None
+        );
+        let path = fifo.clone();
+        assert_eq!(
+            without_hanging("a pipe history", move || {
+                StepHistory::load(&[path]).p95("build")
+            }),
+            None
+        );
+        assert_eq!(LinuxProc.read_tail(&dir, 1024), None);
+        assert_eq!(
+            StepHistory::load(std::slice::from_ref(&dir)).p95("build"),
+            None
+        );
+
+        // A regular tail, and an operator's link to one.
+        let journal = dir.join("real-journal.jsonl");
+        fs::write(&journal, "0123456789").unwrap();
+        assert_eq!(LinuxProc.read_tail(&journal, 4).as_deref(), Some("6789"));
+        let link = dir.join("linked-journal.jsonl");
+        std::os::unix::fs::symlink(&journal, &link).unwrap();
+        assert_eq!(LinuxProc.read_tail(&link, 4).as_deref(), Some("6789"));
+
+        // A history that fails part way adds nothing beside a proved
+        // neighbour, and a large one is streamed, never capped.
+        let damaged = dir.join("damaged.csv");
+        let mut bytes = format!("step,elapsed_s\n{}", "build,1\n".repeat(5)).into_bytes();
+        bytes.extend_from_slice(b"build,\xff\n");
+        fs::write(&damaged, bytes).unwrap();
+        let good = dir.join("good.csv");
+        fs::write(&good, format!("step,elapsed_s\n{}", "build,10\n".repeat(5))).unwrap();
+        assert_eq!(
+            StepHistory::load(&[damaged, good]).p95("build"),
+            Some((10.0, 5))
+        );
+        let large = dir.join("large.csv");
+        fs::write(
+            &large,
+            format!("step,elapsed_s\n{}", "build,10\n".repeat(20_000)),
+        )
+        .unwrap();
+        assert_eq!(
+            StepHistory::load(std::slice::from_ref(&large)).p95("build"),
+            Some((10.0, 20_000))
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
