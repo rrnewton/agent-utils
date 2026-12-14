@@ -94131,6 +94131,229 @@ def _hook_runs_submodule_init(command: object) -> bool:
     return False
 
 
+@dataclasses.dataclass(frozen=True)
+class _RecursiveSubmoduleInit:
+    """A hook that plainly initialized every submodule recursively (#1599)."""
+
+    #: A command-line procedure (``--checkout`` and its peers) updates a
+    #: submodule whose configuration says ``update = none`` too.
+    overrides_update_config: bool
+
+
+def _recursive_submodule_init_hook(command: str) -> _RecursiveSubmoduleInit | None:
+    """The recursive all-submodules init ``command`` plainly is, if any (#1599).
+
+    Deliberately narrower than `_hook_runs_submodule_init`, whose loose
+    token scan only decides whether a failed hook's dirt may be
+    forgiven. Recovery uses this answer to refuse a slot, so it must
+    not guess provisioning intent: only one simple command counts, in
+    the checkout the hook ran in, with ``--init``, ``--recursive``,
+    and no path arguments. A hook naming a subset, a non-recursive or
+    best-effort (``|| true``) hook, a compound command, a hook
+    retargeted with ``-C`` or a ``submodule.*`` ``-c`` setting, shell
+    expansion that could change its arguments, and every unrecognised
+    spelling return None, so those creates keep their old behaviour.
+    Options Git accepts for this update that cannot narrow its scope
+    (``-c protocol.file.allow=always``, ``env -u GIT_DIR``, depth,
+    jobs, filter, and their peers) are recognised, values included,
+    so a value is never mistaken for a path.
+    """
+
+    if any(character in command for character in "\n\r;|&<>$`*?[]"):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if tokens and tokens[0] == "env":
+        tokens.pop(0)
+        while tokens and tokens[0].startswith("-u"):
+            if tokens.pop(0) == "-u":
+                if not tokens:
+                    return None
+                tokens.pop(0)
+        if tokens and tokens[0] == "--":
+            tokens.pop(0)
+    if not tokens or tokens.pop(0) != "git":
+        return None
+    while tokens and tokens[0] != "submodule":
+        option = tokens.pop(0)
+        if option in {
+            "-p",
+            "-P",
+            "--paginate",
+            "--no-pager",
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "--no-advice",
+        }:
+            continue
+        if option != "-c" or not tokens:
+            return None
+        key, separator, _value = tokens.pop(0).partition("=")
+        lowered = key.lower()
+        if (
+            not separator
+            or "." not in key
+            or lowered.startswith(("submodule.", "include.", "includeif.", "extensions."))
+            or lowered in {"core.worktree", "core.bare", "core.sparsecheckout"}
+        ):
+            return None
+    if not tokens:
+        return None
+    tokens.pop(0)  # submodule
+    while tokens and tokens[0] in {"-q", "--quiet"}:
+        tokens.pop(0)
+    if not tokens or tokens.pop(0) != "update":
+        return None
+    initialized = recursive = overrides = False
+    while tokens:
+        option = tokens.pop(0)
+        if option == "--":
+            return None if tokens else _recursive_init_or_none(
+                initialized, recursive, overrides
+            )
+        if option == "--init":
+            initialized = True
+        elif option == "--recursive":
+            recursive = True
+        elif option in {"--checkout", "--merge", "--rebase"}:
+            overrides = True
+        elif option in {
+            "-f",
+            "-N",
+            "-q",
+            "--force",
+            "--no-fetch",
+            "--quiet",
+            "--remote",
+            "--progress",
+            "--dissociate",
+            "--recommend-shallow",
+            "--no-recommend-shallow",
+            "--single-branch",
+            "--no-single-branch",
+        }:
+            continue
+        elif option == "-j":
+            if not tokens:
+                return None
+            tokens.pop(0)
+        elif option.startswith("-j") and len(option) > 2:
+            continue
+        else:
+            name, separator, value = option.partition("=")
+            if name not in {"--depth", "--jobs", "--reference", "--filter", "--ref-format"}:
+                return None
+            if separator:
+                if not value:
+                    return None
+            elif not tokens:
+                return None
+            else:
+                tokens.pop(0)
+    return _recursive_init_or_none(initialized, recursive, overrides)
+
+
+def _recursive_init_or_none(
+    initialized: bool, recursive: bool, overrides: bool
+) -> _RecursiveSubmoduleInit | None:
+    if not initialized or not recursive:
+        return None
+    return _RecursiveSubmoduleInit(overrides_update_config=overrides)
+
+
+def _completed_recursive_submodule_init(
+    hooks: Sequence[str],
+) -> _RecursiveSubmoduleInit | None:
+    """The recursive init a journal's hooks name, for use once all completed."""
+
+    found = [
+        parsed
+        for hook in hooks
+        if (parsed := _recursive_submodule_init_hook(hook)) is not None
+    ]
+    if not found:
+        return None
+    return _RecursiveSubmoduleInit(
+        overrides_update_config=any(item.overrides_update_config for item in found)
+    )
+
+
+def _unpopulated_recursive_submodules(
+    vcs: _GitVcs, checkout: Path, init: _RecursiveSubmoduleInit
+) -> tuple[str, ...]:
+    """Submodules a recursive init should have populated, but that stand empty.
+
+    The walk follows indexed gitlinks, not ``.gitmodules`` alone, so a
+    stale declaration with no gitlink is not expected, and it expects
+    only what Git's own update would have populated in each
+    superproject: a submodule registered there (its
+    ``submodule.<name>.url`` is set, as ``--init`` leaves it and
+    ``deinit`` removes it), active by its own setting or the
+    ``submodule.active`` pathspecs (matched by Git itself), and not
+    configured ``update = none`` unless the hook named a procedure.
+    An unpopulated submodule is named and not entered, so its own
+    nested submodules are judged only once it stands again.
+    """
+
+    missing: list[str] = []
+
+    def configured(repository: Path, key: str, *options: str) -> str | None:
+        read = vcs._run(repository, ["config", *options, "--get", key], check=False)
+        return read.stdout.strip() if read.returncode == 0 else None
+
+    def visit(repository: Path, prefix: str) -> None:
+        declared = {path: name for name, path in _declared_submodules(vcs, repository)}
+        read = vcs._run(
+            repository, ["config", "-z", "--get-all", "submodule.active"], check=False
+        )
+        pathspecs = (
+            read.stdout.split("\0")[:-1] if read.returncode == 0 and read.stdout else []
+        )
+        active: set[str] | None = None
+        if pathspecs:
+            active = set()
+            listed = vcs._run(
+                repository,
+                ["ls-files", "--stage", "-z", "--", *pathspecs],
+                check=False,
+            )
+            if listed.returncode == 0:
+                for record in listed.stdout.split("\0"):
+                    metadata, separator, path = record.partition("\t")
+                    if separator and metadata.startswith("160000 "):
+                        active.add(path)
+        for relative in vcs._indexed_gitlink_paths(repository):
+            candidate = Path(relative)
+            name = declared.get(relative)
+            if name is None or candidate.is_absolute() or ".." in candidate.parts:
+                continue
+            if not configured(repository, f"submodule.{name}.url"):
+                continue
+            named_active = configured(
+                repository, f"submodule.{name}.active", "--type=bool"
+            )
+            if named_active == "false":
+                continue
+            if named_active != "true" and active is not None and relative not in active:
+                continue
+            if not init.overrides_update_config and (
+                configured(repository, f"submodule.{name}.update") == "none"
+            ):
+                continue
+            nested = repository / candidate
+            if nested.is_symlink():
+                raise Refusal(f"nested repository path is unsafe: {nested}")
+            if not _submodule_worktree_populated(nested):
+                missing.append(f"{prefix}{relative}")
+                continue
+            visit(nested, f"{prefix}{relative}/")
+
+    visit(checkout, "")
+    return tuple(missing)
+
+
 def _hook_partial_init_dirt(vcs: _GitVcs, destination: Path, status: str) -> bool:
     """Whether checkout dirt is only the create hook's partial init (#1337).
 
@@ -94564,7 +94787,11 @@ def _abort_create(
 
 
 def _verify_created_checkouts(
-    config: Config, record: ActiveRecord, vcs: _GitVcs
+    config: Config,
+    record: ActiveRecord,
+    vcs: _GitVcs,
+    *,
+    recursive_init: _RecursiveSubmoduleInit | None = None,
 ) -> None:
     """Verify every checkout of a just-created slot before success (#881).
 
@@ -94577,6 +94804,15 @@ def _verify_created_checkouts(
     again. Anything else (authored changes, partial deletions) refuses,
     naming the checkout and the missing/staged-deleted counts; success is
     never reported for an unverified slot.
+
+    Recovery also passes ``recursive_init`` when the create journal's
+    completed hooks plainly initialized every submodule recursively
+    (#1599). The clean walk alone cannot judge that promise, because a
+    submodule emptied, its ``.git`` included, reads as never initialized
+    and is omitted from it. The promise is checked after that walk, so
+    a checkout repopulated from HEAD is judged by the gitlinks the
+    repopulation restored. Fresh create and a recovery whose journal
+    names no such hook pass nothing, and are unchanged.
     """
 
     untracked_only: set[str] = set()
@@ -94668,6 +94904,20 @@ def _verify_created_checkouts(
             repositories, key=lambda item: len(item[1].parts), reverse=True
         ):
             check(name, repository_path, path)
+        if recursive_init is not None:
+            unpopulated = _unpopulated_recursive_submodules(vcs, path, recursive_init)
+            if unpopulated:
+                named = ", ".join(
+                    f"{checkout.name}/{relative}" for relative in unpopulated
+                )
+                raise Refusal(
+                    f"checkout {checkout.name} has empty or unpopulated "
+                    f"submodule(s) {named}, although a completed "
+                    "post-provision hook initialized submodules recursively; "
+                    "the create journal is preserved; re-initialise or repair "
+                    f"the named submodule(s) in {path}, then rerun "
+                    "'wrkslots recover'"
+                )
 
 
 def _abort_eden_create(
@@ -94807,6 +95057,10 @@ def _recover_create(
     total_hook_steps = len(plan) * len(journal_hooks)
     if hook_progress > total_hook_steps:
         raise StateError("create journal hook progress exceeds its hook plan")
+    # #1599: judged only where completion is proven below -- the
+    # durable row requires every hook step, and the resume runs the
+    # rest to the same total -- never on the abort path.
+    recursive_init = _completed_recursive_submodule_init(journal_hooks)
     if "failure_policy" in raw and _as_str(
         raw["failure_policy"], "create journal.failure_policy"
     ) != "leave-for-inspection":
@@ -95015,7 +95269,9 @@ def _recover_create(
                 raise Refusal(
                     f"create recovery found changed HEAD for {checkout.name}; preserve it for inspection"
                 )
-        _verify_created_checkouts(config, existing_record, _GitVcs())
+        _verify_created_checkouts(
+            config, existing_record, _GitVcs(), recursive_init=recursive_init
+        )
         _clear_journal(config, raw, journal_path=path)
         print(f"recovered create: active state was durable; cleared journal for {slot}")
         return
@@ -95168,7 +95424,7 @@ def _recover_create(
                 vcs.lock_worktree(
                     repository, _stored_path(config, checkout.path, "checkout path")
                 )
-        _verify_created_checkouts(config, record, vcs)
+        _verify_created_checkouts(config, record, vcs, recursive_init=recursive_init)
         _published["done"] = True
         _write_active_state(
             config,

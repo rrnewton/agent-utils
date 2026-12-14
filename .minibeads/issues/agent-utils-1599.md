@@ -1,11 +1,12 @@
 ---
 title: 'image-fuse-otrunc: never silently run Git checkouts on a truncate-ignoring fuse image backend'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 external_ref: gh-290
 created_at: 2026-11-15T17:47:04.000000000+00:00
-updated_at: 2026-11-15T17:47:04.000000000+00:00
+updated_at: 2026-12-14T22:02:19+00:00
+closed_at: 2026-12-14T22:02:19+00:00
 ---
 
 # Description
@@ -55,3 +56,28 @@ probe file only, so a genuine file keeps its tail (no real fuse2fs 1.47.1 or rea
 clause was not reproduced or re-verified against the rewritten create/recover journaling in this slice
 (no empty-submodule recovery path found by grep) and needs its own investigation: reproduce it against
 current recover/abort-create, then re-initialise or refuse by name, or retire it with evidence.
+
+[spacecraft-preview] 2026-12-14 recovery clause done, closing #1599 image-fuse-otrunc. Reproduced
+first: a create journal with the recursive submodule hook complete, its nested leaf then emptied,
+`.git` included, plain `recover` registered ACTIVE silently, because `_verify_created_checkouts`
+walked only initialized submodules and that directory reads as never initialized. No journal schema
+change, so existing journals are covered: both `_recover_create` branches (resume, where the rest
+of the hooks first run to the recorded total, and the durable ACTIVE row, which already requires
+every step) pass the journal's provisioning intent into that verification, after the clean walk so
+a checkout repopulated from HEAD is judged by its restored gitlinks. Intent is recognised
+conservatively, never guessed: one simple `git submodule update --init --recursive` command with no
+path arguments (`-c protocol.file.allow=always`, `env -u GIT_DIR`, depth, jobs, filter and peers
+included, values included), while no hook, a path subset, non-recursive, retargeted (`-C`, a
+`submodule.*` `-c`), compound, best-effort, shell-expansion and unrecognised spellings keep the old
+behaviour -- a script hook that initializes submodules internally is likewise not read. The check
+follows indexed gitlinks recursively and expects only what Git's update would have populated:
+registered (`submodule.<name>.url`, so deinit stays supported), active by its own setting or the
+`submodule.active` pathspecs matched by Git, and not `update = none` unless the hook named a
+procedure; a stale `.gitmodules` declaration with no gitlink is not expected. A missing one refuses
+by name (`product/component/leaf`, empty or unpopulated, journal preserved, re-initialise or repair
+and rerun recover), publishing no row on resume and clearing no journal beside a durable row.
+Fresh create is unchanged. No Rust mirror: resuming a journal stays with the Python edition and
+Rust `recover` refuses it explicitly (`recover_main_write.rs`), so whoever ports resume ports this
+with it. Tested: emptied leaf on both recovery branches, the no-hook empty control, the recognised
+and refused hook spellings, and `update = none` (with and without a procedure), inactive pathspec
+and unregistered exclusions.

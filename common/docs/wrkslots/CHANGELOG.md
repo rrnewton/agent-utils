@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.11.1] - 2026-12-14
+
+### Fixed
+
+- Recovery refuses a submodule its completed recursive hook initialized
+  but that stands empty (#1599 image-fuse-otrunc). Both create-recovery
+  branches judge the journal's plainly recognised recursive
+  all-submodules intent after the clean walk, honouring registered,
+  active and `update=none` exclusions, and refuse an unpopulated
+  submodule by name with the journal preserved; no hook, subset,
+  non-recursive, compound and unrecognised hooks keep the old behaviour.
+
 ## [0.11.0] - 2026-12-13
 
 ### Changed

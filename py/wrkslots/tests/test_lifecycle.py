@@ -14309,6 +14309,157 @@ def test_recover_refuses_authored_changes_in_a_submodule_checkout(tmp_path: Path
     assert journal.is_file()
 
 
+def test_recover_refuses_an_emptied_submodule_its_completed_hook_initialized(
+    tmp_path: Path,
+) -> None:
+    """#1599: a completed recursive init is not registered over an empty submodule.
+
+    The journal records the recursive submodule hook complete, then
+    the nested leaf is emptied, ``.git`` included, as the
+    truncate-ignoring image backend left submodules. That directory
+    reads to Git as never initialized, so the clean-status walk over
+    initialized submodules cannot see it; recovery must refuse it by
+    name, keep the journal, and publish no ACTIVE row.
+    """
+    project, journal, leaf = _interrupted_create_with_populated_submodules(tmp_path)
+    shutil.rmtree(leaf)
+    leaf.mkdir()
+
+    recovered = command(
+        project, "recover", "--coordinator-pid", str(os.getpid()), "--slot", "slot01"
+    )
+
+    assert recovered.returncode != 0
+    assert "product/component/leaf" in recovered.stderr
+    assert "empty or unpopulated" in recovered.stderr
+    assert "completed post-provision hook" in recovered.stderr
+    assert active_slots(project) == []
+    assert journal.is_file()
+    assert leaf.is_dir() and not any(leaf.iterdir())
+
+
+def test_recover_refuses_an_emptied_submodule_beside_a_durable_active_row(
+    tmp_path: Path,
+) -> None:
+    """#1599: the durable-row branch names it too, instead of clearing the journal."""
+    project, repository, _remote = make_project(tmp_path)
+    add_recursive_submodules(tmp_path, project, repository)
+    interrupted = create(
+        project, env={"WRKSLOTS_TEST_INTERRUPT": "after-active-write"}
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    journal = create_journal_path(project)
+    assert journal.is_file() and len(active_slots(project)) == 1
+    leaf = checkout(project) / "component" / "leaf"
+    shutil.rmtree(leaf)
+    leaf.mkdir()
+
+    recovered = command(
+        project, "recover", "--coordinator-pid", str(os.getpid()), "--slot", "slot01"
+    )
+
+    assert recovered.returncode != 0
+    assert "product/component/leaf" in recovered.stderr
+    assert "empty or unpopulated" in recovered.stderr
+    assert journal.is_file()
+    assert len(active_slots(project)) == 1
+
+
+def test_recover_registers_an_empty_submodule_when_no_hook_initialized_it(
+    tmp_path: Path,
+) -> None:
+    """#1599 control: no provisioning hook means an empty submodule is supported."""
+    project, repository, _remote = make_project(tmp_path)
+    add_recursive_submodules(tmp_path, project, repository)
+    update_configuration(project, post_provision_hooks=[])
+    interrupted = create(
+        project, env={"WRKSLOTS_TEST_INTERRUPT": "after-create-worktree"}
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    target = checkout(project)
+    assert not (target / "component" / ".git").exists()
+    journal = create_journal_path(project)
+
+    recovered = command(
+        project, "recover", "--coordinator-pid", str(os.getpid()), "--slot", "slot01"
+    )
+
+    assert recovered.returncode == 0, recovered.stderr
+    assert len(active_slots(project)) == 1
+    assert not journal.exists()
+    assert not (target / "component" / ".git").exists()
+
+
+def test_recursive_submodule_init_hook_recognises_only_the_plain_all_submodules_form() -> None:
+    """#1599: subset, retargeted, and best-effort hooks name no such promise."""
+    recognised = wrkslots._recursive_submodule_init_hook
+    assert recognised("git submodule update --init --recursive") == (
+        wrkslots._RecursiveSubmoduleInit(overrides_update_config=False)
+    )
+    for command in (
+        "git -c protocol.file.allow=always submodule update --init --recursive",
+        "env -u GIT_DIR -u GIT_WORK_TREE git --no-pager submodule --quiet "
+        "update --recursive --init --depth 1 --jobs=4 -f -N --filter=tree:0 --",
+        "git submodule update --init --recursive -j2 --reference /tmp/ref --remote",
+    ):
+        assert recognised(command) is not None, command
+    forced = recognised("git submodule update --init --recursive --checkout")
+    assert forced is not None and forced.overrides_update_config
+    for command in (
+        "git submodule update --init --recursive component",
+        "git submodule update --init --recursive -- component",
+        "git submodule update --init",
+        "git submodule update --recursive",
+        "git -C component submodule update --init --recursive",
+        "git -c submodule.active=component submodule update --init --recursive",
+        "echo git submodule update --init --recursive",
+        "git submodule update --init --recursive || true",
+        "git submodule update --init --recursive && true",
+        "git submodule update --init --recursive; true",
+        "git submodule update --init --recursive $EXTRA",
+        "git submodule update --init --recursive --depth",
+        "sh -c 'git submodule update --init --recursive'",
+        "true",
+    ):
+        assert recognised(command) is None, command
+
+
+def test_recursive_submodule_expectation_honours_gits_own_exclusions(
+    tmp_path: Path,
+) -> None:
+    """#1599: ``update = none``, an inactive pathspec, and deinit stay supported."""
+    project, _journal, leaf = _interrupted_create_with_populated_submodules(tmp_path)
+    target = checkout(project)
+    component = leaf.parent
+    shutil.rmtree(leaf)
+    leaf.mkdir()
+    plain = wrkslots._RecursiveSubmoduleInit(overrides_update_config=False)
+
+    def missing(
+        init: wrkslots._RecursiveSubmoduleInit = plain,
+    ) -> tuple[str, ...]:
+        return wrkslots._unpopulated_recursive_submodules(
+            wrkslots._GitVcs(), target, init
+        )
+
+    assert missing() == ("component/leaf",)
+    git(component, "config", "submodule.leaf.update", "none")
+    assert missing() == ()
+    assert missing(
+        wrkslots._RecursiveSubmoduleInit(overrides_update_config=True)
+    ) == ("component/leaf",)
+    git(component, "config", "--unset", "submodule.leaf.update")
+    git(component, "config", "--unset", "submodule.leaf.active", check=False)
+    git(component, "config", "submodule.active", "elsewhere")
+    assert missing() == ()
+    git(component, "config", "--unset", "submodule.active")
+    url = git(component, "config", "--get", "submodule.leaf.url").stdout.strip()
+    git(component, "config", "--unset", "submodule.leaf.url")
+    assert missing() == ()
+    git(component, "config", "submodule.leaf.url", url)
+    assert missing() == ("component/leaf",)
+
+
 def test_instead_of_diagnosis_names_the_rewrite_and_the_missing_commit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -33306,7 +33457,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.strip() == "wrkslots 0.11.0"
+    assert old_command.stdout.strip() == "wrkslots 0.11.1"
 
     repaired = _repair(project)
 
