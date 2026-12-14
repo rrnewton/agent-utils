@@ -6429,3 +6429,64 @@ test("`#2426` R5b (liaison 1373): a copy's 0 that may hold fewer keeps the seam 
     assert.equal(page.state.saves, 0, "nothing closed, nothing saved");
   } finally { page.restore(); }
 });
+
+test("`#3214 vt-drafts-trash`: the trashcan deletes that draft from its store and ledger, menu staying open", async () => {
+  const { createDraftsList } = CHANNEL_VIEW;
+  const { createChannelDrafts, createDraftLedger } = await moduleForTests("src/core/outbox/index.ts");
+  const kept = new Map();
+  const storage = { getItem: (k) => kept.get(k) ?? null, setItem: (k, v) => kept.set(k, v), removeItem: (k) => kept.delete(k) };
+  const store = createChannelDrafts({ storage, makeRoom: () => {} });
+  const ledger = createDraftLedger({ storage, now: () => 1000 });
+  let drafts = [
+    { kind: "quick", key: "c1\nm1\nquoted", channel: "c1", at: 900 },
+    { kind: "composer", key: '["c1",null]', channel: "c1", at: 800 },
+  ];
+  for (const d of drafts) { store.set(d.key, `${d.kind} words`); ledger.touch(d.kind, d.key, d.channel); }
+  store.save(); ledger.save();
+
+  const make = (tag) => {
+    const listeners = {};
+    return { tagName: tag.toUpperCase(), children: [], style: {}, hidden: false, className: "", textContent: "",
+      setAttribute() {}, getAttribute: () => null, contains: () => false,
+      append(...kids) { this.children.push(...kids); },
+      replaceChildren(...kids) { this.children = kids; },
+      addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+      removeEventListener() {},
+      fire(type, event = {}) { for (const fn of listeners[type] || []) fn({ preventDefault() {}, stopPropagation() {}, ...event }); },
+      focus() { document.activeElement = this; } };
+  };
+  const els = { "drafts-list": make("div"), "drafts-list-rows": make("ul"),
+    "drafts-list-close": make("button"), "draft-chip": make("button") };
+  const prior = globalThis.document;
+  globalThis.document = { createElement: make, activeElement: null, addEventListener() {}, removeEventListener() {} };
+  try {
+    const list = createDraftsList({
+      byId: (id) => els[id], offered: () => drafts,
+      openDraft: async () => { throw new Error("trash selected the draft"); },
+      deleteDraft: (draft) => {
+        store.delete(draft.key); store.save(); ledger.drop(draft.kind, draft.key); ledger.save();
+        drafts = drafts.filter((d) => d.key !== draft.key);
+      },
+      channelLabel: () => "lead team", words: (d) => store.get(d.key) || "", heldStart: () => "",
+      narrow: () => true, visibleViewport: () => ({ top: 0, height: 800, width: 400 }),
+      changed: () => {}, guard: (run) => run(),
+    });
+    list.open();
+    assert.equal(els["drafts-list-rows"].children.length, 2);
+    const trash = els["drafts-list-rows"].children[0].children[1];
+    assert.equal(trash.className, "drafts-list-trash");
+    trash.fire("click");
+    assert.equal(list.isOpen(), true, "the menu closed");
+    assert.equal(els["drafts-list-rows"].children.length, 1, "the row stayed");
+    assert.equal(store.get("c1\nm1\nquoted"), undefined);
+    assert.equal(ledger.has("quick", "c1\nm1\nquoted"), false);
+    assert.equal(store.get('["c1",null]'), "composer words", "the other draft went too");
+    // Reload: a fresh store over the same device storage has only the other.
+    const again = createChannelDrafts({ storage, makeRoom: () => {} }); again.load();
+    assert.deepStrictEqual(again.keys(), ['["c1",null]']);
+    // Delete on the focused row, then the empty state.
+    els["drafts-list-rows"].children[0].children[0].fire("keydown", { key: "Delete" });
+    assert.equal(els["drafts-list-rows"].children[0].textContent, "No drafts");
+    assert.equal(list.isOpen(), true);
+  } finally { globalThis.document = prior; }
+});
