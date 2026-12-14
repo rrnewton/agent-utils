@@ -82,7 +82,7 @@ export function mountQuickReplyListeners(deps: QuickReplyListenersDependencies):
       if (!event || (event.pointerType !== "touch" && event.pointerType !== "pen")) return;
       touched = true;
       event.preventDefault();
-      event.stopPropagation();
+      // No stopPropagation: the read's composer-pause paths must see the tap.
       deps.pressSelectionChip();
     });
     listen<Event>(left(id), "click", (event) => {

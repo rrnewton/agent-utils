@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.8 — 2026-12-14
+
+The quote chip's touch still pauses a playing read (#3213).
+
 ## 0.5.7 — 2026-12-14
 
 Unit test for deleting a draft from the drafts menu and store (#3214).
