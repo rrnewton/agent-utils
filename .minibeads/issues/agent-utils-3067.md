@@ -20,7 +20,9 @@ this drift for a passive worker; this issue is the checkable guard and
 retirement, which are not passive-worker work. Measured reality on one
 box: two stores and two `kache-engine daemon` processes (the sanctioned
 unit plus an older in-scope daemon), roughly 207 GiB registered against
-100 GiB budgets with a 110% GC trigger and 0 evicted, and a shell
+two 100 GiB budgets with an inferred 110% GC trigger (#3065
+passive-worker-tiers: no sweep ever fired between a budget and 1.102x
+it) and 0 evicted, and a shell
 carrying `RUSTC_WRAPPER=kache` with normalize off but no
 `KACHE_CACHE_DIR` — wrapping rustc into kache's default store under the
 home cache. The guard covers slot-env construction, not inherited shells,

@@ -29,12 +29,16 @@ the record contract forbids (reasons are operator-visible, so plausibly
 yes), fold only the wanted cases into the landed check with their tests,
 and discard the rest by name. No product or version change either way.
 This could be a direct test-only commit instead of an issue if the owner
-prefers; it is filed so the unlanded patch is not lost silently.
+prefers. The unlanded patch itself is not identified here — no hash,
+branch, worktree, or path was recorded — so it is not recoverable from
+this issue and no one should go hunting a worktree for it: the extra
+cases transcribed above are the whole record, and adjudicating them
+needs nothing else. Reimplement any case that wins.
 
 # Acceptance Criteria
 
 - A recorded decision per extra case (prose, named key, key substring,
   opaque exemption).
 - Focused test green.
-- The unlanded patch either folded or explicitly abandoned, not left as
-  a worktree.
+- Each winning case reimplemented from the description above with its
+  test, each losing case discarded by name in the closing record.

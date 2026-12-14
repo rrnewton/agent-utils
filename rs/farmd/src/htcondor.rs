@@ -1419,12 +1419,21 @@ impl Scheduler for HtCondorScheduler {
         if input_blob.len() as u64 > BLOB_CAP {
             return Err(format!("blob-too-large: {} bytes", input_blob.len()));
         }
-        // Workers only, ambiguity never an error: if the only node
-        // is ambiguous this is empty and the fit guard below lets
-        // the job submit, as it must -- live, the negotiator ignored
+        // The whole view, ambiguity never an error: the fit guard
+        // below runs only when no listed node is ambiguous. An
+        // ambiguous node's claims cannot establish fit honestly, so
+        // judging fit on the survivors alone would let one inserted
+        // ad against the only fitting node refuse the submit beside
+        // an honest non-fitting one -- live, the negotiator ignored
         // the hand-inserted ad and the real box ran the job, and one
-        // inserted ad must not buy a submit denial of service.
-        let workers = self.workers()?.workers;
+        // inserted ad must not buy a submit denial of service. The
+        // price is stated: while any node is ambiguous a job that
+        // fits nowhere queues instead of refusing by name, still
+        // bounded by the job ad's inventory requirement.
+        let WorkerView {
+            workers,
+            ambiguous_nodes,
+        } = self.workers()?;
         let _lock = self.lock()?;
         let all = self.records()?;
         let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
@@ -1440,7 +1449,8 @@ impl Scheduler for HtCondorScheduler {
                 spec.idempotency_key, r.job.id
             ));
         }
-        if !workers.is_empty()
+        if ambiguous_nodes.is_empty()
+            && !workers.is_empty()
             && !workers
                 .iter()
                 .any(|w| server::static_fit(&w.ad, &spec, &self.cfg.submitter))

@@ -100,7 +100,8 @@ execute box's config, rechecked there (class, network, labels, resources,
 veto, allowed submitters) because ads are claims and config changes after
 matching. `inventory` is the node list of record, required non-empty with
 no discovery opt-out: an empty or absent list refuses by name at load
-(`bad-config: inventory is empty`) for every verb, `health` included, jobs
+(`bad-config: inventory is empty`) for every backend-config verb, `health`
+included (the wrapper and `attrs` load a worker config, not this one), jobs
 require a listed `FarmNode`, and `queue` shows no other ad. Collector
 identity is self-asserted on the pinned HTCondor — observed on 26.1.0, a
 hand-inserted ad spoofing another box's identity was accepted and retained
@@ -115,7 +116,16 @@ root, or any missing or malformed `Name`, drops the node and names it in
 claimed capacities. Ambiguity is never an error and never a matchmaking
 veto: live, the negotiator ignored the hand-inserted ad and the real box
 ran the job, so a submit whose only node is ambiguous still submits, and
-one inserted ad buys no submit, queue, or health denial of service.
+so does one whose only fitting node is ambiguous beside an honest
+non-fitting survivor: while any listed node is ambiguous the static fit
+refusal (`no-worker-can-fit`) is suspended outright, because an ambiguous
+node's claims cannot establish fit honestly and the survivors alone
+cannot establish that nothing fits. One inserted ad therefore buys no
+submit, queue, or health denial of service. The price is explicit: in
+that state a job that fits nowhere queues instead of refusing by name,
+still bounded by the job ad's inventory requirement, and stays
+queued until a listed node can run it or the operator cancels it (nothing
+re-judges fit when the ambiguity clears).
 This must be a dedicated pool whose schedd WRITE policy admits only the
 coordinator (and HTCondor itself): the transferred
 farmd envelope is not farmd-authenticated, so `allowed_submitters` in it is

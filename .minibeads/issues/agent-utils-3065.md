@@ -70,8 +70,9 @@ So, in order:
   by nothing — never a transient unit plus a self-spawned orphan.
   Every entry point that exports a compiler wrapper exports the whole
   store identity with it or exports no wrapper; wrkslots slot builds
-  already refuse the silent default-store fallback, and shells,
-  farm jobs, and ad-hoc builds owe the same rule.
+  already go uncached rather than fall back to the silent default
+  store (no wrapper exported at all), and shells, farm jobs, and
+  ad-hoc builds owe the same rule.
 - Retire a duplicate store only after identifying its writers.
   Deleting the store a stale environment still writes to recreates it
   on the next build; the writer is the defect.
@@ -181,10 +182,11 @@ publishes, and no claim here implies coverage of a private one.
 
 # Acceptance Criteria
 
-- A probe names the resolved store identity for a slot build, a shell
-  build, and a farm job, and all three agree or the disagreement is a
-  named finding; no entry point exports a compiler wrapper without
-  its cache directory.
+- A probe names the resolved store identity for a slot build and a
+  shell build, and they agree or the disagreement is a named finding;
+  a farm job names no store at all while the compiler cache stays out
+  of farm version 1, and joins the probe only if that changes. No
+  entry point exports a compiler wrapper without its cache directory.
 - Exactly one compiler-cache store and daemon per filesystem on the
   worker, its budget, trigger, config, and documentation in
   agreement, and each tier's budget and retention written where its

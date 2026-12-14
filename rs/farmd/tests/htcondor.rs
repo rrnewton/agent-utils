@@ -237,7 +237,12 @@ impl Farm {
         std::fs::write(&self.backend, cfg.to_string()).unwrap();
     }
     fn submit(&self, key: &str) -> Value {
-        self.ok(&[
+        let (ok, out, err) = self.submit_raw(key);
+        assert!(ok, "submit {key}: {err}");
+        serde_json::from_str(&out).unwrap()
+    }
+    fn submit_raw(&self, key: &str) -> (bool, String, String) {
+        self.cli(&[
             "submit",
             "--idempotency-key",
             key,
@@ -954,8 +959,7 @@ fn inventory_is_required_and_an_ambiguous_node_is_dropped_and_named() {
 
     // Two nodes: ambiguous names sorted whatever order the config
     // and the collector use, and the honest node beside an ambiguous
-    // one is still shown and fittable (a non-empty view that did not
-    // fit would refuse the submit by name).
+    // one is still shown and fittable.
     let f = Farm::new("two-nodes");
     f.set_inventory(Some(json!(["ep2", "ep1"])));
     f.set_ads(json!([
@@ -977,4 +981,51 @@ fn inventory_is_required_and_an_ambiguous_node_is_dropped_and_named() {
     assert_eq!(q["workers"][0]["id"], "ep2", "{q}");
     assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "{q}");
     assert_eq!(f.submit("fits-elsewhere")["workers_registered"], 1);
+
+    // The blocking case a fittable survivor evades: ep1 is the only
+    // node that fits (the honest ad carries `linux`) and one inserted
+    // ad makes it ambiguous, while honest ep2 does not fit. Judging
+    // fit on the survivors alone refused this `no-worker-can-fit`,
+    // so the inserted ad bought exactly the submit denial of service
+    // the design rejects. Control first, without which the submit
+    // below passes vacuously if ep2 fits after all: ep2 alone, no
+    // ambiguity, refuses by name.
+    let mut nonfitting = startd_ad(Some("slot1@two"), "ep2");
+    nonfitting["FarmLabels"] = json!("other");
+    f.set_ads(json!([nonfitting.clone()]));
+    let (ok, _, err) = f.submit_raw("nonfitting-alone");
+    assert!(!ok && err.contains("no-worker-can-fit"), "{err}");
+    f.set_ads(json!([
+        nonfitting,
+        startd_ad(Some("slot1@one"), "ep1"),
+        inflated(Some("slot1@fake"), "ep1"),
+    ]));
+    let q = f.ok(&["queue"]);
+    assert_eq!(q["workers"].as_array().unwrap().len(), 1, "{q}");
+    assert_eq!(q["workers"][0]["id"], "ep2", "{q}");
+    assert_eq!(q["ambiguous_nodes"], json!(["ep1"]), "{q}");
+    // Health drops the ambiguous node from its counts too, unnamed:
+    // one worker, ep2, not two and not the inflated claim. Exit may
+    // be degraded (2), so the JSON is read, not the status.
+    let (_, out, err) = f.cli(&["health"]);
+    let h: Value = serde_json::from_str(&out).unwrap_or_else(|_| panic!("health: {err} {out}"));
+    assert_eq!(h["backend"]["reachable"], true, "{h}");
+    assert_eq!(h["workers"]["total"], 1, "{h}");
+    assert_eq!(h["workers"]["items"].as_array().unwrap().len(), 1, "{h}");
+    assert_eq!(h["workers"]["items"][0]["id"], "ep2", "{h}");
+    let body = f.submit("ambiguous-fits-honest-does-not");
+    assert_eq!(body["workers_registered"], 1, "{body}");
+    assert_eq!(body["job"]["state"], "queued", "{body}");
+    // Still bounded by the inventory, never widened by the ambiguity.
+    let sub = std::fs::read_to_string(
+        f.dir
+            .join("state/spool")
+            .join(body["job"]["id"].as_str().unwrap())
+            .join("job.sub"),
+    )
+    .unwrap();
+    assert!(
+        sub.contains("member(FarmNode, {\"ep2\", \"ep1\"})"),
+        "{sub}"
+    );
 }

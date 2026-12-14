@@ -12,15 +12,20 @@ the change that earns it, with every version copy (manifests, runtime constants,
 - **Breaking:** the HTCondor backend's `inventory` is required
   non-empty, with no discovery opt-out. A config that relied on an
   empty or absent list now refuses by name at load
-  (`bad-config: inventory is empty`) for every verb, `health`
-  included; the submit requirement, ad filter, and worker claims no
+  (`bad-config: inventory is empty`) for every backend-config verb,
+  `health` included (the wrapper and `attrs` load a worker config,
+  not this one); the submit requirement, ad filter, and worker claims no
   longer have an empty-list branch.
 - A listed node whose collector ads do not all parse to one `Name`
   root (more than one root, or any missing or malformed `Name`) is
   dropped from the worker view and named in `queue`'s new
   always-present `ambiguous_nodes`, names only, instead of the
   largest ad winning. Ambiguity is never an error and never blocks a
-  submit; health counts drop the node without naming it. Collector
+  submit: while any listed node is ambiguous the static fit refusal
+  is suspended outright, since the survivors alone cannot establish
+  that nothing fits — so a job that fits nowhere queues, still
+  bounded by the inventory requirement, instead of refusing by name.
+  Health counts drop the node without naming it. Collector
   identity is self-asserted on the pinned HTCondor, so this is a
   filter, not authentication (HTCONDOR.md gap 6).
 - The front door matches the measured proof: top help, the embedded
