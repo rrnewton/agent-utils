@@ -72,6 +72,9 @@ def _record(root: Path, filename: str, record_id: str = "ws-alpha", *,
 def _agents(tmp_path: Path, host: str, rows: list[dict[str, object]]) -> str:
     path = tmp_path / f"agents-{host.replace(' ', '-')}.json"
     path.write_text(json.dumps(rows), encoding="utf-8")
+    # Exactly 24 hours before NOW (and not future for any injected now):
+    # fixtures must not age with the wall clock that runs them.
+    os.utime(path, (1796911200.0, 1796911200.0))
     return f"{host}={path}"
 
 
@@ -382,3 +385,19 @@ def test_a_stale_capture_alarms_instead_of_reading_clean(tmp_path: Path) -> None
     assert [a["kind"] for a in _report(done)["alarms"]] == ["stale_capture"]
     fresh = _run(tmp_path, [tmp_path], [spec], "--capture-max-age-hours", "0")
     assert fresh.returncode == 0, fresh.stdout + fresh.stderr
+
+def test_capture_age_bounds_and_future_captures(tmp_path: Path) -> None:
+    _record(tmp_path, "agent-utils-1.md")
+    spec = _agents(tmp_path, "primary", [_agent("lane-a")])
+    path = Path(spec.partition("=")[2])
+    for bad in ("-1", "nan", "inf"):
+        done = _run(tmp_path, [tmp_path], [spec], "--capture-max-age-hours", bad)
+        assert done.returncode == 2, (bad, done.stdout + done.stderr)
+    future = 1796997600.0 + 3600  # an hour after NOW
+    os.utime(path, (future, future))
+    done = _run(tmp_path, [tmp_path], [spec])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert [a["kind"] for a in _report(done)["alarms"]] == ["future_capture"]
+    skewed = 1796997600.0 + 60  # ordinary clock skew stays clean
+    os.utime(path, (skewed, skewed))
+    assert _run(tmp_path, [tmp_path], [spec]).returncode == 0

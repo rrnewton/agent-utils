@@ -63,6 +63,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -394,7 +396,11 @@ def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[Inp
             errors.append(InputError(str(path), "agents-json", f"host {host!r} given twice"))
             continue
         try:
-            document: object = json.loads(path.read_text(encoding="utf-8"))
+            # Stat the open file, so a capture replaced or removed after
+            # the read cannot race the age check or crash it.
+            with path.open(encoding="utf-8") as handle:
+                captured = os.fstat(handle.fileno()).st_mtime
+                document: object = json.loads(handle.read())
         except (OSError, json.JSONDecodeError) as error:
             errors.append(InputError(str(path), "agents-json", str(error)))
             continue
@@ -423,7 +429,7 @@ def load_agents(specs: list[str]) -> tuple[dict[str, dict[str, Agent]], list[Inp
             status = row.get("agent_status")
             agents[name] = Agent(name, lifecycle, status if isinstance(status, str) else "")
         registries[host] = agents
-        captured_at[host] = path.stat().st_mtime
+        captured_at[host] = captured
     return registries, errors, captured_at
 
 
@@ -639,6 +645,16 @@ def render_text(report: Object) -> str:
     return "\n".join(out) + "\n"
 
 
+def _capture_max_age(value: str) -> float:
+    try:
+        hours = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected hours, got {value!r}") from None
+    if not math.isfinite(hours) or hours < 0:
+        raise argparse.ArgumentTypeError("expected finite hours >= 0 (0 disables)")
+    return hours
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -655,9 +671,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="schema-1 baseline from an earlier --write-baseline, to diff against")
     parser.add_argument("--write-baseline", default="", metavar="FILE",
                         help="write the current records as a schema-1 baseline after any diff")
-    parser.add_argument("--capture-max-age-hours", type=float, default=24.0, metavar="HOURS",
+    parser.add_argument("--capture-max-age-hours", type=_capture_max_age,
+                        default=24.0, metavar="HOURS",
                         help="alarm when an --agents-json file is older than this by mtime "
-                             "(default 24; 0 disables). A clean nightly on yesterday's "
+                             "(default 24; 0 disables); a capture over five minutes in "
+                             "the future alarms too. A clean nightly on yesterday's "
                              "captures is not clean (#2954)")
     parser.add_argument("--json", action="store_true", help="print the schema-1 report as JSON")
     args = parser.parse_args(argv)
@@ -678,7 +696,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.capture_max_age_hours > 0:
         for host in sorted(captured_at):
             age = now.timestamp() - captured_at[host]
-            if age > args.capture_max_age_hours * 3600:
+            if age < -300:
+                alarms.append(_note(
+                    "future_capture", None,
+                    f"capture for host {host!r} is {-age / 3600:.1f} hours in the future; "
+                    "its clock or copy is wrong, so its liveness is unproven",
+                    host=host))
+            elif age > args.capture_max_age_hours * 3600:
                 alarms.append(_note(
                     "stale_capture", None,
                     f"capture for host {host!r} is {age / 3600:.1f} hours old "
