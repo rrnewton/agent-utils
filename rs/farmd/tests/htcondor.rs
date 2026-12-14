@@ -569,6 +569,38 @@ fn wrapper_rechecks_the_box_not_the_ad() {
 }
 
 #[test]
+fn device_profile_refuses_in_attrs_and_wrapper() {
+    // #3066 farmd-device-profiles: HTCondor is the untrusted tier,
+    // so the grant refuses by name on both surfaces, explicitly.
+    let f = Farm::new("device");
+    f.submit("kvm");
+    let mut cfg: Value =
+        serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+    cfg["profiles"]["check"] = json!({"argv": ["/guest"], "classes": ["ci", "batch"],
+        "executor": {"kind": "podman",
+            "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+            "devices": [{"path": "/dev/kvm", "access": "rw"}]}});
+    std::fs::write(&f.worker, cfg.to_string()).unwrap();
+    let e = farmd::htcondor::startd_attrs(&f.worker, "ep1").unwrap_err();
+    assert!(e.starts_with("device-scheduler-unproven"), "{e}");
+    f.run_wrapper("job-000001", 0);
+    assert!(
+        !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
+        "device profile ran on the untrusted tier"
+    );
+    f.schedd("job-000001", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("device-scheduler-unproven"),
+        "{st}"
+    );
+}
+
+#[test]
 fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
     // periodic_remove evaluates periodically: an extra start must run
     // nothing in the wrapper and honour no upload at the coordinator.

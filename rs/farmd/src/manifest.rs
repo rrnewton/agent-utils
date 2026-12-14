@@ -28,8 +28,17 @@
 use crate::*;
 use std::collections::BTreeSet;
 
-/// Profile manifest schema, and its hash domain.
-pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v1";
+/// Profile manifest schema, and its hash domain. v2 adds devices,
+/// capabilities, and seccomp: same-domain encodings of two shapes is
+/// a collision argument nobody should have to make.
+pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v2";
+/// The one containment recipe this farmd runs. 2 is the device flag
+/// and the widened containers.conf pin (#3066
+/// farmd-device-profiles); validation requires it exactly, so every
+/// fingerprint changed once, empty grants included, and no
+/// conditional encoding spares the default. Nothing was wired to a
+/// cache when this bumped, so no live result was invalidated.
+pub const SANDBOX_VERSION: u64 = 2;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -481,6 +490,31 @@ fn check_no_ambient_cache(kind: &str, env: &[EnvVar]) -> Result<(), String> {
     }
 }
 
+/// The syscall policy a profile runs under. A struct now so a future
+/// pinned profile is `{kind: "profile", sha256: <content hash>}` with
+/// no encoding change; that knob, when a workload names one, must hash
+/// profile *content* and hand the runtime those bytes, never a path
+/// re-read at spawn. Today only `runtime-default` with no hash
+/// validates — the settled runtime's default, ambient per box and
+/// said as such, not a pinned builtin.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SeccompPolicy {
+    /// `runtime-default` today.
+    pub kind: String,
+    /// Content SHA-256 of a pinned profile; `None` today.
+    pub sha256: Option<String>,
+}
+impl SeccompPolicy {
+    /// The one policy this farmd runs.
+    pub fn runtime_default() -> Self {
+        Self {
+            kind: "runtime-default".into(),
+            sha256: None,
+        }
+    }
+}
+
 /// Everything about a worker profile that can change what a job computes.
 /// Built and kept on the worker; [`Self::fingerprint`] is what travels.
 ///
@@ -493,9 +527,11 @@ pub struct ProfileManifest {
     /// [`PROFILE_SCHEMA`].
     pub schema: String,
     /// Version of farmd's containment recipe (flags, mounts, fixed
-    /// hostname/uid, mtime handling). Bump it whenever the recipe changes
-    /// anything a job can observe; that is what keeps a runtime-flag fix
-    /// from silently inheriting results produced without it.
+    /// hostname/uid, mtime handling): [`SANDBOX_VERSION`] exactly,
+    /// never caller-chosen. Bump that constant whenever the recipe
+    /// changes anything a job can observe; that is what keeps a
+    /// runtime-flag fix from silently inheriting results produced
+    /// without it.
     pub sandbox_version: u64,
     /// `podman` or `docker`: user mapping and injected files differ.
     pub executor: String,
@@ -517,6 +553,26 @@ pub struct ProfileManifest {
     pub network: String,
     /// Container pids limit: a job can observe it by hitting it.
     pub pids: u64,
+    /// Explicit allowlisted device grants, the executor's shared
+    /// type and validation, required in the record (empty encodes
+    /// as a zero count, never omitted). Device `rdev` and mode stay
+    /// out: the allowlist fixes the one and the other is host
+    /// accident. Fingerprinting the grant separates device from
+    /// non-device, not kernel from kernel: host kernel, KVM, and CPU
+    /// features are undeclared inputs a hermetic device job would
+    /// carry into a farm cache, so cache wiring must settle device
+    /// cacheability (a repeated `devices` term on [`JobManifest`],
+    /// uncacheable, is the recommendation) before it caches one.
+    pub devices: Vec<executor::DeviceGrant>,
+    /// Named capabilities beside `--cap-drop=ALL`: must be empty
+    /// today, since no named workload needs one and a speculative
+    /// capability surface is the privileged flag one field at a
+    /// time. Canonical spelling settled now so the follow-up does
+    /// not re-decide identity: uppercase, no `CAP_` prefix, sorted
+    /// by the encoder, distinct.
+    pub capabilities: Vec<String>,
+    /// Syscall policy; `runtime-default` today.
+    pub seccomp: SeccompPolicy,
     /// Hermetic, cached-dev, or buck-re, with the worker-only payload.
     pub mode: RunMode,
 }
@@ -532,7 +588,7 @@ impl ProfileManifest {
                 && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         };
         if self.schema != PROFILE_SCHEMA
-            || self.sandbox_version == 0
+            || self.sandbox_version != SANDBOX_VERSION
             || !matches!(self.executor.as_str(), "podman" | "docker")
             || self.platform.is_empty()
             || self.platform.len() > 64
@@ -579,6 +635,25 @@ impl ProfileManifest {
                 self.executor
             ));
         }
+        // The manifest must not hash a shape the executor refuses:
+        // the shared allowlist and shape check, verbatim.
+        if let Some(e) =
+            executor::device_shape_error(&self.devices, &self.executor, &self.network, false, false)
+        {
+            return Err(e);
+        }
+        if !self.capabilities.is_empty() {
+            return Err(format!(
+                "capabilities-unproven: {:?} (cap-drop ALL stands; a capability knob waits for a named workload)",
+                self.capabilities
+            ));
+        }
+        if self.seccomp != SeccompPolicy::runtime_default() {
+            return Err(format!(
+                "seccomp-unproven: kind {:?} sha256 {:?} (only runtime-default, no hash, runs today)",
+                self.seccomp.kind, self.seccomp.sha256
+            ));
+        }
         // Thread caps are the landed executor's, derived per job
         // from keyed millicores (`cpuset::thread_env`, set over the
         // image); a profile pinning one would fingerprint an
@@ -616,6 +691,30 @@ impl ProfileManifest {
             e.str(&v.key).str(&v.value);
         }
         e.str(&self.network).u64(self.pids);
+        // Unconditional, empty included: count(0), count(0),
+        // "runtime-default", false. A fingerprint that sometimes
+        // omits its device fields is a second scheme to get wrong.
+        let mut devices: Vec<&executor::DeviceGrant> = self.devices.iter().collect();
+        devices.sort_by(|a, b| a.path.cmp(&b.path));
+        e.count(devices.len());
+        for d in devices {
+            e.str(&d.path).str(&d.access);
+        }
+        let mut capabilities: Vec<&String> = self.capabilities.iter().collect();
+        capabilities.sort();
+        e.count(capabilities.len());
+        for c in capabilities {
+            e.str(c);
+        }
+        e.str(&self.seccomp.kind);
+        match &self.seccomp.sha256 {
+            None => {
+                e.bool(false);
+            }
+            Some(h) => {
+                e.bool(true).hash(h);
+            }
+        }
         self.mode.encode(&mut e);
         Ok(sha256_hex(&e.0))
     }

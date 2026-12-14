@@ -8,7 +8,10 @@
 //! Containers get the profile's network mode (`none` by default), no runtime
 //! socket, a read-only root, a bounded tmpfs `/tmp`, and exactly two
 //! host bind mounts: the attempt work directory (writable) and the
-//! verified checkout (read-only). Ungoverned container disk has no
+//! verified checkout (read-only). A profile may also name explicit
+//! allowlisted devices (default empty; today `/dev/kvm` `rw`,
+//! ungoverned rootless Podman at network none only, host-probed per
+//! attempt) — never a privileged flag. Ungoverned container disk has no
 //! hard quota; a governed Podman job (`network="none"` only) runs
 //! with `--cgroups=split` inside its job cgroup, over the ext4-image
 //! `/work`. Only the ID the runtime recorded for the attempt farmd
@@ -33,6 +36,231 @@ fn pids_default() -> u64 {
     512
 }
 
+/// One explicit device grant in a worker profile (#3066
+/// farmd-device-profiles). The operator selects from a closed in-code
+/// allowlist, never invents a path: today exactly `/dev/kvm` with
+/// access `rw`. Default empty everywhere; there is no privileged,
+/// capability, seccomp, or group field beside it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceGrant {
+    /// Exact allowlisted host path, matched as a string (no
+    /// normalisation, so `/dev/../dev/kvm` and `/dev/kvm/` refuse).
+    pub path: String,
+    /// Named access the allowlist entry offers (`rw` for KVM; `m`
+    /// is never offered).
+    pub access: String,
+}
+
+#[derive(Clone, Copy)]
+enum DeviceProbe {
+    Kvm,
+}
+struct AllowedDevice {
+    path: &'static str,
+    major: u32,
+    minor: u32,
+    access: &'static [&'static str],
+    label: &'static str,
+    probe: DeviceProbe,
+}
+/// The whole allowlist. A new entry is its own rootless probe and
+/// security call, not a config edit.
+const DEVICES: &[AllowedDevice] = &[AllowedDevice {
+    path: "/dev/kvm",
+    major: 10,
+    minor: 232,
+    access: &["rw"],
+    label: "dev-kvm",
+    probe: DeviceProbe::Kvm,
+}];
+
+/// Validate grants against the allowlist, shared verbatim by worker
+/// config and the profile manifest so the two cannot drift.
+pub fn validate_devices(devices: &[DeviceGrant]) -> Result<(), String> {
+    if devices.len() > 4 {
+        return Err(format!(
+            "device-too-many: {} grants, at most 4",
+            devices.len()
+        ));
+    }
+    for (i, g) in devices.iter().enumerate() {
+        let Some(a) = DEVICES.iter().find(|a| a.path == g.path) else {
+            return Err(format!(
+                "device-not-allowlisted: {:?} (exact allowlisted paths only: {})",
+                g.path,
+                DEVICES
+                    .iter()
+                    .map(|a| a.path)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        };
+        if !a.access.contains(&g.access.as_str()) {
+            return Err(format!(
+                "device-access-refused: {} access {:?}, want one of {:?}",
+                g.path, g.access, a.access
+            ));
+        }
+        if devices[..i].iter().any(|d| d.path == g.path) {
+            return Err(format!("device-duplicate: {}", g.path));
+        }
+    }
+    Ok(())
+}
+
+/// The generated label for an allowlisted path, if it is one.
+pub fn device_label(path: &str) -> Option<&'static str> {
+    DEVICES.iter().find(|a| a.path == path).map(|a| a.label)
+}
+/// Every generated device label; a typed one in `cfg.labels` refuses.
+pub fn device_labels() -> Vec<&'static str> {
+    DEVICES.iter().map(|a| a.label).collect()
+}
+
+/// Why a device grant refuses in this shape, if so. Only the probed
+/// shape runs: ungoverned rootless Podman, `network="none"`, no
+/// Podman service (the service, not the probed client, would resolve
+/// the path, and farmd's containers.conf pin cannot reach it). A host
+/// grant would be dishonest — host code can already open the device —
+/// and Docker, the OCI runner, egress/host network, and governed
+/// nesting are each unproven with a device, by name.
+pub fn device_shape_error(
+    devices: &[DeviceGrant],
+    kind: &str,
+    network: &str,
+    governed: bool,
+    container_host: bool,
+) -> Option<String> {
+    if devices.is_empty() {
+        return None;
+    }
+    if let Err(e) = validate_devices(devices) {
+        return Some(e);
+    }
+    if kind != "podman" {
+        return Some(format!(
+            "device-executor-unproven: {kind} (devices are ungoverned rootless podman only; no host fallback)"
+        ));
+    }
+    if network != "none" {
+        return Some(format!(
+            "device-network-unproven: network {network:?} (only network none is proven with a device)"
+        ));
+    }
+    if governed {
+        return Some(
+            "device-governed-unproven: a governed container's device cgroup is unprobed; ungoverned only"
+                .into(),
+        );
+    }
+    container_host.then(|| {
+        "device-runtime-service-unproven: CONTAINER_HOST names a podman service, which would resolve the device path and apply its own settled config; unset it".to_string()
+    })
+}
+
+/// What a host device probe saw. Host open only: in-container use is
+/// the recorded acceptance probe and the job's own assertion.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeviceSeen {
+    /// Allowlisted path.
+    pub path: String,
+    /// Generated label.
+    pub label: String,
+    /// Device major.
+    pub major: u32,
+    /// Device minor.
+    pub minor: u32,
+    /// Permission bits as seen on the host.
+    pub mode: u32,
+    /// `KVM_GET_API_VERSION` for KVM.
+    pub api_version: Option<i32>,
+}
+
+fn device_open_error(path: &str, e: &std::io::Error) -> String {
+    let errno = e.raw_os_error().unwrap_or(0);
+    match errno {
+        libc::ENOENT => format!("device-absent: {path} (errno {errno})"),
+        libc::EACCES | libc::EPERM => {
+            format!("device-denied: {path} open refused (errno {errno}: {e})")
+        }
+        _ => format!("device-open-failed: {path} (errno {errno}: {e})"),
+    }
+}
+
+/// Probe one path against an expected identity: `lstat` (a symlink
+/// refuses, never followed), a character device with exactly the
+/// allowlisted `rdev`, an `O_RDWR|O_CLOEXEC|O_NOFOLLOW` open whose
+/// own `fstat` still agrees, then the entry's cheap identity ioctl.
+/// Root-owned `/dev` is trusted between this probe and `podman run`;
+/// that window is stated, not engineered around. No `KVM_CREATE_VM`
+/// routinely — proving the ioctl path in-container was the one-off
+/// acceptance probe's job.
+fn probe_path(
+    path: &str,
+    major: u32,
+    minor: u32,
+    probe: Option<DeviceProbe>,
+) -> Result<(u32, Option<i32>), String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let identity = |m: &std::fs::Metadata| -> Result<u32, String> {
+        let (maj, min) = (libc::major(m.rdev()) as u32, libc::minor(m.rdev()) as u32);
+        if m.file_type().is_symlink()
+            || !m.file_type().is_char_device()
+            || (maj, min) != (major, minor)
+        {
+            return Err(format!(
+                "device-identity-mismatch: {path} symlink={} char={} rdev {maj}:{min}, want a character device {major}:{minor}",
+                m.file_type().is_symlink(),
+                m.file_type().is_char_device()
+            ));
+        }
+        Ok(m.mode() & 0o7777)
+    };
+    let meta = std::fs::symlink_metadata(path).map_err(|e| device_open_error(path, &e))?;
+    identity(&meta)?;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| device_open_error(path, &e))?;
+    let mode = identity(&f.metadata().map_err(|e| device_open_error(path, &e))?)?;
+    let api = match probe {
+        Some(DeviceProbe::Kvm) => {
+            // KVM_GET_API_VERSION is _IO(0xAE, 0x00), argument 0:
+            // the kernel refuses a nonzero one, and a variadic call
+            // without it passes whatever was in the register.
+            let v =
+                unsafe { libc::ioctl(f.as_raw_fd(), 0xAE00 as libc::c_ulong, 0 as libc::c_ulong) };
+            if v != 12 {
+                return Err(format!(
+                    "device-identity-mismatch: {path} KVM_GET_API_VERSION {v} (errno {}), want 12",
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                ));
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    Ok((mode, api))
+}
+
+/// Probe one configured grant on the host (open, not existence).
+pub fn probe_device(g: &DeviceGrant) -> Result<DeviceSeen, String> {
+    validate_devices(std::slice::from_ref(g))?;
+    let a = DEVICES.iter().find(|a| a.path == g.path).unwrap();
+    let (mode, api_version) = probe_path(a.path, a.major, a.minor, Some(a.probe))?;
+    Ok(DeviceSeen {
+        path: a.path.into(),
+        label: a.label.into(),
+        major: a.major,
+        minor: a.minor,
+        mode,
+        api_version,
+    })
+}
+
 /// How one worker profile runs. `host` (default), `podman`, `docker`, or
 /// `oci-runner` (doctor/inspect only; jobs refuse, limits unenforced).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -55,6 +283,12 @@ pub struct Executor {
     /// `run/`), so a worker need not share the operator's store.
     #[serde(default)]
     pub storage_root: Option<PathBuf>,
+    /// Explicit allowlisted device grants, default empty. Skipped
+    /// when empty, so a default `container.json` is byte-identical;
+    /// an old farmd retains a device record as unparsable rather
+    /// than mis-reaping it (`deny_unknown_fields`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub devices: Vec<DeviceGrant>,
 }
 
 impl Default for Executor {
@@ -65,6 +299,7 @@ impl Default for Executor {
             binary: None,
             pids: pids_default(),
             storage_root: None,
+            devices: vec![],
         }
     }
 }
@@ -193,9 +428,19 @@ fn podman_pin() -> Result<i32, String> {
         // pasta_options empty too: settled config must not widen the
         // egress shape farmd pins on the command line (port forwarding
         // or a host mapping included). Client-side only, which is why
-        // egress refuses under CONTAINER_HOST (see `network_arg`).
-        f.write_all(b"[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n")
-            .map_err(&bad)?;
+        // egress and devices refuse under CONTAINER_HOST. The
+        // containers keys are the same rule for the grant itself
+        // (#3066 farmd-device-profiles): settled config naming
+        // default devices, volumes, privileged, annotations (which
+        // can carry keep-original-groups), or cgroup writes would
+        // hand a profile exactly what farmd never declared, so the
+        // override empties them and only farmd's own argv grants.
+        // Seccomp stays the settled runtime default, said as such:
+        // no override value here is proven to mean the builtin.
+        f.write_all(
+            b"[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n[containers]\ndevices=[]\nvolumes=[]\nprivileged=false\nannotations=[]\ncgroup_conf=[]\n",
+        )
+        .map_err(&bad)?;
         let seals =
             libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
         if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
@@ -253,6 +498,17 @@ impl Executor {
                 }
             }
             other => return bad(format!("unknown executor kind {other:?}")),
+        }
+        // Network and governor cross-checks live in `load_config`,
+        // which can see them; the allowlist and kind refuse here.
+        if let Err(e) = validate_devices(&self.devices) {
+            return bad(e);
+        }
+        if !self.devices.is_empty() && self.kind != "podman" {
+            return bad(format!(
+                "device-executor-unproven: {} (devices are ungoverned rootless podman only; no host fallback)",
+                self.kind
+            ));
         }
         Ok(())
     }
@@ -787,8 +1043,20 @@ impl Executor {
                         match info.limits_error(&self.kind, cpuset) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: {}, read-only root, cap-drop ALL, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; {}, farmd never pulls or prunes",
+                                "  capabilities: {}, read-only root, cap-drop ALL{}, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; {}, farmd never pulls or prunes",
                                 network_capability(network),
+                                if self.devices.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        ", devices {}",
+                                        self.devices
+                                            .iter()
+                                            .map(|d| format!("{}:{}", d.path, d.access))
+                                            .collect::<Vec<_>>()
+                                            .join(",")
+                                    )
+                                },
                                 if cpuset {
                                     "+cpuset"
                                 } else {
@@ -830,6 +1098,36 @@ impl Executor {
                     .into(),
             );
             healthy = false;
+        }
+        // The host device, opened: doctor starts no container, so
+        // this never claims in-container use.
+        match device_shape_error(&self.devices, &self.kind, network, governed, container_host) {
+            Some(e) => {
+                lines.push(format!("  {e}: jobs refuse"));
+                healthy = false;
+            }
+            None => {
+                for g in &self.devices {
+                    match probe_device(g) {
+                        Ok(s) => lines.push(format!(
+                            "  device {}:{} label {} host probe ok (rdev {}:{}, mode {:04o}{}); host open proven, in-container use is the recorded acceptance probe and the job's own assertion, doctor starts no container",
+                            g.path,
+                            g.access,
+                            s.label,
+                            s.major,
+                            s.minor,
+                            s.mode,
+                            s.api_version
+                                .map(|v| format!(", KVM API {v}"))
+                                .unwrap_or_default()
+                        )),
+                        Err(e) => {
+                            lines.push(format!("  {e}: jobs refuse"));
+                            healthy = false;
+                        }
+                    }
+                }
+            }
         }
         (lines, healthy)
     }
@@ -1097,6 +1395,8 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
         };
         let recorded = serde_json::from_str::<Recorded>(&text).ok().filter(|r| {
             matches!(r.executor.kind.as_str(), "podman" | "docker")
+                && validate_devices(&r.executor.devices).is_ok()
+                && (r.executor.devices.is_empty() || r.executor.kind == "podman")
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -1225,6 +1525,17 @@ pub fn plan(
             })
             .collect()
     };
+    // Rechecked here so no construction path grants a device by
+    // accident: config load is not the only caller.
+    if let Some(e) = device_shape_error(
+        &ex.devices,
+        &ex.kind,
+        network,
+        governed.is_some(),
+        std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty()),
+    ) {
+        return Err(e);
+    }
     if ex.kind == "host" {
         let argv = expand(&work.to_string_lossy(), &checkout.to_string_lossy());
         let mut c = Command::new(&argv[0]);
@@ -1277,6 +1588,12 @@ pub fn plan(
     };
     let network_arg = network_arg(network, &ex.kind, container_host)?;
     ex.preflight(cpus.is_some(), governed.is_some())?;
+    // Per attempt, after rootless is proven: an absent, denied, or
+    // wrong device is could-not-run by name, never a spawn without
+    // it or a host fallback.
+    for g in &ex.devices {
+        probe_device(g)?;
+    }
     if let Some(e) = ex.ambient_error() {
         return Err(e);
     }
@@ -1339,6 +1656,15 @@ pub fn plan(
     .into();
     args.push(network_arg);
     args.extend(podman_isolation_args(&ex.kind, network));
+    // Exactly one flag per grant, sorted, and nothing else changed:
+    // `--cap-drop=ALL` above stands unamended, no capability,
+    // seccomp, group, or device-cgroup flag rides along. Empty
+    // grants leave the vector byte-identical.
+    let mut devices: Vec<&DeviceGrant> = ex.devices.iter().collect();
+    devices.sort_by(|a, b| a.path.cmp(&b.path));
+    for g in devices {
+        args.push(format!("--device={}:{}:{}", g.path, g.path, g.access));
+    }
     if let Some(name) = &name {
         // Split, never the default: default Podman asks the user
         // manager for a scope outside the worker entirely. Split
@@ -1642,6 +1968,110 @@ mod tests {
             r#"{"executor":{"kind":"docker","image":null,"binary":null,"pids":32,"storage_root":null}}"#,
         )
         .unwrap();
-        assert!(r.name.is_none());
+        assert!(r.name.is_none() && r.executor.devices.is_empty());
+        // Empty grants serialise to the old record byte for byte.
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"docker","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
+    }
+
+    #[test]
+    fn device_allowlist_shape_and_probe_refusals() {
+        let kvm = DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        };
+        assert!(validate_devices(std::slice::from_ref(&kvm)).is_ok());
+        assert_eq!(device_label("/dev/kvm"), Some("dev-kvm"));
+        for (path, access, why) in [
+            ("dev/kvm", "rw", "device-not-allowlisted"),
+            ("/dev/*", "rw", "device-not-allowlisted"),
+            ("/dev/mem", "rw", "device-not-allowlisted"),
+            ("/dev/../dev/kvm", "rw", "device-not-allowlisted"),
+            ("/dev/kvm/", "rw", "device-not-allowlisted"),
+            ("/dev/kvm", "r", "device-access-refused"),
+            ("/dev/kvm", "w", "device-access-refused"),
+            ("/dev/kvm", "rwm", "device-access-refused"),
+            ("/dev/kvm", "m", "device-access-refused"),
+            ("/dev/kvm", "", "device-access-refused"),
+        ] {
+            let g = DeviceGrant {
+                path: path.into(),
+                access: access.into(),
+            };
+            let e = validate_devices(&[g]).unwrap_err();
+            assert!(e.starts_with(why), "{path} {access}: {e}");
+        }
+        assert!(validate_devices(&[kvm.clone(), kvm.clone()])
+            .unwrap_err()
+            .starts_with("device-duplicate"));
+        assert!(validate_devices(&vec![kvm.clone(); 5])
+            .unwrap_err()
+            .starts_with("device-too-many"));
+        // No privileged/capability/seccomp/group field exists, and
+        // the serde error names the one that was typed.
+        for field in ["privileged", "capabilities", "seccomp", "group_add"] {
+            let e =
+                serde_json::from_str::<Executor>(&format!(r#"{{"kind":"podman","{field}":true}}"#))
+                    .unwrap_err()
+                    .to_string();
+            assert!(e.contains(field), "{field}: {e}");
+        }
+        let one = std::slice::from_ref(&kvm);
+        assert!(device_shape_error(one, "podman", "none", false, false).is_none());
+        assert!(device_shape_error(&[], "host", "host", true, true).is_none());
+        for (kind, net, gov, host, why) in [
+            ("host", "none", false, false, "device-executor-unproven"),
+            ("docker", "none", false, false, "device-executor-unproven"),
+            (
+                "oci-runner",
+                "none",
+                false,
+                false,
+                "device-executor-unproven",
+            ),
+            ("podman", "egress", false, false, "device-network-unproven"),
+            ("podman", "host", false, false, "device-network-unproven"),
+            ("podman", "none", true, false, "device-governed-unproven"),
+            (
+                "podman",
+                "none",
+                false,
+                true,
+                "device-runtime-service-unproven",
+            ),
+        ] {
+            let e = device_shape_error(one, kind, net, gov, host).unwrap();
+            assert!(e.starts_with(why), "{kind} {net} {gov} {host}: {e}");
+        }
+        // Probe identity without weakening the allowlist: missing,
+        // regular file, symlink, wrong rdev, and a denied open.
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-device-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plain"), b"x").unwrap();
+        std::os::unix::fs::symlink("/dev/null", dir.join("link")).unwrap();
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        assert!(probe_path(&at("missing"), 10, 232, None)
+            .unwrap_err()
+            .starts_with("device-absent"));
+        for p in [at("plain"), at("link"), "/dev/null".to_string()] {
+            let e = probe_path(&p, 10, 232, None).unwrap_err();
+            assert!(e.starts_with("device-identity-mismatch"), "{p}: {e}");
+        }
+        // The same path at its real identity opens.
+        assert!(probe_path("/dev/null", 1, 3, None).is_ok());
+        assert!(
+            device_open_error("/dev/kvm", &std::io::Error::from_raw_os_error(libc::EACCES))
+                .starts_with("device-denied")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

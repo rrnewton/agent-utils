@@ -832,6 +832,18 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
         return Err(format!("bad-id: node {node:?} must be a safe id"));
     }
     let cfg = worker::load_config(worker_config)?;
+    // The untrusted tier refuses devices whole, by name, on the
+    // print-only surface too: silent omission would hide a device
+    // profile from the operator. A mixed box keeps a separate config.
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| !p.executor.devices.is_empty())
+    {
+        return Err(format!(
+            "device-scheduler-unproven: profile {name} grants a device; HTCondor is the untrusted tier and no device grant is proven there"
+        ));
+    }
     if cfg.labels.iter().any(|l| !safe_id(l)) {
         return Err(format!(
             "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
@@ -1829,6 +1841,12 @@ fn wrapper_run(
             job.spec.profile
         )
     })?;
+    if !profile.executor.devices.is_empty() {
+        return Err(format!(
+            "device-scheduler-unproven: profile {} grants a device; HTCondor is the untrusted tier and no device grant is proven there",
+            job.spec.profile
+        ));
+    }
     let r = &job.spec.resources;
     if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))
         || !profile.classes.contains(&job.spec.class)

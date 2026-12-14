@@ -592,9 +592,12 @@ Before touching the box:
 - [ ] Decisions recorded, not discovered: linger permission, the SSH
       credential and whether its restriction is proven, host-key
       provisioning, governor profile and `allow_no_session_idle`,
-      bundle cache on or off, and what work the box may take. No device
-      or privileged flag: profiles have no device field today, and a
-      workload that needs a device is its own go/no-go, not a flag.
+      bundle cache on or off, and what work the box may take. No
+      privileged flag: a profile's device grants are default-empty
+      and allowlisted (`/dev/kvm` only, ungoverned rootless Podman),
+      and a workload that needs one is its own go/no-go on this box —
+      named workload, owner security call, and the recorded probe
+      re-run here — not a flag flipped because the field exists.
 
 Standing it up, each step from the sections above:
 

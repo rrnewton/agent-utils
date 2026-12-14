@@ -44,12 +44,19 @@ both governed and manifest-bearing today.
 
 ## Three records, three hashes
 
-**Profile manifest** (`farmd/profile-manifest/v1`), built and kept on the
-worker: sandbox recipe version, executor (`podman|docker`), resolved
+**Profile manifest** (`farmd/profile-manifest/v2`), built and kept on the
+worker: sandbox recipe version (`SANDBOX_VERSION` 2 exactly), executor
+(`podman|docker`), resolved
 platform, image digest (64 hex; no name, no tag, and for a multi-arch
 index the resolved per-platform manifest — an index digest does not say
 which image ran), argv with container placeholders expanded, the explicit
-environment farmd sets, network mode, pids limit, and run mode with its
+environment farmd sets, network mode, pids limit, explicit allowlisted
+devices, capabilities (empty today), and seccomp (`runtime-default`
+today), all encoded unconditionally so a device profile fingerprints
+apart and every default changed once (#3066 farmd-device-profiles;
+nothing was wired to a cache when it bumped, and device cacheability —
+kernel, KVM, and CPU features are undeclared — must be settled before
+cache wiring caches a device job), and run mode with its
 worker-only payload (below). Only its SHA-256
 **fingerprint** is advertised. That preserves "never its argv" while
 making profile identity comparable: the coordinator can tell two `build`

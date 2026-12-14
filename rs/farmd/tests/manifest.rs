@@ -8,7 +8,7 @@ use farmd::manifest::*;
 fn profile() -> ProfileManifest {
     ProfileManifest {
         schema: PROFILE_SCHEMA.into(),
-        sandbox_version: 1,
+        sandbox_version: SANDBOX_VERSION,
         executor: "podman".into(),
         platform: "linux/amd64".into(),
         image_digest: "11".repeat(32),
@@ -27,6 +27,9 @@ fn profile() -> ProfileManifest {
         ],
         network: "none".into(),
         pids: 512,
+        devices: vec![],
+        capabilities: vec![],
+        seccomp: SeccompPolicy::runtime_default(),
         mode: RunMode::hermetic(),
     }
 }
@@ -111,13 +114,28 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
+    // v2 / sandbox 2, recomputed by the independent encoder (first
+    // checked against the v1 vectors it replaces): the empty grant
+    // encodes count(0), count(0), "runtime-default", false, so the
+    // default fingerprint changed exactly once too.
+    assert_eq!(SANDBOX_VERSION, 2);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "a0f7ec2db59e8464ddb7c2718224502c27ab49633580afc73a8227bc5ef0d157"
+        "3283592a5c71414d2e35827ed5667c8f7cd18386dc1e2a5df2515cb77c024378"
+    );
+    let mut p = profile();
+    p.devices = vec![farmd::executor::DeviceGrant {
+        path: "/dev/kvm".into(),
+        access: "rw".into(),
+    }];
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "a8d08d849e54f32192deaed19b2f946b42127f6527c33b323ebd23fa8b5de784",
+        "a device job can never inherit a non-device result"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "d929ceef8aa036b0ae806e6e729ab1be71155585c19358e91b0acaf74ebb3dbc"
+        "1eeea49ef384a65ae436ec956b4c48d609e858a23a8b52a1a7065a7c3fb24985"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -165,8 +183,7 @@ fn everything_observable_changes_the_hash() {
         "argv boundaries"
     );
     for f in [
-        (|p: &mut ProfileManifest| p.sandbox_version = 2) as fn(&mut ProfileManifest),
-        |p| p.executor = "docker".into(),
+        (|p: &mut ProfileManifest| p.executor = "docker".into()) as fn(&mut ProfileManifest),
         |p| p.platform = "linux/arm64".into(),
         |p| p.image_digest = "99".repeat(32),
         |p| p.env[0].value = "Europe/Paris".into(),
@@ -229,6 +246,98 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
         f(&mut p);
         assert!(p.fingerprint().is_err(), "{p:?}");
     }
+    // Devices, capabilities, seccomp, and the old recipe: a shape
+    // the executor refuses has no hash, by name. (Access and seccomp
+    // kind cannot move a valid hash today — `rw` and
+    // `runtime-default` are the only valid values — so they refuse
+    // instead; the fields are in the encoding for when they widen.)
+    fn kvm() -> farmd::executor::DeviceGrant {
+        farmd::executor::DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }
+    }
+    for (f, why) in [
+        (
+            (|p: &mut ProfileManifest| {
+                p.devices = vec![kvm()];
+                p.executor = "docker".into();
+            }) as fn(&mut ProfileManifest),
+            "device-executor-unproven",
+        ),
+        (
+            |p| {
+                p.devices = vec![kvm()];
+                p.network = "egress".into();
+            },
+            "device-network-unproven",
+        ),
+        (
+            |p| {
+                p.devices = vec![farmd::executor::DeviceGrant {
+                    path: "/dev/mem".into(),
+                    access: "rw".into(),
+                }]
+            },
+            "device-not-allowlisted",
+        ),
+        (
+            |p| {
+                p.devices = vec![farmd::executor::DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rwm".into(),
+                }]
+            },
+            "device-access-refused",
+        ),
+        (|p| p.devices = vec![kvm(), kvm()], "device-duplicate"),
+        (
+            |p| p.capabilities = vec!["SYS_ADMIN".into()],
+            "capabilities-unproven",
+        ),
+        (
+            |p| {
+                p.seccomp = SeccompPolicy {
+                    kind: "unconfined".into(),
+                    sha256: None,
+                }
+            },
+            "seccomp-unproven",
+        ),
+        (
+            |p| {
+                p.seccomp = SeccompPolicy {
+                    kind: "profile".into(),
+                    sha256: Some("ab".repeat(32)),
+                }
+            },
+            "seccomp-unproven",
+        ),
+        (|p| p.sandbox_version = 1, "bad-manifest"),
+        (|p| p.sandbox_version = 3, "bad-manifest"),
+        (
+            |p| p.schema = "farmd/profile-manifest/v1".into(),
+            "bad-manifest",
+        ),
+    ] {
+        let mut p = profile();
+        f(&mut p);
+        let e = p.fingerprint().unwrap_err();
+        assert!(e.starts_with(why), "{why}: {e}");
+    }
+    // No serde default lets an old record hash under the new scheme.
+    let mut v: serde_json::Value =
+        serde_json::from_str(&serde_json::to_string(&profile()).unwrap()).unwrap();
+    for field in ["devices", "capabilities", "seccomp"] {
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove(field);
+        assert!(
+            serde_json::from_value::<ProfileManifest>(old).is_err(),
+            "{field} optional"
+        );
+    }
+    v["privileged"] = true.into();
+    assert!(serde_json::from_value::<ProfileManifest>(v).is_err());
     let mut j = job();
     j.inputs[0].mount = "/checkout/data".into(); // nested under /checkout
     assert!(j.hash().is_err());

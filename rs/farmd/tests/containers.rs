@@ -217,6 +217,10 @@ const GUEST: &str = r#"
 #include <sys/wait.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/ioctl.h>
+#include <sys/sysmacros.h>
 static void dump(FILE *f, const char *dir, const char *name) {
     char path[640], buf[256] = "unreadable";
     snprintf(path, sizeof path, "%s/%s", dir, name);
@@ -284,6 +288,51 @@ int main(int argc, char **argv) {
         if (!fork()) { dup2(fileno(f), 1); execl("/nproc", "nproc", (char *)0); _exit(127); }
         int st = 0; wait(&st); fclose(f);
         return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 3;
+    }
+    if (argc > 1 && !strcmp(argv[1], "kvm")) {
+        FILE *f = fopen("/work/out.txt", "w");
+        struct stat st; int ls = lstat("/dev/kvm", &st);
+        fprintf(f, "lstat=%d errno=%d char=%d rdev=%u:%u mode=%04o uid=%d gid=%d\n",
+            ls, ls ? errno : 0, ls ? 0 : S_ISCHR(st.st_mode),
+            ls ? 0 : major(st.st_rdev), ls ? 0 : minor(st.st_rdev),
+            ls ? 0 : st.st_mode & 07777, ls ? -1 : (int)st.st_uid, ls ? -1 : (int)st.st_gid);
+        int fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+        int oe = fd < 0 ? errno : 0, api = -1, vm = -1, ve = 0;
+        if (fd >= 0) {
+            api = ioctl(fd, 0xAE00, 0L); /* KVM_GET_API_VERSION */
+            vm = ioctl(fd, 0xAE01, 0L); /* KVM_CREATE_VM, closed at once */
+            ve = vm < 0 ? errno : 0;
+            if (vm >= 0) close(vm);
+            close(fd);
+        }
+        fprintf(f, "open=%d errno=%d api=%d create_vm=%d vm_errno=%d\n",
+            fd >= 0, oe, api, vm >= 0, ve);
+        fprintf(f, "self uid=%d gid=%d groups=", getuid(), getgid());
+        gid_t g[64]; int ng = getgroups(64, g);
+        for (int i = 0; i < ng; i++) fprintf(f, "%d,", g[i]);
+        fputs("\n", f);
+        FILE *s = fopen("/proc/self/status", "r"); char line[256];
+        while (s && fgets(line, sizeof line, s))
+            if (!strncmp(line, "CapEff:", 7) || !strncmp(line, "NoNewPrivs:", 11)
+                || !strncmp(line, "Seccomp:", 8)) fputs(line, f);
+        if (s) fclose(s);
+        char ifs[256] = "";
+        struct if_nameindex *ix = if_nameindex();
+        if (ix) { for (int i = 0; ix[i].if_index; i++) { strcat(ifs, ix[i].if_name); strcat(ifs, ","); } }
+        int mk = mknod("/work/node", S_IFCHR | 0666, makedev(10, 232));
+        FILE *ro = fopen("/escape", "w");
+        fprintf(f, "ifs=%s mem=%d planted=%d root_writable=%d mknod=%d mknod_errno=%d\n",
+            ifs, access("/dev/mem", F_OK) == 0, access("/planted", F_OK) == 0,
+            ro != 0, mk == 0, mk ? errno : 0);
+        fputs("dev=", f);
+        DIR *d = opendir("/dev"); struct dirent *e;
+        char names[64][64]; int n = 0;
+        while (d && (e = readdir(d)) && n < 64)
+            if (e->d_name[0] != '.') snprintf(names[n++], 64, "%s", e->d_name);
+        for (int i = 0; i < n; i++) for (int j = i + 1; j < n; j++)
+            if (strcmp(names[i], names[j]) > 0) { char t[64]; strcpy(t, names[i]); strcpy(names[i], names[j]); strcpy(names[j], t); }
+        for (int i = 0; i < n; i++) fprintf(f, "%s,", names[i]);
+        fputs("\n", f); fclose(f); return 0;
     }
     char ifs[256] = "";
     struct if_nameindex *ix = if_nameindex();
@@ -945,6 +994,119 @@ fn container_config_refusals() {
         json!({"kind": "podman", "image": format!("localhost/x@sha256:{d}")})))}));
     let cfg = farmd::worker::load_config(&f).unwrap();
     assert!(cfg.profiles["p"].cpuset && cfg.cpuset_wanted());
+
+    // Devices (#3066 farmd-device-profiles): default empty, the one
+    // probed shape loads, every other shape refuses by name.
+    let image = format!("localhost/x@sha256:{d}");
+    let dev = |kind: &str, devices: Value| {
+        profile(
+            vec!["/g".into()],
+            json!({"kind": kind, "image": image, "binary": "/bin/true", "devices": devices}),
+        )
+    };
+    let kvm = json!([{"path": "/dev/kvm", "access": "rw"}]);
+    let f = farm.config(json!({"p": dev("podman", kvm.clone())}));
+    let cfg = farmd::worker::load_config(&f).unwrap();
+    assert_eq!(cfg.profiles["p"].executor.devices.len(), 1);
+    for (name, p, why) in [
+        (
+            "unlisted",
+            dev("podman", json!([{"path": "/dev/mem", "access": "rw"}])),
+            "device-not-allowlisted",
+        ),
+        (
+            "wildcard",
+            dev("podman", json!([{"path": "/dev/*", "access": "rw"}])),
+            "device-not-allowlisted",
+        ),
+        (
+            "relative",
+            dev("podman", json!([{"path": "dev/kvm", "access": "rw"}])),
+            "device-not-allowlisted",
+        ),
+        (
+            "mknod access",
+            dev("podman", json!([{"path": "/dev/kvm", "access": "rwm"}])),
+            "device-access-refused",
+        ),
+        (
+            "duplicate",
+            dev(
+                "podman",
+                json!([{"path": "/dev/kvm", "access": "rw"}, {"path": "/dev/kvm", "access": "rw"}]),
+            ),
+            "device-duplicate",
+        ),
+        (
+            "docker",
+            dev("docker", kvm.clone()),
+            "device-executor-unproven",
+        ),
+        (
+            "oci-runner",
+            dev("oci-runner", kvm.clone()),
+            "device-executor-unproven",
+        ),
+        (
+            "host",
+            profile(
+                vec!["/bin/true".into()],
+                json!({"kind": "host", "devices": kvm.clone()}),
+            ),
+            "device-executor-unproven",
+        ),
+        (
+            "privileged",
+            profile(
+                vec!["/g".into()],
+                json!({"kind": "podman", "image": image, "privileged": true}),
+            ),
+            "privileged",
+        ),
+    ] {
+        let f = farm.config(json!({"p": p}));
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(e.contains(why), "{name}: {e} want {why}");
+    }
+    // Cross-field shapes: network, governor, a typed label, and no
+    // label room for the generated one.
+    let edit = |f: &Path, g: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        g(&mut v);
+        std::fs::write(f, v.to_string()).unwrap();
+    };
+    for (name, g, why) in [
+        (
+            "egress",
+            (|v: &mut Value| v["profiles"]["p"]["network"] = json!("egress")) as fn(&mut Value),
+            "device-network-unproven",
+        ),
+        (
+            "host network",
+            |v| v["profiles"]["p"]["network"] = json!("host"),
+            "device-network-unproven",
+        ),
+        (
+            "governed",
+            |v| v["governor"] = json!({"profile": "devserver"}),
+            "device-governed-unproven",
+        ),
+        (
+            "typed label",
+            |v| v["labels"] = json!(["dev-kvm"]),
+            "device-label-typed",
+        ),
+        (
+            "64 labels",
+            |v| v["labels"] = json!((0..64).map(|i| format!("l{i}")).collect::<Vec<_>>()),
+            "device-label-room",
+        ),
+    ] {
+        let f = farm.config(json!({"p": dev("podman", kvm.clone())}));
+        edit(&f, &g);
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(e.contains(why), "{name}: {e} want {why}");
+    }
 }
 
 fn amd64() -> bool {
@@ -1376,8 +1538,9 @@ fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
     )
     .unwrap();
     let xdg = xdg.to_string_lossy().into_owned();
-    // pasta_options empty too: settled config cannot widen egress.
-    let pin = "[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n";
+    // pasta_options and the containers grants empty too: settled
+    // config cannot widen egress, devices, or mounts (#3066).
+    let pin = "[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n[containers]\ndevices=[]\nvolumes=[]\nprivileged=false\nannotations=[]\ncgroup_conf=[]\n";
     let (ok, text) = doctor(
         &cfg,
         &[
@@ -1501,6 +1664,7 @@ fn governed_split_plan_custody_and_doctor() {
         binary: Some(bin.to_string_lossy().into_owned()),
         pids: 128,
         storage_root: Some(farm.dir.join("storage")),
+        devices: vec![],
     };
     let dirs = |name: &str| {
         let attempt = farm.dir.join(name);
@@ -2040,5 +2204,274 @@ fn governed_podman_in_the_job_cgroup() {
     let s = farm.wait_state(&id, &["aborted"]);
     assert!(reason(&s).contains("populated=0: true"), "{s}");
     assert!(reason(&s).contains("gone: true"), "{s}");
+    assert_eq!(containers_left(&storage), "");
+}
+
+/// #3066 farmd-device-profiles against a fake Podman: the default
+/// run vector whole (substring asserts cannot prove byte-identical),
+/// the device vector differing by exactly one flag where this host
+/// opens `/dev/kvm`, the sealed pin, and doctor's host probe.
+#[test]
+fn device_argv_is_one_flag_and_default_is_unchanged() {
+    if !amd64() {
+        return;
+    }
+    let farm = Farm::new("devicefake");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let ex = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image.clone()),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        pids: 64,
+        ..Default::default()
+    };
+    let attempt = farm.dir.join("a-g1");
+    for d in ["work", "checkout"] {
+        std::fs::create_dir_all(attempt.join(d)).unwrap();
+    }
+    let plan = |ex: &farmd::executor::Executor| {
+        farmd::executor::plan(
+            ex,
+            &["/guest".to_string(), "{work}".into()],
+            &governed_job(67_108_864),
+            &farmd::executor::AttemptDirs {
+                attempt: &attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            "none",
+            None,
+            None,
+        )
+    };
+    let mut p = plan(&ex).unwrap();
+    // Default custody record: no devices field at all.
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(!record.contains("devices"), "{record}");
+    assert!(p.program.output().unwrap().status.success());
+    let a = std::fs::canonicalize(&attempt).unwrap();
+    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+    let mut want: Vec<String> = [
+        "run",
+        "--pull=never",
+        "--read-only",
+        "--cap-drop=ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--network=none",
+        "--http-proxy=false",
+        "--no-hosts",
+        "--cpus=2.000",
+        "--memory=67108864",
+        "--memory-swap=67108864",
+        "--pids-limit=64",
+        "--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=16777216",
+        "--cidfile",
+    ]
+    .map(String::from)
+    .into();
+    want.extend([
+        a.join("container.id").to_string_lossy().into_owned(),
+        "-v".into(),
+        format!("{}:/work:rw", a.join("work").display()),
+        "-v".into(),
+        format!("{}:/checkout:ro", a.join("checkout").display()),
+        "--workdir".into(),
+        "/work".into(),
+    ]);
+    for k in [
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
+        "NUMBA_NUM_THREADS",
+        "RAYON_NUM_THREADS",
+        "TOKIO_WORKER_THREADS",
+        "CARGO_BUILD_JOBS",
+        "RUST_TEST_THREADS",
+        "NEXTEST_TEST_THREADS",
+        "CMAKE_BUILD_PARALLEL_LEVEL",
+        "GOMAXPROCS",
+        "JULIA_NUM_THREADS",
+        "POLARS_MAX_THREADS",
+        "PYTEST_XDIST_AUTO_NUM_WORKERS",
+        "TF_NUM_INTRAOP_THREADS",
+        "TF_NUM_INTEROP_THREADS",
+    ] {
+        want.extend(["--env".into(), format!("{k}=2")]);
+    }
+    want.extend([
+        "--env".into(),
+        "MAKEFLAGS=-j2".into(),
+        "--userns=keep-id".into(),
+        format!("--user={uid}:{gid}"),
+        "--entrypoint".into(),
+        "/guest".into(),
+        image.clone(),
+        "/work".into(),
+    ]);
+    let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();
+    assert_eq!(runs, vec![want.clone()], "default argv changed");
+    // The pin empties what settled config could grant behind farmd.
+    let envs = std::fs::read_to_string(format!("{}.env", log.display())).unwrap();
+    for k in [
+        "devices=[]",
+        "volumes=[]",
+        "privileged=false",
+        "annotations=[]",
+        "cgroup_conf=[]",
+        "remote=false",
+        "pasta_options=[]",
+    ] {
+        assert!(envs.contains(k), "pin missing {k}: {envs}");
+    }
+    let grant = farmd::executor::DeviceGrant {
+        path: "/dev/kvm".into(),
+        access: "rw".into(),
+    };
+    let dev = farmd::executor::Executor {
+        devices: vec![grant.clone()],
+        ..ex.clone()
+    };
+    let (lines, healthy) = dev.doctor("kvm", "none", false, false);
+    let text = lines.join("\n");
+    assert!(text.contains("cap-drop ALL, devices /dev/kvm:rw"), "{text}");
+    match farmd::executor::probe_device(&grant) {
+        Err(e) => {
+            // Doctor unhealthy by the probe's own name, and no spawn.
+            assert!(!healthy && text.contains(&e), "{text}");
+            let e2 = plan(&dev).err().unwrap();
+            assert!(e2.starts_with("device-"), "{e2}");
+            eprintln!("SKIP device argv delta: {e}");
+        }
+        Ok(s) => {
+            assert_eq!((s.major, s.minor, s.api_version), (10, 232, Some(12)));
+            assert!(healthy && text.contains("host open proven"), "{text}");
+            assert!(text.contains("doctor starts no container"), "{text}");
+            let mut p = plan(&dev).unwrap();
+            assert!(p.program.output().unwrap().status.success());
+            want.insert(9, "--device=/dev/kvm:/dev/kvm:rw".into());
+            let runs: Vec<Vec<String>> =
+                calls(&log).into_iter().filter(|c| c[0] == "run").collect();
+            assert_eq!(runs[1], want, "device argv is not one flag more");
+            for banned in [
+                "--privileged",
+                "--cap-add",
+                "seccomp=unconfined",
+                "--group-add",
+                "--device-cgroup-rule",
+            ] {
+                assert!(!runs[1].join(" ").contains(banned), "{banned}");
+            }
+        }
+    }
+}
+
+/// Live rootless KVM, opt-in by the host itself: skips by name where
+/// `/dev/kvm` does not open or Podman cannot build, so CI never
+/// depends on KVM. farmd's own `plan` argv, not a hand copy, under
+/// a planted settled containers.conf that tries to grant the device,
+/// a volume, privileged, and keep-original-groups behind its back.
+#[test]
+fn rootless_kvm_granted_exactly_and_absent_without_it() {
+    let grant = farmd::executor::DeviceGrant {
+        path: "/dev/kvm".into(),
+        access: "rw".into(),
+    };
+    if let Err(e) = farmd::executor::probe_device(&grant) {
+        eprintln!("SKIP rootless kvm: {e}");
+        return;
+    }
+    if Command::new("podman").arg("--version").output().is_err() {
+        eprintln!("SKIP rootless kvm: no podman");
+        return;
+    }
+    let farm = Farm::new("kvm");
+    let storage = farm.dir.join("storage");
+    let Some(image) = scratch_image(&farm.dir, &storage) else {
+        return;
+    };
+    std::fs::create_dir_all(farm.dir.join("planted-src")).unwrap();
+    let xdg = farm.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("containers")).unwrap();
+    std::fs::write(
+        xdg.join("containers/containers.conf"),
+        format!(
+            "[containers]\ndevices=[\"/dev/kvm:/dev/kvm:rw\"]\nvolumes=[\"{}:/planted:ro\"]\nprivileged=true\nannotations=[\"run.oci.keep_original_groups=1\"]\n",
+            farm.dir.join("planted-src").display()
+        ),
+    )
+    .unwrap();
+    let base = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image),
+        pids: 64,
+        storage_root: Some(storage.clone()),
+        ..Default::default()
+    };
+    let cell = |name: &str, ex: &farmd::executor::Executor| {
+        let attempt = farm.dir.join(name);
+        for d in ["work", "checkout"] {
+            std::fs::create_dir_all(attempt.join(d)).unwrap();
+        }
+        let mut p = farmd::executor::plan(
+            ex,
+            &["/guest".to_string(), "kvm".into()],
+            &governed_job(256 << 20),
+            &farmd::executor::AttemptDirs {
+                attempt: &attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            "none",
+            None,
+            None,
+        )
+        .unwrap();
+        // Only the settled-config home moves; farmd's own endpoint
+        // and override pin on the command stands.
+        p.program.env("XDG_CONFIG_HOME", &xdg);
+        let out = p.program.output().unwrap();
+        assert!(out.status.success(), "{name}: {}", text_of(&out));
+        let custody = p.container.as_ref().unwrap().finish();
+        assert!(custody.proven, "{name}: {}", custody.text);
+        let text = std::fs::read_to_string(attempt.join("work/out.txt")).unwrap();
+        println!("MEASURED {name}:\n{text}");
+        text
+    };
+    let plain = cell("plain-g1", &base);
+    let dev = farmd::executor::Executor {
+        devices: vec![grant],
+        ..base
+    };
+    let granted = cell("kvm-g1", &dev);
+    for (name, text) in [("plain", &plain), ("granted", &granted)] {
+        for want in [
+            "mem=0 planted=0 root_writable=0",
+            "CapEff:\t0000000000000000",
+            "NoNewPrivs:\t1",
+            "ifs=lo,",
+        ] {
+            assert!(text.contains(want), "{name} missing {want:?}:\n{text}");
+        }
+    }
+    assert!(plain.contains("lstat=-1"), "{plain}");
+    assert!(plain.contains("open=0"), "{plain}");
+    assert!(granted.contains("char=1 rdev=10:232"), "{granted}");
+    assert!(
+        granted.contains("open=1 errno=0 api=12 create_vm=1"),
+        "{granted}"
+    );
+    // Exactly that device and no other: the /dev listings agree
+    // once kvm is taken out of the granted one.
+    let listing = |t: &str| {
+        t.lines()
+            .find_map(|l| l.strip_prefix("dev="))
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(listing(&granted).replace("kvm,", ""), listing(&plain));
     assert_eq!(containers_left(&storage), "");
 }
