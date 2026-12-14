@@ -118,6 +118,17 @@ pub fn device_labels() -> Vec<&'static str> {
     DEVICES.iter().map(|a| a.label).collect()
 }
 
+/// A non-empty `CONTAINER_HOST` names a Podman service. Empty is
+/// unset here (the runtime spawn removes it; see the ambient pin).
+pub(crate) fn container_host_set() -> bool {
+    std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty())
+}
+
+/// The one name for a device grant under a Podman service, shared by
+/// the shape check (plan, doctor) and the worker's probe snapshot, so
+/// the label is withheld under exactly the refusal a job would meet.
+pub(crate) const DEVICE_RUNTIME_SERVICE_UNPROVEN: &str = "device-runtime-service-unproven: CONTAINER_HOST names a podman service, which would resolve the device path and apply its own settled config; unset it";
+
 /// Why a device grant refuses in this shape, if so. Only the probed
 /// shape runs: ungoverned rootless Podman, `network="none"`, no
 /// Podman service (the service, not the probed client, would resolve
@@ -154,9 +165,7 @@ pub fn device_shape_error(
                 .into(),
         );
     }
-    container_host.then(|| {
-        "device-runtime-service-unproven: CONTAINER_HOST names a podman service, which would resolve the device path and apply its own settled config; unset it".to_string()
-    })
+    container_host.then(|| DEVICE_RUNTIME_SERVICE_UNPROVEN.to_string())
 }
 
 /// What a host device probe saw. Host open only: in-container use is
@@ -969,7 +978,7 @@ impl Executor {
         let mut lines = vec![format!("{label}: executor {}", self.kind)];
         // A governed container's own refusals, read before any
         // capability is claimed for it.
-        let container_host = std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty());
+        let container_host = container_host_set();
         let governed_error = (governed && self.kind != "host")
             .then(|| {
                 governed_container_error(&self.kind, network, container_host)
@@ -1532,7 +1541,7 @@ pub fn plan(
         &ex.kind,
         network,
         governed.is_some(),
-        std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty()),
+        container_host_set(),
     ) {
         return Err(e);
     }
@@ -1566,7 +1575,7 @@ pub fn plan(
     // is not a destination firewall: a routable LAN or secondary host
     // address may still answer outbound. Docker has no equivalent
     // unprivileged shape farmd has proven, so it refuses by name.
-    let container_host = std::env::var_os("CONTAINER_HOST").is_some_and(|v| !v.is_empty());
+    let container_host = container_host_set();
     // Governed refusals before any runtime call: the wrong kind,
     // network, or a Podman service runs nothing, and a declaration
     // the runtime reserve would swallow is named, not trimmed.

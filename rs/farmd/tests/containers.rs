@@ -1005,7 +1005,25 @@ fn container_config_refusals() {
         )
     };
     let kvm = json!([{"path": "/dev/kvm", "access": "rw"}]);
+    let edit = |f: &Path, g: &dyn Fn(&mut Value)| {
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
+        g(&mut v);
+        std::fs::write(f, v.to_string()).unwrap();
+    };
+    // Named trusted submitters are required, not advised: absent and
+    // explicitly empty (any authenticated submitter) both refuse.
     let f = farm.config(json!({"p": dev("podman", kvm.clone())}));
+    for submitters in [None, Some(json!([]))] {
+        if let Some(s) = submitters {
+            edit(&f, &|v| v["allowed_submitters"] = s.clone());
+        }
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(
+            e.starts_with("device-trusted-submitters-required: profile p"),
+            "{e}"
+        );
+    }
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
     let cfg = farmd::worker::load_config(&f).unwrap();
     assert_eq!(cfg.profiles["p"].executor.devices.len(), 1);
     for (name, p, why) in [
@@ -1069,12 +1087,8 @@ fn container_config_refusals() {
         assert!(e.contains(why), "{name}: {e} want {why}");
     }
     // Cross-field shapes: network, governor, a typed label, and no
-    // label room for the generated one.
-    let edit = |f: &Path, g: &dyn Fn(&mut Value)| {
-        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(f).unwrap()).unwrap();
-        g(&mut v);
-        std::fs::write(f, v.to_string()).unwrap();
-    };
+    // label room for the generated one. Each keeps its own name even
+    // with no trusted submitters named.
     for (name, g, why) in [
         (
             "egress",

@@ -576,6 +576,8 @@ fn device_profile_refuses_in_attrs_and_wrapper() {
     f.submit("kvm");
     let mut cfg: Value =
         serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+    // Trusted submitters named, so the scheduler refusal is the one met.
+    cfg["allowed_submitters"] = json!(["me"]);
     cfg["profiles"]["check"] = json!({"argv": ["/guest"], "classes": ["ci", "batch"],
         "executor": {"kind": "podman",
             "image": format!("localhost/x@sha256:{}", "a".repeat(64)),

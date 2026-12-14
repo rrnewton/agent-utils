@@ -80,7 +80,8 @@ pub struct WorkerConfig {
     /// Veto file: while it exists, claim nothing.
     #[serde(default)]
     pub veto_file: Option<PathBuf>,
-    /// Submitters allowed; empty means any authenticated submitter.
+    /// Submitters allowed; empty means any authenticated submitter,
+    /// which a device-granting profile refuses at load.
     #[serde(default)]
     pub allowed_submitters: Vec<String>,
     /// Claim poll interval, milliseconds (default 500).
@@ -274,7 +275,8 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             ));
         }
         // Devices: only the probed shape loads. CONTAINER_HOST is an
-        // environment, so plan and doctor refuse it where seen.
+        // environment, not a config, so the probe snapshot withholds
+        // the label under it and plan and doctor refuse it where seen.
         if let Some(e) = executor::device_shape_error(
             &p.executor.devices,
             &p.executor.kind,
@@ -295,6 +297,22 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
                 "cpuset-unenforceable: profile {name} executor {} {} (cpuset needs a container or a governed host profile)",
                 p.executor.kind,
                 if cfg.governor.is_some() { "governed" } else { "ungoverned" }
+            ));
+        }
+    }
+    // A device is kernel attack surface handed to job code, so the
+    // named-trusted-submitters rule is enforced, not advised: an
+    // empty list is any authenticated submitter. After the profile
+    // loop, so a grant that refuses for its own shape keeps that name.
+    if cfg.allowed_submitters.is_empty() {
+        if let Some(name) = cfg
+            .profiles
+            .iter()
+            .find(|(_, p)| !p.executor.devices.is_empty())
+            .map(|(name, _)| name)
+        {
+            return Err(format!(
+                "device-trusted-submitters-required: profile {name} grants a device but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
             ));
         }
     }
@@ -357,18 +375,42 @@ struct Ctx {
     devices: Arc<Mutex<(Option<Instant>, DeviceProbes)>>,
 }
 
+/// Probe every configured device, unless a Podman service would run
+/// the job: then no host open earns a label the service could not
+/// honour, and each grant carries the shape check's own refusal.
+fn probe_configured_devices(cfg: &WorkerConfig, container_host: bool) -> DeviceProbes {
+    configured_devices(cfg)
+        .iter()
+        .map(|g| {
+            (
+                g.path.clone(),
+                if container_host {
+                    Err(executor::DEVICE_RUNTIME_SERVICE_UNPROVEN.to_string())
+                } else {
+                    executor::probe_device(g)
+                },
+            )
+        })
+        .collect()
+}
+
 /// The cached probes, refreshed when stale. No configured device
-/// probes nothing at all.
+/// probes nothing at all. `CONTAINER_HOST` is read on every snapshot,
+/// ahead of the cache: it is known before a claim, so a
+/// service-configured worker advertises no device label and admission
+/// refuses a device job without consuming an attempt, rather than
+/// `plan` burning one could-not-run per routed job. Non-device
+/// profiles are untouched.
 fn device_snapshot(ctx: &Ctx) -> DeviceProbes {
+    if executor::container_host_set() {
+        return probe_configured_devices(&ctx.cfg, true);
+    }
     let mut cache = lock_recover(&ctx.devices);
     if cache
         .0
         .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
     {
-        cache.1 = configured_devices(&ctx.cfg)
-            .iter()
-            .map(|g| (g.path.clone(), executor::probe_device(g)))
-            .collect();
+        cache.1 = probe_configured_devices(&ctx.cfg, false);
         cache.0 = Some(Instant::now());
     }
     cache.1.clone()
@@ -3020,7 +3062,7 @@ mod tests {
         let cfg: WorkerConfig = serde_json::from_value(json!({
             "state_dir": "/tmp/farmd-device-test", "slots": 2, "cpus": 4,
             "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
-            "labels": ["fast"],
+            "labels": ["fast"], "allowed_submitters": ["me"],
             "profiles": {
                 "kvm": {"argv": ["/guest"], "classes": ["ci"],
                     "executor": {"kind": "podman", "image": image,
@@ -3056,6 +3098,9 @@ mod tests {
             Err("device-denied: /dev/kvm open refused (errno 13)".into()),
         )]
         .into();
+        // A Podman service earns no label at all, whatever the host
+        // device would have said: the snapshot never opens it.
+        let service = probe_configured_devices(&cfg, true);
         // The label appears iff the probe passed.
         assert_eq!(
             advertise(&cfg, &[], None, &generated_labels(&cfg, &ok)).labels,
@@ -3064,6 +3109,11 @@ mod tests {
         assert_eq!(
             advertise(&cfg, &[], None, &generated_labels(&cfg, &bad)).labels,
             ["fast"]
+        );
+        assert_eq!(
+            advertise(&cfg, &[], None, &generated_labels(&cfg, &service)).labels,
+            ["fast"],
+            "CONTAINER_HOST advertised a device label"
         );
         // Probe-positive, the generated requirement admits.
         let mut running = vec![];
@@ -3091,6 +3141,16 @@ mod tests {
                 "device-not-granted",
             ),
             ("kvm", vec![], &DeviceProbes::new(), "device-unprobed"),
+            // Known before the claim, so admission refuses it (the
+            // refusal report requeues, no attempt consumed) instead
+            // of plan burning a could-not-run per routed job.
+            (
+                "kvm",
+                vec!["dev-kvm".to_string()],
+                &service,
+                "device-runtime-service-unproven",
+            ),
+            ("kvm", vec![], &service, "device-runtime-service-unproven"),
         ] {
             let mut running = vec![];
             match admit(&cfg, None, &mut running, &job(profile, req), 1, probes) {
@@ -3099,5 +3159,12 @@ mod tests {
             }
             assert!(running.is_empty(), "{profile}: accounting inserted");
         }
+        // The service refusal is the device profile's alone: a plain
+        // profile still admits under CONTAINER_HOST.
+        let mut running = vec![];
+        assert!(matches!(
+            admit(&cfg, None, &mut running, &job("plain", vec![]), 1, &service),
+            Admission::Admitted(_, _)
+        ));
     }
 }

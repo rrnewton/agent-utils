@@ -192,16 +192,21 @@ farmd's sealed `CONTAINERS_CONF_OVERRIDE` also empties settled
 so operator runtime config cannot grant what the profile never
 declared; seccomp stays the settled runtime default, ambient per box,
 not a pinned builtin. KVM is kernel attack surface handed to job code:
-a device profile is for named trusted submitters, so set
-`allowed_submitters` on that worker rather than leaving any
-authenticated submitter able to name the profile.
+a device profile is for named trusted submitters, and that is
+enforced — a worker with a device-granting profile refuses to load
+with an empty or absent `allowed_submitters`
+(`device-trusted-submitters-required`), so no authenticated submitter
+at large can name the profile.
 
 Only the probed shape loads: ungoverned rootless Podman at
 `network: "none"`, no Podman service. Host, Docker, and oci-runner
 (`device-executor-unproven`), egress or host network
 (`device-network-unproven`), a governor (`device-governed-unproven`;
 the governed device cgroup is unprobed), `CONTAINER_HOST`
-(`device-runtime-service-unproven`, seen by `plan` and `doctor`), and
+(`device-runtime-service-unproven`: the probe snapshot reads it on
+every poll, so no label is advertised and admission refuses a device
+job without consuming an attempt, and `plan` and `doctor` refuse it
+too; plain profiles are not refused at admission over it), and
 HTCondor, the untrusted tier (`device-scheduler-unproven` in `attrs`
 and the wrapper), each refuse by name, with no host fallback.
 Unknown, relative, wildcard, unlisted, duplicate, or wrong-access
