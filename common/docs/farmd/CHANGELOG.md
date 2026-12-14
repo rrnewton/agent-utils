@@ -35,6 +35,14 @@ the change that earns it, with every version copy (manifests, runtime constants,
   behaviour, wire, or state, and the 0.2.0 evidence was not rerun; it
   rides 0.6.0 rather than claiming the text-only 0.5.2 its source
   branch used, because 0.5.2 here is the exiting-window fix.
+- OPERATIONS.md is the standing deployment runbook for the reference
+  transport: systemd user units and linger, enrollment tokens, image
+  seeding where an archive changes the manifest digest, whole-farm
+  upgrade and rollback with no migration, the health poll and a named
+  watcher, logs, disk quotas and the unwired image GC, failure
+  recovery, and a passive-worker acceptance checklist. Documentation
+  only, and unrun as written: no box has been stood up by it, so it
+  claims no standing deployment, watcher, upgrade, or rejoin.
 
 ## [0.5.2] - 2026-12-14
 

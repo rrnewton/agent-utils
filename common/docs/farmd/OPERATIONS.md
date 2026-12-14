@@ -1,4 +1,11 @@
-# farmd operations: enrollment, images, drain
+# farmd operations: the standing deployment runbook
+
+Enrollment, systemd user units and linger, image seeding, upgrade and
+rollback, the health poll, logs, disk quotas and GC, failure recovery,
+and a passive-worker checklist — for the reference pull-worker
+transport only. HTCondor provisioning is HTCONDOR.md, and nothing here
+stands up an HTCondor pool. "Standing" names the intent, not evidence:
+read the next paragraph before following any of it.
 
 Manual on purpose. No command moves credentials, edits `authorized_keys`,
 pulls images, or installs and starts units (governor recovery only stops
@@ -83,17 +90,117 @@ restart the client with the new file.
    and token file), then remove the veto and submit one small job.
 
 Drain is the veto file, wait for running attempts to finish, then stop;
-queued jobs remain queued. There is no SIGTERM drain or config reload, so
-an abrupt stop abandons attempts to lease expiry. Revocation
-(`farmd token revoke --state DIR --id ID`) refuses new requests at once
-but does not stop a running attempt; rotation is drain, revoke, mint,
-restart. There are no token expiries or capacity bindings; a leaked
-worker token can lie about static capacity. Upgrade after a drain: record
-the old commit, keep a copy of the old binary, install the same new commit
-on the server and every worker, and restart them together. Rollback is the
-previous commit and binary. There is no state migration command, so do not
-assume an older binary can read a newer state directory. Uninstall is
-drain, revoke, remove units, config, token, and state by hand.
+queued jobs remain queued. "Finish" is observed, not assumed:
+`farmd queue` shows no running attempt on that worker, and the worker
+journal has no attempt still reporting. A vetoed worker still polls and
+advertises, so the queue can say it is vetoed. There is no SIGTERM drain
+or config reload — every config, token, image-profile, or binary change
+below is a restart — so an abrupt stop abandons attempts to lease expiry.
+Revocation (`farmd token revoke --state DIR --id ID`) refuses new
+requests at once but does not stop a running attempt (its later report
+refuses); rotation is drain, revoke, mint again — revocation removes
+the record,
+so the same ID may be re-minted, to a fresh destination file, never
+over the old one — and restart with the new file. Check `farmd token
+list --state DIR` first rather than guessing an ID's state. There are no token
+expiries, capacity bindings, enrollment ledger, or server-key rotation
+command; a leaked worker token can lie about static capacity, and one
+token per box is what makes revoking one box possible at all. Keep the
+operator's own enrollment record — box role, token ID (never the token),
+pinned server key, SSH alias and credential, binary commit, config and
+image digests, operator and watcher — because farmd keeps none of it.
+
+## Standing units and linger
+
+No unit below has run as written on a second box. The templates are
+print-only and the sequence is the operator's, so treat the first
+standing box as the trial that proves or corrects this section, and
+record every departure.
+
+`farmd unit-templates` prints three user units; pass the real values
+(`--binary`, `--state`, `--config`, `--socket`, `--remote-socket`,
+`--ssh-host`, `--token-file`, `--server-key`) instead of editing
+placeholders by eye, then split the output by hand into
+`~/.config/systemd/user/farmd-server.service` on the server box and
+`farmd-tunnel.service` plus `farmd-worker.service` on each worker.
+Never install all three everywhere. Points the templates cannot decide:
+
+- One `--socket` spells both the server's listening path and the
+  worker's forwarded path, each on its own box (the default `%t` is
+  that box's user runtime directory); `--remote-socket` is the server's
+  path as the worker's `ssh` must name it, so it is a literal
+  `/run/user/UID/farmd/farmd.sock` with the server account's UID, not a
+  specifier. Add the worker-side unlink `ExecStartPre` from enrollment
+  step 3 — the template does not carry it.
+- The server unit carries no quota flags, so the printed unit runs
+  every `serve` default (disk section below). A standing farm that
+  wants other bounds writes them into `ExecStart` explicitly and
+  records them; a default nobody chose is still a decision.
+- Only the worker unit sets `PATH` (`/usr/local/bin:/usr/bin:/bin`).
+  Git, the container runtime, and for a governed worker `systemd-run`,
+  `loginctl`, `fuse2fs`, and a fusermount must resolve on it, and the
+  profile programs must exist where the config names them; a login
+  shell's `PATH` proving them proves nothing about the unit.
+- The tunnel's `ssh` is `BatchMode` with strict host keys: it prompts
+  for nothing, ever. The alias in the worker account's SSH config must
+  therefore already name the host, account, dedicated identity file,
+  and a `known_hosts` entry provisioned and verified out of band, and
+  the key must be usable unattended — an agent or passphrase the unit
+  cannot reach is a tunnel that fails only after logout. Whether the
+  server account accepts a credential restricted to this forwarding is
+  a per-site question this runbook does not answer; until a restriction
+  is proven to still carry stream-local forwarding, name the credential
+  what it is, quite possibly an unrestricted shell credential, and
+  scope the account accordingly.
+- Restart policy as printed: the tunnel restarts always, every 5 s,
+  with no start limit, so a bad host key or credential is a journal
+  line every 5 s rather than a failed unit; the server and worker
+  restart on failure, at most 10 starts in 60 s, then stay failed until
+  `systemctl --user reset-failed` and a fresh start. The worker
+  `Requires` the tunnel. A governed worker re-execs into its own delegated scope, and whether
+  stopping its service stops that scope is one of the unverified gates
+  above — after any stop, look for the scope, containers, and mounts
+  before believing the box is quiet.
+
+Linger decides whether any of this survives logout or starts at boot. A
+user manager without linger starts at first login and may stop at last
+logout, taking the units and the runtime directory the sockets live in.
+Check, and get the account owner's or administrator's decision before
+changing it — enabling linger may need privilege the account does not
+have, and site policy may refuse it:
+
+```bash
+loginctl show-user "$USER" -p Linger
+# Only with that decision, and only where policy allows:
+loginctl enable-linger "$USER"
+```
+
+`Linger=yes` is a setting, not proof. Rootless Podman without a login
+session, cgroup v2 delegation under a lingering manager, the governor's
+login probe reading a box with no session (`allow_no_session_idle` is a
+config decision, not a default to discover), and a network home that is
+not mounted at boot are all per-box unknowns. A box that cannot have
+linger is a worker only while someone is logged in, and must be
+described and scheduled as exactly that.
+
+First start, in order, with the veto file present throughout: install
+the units, `systemctl --user daemon-reload`, enable and start the server
+on the server box, then on the worker `farmd doctor --config FILE`,
+start the tunnel, `farmd ping` through the forwarded socket with the
+worker token, and only then enable and start the worker. Confirm in
+`farmd queue` that the worker advertises as vetoed with the capacity and
+profiles its config asserts — asserted, not detected — then remove the
+veto and submit one small job. Enabling is what makes a unit standing;
+a unit started but not enabled silently does not come back, so check
+`systemctl --user is-enabled` for each one you mean to keep.
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now farmd-tunnel.service   # worker, after doctor
+# ping through the forwarded socket here, veto still present
+systemctl --user enable --now farmd-worker.service
+systemctl --user status farmd-tunnel.service farmd-worker.service
+```
 
 ## Image provisioning
 
@@ -122,15 +229,53 @@ memory, and ungoverned container disk has no hard quota (a governed
 `/work` is a sized ext4 image, below). Use a versioned
 profile name per image per box (config never reloads), keep the previous
 digest for rollback, and budget disk for root plus attempt work;
-bundle-cache eviction is wired, image GC is not. Archive seeding has a
-measured trap: OCI `save`/`load` changed the manifest digest in both
-recorded trials (the config id was preserved), and saving by digest
-reference made the remote `podman load` refuse outright. So save by
-tag, re-record the digest the remote box actually has, and judge
-equivalence by config id plus archive hash — or pull from a registry
-by digest, as above. Do not carry one box's digest into another box's
-profile on faith. Cached-digest advertisement and cold-cost
-measurement remain unproven. A governed donor may run host profiles and Podman
+bundle-cache eviction is wired, image GC is not.
+
+Archive seeding has a measured trap, and it changes the procedure, not
+just the paperwork: OCI `save`/`load` changed the manifest digest in
+both recorded trials (the config id was preserved), and saving by
+digest reference made the remote `podman load` refuse outright. A
+profile pins `name@sha256:<64hex>`, so the digest in a worker's config
+is a fact about that worker's store, and copying the source box's
+digest into it configures a profile whose image is absent. Prefer a
+registry pull by digest, as above, where egress and the registry allow
+it. Where an archive is the only route:
+
+1. On the source, save by tag, never by digest reference, and record
+   the tag, the image's config id, its architecture, and the SHA-256 of
+   the archive file itself.
+2. Move the archive by a channel the operator already trusts, verify
+   its SHA-256 on the worker before loading, and load it into the
+   profile's storage — the same `--root`/`--runroot` pair as the pull
+   above where a `storage_root` is set, the runtime default where none
+   is. Seeding the default store for a profile with its own storage
+   root seeds nothing the worker will find.
+3. On the worker, inspect the loaded image and record the digest and
+   config id that box actually has (`podman image inspect` with the
+   same storage flags; the field spelling is the runtime's, so read it
+   rather than scripting it blind). Equivalence with the source is
+   config id plus archive hash, not the manifest digest, which is
+   expected to differ. If the loaded image carries no digest a profile
+   can pin, stop: do not invent one, weaken the pin to a tag, or fall
+   back to a host profile to get the box running.
+4. Write the worker's own digest into a new versioned profile name,
+   keep the previous profile and digest until the new one has run, and
+   restart the drained worker on the new config. `farmd doctor` naming
+   the pinned image present is necessary, not sufficient: one small job
+   on that profile is the proof, and its cold cost is whatever that job
+   measures, labelled cold.
+
+The same applies in miniature to every image change: a rebuilt image is
+a new digest, a new profile name, a drain and a restart, and the old
+digest stays in the store until rollback is no longer wanted — which is
+disk the budget below must already hold. Two boxes running "the same"
+image by archive may legitimately pin different digests for one config
+id; the enrollment record says which, per box. Cached-digest
+advertisement and cold-cost measurement remain unproven, so the farm
+cannot route a job to a warm box or warn that a digest was never
+seeded; doctor and the first job are the whole check.
+
+A governed donor may run host profiles and Podman
 `network: "none"` profiles in one config (`--cgroups=split` inside the
 job cgroup, payload memory the declaration minus 128 MiB); Docker,
 `oci-runner`, and `egress`/`host` containers refuse, `CONTAINER_HOST`
@@ -138,3 +283,356 @@ must be unset, and `doctor` names split support and the reserve before
 a box is trusted with it. Split on other Podman/crun versions, a cold
 store's runtime peak, and fuse2fs build performance are per-box trials,
 not claims.
+
+## Upgrade and rollback
+
+There is no rolling upgrade, no mixed-version claim, no state
+migration command, and no proved backup or restore. The wire and the
+state records are one prototype's, so the unit of upgrade is the whole
+farm at once, drained. A worker left on the old binary is not a canary;
+it is an untested combination, and the passive install named at the top
+— an old binary put there by hand — is exactly the state this section
+exists to leave deliberately rather than drift into.
+
+1. Record what is running: `farmd --version` on the server and every
+   worker (a checkout install names its commit; an archive or plain
+   Cargo build may not, which is why the enrollment record carries it),
+   the unit files, the worker configs, and the image digests. Read the
+   new version's changelog for breaking changes before draining
+   anything — a config key that became required, or one the strict
+   parser now refuses, is found on paper or found at restart.
+2. Collect the results that matter. Retention deletes terminal jobs
+   (below), and an upgrade is not a reason to discover that.
+3. Drain every worker by veto, wait for no running attempt anywhere,
+   then stop the workers, the tunnels, and the server. Queued jobs stay
+   queued in the state directory; say in the record whether they are
+   meant to run on the new binary or be cancelled first.
+4. With the server stopped, copy its state directory aside, mode 700,
+   on the same account: it holds the private identity and the token
+   hashes, so the copy is a credential, not a snapshot to leave in a
+   shared place. This copy is unproved as a restore — nothing here has
+   restored one — but with no migration command it is the only rollback
+   material there is. Keep each worker's old config beside its new one
+   for the same reason: a strict parser refuses unknown fields, so a
+   config written for the new binary may not load on the old.
+5. Install the same new commit on the server and every worker
+   (`rs/farmd/install.sh` from that checkout; it keeps one replaced
+   binary as `farmd.prev`, drains and stops nothing, and a second
+   install overwrites that one copy, so it is a convenience, not the
+   rollback plan). Confirm `farmd --version` agrees everywhere before
+   starting anything.
+6. Start in enrollment order with vetoes still present: server, doctor
+   on each worker, tunnel, ping, worker. A server that refuses its
+   state by name, or a doctor that names a new gap, stops the upgrade
+   here with the vetoes on — that is the point of them. Then remove one
+   veto, run one small job end to end and collect it, and only then
+   release the rest.
+
+Rollback is the same sequence backwards: drain, stop, previous commit
+and binary and configs everywhere, restart vetoed, one job. The hard
+case is state. Do not assume an older binary can read a state directory
+a newer one has written; if it refuses, or the changelog says the shape
+changed, the choice is the pre-upgrade copy — losing every job, token,
+and result recorded since, which must be said out loud to whoever
+submitted them — or staying on the new binary and fixing forward.
+Hand-editing records to make an old binary accept them is not a third
+option. Tokens minted or revoked after the copy are likewise undone by
+restoring it, including a revocation, so re-revoke before removing any
+veto. Uninstall is drain, revoke, disable and remove the units, and
+remove config, token, state, image store, and the SSH credential by
+hand; there is no uninstall command and no ledger to check that list
+against, so the enrollment record is the list.
+
+## The health poll, and a named watcher
+
+`farmd health` prints one bounded, read-only `farmd/health/v1` JSON
+snapshot: exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all
+three, and 1 for usage only, on stderr with no JSON. It is test-proven,
+not live-pool-proven; no tray application, daemon, or alerting ships,
+so a standing farm's poll is operator machinery around one command, and
+a poll nobody reads is not monitoring. Name the watcher in the
+enrollment record — the person or roster a degraded farm is reported to
+— before the first timer is enabled.
+
+The contract the poll must keep (USER_GUIDE, Health and tray polling):
+no oftener than every 5 s, never overlapping, back off on
+`backend-busy`/`backend-timeout`, and treat exit 1 as the poll's own
+bug rather than a farm state. A minute is a saner standing cadence than
+the floor: the reference server reloads records per transaction and
+health scans bulk entries under the transaction lock, and a client
+timeout does not cancel a scan already holding it. One systemd user
+timer driving one oneshot service gives the no-overlap property for
+free, since a timer does not start a second copy of a running unit; the
+oneshot's exit 2 or 3 marks the unit failed, which is a signal only if
+something looks at failed units.
+
+Poll from the server box, or from wherever the operator already holds an
+admin token. Health is submitter-or-admin — a worker token refuses —
+and storage and limits are admin-only, so polling from a worker means
+putting an admin credential on every worker to save one hop. Do not.
+The local governor section needs `--config` on the worker itself; read
+that box with `farmd governor status --config FILE` when diagnosing it,
+instead of widening the credential the standing poll carries.
+
+```bash
+# On the server box; substitute its socket, pinned key, and admin token.
+farmd health --server unix:/run/user/UID/farmd/farmd.sock \
+  --server-key HEX --token-file "$HOME/.config/farmd/admin.token"
+```
+
+Know what a green poll does not say. Health runs no doctor, presence
+probe, or runtime call; image presence is not probed, image GC is
+unwired, worker-process liveness is unknown (a fresh advertisement or
+governor file is not a live process), and it does not prove a job can
+run. Vetoed or frozen workers and stale records beside a fresh worker
+are deliberately not problems, so a farm drained and forgotten can poll
+okay. The watcher therefore also owns a periodic real check — doctor,
+queue, and one small job collected end to end — at whatever interval
+the farm's use justifies, and after every upgrade, image change, or
+reboot anyone notices.
+
+## Logs
+
+Three logs, three owners, no farmd log file and no rotation of its own.
+
+- **Unit journals** are the daemons' log, and thin ones. The server
+  prints one JSON listening line and little else; the worker writes claim,
+  renewal, report, custody, and disk-quota failures to stderr, with a
+  down tunnel backing off to 30 s and one claim line per error streak,
+  so silence in the worker journal is not health. The tunnel's `ssh`
+  errors are in its own journal, every restart. Read them with
+  `journalctl --user -u farmd-worker.service` (and its siblings);
+  retention, size, and whether a user journal survives reboot at all
+  are the site's journal policy, and a box whose journal is volatile
+  loses the evidence for exactly the failures that reboot it.
+- **Job logs** live on the server under the state directory, current or
+  last attempt only — a fresh claim resets log and artifacts, while
+  attempt history keeps the reasons — capped at 8 MiB by default with
+  an explicit truncation marker. `farmd collect` writes `job.json`,
+  `job.log`, and the hash-checked artifacts; that collected copy is the
+  durable one, because retention deletes terminal records and logs and
+  a failed final log push fails the job rather than succeeding on an
+  incomplete log. Setup timings ride in the attempt reason, which is
+  where a cold-versus-warm argument starts.
+- **Attempt directories** stay on the worker, newest 20 finished ones
+  (byte-bounded as well where governed, below), undeclared files
+  included. They are diagnosis material with a short life, not an
+  archive, and a host profile's attempt directory is same-UID trusted
+  code's leavings; collect what matters through declared outputs.
+
+There is no metrics endpoint, audit log, or log shipping. A token, key,
+or bundle content in any of these is a bug or a profile's own doing —
+health JSON carries counts and closed codes only — but job logs are
+whatever the job printed, on a server other submitters' jobs also use,
+so profiles must not print credentials and the state directory stays
+mode 700.
+
+## Disk budgets, quotas, and GC
+
+Budget each box in writing before it fills, because the wired bounds
+cover less than their names suggest, and the unwired one covers nothing.
+Defaults here are the shipped ones (`farmd help serve`, USER_GUIDE);
+a standing unit that changes one says so in `ExecStart`.
+
+**Server.** `--max-state-bytes` (64 GiB by default) bounds committed
+blobs plus logs, truncation markers included, and GC of orphan blobs
+and logs, log bytes past their record, and crash temps runs before each
+quota decision — inside the transaction, so a large state directory is
+also a slow one. Records are bounded by counts instead
+(`--max-queued-jobs 1000`, checked at submit, so requeues can pass it;
+`--max-active-per-submitter 500`), in-flight staging by the connection
+pools and per-verb caps rather than by those bytes, and blobs sit in RAM
+under a 512 MiB wire cap, so the server box needs memory beside its
+disk. `--retain-terminal-jobs 1000` deletes older records and logs and
+the orphan blobs behind them, idempotency with them: a repeat key for a
+job retention already took is a new job. Per job, logs default to 8 MiB
+and artifacts to 64 MiB. Size the state filesystem for the byte cap plus
+staging, records, and the pre-upgrade copy above, or lower the cap to
+the filesystem — the quota refuses work by name only while the disk
+under it still has room to record the refusal.
+
+**Worker.** `disk_bytes` is asserted in config, not detected, and
+admission accounting is not a quota. What is hard: a governed job's
+`/work` is an ext4 image of its declared bytes (16 MiB minimum, ENOSPC
+inside it), and a governed worker must declare `disk_bytes` and
+`disk_quota: "ext4-image"` at all. What is not: ungoverned container
+disk, the checkout, the attempt log, setup, and the image store, all
+outside the declaration on every shape — a cold clone of a large tree
+is disk no declaration counted. The opt-in bundle cache
+(`bundle_cache_bytes`, default 0, at most `disk_bytes`) evicts
+oldest-used-first on publish and at worker start, bounded by quota and
+entry count, with no TTL: plaintext bundles persist until evicted or
+the operator stops the worker and deletes `state_dir/bundles/`.
+Admission does not reserve for it, so running declarations may still
+fill `disk_bytes` beside a full cache; governed retention does reserve
+the whole quota. Finished attempt directories are pruned to the newest
+20, and where governed also inside the disk left by running declarations
+and that cache quota; ungoverned, the bound is a count of directories
+of any size, and an attempt whose custody was never proven removed is
+never pruned away. One worker per `state_dir`: cache pins, retention,
+and custody reap are in-process and race a second worker.
+
+**Images are the operator's GC.** The image-GC policy module — thresholds,
+hysteresis, pinned and in-use exclusions — is unwired: no runtime
+adapter, pull path, or worker pass calls it, health reports it
+`unwired` with no last run, and the worker never pulls or prunes. So the
+store grows by every digest ever seeded until a person removes one.
+Budget it for the current digest, the rollback digest, and the next
+seed beside them, on a filesystem whose filling does not take the state
+directory or the account's home with it where the box allows that
+separation. Removal is a drained, stopped-worker act against a named
+list: digests no profile in the config pins and no rollback still wants,
+read from the enrollment record, never a runtime's prune-everything
+flag against a store other work may share. Afterward, doctor and one
+small job, because a digest removed by mistake is found by the next job
+otherwise. The same discipline covers any compiler cache or scratch
+tier a box already carries: farmd neither knows nor bounds it, one store
+per filesystem with a budget that includes its own eviction trigger is
+the box owner's arrangement, and a duplicate store is retired only after
+its writers are found — deleting the store a stale environment still
+writes to recreates it on the next build.
+
+## Failure recovery
+
+Recovery is reading records back, not a repair command. There is no
+`fsck`, no state migration, no backup/restore proof, and no high
+availability: one server, file-per-record state, and leases. In every
+case below, preserve the journal and the records before changing
+anything, and do not hand-edit state to make a refusal go away.
+
+- **Tunnel loss.** The worker's claims back off and log once per streak;
+  renewals fail, and a later server transaction expires the lease. An
+  expired lease requeues while attempts remain, else ends
+  `could_not_run`, and under a cancellation tombstone aborts. Expiry is
+  not proof of death: the attempt may still be running on the cut-off
+  box, its later logs and reports refuse as `stale-generation` and are
+  recorded, and the job may therefore have run twice with one result
+  accepted. Jobs whose effects cannot tolerate that do not belong here
+  yet. The tunnel unit restarts itself; a stale worker-side socket is
+  what the unlink `ExecStartPre` is for, and a host key that changed is
+  verified out of band, never accepted by deleting `known_hosts`.
+  Tunnel drop and rejoin as a standing unit is unproven — rehearse it
+  on the first box (checklist below) rather than meeting it live.
+- **Worker stop, crash, or reboot.** An abrupt stop abandons attempts to
+  lease expiry, as above. On start the worker reaps recorded container
+  and host custody and prunes attempts before claiming; a governed
+  successor kills a dead predecessor's jobs, storage daemons included,
+  and detaches its stale mounts. Unproven custody holds its slot until
+  a restart reaps it, so a worker advertising less than its config may
+  be telling the truth. After a reboot, check the units actually came
+  back (linger, enablement), the runtime directory and sockets exist,
+  rootless Podman answers without a login, and no recorded custody
+  from before is still unreaped; then doctor, ping, one job.
+- **Server stop or crash.** Queued jobs stay queued, running jobs live
+  or expire by their leases, crash-left staging is cleared once the new
+  server holds the state lock, and one flock keeps a second server off
+  the same state. Only a refused connect unlinks a stale Unix socket; a
+  live server is never clobbered. A corrupt live record refuses start
+  by name — that refusal is the recovery interface, so copy the state
+  aside, name the record, and decide with the job's owner rather than
+  deleting records until it starts. Workers ride out a server restart
+  as a tunnel loss, leases included, so restart the server drained
+  where the choice exists.
+- **A unit that will not stay up.** Ten starts in 60 s leaves the server
+  or worker failed; read the journal before `reset-failed`, because the
+  named refusal — state permissions, a config the strict parser
+  refuses, an unavailable governor scope, a missing disk-quota tool, a
+  token file of the wrong mode — is usually the whole diagnosis. The
+  tunnel never reaches that state, so check its journal on any
+  "worker vanished" report: strict host keys, an unusable credential,
+  and a forwarding the server account refuses all look like a quiet
+  worker from the queue.
+- **Disk full.** Names first: which filesystem, and which of state,
+  staging, bundle cache, attempt directories, image store, journal, or
+  something farmd does not own filled it. Collect wanted results, then
+  use the wired bounds — lower `--retain-terminal-jobs` in the unit and
+  restart drained (a lower state cap alone frees nothing already
+  committed; it only refuses more), purge a stopped worker's bundle
+  cache, remove named image digests — rather than deleting blobs, logs,
+  or records by hand under a running server, whose next transaction reloads them.
+  A governed job meeting ENOSPC inside its own image is the quota
+  working; the declaration was too small, which is the submitter's
+  number to raise.
+- **Credential loss or leak.** A lost token file is unrecoverable from
+  its hash: drain, revoke, mint again, restart. A leaked worker token
+  is revoked first and drained second if the leak is live, accepting
+  that a running attempt's report then refuses; a leaked SSH credential
+  is the server account owner's to revoke, and is a shell credential
+  wherever the restriction was never proven. A compromised server
+  identity has no rotation command: stop the farm and treat a new
+  identity, and what state and tokens carry over, as an owner decision
+  this runbook does not improvise.
+- **Clock steps.** The server clock decides lease expiry, and a step on
+  either box is among the unproven gates. A farm that misbehaves around
+  a time correction is drained and restarted, and the episode recorded,
+  rather than explained after the fact from lease arithmetic.
+
+## Passive-worker checklist
+
+A passive worker is a role, not a kind of machine: it only pulls and
+runs farm jobs, with no interactive agents or lanes, no inbound
+scheduling authority, a governed and capped envelope, and a named
+operator and watcher. No box has yet been stood up this way as written,
+so the checklist is also the acceptance record to fill in — each line
+proved, departed from, or refused, with the departure named.
+
+Before touching the box:
+
+- [ ] Authority and status confirmed by its owner: whose it is, what
+      envelope it may give, any date it goes away. A machine due to go
+      away is a migration source, not a worker. Anything unlanded on it
+      salvaged first.
+- [ ] Operator and watcher named, and the health poll's reader decided.
+- [ ] Storage arranged before anything is sized: local rather than
+      network state where flock, fsync, sockets, and container storage
+      need it; state, image store, bundle cache, scratch, and any
+      existing compiler cache each with one owner, one byte budget that
+      includes its eviction trigger, and one answer to what may be
+      deleted by whom; duplicate stores' writers found.
+- [ ] Decisions recorded, not discovered: linger permission, the SSH
+      credential and whether its restriction is proven, host-key
+      provisioning, governor profile and `allow_no_session_idle`,
+      bundle cache on or off, and what work the box may take. No device
+      or privileged flag: profiles have no device field today, and a
+      workload that needs a device is its own go/no-go, not a flag.
+
+Standing it up, each step from the sections above:
+
+- [ ] Same binary commit as the server; worker token minted
+      non-destructively, moved by SSH stdin, mode 600; server key pinned
+      out of band; non-empty `allowed_submitters`; veto present.
+- [ ] Image seeded into the profile's own storage, the digest this box
+      actually holds pinned in a versioned profile, config id and
+      archive hash recorded where an archive was the route.
+- [ ] Tunnel and worker units installed with real values and the
+      worker-side unlink, enabled, linger checked; doctor clean, ping
+      through the forwarded socket, vetoed advertisement seen in the
+      queue, then one small job collected.
+- [ ] Health poll running from the server side, and the watcher has
+      seen the counts move when this worker stops — a stale record beside
+      a fresh worker is not a named problem, so exit 0 alone is not that
+      evidence.
+
+Accepted only on evidence, at the 30 s connection deadline rather than
+a raised one:
+
+- [ ] Logout survival, and reboot survival where linger was granted:
+      units back, rootless runtime answering with no login session,
+      governor scope delegated, one job run after each.
+- [ ] Tunnel loss and rejoin rehearsed: lease expiry observed, the
+      requeued job's outcome named, no stale socket wedging the restart.
+- [ ] Mixed placement: work placed by the farm across this box and
+      another, not pinned to it by labels.
+- [ ] One real job of the kind the box exists for, measured cold first —
+      bundle bytes, setup timings from the attempt reason, peak scratch,
+      what was warm said out loud — and zero residue, or residue named
+      and bounded, across success, failure, timeout, and cancel.
+- [ ] Upgrade and rollback rehearsed or explicitly deferred, with the
+      state copy and old config where the record says they are.
+
+Until a box has that record, call it what it is: a trial, a hand-run
+worker, or an old binary running jobs — all useful, none of them a
+standing deployment, a tier, or a speedup. Timings from one box or one
+run claim no speedup; a breakdown that does not sum claims no rate. What
+remains unbuilt is listed in OSS_HANDOFF.md, and the detailed rules,
+defaults, and non-claims are in USER_GUIDE.md.
