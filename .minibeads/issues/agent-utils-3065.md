@@ -525,3 +525,54 @@ config doctor that neither creates nor fails. Docs in the help, user
 guide, operations, quickstart, and changelog. Not slice 1 and not built: admission disk floor, scratch
 measurement, cache reserved in admission, image-GC wiring, any tier,
 `privileged`, or cache config field.
+
+### Slice 2 built, 2026-12-15
+
+[spacecraft-preview] The issue named no slice 2, and every follow-up
+it listed after slice 1 is gated (below), so the decision-free slice
+taken is the one tier identity the code itself was violating:
+`prune_attempts` treats a child of `state_dir/attempts/` with no
+custody record as a finished attempt and removes it past the newest 20 (governed, past
+the retained budget sooner), yet nothing stopped a profile putting
+its `storage_root` there. Farmd 0.12.0 (breaking below 1.0, hence
+minor). Authored light and unrun; integration then fixed the
+cold-review MUST below and ran only the exact loader test and farmd
+clippy (all targets, warnings denied), all green — no gate or live
+worker at that point. A configured `storage_root` overlapping
+`attempts/` or `bundles/` in either direction — a store over `state_dir` puts
+attempts inside the runtime's tree, and `bundles/` is the bundle
+cache's even with the cache off — or nesting inside a distinct
+configured store now refuses the config at load as
+`storage-tier-overlap`, before doctor, health, or the worker can
+act on it and after every profile-shape refusal, so those keep
+their names. Paths resolve through their longest existing ancestor
+canonicalised, the missing rest read lexically (`missing/../attempts`
+included): a symlinked store is judged where it lands, a dangling
+symlink or other existing-but-uncanonicalisable component refuses
+as `storage-tier-unresolvable` rather than reading as a plain
+missing tree — only `NotFound` is plain missing, so a component that
+cannot even be inspected (a symlink under a no-execute directory, a
+file where a directory should be) refuses by that name too, and
+that is identity at load, not a proof about later symlink swaps. Deliberately untouched: a sibling under `state_dir`
+(`state_dir/podman`) shared exactly by several profiles under two
+spellings, a name that merely has `attempts` as a prefix, and a
+profile with no `storage_root` (the runtime's own store stays
+doctor's to name; checking a path the config never chose would need
+a runtime probe in the loader). One loader test through the real
+`load_config` covers each overlap direction, the symlink, dangling,
+and `..` spellings, the no-execute and file-in-the-way components,
+nested stores, and the ordinary layouts. Docs in the worker help,
+user guide, operations, and changelog. No config field, wire, admission, or device change, and
+devices stay explicit and default-empty with no `privileged` field.
+
+Still the owner's, undecided here: governed device cgroup proof
+versus an ungoverned device box; host-profile compiler-wrapper
+inheritance (scrub, refuse, or whole identity, with #3067
+kache-store-identity); the admission disk floor and whose free bytes
+a worker on a shared filesystem may claim; kache normalisation-on if
+the measurement only pays that way (and the manifest change that
+would be); peak versus final scratch measurement and the one cold
+consumer job that sizes it; device cacheability; and the original
+machine, credential, linger, and operator list. The admission floor
+is the natural next code slice once its number and shared-filesystem
+claim are decided; inventing a default here would have decided them.

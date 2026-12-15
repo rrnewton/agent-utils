@@ -180,6 +180,118 @@ fn device_refusal(
     None
 }
 
+/// A configured tier resolved as far as the filesystem allows at load:
+/// the longest existing ancestor canonicalised (so a symlinked state
+/// or store is judged where it lands, not as spelled) and the missing
+/// rest appended lexically. Only `NotFound` is a plain missing rest
+/// component: one that exists but did not canonicalise — a dangling
+/// symlink above all — or cannot even be inspected (a no-execute
+/// directory, a file where a directory should be) refuses by name
+/// rather than being read as a plain missing directory it is not.
+/// This is identity at load, not a proof about later symlink swaps.
+fn resolved_tier(path: &Path) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("storage-tier-unresolvable: {path:?} is relative and the current directory cannot be read: {e}"))?
+            .join(path)
+    };
+    for ancestor in absolute.ancestors() {
+        let Ok(mut out) = std::fs::canonicalize(ancestor) else {
+            continue;
+        };
+        let rest = absolute.strip_prefix(ancestor).unwrap_or(Path::new(""));
+        let mut probe = ancestor.to_path_buf();
+        for c in rest.components() {
+            probe.push(c.as_os_str());
+            match std::fs::symlink_metadata(&probe) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                outcome => {
+                    let why = match outcome {
+                        Ok(_) => "exists but cannot be canonicalised (a dangling symlink or an unreadable directory)".to_string(),
+                        Err(e) => format!("cannot be inspected: {e}"),
+                    };
+                    return Err(format!(
+                        "storage-tier-unresolvable: {path:?} passes through {probe:?}, which {why}; refusing rather than guessing where the tier lands"
+                    ));
+                }
+            }
+            match c {
+                std::path::Component::Normal(n) => out.push(n),
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                _ => {}
+            }
+        }
+        return Ok(out);
+    }
+    Err(format!(
+        "storage-tier-unresolvable: {path:?} has no existing ancestor"
+    ))
+}
+
+/// One tree, one owner (#3065 passive-worker-tiers, slice 2). A
+/// configured image store may not overlap the trees farmd reaps or
+/// reserves, in either direction: retention treats a child of
+/// `attempts/` with no custody record as a finished attempt, removed past the newest
+/// 20 (governed, past the retained budget sooner), so a store under
+/// `attempts/` is an image store retention may delete, a
+/// store over `state_dir` puts attempts inside the runtime's tree,
+/// and `bundles/` stays the bundle cache's even with the cache off.
+/// Two distinct stores may not nest either; profiles resolving to
+/// exactly one store share it, and a sibling under `state_dir`
+/// (`state_dir/podman`) is an ordinary layout this does not touch.
+/// No `storage_root`, no check: a runtime's own resolved store is
+/// doctor's to name, not a path this config chose. Refusing at load
+/// is what keeps doctor, health, and the worker saying one thing,
+/// before any prune or eviction can act on the overlap.
+fn storage_tier_error(cfg: &WorkerConfig) -> Result<(), String> {
+    let mut roots = Vec::new();
+    for (name, p) in &cfg.profiles {
+        if let Some(root) = &p.executor.storage_root {
+            roots.push((name, root, resolved_tier(root)?));
+        }
+    }
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let reserved = [
+        (
+            "attempts",
+            resolved_tier(&cfg.state_dir.join("attempts"))?,
+            "retention removes children of attempts/ as finished attempts",
+        ),
+        (
+            "bundles",
+            resolved_tier(&cfg.state_dir.join("bundles"))?,
+            "bundles/ is the bundle cache's tree even with the cache off",
+        ),
+    ];
+    for (name, root, resolved) in &roots {
+        for (tier, tree, why) in &reserved {
+            if resolved.starts_with(tree) || tree.starts_with(resolved) {
+                return Err(format!(
+                    "storage-tier-overlap: profile {name} storage_root {root:?} resolves to {resolved:?}, overlapping the {tier} tree {tree:?} ({why}); give the image store a tree of its own, a sibling of attempts/ and bundles/ or elsewhere"
+                ));
+            }
+        }
+    }
+    for (i, (name, root, resolved)) in roots.iter().enumerate() {
+        for (other, other_root, other_resolved) in &roots[i + 1..] {
+            if resolved != other_resolved
+                && (resolved.starts_with(other_resolved) || other_resolved.starts_with(resolved))
+            {
+                return Err(format!(
+                    "storage-tier-overlap: profile {name} storage_root {root:?} ({resolved:?}) and profile {other} storage_root {other_root:?} ({other_resolved:?}) are distinct image stores, one inside the other; share exactly one store or give each a tree of its own"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Load and validate strict JSON worker configuration.
 pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
     let cfg: WorkerConfig = serde_json::from_str(
@@ -357,6 +469,8 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             return Err("disk-quota-unenforceable: a governed worker needs disk_bytes and governor disk_quota \"ext4-image\"".into());
         }
     }
+    // Last, so a profile that refuses for its own shape keeps that name.
+    storage_tier_error(&cfg)?;
     Ok(cfg)
 }
 
@@ -3169,5 +3283,91 @@ mod tests {
             admit(&cfg, None, &mut running, &job("plain", vec![]), 1, &service),
             Admission::Admitted(_, _)
         ));
+    }
+
+    #[test]
+    fn an_image_store_may_not_overlap_a_reaped_or_reserved_tree() {
+        let dir = cache_state("tier-overlap");
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("attempts")).unwrap();
+        let image = format!("x/y@sha256:{}", "a".repeat(64));
+        let boxed = |root: &Path| {
+            json!({"argv": ["/bin/true"], "classes": ["ci"],
+                "executor": {"kind": "podman", "image": image.clone(), "storage_root": root}})
+        };
+        let load = |profiles: serde_json::Value| {
+            let f = dir.join("worker.json");
+            std::fs::write(
+                &f,
+                json!({"state_dir": state, "slots": 1, "cpus": 1,
+                    "memory_bytes": 1000, "disk_bytes": 1000, "profiles": profiles})
+                .to_string(),
+            )
+            .unwrap();
+            load_config(&f)
+        };
+        // A symlink onto attempts/ is judged where it lands, and a
+        // dangling one refuses rather than reading as a missing tree.
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(state.join("attempts"), &alias).unwrap();
+        let dangling = dir.join("dangling");
+        std::os::unix::fs::symlink(state.join("attempts/podman"), &dangling).unwrap();
+        for (root, why) in [
+            (state.join("attempts/podman"), "attempts tree"),
+            (state.join("attempts"), "attempts tree"),
+            // The cache is off in this config; the tree is still its.
+            (state.join("bundles/podman"), "bundles tree"),
+            (state.clone(), "attempts tree"),
+            (dir.clone(), "attempts tree"),
+            (state.join("missing/../attempts/podman"), "attempts tree"),
+            (alias.join("podman"), "attempts tree"),
+        ] {
+            let err = load(json!({"a": boxed(&root)})).unwrap_err();
+            assert!(
+                err.starts_with("storage-tier-overlap: profile a ") && err.contains(why),
+                "{root:?}: {err}"
+            );
+        }
+        let err = load(json!({"a": boxed(&dangling)})).unwrap_err();
+        assert!(err.starts_with("storage-tier-unresolvable:"), "{err}");
+        // Only NotFound is plain missing. A file where a directory
+        // should be (ENOTDIR) and a symlink hidden under a no-execute
+        // directory (EACCES, pointing at attempts/) refuse by name
+        // rather than resolving as innocent lexical siblings.
+        let plain = dir.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let err = load(json!({"a": boxed(&plain.join("podman"))})).unwrap_err();
+        assert!(err.starts_with("storage-tier-unresolvable:"), "{err}");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.join("locked");
+            std::fs::create_dir_all(&locked).unwrap();
+            std::os::unix::fs::symlink(state.join("attempts"), locked.join("hidden")).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let outcome = load(json!({"a": boxed(&locked.join("hidden/podman"))}));
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let err = outcome.unwrap_err();
+            assert!(err.starts_with("storage-tier-unresolvable:"), "{err}");
+        }
+        // Distinct stores, one inside the other.
+        let err = load(json!({"a": boxed(&dir.join("store")),
+            "b": boxed(&dir.join("store/inner"))}))
+        .unwrap_err();
+        assert!(
+            err.starts_with("storage-tier-overlap:") && err.contains("one inside the other"),
+            "{err}"
+        );
+        // What stays ordinary: a sibling under state_dir shared under
+        // two spellings of exactly one store, and a name that merely
+        // has attempts as a prefix.
+        let store = state.join("podman");
+        std::fs::create_dir_all(&store).unwrap();
+        let shared = dir.join("shared");
+        std::os::unix::fs::symlink(&store, &shared).unwrap();
+        load(json!({"a": boxed(&store), "b": boxed(&shared),
+            "c": boxed(&state.join("attempts2"))}))
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

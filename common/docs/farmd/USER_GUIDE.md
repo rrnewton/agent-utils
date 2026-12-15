@@ -186,7 +186,17 @@ A profile may carry `executor`: `{"kind": "podman", "image":
 live; `oci-runner`, a deterministic OCI runner with an explicit `binary`,
 is doctor/inspect only because its limits are not enforced, and its jobs
 refuse as `oci-runner-unenforced-limits`). Digest only — a tag refuses at
-config load (`image-not-digest-pinned`); `argv[0]` is an absolute
+config load (`image-not-digest-pinned`). A configured `storage_root`
+also refuses at load (`storage-tier-overlap`) where it overlaps
+`state_dir/attempts/` or `state_dir/bundles/` in either direction —
+retention removes children of `attempts/` as finished attempts, and
+`bundles/` is the bundle cache's tree even with the cache off — or
+where two distinct stores nest; paths are resolved through their
+longest existing ancestor, so a symlinked store is judged where it
+lands and a dangling symlink refuses as `storage-tier-unresolvable`.
+A sibling such as `state_dir/podman`, shared exactly by several
+profiles, stays ordinary, and a profile with no `storage_root` is
+not checked against the runtime's own store. `argv[0]` is an absolute
 in-container path and becomes the entrypoint; `{work}` is `/work`,
 `{checkout}` is `/checkout`. The supervisor stays outside: per attempt,
 one ephemeral container, `--pull=never`, the profile's network mode

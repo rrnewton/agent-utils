@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.0] - 2026-12-15
+
+### Changed
+
+- **Breaking:** a configured profile `storage_root` that overlaps
+  `state_dir/attempts/` or `state_dir/bundles/` in either direction,
+  or nests inside a distinct configured store, refuses the worker
+  config at load as `storage-tier-overlap` (#3065
+  passive-worker-tiers, slice 2). Retention removes children of
+  `attempts/` as finished attempts, so an image store there was a
+  store farmd might delete; `bundles/` stays the bundle cache's
+  tree even with the cache off. Paths resolve through their longest
+  existing ancestor — a symlinked store is judged where it lands, a
+  missing rest is read lexically, and a dangling symlink or other
+  existing-but-uncanonicalisable component refuses as
+  `storage-tier-unresolvable` — which is identity at load, not a
+  proof about later symlink swaps. A sibling such as
+  `state_dir/podman` shared exactly by several profiles stays
+  ordinary, no `storage_root` means no check against the runtime's
+  own store, and no admission floor, cache, device, or `privileged`
+  field rides along.
+
 ## [0.11.0] - 2026-12-15
 
 ### Added

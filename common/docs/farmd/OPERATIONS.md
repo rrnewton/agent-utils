@@ -574,6 +574,15 @@ under the bounded sum are a named finding, not a refusal, and no
 admission disk floor exists: whose free bytes a worker on a shared
 filesystem may claim is still an owner decision, so read the finding
 against the box's written budget rather than treating green as room.
+One overlap is refused rather than reported: a configured
+`storage_root` overlapping `attempts/` or `bundles/` in either
+direction, or nesting inside a distinct store, refuses the config
+at load as `storage-tier-overlap` (resolved through existing
+symlinks; a dangling one is `storage-tier-unresolvable`), because
+retention would otherwise treat an image store under `attempts/`
+as a finished attempt it may delete. A sibling under `state_dir`
+shared exactly is ordinary; the runtime's own store, where no
+`storage_root` is configured, remains doctor's to name.
 
 **Images are the operator's GC.** The image-GC policy module — thresholds,
 hysteresis, pinned and in-use exclusions — is unwired: no runtime
