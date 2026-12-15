@@ -713,6 +713,18 @@ impl BindingHealthPublisher {
         {
             return Ok(false);
         }
+        // The gate as a try, like the snapshot lock: this publisher
+        // must never wait, and a deregistration holding the gate
+        // defers the check without counting it. A journal is an
+        // error, counted as checked like a failed snapshot.
+        let _gate = match state.try_begin_mutation() {
+            Ok(Some(gate)) => gate,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                self.checked = Some(now);
+                return Err(error);
+            }
+        };
         let document = match state.binding_health_snapshot(registry, as_of_millis, true) {
             Ok(Some(document)) => document,
             Ok(None) => return Ok(false),

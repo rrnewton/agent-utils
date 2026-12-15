@@ -29,9 +29,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{
-    agent, read_document, write_document, BridgeState, ChatRuntimeError, GapDiagnostic, Result,
-};
+use super::{read_document, write_document, BridgeState, ChatRuntimeError, GapDiagnostic, Result};
 use crate::forward_compat::KeptKeys;
 
 /// The open or most recent gap reconcile, beside `gap.json`.
@@ -267,8 +265,7 @@ impl BridgeState {
         agent_told: bool,
         owner_told: bool,
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         fs2::FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let Some(mut record) = self.gap_reconcile() else {

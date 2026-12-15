@@ -269,6 +269,12 @@ fn the_module_names_only_reviewed_read_only_apis() {
     assert_eq!(
         paths_after(source, "crate::"),
         expect(&[
+            // Reviewed for #3085 chat-bridge-deregister: the journal
+            // is statted, read read-only with O_NOFOLLOW, decoded and
+            // validated against the directory, and the status shapes
+            // that answer; neither writes, locks, signals nor spawns.
+            "crate::chat_runtime::deregister::deregistration",
+            "crate::chat_runtime::deregister::deregistration_status",
             "crate::chat_runtime::format_reply_alias",
             "crate::chat_service::age_text",
             "crate::chat_service::owner_alarm::waiting_on_busy_agent",

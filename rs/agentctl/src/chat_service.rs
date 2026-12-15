@@ -514,6 +514,25 @@ pub fn initialize_from<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     previous: Option<&Path>,
 ) -> Result<Value, ChatServiceError> {
+    // The source's shared gate first, held through the carry: an
+    // archive's sinks and tokens are never copied out, a
+    // deregistration in flight cannot journal or rename the source
+    // mid-copy, and a refusal here leaves no destination created.
+    // The source may be damaged or hold only sinks, so it is gated
+    // by path, never inspected as a bridge; an absent or
+    // non-directory source keeps its old behaviour, fenced only.
+    // An old source gains `.mutation.lock`, and a read-only source
+    // directory now refuses.
+    let _source_gate = match previous {
+        Some(previous) if std::fs::metadata(previous).is_ok_and(|metadata| metadata.is_dir()) => {
+            Some(chat_runtime::deregister::begin_mutation_at(previous)?)
+        }
+        Some(previous) => {
+            chat_runtime::deregister::check_deregistration_fence(previous)?;
+            None
+        }
+        None => None,
+    };
     let configuration = BridgeConfiguration::load_private(configuration_path)?;
     let mut report = initialize_configuration(state_root, configuration, manager)?;
     if let Some(previous) = previous {
@@ -590,7 +609,9 @@ pub fn settle_request(
     by: &str,
     reason: Option<&str>,
 ) -> Result<Value, ChatServiceError> {
-    Ok(BridgeState::open(state_root)?.settle_request(
+    let state = BridgeState::open(state_root)?;
+    let _gate = state.begin_mutation()?;
+    Ok(state.settle_request(
         identifier,
         kind,
         by,
@@ -626,7 +647,9 @@ pub fn retire_request(
         }
         Err(error) => return Err(error.into()),
     };
-    let outcome = BridgeState::open(state_root)?.retire_request(request)?;
+    let state = BridgeState::open(state_root)?;
+    let _gate = state.begin_mutation()?;
+    let outcome = state.retire_request(request)?;
     drop(lease);
     Ok(outcome)
 }
@@ -660,7 +683,7 @@ pub fn late_blocks(
     state_root: &Path,
     request: Option<&str>,
 ) -> Result<String, ChatServiceError> {
-    let state = BridgeState::open(state_root)?;
+    let state = BridgeState::inspect(state_root)?;
     let name = state.config().agent_name.clone();
     let source = crate::chat_transcript::SharedReplySource::default();
     let transcript = crate::chat_transcript::CoordinatorTranscript::for_agent(
@@ -735,39 +758,114 @@ pub fn alarm(
     action: &AlarmAction,
     json: bool,
 ) -> Result<String, ChatServiceError> {
+    alarm_with_code(state_root, action, json).map(|(text, _)| text)
+}
+
+/// [`alarm`] with its exit code: an unreadable episode is 1 for
+/// status and ack, never absent (#3085).
+pub fn alarm_with_code(
+    state_root: &Path,
+    action: &AlarmAction,
+    json: bool,
+) -> Result<(String, i32), ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
-    let episode = state
+    let _gate = if *action == AlarmAction::Status {
+        None
+    } else {
+        Some(state.begin_mutation()?)
+    };
+    let saved = state
         .small_document(owner_alarm::STATE_FILE)
         .and_then(|document| crate::forward_compat::decode::<owner_alarm::Saved>(document).ok())
-        .and_then(|(saved, _)| saved.episode);
-    let mut silence = read_alarm_silence(&state).unwrap_or_default();
+        .map(|(saved, _)| saved)
+        .filter(|saved| saved.schema == owner_alarm::STATE_SCHEMA);
+    let silence_read = read_alarm_silence(&state);
+    // Only a proved absence is absent: a dangling link or a
+    // permission error is an unreadable record, never no episode.
+    let present = |name: &str| {
+        !matches!(
+            std::fs::symlink_metadata(state_root.join(name)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+    };
+    let episode_unreadable = present(owner_alarm::STATE_FILE) && saved.is_none();
+    let silence_unreadable = present(owner_alarm::SILENCE_FILE) && silence_read.is_none();
+    let unreadable = episode_unreadable || silence_unreadable;
+    // The episode alone decides this word. A capacity-only record
+    // saves no in-bridge warning episode, so it is absent here and
+    // named beside it, never present with a null episode.
+    let episode_state = if episode_unreadable {
+        "unreadable"
+    } else if saved.as_ref().is_some_and(|saved| saved.episode.is_some()) {
+        "present"
+    } else {
+        "absent"
+    };
+    let capacity = saved.as_ref().and_then(|saved| saved.capacity.clone());
+    let episode = saved.and_then(|saved| saved.episode);
+    let mut silence = silence_read.unwrap_or_default();
+    let document = json!({
+        "schema": "agentctl-chat-alarm/v1",
+        "episode": episode.clone(),
+        "episode_state": episode_state,
+        "capacity_episode": capacity.clone(),
+        "silence": if silence_unreadable { Value::Null } else { json!(&silence) },
+        "silence_state": if silence_unreadable { "unreadable" } else { "readable" },
+    });
+    if unreadable && matches!(action, AlarmAction::Ack | AlarmAction::AckBridgeDown) {
+        return Ok((format!("{document}\n"), 1));
+    }
+    if silence_unreadable && matches!(action, AlarmAction::Snooze(_) | AlarmAction::Clear) {
+        // A corrupt silence record may hold an acknowledgement this
+        // build cannot read; overwriting it at exit 0 would erase it.
+        return Err(ChatServiceError::Generation(format!(
+            "the acknowledgement and snooze record ({}) is unreadable, so it was not \
+             overwritten; repair or move it aside first",
+            owner_alarm::SILENCE_FILE
+        )));
+    }
     let now = chat_runtime::unix_millis();
     let outcome = match action {
         AlarmAction::Status => {
             if json {
-                return Ok(format!(
-                    "{}\n",
-                    json!({"schema": "agentctl-chat-alarm/v1", "episode": episode,
-                           "silence": silence})
+                return Ok((format!("{document}\n"), i32::from(unreadable)));
+            }
+            let mut text = if episode_unreadable {
+                "the in-bridge warning episode record is unreadable, so this says nothing \
+                 about requests or messages held in bridge state\n"
+                    .to_owned()
+            } else {
+                match &episode {
+                    None => "no in-bridge warning episode is saved; a stopped bridge may \
+                             still hold requests or messages in its state, so check `chat \
+                             health` or `chat status`\n"
+                        .to_owned(),
+                    Some(episode) => format!(
+                        "{} message(s) held since {}; {} warning(s) posted{}; next due {}\n",
+                        episode.held,
+                        chat_runtime::utc_timestamp(episode.started_at_millis),
+                        episode.posts,
+                        episode
+                            .root_message_id
+                            .as_deref()
+                            .map(|root| format!(", the first as {root}"))
+                            .unwrap_or_default(),
+                        episode
+                            .next_post_millis
+                            .map_or_else(|| "now".to_owned(), chat_runtime::utc_timestamp)
+                    ),
+                }
+            };
+            if let Some(capacity) = &capacity {
+                text.push_str(&format!(
+                    "a full request store hold is also saved since {}; {} warning(s) posted\n",
+                    chat_runtime::utc_timestamp(capacity.held_since_millis),
+                    capacity.posts
                 ));
             }
-            let mut text = match &episode {
-                None => "no messages are held, so no warning is repeating\n".to_owned(),
-                Some(episode) => format!(
-                    "{} message(s) held since {}; {} warning(s) posted{}; next due {}\n",
-                    episode.held,
-                    chat_runtime::utc_timestamp(episode.started_at_millis),
-                    episode.posts,
-                    episode
-                        .root_message_id
-                        .as_deref()
-                        .map(|root| format!(", the first as {root}"))
-                        .unwrap_or_default(),
-                    episode
-                        .next_post_millis
-                        .map_or_else(|| "now".to_owned(), chat_runtime::utc_timestamp)
-                ),
-            };
+            if silence_unreadable {
+                text.push_str("the acknowledgement and snooze record is unreadable\n");
+            }
             if let Some(until) = silence.snoozed_until_millis.filter(|until| *until > now) {
                 text.push_str(&format!(
                     "snoozed until {}\n",
@@ -781,12 +879,14 @@ pub fn alarm(
                     );
                 }
             }
-            return Ok(text);
+            return Ok((text, i32::from(unreadable)));
         }
         AlarmAction::Ack => {
             let Some(episode) = episode else {
                 return Err(ChatServiceError::Generation(
-                    "nothing to acknowledge: no messages are held".to_owned(),
+                    "nothing to acknowledge: no episode is saved (this says nothing about \
+                     requests or messages held in bridge state)"
+                        .to_owned(),
                 ));
             };
             silence.acked_fingerprint = Some(episode.fingerprint.clone());
@@ -815,7 +915,7 @@ pub fn alarm(
     let document = serde_json::to_value(&silence)
         .map_err(|error| ChatServiceError::Generation(error.to_string()))?;
     state.write_small_document(owner_alarm::SILENCE_FILE, &document)?;
-    Ok(format!("{outcome}\n"))
+    Ok((format!("{outcome}\n"), 0))
 }
 
 /// What `chat held` does: list the held replies, or send or drop one, named `KEY/ORDINAL`.
@@ -894,6 +994,7 @@ pub fn held(
         }
         HeldAction::Send(handle) | HeldAction::Drop(handle) => handle,
     };
+    let _gate = state.begin_mutation()?;
     let (key, ordinal) = chat_runtime::parse_held_handle(handle)?;
     let (outcome, entry) = match action {
         HeldAction::Send(_) => ("released", state.release_held_reply(&key, ordinal)?),
@@ -995,6 +1096,7 @@ pub fn publish_tagged(
     context: &PostContext,
 ) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
+    let _gate = state.begin_mutation()?;
     let configuration = state.config();
     if !configuration.outbound_enabled {
         return Err(ChatServiceError::Generation(
@@ -1225,6 +1327,7 @@ pub fn open_thread(
     let _binding_lock = crate::subagents::chat_binding_lock(registry)?;
     crate::subagents::refuse_pending_rename_for_bindings(registry)?;
     let state = BridgeState::inspect(state_root)?;
+    let _gate = state.begin_mutation()?;
     let configuration = state.config();
     if !configuration.outbound_enabled {
         return Err(ChatServiceError::Generation(
@@ -1382,14 +1485,18 @@ pub fn bindings(
                 .into_iter()
                 .map(|candidate| candidate.state)
                 .collect();
-            if found.is_empty() && discovery.unchecked.is_empty() {
+            // Every journal is unchecked here, a complete archive a
+            // claim still names included; only complete and
+            // unclaimed is absent from discovery at all (#3085).
+            let unchecked: Vec<PathBuf> = discovery.unchecked;
+            if found.is_empty() && unchecked.is_empty() {
                 return Err(ChatServiceError::Generation(
                     "no chat bridge is registered for discovery in this registry; \
                      pass --bridge-state DIR to name one"
                         .to_owned(),
                 ));
             }
-            (found, discovery.unchecked)
+            (found, unchecked)
         }
     };
     let mut rows: Vec<(PathBuf, chat_runtime::bang::ThreadBinding)> = Vec::new();
@@ -1489,6 +1596,7 @@ pub fn unbind(
     proof: &BindCallerProof,
 ) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
+    let _gate = state.begin_mutation()?;
     let bindings = state.thread_bindings()?;
     let Some(binding) = bindings
         .iter()
@@ -2019,6 +2127,7 @@ fn agent_native_session(registry: &Path, agent: &str) -> Option<String> {
 /// Close capture for one exact request and durably retire it when terminal and replay-safe.
 pub fn close(state_root: &Path, key: &str) -> Result<Value, ChatServiceError> {
     let state = BridgeState::open(state_root)?;
+    let _gate = state.begin_mutation()?;
     state.close_replies(key)?;
     Ok(json!({"closed": key}))
 }
@@ -2063,6 +2172,7 @@ pub fn reply_checked(
     context: &PostContext,
 ) -> Result<ReplyCommandOutcome, ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
+    let _gate = state.begin_mutation()?;
     if !allow_duplicates {
         if let Some((channel, thread)) = state.request_destination(key)? {
             if let Some(found) =
@@ -2483,6 +2593,7 @@ pub fn tick<A: ManagedApi + ?Sized>(
     let _resume_request = state.subscribe_request()?;
     validate_service_outbound(state.config())?;
     let _lease = state.acquire_runner_lease()?;
+    let _gate = state.begin_mutation()?;
     // A pending thread rebind applies before capture or delivery (#3058), and a
     // prepared journal that cannot finish holds this tick: its requests must not
     // be typed into their old queues.
@@ -2708,7 +2819,9 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     // A repoint request waiting since before this start is applied first, so that a bridge whose
     // agent is gone starts on the agent named to replace it (#677 chat-bridge-repoint). Applying
     // it needs the runner lease, which this service holds from here until it exits.
+    state.release_mutation_gate();
     let _lease = state.acquire_runner_lease()?;
+    let _gate = state.begin_mutation()?;
     // A thread rebind first (#3058): one pending operation per bridge is the
     // contract, and an older command that recorded both must not let a repoint
     // move a rebind journal's requests.
@@ -2892,7 +3005,9 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     let mut outbound = state.outbound_transport_with_event_sink(event_sink.clone())?;
     // `#708 vt-live-push`: deliver what this bridge, and any `chat` command run beside it, queued
     // for the event sinks its state directory configures. Not joined at shutdown: a delivery
-    // runs at most curl's own time limit, and what is undelivered waits in the queue.
+    // runs at most curl's own time limit, and what is undelivered waits in the queue. Each
+    // pass holds the shared mutation gate itself (#3085), so not joining it still cannot
+    // let an unlink land in an archive.
     let event_sink_stop = Arc::new(AtomicBool::new(false));
     if let Some(sink) = event_sink.clone() {
         let names: Vec<String> = sink.config().sinks.iter().map(|s| s.name.clone()).collect();
@@ -22828,6 +22943,179 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("JSON")
     }
 
+    #[test]
+    fn alarm_wording_separates_absent_capacity_present_and_corrupt() {
+        // #3085: this bridge holds a request and saves no episode,
+        // so absent must never say no messages are held.
+        let (_state, _key, root) = state_with_request();
+        let write = |name: &str, text: &str| {
+            let path = root.join(name);
+            fs::write(&path, text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Status, false).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            text.contains("no in-bridge warning episode is saved"),
+            "{text}"
+        );
+        assert!(!text.contains("no messages are held"), "{text}");
+        assert_eq!(alarm_status(&root)["episode_state"], "absent");
+        let error = alarm_with_code(&root, &AlarmAction::Ack, false).unwrap_err();
+        assert!(error.to_string().contains("no episode is saved"), "{error}");
+
+        // The bridge-down acknowledgement needs no in-bridge episode,
+        // because a stopped bridge saves none, and clear removes
+        // its stamp with the rest.
+        let (text, code) = alarm_with_code(&root, &AlarmAction::AckBridgeDown, false).unwrap();
+        assert_eq!(code, 0, "{text}");
+        let outcome: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(outcome["outcome"], "bridge_down_acknowledged");
+        let stamp = outcome["acked_at_millis"].as_u64().expect("a stamp");
+        let document = alarm_status(&root);
+        assert_eq!(document["episode_state"], "absent");
+        assert_eq!(document["silence"]["bridge_down_acked_at_millis"], stamp);
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Clear, false).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["outcome"],
+            "cleared"
+        );
+        assert!(
+            alarm_status(&root)["silence"]
+                .get("bridge_down_acked_at_millis")
+                .is_none(),
+            "clear took the bridge-down stamp off"
+        );
+
+        write(
+            "owner-alarm.json",
+            &json!({
+                "schema": "agentctl-chat-owner-alarm/v1",
+                "capacity": {"held_since_millis": 1, "last_post_millis": 2, "posts": 1},
+            })
+            .to_string(),
+        );
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Status, false).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("full request store hold"), "{text}");
+        let document = alarm_status(&root);
+        assert_eq!(document["episode_state"], "absent");
+        assert_eq!(document["episode"], Value::Null);
+        assert_eq!(document["capacity_episode"]["posts"], 1);
+
+        write(
+            "owner-alarm.json",
+            &json!({
+                "schema": "agentctl-chat-owner-alarm/v1",
+                "episode": {"fingerprint": "x", "held": 2, "started_at_millis": 1, "posts": 1},
+            })
+            .to_string(),
+        );
+        let document = alarm_status(&root);
+        assert_eq!(document["episode_state"], "present");
+        assert_eq!(document["episode"]["held"], 2);
+        assert_eq!(document["episode"]["posts"], 1);
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Status, false).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("2 message(s) held since "), "{text}");
+        assert!(text.contains("1 warning(s) posted"), "{text}");
+        assert!(!text.contains("no in-bridge warning episode"), "{text}");
+
+        write("owner-alarm-silence.json", "{");
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Status, true).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let document: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(document["episode_state"], "present");
+        assert_eq!(document["silence_state"], "unreadable");
+        assert_eq!(
+            alarm_with_code(&root, &AlarmAction::Ack, false).unwrap().1,
+            1
+        );
+        for action in [
+            AlarmAction::Snooze(Duration::from_secs(60)),
+            AlarmAction::Clear,
+        ] {
+            assert!(
+                alarm_with_code(&root, &action, false).is_err(),
+                "{action:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("owner-alarm-silence.json")).unwrap(),
+                "{",
+                "a corrupt silence is never overwritten"
+            );
+        }
+
+        // A corrupt episode alone is the third word, never absent,
+        // and help promises it stops neither snooze nor clear: the
+        // silence record those write is readable, or absent here.
+        fs::remove_file(root.join("owner-alarm-silence.json")).unwrap();
+        write("owner-alarm.json", "{");
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Status, false).unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("the in-bridge warning episode record is unreadable"),
+            "{text}"
+        );
+        assert!(text.contains("says nothing about requests"), "{text}");
+        assert!(
+            !text.contains("no in-bridge warning episode is saved"),
+            "{text}"
+        );
+        let document = alarm_status(&root);
+        assert_eq!(document["episode_state"], "unreadable");
+        assert_eq!(document["episode"], Value::Null);
+        assert_eq!(document["silence_state"], "readable");
+        for action in [AlarmAction::Ack, AlarmAction::AckBridgeDown] {
+            assert_eq!(
+                alarm_with_code(&root, &action, false).unwrap().1,
+                1,
+                "{action:?}"
+            );
+        }
+        let (text, code) = alarm_with_code(
+            &root,
+            &AlarmAction::Snooze(Duration::from_secs(3600)),
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["outcome"],
+            "snoozed"
+        );
+        assert!(
+            alarm_status(&root)["silence"]["snoozed_until_millis"].is_u64(),
+            "the snooze stands beside the corrupt episode"
+        );
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Clear, false).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap()["outcome"],
+            "cleared"
+        );
+        assert!(alarm_status(&root)["silence"]
+            .get("snoozed_until_millis")
+            .is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("owner-alarm.json")).unwrap(),
+            "{",
+            "neither overwrote the corrupt episode"
+        );
+
+        fs::remove_file(root.join("owner-alarm.json")).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", root.join("owner-alarm.json")).unwrap();
+        let (text, code) = alarm_with_code(&root, &AlarmAction::Status, true).unwrap();
+        assert_eq!(code, 1, "{text}");
+        let document: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(document["episode_state"], "unreadable");
+        assert_eq!(
+            alarm_with_code(&root, &AlarmAction::Ack, false).unwrap().1,
+            1
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
     /// #720 agentctl-muse-stale-draft: a request left waiting raises the owner alarm in the
     /// chat, with the reason its last attempt gave, and its end is announced.
     #[test]

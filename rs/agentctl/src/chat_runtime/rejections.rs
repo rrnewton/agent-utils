@@ -252,6 +252,18 @@ impl BridgeState {
         Ok(document)
     }
 
+    /// Pending rejection reactions, decoded and validated as the
+    /// service reads them. The caller holds a state lock; a corrupt
+    /// document is an error, never an empty outbox (#3085).
+    pub(super) fn pending_rejection_reactions_locked(&self) -> Result<u64> {
+        Ok(self
+            .read_rejection_reactions_locked()?
+            .records
+            .iter()
+            .filter(|record| record.phase == RejectionPhase::Pending)
+            .count() as u64)
+    }
+
     /// Save independently from request admission, before its cursor is published. A crash may
     /// leave feedback for an uncommitted batch, which its replay safely reuses. An unsuccessful
     /// best-effort write is reported without blocking the batch. The caller holds .state.lock.
@@ -461,7 +473,7 @@ impl BridgeState {
             ));
         }
         let snapshot = {
-            let lock = agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+            let lock = self.state_lock_for_mutation()?;
             lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let _lock = agent_queue::fsio::HeldLock::new(lock);
             let mut document = self.read_rejection_reactions_locked()?;
@@ -506,7 +518,7 @@ impl BridgeState {
             },
             Err(error) => Err(error),
         };
-        let lock = agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let lock = self.state_lock_for_mutation()?;
         lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _lock = agent_queue::fsio::HeldLock::new(lock);
         let mut document = self.read_rejection_reactions_locked()?;

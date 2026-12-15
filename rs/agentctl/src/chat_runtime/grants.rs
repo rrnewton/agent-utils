@@ -197,8 +197,7 @@ impl BridgeState {
                 }
             }
         }
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let envelope = self.read_grant_configuration_locked()?;
@@ -268,8 +267,7 @@ impl BridgeState {
         for sender in ids {
             validate_grant_sender(sender)?;
         }
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let envelope = self.read_grant_configuration_locked()?;
@@ -307,8 +305,7 @@ impl BridgeState {
     /// retain their expiry. Every grant operation rereads this value, including on this object.
     pub fn set_max_grant_duration(&self, duration: Duration) -> Result<u64> {
         let seconds = whole_duration_seconds(duration)?;
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut envelope = self.read_grant_configuration_locked()?;
@@ -351,8 +348,7 @@ impl BridgeState {
     /// Mark newly expired grants before returning them for one service log entry each. The
     /// durable marker survives subsequent batches and restarts and is reset when a grant renews.
     pub(crate) fn take_expired_grants(&self) -> Result<Vec<SenderGrant>> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let now = unix_millis();

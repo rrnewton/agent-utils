@@ -346,6 +346,7 @@ pub fn repoint<A: ManagedApi + ?Sized>(
     wait: Duration,
 ) -> Result<(Value, i32), ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
+    let _gate = state.begin_mutation()?;
     if let Err(reason) = validate_target(manager, agent, pane) {
         return Ok((
             json!({"applied": false, "refused": reason, "agent_name": agent}),

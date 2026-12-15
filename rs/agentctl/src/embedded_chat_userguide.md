@@ -918,6 +918,52 @@ the team `bin`, a shared build on `PATH`): a build from before #707 lists
 `REGISTRY/bridges` as an agent with no record (`record_error`), and a watcher
 on such a build reports it.
 
+`agentctl chat deregister --bridge NAME` is a dry run: it writes
+nothing, lock files included, and archives nothing. It prints the whole
+plan and digest for a bridge that is done: claims, open work, queue
+rows, discovery evidence, restore units, and alert opt-out words. Stop
+and remove its unit first; the command proves no unit. Only apply
+archives. Apply takes the canonical state, destination, bridge ID,
+device and inode, plan digest, and a reason, then re-proves the plan
+under the runner lease, mutation gate, and state lock. It journals
+before any queue write, tombstones only unprotected queue IDs, renames
+with no replacement to `REGISTRY/archive/bridges/BRIDGE-ID` by default,
+and removes only the recorded claims. Nothing is posted, and no
+provider, helper, plugin, terminal backend, service manager, or child
+process is contacted. Every ambiguous queue refuses. There is no force
+and no undo. Rerun the same apply command to resume a crash; once the
+claims are gone there is no watcher row, and
+`chat status --bridge-state DESTINATION` is how the archive is seen.
+While a claim still stands, an incomplete journal is a down row and a
+complete or unreadable one is unchecked — never silence, and claims
+naming two registries change neither row. Only a completed,
+unclaimed archive earns no row. The watcher's episode follows the
+deregistration ID rather than the old place, so an archive and a new
+bridge there warn apart, and `list` and `!who` name journal-bearing
+bridges unchecked instead of ranking past them.
+
+The limits stay: readable stopped discovered state only, same
+filesystem, no unit proof, and no proof about a same-key owner out of
+scope, with the index off, or unregistered. A window stands between the
+ownership scan and a queue write. A tombstone holds only where every
+drainer is agentctl 53bcc1a5e or newer. No link is left at the old
+place, so a later `chat run` there fails on absent state, but `init` or
+`launch` there would make a new bridge; the command cannot stop that.
+It edits no unit, restore, or alert settings, so a stale opt-out word
+may be reported unknown afterwards, and a stale opt-out never greens an
+incomplete or unreadable journal while a claim stands. An old build has
+no journal fence at all and may re-register or run an archived state if
+pointed at it, so upgrade every agentctl and drainer that can touch the
+registry first. The Python edition refuses deregister with exit 2 but
+takes the same mutation gate and honours the fence.
+
+Across filesystems the command refuses with its remedy, and the remedy
+is manual: stop the bridge, copy the directory with its permissions
+(`cp -a`), and check it with `agentctl chat status --bridge-state NEW`.
+A manual copy makes no journal and removes no claim, so the original
+still stands, still claimed, and still warns until you deal with it on
+its own filesystem.
+
 The named agent must already exist in the selected registry. Every channel in
 `channel_ids`, and every thread within it, routes to that one agent. To give
 several agents their own conversations, give each agent its own channel, its
@@ -3206,11 +3252,21 @@ restarted bridge keeps replacing the same message instead of warning at the
 top level again.
 
 `agentctl chat alarm` shows the episode (`--json`: schema
-`agentctl-chat-alarm/v1`). `chat alarm ack` silences it until the held requests
-or the reason change, `chat alarm snooze DURATION` silences it for that long,
-and `chat alarm clear` takes both off; they are saved in
-`owner-alarm-silence.json` and read at the next scan. None of them touches a
-request: the held messages stay queued and are delivered when they can be.
+`agentctl-chat-alarm/v1`, with `episode` and `episode_state` as
+`present`, `absent`, or `unreadable`). Those are three different
+answers: an episode is saved, no in-bridge warning episode is saved,
+or the record cannot be read. None of them says that no requests or
+messages are held, because the alarm record does not prove that. An
+unreadable status or ack exits 1, and an ack with no saved episode
+refuses at 1 saying so. `chat alarm ack` silences it until the held
+requests or the reason change, `chat alarm snooze DURATION` silences it
+for that long, and `chat alarm clear` takes both off; they are saved in
+`owner-alarm-silence.json` and read at the next scan. None of them
+touches a request: the held messages stay queued and are delivered when
+they can be. Keep the three escapes apart: an acknowledgement is for
+speech, a `bridge_alerts_opt_out` word switches off the watcher check,
+and `chat deregister` is lifecycle. Only deregister archives the state,
+and neither of the other two writes off any work.
 Outside the bridge, `watch-agents` checks every discovered bridge each
 full pass (#3059 chat-bridge-down-alert): a missing target even with no
 admitted work, old bridge work, or unreadable state, by record state
@@ -4550,8 +4606,15 @@ agent the request resolves to by its generation token (through a rename or a
 revive, or every candidate when that is ambiguous), and the agent the bridge
 would deliver to today by the recorded name or a live alias of it, since a
 bridge delivers by the recorded name. The archived queues of that generation
-and its revive chain are read too. It reads them all before it writes anything,
-and each of these refusals changes nothing:
+and its revive chain are read too. Since 0.24.0 that reach is wider than
+the old display resolution, and retire shares the derivation with
+deregister: it may now refuse a prompt as typed, demand `--force`, or
+tombstone a queue it previously did not see. Unreadable registry,
+archive, or journal evidence is an unknown queue row rather than
+absence, archived headless, cloud, and single-file rows are unknown
+too, and the registration recheck before a tombstone compares the
+adapter as well as the token. It reads them all before it writes
+anything, and each of these refusals changes nothing:
 
 - a prompt already typed refuses;
 - a prompt only a queue tombstone could keep from being typed refuses unless

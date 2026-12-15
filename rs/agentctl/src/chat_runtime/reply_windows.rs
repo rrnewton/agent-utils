@@ -42,9 +42,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    agent, current_reply_id, read_document, remove_if_exists, write_document, AckPhase,
-    BridgeState, ChatRuntimeError, Checkpoint, ReplyPhase, RequestPhase, RequestRecord, Result,
-    MAX_REQUESTS, MAX_REQUEST_BYTES,
+    current_reply_id, read_document, remove_if_exists, write_document, AckPhase, BridgeState,
+    ChatRuntimeError, Checkpoint, ReplyPhase, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
+    MAX_REQUEST_BYTES,
 };
 use crate::forward_compat::KeptKeys;
 
@@ -437,8 +437,7 @@ impl BridgeState {
     /// closed. The service calls this every [`SWEEP_INTERVAL`].
     pub(crate) fn close_settled_replies(&self, now_millis: u64) -> Result<WindowSweep> {
         let rules = self.reply_window_rules();
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut checkpoint = self.read_checkpoint()?;
@@ -679,8 +678,7 @@ impl BridgeState {
         step: ClosureStep,
         clear_dropped: bool,
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut outbox = self.read_closure_outbox()?;

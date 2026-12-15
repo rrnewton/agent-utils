@@ -792,42 +792,98 @@ fn read_alarm(registry: &Path, state_dir: Option<&Path>) -> Value {
     crate::restore::read_report(&dir.join("alarm.json")).unwrap_or(Value::Null)
 }
 
-/// Bridge rows: every state directory under `REGISTRY/bridges`, through the
-/// same library `chat health` prints, target presence included.
+/// Bridge rows: every state directory under `REGISTRY/bridges` plus
+/// every bridge discovery proves for this registry, index-only ones
+/// included, through the same library `chat health` prints, target
+/// presence included. A missing `bridges/` never skips discovery,
+/// and a journal is an unchecked failure, a complete archive a
+/// claim still names included (#3085).
 fn bridge_rows<A: ManagedApi + ?Sized>(client: &A, registry: &Path, pins: &Pins) -> Vec<Value> {
     let bridges = registry.join("bridges");
-    let mut dirs: Vec<PathBuf> = match fs::read_dir(&bridges) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok().map(|found| found.path()))
-            .filter(|path| path.is_dir())
-            .collect(),
-        Err(_) => {
-            return vec![row(
-                "units-bridges",
-                "skipped",
-                None,
-                format!("no bridges directory at {}", bridges.display()),
-                None,
-            )]
+    let (mut dirs, bridges_missing): (Vec<(PathBuf, Option<String>)>, bool) =
+        match fs::read_dir(&bridges) {
+            Ok(entries) => (
+                entries
+                    .filter_map(|entry| entry.ok().map(|found| found.path()))
+                    .filter(|path| path.is_dir())
+                    .map(|path| {
+                        let name = path
+                            .file_name()
+                            .and_then(|found| found.to_str())
+                            .map(str::to_owned);
+                        (path, name)
+                    })
+                    .collect(),
+                false,
+            ),
+            Err(_) => (Vec::new(), true),
+        };
+    let discovery = crate::chat_lookup::discovery_for_registry(registry);
+    for candidate in discovery.candidates {
+        dirs.push((candidate.state, candidate.entry_name));
+    }
+    for item in discovery.evidence {
+        if matches!(
+            item.code,
+            "deregistered" | "deregistration_incomplete" | "deregistration_unreadable"
+        ) {
+            dirs.push((item.path, item.entry_name));
         }
-    };
-    dirs.sort();
+    }
+    // One row per physical state: a bridges/ link and the canonical
+    // state discovery names are the same bridge, and the entry name
+    // a pin uses stands because that row came first.
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    dirs.retain(|(dir, _)| seen.insert(fs::canonicalize(dir).unwrap_or_else(|_| dir.clone())));
+    dirs.sort_by(|left, right| left.0.cmp(&right.0));
     if dirs.is_empty() {
         return vec![row(
             "units-bridges",
             "skipped",
             None,
-            "no bridge state directories".to_owned(),
+            if bridges_missing {
+                format!(
+                    "no bridges directory at {} and no discovered bridge",
+                    bridges.display()
+                )
+            } else {
+                "no bridge state directories".to_owned()
+            },
             None,
         )];
     }
     dirs.iter()
-        .map(|dir| {
-            let name = dir
-                .file_name()
-                .and_then(|found| found.to_str())
-                .unwrap_or("bridge");
+        .map(|(dir, entry_name)| {
+            let name = entry_name.as_deref().unwrap_or_else(|| {
+                dir.file_name()
+                    .and_then(|found| found.to_str())
+                    .unwrap_or("bridge")
+            });
             let subject = format!("bridge {name}");
+            let journal = crate::chat_runtime::deregister::deregistration(dir);
+            if let Some(code) = journal.code() {
+                let destination = journal
+                    .destination()
+                    .map(|path| format!("{path:?}"))
+                    .unwrap_or_else(|| "unknown".to_owned());
+                let fix = match code {
+                    "deregistration_incomplete" => {
+                        "rerun the original chat deregister apply command"
+                    }
+                    "deregistered" => "remove the discovery claim naming the complete archive",
+                    _ => "repair or move aside the deregistration journal",
+                };
+                return row(
+                    "units-bridges",
+                    "fail",
+                    Some(&subject),
+                    format!(
+                        "{subject} unchecked: {code} stage {} destination {destination}",
+                        journal.stage().as_deref().unwrap_or("unreadable")
+                    ),
+                    Some(fix.to_owned()),
+                );
+            }
             // A held bridge is not probed: its health would only report the
             // deliberate stop back as down.
             if let Some(reason) = pins.reason_for(&format!("agentctl-bridge-{name}.service")) {
@@ -990,7 +1046,7 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
     // runs it standalone.
     let check_config = RestoreConfig::load_for_watch(registry).unwrap_or_else(|_| config.clone());
     let health_path = watch_health_path(options.state_dir.as_deref());
-    let tabs_check = crate::tab_gardening::tabs_check(
+    let mut tabs_check = crate::tab_gardening::tabs_check(
         client,
         registry,
         &check_config,
@@ -998,6 +1054,7 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
         options.tab_socket.as_deref(),
         health_path.as_deref(),
     );
+    crate::cli::note_unchecked_journals_in_tabs_check(&mut tabs_check, registry);
     Ok(TeamProbeSnapshot {
         epoch,
         now,

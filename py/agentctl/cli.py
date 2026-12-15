@@ -410,7 +410,7 @@ def parser() -> argparse.ArgumentParser:
         help="report as --archived-native-sessions and fill only appliable exactly-one matches into the existing native_session field (explicit registry write; stale-registration, turn-runner, and pending-revive rows stay report-only)")
     doctor.add_argument("--show-full-session-ids", action="store_true",
         help="report as --archived-native-sessions, showing full session ids instead of truncated fingerprints")
-    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl list")
+    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable. Every row also carries unchecked_bridges (#3085), the journal-bearing bridges the ordering could not judge; where no row stands, stderr names each one. A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838) as resolved_model and effective_model, in the row only; model_source still names the declared model's source, and unreadable, timed-out, unprobed, headless and unknown rows keep the stored fields.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
     list_command.add_argument("--no-probe", action="store_true",
@@ -1044,6 +1044,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(OFF_WARNING, file=sys.stderr)
             for row in result:
                 row["tab_hygiene"] = hygiene
+            if not result:
+                # No row stands to carry the ordering facts (#3085).
+                for bridge in sessions.unchecked_bridges:
+                    print(f"agentctl: unchecked bridge: {bridge}", file=sys.stderr)
             # Flush at once: the listing is complete (every probe was
             # joined inside list()), and a reader of a pipe should see
             # it without waiting for interpreter shutdown.

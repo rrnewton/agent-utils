@@ -752,11 +752,41 @@ impl Chart<'_> {
                 managers.join(", ")
             ));
         }
+        out.push_str(&unchecked_bridges(self.snapshot));
         if details {
             out.push_str("Details: !who NAME · Help: !help");
         }
         out
     }
+}
+
+/// Journal-bearing bridges the ordering could not judge (#3085),
+/// as one bounded line. Their targets and bindings ranked nobody,
+/// so a chart that showed only the ranking would skip them in
+/// silence. The rows already ride escaped from discovery; at most
+/// three stand here, with the rest counted, so the footnote cannot
+/// crowd out the chart it qualifies.
+fn unchecked_bridges(snapshot: &BangSnapshot) -> String {
+    let rows = &snapshot.facts.unchecked_bridges;
+    if rows.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = rows
+        .iter()
+        .take(3)
+        .map(|row| row.chars().take(240).collect())
+        .collect();
+    let rest = rows.len().saturating_sub(shown.len());
+    format!(
+        "Unchecked bridges ({}): {}{}\n",
+        rows.len(),
+        shown.join("; "),
+        if rest > 0 {
+            format!("; and {rest} more")
+        } else {
+            String::new()
+        }
+    )
 }
 
 fn resolve_scope<'a>(snapshot: &'a BangSnapshot, scope: &WhoScope) -> Option<&'a BangAgent> {
@@ -773,10 +803,11 @@ fn resolve_scope<'a>(snapshot: &'a BangSnapshot, scope: &WhoScope) -> Option<&'a
         .or_else(|| snapshot.agents.iter().find(answers))
 }
 
-fn vanished(scope: &WhoScope) -> String {
+fn vanished(scope: &WhoScope, snapshot: &BangSnapshot) -> String {
     format!(
-        "This thread is bound to {}, but that agent is no longer registered. No sub-team chart is available.\nDetails: !who NAME · Help: !help",
-        scope.name
+        "This thread is bound to {}, but that agent is no longer registered. No sub-team chart is available.\n{}Details: !who NAME · Help: !help",
+        scope.name,
+        unchecked_bridges(snapshot)
     )
 }
 
@@ -799,7 +830,7 @@ fn render_who_budget(
     let (mut forest, header, protected) = match scope {
         Some(scope) => {
             let Some(root) = resolve_scope(snapshot, scope) else {
-                return vanished(scope);
+                return vanished(scope, snapshot);
             };
             let (forest, count, protected) = chart.bound(&root.name);
             (
@@ -833,7 +864,10 @@ fn render_who_budget(
         }
     };
     if snapshot.agents.is_empty() && scope.is_none() {
-        return format!("{header}(no agents registered)\n");
+        return format!(
+            "{header}(no agents registered)\n{}",
+            unchecked_bridges(snapshot)
+        );
     }
     truncate(
         &chart,
@@ -861,7 +895,7 @@ pub(crate) fn render_who_one(
     let bound_root = match scope {
         Some(scope) => match resolve_scope(snapshot, scope) {
             Some(root) => Some(root.name.clone()),
-            None => return vanished(scope),
+            None => return vanished(scope, snapshot),
         },
         None => None,
     };
@@ -1077,6 +1111,31 @@ mod tests {
             verified_status: Some(status.to_owned()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn who_names_the_bridges_its_ordering_could_not_judge() {
+        // #3085: the facts carried the rows and no renderer said
+        // them, so a journal-bearing bridge vanished from the chart
+        // its target would have ranked.
+        let mut snap = team();
+        snap.facts.unchecked_bridges = (0..5)
+            .map(|n| {
+                format!("\"/registry/bridges/old{n}\" (deregistration_incomplete stage planned)")
+            })
+            .collect();
+        for text in [
+            render_who(&snap, None, None),
+            render_who_one(&snap, "lead", None, None),
+        ] {
+            assert!(text.contains("Unchecked bridges (5):"), "{text}");
+            assert!(text.contains("old0"), "{text}");
+            assert!(text.contains("and 2 more"), "{text}");
+        }
+        let mut empty = snapshot(Vec::new());
+        empty.facts.unchecked_bridges =
+            vec!["\"/registry/bridges/old\" (deregistered stage complete)".to_owned()];
+        assert!(render_who(&empty, None, None).contains("Unchecked bridges (1):"));
     }
 
     #[test]

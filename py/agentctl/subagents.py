@@ -1560,38 +1560,359 @@ def _rename_bindings_refusal(old: str, new: str, scan: _RenameBindingScan) -> st
     return text
 
 
+_MAX_DEREGISTRATION_JOURNAL_BYTES = 8 * 1024 * 1024
+
+
+def _deregistration_hex(value: object, length: int) -> bool:
+    return (isinstance(value, str)
+            and re.fullmatch(rf"[0-9a-f]{{{length}}}", value) is not None)
+
+
+def _deregistration_u64(value: object) -> bool:
+    return (isinstance(value, int) and not isinstance(value, bool)
+            and 0 <= value < 2**64)
+
+
+def _deregistration_decimal_u64(value: object) -> int | None:
+    """One Rust ``u64`` in decimal text, or ``None``: digits with an
+    optional leading ``+`` only, never the spaces or underscores
+    Python's ``int`` would also take."""
+    if not isinstance(value, str) or re.fullmatch(r"\+?[0-9]+", value) is None:
+        return None
+    digits = value.removeprefix("+").lstrip("0") or "0"
+    if len(digits) > 20:
+        return None
+    number = int(digits)
+    return number if number < 2**64 else None
+
+
+def _contains_float(value: object) -> bool:
+    pending: list[object] = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, float):
+            return True
+        if isinstance(current, dict):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+    return False
+
+
+def _deregistration_evidence(state: Path) -> tuple[str, str] | None:
+    """A deregistration journal's closed code and stage (#3085), or None.
+
+    Any standing journal fences mutations; only a valid v1 journal
+    is complete or incomplete, and everything else is unreadable.
+    Validity is the Rust edition's: one bounded private regular
+    file, no link followed, strict JSON with duplicate keys
+    refused, every field its recorded type, the plan digest, and
+    the recorded device, inode, and canonical place. A plan
+    holding a float is unreadable here -- a real plan holds none,
+    and the two editions spell some floats differently in the
+    digest, so this edition is stricter rather than calling a
+    journal valid that the other refuses.
+    """
+    path = state / "deregistration.json"
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("deregistration_unreadable", "unreadable")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                             | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+        try:
+            metadata = os.fstat(descriptor)
+            if (not stat.S_ISREG(metadata.st_mode)
+                    or metadata.st_uid != os.geteuid()
+                    or metadata.st_nlink > 1
+                    or stat.S_IMODE(metadata.st_mode) & 0o077
+                    or metadata.st_size > _MAX_DEREGISTRATION_JOURNAL_BYTES):
+                return ("deregistration_unreadable", "unreadable")
+            chunks: list[bytes] = []
+            remaining = metadata.st_size + 1
+            while remaining > 0:
+                chunk = os.read(descriptor, remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            raw = b"".join(chunks)
+            if len(raw) != metadata.st_size:
+                return ("deregistration_unreadable", "unreadable")
+        finally:
+            os.close(descriptor)
+        document = _serde_json(raw.decode("utf-8"), agent._reject_duplicate_json_keys)
+        if not isinstance(document, dict):
+            return ("deregistration_unreadable", "unreadable")
+        journal = cast(dict[str, object], document)
+        plan_value = journal.get("plan")
+        if not isinstance(plan_value, dict) or _contains_float(plan_value):
+            return ("deregistration_unreadable", "unreadable")
+        plan = cast(dict[str, object], plan_value)
+        stage = journal.get("stage")
+        completed = journal.get("completed_at_millis")
+        blocked = journal.get("blocked_reason")
+        old_value = plan.get("state")
+        destination_value = plan.get("destination")
+        device = _deregistration_decimal_u64(plan.get("device"))
+        inode = _deregistration_decimal_u64(plan.get("inode"))
+        digest = hashlib.sha256(json.dumps(
+            plan, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")).hexdigest()
+        if (journal.get("schema") != "agentctl-chat-deregistration/v1"
+                or stage not in ("planned", "queues_done", "renamed",
+                                 "claims_removed", "complete")
+                or not _deregistration_hex(journal.get("deregistration_id"), 32)
+                or journal.get("plan_sha256") != digest
+                or not isinstance(journal.get("reason"), str)
+                or not isinstance(journal.get("author"), str)
+                or not isinstance(journal.get("write_off_open_work"), bool)
+                or not isinstance(journal.get("requires_write_off"), bool)
+                or not (isinstance(journal.get("queue_rows"), list)
+                        and all(isinstance(row, dict)
+                                for row in cast(list[object], journal["queue_rows"])))
+                or not (isinstance(journal.get("claim_outcomes"), list)
+                        and all(isinstance(row, dict)
+                                for row in cast(list[object], journal["claim_outcomes"])))
+                or not _deregistration_u64(journal.get("started_at_millis"))
+                or not _deregistration_u64(journal.get("updated_at_millis"))
+                or not (completed is None or _deregistration_u64(completed))
+                or (stage == "complete" and not _deregistration_u64(completed))
+                or not (blocked is None or isinstance(blocked, str))
+                or not _deregistration_hex(plan.get("bridge_id"), 16)
+                # The whole plan the Rust command writes, not only the
+                # fields read here, so a minimal forged journal is
+                # unreadable in both editions. Unknown v1 fields
+                # still stand, and a missing successor reads as the
+                # null serde indexing gives it.
+                or not isinstance(plan.get("registry"), str)
+                or not isinstance(plan.get("target_agent"), str)
+                or not _deregistration_hex(plan.get("bridge_json_sha256"), 64)
+                or not isinstance(plan.get("claims"), list)
+                or not (plan.get("successor") is None
+                        or isinstance(plan.get("successor"), dict))
+                or not isinstance(plan.get("open_work"), dict)
+                or not isinstance(plan.get("inert_evidence"), dict)
+                or not isinstance(plan.get("open_requests"), list)
+                or not isinstance(plan.get("discovery"), dict)
+                or not isinstance(plan.get("restore_units"), dict)
+                or not isinstance(plan.get("bridge_alerts_opt_out"), list)
+                or not _deregistration_u64(plan.get("unknown_state_entries"))
+                or device is None or inode is None
+                or not isinstance(old_value, str)
+                or not isinstance(destination_value, str)):
+            return ("deregistration_unreadable", "unreadable")
+        old = Path(old_value)
+        destination = Path(destination_value)
+        canonical = state.resolve(strict=True)
+        standing = canonical.stat()
+        if (not old.is_absolute() or not destination.is_absolute()
+                or old == destination
+                or canonical not in (old, destination)
+                or (standing.st_dev, standing.st_ino) != (device, inode)):
+            return ("deregistration_unreadable", "unreadable")
+    except (OSError, RuntimeError, ValueError):
+        return ("deregistration_unreadable", "unreadable")
+    code = "deregistered" if stage == "complete" else "deregistration_incomplete"
+    return (code, cast(str, stage))
+
+
+def _deregistration_code(state: Path) -> str | None:
+    evidence = _deregistration_evidence(state)
+    return evidence[0] if evidence is not None else None
+
+
+def _check_mutation_fence(state: Path) -> None:
+    if _deregistration_code(state) is not None:
+        raise AgentDeliveryError(
+            f"{state} holds a deregistration journal; it is not a live bridge")
+
+
+_MUTATION_GATES: dict[tuple[int, int], list[int]] = {}
+_MUTATION_GATES_GUARD = threading.Lock()
+
+
+@contextmanager
+def _mutation_gate(state: Path) -> Iterator[None]:
+    """Hold ``.mutation.lock`` shared for one whole chat operation.
+
+    The same gate the Rust bridge holds (#3085), provider and
+    helper calls and unlinks included, so a deregistration --
+    the only exclusive holder, and try-only -- either refuses or
+    journals before this operation can write. Reentrant in this
+    process, threads included, by lock-file device and inode, so
+    an operation gate covers its writers and a state named by
+    another spelling is the same gate; the registry guard is
+    never held across the flock. The fence is checked before and
+    after the flock, and the file held must still stand at that
+    path: a writer that blocked through a deregistration wakes
+    holding the archived directory's gate, where the old path is
+    gone or is a new bridge. State that does not stand as a
+    directory is fenced only, keeping the caller's own error for
+    it; a first mutation on old state creates the gate file.
+    """
+    _check_mutation_fence(state)
+    if not state.is_dir():
+        yield
+        return
+    descriptor = agent._open_private_lock(
+        str(state / ".mutation.lock"), "chat mutation lock")
+    metadata = os.fstat(descriptor)
+    key = (metadata.st_dev, metadata.st_ino)
+    held = False
+    try:
+        with _MUTATION_GATES_GUARD:
+            current = _MUTATION_GATES.get(key)
+            if current is not None:
+                current[1] += 1
+                held = True
+        if held:
+            os.close(descriptor)
+            descriptor = -1
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
+            _check_mutation_fence(state)
+            try:
+                standing = (state / ".mutation.lock").lstat()
+            except OSError:
+                raise AgentDeliveryError(
+                    f"{state} moved while its mutation gate was taken; "
+                    "it is not a live bridge") from None
+            if (standing.st_dev, standing.st_ino) != key:
+                raise AgentDeliveryError(
+                    f"{state} moved while its mutation gate was taken; "
+                    "it is not a live bridge")
+            with _MUTATION_GATES_GUARD:
+                current = _MUTATION_GATES.get(key)
+                if current is None:
+                    _MUTATION_GATES[key] = [descriptor, 1]
+                else:
+                    current[1] += 1
+                    os.close(descriptor)
+            descriptor = -1
+            held = True
+        yield
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if held:
+            closing = -1
+            with _MUTATION_GATES_GUARD:
+                registered = _MUTATION_GATES[key]
+                registered[1] -= 1
+                if registered[1] == 0:
+                    closing = registered[0]
+                    del _MUTATION_GATES[key]
+            if closing >= 0:
+                os.close(closing)
+
+
 @contextmanager
 def _chat_state_lock(bridge: Path) -> Iterator[None]:
-    """Hold one bridge's ``.state.lock`` exclusively, as the Rust
-    bridge holds it around every bindings rewrite."""
-    descriptor = agent._open_private_lock(str(bridge / ".state.lock"), "chat state lock")
-    try:
-        took = agent._acquire_flock(descriptor)
+    """Hold one bridge's shared mutation gate and ``.state.lock``
+    exclusively, as the Rust bridge holds them around every
+    bindings rewrite; a deregistration journal fences it (#3085)."""
+    with _mutation_gate(bridge):
+        descriptor = agent._open_private_lock(str(bridge / ".state.lock"), "chat state lock")
         try:
-            yield
+            took = agent._acquire_flock(descriptor)
+            try:
+                yield
+            finally:
+                agent._release_flock(descriptor, took)
         finally:
-            agent._release_flock(descriptor, took)
+            os.close(descriptor)
+
+
+@contextmanager
+def _chat_state_read_lock(bridge: Path) -> Iterator[None]:
+    """Read one bridge's bindings without creating a lock file.
+
+    The standing ``.state.lock`` is tried shared, as the Rust scan
+    tries it, because every bindings rewrite holds it exclusively;
+    where it does not stand, the atomic document is still whole
+    either way and the caller rechecks the fence after reading. A
+    read never creates ``.mutation.lock`` or ``.state.lock``, and
+    contention past a short retry refuses rather than waiting
+    through a deregistration (#3085). The lock file's identity is
+    rechecked after the try, so a bridge that moved meanwhile
+    refuses instead of being read as the bridge it set out to scan.
+    """
+    path = bridge / ".state.lock"
+    try:
+        descriptor = os.open(
+            path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        yield
+        return
+    except OSError as exc:
+        raise AgentRefused(
+            f"rename refused: unchecked chat bridge {agent.display_path(str(bridge))}: "
+            f"its state lock cannot be opened: {agent._os_error_text(exc)}") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if (not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.geteuid()
+                or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) & 0o077):
+            raise AgentRefused(
+                f"rename refused: unchecked chat bridge {agent.display_path(str(bridge))}: "
+                "its state lock is not a private owner-only regular file")
+        for _attempt in range(25):
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(0.02)
+            except OSError as exc:
+                raise AgentRefused(
+                    f"rename refused: unchecked chat bridge "
+                    f"{agent.display_path(str(bridge))}: {agent._os_error_text(exc)}") from exc
+        else:
+            raise AgentRefused(
+                f"rename refused: unchecked chat bridge {agent.display_path(str(bridge))}: "
+                "a writer holds its state lock, so its bindings were not judged; "
+                "try the rename again")
+        try:
+            standing = path.lstat()
+        except OSError:
+            raise AgentRefused(
+                f"rename refused: unchecked chat bridge {agent.display_path(str(bridge))}: "
+                "it moved while its state lock was taken") from None
+        if (standing.st_dev, standing.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise AgentRefused(
+                f"rename refused: unchecked chat bridge {agent.display_path(str(bridge))}: "
+                "it moved while its state lock was taken")
+        yield
     finally:
         os.close(descriptor)
-
 
 def _queue_bang_post(bridge: Path, post: dict[str, object]) -> None:
     """Queue one deterministic bridge notice, create-only: a notice
     already queued under its operation id stays exactly as it is."""
-    directory = bridge / "bang-posts"
-    path = directory / f"{post['operation_id']}.json"
-    if os.path.lexists(path):
-        return
-    try:
-        directory.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    agent._validate_private_directory(
-        str(directory), "chat bang post directory", tighten=True)
-    try:
-        agent._atomic_json_create(str(path), post)
-    except FileExistsError:
-        pass
+    # A backstop door (#3085): the rename already holds this
+    # bridge's gate, and a caller without one still cannot create
+    # the directory or notice inside an archive.
+    with _mutation_gate(bridge):
+        directory = bridge / "bang-posts"
+        path = directory / f"{post['operation_id']}.json"
+        if os.path.lexists(path):
+            return
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            pass
+        agent._validate_private_directory(
+            str(directory), "chat bang post directory", tighten=True)
+        try:
+            agent._atomic_json_create(str(path), post)
+        except FileExistsError:
+            pass
 
 
 def _journal_strings(journal: dict[str, object], key: str) -> list[str]:
@@ -4083,6 +4404,9 @@ class ManagedAgents:
         # rereads only transcripts whose length or mtime changed.
         self._latest_models: dict[Path, tuple[tuple[int, int], str | None]] = {}
         self._latest_models_lock = threading.Lock()
+        # Journal-bearing bridges the last ordering could not judge
+        # (#3085), as unchecked rows for the listing to render.
+        self.unchecked_bridges: list[str] = []
 
     def _project_launch_env(self) -> LaunchEnv | None:
         """The registry's ``launch_env``, refusing one whose file or directories are missing."""
@@ -8235,6 +8559,12 @@ class ManagedAgents:
         return self._bridge_discovery()[0]
 
     def _bridge_discovery(self) -> tuple[list[tuple[Path, str]], list[Path]]:
+        candidates, unchecked, _journaled = self._bridge_discovery_evidence()
+        return candidates, unchecked
+
+    def _bridge_discovery_evidence(
+        self,
+    ) -> tuple[list[tuple[Path, str]], list[Path], list[tuple[Path, str, str, bool]]]:
         """Discovered bridges serving this registry, as (state
         directory, target agent), with the evidence discovery could
         not check for it, exactly as the Rust lookup (#2818, #3049):
@@ -8242,13 +8572,16 @@ class ManagedAgents:
         bridges/ or index, a corrupt, public, linked, pipe or
         oversize entry, a gone or unreadable state and one physical
         state claimed for two registries are unchecked, never empty
-        and never raised. Names sort before either 256 cap, every
+        and never raised. A claimed deregistration journal is
+        unchecked too, a valid complete one included (#3085).
+        Names sort before either 256 cap, every
         bridges/ entry is evidence, index temporary names are noise,
         and an unattributable entry is every registry's. Only bridges
         whose registry is this one by physical identity count, so a
         foreign bridge cannot mark or pin a same-named agent."""
         claims: list[tuple[Path, Path]] = []
         evidence: list[tuple[Path, tuple[Path, ...] | None]] = []
+        journaled: list[tuple[Path, tuple[Path, ...], str, str]] = []
         bridges = self.registry / "bridges"
         names = self._bridge_listed_names(
             bridges, False, (self.registry,), evidence)
@@ -8285,9 +8618,6 @@ class ManagedAgents:
                 if all(self._bridge_path_key(known) != self._bridge_path_key(registry)
                        for known in registries):
                     registries.append(registry)
-            if len(registries) > 1:
-                evidence.append((group[0][0], tuple(registries)))
-                continue
             spelling = next(
                 (state for state, _registry in group if os.path.exists(state)),
                 group[0][0])
@@ -8295,6 +8625,23 @@ class ManagedAgents:
                 canonical = Path(os.path.realpath(spelling))
             except (OSError, ValueError):
                 canonical = spelling
+            # A claim still stands here, so even a valid complete
+            # archive is unchecked evidence (#3085): only a
+            # completed, unclaimed archive earns silence, and
+            # discovery never sees one to be silent about.
+            journal = _deregistration_evidence(canonical)
+            if journal is not None:
+                # The journal is judged before the conflict, as the
+                # Rust edition judges it: claims naming this
+                # registry and another still leave this edition an
+                # unchecked journal row, never plain scope damage
+                # with the bridge itself silent (#3085).
+                evidence.append((canonical, tuple(registries)))
+                journaled.append((canonical, tuple(registries), journal[0], journal[1]))
+                continue
+            if len(registries) > 1:
+                evidence.append((group[0][0], tuple(registries)))
+                continue
             target = self._bridge_agent(canonical)
             if target is None:
                 evidence.append((group[0][0], tuple(registries)))
@@ -8311,6 +8658,9 @@ class ManagedAgents:
             [(state, target) for state, target, registry in found
              if self._bridge_path_key(registry) == own],
             unchecked,
+            [(path, code, stage, len(attribution) > 1)
+             for path, attribution, code, stage in journaled
+             if any(self._bridge_path_key(known) == own for known in attribution)],
         )
 
     def _thread_pinned_names(
@@ -8358,7 +8708,16 @@ class ManagedAgents:
         counts = self._report_counts(parents)
         designated = self._designated_name(documents)
         roles = self._profile_roles()
-        candidates = self._bridge_candidates()
+        # Discovery whole, never candidates alone (#3085): a
+        # journal-bearing bridge ranks nobody here, and its
+        # unchecked row stands on the manager for the listing to
+        # render instead of vanishing with the candidates. A
+        # conflict-scoped journal is named as one.
+        candidates, _unchecked, journaled = self._bridge_discovery_evidence()
+        self.unchecked_bridges = [
+            f"{agent.display_path(str(path))} ({code} stage {stage}"
+            f"{', conflict claims' if conflict else ''})"
+            for path, code, stage, conflict in journaled]
         bridge_targets = {agent for _state, agent in candidates}
         pinned = self._thread_pinned_names(
             [state for state, _agent in candidates], documents)
@@ -8700,6 +9059,7 @@ class ManagedAgents:
                         "idle_source": "unknown",
                     }
                 row["probe"] = "skipped"
+                row["unchecked_bridges"] = list(self.unchecked_bridges)
                 rows.append(row)
             return rows
 
@@ -8760,6 +9120,8 @@ class ManagedAgents:
                 except (TimeoutError, FuturesTimeoutError):
                     rows.append(self._list_timeout_row(
                         other_name, counts, show_argv, timeout))
+            for row in rows:
+                row["unchecked_bridges"] = list(self.unchecked_bridges)
             return rows
         finally:
             # Every submitted probe was joined above, so no probe
@@ -11610,10 +11972,14 @@ class ManagedAgents:
         ``explicit`` state directories. A bridge whose bindings cannot
         be read refuses the scan; a registered bridge discovery cannot
         inspect (a ``bridges/`` entry or an index entry naming this
-        registry) is reported unchecked, never as empty. The chat
-        bindings themselves are the Rust bridge's; this edition only
-        guards its rename against stranding them."""
-        candidates, skipped = self._bridge_discovery()
+        registry) is reported unchecked, never as empty. A
+        journal is unchecked, and unchecked here refuses: a rename
+        must not proceed past bindings it cannot judge, a complete
+        archive a claim still names included (#3085). Only complete
+        and unclaimed is absent from discovery. The chat bindings themselves are the Rust
+        bridge's; this edition only guards its rename against
+        stranding them."""
+        candidates, skipped, journaled = self._bridge_discovery_evidence()
         bridges: list[Path] = []
 
         def push(path: Path) -> None:
@@ -11631,6 +11997,15 @@ class ManagedAgents:
                     f"rename refused: --bridge-state {agent.display_path(str(named))} "
                     f"cannot be read: {agent._shown_error(exc)}") from exc
             push(canonical)
+        if journaled:
+            named = ", ".join(
+                f"{agent.display_path(str(path))} ({code} stage {stage})"
+                for path, code, stage, _conflict in journaled)
+            raise AgentRefused(
+                "rename refused: unchecked chat bridges hold a deregistration "
+                f"journal, so their bindings cannot be judged or written: {named}; "
+                "finish or repair the deregistration, or remove the claim naming "
+                "a complete archive, then rename")
         unchecked = [entry for entry in skipped
                      if Path(self._realpath_or_spelled(entry)) not in bridges]
         matched = self._read_rename_bindings(bridges, (name,), tokens)
@@ -11640,21 +12015,39 @@ class ManagedAgents:
         self, bridges: builtins.list[Path], names: tuple[str, ...], tokens: set[str],
     ) -> builtins.list[tuple[Path, dict[str, object]]]:
         """The active rename-owned bindings in exactly ``bridges``, each
-        read under that bridge's state lock alone."""
+        read one at a time under that bridge's standing state lock
+        alone, so no two bridges' locks can deadlock and the read
+        creates no lock file."""
         matched: list[tuple[Path, dict[str, object]]] = []
         for bridge in bridges:
+            def journaled(bridge: Path = bridge) -> AgentRefused | None:
+                evidence = _deregistration_evidence(bridge)
+                if evidence is None:
+                    return None
+                return AgentRefused(
+                    f"rename refused: unchecked chat bridge "
+                    f"{agent.display_path(str(bridge))} holds a deregistration "
+                    f"journal ({evidence[0]} stage {evidence[1]}), so its bindings "
+                    "cannot be judged or written")
+
+            if (error := journaled()) is not None:
+                raise error
             if self._bridge_agent(bridge) is None:
                 raise AgentRefused(
                     "rename refused: cannot read chat bindings in "
                     f"{agent.display_path(str(bridge))}: bridge state cannot be inspected")
             try:
-                with _chat_state_lock(bridge):
+                with _chat_state_read_lock(bridge):
                     document = _chat_bindings_document(bridge)
+            except AgentRefused:
+                raise
             except AgentDeliveryError as exc:
                 raise AgentRefused(
                     "rename refused: cannot read chat bindings in "
                     f"{agent.display_path(str(bridge / 'thread-bindings.json'))}: "
                     f"{exc}") from exc
+            if (error := journaled()) is not None:
+                raise error
             if document is None:
                 continue
             matched.extend(

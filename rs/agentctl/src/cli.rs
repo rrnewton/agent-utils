@@ -288,7 +288,7 @@ enum Commands {
     Shutdown(Shutdown),
     /// List registered agents with live status or an explicit probe error
     #[command(
-        after_help = "Example: agentctl list --registry .agentctl\n\nEvery row carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`; --no-probe rows leave them null). A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838: Muse's last per-run model configuration, Claude Code's last own assistant model, Codex's last turn-context model) as resolved_model and effective_model, in the row only and with no record write; model_source still names the declared model's source, and an unreadable transcript, a timed-out or unprobed row, and cloud, headless and unknown agents keep the stored fields. Rows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending.\n\nEvery row also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
+        after_help = "Example: agentctl list --registry .agentctl\n\nEvery row carries last_turn_end_at, last_turn_end_outcome, idle_seconds and idle_source (#2990; see `agentctl idle --help`; --no-probe rows leave them null). A probed interactive Claude Code, Codex or Muse row reports the latest model its transcript tail names (#2838: Muse's last per-run model configuration, Claude Code's last own assistant model, Codex's last turn-context model) as resolved_model and effective_model, in the row only and with no record write; model_source still names the declared model's source, and an unreadable transcript, a timed-out or unprobed row, and cloud, headless and unknown agents keep the stored fields. Rows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending.\n\nEvery row also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on. Every row also carries unchecked_bridges (#3085): journal-bearing bridges the ordering could not judge, ranked for nobody and named rather than skipped; where no row stands, stderr names each one."
     )]
     List(ListArgs),
     /// Show durable metadata, queue state, and the live runtime probe
@@ -744,7 +744,7 @@ struct Team {
 enum TeamCommand {
     /// Check whether this registry's team really came back: every desired agent live with its declared profile and no drift, every unit active and every bridge healthy with its target present, no queued prompt archived undelivered, the watcher fresh this boot, every pane at an input prompt, and the coordinator's outage notice delivered. Read-only apart from dismissing an allowlisted dialog. Prints schema agentctl-team-verify/v1; exit 0 only when no check failed
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team verify\n  agentctl --registry ~/project/.agentctl team verify --check-only\n\nChecks, each reported by name with subject, evidence, and fix: desired-live (the restore desired set: coordinator plus the pinned agents list when restore.json has one, else every record running at shutdown; exclude always wins), units-bridges (systemctl --user is-active per restore.json early or late unit, once each, plus chat health per REGISTRY/bridges state directory, target agent included; a unit held by a turnover pin — REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or the services global.pin — reports held with its reason, never unhealthy), queued-not-archived (status queued_archived_undelivered plus this boot's restore-report queued counts; anything archived undelivered fails), watcher-dead-agents (watch health.json fresh, this boot, and ok), tab-hygiene (the agentctl tabs check verdict delegated whole: pass when tab gardening is on and every tab invariant holds, held with the pin reason under an opt-out pin, fail when a runner is dead, a tab invariant is broken, or cleanliness cannot be proven; run agentctl tabs enable to turn gardening on), pane-at-prompt (an allowlisted dialog is dismissed and re-read, anything else blocking fails; --check-only reports instead; agentcloud and headless agents are skipped by record backend, viewer pane or not), coordinator-ack (this epoch's restore notice processed in the coordinator's queue). A check that cannot apply is skipped and says why; missing evidence fails. An active driver alarm is reported under alarm."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team verify\n  agentctl --registry ~/project/.agentctl team verify --check-only\n\nChecks, each reported by name with subject, evidence, and fix: desired-live (the restore desired set: coordinator plus the pinned agents list when restore.json has one, else every record running at shutdown; exclude always wins), units-bridges (systemctl --user is-active per restore.json early or late unit, once each, plus chat health per REGISTRY/bridges state directory and per bridge discovery proves for the registry (index-only included, so a missing bridges/ skips nothing), target agent included, with any deregistration journal an unchecked failure; a unit held by a turnover pin — REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or the services global.pin — reports held with its reason, never unhealthy), queued-not-archived (status queued_archived_undelivered plus this boot's restore-report queued counts; anything archived undelivered fails), watcher-dead-agents (watch health.json fresh, this boot, and ok), tab-hygiene (the agentctl tabs check verdict delegated whole: pass when tab gardening is on and every tab invariant holds, held with the pin reason under an opt-out pin, fail when a runner is dead, a tab invariant is broken, or cleanliness cannot be proven; run agentctl tabs enable to turn gardening on), pane-at-prompt (an allowlisted dialog is dismissed and re-read, anything else blocking fails; --check-only reports instead; agentcloud and headless agents are skipped by record backend, viewer pane or not), coordinator-ack (this epoch's restore notice processed in the coordinator's queue). A check that cannot apply is skipped and says why; missing evidence fails. An active driver alarm is reported under alarm."
     )]
     Verify(TeamVerify),
     /// Print this registry's recovery facts as schema agentctl-team-manifest/v1: the desired set with an allowlist projection per agent (never record tokens or launch arguments), record_gaps naming every record missing profile, bypass flag, declared effort or recorded session (report-only — recovery never rewrites records), a queued census, unit booleans, lost work, fact-gathering errors, and a bounded projection of the team verify report. Never dismisses dialogs or rewrites records/driver state; status probing may tighten queue subdirectory permissions and profile reading may run git. Exit 0 when the manifest was built (its ok field mirrors team verify), 1 when it could not be built
@@ -1742,7 +1742,7 @@ enum TabsCommand {
     Disable(TabsDisable),
     /// Prove read-only whether every tab invariant holds: runner alive, coordinator first, canonical order, no stray bare shells or orphan tabs past proof, no dead viewer. Safe for CI, a tick, or a script on a live team
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs check\n  agentctl --registry ~/project/.agentctl tabs check --json\n\nThe check writes nothing: no Herdr move, close, rename, or typing; no registry, health, or grace-clock write; no send; no unit change. Each broken invariant prints one violation row with evidence and fix: hygiene-daemon-dead, coordinator-tab-not-first, tab-order-drift, stray-bare-shells, orphan-tabs, dead-viewer. A pinned-off registry reports held rows for runner and duty state and still evaluates the live-tab rows. The runner is the keeper agent-watch.service, the per-registry tab-hygiene timer, or, where neither gardens (including a host without systemd), a long-running agentctl watch under any supervisor proven by REGISTRY/tab-hygiene-foreground.json: its pid alive with the recorded start ticks, this boot, a pass within max(900 s, three intervals); a stopped or stale one is hygiene-daemon-dead, and a live one beside an active keeper or timer is the both-runners problem. A state that cannot be proven (records incomplete, own workspace unresolved, Herdr unreachable, a viewer pane unprobed, no socket order) prints an unproven row; unproven is not clean. --json prints schema agentctl-tabs-check/v1 (ok, violations, held, unproven, own_workspace, runner, checked_at, version) with the same rows as the text form. A designation_problem is reported in both forms but is no violation or unproven row by itself, and a protected coordinator's stale tail is a held stale-tail-protected row, so the exit rests only on drift automation may act on plus unproven rows. Exit 0 when no violation and no unproven row exists, 1 when a violation is proven (a proven violation wins over unproven rows), 2 when the check cannot prove the workspace clean."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs check\n  agentctl --registry ~/project/.agentctl tabs check --json\n\nThe check writes nothing: no Herdr move, close, rename, or typing; no registry, health, or grace-clock write; no send; no unit change. Each broken invariant prints one violation row with evidence and fix: hygiene-daemon-dead, coordinator-tab-not-first, tab-order-drift, stray-bare-shells, orphan-tabs, dead-viewer. A pinned-off registry reports held rows for runner and duty state and still evaluates the live-tab rows. The runner is the keeper agent-watch.service, the per-registry tab-hygiene timer, or, where neither gardens (including a host without systemd), a long-running agentctl watch under any supervisor proven by REGISTRY/tab-hygiene-foreground.json: its pid alive with the recorded start ticks, this boot, a pass within max(900 s, three intervals); a stopped or stale one is hygiene-daemon-dead, and a live one beside an active keeper or timer is the both-runners problem. A state that cannot be proven (records incomplete, own workspace unresolved, Herdr unreachable, a viewer pane unprobed, no socket order, or a bridge holding a deregistration journal, whose target and bindings are unchecked) prints an unproven row; unproven is not clean. --json prints schema agentctl-tabs-check/v1 (ok, violations, held, unproven, unchecked_bridges, own_workspace, runner, checked_at, version) with the same rows as the text form. A designation_problem is reported in both forms but is no violation or unproven row by itself, and a protected coordinator's stale tail is a held stale-tail-protected row, so the exit rests only on drift automation may act on plus unproven rows. Exit 0 when no violation and no unproven row exists, 1 when a violation is proven (a proven violation wins over unproven rows), 2 when the check cannot prove the workspace clean."
     )]
     Check(TabsCheck),
 }
@@ -2770,6 +2770,56 @@ struct Migrate {
     mode: Option<String>,
 }
 
+const DEREGISTER_HELP: &str = r#"Examples:
+  agentctl --registry ~/project/.agentctl chat deregister --bridge old-coord
+  agentctl --registry ~/project/.agentctl chat deregister --bridge-state /path/STATE --successor-state /path/NEW
+  agentctl --registry ~/project/.agentctl chat deregister --apply --bridge-state /path/STATE --archive-to /path/ARCHIVE --expected-bridge-id ID --expected-state DEVICE:INODE --expected-plan-sha256 SHA256 --reason 'replaced'
+
+Silently archive one readable, stopped, discovered bridge on the same
+filesystem. Nothing is posted, no owner reply is stored, and no provider,
+helper, plugin, terminal backend, service manager, or child process is
+contacted. Stop and remove the bridge's unit first; there is no unit proof.
+There is no --force and no undo. The destination is the final archive
+directory, by default REGISTRY/archive/bridges/BRIDGE-ID. An explicit parent
+must already stand private; only absent default archive parents are made.
+
+A dry run creates nothing and proves the whole plan and its SHA-256 digest:
+claims, open-work counts with evidence hashes, open requests and planned
+queue rows, discovery evidence, restore units, and alert opt-out words.
+Apply takes the canonical state, destination, and every pin, re-proves the
+plan under the runner lease, exclusive mutation gate, and state lock, then
+journals before any queue write. It tombstones only unprotected queue IDs,
+renames with no replacement, and removes only the recorded claims. Every
+ambiguous queue refuses. Rerun the same apply command to resume a crash;
+once the claims are gone there is no watcher row, and `chat status
+--bridge-state DESTINATION` is how the archive is seen.
+
+Limits: readable stopped discovered state only, same filesystem, no force
+and no undo, and no unit proof. Arbitrary units, scripts, and other
+registries are not searched, and this command edits no unit, restore,
+or alert settings. The plan names the restore unit names and alert
+opt-out words it can see, and a stale opt-out word may be reported
+unknown afterwards. A later `chat run` at the old place fails on absent
+state, but `init` or `launch` there would make a new bridge, so stop
+and remove the bridge's unit first. There is no proof about a same-key
+owner out of scope, with the index off, or unregistered, so such an
+owner's queue ID can be tombstoned. A window stands between the
+ownership scan and a queue write. A tombstone holds only where every
+drainer is agentctl 53bcc1a5e or newer, the oldest tombstone-honouring
+drainer. An old build does not honour the journal fence and may
+re-register or run an archived state if pointed at it, so upgrade every
+agentctl and drainer that can touch the registry first. Across
+filesystems this refuses with the manual remedy `chat migrate-state`
+also prints: stop the bridge, copy the directory with its permissions
+(cp -a), and check it with `agentctl chat status --bridge-state NEW`; a
+manual copy makes no journal and removes no claim. The Python edition
+refuses deregister but honours the journal fence at its state doors.
+
+One JSON report (agentctl-chat-deregister/v1). Exit 0 for a proved dry run
+or a complete archive, 1 for a refusal before the journal or a contended
+lease or gate, 2 for usage with no JSON, and 75 once a journal stands
+incomplete or blocked."#;
+
 #[derive(Args)]
 #[command(disable_help_subcommand = true)]
 struct Chat {
@@ -2833,7 +2883,7 @@ enum ChatCommand {
     /// Say in one line whether a bridge works, then why: service, channels, event stream, target
     /// agent, last activity, stuck or uncertain requests and reply retry loops
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat health --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat health --bridge-state DIR --json\n\nThe first line is the verdict: `chat health: OK: ...`, or DEGRADED or DOWN followed by every\nproblem found. DOWN: no chat run holds the state (its runner lock, read from /proc/locks), another\nbridge holds one of its channels, the event stream stopped on a gap mixed with other events or a boundary mismatch, or the\ntarget agent is not registered, its pane is not alive, or Herdr detects no harness there.\nDEGRADED: the event stream delivered nothing (no batch, no heartbeat) for --stale-after, the subscription or send path is down,\na provider gap's window is still being reconciled from history (the bridge kept running past it), the owner loop is failing, requests are stalled untyped or have uncertain delivery, a reply was\nretried 20 or more times or will never be sent, a captured reply is unsent after 10 minutes, a\nreply has been paced more than 30 s or a thread's replies look like a loop, or a repoint is not applied yet. STALLED: the service runs but its owner loop has not turned\nfor its --stall-restart-after bound (from owner-loop-alive in the state directory); chat run then stops itself to be restarted. The lines after it give the service\nprocess, each channel's lock holder, the event stream's last item and checkpoint write, the target's pane, harness and\nstatus, the last admitted, delivered and replied times (UTC and age), request counts, each\nuncertain request's reason, each retry loop, and the last repoint. --json prints the whole report\n(schema agentctl-chat-health/v1). The target is looked up in the registry the bridge runs with: its running\nservice's --registry, else the one `chat run` recorded in the bridge index, else --registry; a differing\nregistry is named on its own line, and one that cannot be read turns a missing target into a DEGRADED\nregistry mismatch, never DOWN. It reads the state, /proc/locks, the registry and Herdr; it\nwrites nothing and never contacts the chat provider. Exit status: 0 OK, 3 DEGRADED, 1 DOWN or STALLED."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat health --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat health --bridge-state DIR --json\n\nThe first line is the verdict: `chat health: OK: ...`, DEREGISTERED for a complete archive, or DEGRADED or DOWN followed by every\nproblem found. DOWN: no chat run holds the state (its runner lock, read from /proc/locks), another\nbridge holds one of its channels, the event stream stopped on a gap mixed with other events or a boundary mismatch, or the\ntarget agent is not registered, its pane is not alive, or Herdr detects no harness there.\nDEGRADED: the event stream delivered nothing (no batch, no heartbeat) for --stale-after, the subscription or send path is down,\na provider gap's window is still being reconciled from history (the bridge kept running past it), the owner loop is failing, requests are stalled untyped or have uncertain delivery, a reply was\nretried 20 or more times or will never be sent, a captured reply is unsent after 10 minutes, a\nreply has been paced more than 30 s or a thread's replies look like a loop, or a repoint is not applied yet. STALLED: the service runs but its owner loop has not turned\nfor its --stall-restart-after bound (from owner-loop-alive in the state directory); chat run then stops itself to be restarted. The lines after it give the service\nprocess, each channel's lock holder, the event stream's last item and checkpoint write, the target's pane, harness and\nstatus, the last admitted, delivered and replied times (UTC and age), request counts, each\nuncertain request's reason, each retry loop, and the last repoint. --json prints the whole report\n(schema agentctl-chat-health/v1). The target is looked up in the registry the bridge runs with: its running\nservice's --registry, else the one `chat run` recorded in the bridge index, else --registry; a differing\nregistry is named on its own line, and one that cannot be read turns a missing target into a DEGRADED\nregistry mismatch, never DOWN. A state holding a deregistration journal is judged from that journal alone, with no target, terminal backend, plugin, channel or request probed: a valid complete archive is DEREGISTERED at exit 0, so automation repairs nothing, and an incomplete, corrupt, future or mismatched journal is DOWN at exit 1, naming the stage where one is known. Otherwise it reads the state, /proc/locks, the registry and Herdr; it\nwrites nothing and never contacts the chat provider. Exit status: 0 OK or DEREGISTERED, 3 DEGRADED, 1 DOWN or STALLED."
     )]
     Health(ChatHealth),
     /// Report each request's time from posted to admitted, acknowledged, delivered and first reply,
@@ -2898,7 +2948,7 @@ enum ChatCommand {
     /// Show, acknowledge or snooze the warning a bridge repeats while your messages do not reach
     /// its agent
     #[command(
-        after_help = "Examples:\n  agentctl chat alarm\n  agentctl chat alarm ack\n  agentctl chat alarm snooze 2h --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat alarm clear\n\nWhile messages wait undelivered for --owner-alarm-after (default 5m), chat run posts an\n[agentctl chat bridge] WARNING: notice in italics (#830 chat-bridge-warning-backoff). The first warning of an episode is a\ntop-level post; each repeat rewrites that one message in place (#981\nchat-bridge-alarm-coalesce), after 1, 3, 6 and 12 times --owner-alarm-after, then every 36\ntimes it (5, 15, 30, 60 min, then every 3 h by default), and delivery resuming rewrites it to a\nshort resolved line. A helper that cannot edit deletes and reposts; one that can do neither\nkeeps the repeats as replies in the warning's thread. The backoff starts again when the held\nmessages or the kind of reason change; after delivery resumes and fails again, a new top-level\nwarning starts a new episode.\n\nstatus (the default) shows the episode: how many messages are held and since when, the warnings\nposted, and when the next is due; --json prints one document (schema agentctl-chat-alarm/v1).\nack silences the warning until the held messages or the reason change. ack --bridge-down acknowledges the watcher's bridge-down episode (#3059), with no in-bridge episode needed; plain ack and snooze silence no watcher notice, clear removes that stamp too, and the bridge row still says down. snooze DURATION silences it\nfor that long (units s, m or h, from 1m to 168h). clear takes both off. None of them touches a\nrequest: the held messages stay queued and are delivered when they can be, and a running chat run\nreads the change at its next scan. ack, snooze and clear print one JSON object with the outcome.\nWithout --bridge-state or --bridge it finds the bridge as chat reply does. Exit status: 0 on\nsuccess; 1 when the state cannot be read or written, or for ack when no messages are held; 2 for a\nusage error."
+        after_help = "Examples:\n  agentctl chat alarm\n  agentctl chat alarm ack\n  agentctl chat alarm snooze 2h --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat alarm clear\n\nWhile messages wait undelivered for --owner-alarm-after (default 5m), chat run posts an\n[agentctl chat bridge] WARNING: notice in italics (#830 chat-bridge-warning-backoff). The first warning of an episode is a\ntop-level post; each repeat rewrites that one message in place (#981\nchat-bridge-alarm-coalesce), after 1, 3, 6 and 12 times --owner-alarm-after, then every 36\ntimes it (5, 15, 30, 60 min, then every 3 h by default), and delivery resuming rewrites it to a\nshort resolved line. A helper that cannot edit deletes and reposts; one that can do neither\nkeeps the repeats as replies in the warning's thread. The backoff starts again when the held\nmessages or the kind of reason change; after delivery resumes and fails again, a new top-level\nwarning starts a new episode.\n\nstatus (the default) shows the saved in-bridge warning episode when one stands: how many messages it says are held and since when, the warnings\nposted, and when the next is due. No episode saved says nothing about requests or messages held in bridge state, because a stopped bridge may save no episode; check chat health or chat status for those. A full request store hold saved beside it is named separately and is not an episode. --json prints one document (schema agentctl-chat-alarm/v1) with episode, episode_state (present, absent or unreadable), capacity_episode, silence and silence_state; a corrupt or undecodable record is unreadable, never absent, and snooze or clear never overwrites a corrupt silence record.\nack silences speech only, until the held messages or the reason change. ack --bridge-down acknowledges the watcher's bridge-down episode (#3059), with no in-bridge episode needed; plain ack and snooze silence no watcher notice, clear removes that stamp too, and the bridge row still says down. The per-bridge bridge_alerts_opt_out is a different thing again: it ends the watcher's check for a live bridge (never for one holding a deregistration journal), while the bridge stays in lookup, health and team verification. Neither removes a bridge; chat deregister is the lifecycle command that silently archives a stale stopped duplicate. snooze DURATION silences speech\nfor that long (units s, m or h, from 1m to 168h). clear takes both off. None of them touches a\nrequest: the held messages stay queued and are delivered when they can be, and a running chat run\nreads the change at its next scan. ack, snooze and clear print one JSON object with the outcome.\nWithout --bridge-state or --bridge it finds the bridge as chat reply does. Exit status: 0 on\nsuccess; 1 for status or ack when an episode or silence record is unreadable, for snooze or clear only when the silence record is unreadable (a corrupt episode alone stops neither), when the state cannot be read or written, or for ack when no episode is saved; 2 for a\nusage error."
     )]
     Alarm(ChatAlarm),
     /// Publish one explicit message through the configured helper: a new root message,
@@ -2915,7 +2965,7 @@ enum ChatCommand {
     OpenThread(ChatOpenThread),
     /// List one agent's chat thread bindings, read-only (#2839 agentctl-bind-guard)
     #[command(
-        after_help = "Examples:\n  agentctl chat bindings museli-lt\n  agentctl chat bindings museli-lt --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat bindings museli-lt --all --json\n\nLists the agent's active bindings, oldest first: thread, agent, when the binding opened (UTC), who opened it (`not recorded` for bindings written before openers were recorded), the bridge state directory, and the binding state. --all adds ended bindings with their ended reasons. With --bridge-state DIR or --bridge NAME it covers that one bridge; without either it covers every bridge registered for discovery in the registry, so an agent can check everywhere before it binds anywhere. Damaged, crowded or conflicting discovery evidence, and a registered bridge discovery cannot inspect, are named unchecked (#3049). --json prints one document (schema agentctl-chat-bindings/v1) with the same fields, times also as Unix milliseconds, and generation tokens redacted unless --show-tokens is given. A bridge whose bindings cannot be read fails the command naming its path. Read-only; never contacts Herdr or the provider. Exit status: 0 on success (including no bindings); 1 when a bindings file cannot be read or no bridge is registered for discovery; 2 for a usage error."
+        after_help = "Examples:\n  agentctl chat bindings museli-lt\n  agentctl chat bindings museli-lt --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat bindings museli-lt --all --json\n\nLists the agent's active bindings, oldest first: thread, agent, when the binding opened (UTC), who opened it (`not recorded` for bindings written before openers were recorded), the bridge state directory, and the binding state. --all adds ended bindings with their ended reasons. With --bridge-state DIR or --bridge NAME it covers that one bridge; without either it covers every bridge registered for discovery in the registry, so an agent can check everywhere before it binds anywhere. Damaged, crowded or conflicting discovery evidence, a registered bridge discovery cannot inspect, and any bridge holding a deregistration journal (a complete archive a claim still names included) are named unchecked (#3049, #3085). --json prints one document (schema agentctl-chat-bindings/v1) with the same fields, times also as Unix milliseconds, and generation tokens redacted unless --show-tokens is given. A bridge whose bindings cannot be read fails the command naming its path. Read-only; never contacts Herdr or the provider. Exit status: 0 on success (including no bindings); 1 when a bindings file cannot be read or no bridge is registered for discovery; 2 for a usage error."
     )]
     Bindings(ChatBindings),
     /// End one thread's chat binding (#2839 agentctl-bind-guard)
@@ -2970,6 +3020,9 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat migrate-state --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat migrate-state --bridge-state ~/.local/state/agentctl/chat --name coord --apply\n\nBridge state lives with the project it serves (#707 chat-prompt-anatomy), like .git: one\ndirectory per bridge under REGISTRY/bridges/. This moves an existing state there with one\nno-replace rename and leaves an absolute canonical link at the old path, so a relative\nregistry, a systemd unit, a services snapshot, an older prompt's command and --bridge-state\nOLD keep working unchanged (chat commands follow a link\nthe current user owns); --bridge NAME names the new place directly. NAME defaults to the agent\nthe bridge targets.\n\nWithout --apply it prints the plan, creates nothing, and proves the same private real\nbridges/, target, filesystem and stopped runner the move will (#3049). It is refused while a\n`chat run` holds the state (stop the service first; an applied move holds the runner lock\nthrough the index update), when REGISTRY/bridges/NAME exists, when the registry does not\nexist, or when the move would cross filesystems (the refusal gives the copy steps). After the\nmove the per-user bridge index names the new place, or the report says it is off; an index\nfailure exits 1 and says where the state stands.\nUpgrade every agentctl that reads the registry (watchers, the team bin, a shared PATH build)\nfirst: a build without `bridges` among the registry's reserved names would list REGISTRY/bridges\nas an agent with no record.\n\nPrints one JSON object (schema agentctl-chat-migrate-state/v1): state, target, agent,\napplied, steps and next, or refused with the reason, a partial move's standing place, or\nalready_migrated for an inspected bridge under a valid name, by link or in place. Exit\nstatus: 0 for a proved plan, a move, or one already made; 1 when refused or partial."
     )]
     MigrateState(ChatMigrateState),
+    /// Silently archive one stopped bridge (a dry run unless --apply)
+    #[command(after_help = DEREGISTER_HELP)]
+    Deregister(ChatDeregister),
     /// Launch a coordinator in this Herdr pane and bridge it to Chat for its lifetime
     #[command(
         after_help = "Example:\n  agentctl chat launch --config chat.json --model gpt-6-astra\n\nRun from a Herdr shell pane: launch pins the current pane, starts the native harness there, registers it under the config's agent_name, creates (or reopens) the bridge state, and runs the bridge for the coordinator's lifetime. A Python-format chat config or Python polling bridge state is refused, never converted: create fresh Rust state with 'agentctl chat init' instead."
@@ -2978,6 +3031,62 @@ enum ChatCommand {
     /// Internal systemd ExecStop helper for one inode-bound main-process pidfd
     #[command(hide = true)]
     GracefulStopMain(ChatGracefulStopMain),
+}
+
+/// The deregistration fence class of every chat subcommand (#3085).
+/// Exhaustive on purpose: a new subcommand does not compile until
+/// it is classified, and a mutation goes through
+/// `BridgeState::begin_mutation` for its whole operation.
+/// `GracefulStopMain` is a mutation with no state argument -- it
+/// signals one pidfd -- fenced transitively through the runner it
+/// signals, which holds the runner lease and the gate, and an
+/// archive has no runner to stop.
+fn chat_command_class(command: &ChatCommand) -> &'static str {
+    match command {
+        ChatCommand::Quickstart | ChatCommand::Userguide => "no_state",
+        ChatCommand::Deregister(_) => "deregister_exempt",
+        ChatCommand::Status(_)
+        | ChatCommand::Grants(_)
+        | ChatCommand::Health(_)
+        | ChatCommand::Inspect(_)
+        | ChatCommand::Stranded(_)
+        | ChatCommand::Help(_)
+        | ChatCommand::Thread(_)
+        | ChatCommand::Sent(_)
+        | ChatCommand::LateBlocks(_)
+        | ChatCommand::Bindings(_)
+        | ChatCommand::History(_)
+        | ChatCommand::BindingHealth(_)
+        | ChatCommand::Context(_) => "read_only",
+        ChatCommand::Latency(value) if !value.export && !value.backfill => "read_only",
+        ChatCommand::Held(value) if value.send.is_none() && value.drop.is_none() => "read_only",
+        ChatCommand::Alarm(value) if value.action == AlarmVerb::Status => "read_only",
+        ChatCommand::Init(_)
+        | ChatCommand::Grant(_)
+        | ChatCommand::Revoke(_)
+        | ChatCommand::GrantLimit(_)
+        | ChatCommand::RetryCheckpointGap(_)
+        | ChatCommand::RetryBoundaryGap(_)
+        | ChatCommand::AcceptCheckpointBoundary(_)
+        | ChatCommand::Repoint(_)
+        | ChatCommand::Latency(_)
+        | ChatCommand::Jam(_)
+        | ChatCommand::Settle(_)
+        | ChatCommand::Retire(_)
+        | ChatCommand::Held(_)
+        | ChatCommand::Alarm(_)
+        | ChatCommand::Publish(_)
+        | ChatCommand::OpenThread(_)
+        | ChatCommand::Unbind(_)
+        | ChatCommand::RebindThread(_)
+        | ChatCommand::Tick(_)
+        | ChatCommand::Run(_)
+        | ChatCommand::Reply(_)
+        | ChatCommand::Close(_)
+        | ChatCommand::MigrateState(_)
+        | ChatCommand::Launch(_)
+        | ChatCommand::GracefulStopMain(_) => "mutation",
+    }
 }
 
 #[derive(Args)]
@@ -3046,6 +3155,43 @@ struct ChatMigrateState {
     /// Move it; without this, only print the plan
     #[arg(long)]
     apply: bool,
+}
+
+#[derive(Args)]
+struct ChatDeregister {
+    /// Dry run only: the bridge REGISTRY/bridges/NAME (exactly one selector)
+    #[arg(long, value_name = "NAME", value_parser = bridge_name)]
+    bridge: Option<String>,
+    /// The bridge state directory; apply takes the canonical place the dry run printed
+    #[arg(long, value_name = "DIR")]
+    bridge_state: Option<PathBuf>,
+    /// A distinct discovered successor whose answered or open same-key requests cover this bridge's
+    #[arg(long, value_name = "DIR")]
+    successor_state: Option<PathBuf>,
+    /// The final archive directory itself (default: REGISTRY/archive/bridges/BRIDGE-ID; required with --apply)
+    #[arg(long, value_name = "DIR")]
+    archive_to: Option<PathBuf>,
+    /// Archive it; without this, only prove and print the plan
+    #[arg(long)]
+    apply: bool,
+    /// Apply only: the dry run's 16-hex bridge ID
+    #[arg(long, value_name = "ID")]
+    expected_bridge_id: Option<String>,
+    /// Apply only: the dry run's state DEVICE:INODE
+    #[arg(long, value_name = "DEVICE:INODE")]
+    expected_state: Option<String>,
+    /// Apply only: the dry run's 64-hex plan digest
+    #[arg(long, value_name = "SHA256")]
+    expected_plan_sha256: Option<String>,
+    /// Apply only: why, kept in the private journal and posted nowhere (up to 2000 characters)
+    #[arg(long, value_name = "TEXT")]
+    reason: Option<String>,
+    /// Apply only: who archives it (default: the current agent identity, else `operator`; up to 200 characters, one line)
+    #[arg(long, value_name = "NAME")]
+    by: Option<String>,
+    /// Apply only: write off the reviewed open work the plan names
+    #[arg(long)]
+    write_off_open_work: bool,
 }
 
 #[derive(Args)]
@@ -4826,6 +4972,55 @@ fn tabs_health_path(state_dir: Option<&Path>) -> Option<PathBuf> {
         Some(dir) => Some(dir.join("health.json")),
         None => crate::restore::default_watch_health_path(),
     }
+}
+
+/// Name journal-bearing bridges unchecked in a tabs check (#3085).
+/// Their targets and bindings ranked nobody, so the order cannot
+/// prove clean while one stands, a complete archive a claim still
+/// names included.
+pub(crate) fn note_unchecked_journals_in_tabs_check(
+    report: &mut crate::tab_gardening::CheckReport,
+    registry: &Path,
+) {
+    let unchecked = crate::tab_order::journal_unchecked_for_registry(registry);
+    report.document["unchecked_bridges"] = json!(unchecked);
+    if unchecked.is_empty() {
+        return;
+    }
+    let evidence = format!(
+        "deregistration journals stand, so bridge targets and bindings there are \
+         unchecked: {}",
+        unchecked.join("; ")
+    );
+    let fix = "finish or repair the deregistration, or remove the claim naming a complete \
+               archive, then rerun agentctl tabs check";
+    if let Some(unproven) = report.document["unproven"].as_array_mut() {
+        unproven.push(json!({
+            "name": "bridge-journal-unchecked", "evidence": evidence, "fix": fix,
+        }));
+    }
+    if report.exit_code == 0 {
+        report.exit_code = 2;
+    }
+    report.document["ok"] = json!(false);
+    let mut lines: Vec<String> = report.text.lines().map(str::to_owned).collect();
+    lines.pop();
+    lines.push(format!(
+        "unproven bridge-journal-unchecked: {evidence} (fix: {fix})"
+    ));
+    lines.push(format!(
+        "agentctl tabs check: {} (own workspace {}, runner {})",
+        if report.exit_code == 1 {
+            "violations found"
+        } else {
+            "cannot prove the workspace clean"
+        },
+        report.document["own_workspace"]
+            .as_str()
+            .unwrap_or("unresolved"),
+        report.document["runner"]["via"].as_str().unwrap_or("none")
+    ));
+    report.text = lines.join("\n");
 }
 
 /// One JSON document as the CLI prints it: pretty, with generation
@@ -6714,27 +6909,29 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     return Ok(report.exit_code);
                 }
                 Some(TabsCommand::Check(check)) => {
-                    let report = match crate::restore::RestoreConfig::load_for_watch(&args.registry)
-                    {
-                        Ok(config) => {
-                            let client = HerdrClient::with_executable("direct", &args.herdr_bin)
-                                .map_err(AgentError::from)?;
-                            crate::tab_gardening::tabs_check(
-                                &client,
+                    let mut report =
+                        match crate::restore::RestoreConfig::load_for_watch(&args.registry) {
+                            Ok(config) => {
+                                let client =
+                                    HerdrClient::with_executable("direct", &args.herdr_bin)
+                                        .map_err(AgentError::from)?;
+                                crate::tab_gardening::tabs_check(
+                                    &client,
+                                    &args.registry,
+                                    &config,
+                                    &crate::restore::SystemHost,
+                                    socket.as_deref(),
+                                    tabs_health_path(check.state_dir.as_deref()).as_deref(),
+                                )
+                            }
+                            Err(error) => crate::tab_gardening::tabs_check_config_error(
                                 &args.registry,
-                                &config,
                                 &crate::restore::SystemHost,
-                                socket.as_deref(),
                                 tabs_health_path(check.state_dir.as_deref()).as_deref(),
-                            )
-                        }
-                        Err(error) => crate::tab_gardening::tabs_check_config_error(
-                            &args.registry,
-                            &crate::restore::SystemHost,
-                            tabs_health_path(check.state_dir.as_deref()).as_deref(),
-                            error.to_string(),
-                        ),
-                    };
+                                error.to_string(),
+                            ),
+                        };
+                    note_unchecked_journals_in_tabs_check(&mut report, &args.registry);
                     if check.json {
                         write_json(&report.document).map_err(Failure::Output)?;
                     } else {
@@ -6767,16 +6964,22 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     if let Some(problem) = designation {
                         skipped["designation_problem"] = json!(problem);
                     }
+                    skipped["unchecked_bridges"] = json!(
+                        crate::tab_order::journal_unchecked_for_registry(&args.registry)
+                    );
                     write_json(&skipped).map_err(Failure::Output)?;
                     return Ok(0);
                 }
-                let applied = crate::restore::tabs_apply(
+                let mut applied = crate::restore::tabs_apply(
                     &client,
                     &args.registry,
                     &config,
                     &crate::restore::SystemHost,
                     socket.as_deref(),
                 )?;
+                applied["unchecked_bridges"] = json!(
+                    crate::tab_order::journal_unchecked_for_registry(&args.registry)
+                );
                 write_json(&applied).map_err(Failure::Output)?;
                 return Ok(0);
             }
@@ -6790,6 +6993,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             // #2990: idle fields on every row, probed only for a
             // verified single row-owner, after the census.
             ManagedAgents::new(&client, &args.registry)?.enrich_tab_listing(&mut listing);
+            listing["unchecked_bridges"] = json!(crate::tab_order::journal_unchecked_for_registry(
+                &args.registry
+            ));
             listing["dry_run"] = json!(value.dry_run);
             if !value.dry_run {
                 listing["would_do"] = json!([]);
@@ -8463,6 +8669,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     object_row.insert("tab_hygiene".to_owned(), object.clone());
                 }
             }
+            if rows.is_empty() {
+                // No row stands to carry the ordering facts, so a
+                // journal-bearing bridge still gets said (#3085).
+                for bridge in crate::tab_order::journal_unchecked_for_registry(&registry) {
+                    eprintln!("agentctl: unchecked bridge: {bridge}");
+                }
+            }
             json!(rows)
         }
         Commands::Status(value) => {
@@ -9721,6 +9934,12 @@ fn failure_text(failure: &Failure) -> String {
 }
 
 fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Failure> {
+    // The compile-time registry, not a runtime lock: mutations are
+    // fenced at `begin_mutation`, where lock order is known (gap
+    // commands and run need the runner first, init state may not
+    // stand, launch has an empty-directory case), never by a
+    // command list here.
+    let _fence_class = chat_command_class(&chat.command);
     match chat.command {
         ChatCommand::Quickstart => {
             print!("{}", crate::CHAT_QUICKSTART);
@@ -9814,24 +10033,28 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             Ok(0)
         }
         ChatCommand::Health(value) => {
-            let client =
-                HerdrClient::with_executable("direct", &herdr_bin).map_err(AgentError::from)?;
             let state_dir = value.state.dir(&registry);
-            // The target is looked up in the registry the bridge itself runs with (#791).
-            let choice = crate::chat_service::health::choose_registry(
-                &registry,
-                crate::chat_service::health::bridge_registry(&state_dir),
-            );
-            let manager = ManagedAgents::new(&client, &choice.probe)?;
-            let report = crate::chat_service::health::health(
-                &state_dir,
-                &manager,
-                crate::chat_service::health::HealthOptions {
-                    stale_after: value.stale_after,
-                },
-                choice,
-            )
-            .map_err(Failure::Chat)?;
+            let options = crate::chat_service::health::HealthOptions {
+                stale_after: value.stale_after,
+            };
+            // A journal is judged before any client, registry, or
+            // target exists here (#3085): nothing is probed.
+            let report =
+                match crate::chat_service::health::journal_health(&state_dir, &registry, options) {
+                    Some(report) => report,
+                    None => {
+                        let client = HerdrClient::with_executable("direct", &herdr_bin)
+                            .map_err(AgentError::from)?;
+                        // The target is looked up in the registry the bridge itself runs with (#791).
+                        let choice = crate::chat_service::health::choose_registry(
+                            &registry,
+                            crate::chat_service::health::bridge_registry(&state_dir),
+                        );
+                        let manager = ManagedAgents::new(&client, &choice.probe)?;
+                        crate::chat_service::health::health(&state_dir, &manager, options, choice)
+                            .map_err(Failure::Chat)?
+                    }
+                };
             if value.json {
                 write_json(&report.document).map_err(Failure::Output)?;
             } else {
@@ -9849,7 +10072,10 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 note: value.note,
             };
             let state = value.state.dir(&registry);
-            crate::chat_runtime::BridgeState::inspect(&state)
+            let bridge = crate::chat_runtime::BridgeState::inspect(&state)
+                .map_err(|e| Failure::Usage(e.to_string()))?;
+            let _gate = bridge
+                .begin_mutation()
                 .map_err(|e| Failure::Usage(e.to_string()))?;
             crate::chat_latency::append_jam(&state, &jam).map_err(Failure::Usage)?;
             write_json(&serde_json::json!(jam)).map_err(Failure::Output)?;
@@ -9857,7 +10083,10 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
         }
         ChatCommand::Latency(value) if value.export => {
             let state = value.state.dir(&registry);
-            crate::chat_runtime::BridgeState::inspect(&state)
+            let bridge = crate::chat_runtime::BridgeState::inspect(&state)
+                .map_err(|e| Failure::Usage(e.to_string()))?;
+            let _gate = bridge
+                .begin_mutation()
                 .map_err(|e| Failure::Usage(e.to_string()))?;
             let now = crate::chat_runtime::unix_millis();
             let today = crate::chat_latency::et_date(now as f64 / 1_000.0);
@@ -9889,6 +10118,9 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             let state = value.state.dir(&registry);
             if value.backfill {
                 let bridge = crate::chat_runtime::BridgeState::inspect(&state)
+                    .map_err(|e| Failure::Usage(e.to_string()))?;
+                let _gate = bridge
+                    .begin_mutation()
                     .map_err(|e| Failure::Usage(e.to_string()))?;
                 let folded = bridge
                     .fold_latency_summaries_public()
@@ -10069,6 +10301,55 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 value.name.as_deref(),
                 value.apply,
             );
+            write_json(&report).map_err(Failure::Output)?;
+            Ok(code)
+        }
+        ChatCommand::Deregister(value) => {
+            // The current agent identity, pane-registered ones
+            // included: this reads registry records and process
+            // ancestry alone, so deregister still contacts no
+            // terminal backend and spawns no child.
+            let registered = if value.apply && value.by.is_none() {
+                HerdrClient::with_executable("direct", &herdr_bin)
+                    .ok()
+                    .and_then(|client| {
+                        let manager = ManagedAgents::new(&client, &registry).ok()?;
+                        std::env::var("AGENTCLOUD_SESSION_ID")
+                            .ok()
+                            .filter(|session| !session.is_empty())
+                            .and_then(|session| manager.agent_for_cloud_session(&session))
+                            .or_else(|| manager.caller_edge().map(|edge| edge.agent))
+                    })
+            } else {
+                None
+            };
+            let default_author = match crate::sender_header::resolve_current(
+                registered,
+                std::env::var("AGENTCTL_AGENT").ok(),
+            ) {
+                crate::sender_header::Sender::Agent(name) => name,
+                crate::sender_header::Sender::Other(_) => "operator".to_owned(),
+            };
+            let (report, code) = crate::chat_runtime::deregister::deregister(
+                &crate::chat_runtime::deregister::DeregisterOptions {
+                    registry: registry.clone(),
+                    bridge: value.bridge,
+                    bridge_state: value.bridge_state,
+                    successor_state: value.successor_state,
+                    archive_to: value.archive_to,
+                    apply: value.apply,
+                    expected_bridge_id: value.expected_bridge_id,
+                    expected_state: value.expected_state,
+                    expected_plan_sha256: value.expected_plan_sha256,
+                    reason: value.reason,
+                    by: value.by,
+                    default_author,
+                    write_off_open_work: value.write_off_open_work,
+                    now_millis: crate::chat_runtime::unix_millis(),
+                    index: crate::chat_lookup::index_directory(),
+                },
+            )
+            .map_err(Failure::Usage)?;
             write_json(&report).map_err(Failure::Output)?;
             Ok(code)
         }
@@ -10265,10 +10546,11 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 (AlarmVerb::Clear, None) => crate::chat_service::AlarmAction::Clear,
             };
             let resolved = chat_target(&registry, &herdr_bin, &value.target, None)?;
-            let output = crate::chat_service::alarm(&resolved.state, &action, value.json)
-                .map_err(Failure::Chat)?;
+            let (output, code) =
+                crate::chat_service::alarm_with_code(&resolved.state, &action, value.json)
+                    .map_err(Failure::Chat)?;
             write_text(&output).map_err(Failure::Output)?;
-            Ok(0)
+            Ok(code)
         }
         ChatCommand::Held(value) => {
             let resolved = chat_target(&registry, &herdr_bin, &value.target, None)?;
@@ -13774,6 +14056,450 @@ mod tests {
             "spaces/example/threads/abc",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn every_chat_subcommand_has_a_fence_class_row() {
+        // #3085 chat-bridge-deregister. The integration test cannot
+        // call the private classifier, so this table proves the
+        // class of every argv shape it runs against a real archive,
+        // the three argument splits included: latency without
+        // --export or --backfill reads, held without --send or
+        // --drop reads, and alarm reads only at status. Two dry
+        // shapes are mutations all the same, because both fence:
+        // rebind-thread --dry-run and migrate-state without --apply.
+        let state = "/tmp/chat-state";
+        // One 64-hex word serves as every pin and request key: the
+        // parser checks none of them, and a fence refuses before a
+        // handler could compare one.
+        let key = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let thread = "spaces/example/threads/one";
+        let mut rows: Vec<(&str, Vec<&str>)> = Vec::new();
+        let mut row = |class: &'static str, argv: &[&'static str]| {
+            rows.push((class, argv.to_vec()));
+        };
+        row("no_state", &["quickstart"]);
+        row("no_state", &["userguide"]);
+        row(
+            "mutation",
+            &["init", "--bridge-state", state, "--config", "/tmp/bridge.json"],
+        );
+        row(
+            "mutation",
+            &[
+                "init",
+                "--bridge-state",
+                "/tmp/new-chat-state",
+                "--config",
+                "/tmp/bridge.json",
+                "--from",
+                state,
+            ],
+        );
+        row("read_only", &["status", "--bridge-state", state]);
+        row(
+            "mutation",
+            &["grant", "--bridge-state", state, "users/guest", "--for", "12h"],
+        );
+        row("read_only", &["grants", "--bridge-state", state, "--json"]);
+        row(
+            "mutation",
+            &["revoke", "--bridge-state", state, "users/guest"],
+        );
+        row(
+            "mutation",
+            &["grant-limit", "--bridge-state", state, "--for", "7d"],
+        );
+        row(
+            "mutation",
+            &["repoint", "--bridge-state", state, "--agent", "coordinator"],
+        );
+        row("read_only", &["health", "--bridge-state", state, "--json"]);
+        row("read_only", &["latency", "--bridge-state", state, "--json"]);
+        row(
+            "read_only",
+            &[
+                "latency",
+                "--bridge-state",
+                state,
+                "--by",
+                "profile",
+                "--json",
+            ],
+        );
+        row("mutation", &["latency", "--bridge-state", state, "--export"]);
+        row(
+            "mutation",
+            &["latency", "--bridge-state", state, "--backfill"],
+        );
+        row(
+            "mutation",
+            &[
+                "latency",
+                "--bridge-state",
+                state,
+                "--by",
+                "profile",
+                "--backfill",
+            ],
+        );
+        row(
+            "mutation",
+            &[
+                "jam",
+                "--bridge-state",
+                state,
+                "--start",
+                "45m",
+                "--cause",
+                "other",
+            ],
+        );
+        row("read_only", &["stranded", "--bridge-state", state, "--all", "--json"]);
+        row("read_only", &["help"]);
+        row("read_only", &["help", "reply"]);
+        row("read_only", &["help", "--bridge-state", state, "001"]);
+        row(
+            "read_only",
+            &["thread", "--bridge-state", state, "--thread", thread],
+        );
+        row("read_only", &["late-blocks", "--bridge-state", state]);
+        row("read_only", &["held", "--bridge-state", state, "--json"]);
+        row("read_only", &["alarm", "--bridge-state", state, "--json"]);
+        row("read_only", &["alarm", "--bridge-state", state, "status"]);
+        row("mutation", &["alarm", "--bridge-state", state, "ack"]);
+        row(
+            "mutation",
+            &["alarm", "--bridge-state", state, "ack", "--bridge-down"],
+        );
+        row(
+            "mutation",
+            &["alarm", "--bridge-state", state, "snooze", "2h"],
+        );
+        row("mutation", &["alarm", "--bridge-state", state, "clear"]);
+        for name in ["retry-checkpoint-gap", "retry-boundary-gap"] {
+            row(
+                "mutation",
+                &[
+                    name,
+                    "--bridge-state",
+                    state,
+                    "--expected-gap-sha256",
+                    key,
+                    "--expected-checkpoint-sha256",
+                    key,
+                    "--expected-configuration-sha256",
+                    key,
+                    "--keep-cursor",
+                    "cursor",
+                    "--evidence-file",
+                    "/tmp/evidence.json",
+                    "--evidence-sha256",
+                    key,
+                ],
+            );
+        }
+        row(
+            "mutation",
+            &[
+                "accept-checkpoint-boundary",
+                "--bridge-state",
+                state,
+                "--expected-checkpoint-sha256",
+                key,
+                "--expected-configuration-sha256",
+                key,
+                "--keep-cursor",
+                "cursor",
+            ],
+        );
+        row(
+            "read_only",
+            &["inspect", "--bridge-state", state, "--request", key],
+        );
+        // The flag is --settle-as, whatever the help example says:
+        // the field is settle_as with a bare #[arg(long)].
+        row(
+            "mutation",
+            &[
+                "settle",
+                "--bridge-state",
+                state,
+                key,
+                "--settle-as",
+                "delivered",
+            ],
+        );
+        row(
+            "mutation",
+            &["retire", "--bridge-state", state, key, "--reason", "stale"],
+        );
+        row(
+            "read_only",
+            &["sent", "--bridge-state", state, "--request", key, "--json"],
+        );
+        for flag in ["--send", "--drop"] {
+            // The handle's shape is judged by the handler, after
+            // the gate, so any word classifies the split.
+            row("mutation", &["held", "--bridge-state", state, flag, "key/1"]);
+        }
+        row(
+            "mutation",
+            &[
+                "publish",
+                "--bridge-state",
+                state,
+                "--channel-id",
+                "spaces/example",
+                "--request-id",
+                "123e4567-e89b-42d3-a456-426614174000",
+                "hello",
+            ],
+        );
+        row(
+            "mutation",
+            &[
+                "open-thread",
+                "--bridge-state",
+                state,
+                "--agent",
+                "coordinator",
+                "--text",
+                "hello",
+            ],
+        );
+        row(
+            "read_only",
+            &["bindings", "--bridge-state", state, "coordinator", "--json"],
+        );
+        row(
+            "mutation",
+            &["unbind", "--bridge-state", state, "--thread", thread],
+        );
+        row(
+            "mutation",
+            &[
+                "rebind-thread",
+                "--bridge-state",
+                state,
+                "--thread",
+                thread,
+                "--agent",
+                "coordinator",
+            ],
+        );
+        row(
+            "mutation",
+            &[
+                "rebind-thread",
+                "--bridge-state",
+                state,
+                "--thread",
+                thread,
+                "--agent",
+                "coordinator",
+                "--dry-run",
+            ],
+        );
+        row(
+            "read_only",
+            &["binding-health", "--bridge-state", state, "--json"],
+        );
+        row("mutation", &["tick", "--bridge-state", state]);
+        row("mutation", &["run", "--bridge-state", state]);
+        row(
+            "mutation",
+            &[
+                "reply",
+                "--bridge-state",
+                state,
+                "--request",
+                key,
+                "--reply-id",
+                "001",
+                "--file",
+                "/tmp/reply.md",
+            ],
+        );
+        row(
+            "mutation",
+            &["close", "--bridge-state", state, "--request", key],
+        );
+        row(
+            "read_only",
+            &["history", "--bridge-state", state, "--request", key],
+        );
+        row(
+            "read_only",
+            &["context", "--bridge-state", state, "--request", key],
+        );
+        row("mutation", &["migrate-state", "--bridge-state", state]);
+        row(
+            "mutation",
+            &["migrate-state", "--bridge-state", state, "--apply"],
+        );
+        row("deregister_exempt", &["deregister", "--bridge", "old"]);
+        row(
+            "deregister_exempt",
+            &["deregister", "--bridge-state", state],
+        );
+        row(
+            "deregister_exempt",
+            &[
+                "deregister",
+                "--apply",
+                "--bridge-state",
+                state,
+                "--archive-to",
+                "/tmp/archive",
+                "--expected-bridge-id",
+                "0123456789abcdef",
+                "--expected-state",
+                "1:2",
+                "--expected-plan-sha256",
+                key,
+                "--reason",
+                "replaced",
+            ],
+        );
+        row(
+            "mutation",
+            &["launch", "--bridge-state", state, "--config", "/tmp/bridge.json"],
+        );
+        // No state argument stands here, so no fence test is
+        // possible; the class row and the pidfd mismatch test in
+        // chat_service.rs are its whole cover.
+        row(
+            "mutation",
+            &[
+                "graceful-stop-main",
+                "--main-pid",
+                "1",
+                "--main-pidfd-id",
+                "0",
+            ],
+        );
+
+        for (class, argv) in &rows {
+            let mut words = vec!["agentctl", "chat"];
+            words.extend_from_slice(argv);
+            let parsed = Cli::try_parse_from(words.iter().copied())
+                .unwrap_or_else(|error| panic!("{argv:?} did not parse: {error}"));
+            let Some(Commands::Chat(chat)) = parsed.command else {
+                panic!("{argv:?} parsed as another command");
+            };
+            assert_eq!(
+                chat_command_class(&chat.command),
+                *class,
+                "{argv:?} has the wrong fence class"
+            );
+        }
+        // Exhaustive, not merely long: the table's first words are
+        // exactly the subcommands clap reports under chat, so a new
+        // variant appears here whether or not anyone adds a row.
+        // Chat disables clap's own help subcommand, so the help in
+        // this list is the real Help variant and nothing is
+        // filtered out.
+        let mut command = Cli::command();
+        command.build();
+        let declared: std::collections::BTreeSet<&str> = command
+            .find_subcommand_mut("chat")
+            .expect("chat")
+            .get_subcommands()
+            .map(clap::Command::get_name)
+            .collect();
+        let tabled: std::collections::BTreeSet<&str> =
+            rows.iter().map(|(_, argv)| argv[0]).collect();
+        assert_eq!(
+            tabled, declared,
+            "the fence table and the chat subcommands disagree; \
+             give every chat command a class row here, and a fence, \
+             read-only, or exempt row in chat_deregister_cli.rs"
+        );
+    }
+
+    #[test]
+    fn deregister_and_alarm_help_state_their_limits() {
+        // #3085 chat-bridge-deregister. A pin, not a fix: every
+        // limit the acceptance criteria enumerate stands in
+        // DEREGISTER_HELP already, and this keeps a later edit
+        // from quietly promising more than the command proves.
+        // Clap wraps, so the whitespace is flattened first.
+        let help = |name: &str| {
+            let rendered = Cli::command()
+                .find_subcommand_mut("chat")
+                .expect("chat")
+                .find_subcommand_mut(name)
+                .unwrap_or_else(|| panic!("chat {name}"))
+                .render_long_help()
+                .to_string();
+            rendered.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        let deregister = help("deregister");
+        for phrase in [
+            "readable stopped discovered state only",
+            "same filesystem",
+            "no force and no undo",
+            "There is no --force and no undo",
+            "no unit proof",
+            "Stop and remove the bridge's unit first",
+            "Arbitrary units, scripts, and other registries are not searched",
+            "edits no unit, restore, or alert settings",
+            "a stale opt-out word may be reported unknown afterwards",
+            "no proof about a same-key owner out of scope, with the index off, \
+             or unregistered",
+            "such an owner's queue ID can be tombstoned",
+            "A window stands between the ownership scan and a queue write",
+            "53bcc1a5e",
+            "the oldest tombstone-honouring drainer",
+            "once the claims are gone there is no watcher row",
+            "An old build does not honour the journal fence",
+            "may re-register or run an archived state if pointed at it",
+            "Nothing is posted, no owner reply is stored",
+            "no provider, helper, plugin, terminal backend, service manager, \
+             or child process is contacted",
+            "A dry run creates nothing",
+            "renames with no replacement",
+            "Every ambiguous queue refuses",
+            "`init` or `launch` there would make a new bridge",
+            "a manual copy makes no journal and removes no claim",
+            "The Python edition refuses deregister but honours the journal fence",
+            "agentctl-chat-deregister/v1",
+            "75 once a journal stands incomplete or blocked",
+            "--write-off-open-work",
+            "--expected-plan-sha256",
+        ] {
+            assert!(
+                deregister.contains(phrase),
+                "{phrase:?} missing from chat deregister --help: {deregister}"
+            );
+        }
+        // The alarm page carries the other half of the separation:
+        // acknowledgement, opt-out, and lifecycle are three things,
+        // and a record that cannot be read is never absent.
+        let alarm = help("alarm");
+        for phrase in [
+            "No episode saved says nothing about requests or messages held in \
+             bridge state",
+            "a corrupt or undecodable record is unreadable, never absent",
+            "snooze or clear never overwrites a corrupt silence record",
+            "a corrupt episode alone stops neither",
+            "ack --bridge-down acknowledges the watcher's bridge-down episode \
+             (#3059), with no in-bridge episode needed",
+            "plain ack and snooze silence no watcher notice, clear removes \
+             that stamp too, and the bridge row still says down",
+            "The per-bridge bridge_alerts_opt_out is a different thing again",
+            "never for one holding a deregistration journal",
+            "Neither removes a bridge; chat deregister is the lifecycle command",
+            "None of them touches a request",
+            "agentctl-chat-alarm/v1",
+            "episode_state (present, absent or unreadable)",
+        ] {
+            assert!(
+                alarm.contains(phrase),
+                "{phrase:?} missing from chat alarm --help: {alarm}"
+            );
+        }
     }
 
     #[test]

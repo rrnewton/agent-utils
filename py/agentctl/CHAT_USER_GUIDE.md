@@ -734,6 +734,26 @@ before restarting after a long outage. Poll cursors, allowlisted senders, target
 assertions, and reply identity are bound to the initialized state; use a new state
 directory when changing this authority. Run one bridge per coordinator and space.
 
+### Deregistered bridges
+
+`chat deregister` belongs to the compiled edition. This edition refuses it by name with
+exit 2, so use the compiled `agentctl` to archive a stopped duplicate: its
+dry run writes nothing, and only apply archives. This edition still
+honours the journal that command leaves. Every chat mutation here —
+init, launch, run, tick, reply, close, capture, migration, audit
+recovery, and the rename guard's bindings rewrite — takes
+`.mutation.lock` shared for the whole operation, provider and helper
+calls and unlinks included, and refuses where a
+`deregistration.json` stands. A current Python build therefore can't
+resurrect an archive. Reads create no gate file, and journal-bearing
+state is read as it stands. Discovery reports a claimed journal as
+unchecked, a valid complete one included, and the agent rename
+binding scan refuses on one, because only a completed, unclaimed
+archive earns silence.
+This edition has no `init --from`, so it can't copy an archive out
+either. An old build has no fence at all, though, and may re-register
+or run an archived state if pointed at it.
+
 ## Streaming event adapter
 
 Set optional `event_command` in `chat.json` before initialization to receive

@@ -122,6 +122,23 @@ pub enum BridgeRead {
     Unreadable,
     /// Opted out after discovery; its state was not read.
     OptOut,
+    /// A deregistration journal (#3085); its requests were not read.
+    Deregistration {
+        /// `deregistered`, `deregistration_incomplete`, or
+        /// `deregistration_unreadable`.
+        code: String,
+        /// Journal stage, where one stands.
+        stage: Option<String>,
+        /// Archive destination, where one stands.
+        destination: Option<PathBuf>,
+        /// A valid journal's identity (#3085). An unreadable one
+        /// has none this build may trust, and its bridge id is its
+        /// own place's, so no new bridge shares it.
+        deregistration_id: Option<String>,
+        /// Claims name this registry and another. The journal is
+        /// still this watcher's down or unchecked row.
+        conflict: bool,
+    },
 }
 
 /// One discovered bridge and this pass's read of it.
@@ -150,6 +167,40 @@ pub struct BridgeDiscoveryFact {
     pub scope: String,
     /// Bridge id where one state is named.
     pub bridge_id: Option<String>,
+    /// Journal stage, for journal evidence in any scope (#3085).
+    pub deregistration_stage: Option<String>,
+    /// Archive destination, for journal evidence in any scope.
+    pub destination: Option<PathBuf>,
+    /// A valid journal's identity (#3085).
+    pub deregistration_id: Option<String>,
+}
+
+impl BridgeFact {
+    /// The episode this row owns (#3085). Identity after a valid
+    /// journal stands is its deregistration id, never the old
+    /// bridge id, because that id names a place and a new bridge
+    /// there carries it: keyed by place alone, the archive's
+    /// first notice pushed the new bridge's out of due, and both
+    /// notice ids could even collide. Every other row keeps its
+    /// bridge id, so saved episodes for live bridges stand.
+    fn episode_key(&self) -> String {
+        match &self.read {
+            BridgeRead::Deregistration {
+                deregistration_id: Some(id),
+                ..
+            } => format!("deregistration-{id}"),
+            _ => self.bridge_id.clone(),
+        }
+    }
+
+    fn deregistration_id(&self) -> Option<&str> {
+        match &self.read {
+            BridgeRead::Deregistration {
+                deregistration_id, ..
+            } => deregistration_id.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Everything one bridge pass read, facts only.
@@ -365,6 +416,7 @@ struct PoolEntry {
     source: String,
     state_dir: PathBuf,
     entry_name: Option<String>,
+    journal: Option<BridgeRead>,
 }
 
 fn record_fact(agent: crate::subagents::BindingRegistryAgent) -> BridgeRecordFact {
@@ -414,13 +466,23 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
                 source: candidate.source.to_owned(),
                 state_dir: candidate.state.clone(),
                 entry_name: candidate.entry_name.clone(),
+                journal: None,
             }
         })
         .collect();
     for item in &discovery.evidence {
-        // An attributable unreadable state is a bridge row, never
-        // also a discovery row.
-        if item.code == "state_unreadable" && item.scope == "own" {
+        // An attributable unreadable or journal-bearing state is a
+        // bridge row, never also a discovery row. A journal in
+        // conflict scope is one too (#3085): its claims name this
+        // registry, so this watcher owes it the down or unchecked
+        // row, and scope damage beside it is no reason for silence
+        // about the bridge itself.
+        if (item.scope == "own" && item.code == "state_unreadable")
+            || matches!(
+                item.code,
+                "deregistered" | "deregistration_incomplete" | "deregistration_unreadable"
+            )
+        {
             let id = item
                 .bridge_id
                 .clone()
@@ -434,11 +496,23 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
                 source: item.source.unwrap_or("registry").to_owned(),
                 state_dir: item.path.clone(),
                 entry_name: item.entry_name.clone(),
+                journal: (item.code != "state_unreadable").then(|| BridgeRead::Deregistration {
+                    code: item.code.to_owned(),
+                    stage: item.deregistration_stage.clone(),
+                    destination: item.destination.clone(),
+                    deregistration_id: item.deregistration_id.clone(),
+                    conflict: item.scope == "conflict",
+                }),
             });
         }
     }
-    pool.sort_by(|left, right| left.bridge_id.cmp(&right.bridge_id));
-    pool.dedup_by(|left, right| left.bridge_id == right.bridge_id);
+    // One row per physical state. Identity cannot dedup here: a
+    // journal keeps its old bridge id, which a new bridge at the old
+    // place also carries, and neither row may swallow the other.
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    pool.retain(|entry| {
+        seen.insert(fs::canonicalize(&entry.state_dir).unwrap_or_else(|_| entry.state_dir.clone()))
+    });
     let opted = |entry: &PoolEntry| {
         request.settings.opt_out.iter().any(|word| {
             word == &entry.bridge_id || entry.entry_name.as_deref() == Some(word.as_str())
@@ -455,7 +529,12 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
         })
         .cloned()
         .collect();
-    let (out, live): (Vec<PoolEntry>, Vec<PoolEntry>) = pool.into_iter().partition(&opted);
+    // A journal stands outside both escapes (#3085): discovery
+    // already read it, so a stale opt-out cannot green an incomplete
+    // or unreadable archive and the read budget cannot defer one.
+    let (journaled, rest): (Vec<PoolEntry>, Vec<PoolEntry>) =
+        pool.into_iter().partition(|entry| entry.journal.is_some());
+    let (out, live): (Vec<PoolEntry>, Vec<PoolEntry>) = rest.into_iter().partition(&opted);
     let order = read_order(
         live.iter().map(|entry| entry.bridge_id.clone()).collect(),
         request.deferred,
@@ -470,37 +549,49 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
     });
     let reads_started = Instant::now();
     let mut elapsed = || reads_started.elapsed();
-    let mut read = |entry: &PoolEntry| match crate::chat_runtime::binding_health::bridge_alert_state(
-        &entry.state_dir,
-    ) {
-        Ok(Some(state)) => BridgeRead::State(BridgeStateFact {
-            target: state.target,
-            channels: state.channels,
-            requests: state
-                .requests
-                .into_iter()
-                .map(|item| BridgeRequestFact {
-                    phase: match item.phase {
-                        crate::chat_runtime::RequestPhase::Pending => "pending",
-                        crate::chat_runtime::RequestPhase::Submitting => "submitting",
-                        crate::chat_runtime::RequestPhase::DeliveryUncertain => {
-                            "delivery_uncertain"
+    let mut read = |entry: &PoolEntry| {
+        // A journal that appeared after discovery still wins over a
+        // state read from what is no longer a live bridge.
+        let journal = crate::chat_runtime::deregister::deregistration(&entry.state_dir);
+        if let Some(code) = journal.code() {
+            return BridgeRead::Deregistration {
+                code: code.to_owned(),
+                stage: journal.stage(),
+                destination: journal.destination(),
+                deregistration_id: journal.deregistration_id(),
+                conflict: false,
+            };
+        }
+        match crate::chat_runtime::binding_health::bridge_alert_state(&entry.state_dir) {
+            Ok(Some(state)) => BridgeRead::State(BridgeStateFact {
+                target: state.target,
+                channels: state.channels,
+                requests: state
+                    .requests
+                    .into_iter()
+                    .map(|item| BridgeRequestFact {
+                        phase: match item.phase {
+                            crate::chat_runtime::RequestPhase::Pending => "pending",
+                            crate::chat_runtime::RequestPhase::Submitting => "submitting",
+                            crate::chat_runtime::RequestPhase::DeliveryUncertain => {
+                                "delivery_uncertain"
+                            }
+                            crate::chat_runtime::RequestPhase::Delivered => "delivered",
                         }
-                        crate::chat_runtime::RequestPhase::Delivered => "delivered",
-                    }
-                    .to_owned(),
-                    settled: item.settled,
-                    admitted_at_millis: item.admitted_at_millis,
-                    busy: item.busy,
-                    code: item.code.to_owned(),
-                })
-                .collect(),
-            acked_at_millis: state.acked_at_millis,
-            ack_unreadable: state.ack_unreadable,
-            runner_running: state.runner_running,
-        }),
-        Ok(None) => BridgeRead::Deferred,
-        Err(_) => BridgeRead::Unreadable,
+                        .to_owned(),
+                        settled: item.settled,
+                        admitted_at_millis: item.admitted_at_millis,
+                        busy: item.busy,
+                        code: item.code.to_owned(),
+                    })
+                    .collect(),
+                acked_at_millis: state.acked_at_millis,
+                ack_unreadable: state.ack_unreadable,
+                runner_running: state.runner_running,
+            }),
+            Ok(None) => BridgeRead::Deferred,
+            Err(_) => BridgeRead::Unreadable,
+        }
     };
     let reads = budgeted(live, request.budget, &mut elapsed, &mut read);
     let cut = reads
@@ -519,6 +610,11 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
         .filter(|(_, state)| matches!(state, BridgeRead::Deferred))
         .map(|(entry, _)| entry.bridge_id.clone())
         .collect();
+    let mut reads = reads;
+    reads.extend(journaled.into_iter().map(|entry| {
+        let read = entry.journal.clone().expect("a journaled entry");
+        (entry, read)
+    }));
     let snapshot = crate::subagents::binding_registry_snapshot(&probe.registry);
     let as_of = (request.now.max(0.0) * 1000.0) as u64;
     let mut bridges: Vec<BridgeFact> = reads
@@ -545,7 +641,11 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
             target_record: None,
         }))
         .collect();
-    bridges.sort_by(|left, right| left.bridge_id.cmp(&right.bridge_id));
+    bridges.sort_by(|left, right| {
+        left.bridge_id
+            .cmp(&right.bridge_id)
+            .then_with(|| left.state_dir.cmp(&right.state_dir))
+    });
     let records: BTreeMap<String, Option<BridgeRecordFact>> = request
         .candidates
         .iter()
@@ -582,11 +682,20 @@ fn managed_facts_from<A: ManagedApi + ?Sized>(
         discovery: discovery
             .evidence
             .iter()
-            .filter(|item| !(item.code == "state_unreadable" && item.scope == "own"))
+            .filter(|item| {
+                !((item.scope == "own" && item.code == "state_unreadable")
+                    || matches!(
+                        item.code,
+                        "deregistered" | "deregistration_incomplete" | "deregistration_unreadable"
+                    ))
+            })
             .map(|item| BridgeDiscoveryFact {
                 code: item.code.to_owned(),
                 scope: item.scope.to_owned(),
                 bridge_id: item.bridge_id.clone(),
+                deregistration_stage: item.deregistration_stage.clone(),
+                destination: item.destination.clone(),
+                deregistration_id: item.deregistration_id.clone(),
             })
             .collect(),
         records,
@@ -700,6 +809,8 @@ struct Judged {
     ack_stamp: Option<u64>,
     warnings: Vec<String>,
     covered: bool,
+    deregistration_stage: Option<String>,
+    destination: Option<PathBuf>,
 }
 
 /// One bridge judged (#3059). Precedence is a proved missing
@@ -747,6 +858,52 @@ fn judge(
                 code: Some("state_unreadable".to_owned()),
                 ..Judged::default()
             }
+        }
+        BridgeRead::Deregistration {
+            code,
+            stage,
+            destination,
+            conflict,
+            ..
+        } => {
+            let warnings = if *conflict {
+                vec!["conflict_claims".to_owned()]
+            } else {
+                Vec::new()
+            };
+            return match code.as_str() {
+                // Discovery found it, so a claim still names a
+                // complete archive: unchecked with an episode, never
+                // recovery. Only complete and unclaimed (absent from
+                // discovery at all) earns no row.
+                "deregistered" => Judged {
+                    status: "unchecked",
+                    kind: Some("could_not_check".to_owned()),
+                    code: Some(code.clone()),
+                    deregistration_stage: stage.clone(),
+                    destination: destination.clone(),
+                    warnings: warnings.clone(),
+                    ..Judged::default()
+                },
+                "deregistration_incomplete" => Judged {
+                    status: "down",
+                    kind: Some("deregistration_incomplete".to_owned()),
+                    code: Some(code.clone()),
+                    deregistration_stage: stage.clone(),
+                    destination: destination.clone(),
+                    warnings: warnings.clone(),
+                    ..Judged::default()
+                },
+                _ => Judged {
+                    status: "could_not_check",
+                    kind: Some("could_not_check".to_owned()),
+                    code: Some(code.clone()),
+                    deregistration_stage: stage.clone(),
+                    destination: destination.clone(),
+                    warnings: warnings.clone(),
+                    ..Judged::default()
+                },
+            };
         }
         BridgeRead::State(state) => state,
     };
@@ -885,7 +1042,10 @@ fn load_saved(path: Option<&Path>) -> (Option<BridgeSaved>, &'static str) {
                 && saved.episodes.values().all(|episode| {
                     matches!(
                         episode.kind.as_str(),
-                        "target_missing" | "work_undelivered" | "could_not_check"
+                        "target_missing"
+                            | "work_undelivered"
+                            | "could_not_check"
+                            | "deregistration_incomplete"
                     )
                 })
         });
@@ -1014,11 +1174,22 @@ fn alert_text(
     let registry = crate::lean::shell_quote(&settings.registry.to_string_lossy());
     let dir = crate::lean::shell_quote(&fact.state_dir.to_string_lossy());
     let kind = judged.kind.as_deref().unwrap_or_default();
-    let words = match kind {
-        "target_missing" => "its target is missing",
-        "work_undelivered" => "owner work is undelivered past its bound",
+    let code = judged.code.as_deref().unwrap_or_default();
+    let words = match (kind, code) {
+        ("target_missing", _) => "its target is missing",
+        ("work_undelivered", _) => "owner work is undelivered past its bound",
+        ("deregistration_incomplete", _) => "its deregistration is incomplete",
+        (_, "deregistration_unreadable") => "its deregistration journal could not be checked",
+        (_, "deregistered") => "a discovery claim still names its complete archive",
         _ => "its state could not be checked",
     };
+    // A digested destination can still hold a newline or a control:
+    // it rides quoted and escaped, never as raw lines in a notice.
+    let destination = judged
+        .destination
+        .as_ref()
+        .map(|path| format!("{path:?}"))
+        .unwrap_or_else(|| "an unknown destination".to_owned());
     let mut text = format!(
         "[agentctl watch-agents] {}: chat bridge {:?} ({}) is down: {words}.",
         crate::chat_trace::et_clock(now),
@@ -1050,19 +1221,46 @@ fn alert_text(
     if let Some(uncertain) = judged.uncertain {
         text.push_str(&format!(" {uncertain} uncertain."));
     }
+    if judged.warnings.iter().any(|w| w == "conflict_claims") {
+        text.push_str(
+            " Its discovery claims name this registry and another, which no read order may \
+             choose between.",
+        );
+    }
     text.push_str(&format!(
         " Check: `agentctl --registry {registry} chat health --bridge-state {dir}`."
     ));
     match kind {
         "target_missing" => text.push_str(&format!(
             " Repoint it at a live agent you choose: `agentctl --registry {registry} chat \
-             repoint --bridge-state {dir} --agent NAME`, or restore the target. New provider \
-             work may not be admitted while the target is missing, so the held count can be zero."
+             repoint --bridge-state {dir} --agent NAME`, restore the target, or review a \
+             silent archive dry run: `agentctl --registry {registry} chat deregister \
+             --bridge-state {dir}`. New provider work may not be admitted while the target is \
+             missing, so the held count can be zero."
         )),
-        "work_undelivered" => text.push_str(
+        "deregistration_incomplete" => text.push_str(&format!(
+            " Stage {}; destination {destination}. Rerun the original apply command.",
+            judged
+                .deregistration_stage
+                .as_deref()
+                .unwrap_or("incomplete"),
+        )),
+        "work_undelivered" => text.push_str(&format!(
             " The health report names the unit, pane, and delivery reasons. No restart command \
-             is printed here, because the watcher does not know the unit.",
+             is printed here, because the watcher does not know the unit. If this is a stale \
+             duplicate, review a silent archive dry run: `agentctl --registry {registry} chat \
+             deregister --bridge-state {dir}`."
+        )),
+        _ if code == "deregistration_unreadable" => text.push_str(
+            " The deregistration journal (deregistration.json) is corrupt, future, or \
+             mismatched, so this bridge is unchecked and mutations stay fenced. Nothing was \
+             changed or skipped in silence, and no opt-out clears a journal.",
         ),
+        _ if code == "deregistered" => text.push_str(&format!(
+            " Its deregistration is complete at destination {destination}, but a discovery \
+             claim still names it, so this bridge is unchecked. Remove that claim, or restore \
+             the archive by hand; no opt-out clears a journal."
+        )),
         _ => text.push_str(&format!(
             " The bridge state could not be read. Nothing was changed or skipped in silence. \
              Its escape is the per-bridge opt-out: add {} to bridge_alerts_opt_out in the \
@@ -1070,7 +1268,7 @@ fn alert_text(
             fact.bridge_id
         )),
     }
-    if kind != "could_not_check" {
+    if kind != "could_not_check" && kind != "deregistration_incomplete" {
         text.push_str(&format!(
             " Acknowledge: `agentctl --registry {registry} chat alarm ack --bridge-down \
              --bridge-state {dir}`."
@@ -1196,20 +1394,32 @@ pub(super) fn report_bridge_alerts(
             }
         }
     };
+    // Episodes are keyed by identity, not place (#3085): a valid
+    // journal owns `deregistration-<id>`, so the archive and a new
+    // bridge at its old place recover, back off, and come due
+    // apart, whatever order the rows stand in.
+    let alerting: BTreeSet<String> = facts
+        .bridges
+        .iter()
+        .zip(&judged)
+        .filter(|(_, row)| row.kind.is_some())
+        .map(|(fact, _)| fact.episode_key())
+        .collect();
     for (fact, row) in facts.bridges.iter().zip(&judged) {
+        let key = fact.episode_key();
         let Some(kind) = &row.kind else {
             // Recovery is a checked pass with no kind; opt-out ends
             // clean. Unknown, deferred, and unchecked never do.
-            if matches!(row.status, "ok" | "opt_out") {
-                if let Some(episode) = saved.episodes.remove(&fact.bridge_id) {
-                    queue_withdraw(&episode, &fact.bridge_id);
+            if matches!(row.status, "ok" | "opt_out") && !alerting.contains(&key) {
+                if let Some(episode) = saved.episodes.remove(&key) {
+                    queue_withdraw(&episode, &key);
                 }
             }
             continue;
         };
         let episode = saved
             .episodes
-            .entry(fact.bridge_id.clone())
+            .entry(key.clone())
             .or_insert_with(|| BridgeEpisode {
                 kind: kind.clone(),
                 code: row.code.clone(),
@@ -1218,7 +1428,7 @@ pub(super) fn report_bridge_alerts(
                 next_at: now,
                 ..BridgeEpisode::default()
             });
-        if existed.contains(&fact.bridge_id)
+        if existed.contains(&key)
             && (episode.kind != *kind || (kind == "work_undelivered" && episode.code != row.code))
         {
             // A kind or reason change restarts the backoff one base
@@ -1241,7 +1451,7 @@ pub(super) fn report_bridge_alerts(
                 episode.acked_kind = None;
             }
             Some(stamp)
-                if existed.contains(&fact.bridge_id)
+                if existed.contains(&key)
                     && episode.spent_ack_stamp != Some(stamp)
                     && (stamp as f64) >= episode.since * 1000.0 =>
             {
@@ -1254,11 +1464,7 @@ pub(super) fn report_bridge_alerts(
     // A bridge that leaves a clean discovery, or is proved gone,
     // ends its episode. While non-gone evidence stands an unseen
     // bridge may be hidden by it, so its episode stands.
-    let present: BTreeSet<&str> = facts
-        .bridges
-        .iter()
-        .map(|fact| fact.bridge_id.as_str())
-        .collect();
+    let present: BTreeSet<String> = facts.bridges.iter().map(BridgeFact::episode_key).collect();
     let gone: BTreeSet<&str> = facts
         .discovery
         .iter()
@@ -1269,7 +1475,7 @@ pub(super) fn report_bridge_alerts(
     let ending: Vec<String> = saved
         .episodes
         .keys()
-        .filter(|id| !present.contains(id.as_str()) && (gone.contains(id.as_str()) || !hidden))
+        .filter(|id| !present.contains(*id) && (gone.contains(id.as_str()) || !hidden))
         .cloned()
         .collect();
     for id in ending {
@@ -1293,7 +1499,7 @@ pub(super) fn report_bridge_alerts(
     let mut rows = Vec::new();
     for (fact, row) in facts.bridges.iter().zip(&judged) {
         let mut warnings = row.warnings.clone();
-        let episode = saved.episodes.get(&fact.bridge_id).cloned();
+        let episode = saved.episodes.get(&fact.episode_key()).cloned();
         let acked = episode
             .as_ref()
             .is_some_and(|episode| episode.acked_stamp.is_some());
@@ -1328,7 +1534,7 @@ pub(super) fn report_bridge_alerts(
                 }
             }
         }
-        let episode = saved.episodes.get(&fact.bridge_id);
+        let episode = saved.episodes.get(&fact.episode_key());
         rows.push(json!({
             "bridge_id": fact.bridge_id, "bridge": fact.bridge, "source": fact.source,
             "status": row.status, "kind": row.kind, "code": row.code,
@@ -1342,6 +1548,9 @@ pub(super) fn report_bridge_alerts(
             "reported": episode.is_some_and(|e| e.step > 0 || e.alarmed),
             "acked": acked,
             "covered_by": row.covered.then_some("owner_waits"),
+            "deregistration_stage": row.deregistration_stage,
+            "deregistration_id": fact.deregistration_id(),
+            "destination": row.destination.as_ref().map(|path| path.display().to_string()),
             "warnings": warnings,
             "next_notice_in_seconds": episode.map(|e| (e.next_at - now).max(0.0).round() as u64),
             "route": route,
@@ -1376,6 +1585,9 @@ pub(super) fn report_bridge_alerts(
             "bridges": rows,
             "discovery": facts.discovery.iter().map(|item| json!({
                 "code": item.code, "scope": item.scope, "bridge_id": item.bridge_id,
+                "deregistration_stage": item.deregistration_stage,
+                "deregistration_id": item.deregistration_id,
+                "destination": item.destination.as_ref().map(|path| path.display().to_string()),
             })).collect::<Vec<_>>(),
         }),
         ok,
@@ -1444,7 +1656,7 @@ fn send_bridge_notice(
     let text = |replaces_unread| alert_text(settings, fact, row, now, wait, replaces_unread);
     let message_id = format!(
         "agent-watch-bridge-{}-{}-{}-{step}",
-        fact.bridge_id,
+        fact.episode_key(),
         (before.since.max(0.0) * 1000.0).round() as u64,
         before.generation
     );
@@ -1500,7 +1712,7 @@ fn send_bridge_notice(
             }
         }
     }
-    let Some(episode) = saved.episodes.get_mut(&fact.bridge_id) else {
+    let Some(episode) = saved.episodes.get_mut(&fact.episode_key()) else {
         return;
     };
     match sent {
@@ -2033,6 +2245,9 @@ mod tests {
             code: "conflict".to_owned(),
             scope: "conflict".to_owned(),
             bridge_id: Some("0123456789abcdef".to_owned()),
+            deregistration_stage: None,
+            destination: None,
+            deregistration_id: None,
         }];
         let (_, ok) = pass(&mut probe, &mut notifier, &mut state, NOW, &options());
         assert!(!ok && notifier.sent.is_empty(), "scope damage pages nobody");
@@ -2099,6 +2314,9 @@ mod tests {
             code: "crowded_bridges".to_owned(),
             scope: "own".to_owned(),
             bridge_id: None,
+            deregistration_stage: None,
+            destination: None,
+            deregistration_id: None,
         }];
         let before = notifier.withdrawn.len();
         let _ = pass(
@@ -2572,6 +2790,612 @@ mod tests {
         assert_eq!(facts.registry_status, "partial");
         assert!(facts.gone.contains("ghost"));
         assert!(!facts.gone.contains("broken"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_claimed_archive_is_unchecked_and_readable_work_names_the_dry_run() {
+        // #3085: discovery found the complete archive, so a claim
+        // still names it. It is unchecked with a notice, never
+        // recovery, and a hostile destination rides escaped.
+        let mut probe = fake_probe(vec![bridge(
+            BridgeRead::Deregistration {
+                code: "deregistered".to_owned(),
+                stage: Some("complete".to_owned()),
+                destination: Some(PathBuf::from("/archive/bad\nname\u{7}")),
+                deregistration_id: Some("b".repeat(32)),
+                conflict: false,
+            },
+            None,
+        )]);
+        let mut notifier = FakeNotifier::default();
+        let mut state = WatchState::default();
+        let (report, ok) = pass(&mut probe, &mut notifier, &mut state, NOW, &options());
+        assert!(!ok, "{report}");
+        assert_eq!(report["bridges"][0]["status"], "unchecked");
+        assert_eq!(report["bridges"][0]["code"], "deregistered");
+        assert_eq!(report["bridges"][0]["deregistration_id"], "b".repeat(32));
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        let text = &notifier.sent[0].1;
+        assert!(text.contains("unchecked"), "{text}");
+        assert!(text.contains("\\n"), "destination escaped: {text}");
+        assert!(!text.contains('\n') && !text.contains('\u{7}'), "{text}");
+        assert!(!text.contains("--apply") && !text.contains("bridge_alerts_opt_out"));
+
+        // An unreadable journal names itself and gets no dry run.
+        let mut probe = fake_probe(vec![bridge(
+            BridgeRead::Deregistration {
+                code: "deregistration_unreadable".to_owned(),
+                stage: Some("unreadable".to_owned()),
+                destination: None,
+                deregistration_id: None,
+                conflict: false,
+            },
+            None,
+        )]);
+        let mut notifier = FakeNotifier::default();
+        let mut state = WatchState::default();
+        let (report, ok) = pass(&mut probe, &mut notifier, &mut state, NOW, &options());
+        assert!(!ok);
+        assert_eq!(report["bridges"][0]["status"], "could_not_check");
+        let text = &notifier.sent[0].1;
+        assert!(text.contains("deregistration.json"), "{text}");
+        assert!(!text.contains("chat deregister --bridge-state"), "{text}");
+
+        // Readable down work with no journal names the dry run alone.
+        let mut probe = fake_probe(vec![bridge(
+            BridgeRead::State(state_fact(vec![request(300.0, false, "other")])),
+            Some(running("target")),
+        )]);
+        let mut notifier = FakeNotifier::default();
+        let mut state = WatchState::default();
+        let (report, _) = pass(&mut probe, &mut notifier, &mut state, NOW, &options());
+        assert_eq!(report["bridges"][0]["kind"], "work_undelivered");
+        let text = &notifier.sent[0].1;
+        assert!(text.contains("chat deregister --bridge-state"), "{text}");
+        assert!(
+            !text.contains("--apply") && !text.contains("--write-off"),
+            "{text}"
+        );
+    }
+    #[test]
+    fn a_conflict_journal_and_a_new_bridge_at_its_place_own_separate_episodes() {
+        // No faked facts (#3085): a real deregistration, rewound to
+        // the journal a crash after `planned` leaves, claimed for
+        // this registry by a link and for another by the index,
+        // with a new down bridge at the old place. Production
+        // discovery used to leave the conflict journal as scope
+        // evidence with no down row, and episodes keyed by bridge
+        // id alone made the archive and the new bridge share one,
+        // so the first notice pushed the second out of due.
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-bridge-alerts-conflict-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let registry = root.join("registry");
+        let other = root.join("other");
+        let agent = registry.join("agents/coordinator");
+        fs::create_dir_all(&agent).expect("registry");
+        fs::create_dir_all(&other).expect("other");
+        for dir in [&root, &registry, &registry.join("agents"), &agent, &other] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("private");
+        }
+        let record_path = agent.join("agent.json");
+        fs::write(
+            &record_path,
+            json!({"schema": 1, "name": "coordinator", "token": "t-coord",
+                   "harness": "claude", "cwd": "/tmp", "created_at": 0,
+                   "lifecycle": "running", "arguments": []})
+            .to_string(),
+        )
+        .expect("record");
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).expect("private");
+        let mut config = crate::chat_runtime::tests::config();
+        config.agent_name = "target".to_owned();
+        let old = registry.join("bridges/main");
+        crate::chat_runtime::BridgeState::initialize(&old, config.clone()).expect("bridge");
+        use crate::chat_runtime::deregister::{deregister, DeregisterOptions};
+        let dry = DeregisterOptions {
+            registry: registry.clone(),
+            bridge: Some("main".to_owned()),
+            bridge_state: None,
+            successor_state: None,
+            archive_to: None,
+            apply: false,
+            expected_bridge_id: None,
+            expected_state: None,
+            expected_plan_sha256: None,
+            reason: None,
+            by: None,
+            default_author: "operator".to_owned(),
+            write_off_open_work: false,
+            now_millis: 1_700_000_000_000,
+            index: None,
+        };
+        let (report, code) = deregister(&dry).expect("dry run");
+        assert_eq!(code, 0, "{report}");
+        let apply = DeregisterOptions {
+            bridge: None,
+            bridge_state: Some(PathBuf::from(report["state"].as_str().unwrap())),
+            archive_to: Some(PathBuf::from(report["destination"].as_str().unwrap())),
+            apply: true,
+            expected_bridge_id: Some(report["bridge_id"].as_str().unwrap().to_owned()),
+            expected_state: Some(format!(
+                "{}:{}",
+                report["plan"]["device"].as_str().unwrap(),
+                report["plan"]["inode"].as_str().unwrap()
+            )),
+            expected_plan_sha256: Some(report["plan_sha256"].as_str().unwrap().to_owned()),
+            reason: Some("replaced".to_owned()),
+            ..dry.clone()
+        };
+        let destination = apply.archive_to.clone().unwrap();
+        let (done, code) = deregister(&apply).expect("apply");
+        assert_eq!(code, 0, "{done}");
+        let old_id = done["bridge_id"].as_str().unwrap().to_owned();
+        let deregistration_id = done["deregistration_id"].as_str().unwrap().to_owned();
+        // The clean archive earns no row: nothing claims it.
+        let client =
+            crate::client::HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+                .expect("client");
+        let mut managed = ManagedProbe::new(&client, &client, &registry, "coordinator");
+        managed.bridge_roster = vec![live("coordinator")];
+        let settings = managed_settings(&managed);
+        let index = root.join("index");
+        let ask = |managed: &ManagedProbe<'_, crate::client::HerdrClient>| {
+            managed_facts_from(
+                managed,
+                &BridgeAlertRequest {
+                    settings: &settings,
+                    cursor: None,
+                    deferred: &[],
+                    budget: Duration::from_secs(20),
+                    now: NOW,
+                    candidates: &["coordinator".to_owned()],
+                },
+                crate::chat_lookup::discovery_for_registry_with_index(&registry, Some(&index)),
+                Instant::now(),
+            )
+        };
+        let facts = ask(&managed);
+        assert!(
+            facts.bridges.is_empty(),
+            "a clean archive is silent: {facts:?}"
+        );
+
+        // A crash after `planned`, a new bridge at the old place,
+        // and claims naming two registries for the archive.
+        let journal_path = destination.join("deregistration.json");
+        let mut journal: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        journal["stage"] = json!("planned");
+        journal["completed_at_millis"] = Value::Null;
+        fs::write(&journal_path, journal.to_string()).unwrap();
+        fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600)).unwrap();
+        crate::chat_runtime::BridgeState::initialize(&old, config).expect("new bridge");
+        std::os::unix::fs::symlink(&destination, registry.join("bridges/old")).unwrap();
+        fs::create_dir_all(&index).unwrap();
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o700)).unwrap();
+        let entry = index.join("old.json");
+        fs::write(
+            &entry,
+            json!({
+                "schema": crate::chat_lookup::INDEX_SCHEMA,
+                "state": destination, "registry": other, "updated_at_millis": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let facts = ask(&managed);
+        assert_eq!(facts.bridges.len(), 2, "{facts:?}");
+        assert!(
+            facts
+                .discovery
+                .iter()
+                .all(|item| !item.code.contains("deregistration")),
+            "the journal is a bridge row, not scope evidence: {facts:?}"
+        );
+        assert!(
+            facts.bridges.iter().all(|fact| fact.bridge_id == old_id),
+            "both rows carry the place's id: {facts:?}"
+        );
+        let mut probe = fake_probe(Vec::new());
+        probe.settings = settings;
+        probe.facts = facts;
+        let mut notifier = FakeNotifier::default();
+        let mut state = WatchState::default();
+        let (report, ok) = pass(&mut probe, &mut notifier, &mut state, NOW, &options());
+        assert!(!ok, "{report}");
+        let rows = report["bridges"].as_array().unwrap();
+        let archive = rows
+            .iter()
+            .find(|row| row["kind"] == "deregistration_incomplete")
+            .expect("the conflict journal is down");
+        assert_eq!(archive["status"], "down");
+        assert_eq!(archive["deregistration_id"], deregistration_id);
+        assert_eq!(archive["warnings"], json!(["conflict_claims"]));
+        assert!(
+            rows.iter().any(|row| row["kind"] == "target_missing"),
+            "the new bridge is down too: {report}"
+        );
+        assert_eq!(
+            notifier.sent.len(),
+            2,
+            "neither first notice pushed the other out of due: {:?}",
+            notifier.sent
+        );
+        assert_ne!(notifier.sent[0].2, notifier.sent[1].2, "notice ids apart");
+        let _ = pass(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            NOW + 60.0,
+            &options(),
+        );
+        assert_eq!(notifier.sent.len(), 2, "each episode backs off alone");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Production scaffolding for the deregistration watcher tests
+    /// (#3085): a private registry holding a coordinator who can
+    /// take a notice and the bridge's standing target, each with
+    /// its queue. Discovery, facts, and the deregistration itself
+    /// stay production; only the pass roster and the sink are the
+    /// ones a pass would have kept.
+    fn production_registry(label: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-bridge-alerts-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let registry = root.join("registry");
+        fs::create_dir_all(registry.join("agents")).expect("registry");
+        for dir in [&root, &registry, &registry.join("agents")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("private");
+        }
+        for (name, token) in [("coordinator", "t-coord"), ("target", "t-target")] {
+            let agent = registry.join("agents").join(name);
+            fs::create_dir_all(agent.join("queue")).expect("agent");
+            for dir in [&agent, &agent.join("queue")] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("private");
+            }
+            let record_path = agent.join("agent.json");
+            fs::write(
+                &record_path,
+                json!({"schema": 1, "name": name, "token": token,
+                       "harness": "claude", "cwd": "/tmp", "created_at": 0,
+                       "lifecycle": "running", "arguments": []})
+                .to_string(),
+            )
+            .expect("record");
+            fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).expect("private");
+        }
+        (root, registry)
+    }
+
+    /// Facts the production way, with no per-user index in scope.
+    fn production_facts(
+        managed: &ManagedProbe<'_, crate::client::HerdrClient>,
+        registry: &Path,
+        settings: &BridgeAlertSettings,
+    ) -> BridgeAlertFacts {
+        managed_facts_from(
+            managed,
+            &BridgeAlertRequest {
+                settings,
+                cursor: None,
+                deferred: &[],
+                budget: Duration::from_secs(20),
+                now: NOW,
+                candidates: &["coordinator".to_owned()],
+            },
+            crate::chat_lookup::discovery_for_registry_with_index(registry, None),
+            Instant::now(),
+        )
+    }
+
+    /// Archive `bridges/main` for real. Gives the dry-run report,
+    /// the destination, and the completed apply report.
+    fn archive_main(registry: &Path, write_off: bool) -> (Value, PathBuf, Value) {
+        use crate::chat_runtime::deregister::{deregister, DeregisterOptions};
+        let dry = DeregisterOptions {
+            registry: registry.to_path_buf(),
+            bridge: Some("main".to_owned()),
+            bridge_state: None,
+            successor_state: None,
+            archive_to: None,
+            apply: false,
+            expected_bridge_id: None,
+            expected_state: None,
+            expected_plan_sha256: None,
+            reason: None,
+            by: None,
+            default_author: "operator".to_owned(),
+            write_off_open_work: false,
+            now_millis: 1_700_000_000_000,
+            index: None,
+        };
+        let (report, code) = deregister(&dry).expect("dry run");
+        assert_eq!(code, 0, "{report}");
+        let apply = DeregisterOptions {
+            bridge: None,
+            bridge_state: Some(PathBuf::from(report["state"].as_str().unwrap())),
+            archive_to: Some(PathBuf::from(report["destination"].as_str().unwrap())),
+            apply: true,
+            expected_bridge_id: Some(report["bridge_id"].as_str().unwrap().to_owned()),
+            expected_state: Some(format!(
+                "{}:{}",
+                report["plan"]["device"].as_str().unwrap(),
+                report["plan"]["inode"].as_str().unwrap()
+            )),
+            expected_plan_sha256: Some(report["plan_sha256"].as_str().unwrap().to_owned()),
+            reason: Some("replaced".to_owned()),
+            write_off_open_work: write_off,
+            ..dry
+        };
+        let destination = apply.archive_to.clone().unwrap();
+        let (done, code) = deregister(&apply).expect("apply");
+        assert_eq!(code, 0, "{done}");
+        assert_eq!(done["stage"], "complete", "{done}");
+        (report, destination, done)
+    }
+
+    #[test]
+    fn a_silently_archived_duplicate_leaves_no_row_or_episode_on_the_next_pass() {
+        // The acceptance case the command exists for (#3085): a
+        // stopped duplicate with two old pending requests, held
+        // replies, an open owner-alarm episode, and outbound on,
+        // which the watcher has already reported and saved an
+        // episode for. The write-off stores no owner reply, and
+        // the next pass over clean discovery has no bridge row,
+        // no discovery row, and no saved episode for it. One
+        // withdrawal is how the watcher gets there, because the
+        // unread notice copy has to be cancelled; silence means
+        // no row and no episode, not a copy left queued.
+        use std::os::unix::fs::PermissionsExt as _;
+        let (root, registry) = production_registry("silent-duplicate");
+        let mut config = crate::chat_runtime::tests::config();
+        config.agent_name = "target".to_owned();
+        assert!(config.outbound_enabled, "outbound stands on");
+        let old = registry.join("bridges/main");
+        let bridge_state =
+            crate::chat_runtime::BridgeState::initialize(&old, config).expect("bridge");
+        let keys = crate::chat_runtime::tests::same_thread_reply_requests(&bridge_state, 2);
+        assert_eq!(keys.len(), 2);
+        // Backdate both admissions past every alert bound. Only
+        // that field moves, so the records the production readers
+        // validate stay the ones admission wrote.
+        for key in &keys {
+            let path = old.join("requests").join(format!("{key}.json"));
+            let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(record["phase"], "pending", "{record}");
+            record["admitted_at_millis"] = json!(((NOW - 3600.0) * 1000.0) as u64);
+            fs::write(&path, record.to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let held = bridge_state
+            .hold_stale_replies(
+                crate::chat_runtime::unix_millis() + 3_600_000,
+                Duration::from_secs(60),
+            )
+            .expect("hold replies");
+        assert_eq!(held.len(), 2, "{held:?}");
+        let alarm_path = old.join("owner-alarm.json");
+        fs::write(
+            &alarm_path,
+            json!({
+                "schema": "agentctl-chat-owner-alarm/v1",
+                "episode": {"fingerprint": "x", "held": 2,
+                            "started_at_millis": 1, "posts": 1},
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&alarm_path, fs::Permissions::from_mode(0o600)).unwrap();
+        drop(bridge_state);
+        // Exactly what the replies hold, by name and bytes.
+        let reply_files = |state: &Path| -> BTreeMap<String, Vec<u8>> {
+            fs::read_dir(state.join("replies"))
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        fs::read(entry.path()).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let replies_before = reply_files(&old);
+        assert_eq!(replies_before.len(), 2, "{replies_before:?}");
+        let held_before = fs::read(old.join("held-replies.json")).unwrap();
+        let alarm_before = fs::read(&alarm_path).unwrap();
+
+        let client =
+            crate::client::HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+                .expect("client");
+        let mut managed = ManagedProbe::new(&client, &client, &registry, "coordinator");
+        managed.bridge_roster = vec![live("coordinator")];
+        let settings = managed_settings(&managed);
+        let watch_dir = root.join("watch-state");
+        fs::create_dir_all(&watch_dir).expect("watch state");
+        let mut watch_options = options();
+        watch_options.state_dir = Some(watch_dir.clone());
+        let mut notifier = FakeNotifier::default();
+        let mut state = WatchState::default();
+
+        // The first pass reports the duplicate and saves its
+        // episode, so the silence below is an ending, not a
+        // bridge the watcher never saw.
+        let mut probe = fake_probe(Vec::new());
+        probe.settings = settings.clone();
+        probe.facts = production_facts(&managed, &registry, &settings);
+        let (report, ok) = pass(&mut probe, &mut notifier, &mut state, NOW, &watch_options);
+        assert!(!ok, "{report}");
+        let rows = report["bridges"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{report}");
+        assert_eq!(rows[0]["status"], "down");
+        assert_eq!(rows[0]["kind"], "work_undelivered");
+        assert_eq!(rows[0]["waiting"], 2);
+        assert_eq!(rows[0]["alerting"], 2);
+        assert_eq!(rows[0]["runner"], "stopped");
+        assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+        let saved: Value =
+            serde_json::from_slice(&fs::read(watch_dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["episodes"].as_object().unwrap().len(), 1, "{saved}");
+        assert_eq!(
+            saved["episodes"][rows[0]["bridge_id"].as_str().unwrap()]["kind"],
+            "work_undelivered"
+        );
+
+        let (dry, destination, _done) = archive_main(&registry, true);
+        assert_eq!(dry["requires_write_off"], true, "{dry}");
+        assert_eq!(
+            dry["plan"]["open_work"]["unsent_replies"]["held"], 2,
+            "{dry}"
+        );
+        assert_eq!(
+            dry["plan"]["open_work"]["owner_alarm_episode"]["state"], "present",
+            "{dry}"
+        );
+        assert!(!old.exists());
+        assert_eq!(
+            reply_files(&destination),
+            replies_before,
+            "no owner reply was stored and none was rewritten"
+        );
+        assert_eq!(
+            fs::read(destination.join("held-replies.json")).unwrap(),
+            held_before
+        );
+        assert_eq!(
+            fs::read(destination.join("owner-alarm.json")).unwrap(),
+            alarm_before
+        );
+        let archived = crate::chat_runtime::BridgeState::inspect(&destination).unwrap();
+        assert_eq!(
+            archived.status().unwrap()["deregistration"]["stage"],
+            "complete"
+        );
+
+        // Fresh production facts, the same watch state and state
+        // directory: clean discovery finds nothing claiming the
+        // archive, so the ending sweep ends the episode.
+        probe.facts = production_facts(&managed, &registry, &settings);
+        assert!(
+            probe.facts.bridges.is_empty() && probe.facts.discovery.is_empty(),
+            "{:?}",
+            probe.facts
+        );
+        let (report, ok) = pass(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            NOW + 60.0,
+            &watch_options,
+        );
+        assert!(ok, "{report}");
+        assert_eq!(report["bridges"], json!([]), "{report}");
+        assert_eq!(report["discovery"], json!([]), "{report}");
+        assert_eq!(notifier.sent.len(), 1, "no second notice");
+        assert_eq!(
+            notifier.withdrawn.len(),
+            1,
+            "the unread copy is cancelled exactly once"
+        );
+        assert!(notifier.alarms.is_empty());
+        let saved: Value =
+            serde_json::from_slice(&fs::read(watch_dir.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(saved["episodes"], json!({}), "{saved}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_stale_opt_out_never_greens_an_incomplete_journal() {
+        // The partition in `managed_facts_from` pulls journaled
+        // entries out of the pool before the opt-out ever sees
+        // them, while `opt_out_unknown` is judged over the whole
+        // pool (#3085). A stale word therefore matches something
+        // and still greens nothing, under either matching rule:
+        // the old bridge id and the bridges/ entry name.
+        use std::os::unix::fs::PermissionsExt as _;
+        let (root, registry) = production_registry("opt-out-journal");
+        let mut config = crate::chat_runtime::tests::config();
+        config.agent_name = "target".to_owned();
+        let old = registry.join("bridges/main");
+        crate::chat_runtime::BridgeState::initialize(&old, config).expect("bridge");
+        let (_dry, destination, done) = archive_main(&registry, false);
+        let bridge_id = done["bridge_id"].as_str().unwrap().to_owned();
+
+        // The journal a crash after `planned` leaves, still
+        // claimed for this registry by a link named `old`.
+        let journal_path = destination.join("deregistration.json");
+        let mut journal: Value = serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        journal["stage"] = json!("planned");
+        journal["completed_at_millis"] = Value::Null;
+        fs::write(&journal_path, journal.to_string()).unwrap();
+        fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&destination, registry.join("bridges/old")).unwrap();
+
+        let client =
+            crate::client::HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+                .expect("client");
+        let mut managed = ManagedProbe::new(&client, &client, &registry, "coordinator");
+        managed.bridge_roster = vec![live("coordinator")];
+        for word in [bridge_id.clone(), "old".to_owned()] {
+            // Settings the production way, off disk each time.
+            fs::write(
+                registry.join("settings.json"),
+                json!({"bridge_alerts_opt_out": [word]}).to_string(),
+            )
+            .unwrap();
+            let settings = managed_settings(&managed);
+            assert_eq!(settings.opt_out, std::slice::from_ref(&word));
+            assert!(!settings.config_error);
+            let facts = production_facts(&managed, &registry, &settings);
+            assert_eq!(facts.bridges.len(), 1, "{word}: {facts:?}");
+            assert_eq!(facts.bridges[0].bridge_id, bridge_id);
+            assert_eq!(facts.bridges[0].bridge, "old");
+            assert!(
+                matches!(
+                    &facts.bridges[0].read,
+                    BridgeRead::Deregistration { code, stage, .. }
+                        if code.as_str() == "deregistration_incomplete"
+                            && stage.as_deref() == Some("planned")
+                ),
+                "{word}: {:?}",
+                facts.bridges[0].read
+            );
+            assert!(
+                facts.opt_out_unknown.is_empty(),
+                "{word} matched the pool: {facts:?}"
+            );
+            let mut probe = fake_probe(Vec::new());
+            probe.settings = settings;
+            probe.facts = facts;
+            let mut notifier = FakeNotifier::default();
+            let mut state = WatchState::default();
+            let (report, ok) = pass(&mut probe, &mut notifier, &mut state, NOW, &options());
+            assert!(!ok, "{word}: {report}");
+            assert_eq!(report["bridges"][0]["status"], "down", "{word}: {report}");
+            assert_eq!(
+                report["bridges"][0]["kind"], "deregistration_incomplete",
+                "{word}: {report}"
+            );
+            assert_eq!(report["opt_out_unknown"], json!([]), "{word}: {report}");
+            assert_eq!(notifier.sent.len(), 1, "{word}: {:?}", notifier.sent);
+            assert!(
+                !notifier.sent[0].1.contains("--apply"),
+                "{}",
+                notifier.sent[0].1
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

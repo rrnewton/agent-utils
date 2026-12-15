@@ -34,6 +34,7 @@ from agentctl.chat_input import EventCommandStream
 from agentctl.chat_output import PaneAgentStatus, PaneOutputSnapshot, PaneOutputStream
 from agentctl.errors import HerdrUnavailable
 from agentctl.jsonx import as_mapping, as_sequence, get_str
+from agentctl.subagents import _mutation_gate
 
 
 _MAX_RECONCILE_PAGES = 64
@@ -1368,5 +1369,10 @@ def run_streaming(bridge: Bridge, *, reconcile_interval: float = 300,
                   prog: str = "agentctl chat", stop: threading.Event | None = None,
                   observer_write_interval: float = _DEFAULT_OBSERVER_WRITE_INTERVAL) -> None:
     """Consume push events while ACK, prompt, and reply operations run independently."""
-    _Runtime(bridge, reconcile_interval, prog, stop or threading.Event(),
-             observer_write_interval).run()
+    # Construction included (#3085): the deferred directory, the wake
+    # socket's unlink and bind, worker threads, queue drain, and
+    # deferred unlinks all stay under the shared gate, which the
+    # gate's process-wide reentrancy extends to those threads.
+    with _mutation_gate(bridge.state):
+        _Runtime(bridge, reconcile_interval, prog, stop or threading.Event(),
+                 observer_write_interval).run()

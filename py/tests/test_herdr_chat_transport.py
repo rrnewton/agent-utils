@@ -1623,8 +1623,9 @@ def test_run_loop_retries_malformed_transport_output(
     now = 0.0
 
     class RetryBridge(Bridge):
-        def __init__(self, state: Path) -> None:
+        def __init__(self, state: Path, *, read_only: bool = False) -> None:
             self.state = state
+            self._read_only = read_only
             self.config = Config(_SPACE, ("users/owner",), Target(), "test-agent", reply_mode="file")
 
         def tick(self) -> dict[str, object]:
@@ -1675,8 +1676,9 @@ def test_run_loop_backs_off_failures_and_recovers_configured_interval(
     tick_times: list[float] = []
 
     class RecoveringBridge(Bridge):
-        def __init__(self, state: Path) -> None:
+        def __init__(self, state: Path, *, read_only: bool = False) -> None:
             self.state = state
+            self._read_only = read_only
             self.config = Config(_SPACE, ("users/owner",), Target(), "test-agent", reply_mode="file")
 
         def tick(self) -> dict[str, object]:
@@ -1731,8 +1733,9 @@ def test_run_loop_long_interval_failures_back_off_toward_one_day(
     tick_times: list[float] = []
 
     class RecoveringBridge(Bridge):
-        def __init__(self, state: Path) -> None:
+        def __init__(self, state: Path, *, read_only: bool = False) -> None:
             self.state = state
+            self._read_only = read_only
             self.config = Config(_SPACE, ("users/owner",), Target(), "test-agent", reply_mode="file")
 
         def tick(self) -> dict[str, object]:
@@ -1779,7 +1782,7 @@ def test_run_accepts_one_day_poll_interval_and_rejects_larger(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     intervals: list[float] = []
-    monkeypatch.setattr(chat_module, "Bridge", lambda state: object())
+    monkeypatch.setattr(chat_module, "Bridge", lambda state, *, read_only=False: object())
     monkeypatch.setattr(chat_module, "_run_bridge",
                         lambda bridge, interval, prog, **kwargs: intervals.append(interval))
 
@@ -1796,7 +1799,7 @@ def test_run_accepts_one_day_poll_interval_and_rejects_larger(
 def test_run_cli_reports_sigterm_as_clean_service_shutdown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(chat_module, "Bridge", lambda state: object())
+    monkeypatch.setattr(chat_module, "Bridge", lambda state, *, read_only=False: object())
 
     def terminated(*args: object, **kwargs: object) -> None:
         raise chat_module._ServiceTerminated
@@ -1809,7 +1812,7 @@ def test_run_validates_observer_write_interval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     intervals: list[float] = []
-    monkeypatch.setattr(chat_module, "Bridge", lambda state: object())
+    monkeypatch.setattr(chat_module, "Bridge", lambda state, *, read_only=False: object())
     monkeypatch.setattr(chat_module, "_run_bridge",
         lambda bridge, interval, prog, **kwargs: intervals.append(
             float(kwargs["observer_write_interval"])))

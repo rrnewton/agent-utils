@@ -60,6 +60,7 @@ mod reply_reminders;
 pub(crate) mod reply_windows;
 pub(crate) mod who;
 pub use reply_windows::{ReplyWindowSettings, RequestCapacityHold};
+pub(crate) mod deregister;
 mod rebind;
 mod repoint;
 mod retire;
@@ -7614,6 +7615,9 @@ pub struct BridgeState {
     /// exactly once, only for retained open unanswered requests, and counted).
     /// Process-local, like the other reply-capture marks.
     began_at_millis: u64,
+    /// The shared mutation gate of #3085, once a mutation takes it;
+    /// clones of one operation share the cell.
+    mutation_guard: Arc<std::sync::Mutex<Option<Arc<deregister::MutationGuard>>>>,
     #[cfg(test)]
     admission_fault_after: Arc<std::sync::Mutex<Option<usize>>>,
     #[cfg(test)]
@@ -7715,6 +7719,7 @@ impl BridgeState {
                 )));
             }
         }
+        deregister::check_deregistration_fence(root)?;
         let existed = fs::symlink_metadata(root).is_ok();
         agent::create_private_directory(root, "chat state directory", true, true)?;
         if existed && fs::read_dir(root)?.next().is_some() {
@@ -7747,6 +7752,7 @@ impl BridgeState {
         let state_lock = agent::open_private_lock(&root.join(".state.lock"), "chat state lock")?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        let _gate = agent::open_private_lock(&root.join(".mutation.lock"), "chat mutation lock")?;
         let envelope = ConfigurationEnvelope {
             version: STATE_VERSION,
             config: config.clone(),
@@ -7761,6 +7767,7 @@ impl BridgeState {
         Ok(Self {
             root: root.to_path_buf(),
             config,
+            mutation_guard: Arc::default(),
             ignored_text_prefixes: Arc::from([]),
             offer_reply_command: command_only_forced.is_some(),
             prompt_commands: PromptCommands::default(),
@@ -7803,7 +7810,8 @@ impl BridgeState {
 
     /// Open and recover one existing private bridge state directory.
     pub fn open(root: &Path) -> Result<Self> {
-        agent::validate_private_directory(root, "chat state directory", false)?;
+        let state = Self::inspect(root)?;
+        let gate = state.begin_mutation()?;
         let mut created_upgrade_directory = false;
         for (directory, label) in [
             (
@@ -7829,7 +7837,6 @@ impl BridgeState {
         if created_upgrade_directory {
             agent::sync_directory(root)?;
         }
-        let state = Self::inspect(root)?;
         state.recover_admission()?;
         state.complete_retirements()?;
         state.recover_population()?;
@@ -7837,6 +7844,10 @@ impl BridgeState {
         // assignment and its rewrite leaves it behind; the first prompt or
         // pass of this process rebuilds it (#2098).
         state.note_short_refs_changed();
+        // Recovery alone held the gate. A caller that needs the
+        // runner lease takes it first, then begins its mutation.
+        drop(gate);
+        state.release_mutation_gate();
         Ok(state)
     }
 
@@ -7888,6 +7899,7 @@ impl BridgeState {
         Ok(Self {
             root: root.to_path_buf(),
             config: envelope.config,
+            mutation_guard: Arc::default(),
             ignored_text_prefixes: Arc::from([]),
             offer_reply_command: command_only_forced.is_some(),
             prompt_commands: PromptCommands::default(),
@@ -8054,6 +8066,7 @@ impl BridgeState {
     ///
     /// The export cannot be written.
     pub(crate) fn latency_upkeep(&self) -> std::result::Result<Option<PathBuf>, String> {
+        let _gate = self.begin_mutation().map_err(|error| error.to_string())?;
         crate::chat_latency::maintain(&self.root, unix_millis())
     }
 
@@ -8768,8 +8781,7 @@ impl BridgeState {
     }
 
     fn recover_admission(&self) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         for directory in [
@@ -9128,7 +9140,7 @@ impl BridgeState {
             ))
         })?;
         let _runner = RunnerLease { file: runner };
-        let state_lock = open_existing_private_state_lock(&self.root.join(".state.lock"))?;
+        let state_lock = self.standing_state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let checkpoint_bytes = read_artifact_bytes(&self.root.join("checkpoint.json"), 1 << 20)?;
@@ -9552,7 +9564,7 @@ impl BridgeState {
                 .send(_runner.file.try_clone().expect("duplicate approval runner"))
                 .expect("retain approval runner duplicate");
         }
-        let state_lock = open_existing_private_state_lock(&self.root.join(".state.lock"))?;
+        let state_lock = self.standing_state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let gap_bytes = read_artifact_bytes(&self.root.join("gap.json"), MAX_GAP_DIAGNOSTIC_BYTES)?;
@@ -10172,8 +10184,7 @@ impl BridgeState {
             }
             _ => None,
         };
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let sender_grants = self.read_grants_locked()?;
@@ -11575,8 +11586,7 @@ impl BridgeState {
     }
 
     pub(crate) fn confirm_batch_commit(&self, admission: &BatchAdmission) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut checkpoint = self.read_checkpoint()?;
@@ -11950,6 +11960,7 @@ impl BridgeState {
         });
         // Requests reminded and still unanswered (#2331 chat-headless-reply-reminders).
         status["reply_reminders"] = self.reminder_status(records.iter().map(|(record, _)| record));
+        status["deregistration"] = deregister::deregistration_status(&self.root);
         Ok(status).map(|mut status| {
             if let Some(object) = status.as_object_mut() {
                 object.insert("slack_format".to_owned(), Value::from(slack_format));
@@ -12000,6 +12011,7 @@ impl BridgeState {
         credential_problems: &[crate::credentials::CredentialProblem],
         allowed_sender_refusals: Option<&Value>,
     ) -> Result<()> {
+        let _gate = self.begin_mutation()?;
         write_document(
             &self.root.join(DELIVERY_ALARM_FILE),
             &DeliveryAlarmDocument {
@@ -12030,6 +12042,7 @@ impl BridgeState {
 
     /// Replace `delivery-alarm-sources.json` with `sources`.
     pub(crate) fn write_alarm_sources(&self, sources: &AlarmSources) -> Result<()> {
+        let _gate = self.begin_mutation()?;
         write_document(&self.root.join(ALARM_SOURCES_FILE), sources)
     }
 
@@ -12068,8 +12081,7 @@ impl BridgeState {
 
     /// Apply `change` to the provider health record and save it if it changed.
     fn update_provider_health(&self, change: impl FnOnce(&mut ProviderHealthRecord)) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         self.update_provider_health_locked(change)
@@ -12183,6 +12195,7 @@ impl BridgeState {
         files: &[crate::credentials::CredentialFile],
         now_millis: u64,
     ) -> Result<()> {
+        let _gate = self.begin_mutation()?;
         write_document(
             &self.root.join(CREDENTIAL_RECORD_FILE),
             &CredentialRecord {
@@ -12280,8 +12293,7 @@ impl BridgeState {
     /// Apply `change` to the service health record under the state lock and save it if it
     /// changed. A record that cannot be read is replaced, as `chat run` owns it alone.
     fn update_service_health(&self, change: impl FnOnce(&mut ServiceHealthRecord)) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let (mut record, readable) = match self.read_service_health() {
@@ -12381,8 +12393,7 @@ impl BridgeState {
     /// lock.
     fn note_send_outcome(&self, outcome: std::result::Result<(), &OutboundFailure>) -> Result<()> {
         let explanation = self.send_failure_explanation(outcome);
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         self.note_send_outcome_locked(outcome, explanation)
@@ -12454,8 +12465,7 @@ impl BridgeState {
         if keys.is_empty() {
             return Ok(ReceiptSaves::default());
         }
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let directory = self.root.join(RECEIPT_REACTION_DIRECTORY);
@@ -12819,8 +12829,7 @@ impl BridgeState {
             .join(RECEIPT_REACTION_DIRECTORY)
             .join(format!("{key}.json"));
         let snapshot = {
-            let state_lock =
-                agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+            let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
             self.finish_receipt_reaction_refusal_locked()?;
@@ -12874,8 +12883,7 @@ impl BridgeState {
         let receipt = match outcome {
             Ok(receipt) => receipt,
             Err(detail) => {
-                let state_lock =
-                    agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+                let state_lock = self.state_lock_for_mutation()?;
                 state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
                 let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
                 if let Some(mut record) = self.read_receipt_reaction(key)? {
@@ -12917,8 +12925,7 @@ impl BridgeState {
                 )));
             }
         };
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         if self
@@ -13133,7 +13140,7 @@ impl BridgeState {
                     ))
                 })?
         };
-        let state_lock = open_existing_private_state_lock(&self.root.join(".state.lock"))?;
+        let state_lock = self.standing_state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut request = self.read_request(&key)?;
@@ -13456,6 +13463,9 @@ and running this, once per reply: {command}{sent}"
     /// Save the reply path of the prompt being composed as `reply-path.json`, for `chat status`.
     /// Best-effort: a failed write changes nothing about the prompt.
     pub(crate) fn record_reply_path(&self, command_only: bool, reason: &str) {
+        if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
+            return;
+        }
         let document = serde_json::json!({
             "schema": REPLY_PATH_SCHEMA,
             "agent_name": self.config.agent_name,
@@ -14201,7 +14211,7 @@ and the replies captured for them. The provider's own thread is the complete rec
     }
 
     pub(crate) fn fold_latency_summaries(&self) -> Result<usize> {
-        let lock = open_existing_private_state_lock(&self.root.join(".state.lock"))?;
+        let lock = self.standing_state_lock_for_mutation()?;
         fs2::FileExt::lock_exclusive(&lock).map_err(ChatRuntimeError::Io)?;
         let _lock = agent_queue::fsio::HeldLock::new(lock);
         let keys: Vec<String> = self
@@ -14334,8 +14344,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         // The transcript is read before the state lock is taken, so its reads never hold it.
         let transcript = self.transcript_blocks();
         let following = self.transcript_following();
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         // As in `reply_route_entries`: a retirement left partway can have replaced a slot of the
@@ -14739,8 +14748,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         rendered: &str,
         unprompted: &BTreeSet<String>,
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let Ok(mut record) = self.read_reply_aliases() else {
@@ -14873,8 +14881,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         queued: bool,
         covered: &[(String, String)],
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut record = self.read_fence_feedback()?;
@@ -14907,8 +14914,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         if covered.is_empty() {
             return Ok(());
         }
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut record = self.read_fence_feedback()?;
@@ -15184,6 +15190,12 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
     /// Best-effort beside admission and alias assignment: a failed write
     /// leaves the previous file, never blocks a delivery.
     pub(crate) fn write_short_refs(&self) {
+        if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
+            // Still owed: a later pass retries, as a failed write's
+            // next admission would mark it again.
+            self.short_refs_pending.store(true, Ordering::SeqCst);
+            return;
+        }
         self.short_refs_pending.store(false, Ordering::SeqCst);
         let document = self.short_refs_document();
         if let Err(error) = write_document(&self.root.join(SHORT_REFS_FILE), &document) {
@@ -15299,9 +15311,7 @@ stay held until an operator repairs or deletes it, and deleting it forgets which
         if notices.is_empty() {
             return;
         }
-        let Ok(state_lock) =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")
-        else {
+        let Ok(state_lock) = self.state_lock_for_mutation() else {
             return;
         };
         if state_lock.lock_exclusive().is_err() {
@@ -15542,8 +15552,7 @@ still skipped, but a block under an old number that is out of view then could re
     /// record is durable before the prompt exists, so the screen never shows an alias the bridge
     /// cannot route.
     fn reveal_reply_alias(&self, key: &str, screen: &str) -> Result<u64> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut record = self.read_reply_aliases()?;
@@ -16049,8 +16058,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         if !self.config.outbound_enabled {
             return Ok(Vec::new());
         }
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut checkpoint = self.read_checkpoint()?;
@@ -16142,8 +16150,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
 
     /// Stop capture and retire the request once every durable terminal condition is satisfied.
     pub fn close_replies(&self, key: &str) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut checkpoint = self.read_checkpoint()?;
@@ -16228,8 +16235,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             ));
         }
         let body = check_submitted_reply_text(body)?;
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let request = match self.read_request(key) {
@@ -16376,8 +16382,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// Record one accepted publish (#1239), keeping only the duplicate window and the newest
     /// [`MAX_PUBLISH_LEDGER_POSTS`]. Runs under the state lock, like a reply store.
     pub(crate) fn record_publish(&self, post: PublishLedgerPost) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut ledger = self.read_publish_ledger()?;
@@ -16413,8 +16418,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// the rest (the restart test exercises it directly).
     #[allow(dead_code)]
     pub(crate) fn record_pending_sent(&self, sent: crate::chat_trace::SentRef) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         self.record_pending_sent_locked(sent)
@@ -16439,8 +16443,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// (#1907): the trace driver claims them for its next entry, and a
     /// ref it then drops for the budget simply never interleaves.
     pub(crate) fn take_pending_sent_refs(&self) -> Result<Vec<crate::chat_trace::SentRef>> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let pending = self.read_pending_sent()?;
@@ -17005,8 +17008,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         transport: &mut dyn ReactionTransport,
     ) -> Result<AckResult> {
         let request_snapshot = {
-            let state_lock =
-                agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+            let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
             let mut checkpoint = self.read_checkpoint()?;
@@ -17068,8 +17070,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             Ok(receipt) => receipt,
             Err(error) => {
                 let explanation = self.send_failure_explanation(Err(&error));
-                let state_lock =
-                    agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+                let state_lock = self.state_lock_for_mutation()?;
                 state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
                 let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
                 // Bookkeeping only, as in `publish_one`.
@@ -17097,8 +17098,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             return Err(error);
         }
 
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let _ = self.note_send_outcome_locked(Ok(()), None);
@@ -17151,8 +17151,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // The transcript is read before the state lock is taken, so its reads never hold it.
         let transcript = self.transcript_blocks();
         let following = self.transcript_following();
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let request = self.read_request(key)?;
@@ -17887,8 +17886,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         transport: &mut dyn ReplyTransport,
     ) -> Result<Option<String>> {
         let (request_snapshot, mut reply, post_context) = {
-            let state_lock =
-                agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+            let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let state_lock = agent_queue::fsio::HeldLock::new(state_lock);
             let mut checkpoint = self.read_checkpoint()?;
@@ -18196,8 +18194,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             return Err(error);
         }
 
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let _ = self.note_send_outcome_locked(Ok(()), None);
@@ -18271,8 +18268,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         in_fallback: bool,
         backfill_origin: Option<ReplyOrigin>,
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut reply = self.read_reply(key, ordinal)?;
@@ -18305,8 +18301,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         fallback_request_id: Option<&str>,
         backfill_origin: Option<ReplyOrigin>,
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut reply = self.read_reply(key, ordinal)?;
@@ -18337,8 +18332,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         failure: &OutboundFailure,
         reason: &str,
     ) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut reply = self.read_reply(key, ordinal)?;
@@ -18465,8 +18459,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         phase: RequestPhase,
         detail: Option<&str>,
     ) -> Result<RequestRecord> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let record = self.read_request(key)?;
@@ -18567,8 +18560,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         phase: RequestPhase,
         delivery_error: Option<&str>,
     ) -> Result<RequestRecord> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut record = self.read_request(key)?;
@@ -18584,8 +18576,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// its delivery error, so [`resolve_uncertain_delivery`] reports it once. The phase stays
     /// `delivery_uncertain`: the prompt was not proven typed.
     fn note_uncertain_reported(&self, key: &str, detail: &str) -> Result<RequestRecord> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut record = self.read_request(key)?;
@@ -18601,8 +18592,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// or `submitting`. Gives whether it recorded it. A request whose delivery is uncertain, or
     /// whose prompt is already recorded as typed, is left as it is.
     fn record_typed_if_waiting(&self, key: &str) -> Result<bool> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let record = self.read_request(key)?;
@@ -18698,8 +18688,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     fn retry_eligible_retirement(&self, key: &str) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut checkpoint = self.read_checkpoint()?;
@@ -18815,6 +18804,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         &self,
         transport: &mut dyn ReplyTransport,
     ) -> std::result::Result<usize, String> {
+        let _gate = self.begin_mutation().map_err(|error| error.to_string())?;
         // #2713 M1: regenerate any replaced notice lost between the binding
         // save and its queueing (the durable `replaced_by` plus the stored
         // body reproduce it byte-for-byte, so this queues it exactly once),
@@ -19070,9 +19060,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// its binding save names no saved binding, is dropped the same
     /// way, and its admission's exact replay re-queues it.
     fn revalidate_replaced_post(&self, post: &BangPost, path: &Path) -> ReplacedPostDecision {
-        let Ok(state_lock) =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")
-        else {
+        let Ok(state_lock) = self.state_lock_for_mutation() else {
             return ReplacedPostDecision::Hold;
         };
         if state_lock.lock_exclusive().is_err() {
@@ -19133,9 +19121,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// thread-wide form: it would clear a newer binding's source with
     /// the sent notice's.
     fn clear_replaced_source(&self, channel_id: &str, thread_id: &str, root_id: &str) {
-        let Ok(state_lock) =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")
-        else {
+        let Ok(state_lock) = self.state_lock_for_mutation() else {
             return;
         };
         if state_lock.lock_exclusive().is_err() {
@@ -19194,6 +19180,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// need the registry's chat-binding lock take that first, and no
     /// caller holds two bridge state locks.
     pub(crate) fn lock_state(&self) -> Result<agent_queue::fsio::HeldLock> {
+        let _gate = self.begin_mutation()?;
         let path = self.root.join(".state.lock");
         let file = agent::open_private_lock(&path, "chat state lock")?;
         Ok(
@@ -19203,10 +19190,14 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     /// [`Self::lock_state`] only when it is free now; `None` when an
-    /// admission or a bind holds it. The dead-binding sweep's form,
+    /// admission or a bind holds it, or a deregistration holds the
+    /// mutation gate exclusively. The dead-binding sweep's form,
     /// so a sweep that took the registry lock never then waits on
     /// this bridge's batch while every other bridge waits on it.
     fn try_lock_state(&self) -> Result<Option<agent_queue::fsio::HeldLock>> {
+        let Some(_gate) = self.try_begin_mutation()? else {
+            return Ok(None);
+        };
         let path = self.root.join(".state.lock");
         let file = agent::open_private_lock(&path, "chat state lock")?;
         Ok(
@@ -19244,6 +19235,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
 
     /// Replace the thread bindings durably. Callers hold the state lock.
     pub fn save_thread_bindings(&self, bindings: &[bang::ThreadBinding]) -> Result<()> {
+        let _gate = self.begin_mutation()?;
         write_document(
             &self.root.join("thread-bindings.json"),
             &json!({"schema": "agentctl-chat-bindings/v1", "bindings": bindings}),
@@ -19265,8 +19257,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
 
     /// Record that `binding`'s parent notice has been queued, exactly once.
     pub fn mark_parent_notified(&self, thread_id: &str) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut bindings = self.thread_bindings()?;
@@ -19296,6 +19287,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
 
     /// Queue one deterministic `!` answer for posting, if not already queued.
     pub fn queue_bang_post(&self, post: &BangPost) -> Result<()> {
+        let _gate = self.begin_mutation()?;
         let path = self.bang_post_path(&post.operation_id);
         if fs::symlink_metadata(&path).is_err() {
             if let Some(parent) = path.parent() {
@@ -19677,8 +19669,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         policy: &OpenBindPolicy,
         transport: &mut dyn RootMessageTransport,
     ) -> Result<OpenedBoundThread> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut bindings = self.thread_bindings()?;
@@ -20596,8 +20587,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     }
 
     fn complete_retirements(&self) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         agent::cleanup_atomic_json_temporaries(&self.root.join("retirements"))?;
@@ -20640,8 +20630,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// One explicit startup pass repairs counters after a crash between request creation and the
     /// cursor write. The provider hot loop thereafter uses the checkpoint and direct key lookups.
     fn recover_population(&self) -> Result<()> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         agent::cleanup_atomic_json_temporaries(&self.root.join("requests"))?;
@@ -20999,6 +20988,7 @@ pub(crate) fn withdraw_answered_feedback(
     state: &BridgeState,
     delivery: &dyn CoordinatorDelivery,
 ) -> Result<bool> {
+    let _gate = state.begin_mutation()?;
     let Some(pending) = state.read_fence_feedback()?.pending else {
         return Ok(false);
     };
@@ -59894,6 +59884,8 @@ them.\n❯\u{a0}\n"
 
     mod authorship_tests;
     mod bridge_tag_replay_tests;
+    mod deregister_matrix_tests;
+    mod deregister_tests;
     mod gap_reconcile_tests;
     mod reply_window_tests;
     mod retire_tests;

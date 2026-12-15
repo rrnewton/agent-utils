@@ -12331,6 +12331,36 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             })?;
             push_bridge(canonical, &mut bridges);
         }
+        // A journal is unchecked, and unchecked here refuses: a
+        // rename must not proceed past bindings it cannot judge, a
+        // complete archive a claim still names included (#3085).
+        // Only complete and unclaimed is absent from discovery.
+        let journaled: Vec<String> = discovery
+            .evidence
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.code,
+                    "deregistered" | "deregistration_incomplete" | "deregistration_unreadable"
+                )
+            })
+            .map(|item| {
+                format!(
+                    "{} ({} stage {})",
+                    item.path.display(),
+                    item.code,
+                    item.deregistration_stage.as_deref().unwrap_or("unreadable")
+                )
+            })
+            .collect();
+        if !journaled.is_empty() {
+            return Err(refused(format!(
+                "rename refused: unchecked chat bridges hold a deregistration journal, so \
+                 their bindings cannot be judged or written: {}; finish or repair the \
+                 deregistration, or remove the claim naming a complete archive, then rename",
+                journaled.join(", ")
+            )));
+        }
         let unchecked = discovery
             .unchecked
             .into_iter()
@@ -12346,9 +12376,77 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         })
     }
 
-    /// The active rename-owned bindings in exactly `bridges`, each
-    /// read under that bridge's state lock alone. A bridge that cannot
-    /// be inspected or read refuses, naming it.
+    /// A shared snapshot lock on a bridge's standing `.state.lock`,
+    /// for the read-only rename scan (#3085). No lock file is made,
+    /// no mutation gate is taken, and contention never waits through
+    /// a deregistration: a lock a writer holds past a short retry is
+    /// an unchecked refusal. An absent lock reads unlocked, because
+    /// the registry chat-binding lock already stands and the
+    /// bindings file itself is replaced atomically.
+    fn rename_read_lock(bridge: &Path) -> Result<Option<agent_queue::fsio::HeldLock>> {
+        let path = bridge.join(".state.lock");
+        // O_NONBLOCK, as the Python edition has it: a pipe planted
+        // at the lock path must refuse as damaged below, never hang
+        // the rename scan forever (#3085).
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(refused(format!(
+                    "rename refused: unchecked chat bridge {}: its state lock cannot be \
+                     opened: {error}",
+                    bridge.display()
+                )))
+            }
+        };
+        let metadata = file.metadata().map_err(|error| {
+            refused(format!(
+                "rename refused: unchecked chat bridge {}: {error}",
+                bridge.display()
+            ))
+        })?;
+        // SAFETY: geteuid has no preconditions.
+        if !metadata.is_file()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.nlink() != 1
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err(refused(format!(
+                "rename refused: unchecked chat bridge {}: its state lock is not a private \
+                 owner-only regular file",
+                bridge.display()
+            )));
+        }
+        for _ in 0..25 {
+            match FileExt::try_lock_shared(&file) {
+                Ok(()) => return Ok(Some(agent_queue::fsio::HeldLock::new(file))),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(error) => {
+                    return Err(refused(format!(
+                        "rename refused: unchecked chat bridge {}: {error}",
+                        bridge.display()
+                    )))
+                }
+            }
+        }
+        Err(refused(format!(
+            "rename refused: unchecked chat bridge {}: a writer holds its state lock, so \
+             its bindings were not judged; try the rename again",
+            bridge.display()
+        )))
+    }
+
+    /// The active rename-owned bindings in exactly `bridges`. This is
+    /// a read, so it creates no lock file and takes no mutation
+    /// gate; a journal or a contended state lock is unchecked and
+    /// refuses. A bridge that cannot be inspected or read refuses,
+    /// naming it.
     fn read_rename_bindings(
         bridges: &[PathBuf],
         names: &[&str],
@@ -12356,22 +12454,37 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ) -> Result<Vec<(PathBuf, crate::chat_runtime::bang::ThreadBinding)>> {
         let mut matched = Vec::new();
         for bridge in bridges {
+            let journaled = |bridge: &Path| {
+                let journal = crate::chat_runtime::deregister::deregistration(bridge);
+                journal.code().map(|code| {
+                    refused(format!(
+                        "rename refused: unchecked chat bridge {} holds a deregistration \
+                         journal ({code} stage {}), so its bindings cannot be judged or \
+                         written",
+                        bridge.display(),
+                        journal.stage().as_deref().unwrap_or("unreadable")
+                    ))
+                })
+            };
+            if let Some(error) = journaled(bridge) {
+                return Err(error);
+            }
             let state = crate::chat_runtime::BridgeState::inspect(bridge).map_err(|error| {
                 refused(format!(
                     "rename refused: cannot read chat bindings in {}: {error}",
                     bridge.display()
                 ))
             })?;
-            let bindings = (|| {
-                let _state_lock = state.lock_state()?;
-                state.thread_bindings()
-            })()
-            .map_err(|error| {
+            let _state_lock = Self::rename_read_lock(bridge)?;
+            let bindings = state.thread_bindings().map_err(|error| {
                 refused(format!(
                     "rename refused: cannot read chat bindings in {}: {error}",
                     bridge.join("thread-bindings.json").display()
                 ))
             })?;
+            if let Some(error) = journaled(bridge) {
+                return Err(error);
+            }
             for binding in bindings.into_iter().filter(|binding| {
                 binding.is_active()
                     && names.iter().any(|name| {
@@ -17787,29 +17900,51 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // agentctl-tab-ordering-policy), the same key tab sync uses:
         // lead, coordinators by transitive report count, thread-pinned
         // workers, then workers by name.
-        let names = self.ordering_facts().sort_names(&self.listed_names()?);
+        let facts = self.ordering_facts();
+        let names = facts.sort_names(&self.listed_names()?);
         let counts = self.children_counts();
-        if no_probe {
-            return Ok(names
-                .iter()
-                .map(|name| {
-                    let mut row = self
-                        .load(name)
-                        .and_then(|record| {
-                            let mut row = self.record_row_showing(&record, show_argv)?;
-                            row["launch_env_keys"] = json!(self.launch_env_keys(&record));
-                            row["queued_archived_undelivered"] =
-                                json!(self.queued_archived_undelivered(&record));
-                            Ok(row)
-                        })
-                        .unwrap_or_else(|error| Self::record_error_row(name, &error));
-                    row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
-                    row["probe"] = json!("skipped");
+        // Journal-bearing bridges ranked nobody, so the listing
+        // names them on every row rather than skipping them in
+        // silence (#3085), as it carries tab hygiene. The command
+        // warns on stderr where no row stands to carry them.
+        let stamp = |rows: Vec<Value>| -> Vec<Value> {
+            rows.into_iter()
+                .map(|mut row| {
+                    row["unchecked_bridges"] = json!(facts.unchecked_bridges);
                     row
                 })
-                .collect());
+                .collect()
+        };
+        if no_probe {
+            return Ok(stamp(
+                names
+                    .iter()
+                    .map(|name| {
+                        let mut row = self
+                            .load(name)
+                            .and_then(|record| {
+                                let mut row = self.record_row_showing(&record, show_argv)?;
+                                row["launch_env_keys"] = json!(self.launch_env_keys(&record));
+                                row["queued_archived_undelivered"] =
+                                    json!(self.queued_archived_undelivered(&record));
+                                Ok(row)
+                            })
+                            .unwrap_or_else(|error| Self::record_error_row(name, &error));
+                        row["children_count"] = json!(counts.get(name).copied().unwrap_or(0));
+                        row["probe"] = json!("skipped");
+                        row
+                    })
+                    .collect(),
+            ));
         }
-        Ok(self.probe_names_bounded(&names, Some(&counts), show_argv, true, workers, timeout))
+        Ok(stamp(self.probe_names_bounded(
+            &names,
+            Some(&counts),
+            show_argv,
+            true,
+            workers,
+            timeout,
+        )))
     }
 
     /// Probe exactly `names` with the fleet listing's worker and

@@ -310,6 +310,41 @@ pub struct OrderFacts {
     /// Workers with a live chat thread binding (see
     /// [`thread_pinned_agents`]).
     pub thread_pinned: BTreeSet<String>,
+    /// Journal-bearing bridges discovery could not judge (#3085), a
+    /// complete archive a claim still names included. Their targets
+    /// and bindings rank nobody, and a surface that reports order
+    /// names them unchecked rather than skipping them in silence.
+    pub unchecked_bridges: Vec<String>,
+}
+
+/// The journal evidence in `evidence`, as unchecked bridge rows.
+#[must_use]
+pub fn unchecked_journal_bridges(
+    evidence: &[crate::chat_lookup::DiscoveryEvidence],
+) -> Vec<String> {
+    evidence
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.code,
+                "deregistered" | "deregistration_incomplete" | "deregistration_unreadable"
+            )
+        })
+        .map(|item| {
+            format!(
+                "{:?} ({} stage {})",
+                item.path,
+                item.code,
+                item.deregistration_stage.as_deref().unwrap_or("unreadable")
+            )
+        })
+        .collect()
+}
+
+/// [`unchecked_journal_bridges`] for one registry's discovery.
+#[must_use]
+pub(crate) fn journal_unchecked_for_registry(registry: &Path) -> Vec<String> {
+    unchecked_journal_bridges(&crate::chat_lookup::discovery_for_registry(registry).evidence)
 }
 
 impl OrderFacts {
@@ -448,6 +483,9 @@ pub fn thread_pinned_agents(
 ) -> BTreeSet<String> {
     let mut pinned = BTreeSet::new();
     for state in states {
+        if crate::chat_runtime::deregister::journal_present(state) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(state.join("thread-bindings.json")) else {
             continue;
         };
@@ -633,6 +671,7 @@ mod tests {
                 .map(|(child, parent)| ((*child).to_owned(), (*parent).to_owned()))
                 .collect(),
             thread_pinned: pinned.iter().map(|name| (*name).to_owned()).collect(),
+            unchecked_bridges: Vec::new(),
         }
     }
 

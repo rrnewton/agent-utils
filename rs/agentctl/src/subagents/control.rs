@@ -3102,7 +3102,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// agent ranks as a worker by name) rather than failing a listing.
     pub(crate) fn ordering_facts(&self) -> crate::tab_order::OrderFacts {
         let Ok(records) = self.readable_records() else {
-            return crate::tab_order::OrderFacts::default();
+            return crate::tab_order::OrderFacts {
+                unchecked_bridges: crate::tab_order::journal_unchecked_for_registry(&self.registry),
+                ..Default::default()
+            };
         };
         let designated = self
             .designated_record(&records)
@@ -3121,6 +3124,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let Ok(records) = self.readable_records() else {
             return crate::tab_order::OrderFacts {
                 designated: designated.map(str::to_owned),
+                unchecked_bridges: crate::tab_order::journal_unchecked_for_registry(&self.registry),
                 ..Default::default()
             };
         };
@@ -3158,7 +3162,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             })
             .map(|record| record.name.clone())
             .collect();
-        let candidates = crate::chat_lookup::candidates_for_registry(&self.registry);
+        // Discovery whole, not candidates alone: a journal ranks
+        // nobody and still stands unchecked in the facts (#3085).
+        let discovery = crate::chat_lookup::discovery_for_registry(&self.registry);
+        let unchecked_bridges = crate::tab_order::unchecked_journal_bridges(&discovery.evidence);
+        let candidates = discovery.candidates;
         let bridge_targets = candidates
             .iter()
             .map(|candidate| candidate.agent.clone())
@@ -3183,6 +3191,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             liaison_marked,
             parents,
             thread_pinned: crate::tab_order::thread_pinned_agents(&states, &agents),
+            unchecked_bridges,
         }
     }
 
@@ -5526,6 +5535,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "resolved": current.is_some(),
             })),
             "agents": records.len(),
+            "unchecked_bridges": facts.unchecked_bridges,
             "roots": roots,
         }))
     }
@@ -5590,6 +5600,11 @@ pub fn render_tree(tree: &Value) -> String {
     }
     if tree["roots"].as_array().is_none_or(Vec::is_empty) {
         out.push_str("(no agents registered)\n");
+    }
+    for bridge in tree["unchecked_bridges"].as_array().into_iter().flatten() {
+        if let Some(bridge) = bridge.as_str() {
+            out.push_str(&format!("unchecked bridge: {bridge}\n"));
+        }
     }
     out
 }

@@ -584,6 +584,11 @@ impl Registry {
         match entry_names(&archive) {
             Ok(entries) => {
                 for entry in entries {
+                    if entry == "bridges" {
+                        // Deregistered chat bridges (#3085), not an
+                        // agent archive entry.
+                        continue;
+                    }
                     let path = archive.join(&entry);
                     // An entry is a directory holding the record and the queue; a few older
                     // entries are the record itself, with no queue.
@@ -592,13 +597,23 @@ impl Registry {
                     } else {
                         (path.clone(), None)
                     };
-                    if let Ok(value) = read_document(&record) {
-                        registry.loose_tokens.extend(document_tokens(&value));
-                        if let Some(generation) =
-                            Generation::from_document(&value, queue, Some(entry.clone()))
-                        {
-                            registry.archived.push(generation);
+                    // An unreadable archived record could hold the
+                    // generation a queue judgment needs, so it is a
+                    // problem, never a silent absence. The entry
+                    // name carries a token and stays out of the text.
+                    match read_document(&record) {
+                        Ok(value) => {
+                            registry.loose_tokens.extend(document_tokens(&value));
+                            match Generation::from_document(&value, queue, Some(entry.clone())) {
+                                Some(generation) => registry.archived.push(generation),
+                                None => registry.problems.push(
+                                    "an archived agent record has no name or token".to_owned(),
+                                ),
+                            }
                         }
+                        Err(_) => registry
+                            .problems
+                            .push("an archived agent record cannot be read".to_owned()),
                     }
                 }
             }
@@ -625,6 +640,10 @@ impl Registry {
                                     token: token.to_owned(),
                                     expires,
                                 });
+                            } else {
+                                registry
+                                    .problems
+                                    .push("an alias record cannot be read".to_owned());
                             }
                         }
                         Err(error) => registry.problems.push(format!("alias {error}")),
@@ -639,19 +658,30 @@ impl Registry {
         match record_names(&renames) {
             Ok(names) => {
                 for name in names {
-                    if let Ok(value) = read_document(&renames.join(&name)) {
-                        registry.loose_tokens.extend(document_tokens(&value));
-                        if let (Some(old), Some(new), Some(token)) = (
-                            text(&value, "old"),
-                            text(&value, "new"),
-                            text(&value, "token"),
-                        ) {
-                            registry.rename_journals.push((
-                                old.to_owned(),
-                                new.to_owned(),
-                                token.to_owned(),
-                            ));
+                    // A journal that cannot be formed could be hiding
+                    // the rename a queue judgment must wait for.
+                    match read_document(&renames.join(&name)) {
+                        Ok(value) => {
+                            registry.loose_tokens.extend(document_tokens(&value));
+                            if let (Some(old), Some(new), Some(token)) = (
+                                text(&value, "old"),
+                                text(&value, "new"),
+                                text(&value, "token"),
+                            ) {
+                                registry.rename_journals.push((
+                                    old.to_owned(),
+                                    new.to_owned(),
+                                    token.to_owned(),
+                                ));
+                            } else {
+                                registry
+                                    .problems
+                                    .push("a rename journal cannot be read".to_owned());
+                            }
                         }
+                        Err(_) => registry
+                            .problems
+                            .push("a rename journal cannot be read".to_owned()),
                     }
                 }
             }
@@ -664,22 +694,31 @@ impl Registry {
             match record_names(&journals) {
                 Ok(names) => {
                     for name in names {
-                        if let Ok(value) = read_document(&journals.join(&name)) {
-                            // The candidate generation is `new_token`; the
-                            // document walk collects it (and `old_token`)
-                            // even when the structured journal entry cannot
-                            // be formed (#2743 r9/r10).
-                            registry.loose_tokens.extend(document_tokens(&value));
-                            if let (Some(agent), Some(old_token)) =
-                                (text(&value, "name"), text(&value, "old_token"))
-                            {
-                                let entry = (agent.to_owned(), old_token.to_owned());
-                                if kind == "revive" {
-                                    registry.revive_journals.push(entry);
+                        match read_document(&journals.join(&name)) {
+                            Ok(value) => {
+                                // The candidate generation is `new_token`; the
+                                // document walk collects it (and `old_token`)
+                                // even when the structured journal entry cannot
+                                // be formed (#2743 r9/r10).
+                                registry.loose_tokens.extend(document_tokens(&value));
+                                if let (Some(agent), Some(old_token)) =
+                                    (text(&value, "name"), text(&value, "old_token"))
+                                {
+                                    let entry = (agent.to_owned(), old_token.to_owned());
+                                    if kind == "revive" {
+                                        registry.revive_journals.push(entry);
+                                    } else {
+                                        registry.restart_journals.push(entry);
+                                    }
                                 } else {
-                                    registry.restart_journals.push(entry);
+                                    registry
+                                        .problems
+                                        .push(format!("a {kind} journal cannot be read"));
                                 }
                             }
+                            Err(_) => registry
+                                .problems
+                                .push(format!("a {kind} journal cannot be read")),
                         }
                     }
                 }
@@ -1446,8 +1485,17 @@ pub(crate) fn report(state_root: &Path, registry_root: &Path, options: &Options)
             .filter(|request| request.phase == phase)
             .count()
     };
+    let journal_place = std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
+    let journal = crate::chat_runtime::deregister::deregistration(&journal_place);
+    if let Some(code) = journal.code() {
+        problems.push(format!(
+            "{code} stage {}; this is not a live bridge and no repair command applies",
+            journal.stage().unwrap_or_default()
+        ));
+    }
     let document = json!({
         "schema": SCHEMA,
+        "deregistration": crate::chat_runtime::deregister::deregistration_status(&journal_place),
         "state": state_root.display().to_string(),
         "registry": registry_root.display().to_string(),
         "complete": !incomplete,

@@ -99,7 +99,7 @@ impl BridgeState {
     }
 
     /// `held-replies.json`'s entries; none when it does not exist.
-    fn read_held_locked(&self) -> Result<Vec<HeldReply>> {
+    pub(super) fn read_held_locked(&self) -> Result<Vec<HeldReply>> {
         match read_document::<HeldRepliesRecord>(&self.held_replies_path(), MAX_HELD_REPLIES_BYTES)
         {
             Ok(record) if record.schema == HELD_REPLIES_SCHEMA => Ok(record.held),
@@ -154,8 +154,7 @@ impl BridgeState {
         older_than: Duration,
     ) -> Result<Vec<HeldReply>> {
         let bound = u64::try_from(older_than.as_millis()).unwrap_or(u64::MAX);
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let records = self.request_records()?;
@@ -248,8 +247,7 @@ impl BridgeState {
 
     /// Take the hold off reply `ordinal` of request `key`, so the service sends it.
     pub fn release_held_reply(&self, key: &str, ordinal: u32) -> Result<HeldReply> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut held = self.read_held_locked()?;
@@ -265,8 +263,7 @@ impl BridgeState {
     /// Drop held reply `ordinal` of request `key`: it is never sent, as a reply the provider
     /// refused for good is not, and the request's later replies are no longer held behind it.
     pub fn drop_held_reply(&self, key: &str, ordinal: u32) -> Result<HeldReply> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut held = self.read_held_locked()?;

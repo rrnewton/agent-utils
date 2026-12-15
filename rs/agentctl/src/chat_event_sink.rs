@@ -1202,7 +1202,24 @@ pub fn spawn_worker(
         .spawn(move || {
             let mut retry = vec![Retry::default(); sink.config.sinks.len()];
             while !stop.load(Ordering::SeqCst) {
+                // The worker is never joined, so it holds the shared
+                // mutation gate for its own pass (#3085): a pass in
+                // flight refuses a deregistration instead of
+                // unlinking into an archive after the run gate drops,
+                // and a journal that stands meanwhile fences the
+                // next pass and ends the worker.
+                let gate = match crate::chat_runtime::deregister::begin_mutation_at(&sink.root) {
+                    Ok(gate) => gate,
+                    Err(error) => {
+                        log(format!(
+                            "agentctl: chat event sink worker stopped: {error}; records wait \
+                             in the queue"
+                        ));
+                        break;
+                    }
+                };
                 let wait = sink.deliver(&mut retry, &log);
+                drop(gate);
                 let deadline = std::time::Instant::now() + wait;
                 while !stop.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(100));

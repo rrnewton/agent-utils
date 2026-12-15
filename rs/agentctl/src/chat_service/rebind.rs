@@ -195,6 +195,12 @@ pub(crate) fn rebind_thread<A: ManagedApi + ?Sized>(
     proof: &BindCallerProof,
 ) -> Result<(Value, i32), ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
+    let _gate = if options.dry_run {
+        crate::chat_runtime::deregister::check_deregistration_fence(state_root)?;
+        None
+    } else {
+        Some(state.begin_mutation()?)
+    };
     let args = RebindArgs {
         thread_id: options.thread_id.to_owned(),
         channel_id: options.channel_id.map(str::to_owned),

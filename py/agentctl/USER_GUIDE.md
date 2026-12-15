@@ -3203,6 +3203,13 @@ queue drain has no global bound, so there is no hard promise.
 in `REGISTRY/settings.json`, reread every pass, is the fast one, and
 `"bridge_alerts_opt_out"` lists bridge ids or `bridges/` entry names.
 An unusable value leaves the check on with `config_error: true`.
+Keep the escapes apart: an acknowledgement is for speech, an opt-out
+word switches off this watcher check, and `chat deregister` is
+lifecycle. A stale opt-out never greens an incomplete or unreadable
+deregistration journal while a claim stands, and it may be reported
+unknown once the archive is complete. Plain `chat alarm` reports
+`episode_state` as `present`, `absent`, or `unreadable`; none of those
+answers says that no requests or messages are held.
 Episodes live in `bridge-alerts.json` beside the watcher state; with
 no state directory they are memory only, and a restart may alert
 again. An unreadable episode file is never overwritten and sends no

@@ -747,49 +747,53 @@ pub(crate) fn read_state_json(path: &Path, maximum: usize) -> Result<Value> {
 }
 
 /// The lock whose shared side history takes: the current runtime's
-/// `.state.lock` when one is there, else the polling bridge's
-/// `.bridge.lock`, created as before. Presence is by `symlink_metadata`,
-/// never `exists()`, so a dangling `.state.lock` symlink is refused
-/// instead of silently falling back to the wrong lock. An existing state
-/// lock is opened without following a link and never created, and must
-/// be the private regular file of this account the runtime made, with
-/// its one link still there: locking an unlinked copy would exclude
-/// nobody. `O_NONBLOCK` keeps a pipe at that path from blocking the
-/// open. Read-only is enough for a shared flock.
-fn open_history_lock(state: &Path) -> Result<File> {
-    let state_lock = state.join(".state.lock");
-    match std::fs::symlink_metadata(&state_lock) {
-        Ok(_) => {
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&state_lock)
-                .map_err(|error| invalid(format!("cannot open chat state lock: {error}")))?;
-            let metadata = file
-                .metadata()
-                .map_err(|error| invalid(format!("cannot open chat state lock: {error}")))?;
-            // SAFETY: geteuid takes no arguments and cannot fail.
-            if !metadata.file_type().is_file()
-                || metadata.uid() != unsafe { libc::geteuid() }
-                || metadata.nlink() != 1
-                || metadata.permissions().mode() & 0o077 != 0
-            {
-                return Err(invalid(format!(
-                    "chat state lock is not a private owner-only regular file: {}",
-                    state_lock.display()
-                )));
+/// `.state.lock` when one is there, else a standing polling
+/// bridge's `.bridge.lock`, else none, because a read creates no
+/// lock file (#3085) and no writer can hold a file that does not
+/// stand. Presence is by `symlink_metadata`, never `exists()`, so
+/// a dangling `.state.lock` symlink is refused instead of silently
+/// falling back to the wrong lock. A standing lock of either name
+/// is opened without following a link and must be the private
+/// regular file of this account its writer made, with its one link
+/// still there: locking an unlinked copy would exclude nobody.
+/// `O_NONBLOCK` keeps a pipe at that path from blocking the open.
+/// Read-only is enough for a shared flock.
+fn open_history_lock(state: &Path) -> Result<Option<File>> {
+    for name in [".state.lock", ".bridge.lock"] {
+        let lock = state.join(name);
+        match std::fs::symlink_metadata(&lock) {
+            Ok(_) => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(&lock)
+                    .map_err(|error| invalid(format!("cannot open chat state lock: {error}")))?;
+                let metadata = file
+                    .metadata()
+                    .map_err(|error| invalid(format!("cannot open chat state lock: {error}")))?;
+                // SAFETY: geteuid takes no arguments and cannot fail.
+                if !metadata.file_type().is_file()
+                    || metadata.uid() != unsafe { libc::geteuid() }
+                    || metadata.nlink() != 1
+                    || metadata.permissions().mode() & 0o077 != 0
+                {
+                    return Err(invalid(format!(
+                        "chat state lock is not a private owner-only regular file: {}",
+                        lock.display()
+                    )));
+                }
+                return Ok(Some(file));
             }
-            Ok(file)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(invalid(format!(
+                    "cannot inspect {}: {error}",
+                    lock.display()
+                )))
+            }
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            crate::agent::open_private_lock(&state.join(".bridge.lock"), "chat bridge lock")
-                .map_err(|error| invalid(error.to_string()))
-        }
-        Err(error) => Err(invalid(format!(
-            "cannot inspect {}: {error}",
-            state_lock.display()
-        ))),
     }
+    Ok(None)
 }
 
 fn get_text<'a>(item: &'a Ordered, field: &str, label: &str) -> Result<&'a str> {
@@ -1126,8 +1130,10 @@ pub fn read_reply_history(state: &Path, key: &str) -> Result<String> {
     let bridge = read_state_json(&state.join("bridge.json"), MAX_BRIDGE_RECORD_BYTES)?;
     let config = bridge.get("config").cloned();
     let lock_file = open_history_lock(state)?;
-    FileExt::lock_shared(&lock_file)
-        .map_err(|error| invalid(format!("cannot lock chat bridge lock: {error}")))?;
+    if let Some(lock_file) = &lock_file {
+        FileExt::lock_shared(lock_file)
+            .map_err(|error| invalid(format!("cannot lock chat bridge lock: {error}")))?;
+    }
     let path = request_path(state, key)?;
     let record = read_state_json(&path, MAX_REQUEST_RECORD_BYTES)?;
     let stem = path
@@ -1309,7 +1315,14 @@ mod tests {
     #[test]
     fn history_reads_python_format_state() {
         let (state, key, _item) = storage2_state();
+        // A read creates no lock file (#3085), either name.
+        for name in [".state.lock", ".bridge.lock"] {
+            let _ = std::fs::remove_file(state.join(name));
+        }
         let output = read_reply_history(&state, &key[..12]).expect("history");
+        for name in [".state.lock", ".bridge.lock"] {
+            assert!(!state.join(name).exists(), "{name} was created");
+        }
         assert!(output.contains("\"text\": \"hello\""), "{output}");
         assert!(output.contains("\"count\": 1"), "{output}");
         let bad = read_reply_history(&state, "zzzzzzzzzzzz");

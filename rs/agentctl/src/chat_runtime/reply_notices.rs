@@ -197,7 +197,7 @@ impl BridgeState {
     }
 
     /// `reply-notices.json`, or `None` when it does not exist.
-    fn read_reply_notices(&self) -> Result<Option<ReplyNoticeRecord>> {
+    pub(super) fn read_reply_notices(&self) -> Result<Option<ReplyNoticeRecord>> {
         let path = self.reply_notice_path();
         let unusable = |error: ChatRuntimeError| {
             ChatRuntimeError::invalid(format!(
@@ -241,8 +241,7 @@ then start again from that time",
         retained: Option<&BTreeSet<String>>,
         change: impl FnOnce(&mut ReplyNoticeRecord) -> (bool, T),
     ) -> Result<(ReplyNoticeRecord, T)> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         fs2::FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let mut record = self

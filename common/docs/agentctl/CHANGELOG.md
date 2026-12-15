@@ -5,6 +5,49 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.0] - 2026-12-15
+
+### Added
+
+- `chat deregister` silently archives one readable, stopped,
+  discovered bridge on the same filesystem (#3085
+  chat-bridge-deregister). A dry run creates nothing and proves a
+  digest-pinned plan of claims, open work, queue rows, discovery
+  evidence, restore units, and alert opt-out words; apply re-proves
+  it under the runner lease, exclusive mutation gate, and state
+  lock, journals before any queue write, tombstones only
+  unprotected queue IDs, renames with no replacement to
+  `REGISTRY/archive/bridges/BRIDGE-ID` by default, and removes only
+  recorded claims. Every ambiguous queue refuses; there is no force
+  and no undo, and nothing is posted or contacted. A journal fences
+  mutations in both editions. While a claim stands, discovery and the
+  watcher name an incomplete one as down and a complete or unreadable
+  one as unchecked, claims naming two registries included; only a
+  completed, unclaimed archive is quiet. A watcher episode is keyed
+  by the deregistration ID, so an archive and a new bridge at its old
+  place come due apart, and `list` and `!who` name the bridges their
+  ordering could not judge as `unchecked_bridges`.
+  The Python edition refuses the command with exit 2, but its chat
+  mutations take the same shared gate for the whole operation. No
+  harness cell moves.
+
+### Changed
+
+- `chat retire` now shares deregister's queue derivation, whose
+  reachable tokens reach wider than the old display resolution
+  (#3085 chat-bridge-deregister). Retire may therefore refuse a
+  prompt as typed, demand `--force`, or tombstone a queue it
+  previously did not see. Unreadable registry, archive, or journal
+  evidence is an unknown queue row, so retire may demand `--force`
+  where it previously saw absence. Archived headless, cloud, and
+  single-file rows are unknown too, and the registration recheck
+  before a tombstone compares the adapter as well as the token.
+- Plain `chat alarm` status and ack separate a saved episode, no
+  in-bridge warning episode saved, and a record that cannot be read,
+  as `episode_state` `present`, `absent`, or `unreadable`. None of
+  them says that no requests or messages are held. An unreadable
+  status or ack exits 1, and an absent ack refuses at 1.
+
 ## [0.23.1] - 2026-12-15
 
 ### Fixed

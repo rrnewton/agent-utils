@@ -84,6 +84,7 @@
         "py/tests/test_agentctl_chat_context_cli.py",
         "py/tests/test_agentctl_chat_context_rust.py",
         "py/tests/test_agentctl_chat_deferred.py",
+        "py/tests/test_agentctl_chat_deregister.py",
         "py/tests/test_agentctl_chat_history_rust.py",
         "py/tests/test_agentctl_chat_input.py",
         "py/tests/test_agentctl_chat_launch.py",

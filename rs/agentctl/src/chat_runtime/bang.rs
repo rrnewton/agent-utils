@@ -947,7 +947,12 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
     // resolved `managed_by` parents (before the coordinator fill
     // above), and thread-pinned workers from this registry's bridges.
     let roles = crate::tab_order::profile_roles(registry);
-    let candidates = crate::chat_lookup::candidates_for_registry(registry);
+    // Discovery whole, as tab order reads it: a journal-bearing
+    // bridge ranks nobody here either, and its unchecked row rides
+    // in the facts instead of vanishing with the candidates.
+    let discovery = crate::chat_lookup::discovery_for_registry(registry);
+    let unchecked_bridges = crate::tab_order::unchecked_journal_bridges(&discovery.evidence);
+    let candidates = discovery.candidates;
     let bridge_targets = candidates
         .iter()
         .map(|candidate| candidate.agent.clone())
@@ -986,6 +991,7 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
             .collect(),
         parents,
         thread_pinned: crate::tab_order::thread_pinned_agents(&states, &identities),
+        unchecked_bridges,
     };
     BangSnapshot {
         coordinator,

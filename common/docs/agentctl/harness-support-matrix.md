@@ -1402,7 +1402,12 @@ unrecognised word is never the route; and cloud `idle`, `working`,
 `starting`, or `waiting`. A cloud notice is journaled at submission,
 so no reminder or recovery withdraws it, while a pane or headless
 notice is withdrawn under the exact queue id it was sent with.
-Rust only.
+Rust only. Deregister (#3085 chat-bridge-deregister) changes no
+cell: it archives bridge state for every target kind alike, and
+only its queue evidence differs, by the retire rules it reuses. A
+headless or cloud queue is not read and is unknown, archived ones
+included; a pane or unknown-TUI queue is read. The command is
+Rust-only, and the journal fence is mirrored in Python.
 
 ### Chat authorship stamp (#3060 chat-authorship-events)
 
@@ -2084,6 +2089,11 @@ differential lockstep for the interactive core, but it is not identical:
   standing notice file a Python rename queued is unknown. A lost or
   corrupt file, or a crash before queueing, regenerates in Rust from the
   pending source as a binding notice with that row's id.
+  `chat deregister` (#3085 chat-bridge-deregister) is Rust-only;
+  Python refuses it with exit 2. Its chat mutations still take
+  `.mutation.lock` shared for the whole operation, and discovery and
+  the rename guard report a claimed journal as unchecked, a valid
+  complete one included.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form
   adapters are likewise Claude and Codex only

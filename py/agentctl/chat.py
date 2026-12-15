@@ -28,6 +28,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from functools import cached_property
@@ -45,7 +46,7 @@ from agentctl.agent import (
     AtomicWritePolicy, atomic_write_policy, atomic_write_recovery,
     QUEUE_ERROR_SIDECAR_MAX_BYTES, QUEUE_UPDATE_MAX_BYTES,
     Target, _atomic_json, _atomic_policy_directory, _recover_atomic_slot,
-    _fsync_dir, _open_private_lock,
+    _fsync_dir, _open_existing_private_lock, _open_private_lock,
     _validate_existing_queue, _validate_private_directory, drain, enqueue, resolve_target,
     queue_artifact_reservation_bytes,
 )
@@ -66,7 +67,7 @@ from agentctl.chat_replies import (
 from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable
 from agentctl.jsonx import as_mapping, as_sequence, get_str
 from agentctl.procstat import parse_process_stat
-from agentctl.subagents import harness_arguments
+from agentctl.subagents import _deregistration_code, _mutation_gate, harness_arguments
 from agentctl.submission import SubmissionReceipt
 
 
@@ -257,6 +258,37 @@ def _private(directory: Path) -> None:
     _validate_private_directory(str(directory), "chat state directory", tighten=True)
 
 
+def _ensure_chat_directories(state: Path, directories: Sequence[Path]) -> None:
+    """Create or tighten layout directories only where that writes.
+
+    Opening a bridge is shared by reads and mutations, so it cannot
+    take the mutation gate unconditionally (#3085): a read of a
+    standing private layout creates neither the gate file nor a
+    directory, and journal-bearing state is read as it stands. Where
+    a directory is missing, loose, or unsafe, ensuring it is a
+    mutation, so the gate fences and serialises it against a
+    deregistration; state that does not stand yet keeps the gate's
+    fence-only behaviour and the caller's own error.
+    """
+    if _deregistration_code(state) is not None:
+        return
+
+    def needs_write(directory: Path) -> bool:
+        try:
+            metadata = directory.lstat()
+        except OSError:
+            return True
+        return (not stat.S_ISDIR(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or bool(stat.S_IMODE(metadata.st_mode) & 0o077))
+
+    if not any(needs_write(directory) for directory in directories):
+        return
+    with _mutation_gate(state):
+        for directory in directories:
+            _private(directory)
+
+
 def _read(path: Path) -> dict[str, object]:
     return _read_chat_json(path)[0]
 
@@ -283,7 +315,13 @@ def _read_chat_json(path: Path, artifact: ArtifactClass | None = None) -> tuple[
         # its lock, recover only its fixed slot if it crashed, then repeat the
         # strict bounded read while no writer can alter the destination.
         # An unrelated hardlink still fails; the ordinary read path is unchanged.
-        with atomic_write_recovery(_chat_atomic_policy(state)):
+        # Recovery unlinks staging evidence, so it is a writer (#3085):
+        # journal-bearing state keeps the original refusal, and any
+        # other recovery takes the gate (a reentrant hit inside an
+        # operation) rather than cleaning an archive.
+        if _deregistration_code(state) is not None:
+            raise
+        with _mutation_gate(state), atomic_write_recovery(_chat_atomic_policy(state)):
             return read_json(path, artifact)
 
 
@@ -332,13 +370,24 @@ def _chat_write_state(path: Path) -> Path:
     return parents[0]
 
 
+def _refuse_deregistration(state: Path) -> None:
+    """The journal fence at every Python state door (#3085)."""
+    if _deregistration_code(state) is not None:
+        raise ValueError(
+            f"{state} holds a deregistration journal; it is not a live bridge")
+
+
 def _write(path: Path, document: dict[str, object]) -> None:
-    with atomic_write_policy(_chat_atomic_policy(_chat_write_state(path))):
+    # A backstop door (#3085): whole operations hold the gate, so
+    # this is a reentrant hit there, and a writer reached without
+    # one still cannot write through a deregistration.
+    state = _chat_write_state(path)
+    with _mutation_gate(state), atomic_write_policy(_chat_atomic_policy(state)):
         write_json(path, document)
 
 
 def _create_chat_json(state: Path, path: Path, document: dict[str, object]) -> None:
-    with atomic_write_policy(_chat_atomic_policy(state)):
+    with _mutation_gate(state), atomic_write_policy(_chat_atomic_policy(state)):
         write_json(path, document, create_only=True)
 
 
@@ -401,14 +450,22 @@ def _audit_scattered_temporaries(directories: Sequence[tuple[Path, int]]) -> Non
 
 
 def _audit_chat_temporaries(state: Path, run_lock: int) -> None:
-    """Audit under run -> submission -> binding -> delivery -> atomic locks.
+    """Audit under run -> mutation gate -> submission -> binding ->
+    delivery -> atomic locks.
 
     Queue drain/send release binding before taking delivery; enqueue starts at
     delivery, and submission never takes either queue lock. No reverse edge
     exists. Historical binding writes need the binding lock even though their
-    temporary files live beside delivery's queue artifacts.
+    temporary files live beside delivery's queue artifacts. The audit
+    recovers a staging slot and writes its marker, so the gate covers
+    it even where a caller reaches it without one (#3085).
     """
     fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _mutation_gate(state):
+        _audit_chat_temporaries_gated(state)
+
+
+def _audit_chat_temporaries_gated(state: Path) -> None:
     policy = _chat_atomic_policy(state)
     if _atomic_audit_marker(state):
         # The durable marker eliminates migration walks, not fixed-slot
@@ -461,23 +518,25 @@ def _reply_item_path(
             / ("history" if sent else "pending"))
     bucket = root / f"{index // _REPLY_BUCKET_SIZE:04d}"
     if create:
-        current = state / "replies"
-        for component in (
-            "items", key[:2], key[2:4], key,
-            "history" if sent else "pending", bucket.name,
-        ):
-            parent = current
-            current = current / component
-            created = False
-            try:
-                current.mkdir(mode=0o700)
-                created = True
-            except FileExistsError:
-                pass
-            _validate_private_directory(
-                str(current), "chat reply artifact directory", tighten=False)
-            if created:
-                _fsync_dir(str(parent))
+        # Creating the fanout is a writer, not a path calculation (#3085).
+        with _mutation_gate(state):
+            current = state / "replies"
+            for component in (
+                "items", key[:2], key[2:4], key,
+                "history" if sent else "pending", bucket.name,
+            ):
+                parent = current
+                current = current / component
+                created = False
+                try:
+                    current.mkdir(mode=0o700)
+                    created = True
+                except FileExistsError:
+                    pass
+                _validate_private_directory(
+                    str(current), "chat reply artifact directory", tighten=False)
+                if created:
+                    _fsync_dir(str(parent))
     else:
         current = state / "replies"
         for component in (
@@ -1661,9 +1720,14 @@ class Bridge:
     """Restartable inbox, Herdr delivery queue, and idempotent threaded reply outbox."""
 
     def __init__(self, state: Path, client: HerdrClient | None = None,
-                 transport: Transport | None = None) -> None:
+                 transport: Transport | None = None, *, read_only: bool = False) -> None:
         self.state = state.absolute()
-        _private(self.state)
+        # A read creates nothing (#3085): no layout directory, no
+        # lock file, and no limit diagnostic. Missing directories
+        # glob as empty, and a standing lock is still taken.
+        self._read_only = read_only
+        if not read_only:
+            _ensure_chat_directories(self.state, (self.state,))
         saved_state = _read(self.state / "bridge.json")
         self.config = Config.parse(as_mapping(saved_state["config"], "saved config"))
         # Reject malformed continuation authority before constructing a client
@@ -1676,11 +1740,11 @@ class Bridge:
             if self.config.transport_socket else CommandTransport(self.config.transport_command)
             if self.config.transport_command else GoogleChatTransport(
                 self.config.token_env, self.config.token_command, self.config.reaction_user))
-        for name in (
-            "requests", "replies", "reply-receipts", "submissions", "queue", "feedback",
-            "deferred",
-        ):
-            _private(self.state / name)
+        if not read_only:
+            _ensure_chat_directories(self.state, tuple(self.state / name for name in (
+                "requests", "replies", "reply-receipts", "submissions", "queue", "feedback",
+                "deferred",
+            )))
         # Rebuilt from constant-size request summaries at startup/recovery, then
         # maintained by the single bridge owner. Sent history is never scanned.
         self._usage: dict[str, int] | None = None
@@ -1718,19 +1782,28 @@ class Bridge:
     @classmethod
     def initialize(cls, state: Path, config: Config, *, after: str | None = None) -> None:
         """Bind new private state to this configuration and a history cutoff."""
-        _private(state)
-        descriptor = _open_private_lock(str(state / ".bridge.lock"), "chat bridge lock")
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            path = state / "bridge.json"
-            if path.exists():
-                raise ValueError("bridge already initialized; use a new state directory to change its authority")
-            start = after or _utc()
-            _timestamp(start)
-            _write(path, {"version": 1, "config": asdict(config), "after": start,
-                          "cursor": None, "high_water": start, "started_at": start})
-        finally:
-            os.close(descriptor)
+        _refuse_deregistration(state)
+        if not state.is_dir():
+            # Fresh state has no directory to gate yet; creating it is
+            # the one write before the gate, and a standing journal
+            # already refused above (#3085).
+            _private(state)
+        with _mutation_gate(state):
+            # New state is initialised with its gate file, and an
+            # existing directory is tightened only under that gate.
+            _private(state)
+            descriptor = _open_private_lock(str(state / ".bridge.lock"), "chat bridge lock")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX)
+                path = state / "bridge.json"
+                if path.exists():
+                    raise ValueError("bridge already initialized; use a new state directory to change its authority")
+                start = after or _utc()
+                _timestamp(start)
+                _write(path, {"version": 1, "config": asdict(config), "after": start,
+                              "cursor": None, "high_water": start, "started_at": start})
+            finally:
+                os.close(descriptor)
 
     def _ingest(self, checkpoint: dict[str, object]) -> None:
         result = self._transport_request(self._poll_request(checkpoint))
@@ -1947,6 +2020,8 @@ class Bridge:
         attempted_bytes: int | None = None, attempted_encoded_bytes: int | None = None,
     ) -> None:
         """Persist one coalesced, constant-size refusal diagnostic."""
+        if self._read_only:
+            return
         document: dict[str, object] = {
             "error": reason,
             "records": usage["records"],
@@ -2214,8 +2289,12 @@ class Bridge:
         bridge-to-delivery order is safe because queue code never acquires the
         bridge lock, and its separate binding lock is released before delivery.
         """
-        descriptor = _open_private_lock(
-            str(self.state / "queue" / ".delivery.lock"), "queue delivery lock")
+        lock = str(self.state / "queue" / ".delivery.lock")
+        descriptor = (_open_existing_private_lock(lock, "queue delivery lock")
+                      if self._read_only
+                      else _open_private_lock(lock, "queue delivery lock"))
+        if descriptor is None:
+            return self._aux_population_locked(records, collect_caches=collect_caches)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
             return self._aux_population_locked(records, collect_caches=collect_caches)
@@ -2243,6 +2322,8 @@ class Bridge:
         return next((message for failed, message in limits if failed), None)
 
     def _record_aux_limit(self, reason: str, usage: dict[str, int]) -> None:
+        if self._read_only:
+            return
         document: dict[str, object] = {
             "error": reason,
             "usage": dict(usage),
@@ -3053,6 +3134,10 @@ class Bridge:
 
     def migrate_reply_outboxes(self) -> None:
         """Expand saved reply monoliths into bounded shards and verify recovery."""
+        with _mutation_gate(self.state):
+            self._migrate_reply_outboxes_gated()
+
+    def _migrate_reply_outboxes_gated(self) -> None:
         descriptor = _open_private_lock(str(self.state / ".bridge.lock"), "chat bridge lock")
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
@@ -3892,6 +3977,12 @@ class Bridge:
         self._aux_usage = proposed
 
     def _deliver(self) -> None:
+        # Queue enqueue/drain, adoption unlinks, and the provider
+        # send are one operation under the gate (#3085).
+        with _mutation_gate(self.state):
+            self._deliver_gated()
+
+    def _deliver_gated(self) -> None:
         queue = self.state / "queue"
         paths = sorted((self.state / "requests").glob("*.json"),
                        key=lambda path: get_str(_read(path), "queue_id", "request"))
@@ -3993,6 +4084,10 @@ class Bridge:
 
     def tick(self) -> dict[str, object]:
         """Reconcile replies, poll a page, and attempt ready deliveries once."""
+        with _mutation_gate(self.state):
+            return self._tick_gated()
+
+    def _tick_gated(self) -> dict[str, object]:
         self.migrate_reply_outboxes()
         records = self._load_request_records()
         self._output_markers(records, retry_failed=True)
@@ -4125,6 +4220,13 @@ class Bridge:
     ) -> dict[str, object]:
         if self.config.outbound_mode == "disabled":
             return {"captured": [], "errors": []}
+        with _mutation_gate(self.state):
+            return self._capture_event_gated(event, deliver=deliver, records=records)
+
+    def _capture_event_gated(
+        self, event: PaneOutputSnapshot | PaneAgentStatus, *, deliver: bool = True,
+        records: Sequence[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
         if isinstance(event, PaneOutputSnapshot):
             return self._capture_output(event, deliver=deliver, verify_target=True, records=records)
         info = resolve_target(self.client, self.config.target)
@@ -4189,6 +4291,19 @@ class Bridge:
     ) -> dict[str, object]:
         if self.config.outbound_mode == "disabled":
             return {"captured": [], "errors": []}
+        with _mutation_gate(self.state):
+            return self._capture_output_gated(
+                snapshot, deliver=deliver, verify_target=verify_target,
+                records=records, touched=touched, reply_items=reply_items,
+                feedback_prompts=feedback_prompts)
+
+    def _capture_output_gated(
+        self, snapshot: PaneOutputSnapshot, *, deliver: bool, verify_target: bool,
+        records: Sequence[dict[str, object]] | None = None,
+        touched: set[str] | None = None,
+        reply_items: dict[str, list[dict[str, object]]] | None = None,
+        feedback_prompts: list[tuple[str, str]] | None = None,
+    ) -> dict[str, object]:
         preloaded = list(records) if records is not None else self._load_request_records()
         self._output_markers(preloaded, retry_failed=True)
         if verify_target:
@@ -4304,6 +4419,10 @@ class Bridge:
         """Inspect retained matching output once, including explicitly retried failures."""
         if self.config.outbound_mode == "disabled":
             return {"captured": [], "errors": []}
+        with _mutation_gate(self.state):
+            return self._capture_once_gated()
+
+    def _capture_once_gated(self) -> dict[str, object]:
         records = self._load_request_records()
         nonces = self._output_markers(records, retry_failed=True)
         if not nonces and self.config.reply_mode != "tagged":
@@ -4402,6 +4521,7 @@ def _run_bridge(
     observer_write_interval: float = _DEFAULT_OBSERVER_WRITE_INTERVAL,
 ) -> None:
     """Run one durable bridge owner with streaming or polling intake."""
+    _refuse_deregistration(bridge.state)
     descriptor = _open_private_lock(str(bridge.state / ".run.lock"), "chat runner lock")
     previous = signal.getsignal(signal.SIGTERM)
     handle_signals = threading.current_thread() is threading.main_thread()
@@ -4409,18 +4529,24 @@ def _run_bridge(
         raise _ServiceTerminated
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _audit_chat_temporaries(bridge.state, descriptor)
-        bridge.migrate_reply_outboxes()
-        bridge.validate_continuous_output()
-        if handle_signals:
-            signal.signal(signal.SIGTERM, terminate)
-        if bridge.config.event_command:
-            from agentctl.chat_runtime import run_streaming
-            run_streaming(bridge, reconcile_interval=reconcile_interval, prog=prog,
-                          observer_write_interval=observer_write_interval)
-        else:
-            _run_polling(bridge, interval, prog,
-                         observer_write_interval=observer_write_interval)
+        # The runner's whole lifetime is the operation (#3085): the
+        # audit, migration, provider and helper workers, the wake
+        # socket, and every unlink stay under the shared gate, so a
+        # deregistration refuses at the lease or the gate and never
+        # journals between passes.
+        with _mutation_gate(bridge.state):
+            _audit_chat_temporaries(bridge.state, descriptor)
+            bridge.migrate_reply_outboxes()
+            bridge.validate_continuous_output()
+            if handle_signals:
+                signal.signal(signal.SIGTERM, terminate)
+            if bridge.config.event_command:
+                from agentctl.chat_runtime import run_streaming
+                run_streaming(bridge, reconcile_interval=reconcile_interval, prog=prog,
+                              observer_write_interval=observer_write_interval)
+            else:
+                _run_polling(bridge, interval, prog,
+                             observer_write_interval=observer_write_interval)
     finally:
         if handle_signals:
             signal.signal(signal.SIGTERM, previous)
@@ -4432,6 +4558,15 @@ def _run_polling(
     observer_write_interval: float = _DEFAULT_OBSERVER_WRITE_INTERVAL,
 ) -> None:
     """Poll Chat on its schedule while blocking for terminal reply events between polls."""
+    with _mutation_gate(bridge.state):
+        _run_polling_gated(bridge, interval, prog,
+                           observer_write_interval=observer_write_interval)
+
+
+def _run_polling_gated(
+    bridge: Bridge, interval: float, prog: str, *,
+    observer_write_interval: float = _DEFAULT_OBSERVER_WRITE_INTERVAL,
+) -> None:
     # Queue artifacts move between phases but their prompt text is immutable.
     # Rebuild once before the event loop; _deliver registers every later prompt
     # before enqueue, so output events never rescan the queue.
@@ -4667,6 +4802,14 @@ def _recent_duplicate_refusal(state: Path, key: str, text: str) -> str | None:
 
 def submit_reply(state: Path, key: str, text: str, *, allow_duplicates: bool = False) -> None:
     """Commit one final answer locally; the bridge alone has transport credentials."""
+    # The duplicate scan, submissions directory and recovery, the
+    # create, and the wake are one gated operation (#3085), so a
+    # reply cannot land between a deregistration's plan and journal.
+    with _mutation_gate(state):
+        _submit_reply_gated(state, key, text, allow_duplicates=allow_duplicates)
+
+
+def _submit_reply_gated(state: Path, key: str, text: str, *, allow_duplicates: bool = False) -> None:
     saved = as_mapping(_read(state / "bridge.json").get("config"), "saved chat config")
     if Config.parse(saved).outbound_mode == "disabled":
         raise ValueError("outbound Chat is disabled; reply artifacts are refused")
@@ -4747,25 +4890,27 @@ def submit_reply(state: Path, key: str, text: str, *, allow_duplicates: bool = F
 
 def close_replies(state: Path, key: str) -> str:
     """Explicitly stop output subscriptions without deleting durable history."""
+    _refuse_deregistration(state)
     run_lock = _open_private_lock(str(state / ".run.lock"), "chat runner lock")
     bridge_lock = -1
     try:
         fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        _audit_chat_temporaries(state, run_lock)
-        bridge_lock = _open_private_lock(str(state / ".bridge.lock"), "chat bridge lock")
-        fcntl.flock(bridge_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        path = _request_path(state, key)
-        record = _read(path)
-        if record.get("key") != path.stem:
-            raise ValueError("saved request key does not match its file")
-        if (record.get("reply_protocol") not in (None, 2, 3)
-                or not isinstance(record.get("reply_nonce"), str)):
-            raise ValueError("request has no closeable tagged-reply protocol")
-        if record.get("reply_closed_at") is None:
-            record["reply_closed_at"] = _utc()
-            record["reply_close_reason"] = "operator"
-            _write(path, record)
-        return path.stem
+        with _mutation_gate(state):
+            _audit_chat_temporaries(state, run_lock)
+            bridge_lock = _open_private_lock(str(state / ".bridge.lock"), "chat bridge lock")
+            fcntl.flock(bridge_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path = _request_path(state, key)
+            record = _read(path)
+            if record.get("key") != path.stem:
+                raise ValueError("saved request key does not match its file")
+            if (record.get("reply_protocol") not in (None, 2, 3)
+                    or not isinstance(record.get("reply_nonce"), str)):
+                raise ValueError("request has no closeable tagged-reply protocol")
+            if record.get("reply_closed_at") is None:
+                record["reply_closed_at"] = _utc()
+                record["reply_close_reason"] = "operator"
+                _write(path, record)
+            return path.stem
     finally:
         if bridge_lock >= 0:
             os.close(bridge_lock)
@@ -4774,10 +4919,12 @@ def close_replies(state: Path, key: str) -> str:
 
 def read_reply_history(state: Path, key: str) -> dict[str, object]:
     """Read every retained reply body for an explicit deep audit."""
-    bridge = Bridge(state)
-    descriptor = _open_private_lock(str(state / ".bridge.lock"), "chat bridge lock")
+    bridge = Bridge(state, read_only=True)
+    descriptor = _open_existing_private_lock(
+        str(state / ".bridge.lock"), "chat bridge lock")
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_SH)
+        if descriptor is not None:
+            fcntl.flock(descriptor, fcntl.LOCK_SH)
         path = _request_path(state, key)
         record = _read(path)
         if record.get("reply_storage") != 2:
@@ -4788,7 +4935,8 @@ def read_reply_history(state: Path, key: str) -> dict[str, object]:
                 "total_bytes": total_bytes, "pending_bytes": pending_bytes,
                 "items": items}
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _launch_config(
@@ -5336,6 +5484,23 @@ def _launch_here(
     observer_write_interval: float = _DEFAULT_OBSERVER_WRITE_INTERVAL,
 ) -> int:
     """Run one coordinator and its bridge for the lifetime of this Herdr pane."""
+    # Existing state is gated before Herdr is consulted; fresh state
+    # has no directory to gate, so the inner launch takes the gate
+    # again once initialisation creates it (#3085).
+    with _mutation_gate(state):
+        return _launch_here_gated(
+            state, config_path, harness=harness, model=model, resume=resume,
+            harness_args=harness_args, agent_label=agent_label, after=after,
+            interval=interval, reconcile_interval=reconcile_interval, prog=prog,
+            observer_write_interval=observer_write_interval)
+
+
+def _launch_here_gated(
+    state: Path, config_path: Path, *, harness: str, model: str | None,
+    resume: str | None, harness_args: Sequence[str], agent_label: str | None,
+    after: str | None, interval: float, reconcile_interval: float, prog: str,
+    observer_write_interval: float = _DEFAULT_OBSERVER_WRITE_INTERVAL,
+) -> int:
     _require_waitable_launch_children()
     previous = signal.getsignal(signal.SIGTERM)
     handle_signals = threading.current_thread() is threading.main_thread()
@@ -5370,7 +5535,13 @@ def _launch_here(
     result: int | None = None
     failure: BaseException | None = None
     cleanup_fault: BaseException | None = None
+    # Initialisation created the directory a fresh launch could not
+    # gate above. Hold the gate until the log thread joins, so its
+    # truncate, replace, and writes and both children stay inside
+    # one operation; the bridge child's own shared gate coexists.
+    gate = ExitStack()
     try:
+        gate.enter_context(_mutation_gate(state))
         if handle_signals:
             signal.signal(signal.SIGTERM, terminate)
         try:
@@ -5454,6 +5625,7 @@ def _launch_here(
             finally:
                 os.close(terminate_read)
                 os.close(terminate_write)
+                gate.close()
     if cleanup_fault is not None:
         raise cleanup_fault
     if termination_requested:
@@ -5506,13 +5678,15 @@ and '{prog} COMMAND --help' for command-specific options.
         "context": "Read a page of messages before a saved request in its thread; no live harness or state changes required.",
         "reply": "Durably queue one final answer from a UTF-8 file for the bridge to post in its originating thread.",
         "close": "Stop reply capture for one request without deleting its durable request or reply history.",
+        "deregister": "Refused in the Python edition: use the Rust agentctl chat deregister.",
         "quickstart": "Print the shortest setup path and an example configuration.",
         "userguide": "Print the complete setup, authentication, adapter, and recovery guide.",
     }
     subparsers: dict[str, argparse.ArgumentParser] = {}
     examples = {"launch": "--config chat.json --model gpt-6-astra", "init": "--config chat.json", "tick": "", "run": "--interval 10", "status": "", "history": '--request "$REQUEST_KEY"',
                 "reply": '--request "$REQUEST_KEY" --file answer.txt', "quickstart": "", "userguide": "",
-                "context": '--request "$REQUEST_KEY" --limit 10', "close": '--request "$REQUEST_KEY"'}
+                "context": '--request "$REQUEST_KEY" --limit 10', "close": '--request "$REQUEST_KEY"',
+                "deregister": "--bridge NAME"}
     for name, description in descriptions.items():
         command = commands.add_parser(name, help=description, description=description,
             epilog=f"Example: {prog} {name} {examples[name]}".rstrip(), allow_abbrev=False)
@@ -5576,7 +5750,20 @@ and '{prog} COMMAND --help' for command-specific options.
         help="tagged request key or unique hexadecimal prefix; history is retained")
     subparsers["history"].add_argument("--request", required=True, metavar="KEY_OR_PREFIX",
         help="request key or unique hexadecimal prefix; reads every retained reply body")
+    for flag in ("--bridge", "--bridge-state", "--successor-state", "--archive-to",
+                 "--expected-bridge-id", "--expected-state", "--expected-plan-sha256",
+                 "--reason", "--by"):
+        subparsers["deregister"].add_argument(
+            flag, metavar="VALUE", help="Rust edition only; this edition refuses deregister")
+    for flag in ("--apply", "--write-off-open-work"):
+        subparsers["deregister"].add_argument(
+            flag, action="store_true",
+            help="Rust edition only; this edition refuses deregister")
     args = parser.parse_args(argv)
+    if args.command == "deregister":
+        print(f"{prog}: chat deregister is Rust-only; use the Rust agentctl "
+              "(this edition honours the journal fence)", file=sys.stderr)
+        return 2
     if args.userguide or args.command == "userguide":
         from importlib.resources import files
         sys.stdout.write((files("agentctl") / "CHAT_USER_GUIDE.md").read_text(encoding="utf-8"))
@@ -5635,6 +5822,8 @@ commands. See '{prog} userguide' for exact scopes, lifecycle, and adapter protoc
         parser.print_help()
         return 0
     try:
+        if args.command in ("launch", "init", "tick", "run", "reply", "close"):
+            _refuse_deregistration(args.state)
         if args.command == "launch":
             if not _MIN_POLL_INTERVAL <= args.interval <= _MAX_POLL_INTERVAL:
                 raise ValueError("interval must be between 0.1 and 86400 seconds")
@@ -5648,10 +5837,15 @@ commands. See '{prog} userguide' for exact scopes, lifecycle, and adapter protoc
                                 reconcile_interval=args.reconcile_interval, prog=prog,
                                 observer_write_interval=args.observer_write_interval)
         if args.command == "init":
-            config = Config.parse(read_json(args.config, CONFIG)[0])
-            client = HerdrClient()
-            resolve_target(_NamedClient(client, config.agent_name) if config.agent_name else client, config.target)
-            Bridge.initialize(args.state, config, after=args.after)
+            # Existing state is gated before Herdr is consulted;
+            # fresh state is fenced here and gated by initialize
+            # once its directory stands (#3085). This edition has
+            # no init --from, so no archive can be copied out of.
+            with _mutation_gate(args.state):
+                config = Config.parse(read_json(args.config, CONFIG)[0])
+                client = HerdrClient()
+                resolve_target(_NamedClient(client, config.agent_name) if config.agent_name else client, config.target)
+                Bridge.initialize(args.state, config, after=args.after)
             print(json.dumps({"state": str(args.state.absolute()), "space": config.space}))
         elif args.command == "reply":
             if args.file == "-":
@@ -5709,16 +5903,19 @@ commands. See '{prog} userguide' for exact scopes, lifecycle, and adapter protoc
                                     else GoogleChatTransport(config.token_env, config.token_command, config.reaction_user))
             print(json.dumps(read_context(transport, source, limit=args.limit, cursor=args.cursor), indent=2))
         else:
-            bridge = Bridge(args.state)
+            bridge = Bridge(args.state, read_only=args.command == "status")
             if args.command == "status":
                 print(json.dumps(bridge.status(), indent=2))
             elif args.command == "tick":
                 descriptor = _open_private_lock(str(bridge.state / ".run.lock"), "chat runner lock")
                 try:
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    _audit_chat_temporaries(bridge.state, descriptor)
-                    bridge.tick()
-                    bridge.capture_once()
+                    # Audit, tick, and capture are one operation, not
+                    # three gated pieces with windows between (#3085).
+                    with _mutation_gate(bridge.state):
+                        _audit_chat_temporaries(bridge.state, descriptor)
+                        bridge.tick()
+                        bridge.capture_once()
                 finally:
                     os.close(descriptor)
                 print(json.dumps(bridge.status(), indent=2))

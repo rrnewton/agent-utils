@@ -228,8 +228,7 @@ impl BridgeState {
             validate_single_line(pane, "pane ID", 256)?;
         }
         validate_requested_by(requested_by)?;
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         // One pending bridge operation at a time (#3058): a rebind journal
@@ -262,6 +261,14 @@ impl BridgeState {
         }
         let _snapshot = self.lock_state_snapshot()?;
         Ok(self.read_target_locked()?.pending().cloned())
+    }
+
+    /// Whether one repoint is pending, for a caller already holding
+    /// a state lock (#3085). The whole document decodes as the
+    /// service reads it, so a corrupt outcome never reads as no
+    /// pending request.
+    pub(super) fn pending_repoint_locked(&self) -> Result<bool> {
+        Ok(self.read_target_locked()?.pending().is_some())
     }
 
     /// The outcome recorded for request `generation`, once it has been applied or superseded by
@@ -421,6 +428,7 @@ impl BridgeState {
         validate: &ValidateTarget<'_>,
         applied_by: &str,
     ) -> Result<RepointOutcome> {
+        let _gate = self.begin_mutation()?;
         let previous = self.config.agent_name.clone();
         let mut outcome = RepointOutcome {
             generation: request.generation,
@@ -591,8 +599,7 @@ impl BridgeState {
         phase: RequestPhase,
         detail: Option<&str>,
     ) -> Result<bool> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let record = match self.read_request(key) {
@@ -615,8 +622,7 @@ impl BridgeState {
     /// Save `outcome` and, when it changes the target, `agent_name` in `bridge.json`, under one
     /// exclusive state lock. A request newer than the outcome's stays pending.
     fn record_repoint(&self, mut outcome: RepointOutcome) -> Result<RepointOutcome> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         outcome.applied_at_millis = unix_millis();

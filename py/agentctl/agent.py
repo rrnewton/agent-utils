@@ -639,7 +639,8 @@ def _validate_private_directory(path: str, purpose: str, *, tighten: bool = Fals
 def _open_private_lock(path: str, purpose: str) -> int:
     """Open a same-user private lock without following a planted symlink."""
 
-    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    flags = (os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
     descriptor = -1
     keep_open = False
     try:
@@ -657,6 +658,41 @@ def _open_private_lock(path: str, purpose: str) -> int:
         raise AgentDeliveryError(f"cannot open {purpose} {display_path(path)}: {_os_error_text(exc)}") from exc
     finally:
         if descriptor >= 0 and not keep_open:
+            os.close(descriptor)
+
+
+def _open_existing_private_lock(path: str, purpose: str) -> int | None:
+    """One standing private lock, or None where none stands (#3085).
+
+    A read creates no lock file, so an absent lock is read
+    unlocked: no writer can hold a file that does not stand, and
+    a writer that creates one meanwhile is the same torn-read
+    window every unlocked read names. A standing lock gets the
+    creating helper's whole judgment, a pipe included, because
+    O_NONBLOCK lets the open refuse it instead of hanging.
+    """
+    flags = (os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    descriptor = -1
+    keep_open = False
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise AgentDeliveryError(
+            f"cannot open {purpose} {display_path(path)}: {_os_error_text(exc)}") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if (not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or metadata.st_nlink != 1
+                or stat.S_IMODE(metadata.st_mode) & 0o077):
+            raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
+        keep_open = True
+        return descriptor
+    finally:
+        if not keep_open:
             os.close(descriptor)
 
 

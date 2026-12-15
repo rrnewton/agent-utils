@@ -407,6 +407,9 @@ impl BridgeState {
     /// so a pipe, link or foreign file loses the touch instead of blocking the provider worker for
     /// ever, best-effort as it always was.
     pub(crate) fn note_provider_alive(&self) {
+        if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
+            return;
+        }
         let Ok(file) = fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -441,6 +444,9 @@ impl BridgeState {
     /// partial bound it cannot tell from no bound. The text stays whole seconds, rounded up for a
     /// nonzero bound so health never calls a loop stalled before its watchdog would.
     pub(crate) fn note_owner_loop_alive(&self, stall_after: Option<Duration>) {
+        if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
+            return;
+        }
         let seconds = stall_after.map_or(0, |bound| {
             if bound.is_zero() {
                 0
@@ -480,6 +486,9 @@ impl BridgeState {
     /// coordinator's reply text comes from and the capture misses, which the owner loop records
     /// when they change. Nothing is synced; a failure is ignored.
     pub(crate) fn note_reply_source(&self, document: &Value) {
+        if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
+            return;
+        }
         let _ = write_atomic_bytes(
             &self.root.join(REPLY_SOURCE_FILE),
             format!("{document}\n").as_bytes(),
@@ -497,6 +506,7 @@ impl BridgeState {
     /// The document cannot be written, or its encoded bytes, final newline included, pass the
     /// limit its reader takes, refused before anything is written and naming the size and cap.
     pub(crate) fn write_small_document(&self, name: &str, document: &Value) -> Result<()> {
+        let _gate = self.begin_mutation()?;
         let path = self.root.join(name);
         let encoded = format!("{document}\n");
         if encoded.len() > MAX_SMALL_DOCUMENT_BYTES {

@@ -231,15 +231,25 @@ impl Attribution {
 /// proved absent: a rename still names it, but it cannot serve a lookup, so it alone does
 /// not make a pool partial.
 #[derive(Clone, Debug)]
-struct Unchecked {
-    path: PathBuf,
+pub(crate) struct Unchecked {
+    pub(crate) path: PathBuf,
     attribution: Attribution,
-    reason: String,
-    gone: bool,
+    pub(crate) reason: String,
+    pub(crate) gone: bool,
     /// Closed code for the watcher (#3059); `reason` words stay internal.
-    code: &'static str,
-    entry_name: Option<String>,
-    source: Option<&'static str>,
+    pub(crate) code: &'static str,
+    pub(crate) entry_name: Option<String>,
+    pub(crate) source: Option<&'static str>,
+    pub(crate) deregistration_stage: Option<String>,
+    pub(crate) destination: Option<PathBuf>,
+    /// A valid journal's old bridge id (#3085), never the
+    /// recomputed id of the archive destination. It names the old
+    /// place for an opt-out; it is not the episode identity.
+    pub(crate) journal_bridge_id: Option<String>,
+    /// A valid journal's deregistration id: the identity after
+    /// the journal stands, so the archive and a new bridge at the
+    /// old place never share a watcher episode.
+    pub(crate) deregistration_id: Option<String>,
 }
 
 impl Unchecked {
@@ -256,6 +266,10 @@ impl Unchecked {
             code,
             entry_name: None,
             source: None,
+            deregistration_stage: None,
+            destination: None,
+            journal_bridge_id: None,
+            deregistration_id: None,
         }
     }
 
@@ -267,11 +281,37 @@ impl Unchecked {
 /// One proved claim that the state at `state` serves `registry`: a `bridges/` entry or a
 /// proved index entry.
 #[derive(Clone, Debug)]
-struct Claim {
-    state: PathBuf,
-    registry: PathBuf,
-    source: &'static str,
-    entry_name: Option<String>,
+pub(crate) struct Claim {
+    pub(crate) state: PathBuf,
+    pub(crate) registry: PathBuf,
+    pub(crate) source: &'static str,
+    pub(crate) entry_name: Option<String>,
+    /// The `bridges/` entry or index file itself (#3085).
+    pub(crate) claim_path: PathBuf,
+    /// Its `lstat` device and inode, where it stood to be read.
+    pub(crate) identity: Option<(u64, u64)>,
+    pub(crate) link_target: Option<PathBuf>,
+    pub(crate) index_bytes_sha256: Option<String>,
+}
+
+/// One physical state group of a discovery scan, with every claim
+/// discovery proved and the outcome it judged (#3085).
+#[derive(Clone, Debug)]
+pub(crate) struct DiscoveryGroup {
+    pub(crate) claims: Vec<Claim>,
+    pub(crate) registries: Vec<PathBuf>,
+    pub(crate) canonical: Option<PathBuf>,
+    pub(crate) gone: bool,
+    pub(crate) candidate: Option<Candidate>,
+    pub(crate) unchecked: Option<Unchecked>,
+}
+
+/// Discovery with its groups kept, for deregister.
+#[derive(Clone, Debug)]
+pub(crate) struct DiscoveryScan {
+    pub(crate) groups: Vec<DiscoveryGroup>,
+    pub(crate) unchecked: Vec<Unchecked>,
+    pub(crate) index: Option<PathBuf>,
 }
 
 /// The names in one evidence directory, sorted, with what could not be listed named.
@@ -302,6 +342,10 @@ fn listed_names(
                 },
                 entry_name: None,
                 source: None,
+                deregistration_stage: None,
+                destination: None,
+                journal_bridge_id: None,
+                deregistration_id: None,
             });
             return None;
         }
@@ -325,6 +369,10 @@ fn listed_names(
             },
             entry_name: None,
             source: None,
+            deregistration_stage: None,
+            destination: None,
+            journal_bridge_id: None,
+            deregistration_id: None,
         });
         return None;
     }
@@ -343,6 +391,10 @@ fn listed_names(
                 },
                 entry_name: None,
                 source: None,
+                deregistration_stage: None,
+                destination: None,
+                journal_bridge_id: None,
+                deregistration_id: None,
             });
             return None;
         }
@@ -363,6 +415,10 @@ fn listed_names(
                 },
                 entry_name: None,
                 source: None,
+                deregistration_stage: None,
+                destination: None,
+                journal_bridge_id: None,
+                deregistration_id: None,
             }),
         }
     }
@@ -391,6 +447,12 @@ pub fn register(state: &Path, registry: &Path) -> io::Result<PathBuf> {
 /// [`register`] in the index directory `directory`.
 fn register_in(directory: &Path, state: &Path, registry: &Path) -> io::Result<PathBuf> {
     let state = fs::canonicalize(state)?;
+    // The shared gate for the whole registration, not a point
+    // check: a deregistration cannot journal or rename the state
+    // between the fence and the index entry naming it. A caller
+    // already holding the gate takes a second shared descriptor.
+    let _gate = crate::chat_runtime::deregister::begin_mutation_at(&state)
+        .map_err(|error| io::Error::other(error.to_string()))?;
     BridgeState::inspect(&state).map_err(|error| {
         io::Error::other(format!(
             "{} is not a bridge state directory: {error}",
@@ -510,7 +572,7 @@ fn register_in(directory: &Path, state: &Path, registry: &Path) -> io::Result<Pa
 }
 
 /// Make a directory's entries durable, without following a link at its path.
-fn sync_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -573,6 +635,18 @@ fn index_entries_in(
     directory: &Path,
     unchecked: &mut Vec<Unchecked>,
 ) -> Vec<(PathBuf, IndexEntry)> {
+    index_facts_in(directory, unchecked)
+        .into_iter()
+        .map(|(path, entry, _, _)| (path, entry))
+        .collect()
+}
+
+/// [`index_entries_in`] with each file's identity and bytes hash
+/// from the same open (#3085).
+fn index_facts_in(
+    directory: &Path,
+    unchecked: &mut Vec<Unchecked>,
+) -> Vec<(PathBuf, IndexEntry, (u64, u64), String)> {
     let Some(names) = listed_names(directory, true, &Attribution::Any, unchecked) else {
         return Vec::new();
     };
@@ -593,8 +667,8 @@ fn index_entries_in(
     let mut entries = Vec::new();
     for name in names.into_iter().take(MAX_INDEX_ENTRIES) {
         let path = directory.join(&name);
-        match read_index_entry(&path) {
-            Ok(entry) => entries.push((path, entry)),
+        match read_index_entry_fact(&path) {
+            Ok((entry, identity, hash)) => entries.push((path, entry, identity, hash)),
             Err(reason) => unchecked.push(Unchecked::any(path, reason)),
         }
     }
@@ -607,6 +681,10 @@ fn index_entries_in(
 /// paths with no NUL, and a `u64` time. The other edition reads the same contract, so an
 /// unknown field a newer build added stands in both and damaged JSON is unchecked in both.
 fn read_index_entry(path: &Path) -> Result<IndexEntry, String> {
+    read_index_entry_fact(path).map(|(entry, _, _)| entry)
+}
+
+fn read_index_entry_fact(path: &Path) -> Result<(IndexEntry, (u64, u64), String), String> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -650,7 +728,11 @@ fn read_index_entry(path: &Path) -> Result<IndexEntry, String> {
             return Err(format!("its {label} is not an absolute path"));
         }
     }
-    Ok(entry)
+    Ok((
+        entry,
+        (before.dev(), before.ino()),
+        format!("{:x}", Sha256::digest(&bytes)),
+    ))
 }
 
 /// The environment variable naming the registry when `--registry` is not given. It outranks
@@ -792,19 +874,28 @@ pub struct Candidate {
 pub struct DiscoveryEvidence {
     /// Closed code: `gone`, `conflict`, `crowded_bridges`,
     /// `crowded_index`, `bridges_unreadable`, `index_unreadable`,
-    /// `index_entry_unreadable`, or `state_unreadable` for an own
-    /// state the watcher rows as a bridge, never as discovery.
+    /// `index_entry_unreadable`, `state_unreadable`, or a journal
+    /// code (`deregistered`, `deregistration_incomplete`,
+    /// `deregistration_unreadable`) for a state the watcher rows as
+    /// a bridge when it owns it.
     pub code: &'static str,
     /// `own`, `any`, or `conflict`.
     pub scope: &'static str,
     /// The evidence path. Internal: no watcher row carries it.
     pub path: PathBuf,
-    /// Bridge id where one state is named.
+    /// Bridge id where one state is named. A valid journal keeps
+    /// its old id, never the destination's recomputed one.
     pub bridge_id: Option<String>,
     /// Registry entry name, when proved.
     pub entry_name: Option<String>,
     /// `registry` or `index`, when a claim proved one.
     pub source: Option<&'static str>,
+    /// Deregistration stage (#3085), for journal evidence.
+    pub deregistration_stage: Option<String>,
+    /// Archive destination (#3085), for journal evidence.
+    pub destination: Option<PathBuf>,
+    /// A valid journal's deregistration id (#3085).
+    pub deregistration_id: Option<String>,
 }
 
 /// The path [`bridge_id`] hashes: canonical where the state
@@ -880,6 +971,26 @@ fn candidates_with_index(registry: &Path, index: Option<&Path>) -> Vec<Candidate
 /// named, never silently dropped or resolved by read order. Each physical state appears
 /// once, found or unchecked.
 fn discovery_with_index(registry: &Path, index: Option<&Path>) -> (Vec<Candidate>, Vec<Unchecked>) {
+    let scan = scan_with_index(registry, index);
+    let mut found = Vec::new();
+    let mut unchecked = scan.unchecked;
+    for group in scan.groups {
+        if let Some(candidate) = group.candidate {
+            found.push(candidate);
+        }
+        if let Some(item) = group.unchecked {
+            unchecked.push(item);
+        }
+    }
+    (found, unchecked)
+}
+
+/// The scan deregister reads (#3085), with the index resolved once.
+pub(crate) fn discovery_scan(registry: &Path, index: Option<&Path>) -> DiscoveryScan {
+    scan_with_index(registry, index)
+}
+
+fn scan_with_index(registry: &Path, index: Option<&Path>) -> DiscoveryScan {
     let mut claims: Vec<Claim> = Vec::new();
     let mut unchecked: Vec<Unchecked> = Vec::new();
     let bridges = registry.join(BRIDGES);
@@ -898,36 +1009,56 @@ fn discovery_with_index(registry: &Path, index: Option<&Path>) -> (Vec<Candidate
                 code: "crowded_bridges",
                 entry_name: None,
                 source: None,
+                deregistration_stage: None,
+                destination: None,
+                journal_bridge_id: None,
+                deregistration_id: None,
             });
         }
         for name in names.into_iter().take(MAX_BRIDGE_ENTRIES) {
+            let state = bridges.join(&name);
+            let metadata = fs::symlink_metadata(&state).ok();
             claims.push(Claim {
                 entry_name: name.to_str().map(str::to_owned),
-                state: bridges.join(name),
+                claim_path: state.clone(),
+                identity: metadata
+                    .as_ref()
+                    .map(|metadata| (metadata.dev(), metadata.ino())),
+                link_target: metadata
+                    .filter(|metadata| metadata.file_type().is_symlink())
+                    .and_then(|_| fs::read_link(&state).ok()),
+                index_bytes_sha256: None,
+                state,
                 registry: registry.to_path_buf(),
                 source: "registry",
             });
         }
     }
     if let Some(directory) = index {
-        for (_, entry) in index_entries_in(directory, &mut unchecked) {
+        for (path, entry, identity, hash) in index_facts_in(directory, &mut unchecked) {
             claims.push(Claim {
                 state: entry.state,
-                registry: entry.registry,
+                registry: entry.registry.clone(),
                 source: "index",
                 entry_name: None,
+                claim_path: path,
+                identity: Some(identity),
+                link_target: None,
+                index_bytes_sha256: Some(hash),
             });
         }
     }
-    let mut found = Vec::new();
-    judge_claims(claims, &mut found, &mut unchecked);
-    (found, unchecked)
+    DiscoveryScan {
+        groups: judge_claims(claims),
+        unchecked,
+        index: index.map(Path::to_path_buf),
+    }
 }
 
 /// Group proved claims by physical state and judge each group: two registries is a named
 /// conflict, a state proved absent is gone, and a state that cannot be inspected is
 /// unchecked with the inspection's reason.
-fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut Vec<Unchecked>) {
+fn judge_claims(claims: Vec<Claim>) -> Vec<DiscoveryGroup> {
     let mut groups: Vec<(PathKey, Vec<Claim>)> = Vec::new();
     for claim in claims {
         let key = path_key(&claim.state);
@@ -936,6 +1067,7 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
             None => groups.push((key, vec![claim])),
         }
     }
+    let mut judged = Vec::new();
     for (_, group) in groups {
         // A registry claim outranks an index claim (#3059): only it
         // proves an entry name.
@@ -959,9 +1091,46 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
                 .err()
                 .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
         });
-        if registries.len() > 1 {
-            unchecked.push(Unchecked {
-                path: first.state,
+        let canonical = (!gone)
+            .then(|| {
+                group
+                    .iter()
+                    .find_map(|claim| fs::canonicalize(&claim.state).ok())
+            })
+            .flatten();
+        let journal = canonical
+            .as_deref()
+            .map(crate::chat_runtime::deregister::deregistration);
+        let attribution = Attribution::Registries(registries.clone());
+        let mut candidate = None;
+        let mut unchecked = None;
+        if let Some((journal, code)) = journal
+            .as_ref()
+            .and_then(|journal| journal.code().map(|code| (journal, code)))
+        {
+            // Any journal makes the state no live candidate, and a
+            // corrupt bridge.json cannot hide it (#3085).
+            unchecked = Some(Unchecked {
+                path: canonical.clone().unwrap_or_else(|| first.state.clone()),
+                attribution,
+                reason: format!("a deregistration journal stands ({code})"),
+                gone: false,
+                code,
+                entry_name: first.entry_name.clone(),
+                source: Some(first.source),
+                deregistration_stage: journal.stage(),
+                destination: journal.destination(),
+                journal_bridge_id: match journal {
+                    crate::chat_runtime::deregister::Deregistration::Valid(value) => {
+                        value["plan"]["bridge_id"].as_str().map(str::to_owned)
+                    }
+                    _ => None,
+                },
+                deregistration_id: journal.deregistration_id(),
+            });
+        } else if registries.len() > 1 {
+            unchecked = Some(Unchecked {
+                path: first.state.clone(),
                 reason: format!(
                     "claimed for {} registries ({}); no read order may choose one",
                     registries.len(),
@@ -971,56 +1140,75 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
-                attribution: Attribution::Registries(registries),
+                attribution,
                 gone,
                 code: "conflict",
                 entry_name: first.entry_name.clone(),
                 source: Some(first.source),
+                deregistration_stage: None,
+                destination: None,
+                journal_bridge_id: None,
+                deregistration_id: None,
             });
-            continue;
-        }
-        let attribution = Attribution::Registries(registries);
-        if gone {
-            unchecked.push(Unchecked {
-                path: first.state,
+        } else if gone {
+            unchecked = Some(Unchecked {
+                path: first.state.clone(),
                 attribution,
                 reason: "the state is gone".to_owned(),
                 gone: true,
                 code: "gone",
                 entry_name: first.entry_name.clone(),
                 source: Some(first.source),
+                deregistration_stage: None,
+                destination: None,
+                journal_bridge_id: None,
+                deregistration_id: None,
             });
-            continue;
+        } else {
+            let place = canonical.clone().unwrap_or_else(|| first.state.clone());
+            match BridgeState::inspect(&place) {
+                Ok(bridge) => {
+                    candidate = Some(Candidate {
+                        state: place,
+                        registry: first.registry.clone(),
+                        source: first.source,
+                        agent: bridge.config().agent_name.clone(),
+                        entry_name: first.entry_name.clone(),
+                    });
+                }
+                Err(error) => {
+                    unchecked = Some(Unchecked {
+                        path: first.state.clone(),
+                        attribution,
+                        reason: format!("cannot inspect the bridge: {error}"),
+                        gone: false,
+                        code: "state_unreadable",
+                        entry_name: first.entry_name.clone(),
+                        source: Some(first.source),
+                        deregistration_stage: None,
+                        destination: None,
+                        journal_bridge_id: None,
+                        deregistration_id: None,
+                    });
+                }
+            }
         }
-        let canonical = group
-            .iter()
-            .find_map(|claim| fs::canonicalize(&claim.state).ok())
-            .unwrap_or_else(|| first.state.clone());
-        match BridgeState::inspect(&canonical) {
-            Ok(bridge) => found.push(Candidate {
-                state: canonical,
-                registry: first.registry,
-                source: first.source,
-                agent: bridge.config().agent_name.clone(),
-                entry_name: first.entry_name.clone(),
-            }),
-            Err(error) => unchecked.push(Unchecked {
-                path: first.state,
-                attribution,
-                reason: format!("cannot inspect the bridge: {error}"),
-                gone: false,
-                code: "state_unreadable",
-                entry_name: first.entry_name.clone(),
-                source: Some(first.source),
-            }),
-        }
+        judged.push(DiscoveryGroup {
+            claims: group,
+            registries,
+            canonical,
+            gone,
+            candidate,
+            unchecked,
+        });
     }
+    judged
 }
 
 /// Whether two registry paths name the same registry: physical identity,
 /// so a symlinked or bind-mount spelling still matches, with the absent
 /// rule of [`PathKey`] for a registry that does not stand.
-fn same_registry(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_registry(left: &Path, right: &Path) -> bool {
     path_key(left) == path_key(right)
 }
 
@@ -1081,11 +1269,26 @@ pub(crate) fn discovery_for_registry_with_index(
         let row = DiscoveryEvidence {
             code: item.code,
             scope,
-            bridge_id: matches!(item.code, "gone" | "conflict" | "state_unreadable")
-                .then(|| bridge_id(&item.path)),
+            bridge_id: matches!(
+                item.code,
+                "gone"
+                    | "conflict"
+                    | "state_unreadable"
+                    | "deregistration_incomplete"
+                    | "deregistered"
+                    | "deregistration_unreadable"
+            )
+            .then(|| {
+                item.journal_bridge_id
+                    .clone()
+                    .unwrap_or_else(|| bridge_id(&item.path))
+            }),
             path: item.path,
             entry_name: item.entry_name,
             source: item.source,
+            deregistration_stage: item.deregistration_stage,
+            destination: item.destination,
+            deregistration_id: item.deregistration_id,
         };
         if !evidence.contains(&row) {
             evidence.push(row);
@@ -1731,6 +1934,11 @@ fn migrate_state_with_index(
         Ok(metadata) => metadata,
         Err(error) => return refuse(format!("cannot inspect {}: {error}", old.display()), None),
     };
+    if let Ok(resolved) = fs::canonicalize(old) {
+        if let Err(error) = crate::chat_runtime::deregister::check_deregistration_fence(&resolved) {
+            return refuse(error.to_string(), None);
+        }
+    }
     if old_metadata.file_type().is_symlink() {
         let recorded = fs::read_link(old).unwrap_or_else(|_| old.to_path_buf());
         if old_metadata.uid() == euid() {
@@ -1927,6 +2135,10 @@ fn migrate_state_with_index(
         drop(lease);
         return (plan, 0);
     }
+    let _gate = match bridge.begin_mutation() {
+        Ok(gate) => gate,
+        Err(error) => return refuse(error.to_string(), Some(&target)),
+    };
     let old_canonical = fs::canonicalize(old).ok();
     if bridges_metadata.is_none() {
         match fs::DirBuilder::new().mode(0o700).create(&bridges) {
@@ -2054,7 +2266,7 @@ fn proved_bridges(bridges: &Path) -> Result<Option<fs::Metadata>, String> {
 
 /// Rename without replacing anything at the target, so a directory created between the
 /// plan and the move is a refusal, never silently replaced.
-fn rename_no_replace(old: &Path, new: &Path) -> io::Result<()> {
+pub(crate) fn rename_no_replace(old: &Path, new: &Path) -> io::Result<()> {
     let old_word = CString::new(old.as_os_str().as_bytes())
         .map_err(|_| io::Error::other("the old state path holds a NUL byte"))?;
     let new_word = CString::new(new.as_os_str().as_bytes())

@@ -51,7 +51,7 @@ pub struct HealthOptions {
 /// One `chat health` report.
 #[derive(Debug)]
 pub struct Health {
-    /// `ok`, `degraded`, `stalled` or `down`.
+    /// `ok`, `degraded`, `stalled`, `down` or `deregistered`.
     pub verdict: &'static str,
     /// The whole report, as `--json` prints it.
     pub document: Value,
@@ -60,12 +60,12 @@ pub struct Health {
 }
 
 impl Health {
-    /// The command's exit status: 0 when ok, [`EXIT_DEGRADED`], [`EXIT_STALLED`] or
-    /// [`EXIT_DOWN`].
+    /// The command's exit status: 0 when ok or deregistered, [`EXIT_DEGRADED`],
+    /// [`EXIT_STALLED`] or [`EXIT_DOWN`].
     #[must_use]
     pub fn exit_code(&self) -> i32 {
         match self.verdict {
-            "ok" => 0,
+            "ok" | "deregistered" => 0,
             "degraded" => EXIT_DEGRADED,
             "stalled" => EXIT_STALLED,
             _ => EXIT_DOWN,
@@ -241,6 +241,9 @@ pub struct BridgeRegistry {
 /// known (#791 chat-health-wrong-registry).
 #[must_use]
 pub fn bridge_registry(state_root: &Path) -> Option<BridgeRegistry> {
+    if chat_runtime::deregister::journal_present(state_root) {
+        return None;
+    }
     let runner = BridgeState::inspect(state_root)
         .ok()
         .and_then(|state| state.runner_pid());
@@ -475,6 +478,151 @@ struct Observed {
     now: u64,
 }
 
+/// The health of a journal-bearing state (#3085), or `None` when no
+/// journal stands. This reads the deregistration journal alone: no
+/// bridge configuration, status, plugin log, channel lock, request,
+/// registry record, target, or terminal backend is touched, so a
+/// clean archive cannot fail on work it deliberately retired and a
+/// damaged `bridge.json` cannot hide the journal. A valid complete
+/// archive is `deregistered` at exit 0; an incomplete, corrupt,
+/// future, or mismatched journal is `down` at exit 1, naming the
+/// stage where one is known. The document keeps the live report's
+/// keys, with null or empty facts where nothing was probed.
+pub(crate) fn journal_health(
+    state_root: &Path,
+    given: &Path,
+    options: HealthOptions,
+) -> Option<Health> {
+    journal_health_with_registry(
+        state_root,
+        json!({
+            "given": given,
+            "bridge": Value::Null,
+            "bridge_source": Value::Null,
+            "probed": Value::Null,
+        }),
+        options,
+    )
+}
+
+fn journal_health_with_registry(
+    state_root: &Path,
+    mut registry: Value,
+    options: HealthOptions,
+) -> Option<Health> {
+    registry["probed"] = Value::Null;
+    use chat_runtime::deregister::Deregistration;
+    let journal = chat_runtime::deregister::deregistration(state_root);
+    let (verdict, deregistration, problem, headline) = match &journal {
+        Deregistration::Absent => return None,
+        Deregistration::Unreadable => {
+            let problem = "its deregistration journal is unreadable (corrupt, future, or \
+                           mismatched), stage unreadable; it is not a live bridge"
+                .to_owned();
+            (
+                "down",
+                json!({
+                    "stage": "unreadable", "state": Value::Null, "bridge_id": Value::Null,
+                    "destination": Value::Null, "reason": Value::Null, "author": Value::Null,
+                    "deregistration_id": Value::Null,
+                }),
+                Some(problem.clone()),
+                format!("chat health: DOWN: {problem}"),
+            )
+        }
+        Deregistration::Valid(value) => {
+            let stage = value["stage"].as_str().unwrap_or("unreadable");
+            let destination = journal.destination();
+            let shown = destination
+                .as_ref()
+                .map(|path| format!("{path:?}"))
+                .unwrap_or_else(|| "an unknown destination".to_owned());
+            let deregistration = json!({
+                "stage": value["stage"],
+                "state": value["plan"]["state"],
+                "bridge_id": value["plan"]["bridge_id"],
+                "destination": value["plan"]["destination"],
+                "reason": value["reason"],
+                "author": value["author"],
+                "deregistration_id": value["deregistration_id"],
+            });
+            if stage == "complete" {
+                (
+                    "deregistered",
+                    deregistration,
+                    None,
+                    format!(
+                        "chat health: DEREGISTERED: a valid complete deregistration journal \
+                         archives this bridge at {shown}; it is not a live bridge, and no \
+                         target or terminal backend was probed"
+                    ),
+                )
+            } else {
+                let problem = format!(
+                    "its deregistration is incomplete at stage {stage}, destination {shown}; \
+                     it is not a live bridge, so rerun the original `chat deregister` apply \
+                     command"
+                );
+                (
+                    "down",
+                    deregistration,
+                    Some(problem.clone()),
+                    format!("chat health: DOWN: {problem}"),
+                )
+            }
+        }
+    };
+    let down: Vec<String> = problem.into_iter().collect();
+    let document = json!({
+        "schema": "agentctl-chat-health/v1",
+        "verdict": verdict,
+        "deregistration": deregistration,
+        "problems": {"down": down, "stalled": [], "degraded": []},
+        "owner_loop": {"last_turn_age_seconds": Value::Null, "stall_after_seconds": Value::Null},
+        "service": Value::Null,
+        "channels": [],
+        "event_stream": {
+            "last_item_age_seconds": Value::Null,
+            "checkpoint_age_seconds": Value::Null,
+            "stale_after_seconds": options.stale_after.as_secs(),
+            "cursor_present": Value::Null,
+            "runtime_evidence": Value::Null,
+            "gap_reconcile": Value::Null,
+        },
+        "target": Value::Null,
+        "last_admitted_at_millis": Value::Null,
+        "owner_channel": {
+            "last_stream_request_at_millis": Value::Null,
+            "last_uncarried_found_at_millis": Value::Null,
+            "rescan_budget_hold_first_at_millis": Value::Null,
+            "rescan_budget_hold_last_at_millis": Value::Null,
+            "silence_after_seconds": OWNER_SILENCE_AFTER.as_secs(),
+            "rescan_budget_hold_after_seconds": RESCAN_BUDGET_HOLD_AFTER.as_secs(),
+        },
+        "last_delivered_at_millis": Value::Null,
+        "last_reply_sent_at_millis": Value::Null,
+        "requests": {
+            "retained": Value::Null, "stalled": [], "uncertain": [],
+            "delivered_unanswered": [],
+        },
+        "unsent_replies": Value::Null,
+        "event_sinks": {"stranded_config": Value::Null},
+        "retry_loop_attempts": RETRY_LOOP_ATTEMPTS,
+        "reply_breaker": Value::Null,
+        "service_health": Value::Null,
+        "repoint": Value::Null,
+        "registry": registry,
+        "binding": Value::Null,
+        "reply_source": Value::Null,
+        "held_replies": Value::Null,
+    });
+    Some(Health {
+        verdict,
+        document,
+        text: format!("{headline}\n"),
+    })
+}
+
 /// Build the `chat health` report for the bridge state at `state_root`, with `manager` on the
 /// registry `registry` chose ([`choose_registry`]).
 pub fn health<A: ManagedApi + ?Sized>(
@@ -483,6 +631,11 @@ pub fn health<A: ManagedApi + ?Sized>(
     options: HealthOptions,
     registry: RegistryChoice,
 ) -> Result<Health, ChatServiceError> {
+    if let Some(report) =
+        journal_health_with_registry(state_root, registry.document.clone(), options)
+    {
+        return Ok(report);
+    }
     let state = BridgeState::inspect(state_root)?;
     let now = chat_runtime::unix_millis();
     let runner = state.runner_pid();
@@ -512,6 +665,13 @@ pub fn health<A: ManagedApi + ?Sized>(
         registry,
         now,
     };
+    // A journal that appeared during the reads wins over facts read
+    // from a state that is no longer live.
+    if let Some(report) =
+        journal_health_with_registry(state_root, observed.registry.document.clone(), options)
+    {
+        return Ok(report);
+    }
     Ok(assess(observed, options))
 }
 
@@ -987,6 +1147,8 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
             ));
         }
     }
+    // A journal never reaches here: `health` judges it alone,
+    // before and after the live reads.
     let verdict = if !problems.down.is_empty() {
         "down"
     } else if !problems.stalled.is_empty() {
@@ -1206,6 +1368,7 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
     let document = json!({
         "schema": "agentctl-chat-health/v1",
         "verdict": verdict,
+        "deregistration": status["deregistration"],
         "problems": {
             "down": problems.down,
             "stalled": problems.stalled,
@@ -2105,5 +2268,83 @@ mod tests {
         let health = assess(observed, options());
         assert_eq!(health.verdict, "ok", "{}", health.text);
         assert!(health.text.contains("last item unknown"));
+    }
+
+    /// One journal the validator accepts, at the state itself.
+    fn write_journal(state: &Path, stage: &str) {
+        use sha2::{Digest as _, Sha256};
+        use std::os::unix::fs::MetadataExt as _;
+        let canonical = std::fs::canonicalize(state).unwrap();
+        let metadata = std::fs::metadata(&canonical).unwrap();
+        // Compact, with sorted keys, exactly as the digest reads it.
+        let plan = format!(
+            "{{\"bridge_alerts_opt_out\":[],\"bridge_id\":\"0123456789abcdef\",\
+             \"bridge_json_sha256\":\"{}\",\"claims\":[],\"destination\":{},\"device\":\"{}\",\
+             \"discovery\":{{}},\"inert_evidence\":{{}},\"inode\":\"{}\",\"open_requests\":[],\
+             \"open_work\":{{}},\"registry\":\"/registry\",\"restore_units\":{{}},\"state\":{},\
+             \"successor\":null,\"target_agent\":\"coord\",\"unknown_state_entries\":0}}",
+            "0".repeat(64),
+            serde_json::to_string(&canonical.with_file_name("archive")).unwrap(),
+            metadata.dev(),
+            metadata.ino(),
+            serde_json::to_string(&canonical).unwrap(),
+        );
+        let digest = Sha256::digest(plan.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let journal = json!({
+            "schema": "agentctl-chat-deregistration/v1",
+            "deregistration_id": "0123456789abcdef0123456789abcdef",
+            "stage": stage,
+            "plan": serde_json::from_str::<Value>(&plan).unwrap(),
+            "plan_sha256": digest,
+            "reason": "replaced", "author": "operator",
+            "write_off_open_work": true, "requires_write_off": true,
+            "queue_rows": [], "claim_outcomes": [],
+            "started_at_millis": 1, "updated_at_millis": 2,
+            "completed_at_millis": if stage == "complete" { json!(2) } else { Value::Null },
+            "blocked_reason": Value::Null,
+        });
+        let path = state.join("deregistration.json");
+        std::fs::write(&path, journal.to_string()).unwrap();
+        // The journal reader refuses any group or other bits, so
+        // an ordinary umask must not decide this fixture (#3085).
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn a_complete_archive_is_deregistered_without_any_probe() {
+        // #3085: the journal alone judges it. The state holds no
+        // bridge.json at all, so any configuration, plugin, channel,
+        // request, or target read would fail this test outright.
+        let root = crate::chat_runtime::tests::temporary("health-deregistered");
+        let state = root.join("state");
+        std::fs::create_dir(&state).unwrap();
+        write_journal(&state, "complete");
+        let health = journal_health(&state, Path::new("/registry"), options()).unwrap();
+        assert_eq!(health.verdict, "deregistered", "{}", health.text);
+        assert_eq!(health.exit_code(), 0);
+        assert_eq!(health.document["deregistration"]["stage"], "complete");
+        assert_eq!(health.document["target"], Value::Null);
+        assert_eq!(health.document["registry"]["probed"], Value::Null);
+        assert!(health.document["problems"]["down"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+
+        write_journal(&state, "planned");
+        let health = journal_health(&state, Path::new("/registry"), options()).unwrap();
+        assert_eq!(health.verdict, "down", "{}", health.text);
+        assert_eq!(health.exit_code(), 1);
+        assert!(health.text.contains("stage planned"), "{}", health.text);
+
+        std::fs::write(state.join("deregistration.json"), "{").unwrap();
+        let health = journal_health(&state, Path::new("/registry"), options()).unwrap();
+        assert_eq!(health.verdict, "down", "{}", health.text);
+        assert_eq!(health.exit_code(), 1);
+        assert_eq!(health.document["deregistration"]["stage"], "unreadable");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

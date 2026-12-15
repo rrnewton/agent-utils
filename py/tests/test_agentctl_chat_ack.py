@@ -501,10 +501,12 @@ def test_state_flag_works_before_or_after_command_and_legacy_default_is_preserve
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     states: list[Path] = []
+    read_only_calls: list[bool] = []
 
     class StatusBridge:
-        def __init__(self, state: Path) -> None:
+        def __init__(self, state: Path, *, read_only: bool = False) -> None:
             states.append(state)
+            read_only_calls.append(read_only)
 
         def status(self) -> dict[str, object]:
             return {}
@@ -515,3 +517,6 @@ def test_state_flag_works_before_or_after_command_and_legacy_default_is_preserve
     assert chat_module.run_cli(["status"]) == 0
     assert chat_module.main(["status"]) == 0
     assert states == [tmp_path, tmp_path, Path(".agentctl/.chat"), Path(".herdr-chat")]
+    # A status read creates no directories or lock files (#3085
+    # chat-bridge-deregister), so every call above asks for read-only.
+    assert read_only_calls == [True, True, True, True]

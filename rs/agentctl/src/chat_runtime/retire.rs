@@ -97,7 +97,7 @@ pub struct RetireOutcome {
 
 /// What one queue says about whether the prompt was or could still be typed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Verdict {
+pub(super) enum Verdict {
     /// No copy was typed, and none can be.
     NotTyped,
     /// A copy may have been typed.
@@ -125,13 +125,30 @@ impl Verdict {
     fn needs_force(self) -> bool {
         matches!(self, Self::TombstoneOnly | Self::Unknown)
     }
+
+    /// The closed code deregister journals. Retire keeps its words above.
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::NotTyped => "not_typed",
+            Self::MayHaveBeenTyped => "may_have_been_typed",
+            Self::TombstoneOnly => "tombstone_only",
+            Self::Unknown => "unknown",
+            Self::Typed => "typed",
+        }
+    }
 }
 
-/// One queue's evidence.
-struct Evidence {
-    queue: String,
-    state: String,
-    verdict: Verdict,
+/// One queue's evidence, shared by retire and deregister (#3085).
+/// `state` is retire's human wording and may hold a raw error; only
+/// `state_code` and [`Verdict::code`] may stand in a deregister plan.
+#[derive(Clone, Debug)]
+pub(super) struct Evidence {
+    pub(super) queue: String,
+    pub(super) state: String,
+    pub(super) state_code: String,
+    pub(super) kind: &'static str,
+    pub(super) generation: Option<crate::chat_stranded::Generation>,
+    pub(super) verdict: Verdict,
 }
 
 impl Evidence {
@@ -151,79 +168,347 @@ fn message_state_name(state: Option<agent_queue::queue::MessageState>) -> &'stat
     }
 }
 
+/// Retire words, a closed state code, and the verdict for one queue.
+pub(super) type QueueObservation = (String, String, Verdict);
+
 /// What the live queue `queue` says about `message_id` before anything is written to it.
-fn read_live(queue: &Path, message_id: &str) -> (String, Verdict) {
+fn read_live(queue: &Path, message_id: &str) -> QueueObservation {
     use agent_queue::queue::MessageState;
     match agent_queue::queue::message_state(queue, message_id) {
-        Ok(Some(MessageState::Processed)) => ("processed".to_owned(), Verdict::Typed),
-        Ok(Some(MessageState::Inflight)) => ("in flight".to_owned(), Verdict::TombstoneOnly),
+        Ok(Some(MessageState::Processed)) => (
+            "processed".to_owned(),
+            "processed".to_owned(),
+            Verdict::Typed,
+        ),
+        Ok(Some(MessageState::Inflight)) => (
+            "in flight".to_owned(),
+            "inflight".to_owned(),
+            Verdict::TombstoneOnly,
+        ),
         Ok(Some(MessageState::Failed)) => (
             "failed (possibly submitted)".to_owned(),
+            "failed".to_owned(),
             Verdict::MayHaveBeenTyped,
         ),
-        Ok(state @ (None | Some(MessageState::Pending | MessageState::Cancelled))) => {
-            (message_state_name(state).to_owned(), Verdict::NotTyped)
-        }
-        Err(error) => (format!("unreadable: {error}"), Verdict::Unknown),
+        Ok(state @ (None | Some(MessageState::Pending | MessageState::Cancelled))) => (
+            message_state_name(state).to_owned(),
+            message_state_name(state).to_owned(),
+            Verdict::NotTyped,
+        ),
+        Err(error) => (
+            format!("unreadable: {error}"),
+            "unreadable".to_owned(),
+            Verdict::Unknown,
+        ),
     }
 }
 
 /// Tombstone `message_id` in the live queue `queue`, then say what the queue knows.
-fn tombstone_live(queue: &Path, message_id: &str, reason: &str) -> (String, Verdict) {
+pub(super) fn tombstone_live(queue: &Path, message_id: &str, reason: &str) -> QueueObservation {
     use agent_queue::queue::{CancelOutcome, MessageState};
     let after = || agent_queue::queue::message_state(queue, message_id);
     match agent_queue::queue::cancel(queue, message_id, reason) {
-        Ok(CancelOutcome::SetAside) => ("set aside untyped".to_owned(), Verdict::NotTyped),
-        Ok(CancelOutcome::Unknown) => ("absent; tombstone written".to_owned(), Verdict::NotTyped),
+        Ok(CancelOutcome::SetAside) => (
+            "set aside untyped".to_owned(),
+            "set_aside_untyped".to_owned(),
+            Verdict::NotTyped,
+        ),
+        Ok(CancelOutcome::Unknown) => (
+            "absent; tombstone written".to_owned(),
+            "absent_tombstone_written".to_owned(),
+            Verdict::NotTyped,
+        ),
         Ok(CancelOutcome::AlreadyCancelled) => match after() {
-            Ok(Some(MessageState::Processed)) => ("processed".to_owned(), Verdict::Typed),
+            Ok(Some(MessageState::Processed)) => (
+                "processed".to_owned(),
+                "processed".to_owned(),
+                Verdict::Typed,
+            ),
             Ok(state) => (
                 format!("already set aside ({})", message_state_name(state)),
+                "already_set_aside".to_owned(),
                 Verdict::NotTyped,
             ),
-            Err(error) => (format!("unreadable: {error}"), Verdict::Unknown),
+            Err(error) => (
+                format!("unreadable: {error}"),
+                "unreadable".to_owned(),
+                Verdict::Unknown,
+            ),
         },
         // A drain took the queue after it was read: the copy may be typed before the drain
         // checks the tombstone, so the retirement goes ahead as "may have been delivered".
         Ok(CancelOutcome::Pending) => (
             "pending while a drain holds the queue; tombstone written".to_owned(),
+            "pending_tombstone_written".to_owned(),
             Verdict::MayHaveBeenTyped,
         ),
         Ok(CancelOutcome::Inflight) => (
             "in flight; tombstone written".to_owned(),
+            "inflight_tombstone_written".to_owned(),
             Verdict::MayHaveBeenTyped,
         ),
         Ok(CancelOutcome::TooLate) => match after() {
-            Ok(Some(MessageState::Processed)) => ("processed".to_owned(), Verdict::Typed),
+            Ok(Some(MessageState::Processed)) => (
+                "processed".to_owned(),
+                "processed".to_owned(),
+                Verdict::Typed,
+            ),
             Ok(state) => (
                 format!("{} (possibly submitted)", message_state_name(state)),
+                if state == Some(MessageState::Failed) {
+                    "failed".to_owned()
+                } else {
+                    "possibly_submitted".to_owned()
+                },
                 Verdict::MayHaveBeenTyped,
             ),
-            Err(error) => (format!("unreadable: {error}"), Verdict::MayHaveBeenTyped),
+            Err(error) => (
+                format!("unreadable: {error}"),
+                "unreadable".to_owned(),
+                Verdict::MayHaveBeenTyped,
+            ),
         },
-        Err(error) => (format!("tombstone not written: {error}"), Verdict::Unknown),
+        Err(error) => (
+            format!("tombstone not written: {error}"),
+            "tombstone_not_written".to_owned(),
+            Verdict::Unknown,
+        ),
     }
 }
 
 /// What an archived queue, which nothing drains again, says about `message_id`.
-fn read_archived(queue: &Path, message_id: &str) -> (String, Verdict) {
+fn read_archived(queue: &Path, message_id: &str) -> QueueObservation {
     use agent_queue::queue::MessageState;
     match agent_queue::queue::message_state(queue, message_id) {
-        Ok(state @ (None | Some(MessageState::Cancelled))) => {
-            (message_state_name(state).to_owned(), Verdict::NotTyped)
-        }
-        Ok(Some(MessageState::Processed)) => ("processed".to_owned(), Verdict::Typed),
+        Ok(state @ (None | Some(MessageState::Cancelled))) => (
+            message_state_name(state).to_owned(),
+            message_state_name(state).to_owned(),
+            Verdict::NotTyped,
+        ),
+        Ok(Some(MessageState::Processed)) => (
+            "processed".to_owned(),
+            "processed".to_owned(),
+            Verdict::Typed,
+        ),
         Ok(state @ Some(MessageState::Inflight | MessageState::Failed)) => (
+            message_state_name(state).to_owned(),
             message_state_name(state).to_owned(),
             Verdict::MayHaveBeenTyped,
         ),
         // A revive may still be carrying this copy into its successor's queue.
         Ok(Some(MessageState::Pending)) => (
             "pending (a revive may still carry it into its successor's queue)".to_owned(),
+            "pending".to_owned(),
             Verdict::TombstoneOnly,
         ),
-        Err(error) => (format!("unreadable: {error}"), Verdict::Unknown),
+        Err(error) => (
+            format!("unreadable: {error}"),
+            "unreadable".to_owned(),
+            Verdict::Unknown,
+        ),
     }
+}
+
+/// Every generation token reachable from `token` through a rename's
+/// exact record, a revive edge, or a live record's former tokens.
+/// Classification names the outcome; this keeps every ambiguous or
+/// dead-chain candidate whose queue could still hold the prompt,
+/// which a display resolution alone loses (#3085).
+fn reachable_tokens(
+    registry: &crate::chat_stranded::Registry,
+    token: Option<&str>,
+) -> BTreeSet<String> {
+    let mut reached: BTreeSet<String> = token.iter().map(|token| (*token).to_owned()).collect();
+    for _ in 0..16 {
+        let mut added = Vec::new();
+        for generation in registry.live.iter().chain(&registry.archived) {
+            let successor = generation
+                .revived_from
+                .as_ref()
+                .is_some_and(|from| reached.contains(from))
+                || generation
+                    .former_tokens
+                    .iter()
+                    .any(|former| reached.contains(former));
+            if successor && !reached.contains(&generation.token) {
+                added.push(generation.token.clone());
+            }
+        }
+        if added.is_empty() {
+            break;
+        }
+        reached.extend(added);
+    }
+    reached
+}
+
+/// The one queue derivation retire and deregister share (#3085):
+/// generation resolution through a rename or revive, every ambiguous
+/// candidate, the recorded name and its live alias, archived queues
+/// of the generation and revive chain, and adapters with no queue
+/// this command reads. `unproved_registry` is retire's synthetic
+/// unknown row where no queue answers and the state's home registry
+/// is not proved; deregister passes `None`, because its discovery
+/// claim proves the registry. A `JournalWait` derives no queue.
+/// Callers keep their phase gates and outcomes.
+pub(super) fn derive_queue_rows(
+    registry: &crate::chat_stranded::Registry,
+    resolution: &crate::chat_stranded::Resolution,
+    agent: &str,
+    token: Option<&str>,
+    message_id: &str,
+    now_seconds: f64,
+    unproved_registry: Option<&Path>,
+) -> Vec<Evidence> {
+    if matches!(
+        resolution,
+        crate::chat_stranded::Resolution::JournalWait { .. }
+    ) {
+        return Vec::new();
+    }
+    let reached = reachable_tokens(registry, token);
+    let mut names: Vec<String> = match resolution {
+        crate::chat_stranded::Resolution::Ambiguous { candidates, .. } => candidates
+            .iter()
+            .filter(|name| registry.live_named(name).is_some())
+            .cloned()
+            .collect(),
+        other => other.live_target().map(str::to_owned).into_iter().collect(),
+    };
+    names.push(agent.to_owned());
+    if let Some(alias) = registry.alias_of(agent, now_seconds) {
+        names.push(alias.new.clone());
+    }
+    for generation in &registry.live {
+        if reached.contains(&generation.token) {
+            names.push(generation.name.clone());
+        }
+    }
+    let mut live: Vec<&crate::chat_stranded::Generation> = Vec::new();
+    for name in &names {
+        if let Some(generation) = registry.live_named(name) {
+            if !live.iter().any(|known| known.name == generation.name) {
+                live.push(generation);
+            }
+        }
+    }
+    let mut evidence = Vec::new();
+    for generation in live {
+        let (state, state_code, verdict) = match (&generation.queue, generation.queue_backed()) {
+            (Some(queue), true) => read_live(queue, message_id),
+            _ => (
+                format!(
+                    "not read ({} keeps no queue this command reads)",
+                    generation.adapter
+                ),
+                if generation.adapter == crate::headless::ADAPTER {
+                    "not_read_headless".to_owned()
+                } else if generation.adapter == "agentcloud" {
+                    "not_read_cloud".to_owned()
+                } else {
+                    "not_read".to_owned()
+                },
+                Verdict::Unknown,
+            ),
+        };
+        evidence.push(Evidence {
+            queue: generation.place(),
+            state,
+            state_code,
+            kind: "live",
+            generation: Some(generation.clone()),
+            verdict,
+        });
+    }
+    for generation in registry
+        .archived
+        .iter()
+        .filter(|generation| reached.contains(&generation.token))
+    {
+        // The same adapter judgment a live row gets: a headless or
+        // cloud archived prompt, and a single-file record with no
+        // queue at all, are unknown, never absent.
+        let (state, state_code, verdict) = match (&generation.queue, generation.queue_backed()) {
+            (Some(queue), true) => read_archived(queue, message_id),
+            _ => (
+                format!(
+                    "not read ({} keeps no queue this command reads)",
+                    generation.adapter
+                ),
+                if generation.adapter == crate::headless::ADAPTER {
+                    "not_read_headless".to_owned()
+                } else if generation.adapter == "agentcloud" {
+                    "not_read_cloud".to_owned()
+                } else {
+                    "not_read".to_owned()
+                },
+                Verdict::Unknown,
+            ),
+        };
+        evidence.push(Evidence {
+            queue: generation.place(),
+            state,
+            state_code,
+            kind: "archived",
+            generation: Some(generation.clone()),
+            verdict,
+        });
+    }
+    // What the registry snapshot could not read is unknown queue
+    // evidence, not an absent generation: an unreadable target
+    // derived no rows at all, so a pending prompt archived as
+    // though no queue answered. Any named agent's damage stays
+    // unknown even beside a found target (#3085), because
+    // `reachable_tokens` exists to reach generations beyond that
+    // resolution and a corrupt successor may name the target in
+    // `former_tokens`; a record that cannot be read cannot prove
+    // it does not join the chain. A listing, archive, alias, or
+    // journal problem can hide a queue or a journal wait the same
+    // way. Two notes are not queue damage: the empty registry is
+    // information, and abandoned attempts are read for token
+    // masking alone, so their listing can hide no queue and must
+    // not make retire demand `--force`.
+    let unreadable: Vec<&String> = registry
+        .problems
+        .iter()
+        .filter(|problem| {
+            !problem.starts_with("the registry holds no agents")
+                && !problem.starts_with("the registry's abandoned ")
+        })
+        .collect();
+    if !unreadable.is_empty() {
+        evidence.push(Evidence {
+            queue: format!("{agent} (registry)"),
+            state: format!(
+                "unreadable: {}",
+                unreadable
+                    .iter()
+                    .map(|problem| problem.as_str())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            ),
+            state_code: "registry_unreadable".to_owned(),
+            kind: "registry",
+            generation: None,
+            verdict: Verdict::Unknown,
+        });
+    }
+    if evidence.is_empty() {
+        if let Some(path) = unproved_registry {
+            evidence.push(Evidence {
+                queue: format!("--registry {}", path.display()),
+                state: format!(
+                    "no queue answers for {agent} there, and this bridge state does not live \
+                     under that registry, so it is not known to be the one the bridge delivers into"
+                ),
+                state_code: "unproved_registry".to_owned(),
+                kind: "unproved_registry",
+                generation: None,
+                verdict: Verdict::Unknown,
+            });
+        }
+    }
+    evidence
 }
 
 /// What the retirement left in `queue` for `message_id`: the item set aside for good, or a
@@ -239,22 +524,25 @@ fn queue_change(queue: &Path, message_id: &str, state: &str) -> Option<&'static 
 }
 
 /// Whether `generation`'s registry entry still holds it, just before a tombstone goes into its
-/// queue: its record is in place with the same token, so the tombstone cannot recreate a
-/// directory that a rename has just moved away.
-fn still_registered(generation: &crate::chat_stranded::Generation) -> bool {
+/// queue: its record is in place with the same token and adapter, so the tombstone cannot
+/// recreate a directory that a rename has just moved away, and a generation that became
+/// headless or cloud since it was judged is not tombstoned in a queue it no longer drains.
+pub(super) fn still_registered(generation: &crate::chat_stranded::Generation) -> bool {
     let Some(directory) = generation.queue.as_deref().and_then(Path::parent) else {
         return false;
     };
     std::fs::read(directory.join("agent.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|value| {
-            value
-                .get("token")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
+        .is_some_and(|value| {
+            value.get("token").and_then(Value::as_str) == Some(generation.token.as_str())
+                && value
+                    .get("adapter")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    == generation.adapter
+                && generation.queue_backed()
         })
-        .is_some_and(|token| token == generation.token)
 }
 
 /// What a refusal says once something was written to a queue.
@@ -292,6 +580,7 @@ impl BridgeState {
             return Err(ChatRuntimeError::invalid("a retirement needs a reason"));
         }
         validate_optional_single_line_or_multiline(request.reason, "retirement reason", 2_000)?;
+        let _gate = self.begin_mutation()?;
         let key = if valid_key(request.identifier) {
             request.identifier.to_owned()
         } else {
@@ -455,75 +744,24 @@ impl BridgeState {
                 &[],
             );
         }
-        // Every registered agent whose queue could still type the prompt: the generation the
-        // request resolves to, and whoever the recorded name, or a live alias of it, reaches now,
-        // since a bridge delivers by the recorded name.
-        let mut names: Vec<String> = match &resolution {
-            crate::chat_stranded::Resolution::Ambiguous { candidates, .. } => candidates.clone(),
-            other => other.live_target().map(str::to_owned).into_iter().collect(),
-        };
-        names.push(agent.clone());
-        if let Some(alias) = registry.alias_of(&agent, now_seconds) {
-            names.push(alias.new.clone());
-        }
-        let mut live: Vec<&crate::chat_stranded::Generation> = Vec::new();
-        for name in &names {
-            if let Some(generation) = registry.live_named(name) {
-                if !live.iter().any(|known| known.name == generation.name) {
-                    live.push(generation);
-                }
-            }
-        }
         let message_id = record.delivery_message_id.clone();
-        // Read every queue before anything is written to one.
-        let mut evidence = Vec::new();
-        for generation in &live {
-            let (state, verdict) = match (&generation.queue, generation.queue_backed()) {
-                (Some(queue), true) => read_live(queue, &message_id),
-                _ => (
-                    format!(
-                        "not read ({} keeps no queue this command reads)",
-                        generation.adapter
-                    ),
-                    Verdict::Unknown,
-                ),
-            };
-            evidence.push(Evidence {
-                queue: generation.place(),
-                state,
-                verdict,
-            });
-        }
-        let mut tokens: Vec<&str> = record.target_token.iter().map(String::as_str).collect();
-        if let crate::chat_stranded::Resolution::Revived { chain, .. } = &resolution {
-            tokens.extend(chain.iter().map(String::as_str));
-        }
-        for generation in registry
-            .archived
+        // Read every queue before anything is written to one. With no
+        // queue to read, a registry the state does not live under is
+        // not known to be the one its bridge delivers into.
+        let mut evidence = derive_queue_rows(
+            &registry,
+            &resolution,
+            &agent,
+            record.target_token.as_deref(),
+            &message_id,
+            now_seconds,
+            home.is_none().then_some(request.registry),
+        );
+        let live: Vec<crate::chat_stranded::Generation> = evidence
             .iter()
-            .filter(|generation| tokens.contains(&generation.token.as_str()))
-        {
-            if let Some(queue) = &generation.queue {
-                let (state, verdict) = read_archived(queue, &message_id);
-                evidence.push(Evidence {
-                    queue: generation.place(),
-                    state,
-                    verdict,
-                });
-            }
-        }
-        // With no queue to read, a registry the state does not live under is not known to be the
-        // one its bridge delivers into.
-        if evidence.is_empty() && home.is_none() {
-            evidence.push(Evidence {
-                queue: format!("--registry {}", request.registry.display()),
-                state: format!(
-                    "no queue answers for {agent} there, and this bridge state does not live \
-                     under that registry, so it is not known to be the one the bridge delivers into"
-                ),
-                verdict: Verdict::Unknown,
-            });
-        }
+            .filter(|row| row.kind == "live")
+            .filter_map(|row| row.generation.clone())
+            .collect();
         if let Some(found) = evidence
             .iter()
             .find(|found| found.verdict == Verdict::Typed)
@@ -603,11 +841,13 @@ impl BridgeState {
                     &changed,
                 );
             }
-            let (state, verdict) = tombstone_live(queue, &message_id, &tombstone_reason);
+            let (state, state_code, verdict) =
+                tombstone_live(queue, &message_id, &tombstone_reason);
             if let Some(change) = queue_change(queue, &message_id, &state) {
                 changed.push(json!({"queue": generation.place(), "change": change}));
             }
             evidence[index].state = state;
+            evidence[index].state_code = state_code;
             evidence[index].verdict = verdict;
         }
         if let Some(found) = evidence
@@ -656,8 +896,7 @@ impl BridgeState {
         hooks::run(&hooks::BEFORE_WRITE);
         // The write, under the state lock, only if the request still waits as it was read.
         let written = {
-            let state_lock =
-                agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+            let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
             let mut current = self.read_request(&key)?;
@@ -787,8 +1026,7 @@ impl BridgeState {
             2_000,
         );
         {
-            let state_lock =
-                agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+            let state_lock = self.state_lock_for_mutation()?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
             let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
             let mut current = self.read_request(key)?;

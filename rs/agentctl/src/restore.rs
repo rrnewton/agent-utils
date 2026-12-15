@@ -13186,6 +13186,7 @@ mod tests {
             liaison_marked: Default::default(),
             parents: BTreeMap::from([("lane-a".to_owned(), "sub".to_owned())]),
             thread_pinned: std::collections::BTreeSet::from(["pinned-one".to_owned()]),
+            unchecked_bridges: Vec::new(),
         };
         let keys = facts.key_map(&[
             "lane-a".to_owned(),

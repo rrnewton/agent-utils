@@ -736,6 +736,161 @@ fn rename_reports_unchecked_bridges_prominently() {
 }
 
 #[test]
+fn rename_scan_creates_no_lock_and_a_journal_or_writer_is_unchecked() {
+    // #3085: the scan is a read. It makes neither lock file, a
+    // writer holding the state lock refuses it unchecked instead of
+    // blocking through an apply, and a journal refuses the rename.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    for name in [".state.lock", ".mutation.lock"] {
+        let _ = fs::remove_file(state_dir.join(name));
+    }
+    let manager = fixture.manager();
+    // A tokened binding matches by token, not name, so the scan
+    // needs the worker's token the way production passes it.
+    let tokens = vec![record(&fixture, "worker")["token"]
+        .as_str()
+        .unwrap()
+        .to_owned()];
+    let scan = manager.scan_chat_bindings("worker", &tokens, &[]).unwrap();
+    assert_eq!(scan.matched.len(), 1);
+    assert!(!state_dir.join(".state.lock").exists());
+    assert!(!state_dir.join(".mutation.lock").exists());
+
+    let lock_path = state_dir.join(".state.lock");
+    fs::write(&lock_path, "").unwrap();
+    fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let holder = fs::File::open(&lock_path).unwrap();
+    FileExt::lock_exclusive(&holder).unwrap();
+    let error = manager.scan_chat_bindings("worker", &tokens, &[]).err().expect("scan refuses");
+    assert!(error.to_string().contains("unchecked"), "{error}");
+    drop(holder);
+
+    // A pipe at the lock path refuses as damaged (#3085); without
+    // O_NONBLOCK this scan hung forever instead.
+    fs::remove_file(&lock_path).unwrap();
+    let name = std::ffi::CString::new(lock_path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `name` is a valid NUL-terminated path; mkfifo only creates the node.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
+    let error = manager.scan_chat_bindings("worker", &tokens, &[]).err().expect("scan refuses");
+    assert!(
+        error
+            .to_string()
+            .contains("not a private owner-only regular file"),
+        "{error}"
+    );
+    fs::remove_file(&lock_path).unwrap();
+
+    fs::write(state_dir.join("deregistration.json"), "{").unwrap();
+    let error = manager.rename("worker", "reviewer").unwrap_err();
+    assert!(error.to_string().contains("unchecked"), "{error}");
+    assert!(
+        error.to_string().contains("deregistration journal"),
+        "{error}"
+    );
+}
+
+#[test]
+fn rename_refuses_an_explicitly_named_valid_archive() {
+    // #3085: discovery refuses a journal by code, which the scan
+    // test above covers with a corrupt one. An explicitly named,
+    // unclaimed archive never reaches discovery, so it goes
+    // through `read_rename_bindings` instead, and a valid complete
+    // journal has to refuse there too: its bindings were written
+    // off, not judged empty, and no rename may write them.
+    use crate::chat_runtime::deregister::{deregister, DeregisterOptions};
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let state_dir = bound_bridge(&fixture);
+    let dry = DeregisterOptions {
+        registry: registry(&fixture),
+        bridge: Some("bridge-1".to_owned()),
+        bridge_state: None,
+        successor_state: None,
+        archive_to: None,
+        apply: false,
+        expected_bridge_id: None,
+        expected_state: None,
+        expected_plan_sha256: None,
+        reason: None,
+        by: None,
+        default_author: "operator".to_owned(),
+        write_off_open_work: false,
+        now_millis: 1_700_000_000_000,
+        index: None,
+    };
+    let (report, code) = deregister(&dry).unwrap();
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["requires_write_off"], true, "{report}");
+    assert_eq!(
+        report["plan"]["open_work"]["active_thread_bindings"]["count"], 1,
+        "{report}"
+    );
+    let apply = DeregisterOptions {
+        bridge: None,
+        bridge_state: Some(PathBuf::from(report["state"].as_str().unwrap())),
+        archive_to: Some(PathBuf::from(report["destination"].as_str().unwrap())),
+        apply: true,
+        expected_bridge_id: Some(report["bridge_id"].as_str().unwrap().to_owned()),
+        expected_state: Some(format!(
+            "{}:{}",
+            report["plan"]["device"].as_str().unwrap(),
+            report["plan"]["inode"].as_str().unwrap()
+        )),
+        expected_plan_sha256: Some(report["plan_sha256"].as_str().unwrap().to_owned()),
+        reason: Some("replaced".to_owned()),
+        write_off_open_work: true,
+        ..dry
+    };
+    let archive = apply.archive_to.clone().unwrap();
+    let (done, code) = deregister(&apply).unwrap();
+    assert_eq!(code, 0, "{done}");
+    assert_eq!(done["stage"], "complete", "{done}");
+    assert!(!state_dir.exists(), "nothing claims the archive");
+    assert!(archive.join("deregistration.json").is_file());
+    let bindings_before = fs::read(archive.join("thread-bindings.json")).unwrap();
+    let posts_before =
+        fs::read_dir(archive.join("bang-posts")).map_or(0, |entries| entries.count());
+
+    // Moving the bindings is the action that would write, so it is
+    // the one that has to refuse.
+    let error = fixture
+        .manager()
+        .rename_with_bindings(
+            "worker",
+            "reviewer",
+            None,
+            RenameBindings::Move,
+            std::slice::from_ref(&archive),
+        )
+        .expect_err("a valid archive refuses the rename");
+    let message = error.to_string();
+    assert!(message.contains("unchecked"), "{message}");
+    assert!(
+        message.contains("deregistration journal (deregistered stage complete)"),
+        "{message}"
+    );
+    assert_eq!(journal_count(&fixture), 0, "no rename journal");
+    assert!(registry(&fixture).join("agents/worker").exists());
+    assert!(!registry(&fixture).join("agents/reviewer").exists());
+    assert_eq!(record(&fixture, "worker")["name"], "worker");
+    assert_eq!(
+        fs::read(archive.join("thread-bindings.json")).unwrap(),
+        bindings_before,
+        "the binding was not written"
+    );
+    let bindings = bridge_bindings(&archive);
+    assert_eq!(bindings[0].agent_name, "worker");
+    assert!(bindings[0].is_active());
+    assert_eq!(
+        fs::read_dir(archive.join("bang-posts")).map_or(0, |entries| entries.count()),
+        posts_before,
+        "no rename notice was queued in the archive"
+    );
+}
+
+#[test]
 fn an_interrupted_binding_move_reruns_exactly_once_and_plain_journals_carry_no_binding_keys() {
     // #2818: the journal records the action; a crash before the
     // binding step is finished by the exact rerun, one notice only.

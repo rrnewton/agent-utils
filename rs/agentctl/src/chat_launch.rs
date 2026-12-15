@@ -773,6 +773,27 @@ fn refuse_python_format_state(state: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The shared mutation gate for state that already stands, held
+/// for the whole launch (#3085): an archive refuses before the
+/// coordinator is spawned or adopted, and no deregistration can
+/// journal or rename the state under the spawn, the registration,
+/// or the `bridge.log` writes. State that doesn't stand is fenced
+/// only, because a gate file would make a pre-created empty
+/// directory non-empty and initialization would refuse it; launch
+/// takes the gate as soon as the state stands.
+fn mutation_gate_for_launch(
+    state: &Path,
+) -> Result<Option<crate::chat_runtime::deregister::MutationGuard>> {
+    if state.join("bridge.json").exists() {
+        Ok(Some(crate::chat_runtime::deregister::begin_mutation_at(
+            state,
+        )?))
+    } else {
+        crate::chat_runtime::deregister::check_deregistration_fence(state)?;
+        Ok(None)
+    }
+}
+
 /// Options for one `chat launch` invocation.
 pub struct LaunchOptions {
     /// Bridge state directory to create or reopen.
@@ -878,6 +899,8 @@ pub fn launch(registry: &Path, herdr_bin: &Path, options: &LaunchOptions) -> Res
         )));
     }
 
+    let mut launch_gate = mutation_gate_for_launch(&state)?;
+
     let mut bridge: Option<LaunchChild> = None;
     let mut coordinator: Option<LaunchChild> = None;
     let mut log_thread: Option<std::thread::JoinHandle<()>> = None;
@@ -955,6 +978,11 @@ pub fn launch(registry: &Path, herdr_bin: &Path, options: &LaunchOptions) -> Res
             .map_err(|error| fail(error.to_string()))?;
         // Create (or reopen) the bridge state now that authority exists.
         if state.join("bridge.json").exists() {
+            // State created since the launch gate was judged absent
+            // is gated now, before anything is spawned into it.
+            if launch_gate.is_none() {
+                launch_gate = Some(crate::chat_runtime::deregister::begin_mutation_at(&state)?);
+            }
             let _status = crate::chat_service::status(&state)?;
         } else {
             let _status = crate::chat_service::initialize_configuration(
@@ -962,6 +990,7 @@ pub fn launch(registry: &Path, herdr_bin: &Path, options: &LaunchOptions) -> Res
                 configuration.clone(),
                 &manager,
             )?;
+            launch_gate = Some(crate::chat_runtime::deregister::begin_mutation_at(&state)?);
         }
         // The bridge child is this same executable running `chat run`.
         let executable = std::env::current_exe().map_err(ChatServiceError::Io)?;
@@ -1153,6 +1182,10 @@ pub fn launch(registry: &Path, herdr_bin: &Path, options: &LaunchOptions) -> Res
         });
         let _ = receiver.recv_timeout(Duration::from_secs(5));
     }
+    // Both children are stopped and the log thread joined as far
+    // as its bound allows; the bridge child held its own shared
+    // gate while it ran.
+    drop(launch_gate);
     if let Some(error) = cleanup_fault {
         return Err(error);
     }

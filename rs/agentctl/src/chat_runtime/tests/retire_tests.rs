@@ -1014,3 +1014,199 @@ fn a_settled_request_is_never_typed_or_rewritten_by_a_delivery_pass() {
     assert!(delivery.submitted_prompts.lock().unwrap().is_empty());
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Registry damage beside a found, clean target is unknown queue evidence, never an absent
+/// generation (#3085 chat-bridge-deregister). Reachable tokens exist to reach generations beyond
+/// the resolution in hand, so a record that cannot be read cannot prove it does not join the
+/// chain in `former_tokens`, and a listing, archive, alias, or journal problem can hide a queue
+/// or a journal wait the same way. Each kind stands alone here, because `derive_queue_rows`
+/// folds every problem into one registry row: together, one kind could carry the rest.
+#[test]
+fn registry_damage_beside_a_clean_target_refuses_without_force() {
+    let private = |path: &Path| {
+        crate::agent::create_private_directory(path, "test damage", true, true).unwrap();
+    };
+    type DamageCase<'a> = (&'a str, &'a str, &'a dyn Fn(&Path));
+    let cases: &[DamageCase<'_>] = &[
+        ("named-agent", "agent lane-next:", &|registry| {
+            private(&registry.join("agents/lane-next"));
+            fs::write(registry.join("agents/lane-next/agent.json"), "{").unwrap();
+        }),
+        (
+            "archive-listing",
+            "the registry's archive cannot be listed",
+            &|registry| fs::write(registry.join("archive"), "x").unwrap(),
+        ),
+        (
+            "archived-record",
+            "an archived agent record cannot be read",
+            &|registry| {
+                private(&registry.join("archive"));
+                fs::write(registry.join("archive/lane-next-t-next"), "{").unwrap();
+            },
+        ),
+        (
+            "aliases-listing",
+            "the registry's aliases cannot be listed",
+            &|registry| fs::write(registry.join("aliases"), "x").unwrap(),
+        ),
+        ("alias-record", "alias ", &|registry| {
+            private(&registry.join("aliases"));
+            fs::write(registry.join("aliases/lane-next.json"), "{").unwrap();
+        }),
+        (
+            "rename-journal",
+            "a rename journal cannot be read",
+            &|registry| {
+                private(&registry.join(".renames"));
+                fs::write(registry.join(".renames/j1.json"), "{").unwrap();
+            },
+        ),
+        (
+            "rename-listing",
+            "the registry's rename journals cannot be listed",
+            &|registry| fs::write(registry.join(".renames"), "x").unwrap(),
+        ),
+        (
+            "revive-journal",
+            "a revive journal cannot be read",
+            &|registry| {
+                private(&registry.join(".revives"));
+                fs::write(registry.join(".revives/j1.json"), "{").unwrap();
+            },
+        ),
+        (
+            "restart-journal",
+            "a restart journal cannot be read",
+            &|registry| {
+                private(&registry.join(".restarts"));
+                fs::write(registry.join(".restarts/j1.json"), "{").unwrap();
+            },
+        ),
+        (
+            "revive-listing",
+            "the registry's revive journals cannot be listed",
+            &|registry| fs::write(registry.join(".revives"), "x").unwrap(),
+        ),
+        (
+            "restart-listing",
+            "the registry's restart journals cannot be listed",
+            &|registry| fs::write(registry.join(".restarts"), "x").unwrap(),
+        ),
+    ];
+    for &(label, problem, damage) in cases {
+        let registry = retire_registry(
+            &format!("retire-damage-{label}-registry"),
+            &[("lane-new", "t-lane", json!({}))],
+        );
+        let (state, root, key) =
+            stranded_request(&format!("retire-damage-{label}"), "lane-old", "t-lane");
+        damage(&registry);
+        // The damage is real, and it stands alone beside the clean target.
+        let snapshot = crate::chat_stranded::Registry::read(&registry);
+        assert_eq!(
+            snapshot.problems.len(),
+            1,
+            "{label}: {:?}",
+            snapshot.problems
+        );
+        assert!(
+            snapshot.problems[0].contains(problem),
+            "{label}: {:?}",
+            snapshot.problems
+        );
+        assert!(snapshot.live_named("lane-new").is_some(), "{label}");
+        let request_before = fs::read(state.request_path(&key)).unwrap();
+        let registry_before = files(&registry);
+        let outcome =
+            crate::chat_service::retire_request(&root, &retire(&key, &registry, false)).unwrap();
+        let reason = refusal(&outcome);
+        assert!(reason.contains(problem), "{label}: {reason}");
+        assert!(reason.contains("nothing was changed"), "{label}: {reason}");
+        assert_eq!(outcome.document["changed"], json!([]), "{label}");
+        let evidence = outcome.document["evidence"].as_array().unwrap();
+        assert!(
+            evidence
+                .iter()
+                .any(|row| row["queue"] == "lane-new (running)"
+                    && row["state"] == "absent"
+                    && row["verdict"] == "not typed"),
+            "{label}: the clean target still answered: {evidence:?}"
+        );
+        assert!(
+            evidence
+                .iter()
+                .any(|row| row["queue"] == "lane-old (registry)"
+                    && row["verdict"] == "not known: not read, and no tombstone written"),
+            "{label}: {evidence:?}"
+        );
+        assert_eq!(
+            fs::read(state.request_path(&key)).unwrap(),
+            request_before,
+            "{label}"
+        );
+        assert!(replies(&state, &key).is_empty(), "{label}");
+        assert_eq!(files(&registry), registry_before, "{label}: no tombstone");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+}
+
+/// Abandoned revive and restart attempts are read for token masking alone, so a listing nobody
+/// can read hides no queue and must not make retire demand `--force` (#3085). The sealed
+/// directory still stats as a directory while `read_dir` refuses, and the problem is asserted
+/// present first, because otherwise this passes just as well when the listing quietly succeeds.
+#[test]
+fn an_unreadable_abandoned_listing_does_not_demand_force() {
+    let registry = retire_registry(
+        "retire-abandoned-registry",
+        &[("lane-new", "t-lane", json!({}))],
+    );
+    let (state, root, key) = stranded_request("retire-abandoned", "lane-old", "t-lane");
+    let sealed: Vec<PathBuf> = [".revives", ".restarts"]
+        .into_iter()
+        .map(|directory| {
+            let abandoned = registry.join(directory).join(".abandoned");
+            crate::agent::create_private_directory(&abandoned, "test abandoned", true, true)
+                .unwrap();
+            abandoned
+        })
+        .collect();
+    for abandoned in &sealed {
+        fs::set_permissions(abandoned, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let snapshot = crate::chat_stranded::Registry::read(&registry);
+    let outcome = crate::chat_service::retire_request(&root, &retire(&key, &registry, false));
+    for abandoned in &sealed {
+        fs::set_permissions(abandoned, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(snapshot.problems.len(), 2, "{:?}", snapshot.problems);
+    for kind in ["revive", "restart"] {
+        assert!(
+            snapshot
+                .problems
+                .iter()
+                .any(|problem| problem.starts_with(&format!(
+                    "the registry's abandoned {kind} attempts cannot be listed"
+                ))),
+            "{kind}: {:?}",
+            snapshot.problems
+        );
+    }
+    let outcome = outcome.unwrap();
+    assert!(outcome.retired, "{}", outcome.document);
+    assert_eq!(outcome.document["told_as"], "not delivered");
+    let record = state.read_request(&key).unwrap();
+    assert!(
+        record
+            .delivery_error
+            .as_deref()
+            .unwrap()
+            .starts_with("retired, not typed, by operator while submitting"),
+        "{:?}",
+        record.delivery_error
+    );
+    assert_eq!(replies(&state, &key).len(), 1);
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(registry).unwrap();
+}

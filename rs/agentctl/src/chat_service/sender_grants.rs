@@ -15,6 +15,7 @@ pub fn grant(
     note: Option<&str>,
 ) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(root)?;
+    let _gate = state.begin_mutation()?;
     if duration > Duration::from_secs(state.config().max_grant_seconds) {
         return Err(ChatRuntimeError::Invalid(format!(
             "requested grant duration is {}s, exceeding max_grant_seconds={}s; choose a shorter --for or use chat grant-limit to change it",
@@ -145,6 +146,7 @@ fn resolve_inputs(
 /// Remove temporary grants. Permanent owners cannot be revoked by this command.
 pub fn revoke(root: &Path, senders: &[String]) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(root)?;
+    let _gate = state.begin_mutation()?;
     let mut helper = if senders.iter().any(|sender| !explicit_id(sender)) {
         state.outbound_transport()?
     } else {
@@ -163,6 +165,7 @@ pub fn revoke(root: &Path, senders: &[String]) -> Result<Value, ChatServiceError
 /// Change the configured maximum duration without initializing the bridge again.
 pub fn grant_limit(root: &Path, duration: Duration) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(root)?;
+    let _gate = state.begin_mutation()?;
     Ok(json!({"max_grant_seconds": state.set_max_grant_duration(duration)?}))
 }
 

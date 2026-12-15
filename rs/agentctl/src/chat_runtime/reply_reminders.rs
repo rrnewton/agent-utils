@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    agent, current_reply_id, format_age, guard_typing, read_document, valid_key, write_document,
+    current_reply_id, format_age, guard_typing, read_document, valid_key, write_document,
     BridgeState, ChatRuntimeError, CoordinatorDelivery, DrainOptions, QueueMessageState,
     ReplyAliasRecord, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
 };
@@ -247,7 +247,7 @@ impl BridgeState {
     }
 
     /// `reply-reminders.json`, or `None` when it does not exist.
-    fn read_reply_reminders(&self) -> Result<Option<ReplyReminderRecord>> {
+    pub(super) fn read_reply_reminders(&self) -> Result<Option<ReplyReminderRecord>> {
         let path = self.reply_reminder_path();
         let unusable = |error: ChatRuntimeError| {
             ChatRuntimeError::invalid(format!(
@@ -281,8 +281,7 @@ then start again from that time",
         retained: Option<&BTreeSet<String>>,
         change: impl FnOnce(&mut ReplyReminderRecord) -> (bool, T),
     ) -> Result<(ReplyReminderRecord, T)> {
-        let state_lock =
-            agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
+        let state_lock = self.state_lock_for_mutation()?;
         fs2::FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let (mut record, created) = match self.read_reply_reminders()? {
