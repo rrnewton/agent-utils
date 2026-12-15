@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-14T13:47:54-08:00
+updated_at: 2026-12-14T16:51:48-08:00
 ---
 
 # Description
@@ -56,3 +56,23 @@ dividers are out of scope until bounded binding-change history exists.
   one. Unknown authorship displays as unknown.
 - Sink and client payloads have no raw token or unneeded request key. Sink
   drop and age bounds stay in force.
+
+# Evidence, 2026-12-14
+
+[spacecraft-preview] Code inspection at #3056 `ecbfe0a7f`. Full audit:
+`ai_docs/reports/research/2026-12-14-chat-bridge-alert-authorship-audit.md`.
+
+The sink choke point exists, but submissions carry no author. Reply origin
+does not distinguish captured and command replies. Bridge-target requests can
+hold no agent token, and current configuration is not proof after a repoint.
+Origin codes, unknown, generic publish, trace, stale-composer text, edits,
+and fresh-id retries are unsettled. Sinks must opt into kinds, queues do not
+dedupe, and vibe-talk refuses a message-free wake-up today.
+
+Decide taxonomy, durable proof, wire, retry and edit rules, sink choice,
+trust, and the stamp store first. Python is none: no Python producer, sink,
+schema mirror, or parity fixture, but a Python or older writer's loss of new
+durable author facts must be stated as unknown, never guessed. The audit's
+acceptance matrix gives one fixture per layer. Start after #3057
+`vibe-talk-binding-health`; the rebind case also needs #3058
+`chat-rebind-thread`.
