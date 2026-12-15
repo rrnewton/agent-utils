@@ -1185,6 +1185,165 @@ fn rename_with_alias_keeps_the_old_name_reaching_the_agent() {
 }
 
 #[test]
+fn only_a_proved_absent_record_directory_is_an_unknown_agent() {
+    // #3094 bridge-herdr-path: a bridge startup exits 78 on this type
+    // alone, so nothing boot recovery can heal may earn it. Ordinary
+    // commands keep the old message and exit code.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let error = fixture.manager().load("nobody").expect_err("no such agent");
+    assert!(matches!(error, AgentError::UnknownAgent(_)), "{error:?}");
+    assert_eq!(
+        error.to_string(),
+        "unknown agent \"nobody\"; use list to inspect the registry"
+    );
+    assert_eq!(error.exit_code(), 75);
+
+    // A live alias loads its record, so the old name is never unknown.
+    fixture
+        .manager()
+        .rename_keep_alias("worker", "reviewer", Some("14d"))
+        .unwrap();
+    assert_eq!(fixture.manager().load("worker").unwrap().name, "reviewer");
+
+    // A queue left behind has a directory and no record, and a
+    // corrupt record has both. Neither is proved absent.
+    let queued = agent_directory(&fixture, "queued");
+    DirBuilder::new().mode(0o700).create(&queued).unwrap();
+    let error = fixture.manager().load("queued").expect_err("no record");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "queue only: {error:?}"
+    );
+    fs::write(
+        agent_directory(&fixture, "reviewer").join("agent.json"),
+        b"{",
+    )
+    .unwrap();
+    let error = fixture.manager().load("reviewer").expect_err("corrupt");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "corrupt: {error:?}"
+    );
+}
+
+#[test]
+fn a_dead_alias_is_unknown_only_when_its_target_is_proved_absent() {
+    // #3094 bridge-herdr-path: `exists()` answered false for a removed
+    // target and for a registry nobody could inspect alike, and the
+    // first of those reached a bridge as an ordinary failure that
+    // looped at exit 1. The loader now decides both, so the type
+    // survives the alias only where absence is proved.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture
+        .manager()
+        .rename_keep_alias("worker", "reviewer", Some("14d"))
+        .unwrap();
+    let agents = registry(&fixture).join("agents");
+    let target = agents.join("reviewer");
+
+    // Sealed first: the alias still reads, and nothing below it can be
+    // inspected, so no absence is proved.
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = fixture.manager().load("worker").expect_err("sealed agents");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "sealed: {error:?}"
+    );
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // A queue left at the new name is not absent either, for the same
+    // reason a direct name is not: a creation in flight looks the same.
+    fs::remove_file(target.join("agent.json")).unwrap();
+    let error = fixture.manager().load("worker").expect_err("queue only");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "queue only: {error:?}"
+    );
+
+    // Removed outright under a registry that lists, the old name is
+    // unknown, with the alias remedy and the ordinary exit code.
+    fs::remove_dir_all(&target).unwrap();
+    let error = fixture.manager().load("worker").expect_err("dead alias");
+    assert!(matches!(error, AgentError::UnknownAgent(_)), "{error:?}");
+    assert_eq!(error.exit_code(), 75);
+    assert_eq!(
+        error.to_string(),
+        "'worker' is an alias of 'reviewer', but no agent is registered as 'reviewer'; \
+         use reviewer once it is registered, or remove the alias with \
+         `agentctl alias rm worker`"
+    );
+}
+
+#[test]
+fn an_absent_or_unreadable_registry_parent_is_not_an_unknown_agent() {
+    // #3094 bridge-herdr-path: `NotFound` for `agents/worker` also
+    // means the registry or `agents/` is what is absent, which is how
+    // a mount that is not up yet looks. A bridge that took that for an
+    // unknown target would exit 78 and stay stopped after the mount
+    // arrived, so only an absent record under a registry that lists
+    // earns the type. The same registry proves each step, and the
+    // last one shows the record really was absent all along.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::new();
+    let registry = fixture.root.join("not-mounted");
+    // The loader itself, since `load` refuses an absent registry
+    // before it reaches the record.
+    let error = read_record_at(&registry, "worker").expect_err("no registry");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "absent registry: {error:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("is not proved")
+            && text.contains(&registry.display().to_string())
+            && text.contains("mount is not up yet"),
+        "{text}"
+    );
+    assert_eq!(error.exit_code(), 75);
+
+    // The mountpoint boot leaves behind: a private registry with no
+    // `agents/` in it at all.
+    DirBuilder::new().mode(0o700).create(&registry).unwrap();
+    let manager = ManagedAgents::new(&fixture.client, &registry).unwrap();
+    let error = manager.load("worker").expect_err("no agents directory");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "absent agents: {error:?}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains("is not proved")
+            && text.contains(&registry.join("agents").display().to_string())
+            && text.contains("mount is not up yet"),
+        "{text}"
+    );
+    assert_eq!(error.exit_code(), 75);
+
+    // An `agents/` nobody can list proves no more than an absent one,
+    // even though its search bit lets the record lookup answer.
+    let agents = registry.join("agents");
+    DirBuilder::new().mode(0o700).create(&agents).unwrap();
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o100)).unwrap();
+    let error = manager.load("worker").expect_err("unreadable agents");
+    assert!(
+        !matches!(error, AgentError::UnknownAgent(_)),
+        "unreadable agents: {error:?}"
+    );
+    assert!(error.to_string().contains("is not proved"), "{error}");
+
+    // Once that registry lists, the same absent record is unknown.
+    fs::set_permissions(&agents, fs::Permissions::from_mode(0o700)).unwrap();
+    let error = manager.load("worker").expect_err("readable and empty");
+    assert!(matches!(error, AgentError::UnknownAgent(_)), "{error:?}");
+}
+
+#[test]
 fn an_alias_whose_agent_was_replaced_refuses() {
     let fixture = Fixture::new();
     fixture.start(None);
@@ -1203,6 +1362,9 @@ fn an_alias_whose_agent_was_replaced_refuses() {
         "{error}"
     );
     assert!(error.to_string().contains("reviewer"), "{error}");
+    // Ordinary, never unknown (#3094 bridge-herdr-path): an agent does
+    // hold that name, and naming it directly is the operator's call.
+    assert!(!matches!(error, AgentError::UnknownAgent(_)), "{error:?}");
     assert!(registry(&fixture).join("aliases/worker.json").exists());
 }
 
@@ -1224,6 +1386,7 @@ fn an_expired_alias_refuses_and_is_pruned() {
         .expect_err("expired alias");
     assert!(error.to_string().contains("expired"), "{error}");
     assert!(error.to_string().contains("reviewer"), "{error}");
+    assert!(!matches!(error, AgentError::UnknownAgent(_)), "{error:?}");
     assert!(!registry(&fixture).join("aliases/worker.json").exists());
 }
 

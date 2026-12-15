@@ -232,6 +232,13 @@ pub enum AgentError {
     Client(AdapterError),
     /// Delivery could not proceed, with no more specific send outcome.
     Delivery(String),
+    /// The named agent's record directory is proved absent under a
+    /// registry that lists (#3094 bridge-herdr-path). Only that earns
+    /// this type: a corrupt record, a pending rename, a directory that
+    /// cannot be inspected, and an absent or unreadable registry or
+    /// `agents/` parent stay delivery failures, and ordinary commands
+    /// keep the delivery exit code.
+    UnknownAgent(String),
     /// A guard refused the command before anything changed (exit 1,
     /// not busy: retrying unchanged refuses again).
     Refused(String),
@@ -257,7 +264,7 @@ impl AgentError {
     pub const fn exit_code(&self) -> i32 {
         match self {
             Self::Client(error) => error.exit_code(),
-            Self::Delivery(_) | Self::Pending(_) => EXIT_BUSY,
+            Self::Delivery(_) | Self::UnknownAgent(_) | Self::Pending(_) => EXIT_BUSY,
             Self::Refused(_) => 1,
             Self::PossiblySubmitted(_) => EXIT_TIMEOUT,
             Self::Cancelled(_) => RECEIPT_SET_ASIDE,
@@ -273,7 +280,7 @@ impl AgentError {
             | Self::PossiblySubmitted(message)
             | Self::Cancelled(message)
             | Self::Unknown(message) => Some(message),
-            Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => None,
+            Self::Client(_) | Self::Delivery(_) | Self::UnknownAgent(_) | Self::Refused(_) => None,
         }
     }
 
@@ -281,7 +288,7 @@ impl AgentError {
     #[must_use]
     pub const fn outcome(&self) -> Option<QueueOutcome> {
         match self {
-            Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => None,
+            Self::Client(_) | Self::Delivery(_) | Self::UnknownAgent(_) | Self::Refused(_) => None,
             Self::Pending(_) => Some(QueueOutcome::Pending),
             Self::PossiblySubmitted(_) => Some(QueueOutcome::PossiblySubmitted),
             Self::Cancelled(_) => Some(QueueOutcome::Cancelled),
@@ -309,6 +316,7 @@ impl AgentError {
             | Self::Unknown(_)
             | Self::Client(_)
             | Self::Delivery(_)
+            | Self::UnknownAgent(_)
             | Self::Refused(_) => false,
         }
     }
@@ -336,7 +344,9 @@ impl AgentError {
                 "do not resend blindly: the queue holds no artifact for it in any \
                  state, so check the receipt command before sending anything again"
             }
-            Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => "see the error",
+            Self::Client(_) | Self::Delivery(_) | Self::UnknownAgent(_) | Self::Refused(_) => {
+                "see the error"
+            }
         }
     }
 }
@@ -345,7 +355,9 @@ impl fmt::Display for AgentError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Client(error) => fmt::Display::fmt(error, formatter),
-            Self::Delivery(message) | Self::Refused(message) => formatter.write_str(message),
+            Self::Delivery(message) | Self::UnknownAgent(message) | Self::Refused(message) => {
+                formatter.write_str(message)
+            }
             Self::Pending(message)
             | Self::PossiblySubmitted(message)
             | Self::Cancelled(message)

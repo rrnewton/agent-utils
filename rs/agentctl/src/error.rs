@@ -4,6 +4,10 @@ use std::fmt;
 pub const EXIT_BUSY: i32 = 75;
 /// Input may have been submitted and is quarantined rather than replayed.
 pub const EXIT_TIMEOUT: i32 = 76;
+/// A permanent configuration failure that restarting the same unit cannot
+/// heal (`EX_CONFIG`, #3094 bridge-herdr-path): `chat run` exits with it
+/// at startup, and bridge units carry `RestartPreventExitStatus=78`.
+pub const EXIT_CONFIG: i32 = 78;
 /// What an adapter failure means for input that was being written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdapterErrorKind {
@@ -25,6 +29,13 @@ pub enum AdapterErrorKind {
     /// The caller cancelled the runtime call before it finished, as a stopping service does.
     /// It means for input what an unavailable runtime does.
     Cancelled,
+    /// Every candidate for the configured executable is proved absent,
+    /// not a regular file, or not executable by this caller (#3094
+    /// bridge-herdr-path). Only the resolver proves this; an
+    /// uninspectable candidate, a call that could not start or a path
+    /// that could not be canonicalized stays unavailable, because the
+    /// next try may answer differently.
+    ExecutableMissing,
 }
 /// Adapter failure with a stable process exit code.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,6 +71,10 @@ impl AdapterError {
     /// Record a runtime call that its caller cancelled before it finished.
     pub fn cancelled(message: impl Into<String>) -> Self {
         Self::with_kind(AdapterErrorKind::Cancelled, message)
+    }
+    /// Record a configured executable with no executable regular-file candidate.
+    pub fn executable_missing(message: impl Into<String>) -> Self {
+        Self::with_kind(AdapterErrorKind::ExecutableMissing, message)
     }
     fn with_kind(kind: AdapterErrorKind, message: impl Into<String>) -> Self {
         Self {

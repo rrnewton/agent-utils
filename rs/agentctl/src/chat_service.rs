@@ -187,6 +187,13 @@ pub enum ChatServiceError {
     Outbound(OutboundFailure),
     /// A service worker panicked.
     Worker(String),
+    /// A permanent startup configuration failure (#3094
+    /// bridge-herdr-path): the Herdr executable an interactive target
+    /// needs is absent or not executable, or the configured target's
+    /// record directory is absent under a registry that lists.
+    /// Restarting the same unit cannot heal either, so `chat run` exits
+    /// 78 and bridge units refuse to restart on it.
+    Config(String),
 }
 
 impl fmt::Display for ChatServiceError {
@@ -195,7 +202,9 @@ impl fmt::Display for ChatServiceError {
             Self::Runtime(error) => fmt::Display::fmt(error, formatter),
             Self::Agent(error) => fmt::Display::fmt(error, formatter),
             Self::Io(error) => write!(formatter, "chat service I/O failed: {error}"),
-            Self::Generation(detail) | Self::Worker(detail) => formatter.write_str(detail),
+            Self::Generation(detail) | Self::Worker(detail) | Self::Config(detail) => {
+                formatter.write_str(detail)
+            }
             Self::Outbound(error) => write!(formatter, "chat outbound operation failed: {error}"),
         }
     }
@@ -204,15 +213,32 @@ impl fmt::Display for ChatServiceError {
 impl std::error::Error for ChatServiceError {}
 
 impl ChatServiceError {
+    /// The process status `chat run` exits with: 78 (`EX_CONFIG`) for
+    /// a permanent startup configuration failure, 1 for everything
+    /// else (#3094 bridge-herdr-path).
+    #[must_use]
+    pub const fn exit_code(&self) -> i32 {
+        match self {
+            Self::Config(_) => crate::error::EXIT_CONFIG,
+            _ => 1,
+        }
+    }
+
     /// Whether `chat run` starts its owner loop again after this failure instead of exiting: a
     /// Herdr call that failed, timed out, or found Herdr unavailable, and a profile-config check
     /// that git did not answer, all of which agentctl reports as an unavailable runtime. A
     /// definite refusal, a damaged state and every other failure still end `chat run` (#581
-    /// bridge-git-timeout-fatal).
+    /// bridge-git-timeout-fatal). A binary that vanishes while the bridge runs restarts the loop
+    /// the same way (#3094 bridge-herdr-path): only a startup check turns that kind into exit
+    /// 78, so a brief binary swap during an upgrade heals itself.
     fn restarts_owner_loop(&self) -> bool {
         matches!(
             self,
-            Self::Agent(AgentError::Client(error)) if error.kind() == AdapterErrorKind::Unavailable
+            Self::Agent(AgentError::Client(error))
+                if matches!(
+                    error.kind(),
+                    AdapterErrorKind::Unavailable | AdapterErrorKind::ExecutableMissing
+                )
         )
     }
 
@@ -233,6 +259,7 @@ impl ChatServiceError {
             Self::Generation(_) => "generation",
             Self::Outbound(_) => "outbound",
             Self::Worker(_) => "worker",
+            Self::Config(_) => "config",
         }
     }
 
@@ -243,6 +270,52 @@ impl ChatServiceError {
             Self::Agent(AgentError::Client(error)) if error.kind() == AdapterErrorKind::Cancelled
         )
     }
+}
+
+/// One startup target check, with the two proved permanent classes
+/// turned into [`ChatServiceError::Config`] by type, never by error
+/// text (#3094 bridge-herdr-path).
+///
+/// Only the checks `run_with_settings` already runs pass through here:
+/// the target mode loads after a waiting rebind and repoint apply, and
+/// the startup pane check a non-headless target gets. Nothing new is
+/// probed, so a headless target (no pane check) and a cloud target
+/// (its pane facts call no Herdr) gain no hard Herdr requirement. A
+/// down server, a timeout, a gone or wrong pane, a corrupt record, a
+/// pending rename and a registry that cannot prove the record absent
+/// stay ordinary failures at exit 1, because boot recovery can heal
+/// them: an absent or unreadable registry or `agents/` parent is how
+/// a mount that is not up yet looks. A running bridge never
+/// passes through here: its owner loop retries a vanished
+/// binary in process, and a target deleted mid-run ends the process,
+/// so the next startup is the one that exits 78.
+fn startup_target<T>(
+    state_root: &Path,
+    registry: &Path,
+    result: std::result::Result<T, AgentError>,
+) -> std::result::Result<T, ChatServiceError> {
+    result.map_err(|error| match error {
+        AgentError::Client(client) if client.kind() == AdapterErrorKind::ExecutableMissing => {
+            ChatServiceError::Config(format!(
+                "chat run configuration error: {client}. Restarting this unit cannot fix \
+                 it, so it stays stopped: fix that path, or reinstall the unit with \
+                 --herdr-bin /absolute/path/to/herdr (a refreshed unit keeps its \
+                 services drop-in command, so put the flag there instead), then run \
+                 systemctl --user reset-failed UNIT and systemctl --user start UNIT"
+            ))
+        }
+        AgentError::UnknownAgent(detail) => ChatServiceError::Config(format!(
+            "chat run configuration error: {detail}. The configured target has no record \
+             directory in {}, so restarting this unit cannot fix it and it stays stopped: \
+             register that agent again, or repoint the bridge with agentctl --registry {} \
+             chat repoint --bridge-state {} --agent NAME, then run systemctl --user \
+             reset-failed UNIT and systemctl --user start UNIT",
+            registry.display(),
+            crate::services::unit::shell_quote(&registry.to_string_lossy()),
+            crate::services::unit::shell_quote(&state_root.to_string_lossy()),
+        )),
+        other => ChatServiceError::Agent(other),
+    })
 }
 
 impl From<ChatRuntimeError> for ChatServiceError {
@@ -2662,15 +2735,46 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     // now or when it appears, exactly as a TUI target's are read from its transcript (#594
     // headless-slack-trial, #1974 agentctl-headless-chat-transcript-parity, #3055: the source
     // is read per prompt, so this start never pins it).
-    let headless = manager.is_headless(&state.config().agent_name)?;
+    // The rebind and repoint above applied first (#3094
+    // bridge-herdr-path), so a bridge whose replacement target is
+    // already recorded starts on the replacement. Only what these
+    // checks prove permanent exits 78.
+    let headless = startup_target(
+        state_root,
+        manager.registry(),
+        manager.is_headless(&state.config().agent_name),
+    )?;
     // A cloud target is not command-only (its markers are read from its
     // session output), but its prompt is journaled at submission, which is
     // when its receipt belongs, as with a headless target's started prompt.
-    let cloud = manager.is_cloud(&state.config().agent_name)?;
+    let cloud = startup_target(
+        state_root,
+        manager.registry(),
+        manager.is_cloud(&state.config().agent_name),
+    )?;
     // A target driven by the generic rules (`--harness unknown`) has no transcript the bridge
     // reads, so its marker blocks are captured from its screen, which may not show them as
     // written (#896 chat-receipt-needs-evidence, #3055).
-    let unknown = manager.is_unknown_harness(&state.config().agent_name)?;
+    let unknown = startup_target(
+        state_root,
+        manager.registry(),
+        manager.is_unknown_harness(&state.config().agent_name),
+    )?;
+    // The pane check belongs with those target checks, before the
+    // outbound transports and the plugin preflight (#3094
+    // bridge-herdr-path). A permanent configuration failure then stops
+    // the run by its own name, rather than hiding behind whichever
+    // later preflight happened to fail first, and a bridge that cannot
+    // serve its target registers for discovery no longer. A headless
+    // target has no pane to prove, and a cloud target's pane facts call
+    // no Herdr, so neither gains a requirement here.
+    if !headless {
+        let _target = startup_target(
+            state_root,
+            manager.registry(),
+            manager.pane_info(&state.config().agent_name),
+        )?;
+    }
     let prompt_commands = settings
         .registry
         .as_deref()
@@ -2845,9 +2949,6 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     // Preflight owns no generation: release its descriptors and captured environment values
     // before the provider worker independently pins and launches the real generation.
     drop(pinned);
-    if !headless {
-        let _target = manager.pane_info(&state.config().agent_name)?;
-    }
     // Before the provider subscribes: a second bridge on a channel would admit every message
     // there too (#677 chat-bridge-repoint).
     let _channels = channel_lock::acquire(state_root, state.config())?;
@@ -17859,6 +17960,234 @@ esac
         (root, state)
     }
 
+    #[test]
+    fn only_proved_permanent_startup_failures_exit_78() {
+        // #3094 bridge-herdr-path, through the whole run, the real
+        // record loader and the real Herdr resolver: a missing binary
+        // and an absent configured target are configuration errors,
+        // while everything boot recovery can heal stays exit 1. The
+        // target checks run before the outbound transports and the
+        // plugin preflight, so outbound stays on with no helper named
+        // here and that later refusal must never mask a permanent
+        // failure. It is also what stops a headless or cloud run
+        // deterministically, well past its target checks.
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        let (root, _state) = worker_bridge_state(&fixture, true);
+        let registry = fixture.root.join("registry");
+        let missing = fixture.root.join("no-herdr-here");
+        let client = HerdrClient::with_executable("direct", &missing).expect("client");
+        let manager = ManagedAgents::new(&client, &registry).expect("manager");
+        let run = || {
+            run_with_settings(
+                &root,
+                &client,
+                &manager,
+                tick_options(),
+                RunSettings::default(),
+            )
+        };
+        let error = run().expect_err("no Herdr binary");
+        assert!(matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 78);
+        let text = error.to_string();
+        assert!(
+            text.contains(&missing.display().to_string())
+                && text.contains("--herdr-bin /absolute/path/to/herdr")
+                && text.contains("services drop-in")
+                && text.contains("reset-failed"),
+            "{text}"
+        );
+        // A binary that vanishes while the bridge runs is that same
+        // kind outside the startup mapper, and the owner loop retries
+        // it in process with backoff rather than ending `chat run`.
+        let vanished =
+            ChatServiceError::Agent(manager.pane_info("worker").expect_err("still missing"));
+        assert!(vanished.restarts_owner_loop(), "{vanished:?}");
+        assert_eq!(vanished.exit_code(), 1);
+
+        // A binary below a sealed ancestor is uninspectable, never
+        // proved absent, so the whole run keeps exit 1 and the unit
+        // heals once a mount or a permission does.
+        let sealed = fixture.root.join("sealed");
+        fs::create_dir(&sealed).expect("sealed directory");
+        fs::write(sealed.join("herdr"), "#!/bin/true\n").expect("sealed binary");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).expect("seal it");
+        let sealed_client =
+            HerdrClient::with_executable("direct", &sealed.join("herdr")).expect("client");
+        let sealed_manager = ManagedAgents::new(&sealed_client, &registry).expect("manager");
+        let error = run_with_settings(
+            &root,
+            &sealed_client,
+            &sealed_manager,
+            tick_options(),
+            RunSettings::default(),
+        )
+        .expect_err("sealed binary");
+        assert!(!matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 1, "{error}");
+        assert!(error.to_string().contains("is not proved"), "{error}");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).expect("unseal it");
+
+        // A down server and a gone pane stay ordinary failures.
+        fixture
+            .client
+            .fail_panes
+            .store(true, AtomicOrdering::SeqCst);
+        let error = startup_target(&root, &registry, fixture.manager().pane_info("worker"))
+            .expect_err("down server");
+        assert_eq!(error.exit_code(), 1, "{error}");
+        fixture
+            .client
+            .fail_panes
+            .store(false, AtomicOrdering::SeqCst);
+        fixture
+            .client
+            .herdr_closed
+            .lock()
+            .expect("closed panes")
+            .insert("owned".to_owned());
+        let error = startup_target(&root, &registry, fixture.manager().pane_info("worker"))
+            .expect_err("gone pane");
+        assert_eq!(error.exit_code(), 1, "{error}");
+        fixture
+            .client
+            .herdr_closed
+            .lock()
+            .expect("closed panes")
+            .clear();
+
+        // A corrupt record is not an absent one.
+        let record = registry.join("agents/worker/agent.json");
+        let saved = fs::read(&record).expect("record");
+        fs::write(&record, b"{").expect("corrupt record");
+        let error = startup_target(&root, &registry, fixture.manager().is_headless("worker"))
+            .expect_err("corrupt record");
+        assert_eq!(error.exit_code(), 1, "{error}");
+        fs::write(&record, saved).expect("restore record");
+
+        // A target renamed with an alias and later removed has no
+        // record under either name. Alias resolution used to report
+        // that as an ordinary delivery failure, so this bridge exited
+        // 1 for good; the loader's proof now carries the type through.
+        fixture
+            .manager()
+            .rename_keep_alias("worker", "reviewer", Some("14d"))
+            .expect("rename with an alias");
+        fs::remove_dir_all(registry.join("agents/reviewer")).expect("remove aliased target");
+        let error = run().expect_err("dead alias");
+        assert!(matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 78, "{error}");
+        let text = error.to_string();
+        assert!(
+            text.contains("'worker' is an alias of 'reviewer'")
+                && text.contains("agentctl alias rm worker")
+                && text.contains("chat repoint --bridge-state"),
+            "{text}"
+        );
+        fixture
+            .manager()
+            .alias_remove("worker")
+            .expect("remove the alias");
+
+        // A queue left behind is the deliberate exception: its
+        // directory exists with no record, which also describes a
+        // creation that has not written the record yet, so the run
+        // keeps exit 1 rather than stranding the recoverable case.
+        fs::create_dir_all(registry.join("agents/worker/queue")).expect("queue only");
+        fs::set_permissions(
+            registry.join("agents/worker"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .expect("private queue directory");
+        let error = run().expect_err("queue only");
+        assert!(!matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 1, "{error}");
+        fs::remove_dir_all(registry.join("agents/worker")).expect("remove the queue");
+
+        // A configured target with no record directory under a
+        // registry that lists exits 78 with the repoint remedy, after
+        // any waiting rebind and repoint would have applied.
+        let error = run().expect_err("unknown configured target");
+        assert!(matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 78);
+        let text = error.to_string();
+        assert!(
+            text.contains("unknown agent \"worker\"")
+                && text.contains(&registry.display().to_string())
+                && text.contains("chat repoint --bridge-state")
+                && text.contains("reset-failed"),
+            "{text}"
+        );
+
+        // The same run before its mount arrives exits 1, so the unit
+        // keeps restarting and heals itself once the registry is there:
+        // first the mountpoint with no `agents/` in it, then no
+        // registry at all. Neither proves the target unknown.
+        fs::remove_dir_all(registry.join("agents")).expect("remove agents directory");
+        let error = run().expect_err("mount not up");
+        assert!(!matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 1, "{error}");
+        assert!(error.to_string().contains("mount is not up yet"), "{error}");
+        fs::remove_dir_all(&registry).expect("remove registry");
+        let error = run().expect_err("no registry");
+        assert!(!matches!(error, ChatServiceError::Config(_)), "{error:?}");
+        assert_eq!(error.exit_code(), 1, "{error}");
+    }
+
+    #[test]
+    fn headless_and_cloud_targets_start_without_a_herdr_binary() {
+        // #3094 bridge-herdr-path: only an interactive target needs
+        // Herdr at startup. Both runs name a binary that does not exist
+        // and get well past every target check, which the missing
+        // outbound helper then proves: that refusal sits after the
+        // checks, and neither run could reach it if Herdr were a hard
+        // requirement.
+        for cloud in [false, true] {
+            let fixture = crate::subagents::tests::Fixture::new();
+            if cloud {
+                fixture.start(None);
+                fixture.make_cloud();
+            } else {
+                fixture
+                    .manager()
+                    .start_headless(
+                        "worker",
+                        &fixture.root,
+                        crate::subagents::HeadlessStart {
+                            harness: "claude".to_owned(),
+                            arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                            ..crate::subagents::HeadlessStart::default()
+                        },
+                    )
+                    .expect("register a headless agent");
+            }
+            let (root, _state) = worker_bridge_state(&fixture, true);
+            let registry = fixture.root.join("registry");
+            let client =
+                HerdrClient::with_executable("direct", &fixture.root.join("no-herdr-here"))
+                    .expect("client");
+            let manager = ManagedAgents::new(&client, &registry).expect("manager");
+            let error = run_with_settings(
+                &root,
+                &client,
+                &manager,
+                tick_options(),
+                RunSettings::default(),
+            )
+            .expect_err("no outbound helper");
+            assert!(
+                !matches!(error, ChatServiceError::Config(_)),
+                "cloud={cloud}: {error:?}"
+            );
+            assert_eq!(error.exit_code(), 1, "cloud={cloud}: {error}");
+            assert!(
+                error.to_string().contains("outbound_command helper"),
+                "cloud={cloud}: {error}"
+            );
+        }
+    }
+
     /// A stand-in for the Herdr binary and server the owner loop talks to. Its
     /// `status server --json` names a socket on which a thread acknowledges each output
     /// subscription, sends it the events `events` builds for the subscribed pane, and keeps the
@@ -25248,69 +25577,90 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         // #581 bridge-git-timeout-fatal: a Herdr call that fails or times out at a
         // reconciliation used to end `chat run`. The loop now starts again after a backoff,
         // records the failure in `service-health.json`, and goes on reading the pane once Herdr
-        // answers again.
-        let fixture = crate::subagents::tests::Fixture::new();
-        fixture.start(None);
-        *fixture.client.scroll.lock().expect("scroll") = Some(SCREEN_ONLY);
-        let (state_root, state) = worker_bridge_state(&fixture, true);
-        let read_sources = &fixture.client.read_sources;
-        let reads = || read_sources.lock().expect("read sources").len();
-        let herdr = owner_loop_herdr(&fixture.root, "herdr", |_| Vec::new());
-        let mut failing = false;
-        let mut recorded: Option<(Value, usize)> = None;
-        let mut still_reported = false;
-        run_owner_loop_until(
-            &fixture,
-            &state,
-            &herdr,
-            Duration::from_millis(100),
-            Duration::from_secs(30),
-            || {
-                if !failing && reads() >= 2 {
-                    fixture
-                        .client
-                        .fail_panes
-                        .store(true, AtomicOrdering::SeqCst);
-                    failing = true;
-                }
-                if failing && recorded.is_none() {
-                    if let Some(record) = service_health(&state_root) {
+        // answers again. A binary that vanishes mid-run takes the same path (#3094
+        // bridge-herdr-path), through the real loop rather than its predicate alone: only a
+        // startup check may turn that kind into exit 78, so a brief swap during an upgrade
+        // heals itself and the bridge goes on reading.
+        for missing in [false, true] {
+            let fixture = crate::subagents::tests::Fixture::new();
+            fixture.start(None);
+            *fixture.client.scroll.lock().expect("scroll") = Some(SCREEN_ONLY);
+            let (state_root, state) = worker_bridge_state(&fixture, true);
+            let read_sources = &fixture.client.read_sources;
+            let reads = || read_sources.lock().expect("read sources").len();
+            let herdr = owner_loop_herdr(&fixture.root, "herdr", |_| Vec::new());
+            let mut failing = false;
+            let mut recorded: Option<(Value, usize)> = None;
+            let mut still_reported = false;
+            run_owner_loop_until(
+                &fixture,
+                &state,
+                &herdr,
+                Duration::from_millis(100),
+                Duration::from_secs(30),
+                || {
+                    if !failing && reads() >= 2 {
+                        fixture
+                            .client
+                            .missing_executable
+                            .store(missing, AtomicOrdering::SeqCst);
                         fixture
                             .client
                             .fail_panes
-                            .store(false, AtomicOrdering::SeqCst);
-                        recorded = Some((record, reads()));
+                            .store(true, AtomicOrdering::SeqCst);
+                        failing = true;
                     }
-                }
-                let done = recorded
-                    .as_ref()
-                    .is_some_and(|(_, before)| reads() > before + 2);
-                if done {
-                    // Until a restarted loop has run for a minute.
-                    still_reported = service_health(&state_root).is_some();
-                }
-                done
-            },
-        );
-        let (record, before) = recorded.expect("no owner loop failure was recorded");
-        let failure = &record["owner_loop"];
-        assert_eq!(
-            failure["last_error_class"], "coordinator_unavailable",
-            "{record}"
-        );
-        assert_eq!(failure["failures"], 1, "{record}");
-        assert!(
-            reads() > before + 2,
-            "the restarted loop did not read the pane"
-        );
-        assert!(
-            still_reported,
-            "the failure cleared before a minute had passed"
-        );
-        // A clean stop leaves no failure behind.
-        assert!(service_health(&state_root).is_none());
-        drop(herdr.release);
-        herdr.server.join().expect("herdr stand-in");
+                    if failing && recorded.is_none() {
+                        if let Some(record) = service_health(&state_root) {
+                            fixture
+                                .client
+                                .missing_executable
+                                .store(false, AtomicOrdering::SeqCst);
+                            fixture
+                                .client
+                                .fail_panes
+                                .store(false, AtomicOrdering::SeqCst);
+                            recorded = Some((record, reads()));
+                        }
+                    }
+                    let done = recorded
+                        .as_ref()
+                        .is_some_and(|(_, before)| reads() > before + 2);
+                    if done {
+                        // Until a restarted loop has run for a minute.
+                        still_reported = service_health(&state_root).is_some();
+                    }
+                    done
+                },
+            );
+            let (record, before) = recorded.expect("no owner loop failure was recorded");
+            let failure = &record["owner_loop"];
+            assert_eq!(
+                failure["last_error_class"], "coordinator_unavailable",
+                "{record}"
+            );
+            assert_eq!(failure["failures"], 1, "{record}");
+            if missing {
+                assert!(
+                    failure["last_error"]
+                        .as_str()
+                        .is_some_and(|error| error.contains("Herdr executable not found")),
+                    "{record}"
+                );
+            }
+            assert!(
+                reads() > before + 2,
+                "the restarted loop did not read the pane"
+            );
+            assert!(
+                still_reported,
+                "the failure cleared before a minute had passed"
+            );
+            // A clean stop leaves no failure behind.
+            assert!(service_health(&state_root).is_none());
+            drop(herdr.release);
+            herdr.server.join().expect("herdr stand-in");
+        }
     }
 
     #[test]

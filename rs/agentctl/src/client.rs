@@ -4992,16 +4992,81 @@ fn resolve_executable(configured: &Path) -> Result<PathBuf> {
             .map(|directory| directory.join(configured))
             .collect()
     };
+    resolve_executable_candidates(configured, &candidates)
+}
+
+/// Whether this caller may execute `path`, asked of the kernel rather
+/// than read off the mode (#3094 bridge-herdr-path). A mode bit only
+/// says somebody may execute it, so a file executable by its group or
+/// by other people but not by the service user used to pass here and
+/// then fail every spawn with permission denied.
+fn caller_may_execute(path: &Path) -> io::Result<bool> {
+    let spelled = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    // SAFETY: `spelled` is a NUL-terminated copy of the path, alive for
+    // the call, and `access` reads it without writing anywhere.
+    if unsafe { libc::access(spelled.as_ptr(), libc::X_OK) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    // The metadata read just before this needed search permission on
+    // every ancestor, so permission denied here is the file itself:
+    // proved not executable by this caller, not uninspectable.
+    if error.kind() == io::ErrorKind::PermissionDenied {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+fn resolve_executable_candidates(configured: &Path, candidates: &[PathBuf]) -> Result<PathBuf> {
+    // Only proved absence earns the missing kind (#3094
+    // bridge-herdr-path), exactly as the record loader treats an agent
+    // directory. `NotFound` is that proof, and so is a candidate that
+    // is not a regular file or that this caller may not execute. A
+    // sealed ancestor, a link loop or a mount that has not answered yet
+    // proves nothing about what sits there, so it stays unavailable and
+    // a bridge keeps exit 1 until boot recovery can heal it. A usable
+    // candidate later in the list still wins over an uninspectable
+    // earlier one, which only decides the failure when none works.
+    let mut uninspectable = None;
     for path in candidates {
-        if fs::metadata(&path)
-            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
-        {
-            return fs::canonicalize(&path).map_err(|error| {
-                AdapterError::unavailable(format!("cannot resolve Herdr executable: {error}"))
-            });
+        let proved = match fs::metadata(path) {
+            Ok(metadata) if !metadata.is_file() => continue,
+            Ok(_) => caller_may_execute(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
+        };
+        match proved {
+            Ok(true) => {
+                return fs::canonicalize(path).map_err(|error| {
+                    AdapterError::unavailable(format!("cannot resolve Herdr executable: {error}"))
+                });
+            }
+            Ok(false) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                uninspectable.get_or_insert_with(|| {
+                    format!(
+                        "cannot inspect Herdr executable {}: {error}",
+                        path.display()
+                    )
+                });
+            }
         }
     }
-    Err(AdapterError::unavailable(format!(
+    if let Some(reason) = uninspectable {
+        return Err(AdapterError::unavailable(format!(
+            "{reason}; whether Herdr is there is not proved, so this may answer on the \
+             next try"
+        )));
+    }
+    // Typed at the source: every candidate is proved absent, not a
+    // regular file, or not executable by this caller, so a bridge
+    // startup can exit 78 instead of matching this text. A
+    // canonicalization failure above stays unavailable, and so does a
+    // spawn that races a deletion.
+    Err(AdapterError::executable_missing(format!(
         "Herdr executable not found: {}; install Herdr or pass --herdr-bin",
         configured.display()
     )))
@@ -6907,6 +6972,102 @@ elif args[:2] == ["pane", "send-keys"]:
             failed.to_string().contains("cannot invoke Herdr"),
             "{failed}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_missing_executable_carries_the_missing_kind() {
+        // #3094 bridge-herdr-path: the resolver proves absence by
+        // type, so a bridge startup exits 78 without matching text.
+        // A binary that is there and cannot answer stays unavailable,
+        // because boot recovery can bring its server back.
+        use crate::error::AdapterErrorKind::{ExecutableMissing, Unavailable};
+        let fixture = FakeExecutable::new("{}");
+        let missing = fixture.root.join("no-herdr-here");
+        let plain = fixture.root.join("plain-file");
+        fs::write(&plain, "not a program\n").unwrap();
+        fs::set_permissions(&plain, fs::Permissions::from_mode(0o600)).unwrap();
+        // Executable by its group and by other people, but not by the
+        // user running here: a mode bit alone used to accept this one
+        // and every spawn then failed with permission denied.
+        let others = fixture.root.join("others-herdr");
+        fs::write(&others, "#!/bin/true\n").unwrap();
+        fs::set_permissions(&others, fs::Permissions::from_mode(0o611)).unwrap();
+        for configured in [missing.clone(), plain, others, fixture.root.clone()] {
+            let error = resolve_executable(&configured).expect_err("no executable there");
+            assert_eq!(error.kind(), ExecutableMissing, "{configured:?}: {error}");
+            assert_eq!(error.exit_code(), 69, "ordinary commands keep 69");
+            assert!(
+                error.to_string().contains(&format!(
+                    "Herdr executable not found: {}",
+                    configured.display()
+                )),
+                "{error}"
+            );
+        }
+        // Uninspectable is not absent. A sealed ancestor and a link
+        // loop say nothing about what sits there, so both stay
+        // unavailable: a bridge that exited 78 on either would stay
+        // stopped after a mount arrived or a permission was fixed. The
+        // candidate list is spelled out here, because the host's own
+        // `PATH` must not decide what a bare name proves in a test.
+        let sealed = fixture.root.join("sealed");
+        fs::create_dir(&sealed).unwrap();
+        fs::write(sealed.join("herdr"), "#!/bin/true\n").unwrap();
+        fs::set_permissions(sealed.join("herdr"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o000)).unwrap();
+        let looped = fixture.root.join("looped-herdr");
+        std::os::unix::fs::symlink("looped-herdr", &looped).unwrap();
+        for configured in [sealed.join("herdr"), looped] {
+            let error = resolve_executable(&configured).expect_err("cannot be inspected");
+            assert_eq!(error.kind(), Unavailable, "{configured:?}: {error}");
+            assert_eq!(error.exit_code(), 69, "ordinary commands keep 69");
+            assert!(
+                error.to_string().contains("is not proved"),
+                "{configured:?}: {error}"
+            );
+        }
+        let bare = Path::new("herdr");
+        let error = resolve_executable_candidates(
+            bare,
+            &[fixture.root.join("nowhere/herdr"), sealed.join("herdr")],
+        )
+        .expect_err("one candidate cannot be inspected");
+        assert_eq!(error.kind(), Unavailable, "{error}");
+        // A usable candidate later in the list still wins, and every
+        // candidate proved absent is the missing kind.
+        assert_eq!(
+            resolve_executable_candidates(
+                bare,
+                &[sealed.join("herdr"), fixture.root.join("herdr")],
+            )
+            .unwrap(),
+            fs::canonicalize(fixture.root.join("herdr")).unwrap()
+        );
+        let error = resolve_executable_candidates(bare, &[fixture.root.join("nowhere/herdr")])
+            .expect_err("no candidate at all");
+        assert_eq!(error.kind(), ExecutableMissing, "{error}");
+        fs::set_permissions(&sealed, fs::Permissions::from_mode(0o700)).unwrap();
+        // The same kind reaches a caller through a real call.
+        let client = HerdrClient::with_executable("direct", &missing).unwrap();
+        let error = client
+            .panes(None)
+            .expect_err("a missing binary answers nothing");
+        assert_eq!(error.kind(), ExecutableMissing, "{error}");
+        // A binary that runs and fails is a down server, not a missing
+        // one, and a script whose interpreter is gone cannot start.
+        fixture.set_script("sys.exit(1)");
+        let error = fixture
+            .client()
+            .panes(None)
+            .expect_err("a down server fails");
+        assert_eq!(error.kind(), Unavailable, "{error}");
+        fs::write(fixture.root.join("herdr"), "#!/nonexistent/interpreter\n").unwrap();
+        let error = fixture
+            .client()
+            .panes(None)
+            .expect_err("a call that cannot start");
+        assert_eq!(error.kind(), Unavailable, "{error}");
     }
 
     #[test]

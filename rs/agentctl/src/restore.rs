@@ -7154,6 +7154,81 @@ fn service_failure(host: &dyn Host, timer: &TimerWatch) -> Check {
     )
 }
 
+/// The `Result` a permanent configuration failure ended with, when
+/// `properties` describe one (#3094 bridge-herdr-path).
+///
+/// `exit-code` is not the whole class. A unit that has not gained
+/// `RestartPreventExitStatus=78` yet reaches its start limit within
+/// about a minute of exiting 78, and systemd then reports
+/// `Result=start-limit-hit` while keeping the main process's last
+/// status — checked against a real user manager, where a transient
+/// unit exiting 78 under a start limit reported exactly
+/// `Result=start-limit-hit` with `ExecMainStatus=78`. Judging only
+/// `exit-code` therefore missed the state hand-made and
+/// not-yet-migrated units actually sit in, and the watch cleared that
+/// limit with `reset-failed` on every pass. A signal, a timeout or any
+/// other result keeps its ordinary repair, whatever its status says.
+fn config_failure_result(properties: &BTreeMap<String, String>) -> Option<String> {
+    matches!(
+        properties["Result"].as_str(),
+        "exit-code" | "start-limit-hit"
+    )
+    .then(|| properties["Result"].clone())
+    .filter(|_| properties["ExecMainStatus"] == crate::error::EXIT_CONFIG.to_string())
+}
+
+/// Whether a failed configured service ended in a permanent
+/// configuration failure, as the `Result` it ended with, or why that
+/// could not be checked (#3094 bridge-herdr-path).
+///
+/// `None` asks nothing: only a failed `.service` carries a
+/// main-process status worth judging, so a timer or another kind
+/// keeps the current query, and an inactive or activating service
+/// keeps its ordinary repair. `RestartPreventExitStatus=78` stops
+/// systemd, but it does not stop this watch, whose `reset-failed`
+/// clears the start-rate counter on every pass. A query that cannot
+/// answer is could-not-check with no repair, as the rest of unit
+/// repair already behaves.
+fn permanent_config_failure(
+    host: &dyn Host,
+    unit: &str,
+    state: &str,
+) -> Option<std::result::Result<Option<String>, String>> {
+    if state != "failed" || !unit.ends_with(".service") {
+        return None;
+    }
+    Some(show(host, unit, &["Result", "ExecMainStatus"]).map(|p| config_failure_result(&p)))
+}
+
+/// The same judgement for a service whose state nobody has read yet,
+/// as the herdr duty and a schedule-broken timer reach it (#3094
+/// bridge-herdr-path). One query carries the state beside the result,
+/// and a unit that is not a service, or not failed, is no permanent
+/// failure and keeps whatever repair it had.
+fn service_config_failure(
+    host: &dyn Host,
+    unit: &str,
+) -> std::result::Result<Option<String>, String> {
+    if !unit.ends_with(".service") {
+        return Ok(None);
+    }
+    show(host, unit, &["ActiveState", "Result", "ExecMainStatus"]).map(|properties| {
+        (properties["ActiveState"] == "failed")
+            .then(|| config_failure_result(&properties))
+            .flatten()
+    })
+}
+
+/// What a permanent configuration failure is and how an operator ends
+/// it, so every watch row that refuses a repair says the same thing.
+fn config_failure_detail(unit: &str, result: &str) -> String {
+    format!(
+        "permanent configuration failure (Result={result}, exit status 78); fix the cause \
+         its log names, then systemctl --user reset-failed {unit} and systemctl --user \
+         start {unit}"
+    )
+}
+
 /// The properties the daily-turnover guard reads (#3072), one list per
 /// unit kind: systemd omits a property a kind does not carry, and
 /// [`show`] reads an omission as no answer.
@@ -7661,6 +7736,17 @@ fn daily_turnover_findings(
 /// so a pin written during a confirmation sleep is caught. A pin after
 /// the read is the same lock-free race turnover has. Only this duty is
 /// gated: the herdr duty's start and restore's boot unit starts are not.
+///
+/// A failed service that exited 78 gets a failing finding and no
+/// repair (#3094 bridge-herdr-path): that status is a permanent
+/// configuration failure, and clearing its start limit every pass is
+/// what turned one into hundreds of restarts. Every start this pass
+/// can make honours it — a configured unit, a schedule-broken timer's
+/// service, and the herdr duty's own unit, which no pin gates. Its
+/// properties are read before any pin, since the query can sleep,
+/// while the pin still decides first. A stale timer needs no such
+/// query, because `timer_problem` already reports a failed service
+/// instead of calling it stale.
 #[allow(clippy::too_many_arguments)]
 pub fn watch_once<A: ManagedApi + ?Sized>(
     client: &A,
@@ -7682,19 +7768,50 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
     } else if herdr_up {
         findings.push(finding("herdr", "server", true, "answers", Value::Null));
     } else {
-        let repair = config.herdr_unit.as_deref().filter(|_| !options.check_only).map(|unit| {
-            let outcome = systemctl(host, "start", unit);
-            json!({"action": format!("systemctl --user start {unit}"), "status": outcome.status})
-        });
+        // The herdr duty makes a start of its own, so it honours exit
+        // 78 too (#3094 bridge-herdr-path): starting that unit on every
+        // pass is the same loop at watch interval, even with no
+        // `reset-failed` beside it. A query that cannot answer starts
+        // nothing either, while the row stays failing, because the
+        // server itself is confirmed down.
+        let mut refusal = None;
+        let repair = match config.herdr_unit.as_deref() {
+            None => None,
+            Some(unit) => match service_config_failure(host, unit) {
+                Ok(Some(result)) => {
+                    refusal = Some(format!(
+                        "the watch does not start {unit}: {}",
+                        config_failure_detail(unit, &result)
+                    ));
+                    None
+                }
+                Err(reason) => {
+                    refusal = Some(format!(
+                        "{unit} could not be checked ({reason}), so the watch does not \
+                         start it"
+                    ));
+                    None
+                }
+                Ok(None) if options.check_only => None,
+                Ok(None) => {
+                    let outcome = systemctl(host, "start", unit);
+                    Some(
+                        json!({"action": format!("systemctl --user start {unit}"), "status": outcome.status}),
+                    )
+                }
+            },
+        };
         let recovered = repair.is_some() && client.panes().is_ok();
         findings.push(finding(
             "herdr",
             "server",
             recovered,
             if recovered {
-                "was down; started"
+                "was down; started".to_owned()
+            } else if let Some(refusal) = refusal {
+                format!("does not answer; {refusal}")
             } else {
-                "does not answer"
+                "does not answer".to_owned()
             },
             repair.unwrap_or(Value::Null),
         ));
@@ -7751,6 +7868,13 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                 }
                 Ok(now) => now,
             };
+            // A failed service's exit status, read before the pin
+            // (#3094 bridge-herdr-path): `show` retries after a sleep,
+            // and #1422 leaves no sleep or systemctl query between a
+            // pin read and the first mutation it gates. The pin below
+            // still decides first, held or invalid, whatever this
+            // query answered.
+            let config_failure = permanent_config_failure(host, unit, &state);
             // The pin, fresh after the confirmation sleep and before
             // check-only or reset-failed (#1422).
             match pin_for(registry, unit) {
@@ -7779,6 +7903,32 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     continue;
                 }
                 Ok(None) => forget_pin(pin_noted, "unit", unit, options.check_only),
+            }
+            // Exit 78 is reported and never repaired (#3094
+            // bridge-herdr-path), on a check-only pass too, and a
+            // properties query that could not answer repairs nothing.
+            // Boot restore still tries each configured unit once,
+            // because a reboot is when a mount, a binary or a record
+            // may have returned.
+            match config_failure {
+                Some(Err(reason)) => {
+                    findings.push(unchecked("unit", unit, reason, Value::Null));
+                    continue;
+                }
+                Some(Ok(Some(result))) => {
+                    findings.push(finding(
+                        "unit",
+                        unit,
+                        false,
+                        format!(
+                            "not active ({state}): the watch does not reset or start it: {}",
+                            config_failure_detail(unit, &result)
+                        ),
+                        Value::Null,
+                    ));
+                    continue;
+                }
+                Some(Ok(None)) | None => {}
             }
             if options.check_only {
                 findings.push(finding(
@@ -7859,6 +8009,23 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     Err(reason) => triggers_error = Some(reason),
                 }
             }
+            // That service's exit status, read before the pin for the
+            // same reason Triggers is (#3094 bridge-herdr-path, #1422).
+            // Both repairs below can start it — the timer restart
+            // through a Persistent catch-up, and the direct start when
+            // the schedule stays broken — so neither may run while it
+            // sits at 78. Only a schedule-broken timer asks, because
+            // `timer_problem` already reports a failed service rather
+            // than calling its timer stale, and an operator-stopped
+            // timer repairs nothing.
+            let config_failure = if problem.kind == TimerProblemKind::ScheduleBroken {
+                problem
+                    .service
+                    .as_deref()
+                    .map(|service| service_config_failure(host, service))
+            } else {
+                None
+            };
             // Pins before check-only, operator-stopped noting and the
             // cooldown (#1422): a pinned stopped timer does not consume
             // its #1277 report, and no held pin spends timer_repaired_at.
@@ -7935,6 +8102,42 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     Value::Null,
                 ));
                 continue;
+            }
+            // Exit 78 holds the whole timer repair, on a check-only
+            // pass too, and spends no cooldown (#3094
+            // bridge-herdr-path): once an operator fixes the service
+            // and starts it, the next pass can repair the timer at once
+            // instead of waiting out a window nothing used. A pin above
+            // still decided first, held or invalid.
+            match config_failure {
+                Some(Err(reason)) => {
+                    findings.push(unchecked(
+                        "timer",
+                        &timer.unit,
+                        format!("{}; not restarted: {reason}", problem.detail),
+                        Value::Null,
+                    ));
+                    continue;
+                }
+                Some(Ok(Some(result))) => {
+                    let service = problem
+                        .service
+                        .as_deref()
+                        .expect("a judged service was resolved");
+                    findings.push(finding(
+                        "timer",
+                        &timer.unit,
+                        false,
+                        format!(
+                            "{}; the watch does not restart the timer or start {service}: {}",
+                            problem.detail,
+                            config_failure_detail(service, &result)
+                        ),
+                        Value::Null,
+                    ));
+                    continue;
+                }
+                Some(Ok(None)) | None => {}
             }
             if options.check_only {
                 findings.push(finding(

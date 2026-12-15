@@ -544,9 +544,12 @@ reach it; if the owner prefers it anyway, say so and record it in the harness `A
 
 Run a long-lived bridge (`agentctl chat run`) as a user service that restarts on failure, and
 record its unit name in the harness `AGENTS.md`: an installed unit with `Restart=on-failure`
-(the agentctl chat userguide's "Service management" has one), or a transient one started with
-`systemd-run --user --unit=<repo>-chat -p Restart=on-failure -p RestartSec=5 <agentctl> chat run
-...`. Never leave the restart policy out: a bridge whose unit has none stops at its first
+and `RestartPreventExitStatus=78` (`install-units --bridge` writes one and pins the absolute
+`--herdr-bin`; the agentctl chat userguide's "Service management" has the manual form), or a
+transient one started with `systemd-run --user --unit=<repo>-chat -p Restart=on-failure
+-p RestartSec=5 -p RestartPreventExitStatus=78 <agentctl> --registry <registry>
+--herdr-bin <absolute herdr> chat run ...`. The user manager's `PATH` need not hold a home or
+team directory, so no systemd bridge command may leave Herdr bare. Never leave the restart policy out: a bridge whose unit has none stops at its first
 unrecoverable failure, and the owner's messages stop reaching the coordinator until someone
 notices. A transient unit is gone after a reboot; note how to start it again.
 

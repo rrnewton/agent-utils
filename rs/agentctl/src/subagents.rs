@@ -723,6 +723,39 @@ fn name_pattern(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Why `registry` cannot prove a record absent, or `None` when the
+/// registry and its `agents/` directory both list (#3094
+/// bridge-herdr-path). The entries are read, not just opened, since a
+/// directory can open and still refuse its listing. Privacy is not
+/// judged here: `load` already refuses a registry that is not private,
+/// and a present record loads under an `agents/` of any mode, so this
+/// check adds no gate of its own.
+fn unreadable_registry(registry: &Path) -> Option<String> {
+    let agents = agent_queue::registry::agents_directory(registry);
+    for (path, purpose) in [
+        (registry, "the agent registry"),
+        (agents.as_path(), "the agents directory"),
+    ] {
+        let reason = |error: io::Error| {
+            format!(
+                "{purpose} {} cannot be read: {error}",
+                agent_queue::error::display_path(path)
+            )
+        };
+        match fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Err(error) = entry {
+                        return Some(reason(error));
+                    }
+                }
+            }
+            Err(error) => return Some(reason(error)),
+        }
+    }
+    None
+}
+
 /// Read and validate `agent_name`'s record in `registry`: its private
 /// agent directory, a private `agent.json`, and a record this build
 /// accepts. The one record read every registry-wide view shares, so a
@@ -730,10 +763,60 @@ fn name_pattern(value: &str) -> bool {
 fn read_record_at(registry: &Path, agent_name: &str) -> Result<AgentRecord> {
     let directory = agent_queue::registry::directory(registry, name(agent_name)?)
         .map_err(|error| fail(error.to_string()))?;
-    if !directory.exists() {
-        return Err(fail(format!(
-            "unknown agent {agent_name:?}; use list to inspect the registry"
-        )));
+    // Only proved absence is an unknown agent (#3094
+    // bridge-herdr-path): `exists()` also answers false below a sealed
+    // ancestor or in a link loop, and that registry may answer on the
+    // next try, so it stays an ordinary failure. `NotFound` alone does
+    // not prove it either, because the same answer comes back when the
+    // registry or its `agents/` parent is the thing that is absent: a
+    // mount that is not up yet leaves just such a mountpoint behind,
+    // and a bridge that exited 78 there would stay stopped after the
+    // mount arrived. Only a record still absent once its registry has
+    // listed earns the type, and the second look is what lets a mount
+    // or a record that arrived during the first one load normally. A
+    // layout-1 registry with no `agents/` therefore reports an absent
+    // name as an ordinary failure too, while its present records load
+    // as they always did, since this check runs only on `NotFound`. A
+    // directory with no `agent.json` is not absent either, and the
+    // record read below names it. That is a deliberate line, not an
+    // oversight: a queue a delivery recreated after the agent was
+    // archived looks exactly like an agent whose creation or restore
+    // has written its directory and not yet its record, so a bridge
+    // keeps exit 1 and heals when the record lands. The abandoned
+    // queue therefore does restart until someone removes it or
+    // registers the agent again, which the issue records as the price
+    // of not stranding the recoverable case.
+    match fs::symlink_metadata(&directory) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(reason) = unreadable_registry(registry) {
+                return Err(fail(format!(
+                    "unknown agent {agent_name:?} is not proved: {reason}; a registry \
+                     whose mount is not up yet looks the same, so this may answer on the \
+                     next try (use list to inspect the registry)"
+                )));
+            }
+            match fs::symlink_metadata(&directory) {
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(AgentError::UnknownAgent(format!(
+                        "unknown agent {agent_name:?}; use list to inspect the registry"
+                    )));
+                }
+                Err(error) => {
+                    return Err(fail(format!(
+                        "cannot inspect agent directory {}: {error}",
+                        agent_queue::error::display_path(&directory)
+                    )));
+                }
+            }
+        }
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot inspect agent directory {}: {error}",
+                agent_queue::error::display_path(&directory)
+            )));
+        }
     }
     agent::validate_private_directory(&directory, "agent directory", false)?;
     let path = directory.join("agent.json");
@@ -9403,13 +9486,27 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // The alias lives only while its token still names the agent at the
         // resolved name: a replaced agent refuses rather than receiving mail
         // meant for its predecessor.
-        let directory = self.directory(&current)?;
-        if !directory.exists() {
-            return Err(fail(format!(
-                "'{requested}' is an alias of '{current}', but no agent is registered as '{current}'; use {current} once it is registered, or remove the alias with `agentctl alias rm {requested}`"
-            )));
-        }
-        let record = self.read_record(&current)?;
+        //
+        // The record loader decides whether that agent is gone (#3094
+        // bridge-herdr-path), because `exists()` cannot. It answers
+        // false below a sealed ancestor and under a registry whose
+        // mount is not up yet, and it says nothing typed about a target
+        // renamed with an alias and later removed, whose bridge then
+        // exited 1 for good. A proved-absent target keeps the unknown
+        // type under the alias remedy below, while everything else the
+        // loader refuses — an unreadable registry, a queue left behind,
+        // a corrupt record — stays the ordinary failure it already was.
+        // An expired alias and a replaced generation stay ordinary too:
+        // both name a live decision an operator can still act on.
+        let record = match self.read_record(&current) {
+            Ok(record) => record,
+            Err(AgentError::UnknownAgent(_)) => {
+                return Err(AgentError::UnknownAgent(format!(
+                    "'{requested}' is an alias of '{current}', but no agent is registered as '{current}'; use {current} once it is registered, or remove the alias with `agentctl alias rm {requested}`"
+                )));
+            }
+            Err(error) => return Err(error),
+        };
         if record.token != kept.token {
             return Err(fail(format!(
                 "'{requested}' is an alias of '{current}', but the agent now registered as '{current}' is a different generation; use {current} directly, or remove the alias with `agentctl alias rm {requested}`"
@@ -24877,6 +24974,7 @@ pub(crate) mod tests {
                     closed: Mutex::new(Vec::new()),
                     focused: Mutex::new(Vec::new()),
                     fail_panes: AtomicBool::new(false),
+                    missing_executable: AtomicBool::new(false),
                     read_delay_ms: AtomicU64::new(0),
                     read_gate_armed: AtomicBool::new(false),
                     read_gate: Arc::new((
@@ -25058,6 +25156,35 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap()
+        }
+        /// Turn the started `worker` into a cloud record, for the chat
+        /// service's startup checks (#3094 bridge-herdr-path): its pane
+        /// facts come from the record, so no Herdr call decides them.
+        pub(crate) fn make_cloud(&self) {
+            let manager = self.manager();
+            let mut record = manager.load("worker").unwrap();
+            record.adapter = "agentcloud".to_owned();
+            record.harness = "agentcloud".to_owned();
+            record.foreign_shell_identity = None;
+            record.harness_identity = None;
+            record.anchor_rule = None;
+            record.session_agent = Some("agentcloud".to_owned());
+            record.session_value = None;
+            record.native_session = None;
+            record.launch_spec = None;
+            record.agentcloud = Some(cloud::CloudRecord {
+                unknown: Default::default(),
+                launch: cloud::CloudLaunch::default(),
+                agentterm: "/bin/true".to_owned(),
+                endpoint: Some("wss://example.invalid/ws".to_owned()),
+                create_exit: Some(0),
+                verified: Some(true),
+                create_note: None,
+                terminal_identity: None,
+                halted: false,
+                attached_self: false,
+            });
+            manager.save(&record).unwrap();
         }
         fn prepare_foreign(&self) {
             self.client.panes.lock().unwrap().push(Fake::pane("owned"));
@@ -25437,6 +25564,9 @@ pub(crate) mod tests {
         focused: Mutex<Vec<String>>,
         /// Whether every `panes` and `pane_info` call fails.
         pub(crate) fail_panes: AtomicBool,
+        /// Whether those calls fail as a proved-missing Herdr binary
+        /// does (#3094 bridge-herdr-path), rather than as a down server.
+        pub(crate) missing_executable: AtomicBool,
         /// Simulated Herdr latency of one screen read, in milliseconds,
         /// for the fleet-listing deadline tests (#2573).
         pub(crate) read_delay_ms: AtomicU64,
@@ -25981,6 +26111,11 @@ pub(crate) mod tests {
                     "pane query failed on the numbered call",
                 ));
             }
+            if self.missing_executable.load(Ordering::Relaxed) {
+                return Err(AdapterError::executable_missing(
+                    "Herdr executable not found: /nowhere/herdr",
+                ));
+            }
             if self.fail_panes.load(Ordering::Relaxed) {
                 return Err(AdapterError::unavailable(
                     "pane query failed after allocation",
@@ -26039,6 +26174,11 @@ pub(crate) mod tests {
                 return Err(AdapterError::unavailable(format!(
                     r#"pane get: {{"error": {{"code": "pane_not_found", "message": "pane {pane} not found"}}}}"#
                 )));
+            }
+            if self.missing_executable.load(Ordering::Relaxed) {
+                return Err(AdapterError::executable_missing(
+                    "Herdr executable not found: /nowhere/herdr",
+                ));
             }
             let fail_once = self.fail_pane_info_once.swap(false, Ordering::SeqCst);
             if self.fail_panes.load(Ordering::Relaxed) || fail_once {
@@ -26693,6 +26833,11 @@ pub(crate) mod tests {
                 .ok_or_else(|| AdapterError::unavailable(format!("no tab report for {tab}")))
         }
         fn panes_in_workspace(&self, workspace: &str) -> AdapterResult<Vec<Pane>> {
+            if self.missing_executable.load(Ordering::Relaxed) {
+                return Err(AdapterError::executable_missing(
+                    "Herdr executable not found: /nowhere/herdr",
+                ));
+            }
             if self.fail_panes.load(Ordering::Relaxed) {
                 return Err(AdapterError::unavailable("pane query failed"));
             }

@@ -207,8 +207,10 @@ fn error_with_text(error: AgentError, text: String) -> AgentError {
             AdapterErrorKind::ProbableMisroute => AdapterError::probable_misroute(text),
             AdapterErrorKind::MisrouteRecovered => AdapterError::misroute_recovered(text),
             AdapterErrorKind::Cancelled => AdapterError::cancelled(text),
+            AdapterErrorKind::ExecutableMissing => AdapterError::executable_missing(text),
         }),
         AgentError::Delivery(_) => fail(text),
+        AgentError::UnknownAgent(_) => AgentError::UnknownAgent(text),
         AgentError::Refused(_) => refused(text),
         AgentError::Pending(mut message) => {
             message.message = text;

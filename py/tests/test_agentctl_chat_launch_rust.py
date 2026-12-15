@@ -48,8 +48,10 @@ for hang in filter(None, os.environ.get("FAKE_HERDR_HANG", "").split(",")):
         time.sleep(600)
 
 # #2377 agentctl-chat-stop-during-reconnect-backoff: hold the bridge state lock from the
-# first Herdr call `chat run` makes, so its startup cannot pass the latency fold that waits
-# on that lock, before its signal worker exists. The launcher's own calls never arm it: the
+# first Herdr call `chat run` makes, so its startup cannot pass the held-replies read that
+# waits on that lock, before its signal worker exists. The pane check runs with the other
+# target checks now (#3094 bridge-herdr-path), well ahead of the channel lock, so the held
+# state lock alone holds the window. The launcher's own calls never arm it: the
 # nearest `chat` ancestor in /proc must be `chat run`, not `chat launch`, which also covers
 # the supervisor clone that carries the bridge's command line and runs this call. No state
 # lock is held across the pane check this call belongs to, so the holder always gets it; the
@@ -898,16 +900,18 @@ def test_run_sigterm_before_the_signal_worker_stops_cleanly(fixture: Fixture) ->
     # as the service stop when it registers, not lost until the termination guard
     # abandons the bridge. The fixture holds the real window with a lock startup
     # already waits on, so no production pause point ships: the fake Herdr arms a
-    # state-lock holder on the first call `chat run` makes, and the latency fold
-    # before the signal worker waits on that lock uncancelled. The channel lock is
-    # the premise that the pane check is over, so before the signal the bridge is in
-    # the channel, reaction-list or fold steps and cannot pass the fold; registration
-    # can then only follow the signal, after the release or an interrupted fold. The
-    # wide grace is the sibling startup case's, so the verdict stays off the host's
+    # state-lock holder on the first call `chat run` makes. The pane check sits with
+    # the other target checks now (#3094 bridge-herdr-path), so the bridge blocks on
+    # the held-replies read and never reaches the transports, the plugin preflight or
+    # the channel lock while the holder stands. The held lock is therefore the premise,
+    # with the discovery-registration log line beside it as proof the target checks are
+    # over; the signal worker can then only register after the signal, once the release
+    # lets startup run through the steps that follow. The wide grace is
+    # the sibling startup case's, so the verdict stays off the host's
     # speed (#1750 agentctl-tests-load-sensitive): on the lost stop the provider's
     # connects are refused as terminated and back off while the owner loop keeps
     # passing, and the clean route fails on the guard's abandonment line. Every wait
-    # is on a marker, a lock file or a log line, and no second signal is sent.
+    # is on a marker or a log line, and no second signal is sent.
     grace_s = CHAT_STOP_GRACE_S + STOP_LOAD_MARGIN_S
     held = fixture.control / "state-lock-held"
     release = fixture.control / "state-lock-release"
@@ -930,13 +934,12 @@ def test_run_sigterm_before_the_signal_worker_stops_cleanly(fixture: Fixture) ->
             assert predicate(), f"{what}: " + (_log_text(log)[-3000:] or "no bridge log")
 
         premise(held.exists, "the state-lock holder never held the lock")
-        locks = fixture.root / "channel-locks"
         premise(
-            lambda: locks.is_dir() and bool(list(locks.glob("*.lock"))),
-            "the bridge never took its channel lock",
+            lambda: "bridge registered for discovery" in _log_text(log),
+            "the bridge never registered for discovery",
         )
         os.kill(bridge, signal.SIGTERM)
-        # The handler has run, so the process flag is set, before the fold is let go.
+        # The handler has run, so the process flag is set, before the lock is let go.
         assert _wait_for(
             lambda: "SIGTERM received; stopping" in _log_text(log), _stop_stage_guard(grace_s)
         ), "the bridge never recorded the SIGTERM: " + (_log_text(log)[-3000:] or "no bridge log")

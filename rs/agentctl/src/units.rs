@@ -228,6 +228,12 @@ fn bridge_name(name: &str) -> Result<()> {
 pub fn rendered_bridge(options: &InstallOptions, name: &str) -> Result<(PathBuf, String)> {
     bridge_name(name)?;
     let agentctl = unit_path("agentctl", &options.agentctl)?;
+    // The Herdr binary the installer already resolved (#3094
+    // bridge-herdr-path): every sibling unit pins it, and the bridge
+    // was the one long-running unit left to the user manager's PATH.
+    // `--registry` stays the second word, which is the only direct
+    // shape `direct_registry` proves.
+    let herdr = unit_path("herdr", &options.herdr)?;
     let registry = unit_path("registry", &options.registry)?;
     let state = options.registry.join("bridges").join(name);
     let state = unit_path("bridge state", &state)?;
@@ -236,21 +242,115 @@ pub fn rendered_bridge(options: &InstallOptions, name: &str) -> Result<(PathBuf,
         BRIDGE
             .replace("@AGENTCTL@", &agentctl)
             .replace("@REGISTRY@", &registry)
+            .replace("@HERDR@", &herdr)
             .replace("@BRIDGE_STATE@", &state)
             .replace("@NAME@", name),
     ))
 }
 
+/// Why a bridge install's report must not stay silent about the
+/// destination's services drop-in, when one is there (#3094
+/// bridge-herdr-path).
+///
+/// A refreshed unit runs the command its `zz-agentctl-services.conf`
+/// drop-in resets `ExecStart=` to, so writing a fixed base under it
+/// changes the restart policy but not the command, and later refreshes
+/// keep reading the effective command. Any `ExecStart=` assignment
+/// shadows, a bare reset included, though that one leaves the unit
+/// with no command at all rather than an old one. The fixed base is
+/// still what an apply run writes, because it is what a later drop-in
+/// removal should find, while the drop-in itself is never edited here:
+/// removing it would drop the services link, the snapshot plugin home
+/// and any extra chat flags. A drop-in that cannot be read is named
+/// unchecked, never treated as absent. Only the destination directory
+/// is looked in, so this warning never claims every systemd drop-in
+/// location was searched.
+///
+/// The wording claims nothing about what this run did, because the
+/// same warning rides on a dry run and beside a refusal, where
+/// nothing was reinstalled at all.
+fn bridge_drop_in_warning(options: &InstallOptions, unit: &str, herdr: &str) -> Option<String> {
+    let path = options
+        .dest
+        .join(format!("{unit}.d"))
+        .join(crate::services::refresh::DROP_IN);
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            return Some(format!(
+                "{} could not be checked ({error}), so whether a services drop-in there \
+                 shadows the base command of {unit} is unknown; inspect it before relying \
+                 on the base command, and check systemctl --user cat {unit}",
+                path.display()
+            ));
+        }
+    };
+    let parsed = crate::services::unit::UnitText::parse(&text);
+    let shadows = parsed
+        .assignments
+        .iter()
+        .any(|assignment| assignment.section == "Service" && assignment.key == "ExecStart");
+    if !shadows {
+        return None;
+    }
+    // A bare reset with nothing after it shadows just as completely,
+    // and it is the worse case: systemd has no command for the unit at
+    // all. Saying the bridge keeps running the drop-in command there
+    // would send an operator looking for a command that does not exist.
+    if parsed.effective("Service", "ExecStart").is_empty() {
+        return Some(format!(
+            "{} resets ExecStart= and puts no command after it, so it shadows the base \
+             command of {unit} and leaves the unit with no command to run. A fixed base \
+             carries RestartPreventExitStatus=78, but it alone cannot supply the command \
+             this drop-in cleared, whatever this run wrote. Restore the drop-in's \
+             ExecStart= command with --herdr-bin {herdr} after --registry, or remove that \
+             reset line alone, then systemctl --user daemon-reload, systemctl --user \
+             restart {unit}, and check systemctl --user cat {unit} plus chat health. Do \
+             not remove the drop-in itself, because the base would lose the services link, \
+             the snapshot plugin home and any extra chat flags",
+            path.display()
+        ));
+    }
+    Some(format!(
+        "{} sets ExecStart=, so it shadows the base command of {unit}. A fixed base \
+         carries RestartPreventExitStatus=78, but it alone does not change the command \
+         that runs, whatever this run wrote: the bridge keeps running the drop-in \
+         command, and refresh preserves that command rather than inventing arguments. \
+         Migrate the one command that runs: make sure its ExecStart= carries --herdr-bin \
+         {herdr} after --registry (insert it when it is missing), then systemctl --user \
+         daemon-reload, systemctl --user restart {unit}, and check systemctl --user cat \
+         {unit} plus chat health. Do not remove the drop-in, because the base would lose \
+         the services link, the snapshot plugin home and any extra chat flags",
+        path.display()
+    ))
+}
+
 /// Write only the unit of the chat bridge `name`; refuse to replace a different existing
-/// file without `force`. Enables and starts nothing.
+/// file without `force`. Enables and starts nothing. A services
+/// drop-in in the destination that shadows the base command, or one
+/// that could not be checked, is named under `warnings` on a dry run
+/// too (#3094 bridge-herdr-path), and beside a refusal, so no run
+/// leaves the operator believing the base alone migrated the bridge.
 pub fn install_bridge(options: &InstallOptions, name: &str) -> Result<Value> {
     let file = rendered_bridge(options, name)?;
     let unit = file.0.display().to_string();
-    let (written, unchanged) = write_files(options, &[file])?;
+    let herdr = unit_path("herdr", &options.herdr)?;
+    let warning = bridge_drop_in_warning(options, &unit, &herdr);
+    let (written, unchanged) = match write_files(options, &[file]) {
+        Ok(written) => written,
+        Err(error) => {
+            return Err(match &warning {
+                Some(warning) => fail(format!("{error}; warning: {warning}")),
+                None => error,
+            });
+        }
+    };
     Ok(json!({
         "dry_run": options.dry_run,
         "written": written,
         "unchanged": unchanged,
+        "warnings": warning.into_iter().collect::<Vec<_>>(),
         "next_steps": [
             "review the file",
             "systemctl --user daemon-reload",
@@ -1229,7 +1329,8 @@ mod tests {
         assert!(
             contents.contains(
                 "ExecStart=/opt/agentctl/bin/agentctl --registry /home/owner/project/.agentctl \
-             chat run --bridge-state /home/owner/project/.agentctl/bridges/coordinator\n"
+             --herdr-bin /home/owner/bin/herdr chat run --bridge-state \
+             /home/owner/project/.agentctl/bridges/coordinator\n"
             ),
             "{contents}"
         );
@@ -1238,6 +1339,33 @@ mod tests {
             "{contents}"
         );
         assert!(contents.contains("Restart=on-failure"), "{contents}");
+        // #3094 bridge-herdr-path: a permanent configuration failure
+        // is never restarted, and the pin went through the same
+        // validation as every other template.
+        assert!(
+            contents.contains("RestartPreventExitStatus=78\n"),
+            "{contents}"
+        );
+        assert_eq!(
+            direct_registry(&contents),
+            Some(PathBuf::from("/home/owner/project/.agentctl")),
+            "--registry stays the second word: {contents}"
+        );
+        let mut unrenderable = options(&dest);
+        unrenderable.herdr = PathBuf::from("/home/owner/my bin/herdr");
+        assert!(rendered_bridge(&unrenderable, "coordinator").is_err());
+        let mut dollar = options(&dest);
+        dollar.herdr = PathBuf::from("/home/$USER/bin/herdr");
+        assert!(rendered_bridge(&dollar, "coordinator").is_err());
+        let mut percent = options(&dest);
+        percent.herdr = PathBuf::from("/home/owner/100%/bin/herdr");
+        assert!(
+            rendered_bridge(&percent, "coordinator")
+                .unwrap()
+                .1
+                .contains("--herdr-bin /home/owner/100%%/bin/herdr"),
+            "a percent sign in the Herdr path escapes"
+        );
         assert!(contents.contains("WantedBy=default.target"), "{contents}");
         assert!(!contents.contains('@'), "{contents}");
         assert!(rendered_bridge(&options(&dest), "../x").is_err());
@@ -1245,6 +1373,127 @@ mod tests {
         assert_eq!(report["written"].as_array().unwrap().len(), 1);
         assert!(dest.join("agentctl-bridge-coordinator.service").is_file());
         assert!(!dest.join("agent-watch.service").exists());
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn a_bridge_install_names_a_services_drop_in_that_shadows_its_base() {
+        // #3094 bridge-herdr-path: refresh preserves the effective
+        // command, so a reinstalled base alone leaves a refreshed
+        // bridge running its old command. The report names the
+        // drop-in edit on a dry run and an apply run, writes the
+        // fixed base anyway, and leaves the drop-in alone.
+        let dest = scratch("bridge-shadowed");
+        let drop_in = dest
+            .join("agentctl-bridge-coordinator.service.d")
+            .join(crate::services::refresh::DROP_IN);
+        fs::create_dir_all(drop_in.parent().unwrap()).unwrap();
+        let shadow = "[Service]\nExecStart=\nExecStart=/state/links/agentctl \
+                      --registry /home/owner/project/.agentctl chat run \
+                      --bridge-state /home/owner/project/.agentctl/bridges/coordinator\n";
+        fs::write(&drop_in, shadow).unwrap();
+        for dry_run in [true, false] {
+            let report = install_bridge(
+                &InstallOptions {
+                    dry_run,
+                    ..options(&dest)
+                },
+                "coordinator",
+            )
+            .unwrap();
+            let warnings = report["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{report}");
+            let warning = warnings[0].as_str().unwrap();
+            assert!(
+                warning.contains(&drop_in.display().to_string())
+                    && warning.contains("shadows the base command")
+                    && warning.contains("--herdr-bin /home/owner/bin/herdr after --registry")
+                    && warning.contains("Do not remove the drop-in")
+                    && warning.contains("systemctl --user cat agentctl-bridge-coordinator.service")
+                    && !warning.contains("reinstalled"),
+                "a dry run reinstalled nothing, so the warning claims no such thing: {warning}"
+            );
+            assert_eq!(
+                dest.join("agentctl-bridge-coordinator.service").exists(),
+                !dry_run,
+                "a dry run writes nothing and an apply run writes the fixed base"
+            );
+        }
+        assert_eq!(fs::read_to_string(&drop_in).unwrap(), shadow);
+        assert!(
+            fs::read_to_string(dest.join("agentctl-bridge-coordinator.service"))
+                .unwrap()
+                .contains("--herdr-bin /home/owner/bin/herdr"),
+            "the base a later drop-in removal should find is the fixed one"
+        );
+        // The warning rides beside a refusal too, and still claims
+        // nothing the refused run did not do.
+        let base = dest.join("agentctl-bridge-coordinator.service");
+        fs::write(&base, "[Unit]\nDescription=hand made\n").unwrap();
+        let error = install_bridge(&options(&dest), "coordinator")
+            .expect_err("a different base refuses without --force")
+            .to_string();
+        assert!(
+            error.contains("exist with different contents")
+                && error.contains("; warning: ")
+                && error.contains("shadows the base command")
+                && error.contains("--herdr-bin /home/owner/bin/herdr after --registry")
+                && !error.contains("reinstalled"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&base).unwrap(),
+            "[Unit]\nDescription=hand made\n",
+            "the refusal wrote nothing"
+        );
+        fs::remove_file(&base).unwrap();
+        // A bare reset shadows completely and leaves no command, which
+        // is not an old command still running.
+        fs::write(&drop_in, "[Service]\nExecStart=\n").unwrap();
+        let report = install_bridge(
+            &InstallOptions {
+                dry_run: true,
+                ..options(&dest)
+            },
+            "coordinator",
+        )
+        .unwrap();
+        let warning = report["warnings"][0].as_str().unwrap();
+        assert!(
+            warning.contains("puts no command after it")
+                && warning.contains("no command to run")
+                && warning.contains("remove that reset line alone")
+                && !warning.contains("keeps running the drop-in command")
+                && !warning.contains("reinstalled"),
+            "{warning}"
+        );
+        assert!(!base.exists(), "a dry run writes nothing");
+        install_bridge(&options(&dest), "coordinator").unwrap();
+        // A drop-in that sets no command shadows nothing.
+        fs::write(
+            &drop_in,
+            "[Service]\nEnvironment=AGENTCTL_HOME=/state/home\n",
+        )
+        .unwrap();
+        let report = install_bridge(&options(&dest), "coordinator").unwrap();
+        assert_eq!(report["warnings"], json!([]), "{report}");
+        // One that cannot be read is unchecked, never absent. A
+        // directory where the file belongs fails the read on every
+        // host, root included.
+        fs::remove_file(&drop_in).unwrap();
+        fs::create_dir(&drop_in).unwrap();
+        let report = install_bridge(&options(&dest), "coordinator").unwrap();
+        let warning = report["warnings"][0].as_str().unwrap();
+        assert!(
+            warning.contains("could not be checked")
+                && warning.contains(&drop_in.display().to_string()),
+            "{warning}"
+        );
+        // No drop-in in the destination is silence, and the report
+        // claims no wider search.
+        fs::remove_dir_all(dest.join("agentctl-bridge-coordinator.service.d")).unwrap();
+        let report = install_bridge(&options(&dest), "coordinator").unwrap();
+        assert_eq!(report["warnings"], json!([]), "{report}");
         let _ = fs::remove_dir_all(&dest);
     }
 
@@ -1779,6 +2028,11 @@ mod tests {
         assert!(!files[2].1.contains("After=herdr-server.service"));
         assert!(files[3].1.contains("After=herdr-server.service"));
         assert!(files[3].1.contains("Restart=on-failure"));
+        assert!(
+            files[3].1.contains("RestartPreventExitStatus=78\n"),
+            "a hand-made bridge may carry no start limit of its own: {}",
+            files[3].1
+        );
         // A crash-looping bridge must not get a higher start burst than its own policy allows.
         assert!(!files[3]
             .1

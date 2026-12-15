@@ -1880,12 +1880,16 @@ fn watch_restarts_a_timer_that_never_fires_and_starts_its_service_when_needed() 
         "Triggers=observer.service\n",
         "",
     );
-    host.answer(
-        "show observer.service",
-        0,
-        "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
-        "",
-    );
+    // Twice: exit 78 is judged before the repair (#3094), and the
+    // repaired timer's service is checked again after it.
+    for _ in 0..2 {
+        host.answer(
+            "show observer.service",
+            0,
+            "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
+            "",
+        );
+    }
     host.answer(
         "show tick.timer --timestamp=unix -p ActiveState",
         0,
@@ -2341,6 +2345,12 @@ fn watch_reports_a_failed_unit_it_cannot_start() {
     host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
     host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
     host.answer(
+        "show bridge.service",
+        0,
+        "Result=exit-code\nExecMainStatus=1\n",
+        "",
+    );
+    host.answer(
         "start bridge.service",
         1,
         "",
@@ -2483,6 +2493,12 @@ fn watch_tells_a_live_coordinator_once_an_hour_about_what_it_could_not_repair() 
     for _ in 0..2 {
         host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
         host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
+        host.answer(
+            "show bridge.service",
+            0,
+            "Result=exit-code\nExecMainStatus=1\n",
+            "",
+        );
         host.answer("start bridge.service", 1, "", "Job failed\n");
         host.answer("show bridge.service", 0, "ActiveState=failed\n", "");
     }
@@ -5389,12 +5405,16 @@ fn watch_restarts_a_stopped_timer_only_when_its_entry_opts_in() {
             "",
         );
     }
-    host.answer(
-        "show audit.service",
-        0,
-        "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
-        "",
-    );
+    // Twice, as Triggers is: exit 78 before the restart (#3094), then
+    // the repaired timer's own service check.
+    for _ in 0..2 {
+        host.answer(
+            "show audit.service",
+            0,
+            "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
+            "",
+        );
+    }
     let config = RestoreConfig {
         units: Vec::new(),
         timers: vec![TimerWatch {
@@ -5738,6 +5758,290 @@ fn watch_guards_the_daily_turnover_report_only_under_unit_repair() {
         "{findings:?}"
     );
     assert_eq!(host.commands().len(), commands, "{:?}", host.commands());
+}
+
+/// One confirmed failed service: both active-state looks, then its
+/// result and main-process status (#3094 bridge-herdr-path).
+fn script_failed_service(host: &ScriptedHost, unit: &str, result: &str, status: &str) {
+    script_unit_states(host, unit, &["failed", "failed"]);
+    host.answer(
+        &format!("show {unit}"),
+        0,
+        &format!("Result={result}\nExecMainStatus={status}\n"),
+        "",
+    );
+}
+
+#[test]
+fn watch_never_repairs_a_service_that_failed_with_78() {
+    // #3094 bridge-herdr-path: RestartPreventExitStatus=78 stops
+    // systemd, and this stops the watch clearing the start limit on
+    // every pass. A pin still decides first, an unanswered query
+    // repairs nothing, and every other failure keeps its repair.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = config(&fixture, None);
+    let registry = fixture.root.join("registry");
+    let mut state = PinState::default();
+
+    // Both results a 78 failure sits in, twice and then check-only.
+    // A real user manager reported `Result=start-limit-hit` with
+    // `ExecMainStatus=78` for a transient unit exiting 78 under a
+    // start limit, which is exactly where a bridge without
+    // `RestartPreventExitStatus=78` lands within about a minute.
+    for (result, check_only) in [
+        ("exit-code", false),
+        ("start-limit-hit", false),
+        ("start-limit-hit", false),
+        ("start-limit-hit", true),
+    ] {
+        script_failed_service(&host, "bridge.service", result, "78");
+        let findings = pin_pass(&fixture, &host, &config, &mut state, check_only);
+        let unit = finding_for(&findings, "unit", "bridge.service");
+        assert_eq!(unit["ok"], false, "{result}: {unit}");
+        assert_eq!(unit["repair"], Value::Null, "{result}: {unit}");
+        let detail = unit["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("permanent configuration failure")
+                && detail.contains(&format!("Result={result}, exit status 78"))
+                && detail.contains(
+                    "systemctl --user reset-failed bridge.service and systemctl --user start bridge.service"
+                ),
+            "{detail}"
+        );
+    }
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // A pin over the same failure holds it, noticed as a pin.
+    let pin = write_turnover_pin(&registry, "bridge.service", "held for the window\n");
+    script_failed_service(&host, "bridge.service", "exit-code", "78");
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], true, "{unit}");
+    assert_eq!(unit["pinned"], true, "{unit}");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+    fs::remove_file(&pin).unwrap();
+
+    // A properties query that cannot answer is could-not-check.
+    script_unit_states(&host, "bridge.service", &["failed", "failed"]);
+    host.answer("show bridge.service", 1, "", REFUSED);
+    host.answer("show bridge.service", 1, "", REFUSED);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let unit = finding_for(&findings, "unit", "bridge.service");
+    assert_eq!(unit["ok"], Value::Null, "{unit}");
+    assert_eq!(unit["warning"], "could-not-check", "{unit}");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // Exit 1 repairs exactly as before, under either result: a start
+    // limit alone is the crash loop the watch exists to clear.
+    for (result, starts) in [("exit-code", 1), ("start-limit-hit", 2)] {
+        script_failed_service(&host, "bridge.service", result, "1");
+        script_unit_states(&host, "bridge.service", &["active"]);
+        let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+        let unit = finding_for(&findings, "unit", "bridge.service");
+        assert_eq!(unit["ok"], true, "{result}: {unit}");
+        assert_eq!(command_count(&host, "reset-failed bridge.service"), starts);
+        assert_eq!(command_count(&host, "start bridge.service"), starts);
+    }
+
+    // A signal is not an exit code, whatever its status says.
+    script_failed_service(&host, "bridge.service", "signal", "78");
+    script_unit_states(&host, "bridge.service", &["active"]);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(&findings, "unit", "bridge.service")["ok"],
+        true,
+        "{findings:?}"
+    );
+    assert_eq!(command_count(&host, "start bridge.service"), 3);
+
+    // An inactive service is not asked for a main-process status.
+    let before = host.commands().len();
+    script_unit_states(&host, "bridge.service", &["inactive", "inactive", "active"]);
+    pin_pass(&fixture, &host, &config, &mut state, false);
+    assert!(
+        host.commands()[before..].iter().all(|command| {
+            !(command.contains("show bridge.service") && command.contains("ExecMainStatus"))
+        }),
+        "{:?}",
+        &host.commands()[before..]
+    );
+    assert_eq!(command_count(&host, "start bridge.service"), 4);
+
+    // Neither is a configured timer, which carries no such status.
+    let timer_config = RestoreConfig {
+        units: vec!["tick.timer".to_owned()],
+        ..config.clone()
+    };
+    let before = host.commands().len();
+    script_unit_states(&host, "tick.timer", &["failed", "failed", "active"]);
+    let findings = pin_pass(&fixture, &host, &timer_config, &mut state, false);
+    assert_eq!(finding_for(&findings, "unit", "tick.timer")["ok"], true);
+    assert!(
+        host.commands()[before..].iter().all(|command| {
+            !(command.contains("show tick.timer") && command.contains("ExecMainStatus"))
+        }),
+        "{:?}",
+        &host.commands()[before..]
+    );
+    assert_eq!(command_count(&host, "start tick.timer"), 1);
+}
+
+#[test]
+fn watch_never_repairs_a_timer_whose_service_failed_with_78() {
+    // #3094 bridge-herdr-path: a schedule-broken timer's repair can
+    // start its service twice over, through a Persistent catch-up on
+    // the restart and directly when the schedule stays broken. Both
+    // hold while that service sits at 78, and no cooldown is spent, so
+    // the timer repairs at once once an operator fixes the service.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let registry = fixture.root.join("registry");
+    let config = broken_observer_config(&fixture, "inactive");
+    let mut state = PinState::default();
+    let failed = |host: &ScriptedHost, result: &str, status: &str| {
+        host.answer(
+            "show observer.service",
+            0,
+            &format!("ActiveState=failed\nResult={result}\nExecMainStatus={status}\n"),
+            "",
+        );
+    };
+
+    for check_only in [false, true] {
+        script_broken_observer(&host, "inactive");
+        script_observer_triggers(&host, "observer.service");
+        failed(&host, "start-limit-hit", "78");
+        let findings = pin_pass(&fixture, &host, &config, &mut state, check_only);
+        let timer = finding_for(&findings, "timer", "observer.timer");
+        assert_eq!(timer["ok"], false, "{timer}");
+        assert_eq!(timer["repair"], Value::Null, "{timer}");
+        assert!(timer.get("cooldown").is_none(), "{timer}");
+        let detail = timer["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("timer is inactive")
+                && detail.contains("does not restart the timer or start observer.service")
+                && detail.contains("Result=start-limit-hit, exit status 78")
+                && detail.contains("systemctl --user reset-failed observer.service"),
+            "{detail}"
+        );
+    }
+    assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // A pin over the same failure still decides first.
+    let pin = write_turnover_pin(&registry, "observer.service", "service held");
+    script_broken_observer(&host, "inactive");
+    script_observer_triggers(&host, "observer.service");
+    failed(&host, "exit-code", "78");
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(timer["pinned"], true, "{timer}");
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+    fs::remove_file(&pin).unwrap();
+
+    // A service query that cannot answer is could-not-check.
+    script_broken_observer(&host, "inactive");
+    script_observer_triggers(&host, "observer.service");
+    host.answer("show observer.service", 1, "", REFUSED);
+    host.answer("show observer.service", 1, "", REFUSED);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], Value::Null, "{timer}");
+    assert_eq!(timer["warning"], "could-not-check", "{timer}");
+    assert!(state.repaired.is_empty(), "{:?}", state.repaired);
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // Fixed and started by hand, the same timer repairs immediately:
+    // no earlier refusal spent its cooldown.
+    script_broken_observer(&host, "inactive");
+    script_observer_triggers(&host, "observer.service");
+    host.answer(
+        "show observer.service",
+        0,
+        "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
+        "",
+    );
+    script_fresh_observer(&host);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let timer = finding_for(&findings, "timer", "observer.timer");
+    assert_eq!(timer["ok"], true, "{timer}");
+    assert_eq!(
+        timer["repair"]["actions"],
+        json!(["systemctl --user restart observer.timer"]),
+        "{timer}"
+    );
+}
+
+#[test]
+fn watch_herdr_duty_never_starts_a_unit_that_failed_with_78() {
+    // #3094 bridge-herdr-path: the herdr duty's start has no pin in
+    // front of it, so it needs the 78 judgement of its own. The row
+    // stays failing whatever the query answers, because the server
+    // itself is confirmed down.
+    let fixture = Fixture::new();
+    let host = ScriptedHost::new();
+    let config = RestoreConfig {
+        units: Vec::new(),
+        herdr_unit: Some("herdr-server.service".to_owned()),
+        ..config(&fixture, None)
+    };
+    let mut state = PinState::default();
+    fixture.client.fail_panes.store(true, Ordering::Relaxed);
+
+    for check_only in [false, true] {
+        host.answer(
+            "show herdr-server.service",
+            0,
+            "ActiveState=failed\nResult=start-limit-hit\nExecMainStatus=78\n",
+            "",
+        );
+        let findings = pin_pass(&fixture, &host, &config, &mut state, check_only);
+        let herdr = finding_for(&findings, "herdr", "server");
+        assert_eq!(herdr["ok"], false, "{herdr}");
+        assert_eq!(herdr["repair"], Value::Null, "{herdr}");
+        let detail = herdr["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("does not answer")
+                && detail.contains("does not start herdr-server.service")
+                && detail.contains("Result=start-limit-hit, exit status 78")
+                && detail.contains("systemctl --user reset-failed herdr-server.service"),
+            "{detail}"
+        );
+    }
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // Uncheckable starts nothing either, and says why.
+    host.answer("show herdr-server.service", 1, "", REFUSED);
+    host.answer("show herdr-server.service", 1, "", REFUSED);
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let herdr = finding_for(&findings, "herdr", "server");
+    assert_eq!(herdr["ok"], false, "{herdr}");
+    assert_eq!(herdr["repair"], Value::Null, "{herdr}");
+    assert!(
+        herdr["detail"]
+            .as_str()
+            .unwrap()
+            .contains("could not be checked"),
+        "{herdr}"
+    );
+    assert!(!changed_anything(&host), "{:?}", host.commands());
+
+    // An ordinary stopped unit still gets its start.
+    host.answer(
+        "show herdr-server.service",
+        0,
+        "ActiveState=inactive\nResult=success\nExecMainStatus=0\n",
+        "",
+    );
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    let herdr = finding_for(&findings, "herdr", "server");
+    assert_eq!(
+        herdr["repair"]["action"], "systemctl --user start herdr-server.service",
+        "{herdr}"
+    );
+    assert_eq!(command_count(&host, "start herdr-server.service"), 1);
 }
 
 #[test]

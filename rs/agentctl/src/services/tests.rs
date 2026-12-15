@@ -106,6 +106,9 @@ struct Fake {
     watch_agent_count: Cell<usize>,
     /// Chat-health runs so far, and the run after which the bridge dies.
     health_runs: Cell<usize>,
+    /// Every `chat health` argument list, so a test can prove the
+    /// probe gets the unit's own `--herdr-bin` (#3094).
+    health_args: RefCell<Vec<Vec<String>>>,
     die_after_health_runs: Cell<usize>,
     died: Cell<bool>,
     /// Every systemd-run and systemctl call, for assertions.
@@ -176,6 +179,7 @@ impl Fake {
             event_delay: Cell::new(Duration::ZERO),
             stop_delay: Cell::new(Duration::ZERO),
             health_runs: Cell::new(0),
+            health_args: RefCell::default(),
             die_after_health_runs: Cell::new(usize::MAX),
             died: Cell::new(false),
             calls: RefCell::default(),
@@ -678,6 +682,7 @@ impl Host for Fake {
             return Ok((0, String::new()));
         }
         assert!(args.iter().any(|arg| arg == "health"));
+        self.health_args.borrow_mut().push(args.to_vec());
         if self.health_unsupported.borrow().as_deref() == Some(_program) {
             return Ok((2, "unknown command health".to_owned()));
         }
@@ -876,7 +881,7 @@ fn world() -> World {
             "/bin/sh",
             "-c",
             &format!(
-                "exec {old} --registry {registry_text} chat run --bridge-state /state/bridge --offer-reply-command 2>>/state/logs/bridge.log"
+                "exec {old} --registry {registry_text} --herdr-bin /team/bin/herdr chat run --bridge-state /state/bridge --offer-reply-command 2>>/state/logs/bridge.log"
             ),
         ],
     ))
@@ -1238,6 +1243,18 @@ fn refresh_moves_each_service_keeping_every_argument_and_variable() {
     assert_eq!(
         definition(&UnitText::parse(&bridge), true).unwrap(),
         definition(&UnitText::parse(&expected_bridge), true).unwrap()
+    );
+    // #3094 bridge-herdr-path: the whole-definition comparison above
+    // already proves the replay kept it, and the health probe gets
+    // the same binary the unit names.
+    assert!(bridge.contains("--herdr-bin /team/bin/herdr"), "{bridge}");
+    assert!(
+        world.fake.health_args.borrow().iter().any(|args| {
+            args.windows(2)
+                .any(|pair| pair[0] == "--herdr-bin" && pair[1] == "/team/bin/herdr")
+        }),
+        "{:?}",
+        world.fake.health_args.borrow()
     );
     let watch = world.fake.service_text("watch.service");
     assert_eq!(
@@ -4017,7 +4034,7 @@ fn a_unit_file_bridge_keeps_one_drop_in_text_across_snapshots() {
     world.fake.add_unit_file(
         "filebridge.service",
         &format!(
-            "[Unit]\nDescription=file bridge\n\n[Service]\nEnvironment=AGENTCTL_HOME=/state/home-old PATH=/usr/bin:/bin\nExecStart=/state/bin/agentctl-old --registry {registry} chat run --bridge-state /state/filebridge\n"
+            "[Unit]\nDescription=file bridge\n\n[Service]\nEnvironment=AGENTCTL_HOME=/state/home-old PATH=/usr/bin:/bin\nExecStart=/state/bin/agentctl-old --registry {registry} --herdr-bin /team/bin/herdr chat run --bridge-state /state/filebridge\n"
         ),
     );
     let report = refresh_unit(&world, "filebridge.service", &world.snapshot, true);
@@ -4032,6 +4049,33 @@ fn a_unit_file_bridge_keeps_one_drop_in_text_across_snapshots() {
     assert!(
         text.contains(&format!("AGENTCTL_HOME={}", link.join("home").display())),
         "{text}"
+    );
+    // #3094 bridge-herdr-path: the flag installed in the command
+    // survives in the one drop-in text, and the health probe gets it.
+    // The drop-in is parsed rather than searched, because the renderer
+    // double-quotes every word; the sibling sh -c bridge keeps the
+    // flag inside one shell string, which is how the unquoted
+    // substring passed there and failed here.
+    let command = ExecCommand::parse(
+        UnitText::parse(&text)
+            .last("Service", "ExecStart")
+            .expect("the drop-in names an ExecStart"),
+    )
+    .unwrap();
+    assert!(
+        command
+            .argv
+            .windows(2)
+            .any(|pair| pair[0] == "--herdr-bin" && pair[1] == "/team/bin/herdr"),
+        "{text}"
+    );
+    assert!(
+        world.fake.health_args.borrow().iter().any(|args| {
+            args.windows(2)
+                .any(|pair| pair[0] == "--herdr-bin" && pair[1] == "/team/bin/herdr")
+        }),
+        "{:?}",
+        world.fake.health_args.borrow()
     );
     let next = next_snapshot(&world, THIRD);
     let report = refresh_unit(&world, "filebridge.service", &next, false);
@@ -4055,6 +4099,42 @@ fn a_unit_file_bridge_keeps_one_drop_in_text_across_snapshots() {
     assert_eq!(
         fs::canonicalize(bridge.run_plugin_home().unwrap()).unwrap(),
         fs::canonicalize(next.home()).unwrap()
+    );
+}
+
+#[test]
+fn a_bridge_without_a_herdr_flag_keeps_lacking_it() {
+    // #3094 bridge-herdr-path: refresh preserves commands rather
+    // than inventing arguments, and it has no Herdr input of its own.
+    // A deployed bridge migrates through the install warning and the
+    // one-line drop-in edit, never through a guessed path here.
+    let world = world();
+    let registry = world.registry.to_string_lossy().into_owned();
+    world.fake.add_unit_file(
+        "oldbridge.service",
+        &format!(
+            "[Unit]\nDescription=old bridge\n\n[Service]\nEnvironment=AGENTCTL_HOME=/state/home-old PATH=/usr/bin:/bin\nExecStart=/state/bin/agentctl-old --registry {registry} chat run --bridge-state /state/oldbridge\n"
+        ),
+    );
+    let report = refresh_unit(&world, "oldbridge.service", &world.snapshot, true);
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    let drop_in = world
+        .fake
+        .drop_in_dir
+        .join("oldbridge.service.d")
+        .join(DROP_IN);
+    let text = fs::read_to_string(&drop_in).unwrap();
+    assert!(!text.contains("--herdr-bin"), "{text}");
+    assert!(
+        world
+            .fake
+            .health_args
+            .borrow()
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "/state/oldbridge"))
+            .all(|args| !args.iter().any(|arg| arg == "--herdr-bin")),
+        "{:?}",
+        world.fake.health_args.borrow()
     );
 }
 

@@ -565,6 +565,7 @@ impl<C: ManagedApi + ?Sized> ManagedAgents<'_, C> {
                 // A helper's refusal may name the agent or a path holding
                 // the literal; no redact error prints it (#3040).
                 AgentError::Delivery(text) => AgentError::Delivery(scrub(&text, literal)),
+                AgentError::UnknownAgent(text) => AgentError::UnknownAgent(scrub(&text, literal)),
                 AgentError::Refused(text) => AgentError::Refused(scrub(&text, literal)),
                 other => other,
             })

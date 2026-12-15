@@ -1327,6 +1327,15 @@ there a previous prompt earns one only from proof its record carries.
   `--reply-notice-after`). A TUI target is reminded by the pane rules instead
   and gets no mid-turn notice.
 
+Bridge units pin Herdr and stop on a permanent startup failure the same
+way for every harness (#3094 bridge-herdr-path), so no cell changes. An
+interactive Claude Code, Codex, Muse or unknown-TUI target needs that
+binary for its startup pane check, and one proved absent or not executable
+by this user exits 78 beside an absent configured target, a dead alias
+included. A headless target has no such check and a cloud
+target's pane facts call no Herdr, so neither gains a new hard requirement;
+a binary that vanishes mid-run retries in process on every pane harness.
+
 Thread bindings are bridge state, not a harness surface, so the bind
 and rename guards (#2839 agentctl-bind-guard, #2818
 agentctl-rename-binding-guard) apply to every bound agent alike: a

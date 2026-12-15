@@ -155,6 +155,18 @@ restart policy, and log redirection stays as it was. The outbound helper is
 part of the bridge's own configuration (`bridge.json`, with checksums of its
 own), so refresh leaves it; `list` reports when it differs from the snapshot's.
 
+That contract cuts both ways for `--herdr-bin` (#3094 bridge-herdr-path). A
+bridge installed with the absolute flag keeps it through a unit-file refresh,
+a transient replay and the health check, which receives the same binary. A
+bridge without it keeps lacking it, because refresh has no Herdr input and a
+host-wide turnover may meet registries that legitimately use different
+binaries. Neither refresh nor a plain reinstall therefore heals a deployed
+bridge, and an inactive one is skipped before planning anyway.
+`install-units --bridge` warns when its destination holds a services drop-in
+that shadows the base command; insert `--herdr-bin /absolute/path` after the
+registry in that drop-in, reload and restart, rather than removing the
+drop-in and its services link and plugin home.
+
 **Before a unit changes**, the run directory `ROOT/refreshes/STAMP-COMMIT12/`
 gets `UNIT.before` (its `systemctl cat`) and the unit's rollback commands,
 appended to `ROLLBACK.sh`. `report.json` is written at the end.

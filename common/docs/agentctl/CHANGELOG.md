@@ -5,6 +5,52 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.23.0] - 2026-12-15
+
+### Fixed
+
+- Bridge units pin the absolute Herdr binary the installer resolved, and
+  a permanent startup failure stops instead of looping (#3094
+  bridge-herdr-path). `install-units --bridge` renders
+  `--registry REGISTRY --herdr-bin PATH` through the same path validation
+  as every sibling unit, so the user manager's `PATH` no longer decides
+  whether a bridge starts or which client it drives. `chat run` exits 78
+  by type when the binary an interactive target needs is proved absent or
+  not executable by this user, or when its configured target's record
+  directory is absent under a registry that lists, a dead alias included,
+  after a waiting rebind and repoint. Both bridge templates carry
+  `RestartPreventExitStatus=78`. The watch reports a 78 service failing
+  with its manual remedy and makes no start that could clear its limit,
+  under `Result=start-limit-hit` as well as `Result=exit-code`, since that
+  is where a unit without the policy lands within about a minute; a
+  schedule-broken timer and the herdr duty honour it beside unit repair. A
+  down server, a gone pane, a corrupt record, an uninspectable binary, a
+  registry or `agents/` directory that is absent or cannot be read, and a
+  queue with no record yet stay exit 1, since a mount that is not up yet or
+  a creation in flight looks that way. A binary swapped mid-run retries in
+  process, and headless and cloud targets gain no new Herdr requirement.
+  Boot restore still tries each configured unit once.
+
+### Added
+
+- A bridge install warns when the destination's services drop-in shadows
+  the base command, on a dry run too, and names the one-line drop-in edit
+  (#3094 bridge-herdr-path). Refresh preserves commands rather than
+  inventing arguments, so a reinstalled base alone cannot migrate a
+  refreshed bridge, and removing the drop-in would lose its services
+  link and plugin home. A drop-in that cannot be read is named unchecked.
+
+### Changed
+
+- **Breaking Rust API** (#3094 bridge-herdr-path; minor below 1.0).
+  `AdapterErrorKind::ExecutableMissing`, `AgentError::UnknownAgent` and
+  `ChatServiceError::Config` are new variants, with `EXIT_CONFIG` and
+  `ChatServiceError::exit_code` beside them. Ordinary commands keep
+  their exit codes, and a registry that cannot prove a record absent
+  now says so instead of calling the agent unknown. The Rust edition owns
+  `install-units`, `watch` and this `chat run`; Python refuses the first
+  two and only its version copy and shared guide move.
+
 ## [0.22.0] - 2026-12-15
 
 ### Added

@@ -1691,13 +1691,50 @@ bridge after the server (`After=`, `Wants=`) and restarts it on failure every 10
 seconds, named `zz-agentctl-after-herdr.conf` so it sorts after numbered drop-ins.
 It sets no start limit: a low burst in the bridge's own policy keeps a
 crash-looping bridge from re-sending replies, and ordering after the server is
-what fixes the boot race. With `--bridge NAME` (repeatable) it writes only
+what fixes the boot race. Both bridge templates carry
+`RestartPreventExitStatus=78` (#3094 bridge-herdr-path), because a hand-made
+unit may carry no start limit at all: `chat run` exits 78 when the Herdr
+binary an interactive target needs is proved absent or not executable by
+this user, or when its configured target's record directory is absent under
+a registry that lists, a target renamed with an alias and later removed
+included. Restarting the same unit cannot heal either, so fix the cause its
+log names, then run `systemctl --user reset-failed UNIT` and
+`systemctl --user start UNIT` deliberately. A down server, a timeout, a gone
+pane, a corrupt record, a pending rename, an uninspectable binary or
+registry, and a registry or `agents/` directory that is absent or cannot be
+read stay exit 1, since boot recovery can heal them and a mount that is not
+up yet looks that way. A directory holding a queue but no record yet stays
+exit 1 too, because a creation still in flight looks exactly like a queue
+somebody left behind. A binary that vanishes while the bridge runs still
+retries in process. The drop-in cannot fix a hand-made command, so that command still needs its own absolute
+`--herdr-bin`. With `--bridge NAME` (repeatable) it writes only
 `agentctl-bridge-NAME.service`, a persistent unit that runs
-`chat run --bridge-state REGISTRY/bridges/NAME` after the server, so a bridge
+`--registry REGISTRY --herdr-bin PATH chat run --bridge-state REGISTRY/bridges/NAME`
+after the server, with the absolute Herdr path the installer resolved (the
+user manager's `PATH` need not hold a home or team directory, and a bare name
+could also find a different client than the pinned server), so a bridge
 installed this way survives a reboot instead of vanishing with the
 `systemd-run` transient it replaces, and `agentctl services refresh` then
 updates it in place like any other unit file; the bridge's old transient must
-be stopped before the unit is enabled, so the two never serve one channel. With `--scheduled` it writes only the
+be stopped before the unit is enabled, so the two never serve one channel.
+Refresh and turnover preserve the effective command and invent no Herdr
+path, which is why a bridge installed with the flag keeps it through every
+refresh, and why a reinstalled base alone cannot migrate a refreshed one.
+When the destination holds `UNIT.d/zz-agentctl-services.conf` setting
+`ExecStart=`, the install report warns under `warnings`, on a dry run too
+and beside a refusal; an apply run still writes the fixed base a later
+drop-in removal should find. A drop-in that cannot be read is named
+unchecked, and only the destination is looked in. A fixed base carries the
+exit-78 restart policy, but it alone does not change the command that runs:
+the drop-in command still runs, or, where the drop-in only resets
+`ExecStart=`, the unit has no command at all and the warning says so.
+Migrate that one command instead: insert
+`--herdr-bin /absolute/path` after the registry in the drop-in, reload,
+restart, and check `systemctl --user cat` plus `chat health`. Do not remove
+the drop-in, because the base would lose the services link, the snapshot
+plugin home and any extra chat flags. A transient bridge changes only when
+it is recreated, and a hand-made unit needs the flag in its own command.
+With `--scheduled` it writes only the
 timer pairs the spec's `scheduled` list names: each entry renders as
 `agentctl-scheduled-NAME.service` (a oneshot running the entry's `command`
 argv, whose first element is an absolute path) and
@@ -2026,8 +2063,8 @@ checks and repairs:
 
 | check | repair |
 |---|---|
-| the Herdr server answers | `systemctl --user start` the `herdr_unit` |
-| each early or late unit is active, once each | `reset-failed`, then `start`, unless a turnover pin holds it |
+| the Herdr server answers | `systemctl --user start` the `herdr_unit`, unless it failed with 78 or could not be checked |
+| each early or late unit is active, once each | `reset-failed`, then `start`, unless a turnover pin holds it or a failed service exited 78 |
 | each of `timers` is active, will fire again (a timer whose service is running, `SubState=running`, has no next elapse until it stops, and passes), and fired within `max_age_seconds` | `restart` the timer; if it still never fires, start the service it triggers once, which gives a timer that counts from its service's last run a base again. A timer an operator stopped (`ActiveState=inactive`) is never started: it is reported once per stop as stopped by the operator, unless its entry sets `"repair_stopped": true`. Turnover pins hold timers and the services they trigger, below |
 | the service each timer triggers did not fail on its last run (`Result=`, which honours `SuccessExitStatus=`) | none: restarting cannot fix a service that fails on every run, so this is only reported |
 | the daily turnover pair this registry schedules is loaded, enabled, active and as rendered, and, only under `daily_turnover_source_max_age_seconds`, its source candidate is within that age (`daily-turnover-source`, #3083) | none: report-only, never enabled, started, fetched or pulled |
@@ -2046,6 +2083,34 @@ re-executes the user service manager), it is retried once 5 seconds later; if
 that fails too, the finding has `"ok": null` and
 `"warning": "could-not-check"`, nothing is started or restarted for it, the
 coordinator is not told, and it is listed under `warnings` in `health.json`.
+
+A failed service that exited 78 is reported and never repaired (#3094
+bridge-herdr-path). The watch reads `Result` and `ExecMainStatus` for a
+`.service` only, since a timer carries no main-process status, and status
+78 under either `Result=exit-code` or `Result=start-limit-hit` gets a
+failing finding naming the manual remedy, on a check-only pass too. The
+second result matters most in practice: a unit with no
+`RestartPreventExitStatus=78` reaches its start limit within about a minute,
+and systemd keeps the main process's last status there, so judging only
+`exit-code` would clear exactly that limit with `reset-failed` on every pass
+and turn one bad path into hundreds of restarts. A signal or any other
+result keeps its ordinary repair, and so does a start limit reached at
+exit 1.
+
+Every start a pass can make honours the status. A configured unit gets no
+`reset-failed` and no `start`; a schedule-broken timer gets neither its
+restart, which a `Persistent=true` catch-up can turn into a service start,
+nor the direct start that follows a schedule still broken, and no cooldown
+is spent, so the timer repairs at once once an operator fixes the service.
+The herdr duty does not start its own unit either, though no pin gates that
+start, and its row stays failing because the server is confirmed down. A
+stale timer needs no query of its own, since a failed service is reported
+rather than called stale. Where a pin applies it still decides first,
+because the properties are read before the fresh pin read (the query can
+sleep, and no query may sit between a pin and the mutation it gates), and a
+query that cannot answer repairs nothing. Boot restore still tries each
+configured unit once, because a reboot is when a mount, a binary or a record
+may have returned.
 
 Unit repair honours turnover pins: `REGISTRY/turnover.pin` or
 `REGISTRY/turnover-pins/<unit>.pin`, the per-unit pin winning (the services

@@ -4010,7 +4010,8 @@ AGENTCTL_HOME="$ROOT/home" "$AGENTCTL" --registry "$ROOT/registry" \
 ```
 
 Run `chat run` in its own terminal or as its own user unit; a unit that should
-keep the bridge up needs `Restart=on-failure` (see "Service management"). Post a message in the
+keep the bridge up needs `Restart=on-failure`, an absolute `--herdr-bin`, and
+`RestartPreventExitStatus=78` (see "Service management"). Post a message in the
 channel as an allowed sender: the bridge reacts with 👀 once the request is
 admitted, types the prompt into the `slack-test` pane and adds ✅ once that
 delivery is verified, and posts the agent's reply into the message's thread as
@@ -4665,10 +4666,61 @@ same policy from its command line:
 
 ```sh
 systemd-run --user --unit=agentctl-chat-project \
-  -p Restart=on-failure -p RestartSec=5 \
+  -p Restart=on-failure -p RestartSec=5 -p RestartPreventExitStatus=78 \
   /absolute/path/agentctl --registry /work/project/.agentctl \
+  --herdr-bin /absolute/path/herdr \
   chat run --bridge-state /home/USER/.local/state/agentctl/project-chat
 ```
+
+Name Herdr by absolute path in every systemd command, as both examples here
+do (#3094 bridge-herdr-path). A unit gets the user manager's environment
+exactly as that manager holds it, and its `PATH` need not contain a home or
+team directory, however well the same command works in a terminal. A bare
+name can also find a different `herdr` earlier on that path than the pinned
+server unit runs. `agentctl install-units --bridge NAME` now pins the path
+the installer resolved, so the installed unit needs no hand edit.
+
+Exit 78 is a permanent startup configuration failure, and
+`RestartPreventExitStatus=78` is what keeps it from becoming a restart
+loop. `chat run` exits 78 when the Herdr binary an interactive target needs
+is proved absent or not executable by this user, and when its configured
+target's record directory is absent under a registry that lists — a target
+renamed with an alias and later removed included — after a waiting rebind
+and repoint apply. The target checks run before the outbound transports and
+the plugin preflight, so a later refusal never masks one. The watch honours
+the same status under both `Result=exit-code` and
+`Result=start-limit-hit`, since a unit without the restart policy reaches
+its start limit within about a minute and keeps status 78 there. No start a
+pass can make clears that limit: not unit repair, not a schedule-broken
+timer's restart or direct start, and not the herdr duty's own unit. It
+reports the unit failing with its remedy instead, while boot restore still
+tries each configured unit once.
+Fix the cause the log names — that path, or a target you register again or
+repoint away from — then run `systemctl --user reset-failed UNIT` and
+`systemctl --user start UNIT` deliberately. A down server, a timeout, a
+gone pane, a corrupt record, a pending rename, an uninspectable binary or
+registry, and a registry or `agents/` directory that is absent or cannot be
+read stay exit 1, because boot recovery can heal them and a mount that is
+not up yet looks that way. A directory holding a queue but no record yet
+stays exit 1 too: a creation still in flight looks exactly like a queue
+somebody left behind, so an abandoned queue does keep restarting until you
+remove it or register the agent again. A
+headless target has no startup pane check and a cloud target's pane facts call no Herdr, so neither gains a new hard Herdr
+requirement at startup.
+
+A deployed bridge needs one deliberate step, because refresh preserves the
+effective command and invents no arguments. A base unit that was never
+refreshed takes both the pin and exit 78 from a `--force` reinstall, a
+reload and a restart. A refreshed bridge runs its
+`UNIT.d/zz-agentctl-services.conf` drop-in command, so the reinstall gives
+it the restart policy while the old command still runs; the install report
+warns about that drop-in, on a dry run too. Insert `--herdr-bin
+/absolute/path` after the registry in that drop-in, then reload, restart,
+and check `systemctl --user cat` plus `chat health`. Do not remove the
+drop-in, because the base would lose the services link, the snapshot plugin
+home and any extra chat flags. A hand-made unit gets exit 78 once its
+`zz-agentctl-after-herdr.conf` drop-in updates, but its own command still
+needs the flag, and a transient unit changes only when it is recreated.
 
 A transient unit does not survive a reboot or a restart of the user manager;
 the installed unit below does.
@@ -4693,7 +4745,8 @@ user logs out unless lingering is enabled, which a service that outlives the
 login needs anyway.
 
 Slow or briefly failing local tools do not stop `chat run`. A Herdr call that
-fails or times out, or finds Herdr unavailable, ends only the loop that types
+fails or times out, finds Herdr unavailable, or finds its binary gone after
+startup ends only the loop that types
 prompts and reads replies: `chat run` logs a line starting `agentctl: warning:
 the chat owner loop failed:`, waits, and starts that loop again from the
 durable state, as a new `chat run` would, while the provider worker keeps
@@ -4718,6 +4771,9 @@ answering. Each holds `down_since_millis`, `failures`, `last_failure_at_millis`,
 running service keeps them in `service-health.json` in the state directory.
 A failure the service cannot recover from, such as a damaged state directory,
 still ends `chat run` with an error, which is what the restart policy is for.
+The startup exit 78 above is the exception a restart cannot help: a binary
+swap during an upgrade heals itself in process, while the next startup with
+the binary still gone stays stopped and named.
 Size task and memory limits for the selected provider implementation; those
 costs are outside the provider-neutral host and can differ substantially between
 plugins. Disable swap for a latency-sensitive bridge only after giving the
@@ -4784,10 +4840,11 @@ After=herdr.service
 [Service]
 Type=exec
 Environment=AGENTCTL_HOME=/home/USER/.agentctl
-ExecStart=/absolute/path/agentctl --registry /work/project/.agentctl chat run --bridge-state /home/USER/.local/state/agentctl/project-chat
+ExecStart=/absolute/path/agentctl --registry /work/project/.agentctl --herdr-bin /absolute/path/herdr chat run --bridge-state /home/USER/.local/state/agentctl/project-chat
 ExecStop=/absolute/path/agentctl chat graceful-stop-main --main-pid ${MAINPID} --main-pidfd-id ${MAINPIDFDID}
 Restart=on-failure
 RestartSec=2
+RestartPreventExitStatus=78
 KillMode=control-group
 OOMPolicy=kill
 # Replace every value below with a measured deployment-specific value.

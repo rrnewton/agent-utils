@@ -74,8 +74,12 @@ directory.
 
    Stop with SIGINT or SIGTERM. Run it under a service manager that restarts
    it on failure against the same state directory: a systemd unit needs
-   `Restart=on-failure`, and a transient one needs `systemd-run --user
-   -p Restart=on-failure -p RestartSec=5 ...`. Without that, the first failure
+   `Restart=on-failure` with `RestartPreventExitStatus=78` and an absolute
+   `--herdr-bin` (`install-units --bridge` pins one), and a transient one
+   needs `systemd-run --user -p Restart=on-failure -p RestartSec=5
+   -p RestartPreventExitStatus=78 ... --herdr-bin /absolute/path/herdr ...`.
+   Exit 78 is a missing Herdr binary or an unknown configured target, which
+   no restart can heal. Without a restart policy, the first failure
    `chat run` cannot recover from stops chat until someone notices. The
    userguide's "Service management" has a full unit.
 
