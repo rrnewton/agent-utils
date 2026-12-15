@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.12.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.12.2";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 const REQUIRED: [&str; 6] = [

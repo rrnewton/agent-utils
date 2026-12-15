@@ -58,6 +58,11 @@ def _in_group(cgroup: str | None, control_group: str | None) -> bool:
     )
 
 
+def _in_named_unit(cgroup: str | None, unit: str) -> bool:
+    # Exact path component, so a child counts and a lookalike name does not.
+    return cgroup is not None and unit in cgroup.strip("/").split("/")
+
+
 def _read_cmdline(pid_dir: Path) -> tuple[str, ...] | None:
     try:
         raw = (pid_dir / "cmdline").read_bytes()
@@ -412,6 +417,12 @@ def inspect(
         # A deleted inode is not the live file a recreated path names.
         held_indexes.extend(target for target, deleted in fds if not deleted)
         if item.pid == pid or _in_group(item.cgroup, control_group):
+            continue
+        if control_group is None and _in_named_unit(item.cgroup, unit):
+            # No control group was named -- no bus and no state file
+            # proving a pid, say -- so identity stays as judged above;
+            # a daemon in the unit's own cgroup is still not a second
+            # daemon. A control group systemctl did name is authoritative.
             continue
         membership = (
             "outside" if item.cgroup and control_group else "unverifiable"

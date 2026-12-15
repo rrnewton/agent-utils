@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.2] - 2026-12-14
+
+### Fixed
+
+- With no user bus and no daemon state file, the kache doctor check no
+  longer names a daemon in the configured unit's own cgroup a
+  `kache-second-daemon` (#3067 kache-store-identity); its identity stays
+  unverifiable, and a control group systemctl did name stays authoritative.
+
 ## [0.12.1] - 2026-12-14
 
 ### Fixed

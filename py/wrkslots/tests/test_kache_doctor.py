@@ -187,6 +187,32 @@ def test_no_bus_fallback_and_unverifiable(tmp_path: Path) -> None:
     assert "kache-daemon-unverifiable" in [kind for kind, _ in findings]
 
 
+def test_no_bus_without_state_in_unit_daemon_is_not_second(tmp_path: Path) -> None:
+    proc, store = _proc(tmp_path), _store(tmp_path, pid=None)
+    _process(proc, 10, DAEMON, _daemon_env(store), cgroup=f"/user.slice/{UNIT}")
+    _process(proc, 11, DAEMON, _daemon_env(store), cgroup=f"/user.slice/{UNIT}/child")
+    _process(proc, 12, DAEMON, {}, cgroup="/user.slice/old.scope")
+    _process(proc, 13, DAEMON, {}, cgroup=f"/user.slice/old-{UNIT}")
+    section, findings = _inspect(tmp_path, store, runner=lambda _argv: None)
+    # No bus and no state file leaves the daemon unprovable, but a cgroup
+    # naming the unit (or a child of it) is not evidence of a second one.
+    assert section["daemon_state"] == "unverifiable" and section["pid"] is None
+    second = section["second_daemons"]
+    assert isinstance(second, list)
+    assert [item["pid"] for item in second] == [12, 13]
+    assert [kind for kind, _ in findings] == [
+        "kache-daemon-unverifiable", "kache-second-daemon", "kache-second-daemon",
+    ]
+    # A control group systemctl actually named stays authoritative: the
+    # same unit name under another slice does not excuse these daemons.
+    section, _findings = _inspect(
+        tmp_path, store, runner=_runner(pid=99, control_group=f"/other.slice/{UNIT}")
+    )
+    second = section["second_daemons"]
+    assert isinstance(second, list)
+    assert [item["pid"] for item in second] == [10, 11, 12, 13]
+
+
 def test_off_pays_no_scan_and_quick_names_the_check(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
