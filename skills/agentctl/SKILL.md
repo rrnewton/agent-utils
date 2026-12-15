@@ -75,8 +75,9 @@ Use the installed command as the authority:
   `children_count`)
 - direct-report cap (#3015 agentctl-direct-report-cap): `direct_report_cap` in
   `REGISTRY/settings.json` caps one manager's live effective direct reports in both editions
-  (default 8, 0 off, warning at 6; free-floating agents count at the designated coordinator, and
-  a start that records no managing edge always counts there). No per-start bypass. Split with
+  (default 8, 0 off, warning at 6; only resolved in-registry edges count, so
+  unowned and other teams' lanes count for nobody, though the agent a start creates counts
+  once for its own check, #3103 direct-report-unowned). No per-start bypass. Split with
   `agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`, or while full
   `agentctl start SUB --file PATH --takes-reports A,B,C` (at least two counted live reports,
   both managers inside the cap after the move); the guide's cap section says which edition

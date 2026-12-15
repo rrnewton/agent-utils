@@ -112,8 +112,9 @@ being warm helps.
 
 `direct_report_cap` in `REGISTRY/settings.json` caps one manager's live effective direct
 reports in both editions (#3015 agentctl-direct-report-cap): default 8, 0 off, a warning at 6
-or more. Free-floating agents count at the designated coordinator, so an unrecorded edge is
-still your load. There is no per-start bypass: retire a report, split the team, or deliberately
+or more. Only resolved in-registry edges count (#3103
+direct-report-unowned), so another team's lanes in a shared registry are not your span — and
+an unrecorded edge hides your own, so record the manager for lanes you own. There is no per-start bypass: retire a report, split the team, or deliberately
 change the setting. The cap is code; the pacing below is guidance, and it binds before the cap
 forces anything.
 

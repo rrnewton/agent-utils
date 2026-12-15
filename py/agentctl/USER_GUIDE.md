@@ -2421,8 +2421,11 @@ shape. It requires at least two counted live effective direct reports of
 the new agent's effective manager — stopped lanes do not qualify here, and
 one lane cannot become a bypass that adds a layer — and it is judged
 strictly on the tree after the move: both managers at or below the cap. A
-coordinator with 9 reports at a cap of 8 can start a sub-coordinator taking
-two, ending at 8 and 2. The subset is validated before launch, in the
+coordinator with 9 recorded reports at a cap of 8 can start a
+sub-coordinator taking two: the check counts the new agent once, so
+9 - 2 + 1 = 8 passes, while the delegation counts afterwards are 7
+recorded reports at the root and 2 under the sub-coordinator when the
+sub-coordinator itself is unowned. The subset is validated before launch, in the
 preflight and again under the cap lock. `--file PATH` is required and must
 be nonempty; `--brief` or no brief refuses, because the file's content
 identifies the roster message and its path is named in the finishing
