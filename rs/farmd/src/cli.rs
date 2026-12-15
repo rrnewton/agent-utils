@@ -209,13 +209,22 @@ pub fn main(args: Vec<String>) -> i32 {
     }
 }
 
-/// `health` alone carries a verdict in its exit code (0/2/3, usage
-/// still an error); every other command is success or an error.
+/// `health` carries a verdict in its exit code (0/2/3, usage still
+/// an error) and the HTCondor wrapper its retry bit (75 for a
+/// written could-not-run, #3068 htcondor-setup-retry); every other
+/// command is success or an error.
 fn run(args: &[String]) -> Result<i32, String> {
-    if args.first().map(|s| s.as_str()) == Some("health")
-        && !args[1..].iter().any(|a| a == "--help" || a == "-h")
+    if !args
+        .get(1..)
+        .unwrap_or(&[])
+        .iter()
+        .any(|a| a == "--help" || a == "-h")
     {
-        return health_cli(&args[1..]);
+        match args.first().map(|s| s.as_str()) {
+            Some("health") => return health_cli(&args[1..]),
+            Some("htcondor") => return htcondor_cli(&args[1..]),
+            _ => {}
+        }
     }
     run_rest(args).map(|()| 0)
 }
@@ -314,7 +323,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "governor" => governor_cli(rest),
-        "htcondor" => htcondor_cli(rest),
+        "htcondor" => htcondor_cli(rest).map(|_| ()),
         "unit-templates" => unit_templates(rest),
         "serve" => {
             let o = parse_opts(
@@ -798,7 +807,7 @@ WantedBy=default.target");
     Ok(())
 }
 
-fn htcondor_cli(rest: &[String]) -> Result<(), String> {
+fn htcondor_cli(rest: &[String]) -> Result<i32, String> {
     match rest.first().map(|s| s.as_str()) {
         Some("attrs") => {
             let o = parse_opts(&rest[1..], &["config", "node"], &[])?;
@@ -806,7 +815,7 @@ fn htcondor_cli(rest: &[String]) -> Result<(), String> {
                 "{}",
                 htcondor::startd_attrs(Path::new(o.req("config")?), o.req("node")?)?
             );
-            Ok(())
+            Ok(0)
         }
         Some("wrapper") => {
             // HTCondor appends the executable and job arguments after

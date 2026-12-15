@@ -5,6 +5,24 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.8.0] - 2026-12-14
+
+### Changed
+
+- HTCondor setup faults retry like the reference (#3068
+  htcondor-setup-retry): a written `could_not_run` exits the wrapper 75
+  and `max_retries = max_attempts - 1` (with `success_exit_code = 0`)
+  restarts the same cluster, while a job that ran or aborted exits 0 and
+  never retries. Every start consumes a generation (no free `refused`,
+  no backoff, same node possible); held jobs stay operator-owned, and a
+  missing farmd wrapper or one killed before answering holds rather
+  than retries, where an early farmd wrapper error leaves the declared
+  files and does retry. Intermediate reasons are kept, a stale spool
+  result is `wrapper-result-missing` rather than `failed`, and a
+  `periodic_remove` race past the max is `attempts-exhausted`.
+  Fake-schedd tested only; HTCondor's own evaluation on a live pool is
+  unverified (HTCONDOR.md gap 4). Submit adoption remains a gap.
+
 ## [0.7.1] - 2026-12-14
 
 ### Fixed

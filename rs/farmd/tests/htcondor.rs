@@ -25,8 +25,18 @@ if name == "condor_status":
 elif name == "condor_submit":
     sub = pathlib.Path("job.sub").read_text()
     c = str(d["next"]); d["next"] += 1
+    # Narrow recogniser of farmd's emitted retry shape (#3068): a
+    # missing or unrecognised line fails the submit, never defaults.
+    def one(pat):
+        m = re.findall(pat, sub, re.M)
+        assert len(m) == 1, (pat, sub)
+        return int(m[0])
+    assert "periodic_release" not in sub and "on_exit_remove" not in sub, sub
     d["jobs"][c] = {"id": re.search(r'FarmdJobId = "([^"]+)"', sub).group(1),
-                    "status": 1, "starts": 0, "spool": os.getcwd()}
+                    "status": 1, "starts": 0, "spool": os.getcwd(),
+                    "max_retries": one(r"^max_retries = (\d+)$"),
+                    "success_exit_code": one(r"^success_exit_code = (\d+)$"),
+                    "periodic_max": one(r"^periodic_remove = \(NumJobStarts > (\d+)\)$")}
     save(); print(f"{c}.0 - {c}.0")
 elif name in ("condor_q", "condor_rm"):
     jid = next(a for a in args if re.fullmatch(r"\d+\.\d+", a))
@@ -174,10 +184,10 @@ impl Farm {
     /// and transfer its three files back to the spool. `prior` is the
     /// starter .job.ad count of starts already ended: 0 on the first
     /// start, captured live on HTCondor 26.1.0 and 25.0.15 alike.
-    fn run_wrapper(&self, id: &str, prior: u64) {
-        self.run_wrapper_ad(id, Some(&format!("NumJobStarts = {prior}\n")));
+    fn run_wrapper(&self, id: &str, prior: u64) -> i32 {
+        self.run_wrapper_ad(id, Some(&format!("NumJobStarts = {prior}\n")))
     }
-    fn run_wrapper_ad(&self, id: &str, ad: Option<&str>) {
+    fn run_wrapper_ad(&self, id: &str, ad: Option<&str>) -> i32 {
         let spool = self.dir.join("state/spool").join(id);
         let scratch = self.dir.join(format!("scratch-{id}"));
         std::fs::create_dir_all(&scratch).unwrap();
@@ -209,14 +219,91 @@ impl Farm {
             .current_dir(&scratch)
             .output()
             .unwrap();
-        assert!(
-            out.status.success(),
-            "wrapper: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        // The retry-bit contract, never loosened (#3068): a
+        // written could_not_run exits 75, a job that ran or
+        // aborted exits 0, and an early error (no result) is
+        // nonzero with all three declared files present, so a
+        // real schedd retries rather than holding it.
+        let code = out.status.code().expect("wrapper killed by a signal");
+        let result = std::fs::read_to_string(scratch.join("farmd-result.json"))
+            .expect("declared result file missing");
+        if result.is_empty() {
+            assert_ne!(code, 0, "early wrapper error exited 0");
+        } else {
+            let r: Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(
+                code,
+                if r["outcome"] == "could_not_run" {
+                    75
+                } else {
+                    0
+                },
+                "wrapper exit for {r}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         for f in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
             std::fs::copy(scratch.join(f), spool.join(f)).unwrap();
         }
+        code
+    }
+    /// End the live start as the manual's `max_retries` would: a
+    /// non-success exit restarts while restarts remain, otherwise
+    /// the job completes. Applies only the fields the fake parsed
+    /// out of the emitted `job.sub`, so wiring drift fails here;
+    /// HTCondor's own evaluation stays live-pool-unverified.
+    /// Declared files must be in the spool -- a missing one holds
+    /// a real job, which tests move by hand and name as such.
+    fn exit_start(&self, id: &str, code: i32) {
+        let spool = self.dir.join("state/spool").join(id);
+        for f in ["farmd-result.json", "farmd-upload.bin", "farmd-job.log"] {
+            assert!(
+                spool.join(f).exists(),
+                "exit_start without {f}: a real schedd holds"
+            );
+        }
+        let mut d = self.fake();
+        for (_, j) in d["jobs"].as_object_mut().unwrap() {
+            if j["id"] == id {
+                let retries = j["max_retries"].as_u64().unwrap();
+                assert_eq!(j["periodic_max"].as_u64().unwrap(), retries + 1, "{j}");
+                let starts = j["starts"].as_u64().unwrap() + 1;
+                j["starts"] = json!(starts);
+                j["exit"] = json!(code);
+                j["status"] = json!(if code as i64 != j["success_exit_code"].as_i64().unwrap()
+                    && starts <= retries
+                {
+                    1
+                } else {
+                    4
+                });
+            }
+        }
+        std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
+    }
+    fn submit_attempts(&self, key: &str, max: &str) -> Value {
+        self.ok(&[
+            "submit",
+            "--idempotency-key",
+            key,
+            "--profile",
+            "check",
+            "--class",
+            "ci",
+            "--max-attempts",
+            max,
+            "--output",
+            "out.txt",
+            "--output",
+            "empty.txt",
+        ])
+    }
+    /// Point the worker at a veto file (absent until a test makes it).
+    fn arm_veto(&self) {
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&self.worker).unwrap()).unwrap();
+        cfg["veto_file"] = json!(self.dir.join("veto"));
+        std::fs::write(&self.worker, cfg.to_string()).unwrap();
     }
     fn set_ads(&self, ads: Value) {
         let mut d = self.fake();
@@ -1061,5 +1148,340 @@ fn inventory_is_required_and_an_ambiguous_node_is_dropped_and_named() {
     assert!(
         sub.contains("member(FarmNode, {\"ep2\", \"ep1\"})"),
         "{sub}"
+    );
+}
+
+fn attempt_shapes(st: &Value) -> Value {
+    Value::Array(
+        st["job"]["attempts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| json!([a["generation"], a["outcome"]]))
+            .collect(),
+    )
+}
+
+#[test]
+fn setup_fault_retries_then_succeeds_same_cluster() {
+    // #3068 htcondor-setup-retry. The fake applies the manual's
+    // max_retries restart count to the fields it parsed from the
+    // emitted job.sub; HTCondor's own evaluation is not proven here.
+    let f = Farm::new("setup-retry");
+    f.arm_veto();
+    f.submit("retry");
+    let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
+    for want in [
+        "max_retries = 2\n", // default max_attempts 3, minus the first start
+        "success_exit_code = 0\n",
+        "periodic_remove = (NumJobStarts > 3)\n",
+        "leave_in_queue = true\n",
+        "member(FarmNode, {\"ep1\"})",
+    ] {
+        assert!(sub.contains(want), "{want:?} not in:\n{sub}");
+    }
+    assert!(
+        !sub.contains("periodic_release"),
+        "held is operator-owned:\n{sub}"
+    );
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.schedd("job-000001", 2, 0);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "running"
+    );
+    assert_eq!(f.run_wrapper("job-000001", 0), 75);
+    f.exit_start("job-000001", 75);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "could_not_run"]]), "{st}");
+    assert!(
+        st["job"]["attempts"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("vetoed"),
+        "{st}"
+    );
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+    f.schedd("job-000001", 2, 1);
+    assert_eq!(f.run_wrapper("job-000001", 1), 0);
+    f.exit_start("job-000001", 0);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, "succeeded"]]),
+        "{st}"
+    );
+    assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2, "{st}");
+    assert_eq!(
+        f.fake()["jobs"].as_object().unwrap().len(),
+        1,
+        "one condor_submit"
+    );
+
+    // Missed idle poll: running g1, then running g2 with g1's result
+    // still in the spool. The reason survives, no phantom or wedge.
+    f.submit("missed-idle");
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.schedd("job-000002", 2, 0);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
+        "running"
+    );
+    f.exit_start("job-000002", f.run_wrapper("job-000002", 0));
+    f.schedd("job-000002", 2, 1);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, null]]),
+        "{st}"
+    );
+    assert!(
+        st["job"]["attempts"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("vetoed"),
+        "{st}"
+    );
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+    f.exit_start("job-000002", f.run_wrapper("job-000002", 1));
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 2, "{st}");
+}
+
+#[test]
+fn setup_exhaustion_and_ran_and_failed_terminal() {
+    let f = Farm::new("setup-exhaust");
+    f.arm_veto();
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.submit_attempts("twice", "2");
+    let sub = std::fs::read_to_string(f.dir.join("state/spool/job-000001/job.sub")).unwrap();
+    assert!(sub.contains("max_retries = 1\n"), "{sub}");
+    assert!(
+        sub.contains("periodic_remove = (NumJobStarts > 2)\n"),
+        "{sub}"
+    );
+    for prior in [0, 1] {
+        f.schedd("job-000001", 2, prior);
+        f.exit_start("job-000001", f.run_wrapper("job-000001", prior));
+        let _ = f.ok(&["status", "--job", "job-000001"]);
+    }
+    let j = f.fake()["jobs"]["41"].clone();
+    assert_eq!(
+        (j["status"].clone(), j["starts"].clone()),
+        (json!(4), json!(2)),
+        "no third start: {j}"
+    );
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert_eq!(
+        attempt_shapes(&st),
+        json!([[1, "could_not_run"], [2, "could_not_run"]]),
+        "{st}"
+    );
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("vetoed"),
+        "{st}"
+    );
+
+    // Ran and failed, and timed out: wrapper exit 0, one start each,
+    // whatever attempts remain.
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+    std::fs::write(f.dir.join("work.sh"), "#!/bin/sh\necho ran\nexit 7\n").unwrap();
+    f.submit("failed");
+    f.schedd("job-000002", 2, 0);
+    f.exit_start("job-000002", f.run_wrapper("job-000002", 0));
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["state"], "failed", "{st}");
+    assert_eq!(st["job"]["exit_code"], 7, "{st}");
+    assert_eq!(attempt_shapes(&st), json!([[1, "failed"]]), "{st}");
+    std::fs::write(f.dir.join("work.sh"), "#!/bin/sh\nsleep 10\n").unwrap();
+    f.ok(&[
+        "submit",
+        "--idempotency-key",
+        "slow",
+        "--profile",
+        "check",
+        "--class",
+        "ci",
+        "--timeout-secs",
+        "1",
+        "--output",
+        "out.txt",
+    ]);
+    f.schedd("job-000003", 2, 0);
+    f.exit_start("job-000003", f.run_wrapper("job-000003", 0));
+    let st = f.ok(&["status", "--job", "job-000003"]);
+    assert_eq!(st["job"]["state"], "failed", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("timeout"),
+        "{st}"
+    );
+    assert_eq!(attempt_shapes(&st), json!([[1, "failed"]]), "{st}");
+}
+
+#[test]
+fn periodic_remove_race_and_cancel_between_attempts() {
+    let f = Farm::new("setup-race");
+    f.arm_veto();
+    // Removed past the max, nobody cancelled: exhaustion.
+    f.submit_attempts("race", "2");
+    f.schedd("job-000001", 3, 3);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("attempts-exhausted"),
+        "{st}"
+    );
+    // Removed at the max is an operator condor_rm for all farmd
+    // knows; cancel-requested past the max is a cancel. Both aborted.
+    f.submit_attempts("at-max", "2");
+    f.schedd("job-000002", 3, 2);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
+        "aborted"
+    );
+    f.submit_attempts("cancel-race", "2");
+    f.schedd("job-000003", 2, 0);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000003"])["job"]["state"],
+        "running"
+    );
+    assert_eq!(
+        f.ok(&["cancel", "--job", "job-000003"])["job"]["cancel_requested"],
+        true
+    );
+    f.schedd("job-000003", 3, 3);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000003"])["job"]["state"],
+        "aborted"
+    );
+
+    // Cancel while idle between attempts wins over the requeue, and
+    // the terminal record never re-queries.
+    f.submit("between");
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.schedd("job-000004", 2, 0);
+    f.exit_start("job-000004", f.run_wrapper("job-000004", 0));
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000004"])["job"]["state"],
+        "queued"
+    );
+    assert_eq!(
+        f.ok(&["cancel", "--job", "job-000004"])["job"]["state"],
+        "cancelled"
+    );
+    f.schedd("job-000004", 2, 1);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000004"])["job"]["state"],
+        "cancelled"
+    );
+}
+
+#[test]
+fn stale_early_unknown_and_held_retry_edges() {
+    let f = Farm::new("setup-edges");
+    f.arm_veto();
+    // Final start produced no result, generation 1's still in the
+    // spool: missing for this start, never failed, no stale log/CAS.
+    f.submit_attempts("stale", "2");
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.schedd("job-000001", 2, 0);
+    f.exit_start("job-000001", f.run_wrapper("job-000001", 0));
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "queued"
+    );
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+    f.schedd("job-000001", 4, 2);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("wrapper-result-missing"),
+        "{st}"
+    );
+    assert_eq!(st["job"]["log_bytes"], 0, "{st}");
+    assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 2, "{st}");
+    assert_eq!(
+        std::fs::read_dir(f.dir.join("state/cas/objects"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Early wrapper error (corrupt envelope): no result, but the
+    // three declared files and a nonzero exit, so it retries.
+    f.submit_attempts("early", "2");
+    let envelope = f.dir.join("state/spool/job-000002/farmd-job.json");
+    let saved = std::fs::read(&envelope).unwrap();
+    std::fs::write(&envelope, "{").unwrap();
+    f.schedd("job-000002", 2, 0);
+    let code = f.run_wrapper("job-000002", 0);
+    assert_eq!(code, 1);
+    f.exit_start("job-000002", code);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(attempt_shapes(&st), json!([[1, "lease_expired"]]), "{st}");
+    std::fs::write(&envelope, saved).unwrap();
+    f.schedd("job-000002", 2, 1);
+    f.exit_start("job-000002", f.run_wrapper("job-000002", 1));
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
+        "succeeded"
+    );
+
+    // Unknown starts runs nothing each time and retries bounded.
+    f.submit_attempts("unknown", "2");
+    for prior in [0, 1] {
+        f.schedd("job-000003", 2, prior);
+        f.exit_start("job-000003", f.run_wrapper_ad("job-000003", None));
+        let _ = f.ok(&["status", "--job", "job-000003"]);
+        assert!(!f.dir.join("scratch-job-000003/farmd-attempt").exists());
+    }
+    let st = f.ok(&["status", "--job", "job-000003"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("job-starts-unknown"),
+        "{st}"
+    );
+    assert_eq!(st["job"]["attempts"].as_array().unwrap().len(), 2, "{st}");
+
+    // A missing declared output (no farmd wrapper, a killed one)
+    // holds on a real schedd by the manual; hand-moved here, named,
+    // operator-owned -- the fake does not claim an idle retry.
+    f.submit("held-missing");
+    let mut d = f.fake();
+    for (_, j) in d["jobs"].as_object_mut().unwrap() {
+        if j["id"] == "job-000004" {
+            j["status"] = json!(5);
+            j["starts"] = json!(1);
+            j["hold"] = json!("transfer output: farmd-result.json missing");
+        }
+    }
+    std::fs::write(f.dir.join("fake.json"), d.to_string()).unwrap();
+    let st = f.ok(&["status", "--job", "job-000004"]);
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("held: transfer output"),
+        "{st}"
     );
 }

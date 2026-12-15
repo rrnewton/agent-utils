@@ -42,8 +42,8 @@ farmd. A further scratch loopback run on 26.1.0 and landed farmd
 bounded it from the other side. Collector identity was self-asserted —
 a spoofed identity was accepted — and a hand-inserted impersonator ad
 for a listed node, claiming 999 CPUs, burned no starts but owned the
-`farmd queue` view outright. In a scratch retry experiment (retries are
-not product code, below), a farmd poll in the roughly 2 s window where
+`farmd queue` view outright. In a scratch retry experiment (retries were
+not product code then; gap 4), a farmd poll in the roughly 2 s window where
 an exiting start still reads as running with its start already counted
 opened the next generation for the exiting box and permanently wedged
 that job record. Both defects were measured at 0.5.1. The
@@ -54,8 +54,9 @@ instead of the largest ad winning. Both fixes are fake-schedd tested,
 not live re-proven on a pool, and gap 6 names what root-checking cannot
 see (a same-root inflated ad, a copied exact `Name`, a real startd
 impersonator). So farmd still claims no node authentication,
-cached-image advertisement, readiness, or retries on this backend, and
-the intended network remains unproven either way.
+cached-image advertisement or readiness on this backend; setup
+retries are product code in 0.8.0 but fake-schedd tested only (gap 4),
+and the intended network remains unproven either way.
 
 Official images for a real deployment, pin by digest never tag: base
 26.1.0-el9 manifest
@@ -197,18 +198,52 @@ own, and `queue` carries the name meanwhile.
    sets do not exist here, so governed boxes and cpuset profiles run no
    HTCondor job. Partitionable slots are whole CPUs (the container quota
    is still exact); exclusive jobs and non-safe-id labels refuse.
-4. **No retries of farmd's, no submit adoption.** The wrapper, not the
-   periodically evaluated `periodic_remove`, is the `max_attempts` bound
-   (an extra start runs nothing), but a could-not-run result is terminal,
-   where the reference retries. The exiting-window wedge above is
-   fixed in 0.5.2, so it no longer blocks retries; retry policy
-   itself is still not product code. An unconfirmed submission is
-   not adopted
-   back by `FarmdJobId` query yet; the operator reconciles it, and health
-   therefore reports `last-reconciled` jobs until a batched live query is
-   proven against a real pool. Held jobs wait for an operator. Queue-depth quotas, retention
-   and pruning (records, spool, `leave_in_queue` jobs), and aged-job
-   protection are the schedd's or nobody's.
+4. **Setup retries, live-unverified; no submit adoption.** Since 0.8.0
+   (#3068 htcondor-setup-retry) a written `could_not_run` -- veto, absent
+   profile, governor, cpuset/device-unproven, admission refusal, unknown
+   starts, bad transfer -- exits the wrapper 75 and the same cluster
+   restarts while `max_attempts` remain; a job that ran (failed and
+   timeout included) or aborted exits 0 and never retries, and the result
+   file, not the exit code, is the record. The submit file says it in
+   HTCondor's supported spelling, `max_retries = max_attempts - 1` with
+   `success_exit_code = 0` -- the manual's maximum restarts after a
+   non-success exit ([26.1.0 automatic job management](https://htcondor.readthedocs.io/en/latest/users-manual/automatic-job-management.html),
+   [JDL](https://htcondor.readthedocs.io/en/lts/man-pages/htcondor-jdl.html)) --
+   not a hand-written `on_exit_remove`, because the manual never states
+   whether `NumJobStarts` (locally an ended-only count, above) has
+   incremented when that expression evaluates, so its bound would be a
+   guessed off-by-one, and `ExitCode` is undefined on a signal exit.
+   `periodic_remove` and the wrapper (an extra start runs nothing; a
+   removal past the max with no cancel is `attempts-exhausted`, not a
+   cancel) stay backstops. Divergences, named: every start advances the
+   generation, so there is no free `refused` -- a deterministic fault
+   burns its attempts fast, no backoff -- and no different-node
+   requirement, hard or soft, so the same box may take the retry.
+   `ON_EXIT` transfers on the job's own exit and a missing declared
+   output holds it ([file transfer](https://htcondor.readthedocs.io/en/lts/users-manual/file-transfer.html)),
+   so an early farmd wrapper error leaves the three declared files and
+   retries, while no farmd wrapper (the exit-97 placeholder) or a wrapper
+   killed before answering lands held, operator-owned: no
+   `periodic_release`, the hold reason is named, and release is the
+   operator's. A transferred intermediate reason is kept on its attempt
+   (never its upload); no result is `lease_expired`, and a spool result
+   older than the final start is `wrapper-result-missing`, never a false
+   `failed`. Only a written `failed` proves the profile ran: an eviction
+   can still re-run one, bounded as before. Mixed versions degrade
+   safely by reasoning, not observation -- a new coordinator with an
+   old always-zero wrapper is the old terminal behaviour, an old
+   coordinator reading a sentinel exit still reads the result; retry
+   needs both new. **Live pool unverified:** the fake schedd applies the
+   manual's restart count to the fields parsed from the emitted
+   `job.sub`, which catches wiring drift and proves nothing about
+   HTCondor's own evaluation, transfer timing, or holds; a demo run is
+   the follow-up proof, ideally before calling this shareable. An
+   unconfirmed submission is still not adopted back by `FarmdJobId`
+   query; the operator reconciles it, and health therefore reports
+   `last-reconciled` jobs until a batched live query is proven against a
+   real pool. Queue-depth quotas, retention and pruning (records, spool,
+   `leave_in_queue` jobs), and aged-job protection are the schedd's or
+   nobody's.
 5. **One submitter per coordinator**, no enrollment automation: keys,
    per-node split keys (the demo shares POOL between central manager and
    access point; production must not), short-lived tokens, revocation

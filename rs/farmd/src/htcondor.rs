@@ -46,6 +46,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const RESULT_SCHEMA: &str = "farmd/htcondor-result/v1";
+/// Wrapper exit for a written `could_not_run` result (EX_TEMPFAIL):
+/// the result file stays authoritative, this is only the
+/// schedd-visible retry bit (#3068 htcondor-setup-retry). A job
+/// that ran -- succeeded, failed, timed out, aborted -- exits 0,
+/// so HTCondor's `max_retries` never retries it.
+const COULD_NOT_RUN_EXIT: i32 = 75;
 const TRANSFER_SCHEMA: &str = "farmd/htcondor-transfer/v1";
 /// Health record bounds: past the count the snapshot is unavailable
 /// as `records-scan-cap`, never a truncated count; a farmd-written
@@ -800,6 +806,8 @@ impl HtCondorScheduler {
              priority = {priority}\n\
              requirements = {}\n\
              leave_in_queue = true\n\
+             max_retries = {}\n\
+             success_exit_code = 0\n\
              periodic_remove = (NumJobStarts > {})\n\
              job_machine_attrs = FarmNode\n\
              job_machine_attrs_history_length = 5\n\
@@ -814,6 +822,18 @@ impl HtCondorScheduler {
             r.millicores().div_ceil(1000).max(1),
             r.memory_bytes.div_ceil(1024 * 1024).max(64),
             reqs.join(" && "),
+            // The supported spelling, not a hand-written
+            // on_exit_remove: the manual (26.1.0 automatic job
+            // management; JDL max_retries) defines max_retries as
+            // restarts after a non-success exit, but never states
+            // whether NumJobStarts -- locally an ended-only count
+            // -- has incremented when OnExitRemove evaluates, so
+            // a >= bound would be a guessed off-by-one and an
+            // ExitCode clause meets its undefined signal case.
+            // Restarts are attempts minus the first start (spec
+            // validation keeps max_attempts >= 1); periodic_remove
+            // and the wrapper stay backstops, not the policy.
+            s.max_attempts.saturating_sub(1),
             s.max_attempts,
             job.id,
         )
@@ -1137,6 +1157,62 @@ impl HtCondorScheduler {
         Ok(artifacts)
     }
 
+    /// The untrusted spool result, checked against the record.
+    fn spool_result(&self, rec: &Record) -> Option<WrapperResult> {
+        read_cap(
+            &self.spool(&rec.job.id).join("farmd-result.json"),
+            256 * 1024,
+        )
+        .filter(|b| b.len() <= 256 * 1024)
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(|r: &WrapperResult| {
+            r.schema == RESULT_SCHEMA
+                && r.job_id == rec.job.id
+                && safe_id(&r.worker)
+                && matches!(
+                    r.outcome.as_str(),
+                    "succeeded" | "failed" | "could_not_run" | "aborted"
+                )
+                && r.exit_code.is_none_or(|c| (-256..=256).contains(&c))
+                && r.missing_outputs
+                    .iter()
+                    .all(|o| rec.job.spec.outputs.contains(o))
+                && unique(&r.missing_outputs)
+        })
+    }
+
+    /// Close the open attempt from a transferred `could_not_run`
+    /// result for exactly its generation -- outcome and reason
+    /// only, never its upload (#3068 htcondor-setup-retry).
+    /// `ON_EXIT` transfers on a job's own exit, so a requeued
+    /// setup fault arrives here; no such result (eviction, dead
+    /// wrapper, unknown starts generation 0, a result for
+    /// another start) leaves the attempt for `lease_expired`.
+    /// Only `could_not_run` ingests: a ran job exits 0 and
+    /// completes, so any other spool outcome on a non-terminal
+    /// poll is not this start's to claim.
+    fn ingest_ended(&self, rec: &mut Record) -> bool {
+        let Some(a) = rec.job.attempts.last() else {
+            return false;
+        };
+        if a.outcome.is_some() {
+            return false;
+        }
+        let generation = a.generation;
+        let Some(r) = self
+            .spool_result(rec)
+            .filter(|r| r.outcome == "could_not_run" && r.generation == generation)
+        else {
+            return false;
+        };
+        close_attempt(
+            &mut rec.job,
+            "could_not_run",
+            &truncate_str(&clean_text(&r.reason), 4000),
+        );
+        true
+    }
+
     /// A completed schedd job becomes a farmd terminal record, from
     /// the wrapper result in quarantine plus the ad. No result is
     /// could-not-run by name (wrapper absent or dead), never success.
@@ -1160,23 +1236,7 @@ impl HtCondorScheduler {
             log,
         );
         rec.job.log_bytes = log.len() as u64;
-        let result: Option<WrapperResult> = read_cap(&spool.join("farmd-result.json"), 256 * 1024)
-            .filter(|b| b.len() <= 256 * 1024)
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .filter(|r: &WrapperResult| {
-                r.schema == RESULT_SCHEMA
-                    && r.job_id == rec.job.id
-                    && safe_id(&r.worker)
-                    && matches!(
-                        r.outcome.as_str(),
-                        "succeeded" | "failed" | "could_not_run" | "aborted"
-                    )
-                    && r.exit_code.is_none_or(|c| (-256..=256).contains(&c))
-                    && r.missing_outputs
-                        .iter()
-                        .all(|o| rec.job.spec.outputs.contains(o))
-                    && unique(&r.missing_outputs)
-            });
+        let result = self.spool_result(rec);
         let Some(r) = result else {
             let reason = format!(
                 "wrapper-result-missing: no valid farmd result arrived (exit {:?}); is USER_JOB_WRAPPER the farmd wrapper on the execute box?",
@@ -1190,7 +1250,12 @@ impl HtCondorScheduler {
             rec.job.updated_ms = now;
             return;
         };
-        let worker = if worker == "unknown-worker" && self.cfg.inventory.contains(&r.worker) {
+        // Generation is the schedd's count, not the wrapper's claim.
+        let generation = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
+        let worker = if worker == "unknown-worker"
+            && r.generation >= generation
+            && self.cfg.inventory.contains(&r.worker)
+        {
             // No machine attribute in the ad: the wrapper's node is a
             // claim, accepted only inside the inventory.
             if let Some(a) = rec.job.attempts.last_mut() {
@@ -1206,9 +1271,8 @@ impl HtCondorScheduler {
             r.outcome.clone(),
             truncate_str(&clean_text(&r.reason), 4000),
         );
-        // Generation is the schedd's count, not the wrapper's claim.
-        let generation = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
         let mut missing = r.missing_outputs.clone();
+        let mut exit_code = r.exit_code;
         if starts > rec.job.spec.max_attempts {
             // periodic_remove only evaluates periodically, so the
             // wrapper is the bound (it runs nothing past the max);
@@ -1223,6 +1287,28 @@ impl HtCondorScheduler {
             // Wrapper could not prove its start count and ran nothing.
             outcome = "could_not_run".into();
             missing = rec.job.spec.outputs.clone();
+        } else if r.generation < generation {
+            // A retry left an earlier result in the spool and this
+            // start produced none (#3068 htcondor-setup-retry):
+            // missing for this start, never a false failed, and
+            // neither its upload, exit code, nor log is current.
+            reason = format!(
+                "wrapper-result-missing: spool result is for generation {}, current {generation}; no valid farmd result arrived for this start (exit {:?})",
+                r.generation, ad["ExitCode"]
+            );
+            outcome = "could_not_run".into();
+            missing = rec.job.spec.outputs.clone();
+            exit_code = None;
+            rec.job.log_truncated = false;
+            rec.job.log_bytes = 0;
+            let _ = atomic_write(
+                &self
+                    .cfg
+                    .state_dir
+                    .join("logs")
+                    .join(format!("{}.log", rec.job.id)),
+                b"",
+            );
         } else if r.generation != generation {
             reason = format!(
                 "{reason}; stale-generation: result for generation {}, current {generation}",
@@ -1250,7 +1336,7 @@ impl HtCondorScheduler {
             outcome = "failed".into();
         }
         rec.job.state = outcome.clone();
-        rec.job.exit_code = r.exit_code;
+        rec.job.exit_code = exit_code;
         rec.job.missing_outputs = missing;
         rec.job.result_reason = Some(truncate_str(&reason, 4000));
         close_attempt(&mut rec.job, &outcome, &reason);
@@ -1329,10 +1415,27 @@ impl HtCondorScheduler {
                 if starts > 0 {
                     rollback_past_ended(&mut rec.job, starts);
                     ensure_attempt(&mut rec.job, starts, &worker, now);
-                    rec.job.state = "aborted".into();
-                    close_attempt(&mut rec.job, "aborted", "removed before a result");
-                    rec.job.result_reason =
-                        Some("cancelled or removed before a result arrived".into());
+                    if !rec.job.cancel_requested && starts > rec.job.spec.max_attempts {
+                        // periodic_remove won its race (#3068
+                        // htcondor-setup-retry): the extra start ran
+                        // nothing, so this is exhaustion, not a
+                        // cancel. At or below the max a removal is
+                        // indistinguishable from an operator condor_rm
+                        // and stays aborted below; never retry one.
+                        let reason = format!(
+                            "attempts-exhausted: {starts} starts, max_attempts {}",
+                            rec.job.spec.max_attempts
+                        );
+                        rec.job.state = "could_not_run".into();
+                        rec.job.missing_outputs = rec.job.spec.outputs.clone();
+                        close_attempt(&mut rec.job, "could_not_run", &reason);
+                        rec.job.result_reason = Some(reason);
+                    } else {
+                        rec.job.state = "aborted".into();
+                        close_attempt(&mut rec.job, "aborted", "removed before a result");
+                        rec.job.result_reason =
+                            Some("cancelled or removed before a result arrived".into());
+                    }
                 } else {
                     rec.job.cancel_requested = true;
                     rec.job.state = "cancelled".into();
@@ -1374,6 +1477,17 @@ impl HtCondorScheduler {
                 } else {
                     starts.saturating_add(1)
                 };
+                // A missed idle poll must not rename a transferred
+                // setup fault a lost lease: ingest the ended start
+                // before ensure_attempt closes what is left.
+                if rec
+                    .job
+                    .attempts
+                    .last()
+                    .is_some_and(|a| a.outcome.is_none() && a.generation < generation)
+                {
+                    self.ingest_ended(rec);
+                }
                 ensure_attempt(&mut rec.job, generation, &worker, now);
                 rec.job.state = "running".into();
                 let g = rec.job.attempts.last().map(|a| a.generation).unwrap_or(1);
@@ -1383,7 +1497,18 @@ impl HtCondorScheduler {
             // anything unrecognised, which is not progress.
             _ => {
                 rollback_past_ended(&mut rec.job, starts);
-                if rec.job.attempts.iter().any(|a| a.outcome.is_none()) {
+                // A start nobody polled live still ended: record it
+                // before judging it, unless it is already closed.
+                if starts > 0
+                    && rec
+                        .job
+                        .attempts
+                        .last()
+                        .is_none_or(|a| a.generation < starts.min(rec.job.spec.max_attempts.max(1)))
+                {
+                    ensure_attempt(&mut rec.job, starts, &worker, now);
+                }
+                if rec.job.attempts.iter().any(|a| a.outcome.is_none()) && !self.ingest_ended(rec) {
                     close_attempt(
                         &mut rec.job,
                         "lease_expired",
@@ -1706,11 +1831,39 @@ extern "C" fn on_signal(_: i32) {
 /// the transferred executable and arguments; both are ignored — the
 /// job envelope names a profile, and the profile's argv, image, and
 /// network come only from this box's worker config. Always leaves a
-/// result, a log, and an upload file (possibly empty) for transfer,
-/// and exits 0: the outcome is farmd's record, not HTCondor's exit
-/// code. A signal (cancel/vacate) stops the recorded container or
-/// proven process group before answering.
-pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
+/// result, a log, and an upload file (possibly empty) for transfer.
+/// The outcome is farmd's record; the exit code is only the retry
+/// bit (#3068 htcondor-setup-retry): 75 for a
+/// written `could_not_run`, 0 for a job that ran or aborted, and
+/// the caller's 1 for an early error that could write no result --
+/// which still leaves the three declared files, because a missing
+/// declared output holds the job instead of retrying it (manual,
+/// file transfer). A signal (cancel/vacate) stops the recorded
+/// container or proven process group before answering.
+pub fn wrapper(worker_config: &Path, node: &str) -> Result<i32, String> {
+    wrapper_inner(worker_config, node).inspect_err(|e| {
+        if let Ok(scratch) = std::env::current_dir() {
+            for (f, bytes) in [
+                ("farmd-result.json", Vec::new()),
+                ("farmd-upload.bin", Vec::new()),
+                (
+                    "farmd-job.log",
+                    format!(
+                        "[farmd could-not-run] {}\n",
+                        truncate_str(&clean_text(e), 4000)
+                    )
+                    .into_bytes(),
+                ),
+            ] {
+                if !scratch.join(f).exists() {
+                    let _ = atomic_write(&scratch.join(f), &bytes);
+                }
+            }
+        }
+    })
+}
+
+fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
     if !safe_id(node) {
         return Err(format!("bad-id: node {node:?} must be a safe id"));
     }
@@ -1785,7 +1938,12 @@ pub fn wrapper(worker_config: &Path, node: &str) -> Result<(), String> {
         );
         let _ = atomic_write(&scratch.join("farmd-upload.bin"), b"");
     }
-    answer(&result, &scratch)
+    answer(&result, &scratch)?;
+    Ok(if result.outcome == "could_not_run" {
+        COULD_NOT_RUN_EXIT
+    } else {
+        0
+    })
 }
 
 fn wrapper_run(
