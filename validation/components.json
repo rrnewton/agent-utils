@@ -816,6 +816,7 @@
         "py/tests/test_wrkviz_query_usage_rust.py",
         "py/tests/test_wrkviz_quickstart_rust.py",
         "py/tests/test_wrkviz_refresh_rust.py",
+        "py/tests/test_wrkviz_render_temp.py",
         "py/tests/test_wrkviz_responsiveness_rust.py",
         "py/tests/test_wrkviz_rust_binary.py",
         "py/tests/test_wrkviz_serve_rust.py",

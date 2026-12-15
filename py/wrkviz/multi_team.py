@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -35,6 +34,7 @@ from wrkviz.render import (
     prune_retired_query_artifacts,
     retired_generation_files,
 )
+from wrkviz.render_temp import render_directory
 from wrkviz.search_index import build_search_records
 from wrkviz.static_assets import (
     gzip_sidecar_path,
@@ -551,8 +551,7 @@ def _build_combined_archive_locked(
     _ensure_archive(output, ordered_slugs[0], create=True)
     previous_files = _previous_generated_files(output)
 
-    with tempfile.TemporaryDirectory(prefix="wrkviz-combine-") as raw_tmp:
-        temporary_root = Path(raw_tmp)
+    with render_directory(output) as (temporary_root, reclaimed_bytes):
         rendered_teams: list[_RenderedTeam] = []
         for team_slug in ordered_slugs:
             team = load_archived_team(archive, team_slug)
@@ -854,6 +853,7 @@ def _build_combined_archive_locked(
 
     return {
         "files_changed": changed,
+        "temporary_bytes_reclaimed": reclaimed_bytes,
         "teams": len(ordered_slugs),
         "phases": len(merged["phases"]),
         "activity_bins": len(merged["activity_bins"]),

@@ -31,6 +31,8 @@ const COMMON_FILES: [&str; 11] = [
 pub struct CombinedReport {
     /// Files changed.
     pub files_changed: i64,
+    /// Stale temporary render bytes reclaimed (#2140).
+    pub temporary_bytes_reclaimed: i64,
     /// Teams combined.
     pub teams: i64,
     /// Phases merged.
@@ -72,6 +74,10 @@ impl CombinedReport {
     pub fn to_json_obj(&self) -> Value {
         let mut out = Map::new();
         out.insert("files_changed".into(), self.files_changed.into());
+        out.insert(
+            "temporary_bytes_reclaimed".into(),
+            self.temporary_bytes_reclaimed.into(),
+        );
         out.insert("teams".into(), self.teams.into());
         out.insert("phases".into(), self.phases.into());
         out.insert("activity_bins".into(), self.activity_bins.into());
@@ -878,18 +884,74 @@ struct TempRoot(PathBuf);
 impl Drop for TempRoot {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = std::fs::remove_dir(parent);
+        }
     }
 }
 
-fn temp_root() -> Result<TempRoot, String> {
+/// Sweep dead owners' renders under `state`; doubt never deletes (#2140).
+fn sweep_stale_renders(state: &Path) -> i64 {
+    fn bytes(root: &Path) -> i64 {
+        let mut total = 0;
+        if let Ok(entries) = std::fs::read_dir(root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_symlink() {
+                    continue;
+                }
+                if path.is_dir() {
+                    total += bytes(&path);
+                } else if let Ok(meta) = path.metadata() {
+                    total += meta.len() as i64;
+                }
+            }
+        }
+        total
+    }
+    let mut reclaimed = 0;
+    let Ok(entries) = std::fs::read_dir(state) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name
+            .strip_prefix("render-")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|pid| pid.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        if path.is_symlink() || !path.is_dir() {
+            continue;
+        }
+        // Signal 0 only probes existence; this crate forbids unsafe.
+        let alive = rustix::process::Pid::from_raw(pid).is_none_or(|pid| {
+            matches!(
+                rustix::process::test_kill_process(pid),
+                Ok(()) | Err(rustix::io::Errno::PERM)
+            )
+        });
+        if !alive {
+            reclaimed += bytes(&path);
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+    reclaimed
+}
+
+fn temp_root(output: &Path) -> Result<(TempRoot, i64), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
+    let base = output.join(".wrkviz-render");
+    std::fs::create_dir_all(&base).map_err(|error| os_error(&error, &base))?;
+    let reclaimed = sweep_stale_renders(&base);
     loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = base.join(format!("wrkviz-combine-{}-{serial}", std::process::id()));
+        let path = base.join(format!("render-{}-{serial}", std::process::id()));
         match std::fs::create_dir(&path) {
-            Ok(()) => return Ok(TempRoot(path)),
+            Ok(()) => return Ok((TempRoot(path), reclaimed)),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(os_error(&error, &path)),
         }
@@ -945,7 +1007,7 @@ fn build_combined_archive_locked(
     crate::pipeline::ensure_archive_pub(output, &ordered_slugs[0], true)?;
     let previous_files = previous_generated_files(output)?;
 
-    let temp = temp_root()?;
+    let (temp, temporary_bytes_reclaimed) = temp_root(output)?;
     let temporary_root = temp.0.clone();
     let mut rendered_teams: Vec<RenderedTeam> = Vec::new();
     for team_slug in &ordered_slugs {
@@ -1295,6 +1357,7 @@ fn build_combined_archive_locked(
 
     Ok(CombinedReport {
         files_changed: changed,
+        temporary_bytes_reclaimed,
         teams: ordered_slugs.len() as i64,
         phases: merged.phases.len() as i64,
         activity_bins: merged.activity_bins.len() as i64,

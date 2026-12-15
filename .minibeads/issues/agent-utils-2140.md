@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - wrkviz
 created_at: 2026-11-22T21:05:00-05:00
-updated_at: 2026-11-22T21:05:00-05:00
+updated_at: 2026-12-15T06:15:00-05:00
 ---
 
 # Description
@@ -27,3 +27,7 @@ The combined archive export renders every team, uncompressed, into a host tempor
 # Notes
 
 Reported by a consuming team running the archive rebuild under disk watchers; filed by the coordinator.
+
+## Slice 2026-12-15
+
+Combined export in both editions renders under `output/.wrkviz-render/render-<pid>-...`, sweeps dead owners at start (live, reused, foreign, and symlink entries kept), and reports `temporary_bytes_reclaimed`. Python SIGTERM and SIGINT become cleanup exceptions. Still open: Rust signal-time cleanup (its leftovers are swept next run) and the Orc decompressed temporary root, which has no run state directory at its call site.
