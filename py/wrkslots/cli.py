@@ -58787,16 +58787,20 @@ def _eden_leftover_lines(fields: _EdenCreateFields) -> list[str]:
 def _eden_peer_unmount_order(
     mount: str, entries: Sequence[slotimage.MountEntry]
 ) -> tuple[str, ...]:
-    """FUSE peer-group entries of ``mount``, deepest first (#1805).
+    """FUSE peer copies of ``mount``, deepest first (#1805).
 
     Bind propagation copies one Eden mount into every namespace under a
     shared parent, so the host table can hold many FUSE entries in one
     ``shared:<id>`` peer group; Eden unmounts only its own and its rmdir
-    then fails EBUSY. The group is every FUSE entry sharing the mount's
-    ``shared:<id>`` peer id. Deepest first so a child copy never pins
-    its parent. An unlisted mount, and one with no peer id, has no
-    proven peers: peer detection is a heuristic, so nothing is ever
-    unmounted on weaker evidence than the shared peer id.
+    then fails EBUSY. The copies are every other FUSE entry sharing the
+    mount's ``shared:<id>`` peer id. The mount itself is never listed,
+    stacked entries at its point included: the ``eden remove`` that
+    follows owns that unmount, and a plain host ``umount`` of a live
+    mount met EBUSY before the daemon could be stopped (#3076).
+    Deepest first so a child copy never pins its parent. An unlisted
+    mount, and one with no peer id, has no proven peers: peer detection
+    is a heuristic, so nothing is ever unmounted on weaker evidence
+    than the shared peer id.
     """
 
     target = Path(mount)
@@ -58815,6 +58819,8 @@ def _eden_peer_unmount_order(
         return ()
     group: list[str] = []
     for entry in entries:
+        if entry.mount_point == target:
+            continue
         if not entry.fstype.startswith("fuse"):
             continue
         if peer_id not in entry.propagation.split():
@@ -58830,13 +58836,13 @@ def _eden_peer_managed_roots(
 ) -> tuple[str, ...]:
     """The roots one Eden slot's peer copies may be unmounted from (#3076).
 
-    A shared mount is an entry of its own peer group, and the current
-    mount is outside the worktrees (#1730), so the worktrees and image
-    roots alone refused every such removal for the mount itself. The
-    added root is the exact derived slot mount,
-    ``<eden_mount_root>/<slot-type>/<slot>``: never the stored checkout
-    path, which a corrupt row could point elsewhere, and never the
-    whole mount root, which would authorise a sibling slot's mount.
+    A copy can stand under the current mount, which is outside the
+    worktrees (#1730), so the roots include the exact derived slot
+    mount, ``<eden_mount_root>/<slot-type>/<slot>``. The mount itself
+    is not peer work, so that root reaches only copies beneath it. It
+    is never the stored checkout path, which a corrupt row could point
+    elsewhere, and never the whole mount root, which would authorise a
+    sibling slot's mount.
     """
 
     return (
@@ -58847,10 +58853,11 @@ def _eden_peer_managed_roots(
 
 
 def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
-    """Unmount every peer-group FUSE entry of ``mount`` on the host (#1805).
+    """Unmount every FUSE peer copy of ``mount`` on the host (#1805).
 
     Runs before ``eden remove`` so Eden's rmdir finds no copy pinning the
-    mount. Only points under a managed root (the worktrees directory,
+    mount, and leaves the mount itself to that sequence (#3076). Only
+    points under a managed root (the worktrees directory,
     the exact slot mount and the image/bind views; see
     ``_eden_peer_managed_roots``) are ever unmounted: peer detection is
     a heuristic, so any peer outside them refuses, naming the point,

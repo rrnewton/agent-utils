@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-12-15T03:13:03+00:00
-updated_at: 2026-12-15T03:13:03+00:00
+updated_at: 2026-12-15T05:46:16+00:00
 closed_at: 2026-12-15T03:13:03+00:00
 ---
 
@@ -97,3 +97,22 @@ outside the worktrees, the exact mount and the image roots will still
 refuse naming that copy, by the #1805 heuristic rule; that copy is
 the operator's to unmount before a retry, and widening the roots to
 guess at it is not this fix.
+
+[spacecraft-preview] Follow-up, superseding the mount-itself part of
+the design and acceptance above. The first real removal with that fix
+passed both gates, then refused one step later: the peer order still
+listed the shared mount itself, and a plain host `umount` of it met
+EBUSY before `eden remove`, while the slot daemon was live. What
+pinned it, and whether any deeper copy went first, was not measured.
+The copies must still go before Eden, whose rmdir a remaining copy
+pins (#1805), so the order is not reversed: it now lists every other
+FUSE entry of the group and never an entry at the mount point,
+stacked or not. `eden remove` is the one unmount of the mount, ahead
+of the daemon stop and verification already in its sequence, and its
+own failure still refuses. The exact slot mount stays a managed root
+for copies beneath it; a sibling, prefix or outside copy still
+refuses with nothing unmounted, and a mount with no copies is no peer
+work. Eden removal stays Python-only (#2824), so Rust gains no
+unmount code and its by-name refusal is the other edition's check.
+Wrkslots 0.12.5 in every copy. No live slot was touched for this
+follow-up, so the retry of that real removal is still its proof.

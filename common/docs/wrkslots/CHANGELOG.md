@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.5] - 2026-12-14
+
+### Fixed
+
+- Eden removal no longer plain-unmounts the slot's own live mount
+  before `eden remove`, where it met EBUSY (#3076
+  eden-validate-remove). Managed peer copies still unmount deepest
+  first, a sibling or outside copy still refuses with nothing
+  unmounted, and Eden's own sequence unmounts the mount and stops
+  its daemon. Eden removal stays with the Python edition; Rust still
+  refuses it by name.
+
 ## [0.12.4] - 2026-12-14
 
 ### Added

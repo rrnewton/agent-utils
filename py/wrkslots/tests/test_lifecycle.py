@@ -33457,7 +33457,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.12.4\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.12.5\ncommit ")
 
     repaired = _repair(project)
 

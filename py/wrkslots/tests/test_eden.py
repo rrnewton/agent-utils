@@ -1872,14 +1872,17 @@ def test_peer_unmount_order_is_deepest_first_within_the_shared_group() -> None:
             "2 0 0:1 / /host/mnt/sub ro shared:14071 - fuse.edenfs edenfs rw",
             "3 0 0:1 / /host/other/deep/nest ro shared:14071 - fuse.edenfs edenfs rw",
             "4 0 0:1 / /host/unrelated ro shared:99 - fuse.edenfs edenfs rw",
-            "5 0 0:1 / /host/mnt ro shared:14071 - ext4 /dev/sda rw",
+            "5 0 0:1 / /host/mnt/plain ro shared:14071 - ext4 /dev/sda rw",
+            "6 0 0:1 / /host/mnt ro shared:14071 - fuse.edenfs edenfs rw",
         ]
     )
     entries = slotimage._parse_mount_table(mountinfo)
 
     order = wrkslots_cli._eden_peer_unmount_order("/host/mnt", entries)
 
-    assert order == ("/host/other/deep/nest", "/host/mnt/sub", "/host/mnt")
+    # #3076: no entry at the mount itself, stacked or not. A plain
+    # umount of a live Eden mount met EBUSY; eden remove owns it.
+    assert order == ("/host/other/deep/nest", "/host/mnt/sub")
     # Without a shared peer id there are no proven peers.
     bare = slotimage._parse_mount_table(
         "1 0 0:1 / /host/mnt ro - fuse.edenfs edenfs rw"
@@ -1942,7 +1945,6 @@ def test_peer_group_under_the_root_unmounts_deepest_first(
     assert calls == [
         ["umount", "/managed/a/b/c"],
         ["umount", "/managed/mnt/sub"],
-        ["umount", "/managed/mnt"],
     ]
 
 
@@ -2073,9 +2075,9 @@ def test_external_eden_mount_is_its_own_managed_peer_root(
 ) -> None:
     """#3076: a shared external mount is in its own peer group.
 
-    The exact slot mount is managed, so the mount itself, a copy
-    under it and a worktrees copy unmount deepest first. The whole
-    mount root is not managed.
+    The exact slot mount is managed, so a copy under it and a
+    worktrees copy unmount deepest first, but the mount itself is
+    left to eden remove. The whole mount root is not managed.
     """
 
     config, record, _slot_path, mount = _current_eden_validate(tmp_path)
@@ -2088,14 +2090,22 @@ def test_external_eden_mount_is_its_own_managed_peer_root(
 
     wrkslots_cli._unmount_eden_peer_group(str(mount), roots)
 
-    assert {tuple(call) for call in calls} == {
-        ("umount", str(mount)),
-        ("umount", str(nested)),
-        ("umount", str(view)),
-    }
-    assert calls.index(["umount", str(nested)]) < calls.index(
-        ["umount", str(mount)]
+    assert calls == [["umount", str(nested)], ["umount", str(view)]]
+
+
+def test_own_shared_eden_mount_alone_unmounts_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: a live mount with no copies is no peer work at all."""
+
+    config, record, _slot_path, mount = _current_eden_validate(tmp_path)
+    calls = _fake_peer_table(monkeypatch, _peer_table((mount,)))
+
+    wrkslots_cli._unmount_eden_peer_group(
+        str(mount), wrkslots_cli._eden_peer_managed_roots(config, record)
     )
+
+    assert calls == []
 
 
 @pytest.mark.parametrize("peer", ("eden-b", "eden-a-evil"))
@@ -2114,6 +2124,67 @@ def test_peer_at_another_external_mount_still_refuses(
         )
 
     assert calls == []
+
+
+def test_live_eden_remove_unmounts_copies_then_leaves_its_mount_to_eden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: the real removal met EBUSY on its own live mount.
+
+    The host umount here refuses the mount itself just as the live
+    one did, so removal only finishes if the copies go first and
+    ``eden remove`` is the one unmount of the mount.
+    """
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    _write_row(config, record)
+    nested = mount / "nested"
+    view = config.worktrees / "view"
+    entries = slotimage._parse_mount_table(_peer_table((mount, nested, view)))
+    monkeypatch.setattr(slotimage, "verification_table", lambda: entries)
+    events: list[tuple[str, ...]] = []
+
+    def fake_run(argv: Sequence[str]) -> str:
+        events.append(tuple(argv))
+        if list(argv) == ["umount", str(mount)]:
+            raise slotimage.ImageError(
+                f"umount {mount} exited 32: umount: {mount}: target is busy."
+            )
+        return ""
+
+    monkeypatch.setattr(slotimage, "_run_on_host", fake_run)
+    daemon = _StubEdenRemoval(mount)
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        events.append(tuple(argv))
+        return daemon(argv)
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    journal: dict[str, object] = {"removed": [], "removing": ["main"]}
+
+    result = wrkslots_cli._finish_remove_paths(
+        config,
+        record,
+        journal,
+        wrkslots_cli._GitVcs(),
+        wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+        journal_path=tmp_path / "finish.journal",
+    )
+
+    assert result["removed"] == ["main"]
+    assert not slot_path.exists() and not mount.exists()
+    eden_remove = (
+        "eden",
+        "--config-dir",
+        str(slot_path / ".eden-state"),
+        "remove",
+        "-y",
+        str(mount),
+    )
+    assert ("umount", str(mount)) not in events
+    assert events.index(("umount", str(nested))) < events.index(
+        ("umount", str(view))
+    ) < events.index(eden_remove)
 
 
 class _StubEdenNotMounted:
