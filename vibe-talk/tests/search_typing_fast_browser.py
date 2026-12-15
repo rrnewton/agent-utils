@@ -542,7 +542,9 @@ HEAD_TOP_JS = """async () => {
     field.value = 'lantern';
     field.dispatchEvent(new Event('input', { bubbles: true }));
     const atKey = row.getBoundingClientRect().top - before;
-    const answered = () => asked || !/Searching/.test(line.textContent || '');
+    // `#3217`: the key defers the settled pass, so the line still reads idle at the
+    // key; the server ask itself is the end of the measurement.
+    const answered = () => asked;
     let frames = 0; let worst = Math.abs(atKey);
     try {
         while (frames < 6000 && !answered()) {
@@ -575,7 +577,10 @@ THREAD_PARK_JS = """async () => {
     const field = document.getElementById('search-field');
     field.value = 'lantern';
     field.dispatchEvent(new Event('input', { bubbles: true }));
-    const answered = () => !/Searching/.test(line.textContent || '');
+    // `#3217`: idle at the key is not answered; the count the settled pass writes,
+    // with the line no longer searching, is.
+    const answered = () => document.getElementById('search-count').textContent !== '' &&
+        !/Searching/.test(line.textContent || '');
     let frames = 0; let past = 0; let worst = 0; let straddle = 0;
     while (frames < 6000 && past < 30) {
         await new Promise((resolve) => requestAnimationFrame(resolve));

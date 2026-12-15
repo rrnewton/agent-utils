@@ -42,6 +42,9 @@ export function staleWords(
   if (state === "offline") return `Offline · showing ${noun} saved ${at}`;
   // `#617 cold-load-first-paint`: not while a read that may bring them up to date is out.
   if (state === "failed") {
+    if (reason === "provider_rate_limited") {
+      return `Showing ${noun} as of ${at} · ${serviceName()} rate-limited`;
+    }
     return refreshing ? `Showing ${noun} from ${at} · refreshing…` : `Refresh failed · showing ${noun} from ${at}`;
   }
   // `#2582` (liaison 1369): the reason stands first and short, so at phone width the

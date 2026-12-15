@@ -422,7 +422,11 @@ const _: () = assert!(FLAT_PAGE_UPSTREAM_THREADS < FLAT_UPSTREAM_THREADS);
 /// a refresh is answered-from-cache work nobody is waiting on, so it reads the
 /// most recently active few (roots are sorted that way in `flat`) and leaves
 /// the rest for the next pass, which the incremental skip-list makes cheap.
-pub const FLAT_REFRESH_UPSTREAM_THREADS: usize = 8;
+/// `#3219`: two, not eight. The live poller already reads moved threads rooted
+/// on the newest page, so an All refresh behind a cache answer is reconciliation,
+/// not delivery; at eight, three open All channels spent the whole learned
+/// replies ceiling ahead of the thread on screen.
+pub const FLAT_REFRESH_UPSTREAM_THREADS: usize = 2;
 
 /// The costly-thread cap of one Flat read made for `reason`.
 pub fn flat_upstream_cap(reason: ReadReason) -> usize {

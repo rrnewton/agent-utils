@@ -259,7 +259,9 @@ export function createTimelineReader(deps: TimelineReaderDependencies): Timeline
       const blamed = staleReason === "provider_timeout" || staleReason === "provider_refused";
       return {
         asOf, freshAt, failed, staleReason,
-        freshness: failed ? (old ? "failed" : "fresh") : asOf === null ? "fresh" : blamed ? "slow" : "stale",
+        // `#3219`: a refresh that couldn't run is said at once, however young the
+        // copy is; waiting two minutes left a viewed thread silently stale.
+        freshness: failed ? (old || (staleReason && staleReason !== "refreshing") ? "failed" : "fresh") : asOf === null ? "fresh" : blamed ? "slow" : "stale",
       };
     },
   };

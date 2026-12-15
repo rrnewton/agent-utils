@@ -271,6 +271,8 @@ impl Priority {
             // behind the channel browser yields like naming work.
             ReadReason::DirectoryRefresh => Self::Background,
             ReadReason::Refresh => Self::Refresh,
+            // `#3219`: the thread on screen is a person waiting, not background refresh.
+            ReadReason::ThreadRefresh => Self::Interactive,
             _ => Self::Interactive,
         }
     }
@@ -676,6 +678,10 @@ mod tests {
         // `#1715 vibe-talk-refresh-refused-stale-page`: an owner-facing refresh comes
         // before live work, and is not a person's read itself.
         assert_eq!(Priority::of(ReadReason::Refresh), Priority::Refresh);
+        // `#3219`: the thread on screen is a person waiting. At a learned ceiling
+        // of five, All refresh shares three calls a minute workspace-wide and a
+        // thread read needs several, so it must not queue at that priority.
+        assert_eq!(Priority::of(ReadReason::ThreadRefresh), Priority::Interactive);
         assert!(Priority::Refresh > Priority::Live);
         assert!(Priority::Refresh < Priority::Interactive);
         assert_eq!(Priority::of(ReadReason::Naming), Priority::Background);

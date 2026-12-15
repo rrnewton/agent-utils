@@ -3571,6 +3571,8 @@ fn spawn_behind_cache_first(
     ) || (placing && placing_under_limits(state, channel));
     let reason = if hurried || placing {
         standing
+    } else if request.view == crate::threads::TimelineView::Thread {
+        crate::read_reason::ReadReason::ThreadRefresh
     } else {
         crate::read_reason::ReadReason::Refresh
     };
@@ -3794,7 +3796,11 @@ fn spawn_behind_refresh_retry(
         );
         return;
     }
-    let reason = crate::read_reason::ReadReason::Refresh;
+    let reason = if request.view == crate::threads::TimelineView::Thread {
+        crate::read_reason::ReadReason::ThreadRefresh
+    } else {
+        crate::read_reason::ReadReason::Refresh
+    };
     drop(tokio::spawn(reason.scope(crate::read_reason::hurry(
         false,
         async move {

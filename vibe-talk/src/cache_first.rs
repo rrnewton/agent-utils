@@ -277,8 +277,11 @@ impl RefreshSchedule {
             last_failure: None,
             in_flight: false,
         });
-        // Never sent: the latest attempt says nothing about the provider (`#2582`).
-        slot.last_failure = None;
+        // `#3219`: never sent because the shared budget had no room, which the
+        // provider's own limits taught it. The copy is stale for a reason the
+        // reader must see, not silently current; the words say waiting to
+        // re-read, never that the provider refused this read.
+        slot.last_failure = Some(RefreshFailure::RateLimited);
         slot.in_flight = false;
         slot.failures = slot.failures.saturating_add(1);
         let shift = slot.failures.saturating_sub(1).min(16);
@@ -1163,8 +1166,8 @@ mod tests {
         schedule.note_refusal(&view());
         assert_eq!(
             schedule.stale_reason(&view()),
-            None,
-            "a budget refusal kept the timeout's blame"
+            Some(StaleReason::ProviderRateLimited),
+            "a budget refusal kept the timeout's blame, or said nothing at all (`#3219`)"
         );
         schedule.note_failure(&view(), RefreshFailure::RateLimited);
         assert_eq!(

@@ -167,6 +167,14 @@ pub enum ReadReason {
     /// three quarters of each method's ceiling in Slack's shared budget, so it cannot
     /// take the quarter live work delivers in (`#3215 delivery-latency`).
     Refresh,
+    /// The server: the upstream refresh of one thread a page is actively polling.
+    /// A person's read in Slack's shared budget (`#3219
+    /// vibe-talk-viewed-thread-silently-stale`, provisional): the live poller never
+    /// reads a thread rooted before the newest page, so this refresh is the only
+    /// thing that can bring its replies, and All refreshes of other channels must
+    /// not spend the learned ceiling ahead of it. The per-view schedule and claim
+    /// still bound it to one read a poll period.
+    ThreadRefresh,
     /// The server: its one walk of a view's older history, begun behind a step back it could
     /// not answer from its own copy (`#2264 vibe-talk-all-view-older-load-stuck`). Held to the
     /// page work's half of each method's ceiling in Slack's shared budget, below live work, so
@@ -203,7 +211,7 @@ pub enum ReadReason {
 }
 
 /// Every reason, in declaration order. For tests and documentation.
-pub const ALL: [ReadReason; 38] = [
+pub const ALL: [ReadReason; 39] = [
     ReadReason::Enter,
     ReadReason::Poll,
     ReadReason::Live,
@@ -234,6 +242,7 @@ pub const ALL: [ReadReason; 38] = [
     ReadReason::LivePoll,
     ReadReason::Write,
     ReadReason::Refresh,
+    ReadReason::ThreadRefresh,
     ReadReason::OlderWalk,
     ReadReason::Identity,
     ReadReason::AddCheck,
@@ -279,6 +288,7 @@ impl ReadReason {
             Self::LivePoll => "live-poll",
             Self::Write => "write",
             Self::Refresh => "refresh",
+            Self::ThreadRefresh => "thread-refresh",
             Self::OlderWalk => "older-walk",
             Self::Identity => "identity",
             Self::AddCheck => "add-check",

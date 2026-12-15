@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.11 — 2026-12-15
+
+The thread on screen refreshes ahead of All refresh in Slack's shared budget, so other open channels can't starve it at a learned ceiling, and a refresh that couldn't run now says the messages are as of a stated time because Slack rate-limited (#3219, provisional).
+
 ## 0.5.10 — 2026-12-15
 
 An archived message stays archived when a delayed message or another view's page lands (#3216), activating search and typing no longer run the full search inside the keystroke on an ordinary resident list (#3217), and a Slack `internal_error` is a transient, uncertain send checked upstream before any retry rather than a refusal (#3218).

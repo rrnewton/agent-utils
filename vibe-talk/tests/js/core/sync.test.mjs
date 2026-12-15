@@ -708,6 +708,9 @@ test("`#2582 freshness-pill-blames-provider`: a stale as_of is blamed only on th
   // Current, and a young stand-in copy: fresh either way.
   assert.equal(reader.freshDecision({}).freshness, "fresh");
   assert.equal(reader.freshDecision({ as_of: recent, refresh_failed: "copy" }).freshness, "fresh");
+  // `#3219`: a refresh that couldn't run is said at once, however young the copy.
+  assert.equal(reader.freshDecision({ as_of: recent, refresh_failed: "copy", stale_reason: "provider_rate_limited" }).freshness, "failed");
+  assert.equal(reader.freshDecision({ as_of: recent, refresh_failed: "copy", stale_reason: "refreshing" }).freshness, "fresh");
   // An old copy the server could not refresh: a refresh failure, as before.
   assert.equal(reader.freshDecision({ as_of: old, refresh_failed: "copy" }).freshness, "failed");
   // Stale with no reason — an older server sends no stale_reason — is never the provider's fault.
