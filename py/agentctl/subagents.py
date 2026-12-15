@@ -8653,6 +8653,9 @@ class ManagedAgents:
                 # not to fleet rows (the Rust list omits it too) (#948).
                 row.pop("native_session_missing", None)
                 row.pop("dead_native_recovery", None)
+                # Likewise the owner principal (#2987): a single status
+                # names it, the Rust list rows do not carry it.
+                row.pop("owner_principal", None)
                 if row.get("probe_error") == probe_timeout_message(timeout):
                     row["probe_timed_out"] = True
                 elif time.monotonic() > deadline and row.get("probe_error") is None:

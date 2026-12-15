@@ -251,6 +251,10 @@ class Sessions(ManagedAgents):
         result = self._status_record(
             record, show_argv=show_argv, children=children,
             deadline=deadline, timeout=timeout)
+        # As in the base status (#2987 owner-principal-marker): the
+        # designated coordinator names its principal, display only.
+        if self._designated_name(self._ordering_documents()) == name:
+            result["owner_principal"] = "owner"
         # As in the base status: flag a live lane with no native session (#948).
         if (record.lifecycle == "running"
                 and record.harness in ("muse", "codex")

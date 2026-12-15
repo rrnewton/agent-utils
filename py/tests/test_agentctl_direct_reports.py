@@ -713,6 +713,7 @@ def test_status_names_the_owner_principal_only_for_the_coordinator(
     _record(registry, "coord", lifecycle="stopped")
     _record(registry, "lane", lifecycle="stopped")
     _designate(registry, "coord")
-    manager = ManagedAgents(cast(HerdrClient, FakeManagedClient()), registry)
+    # Sessions, not the base class: its status override is the CLI path.
+    manager = Sessions(cast(HerdrClient, FakeManagedClient()), registry)
     assert manager.status("coord")["owner_principal"] == "owner"
     assert "owner_principal" not in manager.status("lane")

@@ -5349,8 +5349,10 @@ def _direct_reports(harness: Harness, report: Report) -> None:
     edition refuses it by name. The harness gives each edition its own
     root, so this is not literally one registry: the same synthetic
     registry is cloned identically per edition (a started lead, its
-    designation, and eight live free-floating reports cloned from the
-    lead's record, as the ordering group clones its fleet, with no
+    designation, and eight live reports cloned from the lead's record,
+    each carrying a resolved managed_by edge to the lead (#3103
+    direct-report-unowned: unowned lanes count for nobody), as the
+    ordering group clones its fleet, with no
     settings file, so the default cap applies), and the refusal core
     is compared exactly after the harness normalises each root. The
     one intended difference is stated in the check: Python adds its
@@ -5391,7 +5393,10 @@ def _direct_reports(harness: Harness, report: Report) -> None:
                 "session_value": None,
             })
             cloned.pop("created_by", None)
-            cloned.pop("managed_by", None)
+            cloned["managed_by"] = {
+                "agent": "lead", "registry": os.path.realpath(registry),
+                "token": template["token"], "proof": "assigned",
+            }
             directory = registry / "agents" / name
             directory.mkdir(mode=0o700)
             (directory / "agent.json").write_text(

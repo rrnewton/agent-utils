@@ -14280,8 +14280,10 @@ mod tests {
         // A failing wake retries in five minutes without re-sending the
         // notice that succeeded beside it.
         let mut state = WatchState::default();
-        let mut notifier = RecordingNotifier::default();
-        notifier.fail_containing = vec!["health monitor".to_owned()];
+        let mut notifier = RecordingNotifier {
+            fail_containing: vec!["health monitor".to_owned()],
+            ..Default::default()
+        };
         watch_agents_once(&mut probe, &mut notifier, &mut state, 3000.0, &options);
         let notices = notifier
             .sent
