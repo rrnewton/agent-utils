@@ -1204,14 +1204,18 @@ on a wrapper change: run `clean-caches --only <slot>` first.
 
 The Python full `doctor` checks that identity when kache is opted in: a `kache:` line (and JSON
 object) names the store, unit, daemon pid, and whether the daemon provably serves that store --
-`fd+env` when an open `index.db` and the daemon's `KACHE_*` environment agree, `env` when no
-index descriptor is open, `mismatch` or `unverifiable` otherwise; an inactive daemon is a field,
-not a finding. One bounded, same-uid `/proc` pass (only wrapper, `KACHE_*`, and slot keys are
-kept; counts are host-visible) also names a second daemon, an unheld default store, and
+`fd+env` when an open `index.db` and the daemon's `KACHE_*` environment agree, `fd` or `env`
+when only one basis is provable, `mismatch` or `unverifiable` otherwise; an inactive daemon is
+a field, not a finding. Only `kache-engine daemon run` in the unit's control group counts as
+the daemon (a stale state-file pid is drift, a relative or `~` cache dir is unverifiable), and
+the check rides the doctor scan deadline, reporting partial results past it. One bounded,
+same-uid `/proc` pass (only wrapper, `KACHE_*`, and slot keys are kept; counts are
+host-visible) also names a daemon outside the unit (or of unverifiable membership), an unheld
+default store -- a retirement candidate only on a complete scan, unverifiable otherwise -- and
 wrappers without the configured store, grouped per session, plus this process and a
 `sandbox.env` wrapper. Kache itself is never invoked -- a bare probe can self-spawn a daemon --
 and diagnosis deletes and restarts nothing. `doctor --quick` skips the check by name, kache off
-pays no scan, and the Rust doctor does not carry it yet. Budget, registered bytes, and the GC
+pays no scan. Budget, registered bytes, and the GC
 trigger are not reported yet (#3067).
 
 ## Reclaim configured caches

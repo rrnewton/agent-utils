@@ -5,16 +5,29 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.1] - 2026-12-14
+
+### Fixed
+
+- The kache doctor check claims only what its evidence proves
+  (#3067 kache-store-identity): it rides the doctor scan deadline and
+  reports PARTIAL when bounded, only an in-unit `kache-engine daemon run`
+  counts as the daemon, a default store is a retirement candidate only on
+  a complete scan, and a stale state-file pid reads as
+  `kache-daemon-state-drift` rather than a store mismatch.
+
 ## [0.12.0] - 2026-12-14
 
 ### Added
 
 - The Python full `doctor` proves kache store identity when kache is
   opted in (#3067 kache-store-identity, first slice): a `kache:` section
-  (store, unit, pid, fd+env/env/mismatch/unverifiable identity, host-visible
+  (store, unit, pid, fd+env/fd/env/mismatch/unverifiable identity, host-visible
   daemon and bare-wrapper counts) plus `kache-daemon-store-mismatch`,
-  `kache-daemon-unverifiable`, `kache-second-daemon`, `kache-default-store`,
-  and grouped `kache-wrapper-without-store` findings, from `/proc` and store
+  `kache-daemon-unverifiable`, `kache-daemon-state-drift`,
+  `kache-second-daemon`, `kache-default-store` (only on complete evidence;
+  `kache-default-store-unverifiable` otherwise), and grouped
+  `kache-wrapper-without-store` findings, from `/proc` and store
   state only -- kache is never invoked, and nothing is deleted or restarted.
   Off pays no scan; `--quick` names the check as skipped in both editions.
   Budget/registered/GC, the build-path refusal, the Rust doctor half, and

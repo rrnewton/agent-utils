@@ -27,11 +27,13 @@ Runner = Callable[[list[str]], "tuple[int, str] | None"]
 _ALLOWED_ENV = (b"RUSTC_WRAPPER", b"RUSTC_WORKSPACE_WRAPPER", b"WRKSLOTS_SLOT")
 
 
-def run_systemctl(argv: list[str]) -> tuple[int, str] | None:
+def run_systemctl(argv: list[str], timeout: float = 10.0) -> tuple[int, str] | None:
+    if timeout <= 0:
+        return None
     try:
         proc = subprocess.run(
             argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, timeout=10,
+            text=True, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -39,7 +41,21 @@ def run_systemctl(argv: list[str]) -> tuple[int, str] | None:
 
 
 def _canonical(value: str | Path) -> str:
-    return os.path.realpath(os.path.expanduser(str(value)))
+    # No expanduser: an env value may be taken literally by kache, and a
+    # non-absolute one is judged unverifiable before it ever reaches here.
+    return os.path.realpath(str(value))
+
+
+def _check_deadline(deadline: float | None) -> None:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("kache check passed the doctor scan deadline")
+
+
+def _in_group(cgroup: str | None, control_group: str | None) -> bool:
+    return bool(
+        cgroup and control_group
+        and (cgroup == control_group or cgroup.startswith(control_group.rstrip("/") + "/"))
+    )
 
 
 def _read_cmdline(pid_dir: Path) -> tuple[str, ...] | None:
@@ -111,7 +127,12 @@ def _iso(moment: float | None) -> str | None:
 
 
 def _is_daemon(cmdline: tuple[str, ...]) -> bool:
-    return bool(cmdline) and "kache" in Path(cmdline[0]).name and "daemon" in cmdline[1:]
+    # Only the measured daemon form. `kache daemon status` and friends are
+    # clients; an unrecognised daemon argv reads unverifiable, never false.
+    return (
+        len(cmdline) >= 3 and Path(cmdline[0]).name == "kache-engine"
+        and cmdline[1:3] == ("daemon", "run")
+    )
 
 
 def _index_fds(pid_dir: Path) -> list[tuple[str, bool]] | None:
@@ -125,7 +146,7 @@ def _index_fds(pid_dir: Path) -> list[tuple[str, bool]] | None:
         try:
             target = os.readlink(pid_dir / "fd" / name)
         except OSError:
-            continue
+            return None  # one unreadable link makes the fd evidence incomplete
         deleted = target.endswith(" (deleted)")
         target = target.removesuffix(" (deleted)")
         if Path(target).name == "index.db":
@@ -163,8 +184,8 @@ class _Process:
 
 def _unit_pid(
     store: Path | None, unit: str, proc_root: Path, runner: Runner
-) -> tuple[str, int | None, str | None]:
-    """(state, pid, pid source). Never asks for the unit's Environment:
+) -> tuple[str, int | None, str | None, str | None]:
+    """(state, pid, pid source, control group). Never asks for the unit's Environment:
     a generic unit's environment may hold secrets."""
     asked = runner(
         ["systemctl", "--user", "show", unit, "-p", "MainPID,ActiveState,ControlGroup"]
@@ -173,25 +194,26 @@ def _unit_pid(
         fields = dict(
             line.split("=", 1) for line in asked[1].splitlines() if "=" in line
         )
+        control_group = fields.get("ControlGroup") or None
         if fields.get("ActiveState") != "active":
-            return "inactive", None, "systemctl"
+            return "inactive", None, "systemctl", control_group
         try:
             pid = int(fields.get("MainPID", "0"))
         except ValueError:
             pid = 0
-        return "active", pid or None, "systemctl"
+        return "active", pid or None, "systemctl", control_group
     # No user bus (inside a box, say): the lane-env fallback -- the
     # state file's pid, only while its cgroup ends in the unit.
     recorded = _daemon_state_pid(store)
     if recorded is not None:
         cgroup = _read_cgroup(proc_root / str(recorded))
         if cgroup is not None and cgroup.rstrip("/").endswith(f"/{unit}"):
-            return "active", recorded, "daemon-state-fallback"
-    return "unverifiable", None, None
+            return "active", recorded, "daemon-state-fallback", cgroup
+    return "unverifiable", None, None, None
 
 
 def _identity(
-    store: Path, pid: int, proc_root: Path, state_pid: int | None
+    store: Path, pid: int, proc_root: Path, control_group: str | None
 ) -> tuple[str, str, list[str], list[str]]:
     """(identity, fd basis, proven mismatches, unverifiable reasons)."""
     pid_dir = proc_root / str(pid)
@@ -200,20 +222,34 @@ def _identity(
         return "unverifiable", "unverifiable", [], [
             f"pid {pid} is not a readable kache daemon process"
         ]
+    if not _in_group(_read_cgroup(pid_dir), control_group):
+        return "unverifiable", "unverifiable", [], [
+            f"pid {pid} is not provably in the unit control group "
+            f"{control_group or 'unknown'} (the main pid may have been reused)"
+        ]
     env = _read_env(pid_dir)
     if env is None:
         return "unverifiable", "unverifiable", [], [f"pid {pid} environment is unreadable"]
     mismatches: list[str] = []
-    cache_dir = env.get("KACHE_CACHE_DIR")
+    unverifiable: list[str] = []
+    # Empty is absent. A relative or ~ value is unverifiable, not resolved
+    # against this doctor's cwd or the daemon's current cwd: the cwd at
+    # exec, which decided it, is unknowable.
+    cache_dir = env.get("KACHE_CACHE_DIR") or None
     if cache_dir is None:
         mismatches.append(
             "the daemon has no KACHE_CACHE_DIR, so it serves kache's default store"
         )
+    elif not Path(cache_dir).is_absolute():
+        unverifiable.append(f"the daemon's KACHE_CACHE_DIR is not absolute ({cache_dir})")
     elif _canonical(cache_dir) != _canonical(store):
         mismatches.append(f"the daemon's KACHE_CACHE_DIR is {cache_dir}")
     for key, want in (("KACHE_CONFIG", store / "kache.toml"), ("KACHE_RUNTIME_DIR", store / "run")):
-        if key in env and _canonical(env[key]) != _canonical(want):
-            mismatches.append(f"the daemon's {key} is {env[key]}, not {want}")
+        value = env.get(key) or None
+        if value is not None and not Path(value).is_absolute():
+            unverifiable.append(f"the daemon's {key} is not absolute ({value})")
+        elif value is not None and _canonical(value) != _canonical(want):
+            mismatches.append(f"the daemon's {key} is {value}, not {want}")
     fds = _index_fds(pid_dir)
     fd_basis = "unverifiable"
     if fds:
@@ -227,15 +263,15 @@ def _identity(
             mismatches.append(f"the daemon holds index.db at {', '.join(sorted(elsewhere))}")
         else:
             fd_basis = "matched"
-    if state_pid is not None and state_pid != pid:
-        mismatches.append(
-            f"{store / 'run' / 'daemon.state.json'} names pid {state_pid}, not {pid}"
-        )
     if mismatches:
         return "mismatch", fd_basis, mismatches, []
+    if fd_basis == "matched":
+        return ("fd" if unverifiable else "fd+env"), fd_basis, [], []
+    if unverifiable:
+        return "unverifiable", fd_basis, [], unverifiable
     # No index fd proves nothing either way (an idle close is
     # unexcluded); the environment basis stands.
-    return ("fd+env" if fd_basis == "matched" else "env"), fd_basis, [], []
+    return "env", fd_basis, [], []
 
 
 def _wrapper_problem(env: Mapping[str, str], store: Path | None) -> str | None:
@@ -247,9 +283,14 @@ def _wrapper_problem(env: Mapping[str, str], store: Path | None) -> str | None:
         return None
     if store is None:
         return "no kache_store is configured"
-    cache_dir = env.get("KACHE_CACHE_DIR")
+    cache_dir = env.get("KACHE_CACHE_DIR") or None
     if cache_dir is None:
         return "KACHE_CACHE_DIR is absent, so kache's default store is used"
+    if not Path(cache_dir).is_absolute():
+        return (
+            f"KACHE_CACHE_DIR is not absolute ({cache_dir}), so which store "
+            "it names is unverifiable from here"
+        )
     if _canonical(cache_dir) != _canonical(store):
         return f"KACHE_CACHE_DIR is {cache_dir}, not the configured store {store}"
     return None
@@ -262,7 +303,7 @@ def _scan(
     try:
         names = sorted((name for name in os.listdir(proc_root) if name.isdigit()), key=int)
     except OSError:
-        return [], 0, False
+        return [], 0, True  # an unreadable proc root is incomplete, not empty
     boot = _boot_time(proc_root)
     deadline = time.monotonic() + bound_seconds
     processes: list[_Process] = []
@@ -298,15 +339,17 @@ def inspect(
     uid: int | None = None,
     own_pid: int | None = None,
     scan_bound_seconds: float = 30.0,
+    deadline: float | None = None,
 ) -> tuple[dict[str, object], list[tuple[str, str]]]:
     """The kache section and its (kind, detail) findings, opted-in only.
 
     The caller gates on ``kache == "opt-in"``, so an unadopted project
     pays no scan and is not judged for another project's daemon.
     """
+    _check_deadline(deadline)
     own_env = os.environ if environ is None else environ
     findings: list[tuple[str, str]] = []
-    state, pid, source = _unit_pid(store, unit, proc_root, runner)
+    state, pid, source, control_group = _unit_pid(store, unit, proc_root, runner)
     state_pid = _daemon_state_pid(store)
     identity, fd_basis = "unconfigured" if store is None else state, "unverifiable"
     if store is not None and state == "active":
@@ -319,7 +362,7 @@ def inspect(
             ))
         else:
             identity, fd_basis, mismatches, unverifiable = _identity(
-                store, pid, proc_root, state_pid
+                store, pid, proc_root, control_group
             )
             if mismatches:
                 findings.append((
@@ -339,30 +382,56 @@ def inspect(
             f"unit {unit} cannot be asked and no daemon state file proves a "
             f"pid serving {store} (a doctor inside a box sees this)",
         ))
+    if store is not None and state == "active" and pid is not None \
+            and state_pid is not None and state_pid != pid:
+        # Drift only: a stale state file does not disprove an open index.
+        findings.append((
+            "kache-daemon-state-drift",
+            f"{store / 'run' / 'daemon.state.json'} names pid {state_pid}, "
+            f"not unit {unit} pid {pid}; the state file may be stale",
+        ))
     # An inactive daemon is a section field only: uncached builds are
     # the documented fallback, not a defect.
+    _check_deadline(deadline)
+    bound = scan_bound_seconds
+    if deadline is not None:
+        bound = min(bound, max(0.0, deadline - time.monotonic()))
     processes, unreadable, truncated = _scan(
-        proc_root, os.getuid() if uid is None else uid, scan_bound_seconds
+        proc_root, os.getuid() if uid is None else uid, bound
     )
+    _check_deadline(deadline)
     daemons = [item for item in processes if _is_daemon(item.cmdline)]
     second: list[dict[str, object]] = []
     held_indexes: list[str] = []
+    unreadable_fds = 0
     for item in daemons:
-        fds = _index_fds(proc_root / str(item.pid)) or []
-        held_indexes.extend(target for target, _deleted in fds)
-        if item.pid == pid:
+        found = _index_fds(proc_root / str(item.pid))
+        if found is None:
+            unreadable_fds += 1
+        fds = found or []
+        # A deleted inode is not the live file a recreated path names.
+        held_indexes.extend(target for target, deleted in fds if not deleted)
+        if item.pid == pid or _in_group(item.cgroup, control_group):
             continue
+        membership = (
+            "outside" if item.cgroup and control_group else "unverifiable"
+        )
         fd_store = str(Path(fds[0][0]).parent) if fds else None
         second.append({
             "pid": item.pid,
             "cgroup": item.cgroup,
             "started_at": _iso(item.started),
-            "env_store": item.env.get("KACHE_CACHE_DIR"),
+            "env_store": item.env.get("KACHE_CACHE_DIR") or None,
             "fd_store": fd_store,
+            "unit_membership": membership,
         })
+        where = (
+            f"outside unit {unit}" if membership == "outside" else
+            f"not the unit main pid, and whether it is in unit {unit} is unverifiable"
+        )
         findings.append((
             "kache-second-daemon",
-            f"pid {item.pid} is a kache daemon outside unit {unit} "
+            f"pid {item.pid} is a kache daemon {where} "
             f"(cgroup {item.cgroup or 'unknown'}, started {_iso(item.started) or 'unknown'}, "
             + (
                 f"KACHE_CACHE_DIR={item.env['KACHE_CACHE_DIR']}"
@@ -372,19 +441,34 @@ def inspect(
             + f", index store {fd_store or 'unverifiable'}); a deliberate second "
             "project is possible, so identify its writers before retiring anything",
         ))
-    cache_home = own_env.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    cache_home = own_env.get("XDG_CACHE_HOME") or ""
+    if not Path(cache_home).is_absolute():
+        cache_home = str(Path.home() / ".cache")
     default_index = Path(cache_home) / "kache" / "index.db"
     if (
         default_index.is_file()
         and (store is None or _canonical(default_index.parent) != _canonical(store))
         and not any(_same_file(held, default_index) for held in held_indexes)
     ):
-        findings.append((
-            "kache-default-store",
-            f"kache's default store {default_index.parent} exists, differs from "
-            "the configured store, and no host-visible daemon holds it; a "
-            "retirement candidate, named only",
-        ))
+        incomplete = [
+            *(["the scan was truncated"] if truncated else []),
+            *([f"{unreadable} process(es) were unreadable"] if unreadable else []),
+            *([f"{unreadable_fds} daemon fd dir(s) were unreadable"] if unreadable_fds else []),
+        ]
+        if incomplete:
+            findings.append((
+                "kache-default-store-unverifiable",
+                f"kache's default store {default_index.parent} exists and no "
+                "readable daemon holds it, but " + ", ".join(incomplete)
+                + "; not a retirement candidate on this evidence",
+            ))
+        else:
+            findings.append((
+                "kache-default-store",
+                f"kache's default store {default_index.parent} exists, differs from "
+                "the configured store, and no host-visible daemon holds it; a "
+                "retirement candidate, named only",
+            ))
     bare = _bare_wrappers(processes, store, os.getpid() if own_pid is None else own_pid)
     findings.extend(bare[1])
     own_problem = _wrapper_problem(own_env, store)
@@ -412,13 +496,14 @@ def inspect(
         "identity": identity,
         "fd": fd_basis,
         "daemon_state_pid": state_pid,
-        "daemons": len({item.pid for item in daemons} | ({pid} if pid else set())),
+        "daemons": len(daemons),
         "second_daemons": second,
         "bare_wrappers": bare[0],
         "unreadable_processes": unreadable,
         "scan_truncated": truncated,
         "host_visible": True,
     }
+    _check_deadline(deadline)
     return section, findings
 
 

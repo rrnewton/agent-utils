@@ -76449,13 +76449,19 @@ def _scan_deadline(
     return time.monotonic() + seconds
 
 
+_SCAN_TIMEOUT_DETAIL = (
+    "read-only scan exceeded its --scan-timeout bound; "
+    "rerun with a larger bound if a full scan is required"
+)
+_SCAN_MEMORY_DETAIL = (
+    "read-only scan exceeded its --scan-memory-limit bound; "
+    "rerun with a larger bound if a full scan is required"
+)
+
+
 def _check_scan_deadline(deadline: float, snapshot: object = None) -> None:
     if time.monotonic() >= deadline:
-        raise _ScanTimeout(
-            "read-only scan exceeded its --scan-timeout bound; "
-            "rerun with a larger bound if a full scan is required",
-            snapshot,
-        )
+        raise _ScanTimeout(_SCAN_TIMEOUT_DETAIL, snapshot)
 
 
 #: Default address-space self-limit for one read-only scan, in GiB (#1247).
@@ -77263,7 +77269,7 @@ def _create_journal_hook_drift_findings(
 
 
 def _kache_doctor(
-    config: Config,
+    config: Config, deadline: float | None = None
 ) -> tuple[dict[str, object], list[dict[str, object]]] | None:
     """Kache store identity for the full doctor (#3067), opted-in only.
 
@@ -77279,7 +77285,10 @@ def _kache_doctor(
 
     def runner(argv: list[str]) -> tuple[int, str] | None:
         _count_subprocess()
-        return kachedoctor.run_systemctl(argv)
+        # The check rides the doctor deadline, systemctl included: it is
+        # not a second, unbounded scan after the phased read.
+        timeout = 10.0 if deadline is None else min(10.0, deadline - time.monotonic())
+        return kachedoctor.run_systemctl(argv, timeout=timeout)
 
     section, named = kachedoctor.inspect(
         config.kache_store,
@@ -77287,6 +77296,7 @@ def _kache_doctor(
         config.sandbox_settings.env,
         runner=runner,
         scan_bound_seconds=_proc_scan_bound_seconds(config),
+        deadline=deadline,
     )
     return section, [
         _operational_finding(kind, None, config.machine, detail)
@@ -77768,10 +77778,7 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
             for record in state.slots
         ]
     except MemoryError:
-        partial_detail = (
-            "read-only scan exceeded its --scan-memory-limit bound; "
-            "rerun with a larger bound if a full scan is required"
-        )
+        partial_detail = _SCAN_MEMORY_DETAIL
         states, findings, rows = [], [], []
     except SystemError as exc:
         if not _is_memory_bound_system_error(args, exc):
@@ -77798,11 +77805,18 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                 "configuration.eden_host_cap",
             )
         )
-    kache = (
-        timed("kache", lambda: _kache_doctor(config))
-        if partial_detail is None and config.kache == "opt-in"
-        else None
-    )
+    kache: tuple[dict[str, object], list[dict[str, object]]] | None = None
+    if partial_detail is None and config.kache == "opt-in":
+        try:
+            kache = timed("kache", lambda: _kache_doctor(config, deadline))
+        except TimeoutError:
+            partial_detail = _SCAN_TIMEOUT_DETAIL
+        except MemoryError:
+            partial_detail = _SCAN_MEMORY_DETAIL
+        except SystemError as exc:
+            if not _is_memory_bound_system_error(args, exc):
+                raise
+            partial_detail = _MEMORY_BOUND_SYSTEM_ERROR_DETAIL
     kache_section = None if kache is None else kache[0]
     if kache is not None:
         findings.extend(kache[1])
