@@ -172,3 +172,68 @@ fn a_donor_early_verdict_is_recorded_as_an_early_red() {
     let job = &jobs(&fx)[0];
     assert_eq!(job["receipt"]["early_red"], true, "{job}");
 }
+
+#[test]
+fn a_chatty_donor_failure_reaches_the_ejection_report() {
+    // #1066 real path: validator -> donor receipt -> queue -> ejection file.
+    let fx = Fixture::new("donor-chatty-failure");
+    fx.write("tests/t0", "ok\n");
+    fx.commit_all("seed tests");
+    git(&fx.dev(), &["push", "-q", "origin", "HEAD:main"]);
+    let validator = "if [ -f tests/a ]; then echo 'FAILED a'; echo 'thread panicked at src/a.rs:9: boom'; echo 'AssertionError: nope'; printf 'FAILED a\n' > \"$MQ_EARLY_VERDICT\"; i=0; while [ $i -lt 1000 ]; do echo 'ABORT teardown line'; i=$((i+1)); done; sleep 30; exit 1; fi; exit 0";
+    fx.mq_ok(&[
+        "init",
+        "--remote",
+        "origin",
+        "--validator",
+        "command",
+        "--validator-run",
+        validator,
+        "--offload",
+        "decide",
+    ]);
+    let config_path = fx.queue().join(".git/merge-queue/config.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+    config["validator"]["early_verdict"] = serde_json::json!(true);
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    fx.branch("a", &[("tests/a", "ok\n")]);
+    fx.mq_ok(&["submit", "1", "--head", "a"]);
+    let clone = donor_clone(&fx, "donor-host");
+    let run = spawn_run(&fx);
+    wait_for("a published job", Duration::from_secs(30), || {
+        !jobs(&fx).is_empty()
+    });
+    let out = donor(&fx, &clone, "d1");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (code, report, stderr) = finish(run);
+    assert_eq!(code, Some(0), "{stderr} {report}");
+    assert_eq!(item_status(&fx, 1), "ejected");
+    fn find(dir: &Path, name: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    found.extend(find(&path, name));
+                } else if path.file_name().is_some_and(|n| n == name)
+                    && path.parent().is_some_and(|p| p.ends_with("ejections"))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+    let reports = find(&fx.queue(), "1.md");
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let text = std::fs::read_to_string(&reports[0]).unwrap();
+    assert!(text.contains("Failure lines:"), "{text}");
+    assert!(text.contains("FAILED a"), "{text}");
+    assert!(text.contains("panicked at src/a.rs:9"), "{text}");
+    assert!(text.contains("AssertionError: nope"), "{text}");
+}
