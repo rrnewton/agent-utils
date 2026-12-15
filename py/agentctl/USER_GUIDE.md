@@ -2329,10 +2329,10 @@ any.
 `adopt` warns instead of refusing, because it is often recovery of a live
 pane: at 6 or more reports, and also when it leaves the manager over a
 smaller cap. `restore`, `revive`, `rename`, `stop`, `promote`, and
-`attach-self` are not cap-checked. A `manage` move (caller, `--by`, or
-`--clear`, whose destination is the root when one is designated) and a
-`delegate` refuse with exit 1 only when the destination would both exceed
-the cap and increase. So a stopped lane, a retry, and any no-increase move
+`attach-self` are not cap-checked. A `manage` move to a manager (caller
+or `--by`) and a `delegate` refuse with exit 1 only when the destination
+would both exceed the cap and increase; `--clear` un-owns the lane, so
+the root's span never refuses it. So a stopped lane, a retry, and any no-increase move
 are allowed even while the destination is over the cap; `manage --pin` and
 `--unpin` are exempt.
 
@@ -2340,8 +2340,9 @@ are allowed even while the destination is over the cap; `manage --pin` and
 it judges run under `REGISTRY/.direct_reports.lock`, the leaf lock above,
 in both editions. A start holds it from the authoritative check through its
 first record save, then drops it before launch and brief, so the new
-record is visible to the next participant and two starts at the
-boundary cannot both pass on the same tree. `manage` holds it through its
+record is visible to the next participant and two recorded-edge starts
+at the boundary cannot both pass on the same tree. An unowned record
+counts for nobody, so concurrent unowned starts do not count each other. `manage` holds it through its
 save. `delegate` takes the chat-binding lock a rename holds and
 re-canonicalises its target and lanes under it, then their lifecycle locks
 in name order, then the cap lock, revalidates in full, writes the edges, and
