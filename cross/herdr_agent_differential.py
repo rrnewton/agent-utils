@@ -1523,6 +1523,12 @@ class Harness:
             fake_muse_runtime = root / "fake-muse-runtime"
             shutil.copyfile(sys.executable, fake_muse_runtime)
             fake_muse_runtime.chmod(0o700)
+            # The interpreter copy runs this for `exec --list-models`,
+            # so catalogue probing keeps the runtime's process identity.
+            (root / "exec").write_text(
+                "import sys\n"
+                "print('a-model\\nchosen\\nchosen-model\\nexample-model\\nfake-muse-model\\nfixture-a\\nfixture-model\\nfixture-muse-a\\nkiki_gb300_mxfp8_6p2_840_nwr\\nlive-model\\noffline\\nrecovery-model\\nselected-model\\nshared-model\\nstructured\\nsynthetic-muse-model') if sys.argv[1:] == ['--list-models'] else sys.exit(2)\n",
+                encoding="utf-8")
             (root / "state.json").write_text(
                 json.dumps(root_initial, sort_keys=True), encoding="utf-8"
             )
@@ -1617,7 +1623,7 @@ class Harness:
             str(root / "missing-muse")
             if fixture_state.get("missing_custom_executable")
             else str(root / "fake-muse-skills")
-            if tuple(arguments[:2]) == ("skill", "install") or arguments[:1] == ("start",)
+            if tuple(arguments[:2]) == ("skill", "install")
             else str(root / "fake-muse-runtime")
         )
         environment["XDG_CONFIG_HOME"] = str(root / "xdg-config")
