@@ -2924,6 +2924,10 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             shot("4a-search-open")
             check(not opened["problems"], f"{label}, a tap 5px below the glass's disc: {opened['problems']}")
             page.fill("#search-field", "thread root")
+            # `#3217`: typing defers the settled pass, so wait for its count.
+            deadline = time.monotonic() + STATE_S
+            while time.monotonic() < deadline and page.evaluate("() => document.getElementById('search-count').textContent") != "1 of 3 loaded":
+                page.wait_for_timeout(50)
             found = page.evaluate(SEARCH_OPEN_JS, "thread root")
             shot("4a-search-filtered")
             check(not found["problems"], f"{label}, the search filtered: {found['problems']}")

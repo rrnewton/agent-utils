@@ -1,5 +1,5 @@
 ---
-title: 'vibe-talk-archive-comes-back: an archived message stays archived when a delayed message or another view's page lands'
+title: 'vibe-talk-archive-comes-back: an archived message stays archived when a delayed message or another view page lands'
 status: in_progress
 priority: 1
 issue_type: bug

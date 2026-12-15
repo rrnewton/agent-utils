@@ -136,11 +136,10 @@ const NOT_FOUND: [&str; 5] = [
 /// but they refuse nothing about the request — the same send a minute later posts — so
 /// they map to a 503, which the send path already treats as uncertain, checks upstream,
 /// and only then retries, exactly as it treats a gateway's 5xx.
-const UNAVAILABLE: [&str; 6] = [
+const UNAVAILABLE: [&str; 5] = [
     "internal_error",
     "request_timeout",
     "service_unavailable",
-    "fatal_error",
     "gateway_timeout",
     "unknown_error",
 ];

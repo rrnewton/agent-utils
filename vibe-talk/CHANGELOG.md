@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.12 — 2026-12-15
+
+Fix-forward from the async gate (#3219, provisional): the viewed thread keeps its own priority with one try while Slack limits, an All refresh reads eight costly threads again, and fatal_error stays a dead continuation rather than a transient send.
+
 ## 0.5.11 — 2026-12-15
 
 The thread on screen refreshes ahead of All refresh in Slack's shared budget, so other open channels can't starve it at a learned ceiling, and a refresh that couldn't run now says the messages are as of a stated time because Slack rate-limited (#3219, provisional).

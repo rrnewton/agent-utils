@@ -179,7 +179,11 @@ pub fn gives_way(method: &str) -> bool {
 pub fn one_try_while_limiting(priority: Priority) -> bool {
     matches!(
         priority,
-        Priority::Crawl | Priority::Background | Priority::Live | Priority::Refresh
+        Priority::Crawl
+            | Priority::Background
+            | Priority::Live
+            | Priority::Refresh
+            | Priority::Viewed
     )
 }
 
@@ -220,9 +224,9 @@ pub fn while_limiting(priority: Priority, hurried: bool, writes_in_flight: bool)
         Priority::Page | Priority::Interactive if hurried => WhileLimiting::Pause,
         Priority::Page | Priority::Interactive if writes_in_flight => WhileLimiting::HoldForWrites,
         Priority::Page | Priority::Interactive => WhileLimiting::Go,
-        Priority::Refresh if hurried => WhileLimiting::Pause,
-        Priority::Refresh if writes_in_flight => WhileLimiting::HoldForWrites,
-        Priority::Refresh => WhileLimiting::Go,
+        Priority::Refresh | Priority::Viewed if hurried => WhileLimiting::Pause,
+        Priority::Refresh | Priority::Viewed if writes_in_flight => WhileLimiting::HoldForWrites,
+        Priority::Refresh | Priority::Viewed => WhileLimiting::Go,
     }
 }
 
@@ -244,6 +248,10 @@ pub enum Priority {
     /// calls and spent the room the live poller needed, so live work now keeps the last quarter
     /// (`#3215 delivery-latency`).
     Refresh,
+    /// The thread on screen (`#3219`): the whole configured ceiling, so All
+    /// refresh at a learned ceiling can't starve it, but one try while Slack
+    /// limits, as refresh is — nobody's request is held on it.
+    Viewed,
     /// What a person is waiting on.
     Interactive,
     /// A write, and the reads a post makes before it is sent. `#699 vt-send-priority`.
@@ -272,7 +280,7 @@ impl Priority {
             ReadReason::DirectoryRefresh => Self::Background,
             ReadReason::Refresh => Self::Refresh,
             // `#3219`: the thread on screen is a person waiting, not background refresh.
-            ReadReason::ThreadRefresh => Self::Interactive,
+            ReadReason::ThreadRefresh => Self::Viewed,
             _ => Self::Interactive,
         }
     }
@@ -293,7 +301,7 @@ impl Priority {
     #[must_use]
     pub fn share(self, ceiling: usize) -> usize {
         match self {
-            Self::Write | Self::Interactive | Self::Live => ceiling,
+            Self::Write | Self::Interactive | Self::Viewed | Self::Live => ceiling,
             Self::Background | Self::Refresh => (ceiling * 3 / 4).max(1),
             Self::Page | Self::Crawl => (ceiling / 2).max(1),
         }
@@ -681,7 +689,7 @@ mod tests {
         // `#3219`: the thread on screen is a person waiting. At a learned ceiling
         // of five, All refresh shares three calls a minute workspace-wide and a
         // thread read needs several, so it must not queue at that priority.
-        assert_eq!(Priority::of(ReadReason::ThreadRefresh), Priority::Interactive);
+        assert_eq!(Priority::of(ReadReason::ThreadRefresh), Priority::Viewed);
         assert!(Priority::Refresh > Priority::Live);
         assert!(Priority::Refresh < Priority::Interactive);
         assert_eq!(Priority::of(ReadReason::Naming), Priority::Background);
