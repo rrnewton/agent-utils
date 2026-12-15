@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "agentctl"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "agent-harness",
  "agent-queue",
@@ -53,6 +53,7 @@ dependencies = [
  "chat-subscription",
  "chat-subscription-plugin",
  "chrono",
+ "chrono-tz",
  "clap",
  "claude-stream-session",
  "fs2",

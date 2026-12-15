@@ -62,6 +62,16 @@ const DEPENDENCY_KEYS: [&str; 15] = [
 pub type PinCheck =
     std::sync::Arc<dyn Fn(&dyn Host, &Service) -> Result<Option<String>, String> + Send + Sync>;
 
+/// A fresh deferral check for one service (#3075
+/// turnover-exclusion-window): `Ok(Some(reason))` when no new refresh
+/// may start now, `Ok(None)` when this one may. Called before a service
+/// is planned and again immediately before it is applied, so a window
+/// that opens while an earlier service, a headless wait or a preflight
+/// is in hand still starts nothing new; the service in hand finishes
+/// or rolls back, as it does for an interrupt.
+pub type DeferCheck =
+    std::sync::Arc<dyn Fn(&dyn Host, &Service) -> Result<Option<String>, String> + Send + Sync>;
+
 /// What `services refresh` was asked to do.
 #[derive(Clone)]
 pub struct RefreshOptions {
@@ -94,6 +104,10 @@ pub struct RefreshOptions {
     /// Fresh pin check run immediately before any action on each service
     /// (#2120); `None` for a plain `services refresh`, which has no pins.
     pub pin_check: Option<PinCheck>,
+    /// Fresh deferral check run before each service and again before
+    /// it is applied (#3075); `None` for a plain `services refresh` and
+    /// for a turnover with no exclusion window.
+    pub defer_check: Option<DeferCheck>,
     /// Run `systemctl --user daemon-reload` where a unit-file move needs one (#2441). Off by
     /// default: no path reloads, not even a rollback, and such a unit is skipped unchanged and
     /// named (fail closed).
@@ -1240,6 +1254,19 @@ pub struct RefreshReport {
     pub(crate) notify_details: BTreeMap<String, NotifyDetails>,
 }
 
+/// Why no new refresh of `service` may start now (#3075), when a
+/// deferral check is configured and says so.
+fn deferral(
+    options: &RefreshOptions,
+    host: &dyn Host,
+    service: &Service,
+) -> Result<Option<String>, String> {
+    match &options.defer_check {
+        Some(check) => check(host, service),
+        None => Ok(None),
+    }
+}
+
 /// Run `services refresh`.
 pub fn refresh(
     host: &dyn Host,
@@ -1308,6 +1335,17 @@ pub fn refresh(
                 text.push_str(&format!("{label}: not attempted after the failure above\n"));
             }
             stopped = true;
+            rows.push(entry);
+            continue;
+        }
+        // #3075: a window that opened while an earlier service was in
+        // hand starts nothing new, this service's planning included.
+        // Skipped, not failed: turnover names the deferral and leaves
+        // the work for its next run.
+        if let Some(reason) = deferral(options, host, service)? {
+            entry["action"] = json!("skipped");
+            entry["reason"] = json!(reason);
+            text.push_str(&format!("{label}: skipped: {reason}\n"));
             rows.push(entry);
             continue;
         }
@@ -1422,6 +1460,15 @@ pub fn refresh(
             rows.push(entry);
             continue;
         }
+        // #3075: planning took time too; judge the window again before
+        // anything is applied, an inactive oneshot's update included.
+        if let Some(reason) = deferral(options, host, service)? {
+            entry["action"] = json!("skipped");
+            entry["reason"] = json!(reason);
+            text.push_str(&format!("{label}: skipped: {reason}\n"));
+            rows.push(entry);
+            continue;
+        }
         if inactive_oneshot {
             if run.is_none() {
                 run = Some(RunDirectory::create(
@@ -1473,6 +1520,16 @@ pub fn refresh(
             text.push_str(&format!(
                 "{label}: not healthy before the refresh, so it was left alone: {reason}\n"
             ));
+            rows.push(entry);
+            continue;
+        }
+        // #3075: a headless wait and a preflight can each carry a run
+        // into the window, so the last word before the apply is the
+        // window's.
+        if let Some(reason) = deferral(options, host, service)? {
+            entry["action"] = json!("skipped");
+            entry["reason"] = json!(reason);
+            text.push_str(&format!("{label}: skipped: {reason}\n"));
             rows.push(entry);
             continue;
         }

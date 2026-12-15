@@ -435,6 +435,10 @@ pub struct DailyTurnover {
     pub on_calendar: String,
     /// Units the service is ordered after, such as a mirror feed.
     pub after: Vec<String>,
+    /// A wall-clock window the installed turnover defers inside
+    /// (#3075), written into its command only when the operator names
+    /// one; `None` writes the entry every earlier install wrote.
+    pub exclude_window: Option<crate::services::turnover::ExclusionWindow>,
     /// The installing user's home, for `HOME` and the rendered `PATH`.
     pub home: PathBuf,
     /// Extra `Environment=` pairs the installing shell had set (the XDG
@@ -491,21 +495,36 @@ fn daily_turnover_entry(options: &InstallOptions, daily: &DailyTurnover) -> Resu
     );
     environment.insert("HOME".to_owned(), json!(text("home", &daily.home)?));
     environment.insert("PATH".to_owned(), json!(directories.join(":")));
+    let mut command = vec![
+        agentctl.clone(),
+        "--registry".to_owned(),
+        text("registry", &options.registry)?,
+        "services".to_owned(),
+        "turnover".to_owned(),
+        "--from".to_owned(),
+        text("--from", &daily.source)?,
+        "--revision".to_owned(),
+        daily.revision.clone(),
+    ];
+    // #3075: in the command itself, so the watch's exact drift check
+    // guards it with the rest of the pair, and only when named. Its
+    // plain space renders double-quoted, as the notify value does.
+    if let Some(window) = &daily.exclude_window {
+        command.extend(["--exclude-window".to_owned(), window.canonical()]);
+    }
+    command.extend([
+        "--notify".to_owned(),
+        format!("{agentctl} services turnover-notify"),
+    ]);
     let mut entry = json!({
         "name": DAILY_TURNOVER_NAME,
         "on_calendar": daily.on_calendar,
-        "command": [
-            agentctl,
-            "--registry", text("registry", &options.registry)?,
-            "services", "turnover",
-            "--from", text("--from", &daily.source)?,
-            "--revision", daily.revision,
-            "--notify", format!("{agentctl} services turnover-notify"),
-        ],
+        "command": command,
         // A cold snapshot build plus one health window per unit (#1220).
         "timeout_start_seconds": 7200,
         "environment": environment,
-        // 0 current or refreshed, 74 some behind and nothing failed.
+        // 0 current or refreshed; 74 some behind, or an exclusion
+        // window deferred the run (#3075), and nothing failed.
         "success_exit_status": [0, 74],
     });
     if !daily.after.is_empty() {
@@ -1484,6 +1503,7 @@ mod tests {
             revision: "main".to_owned(),
             on_calendar: DAILY_TURNOVER_SCHEDULE.to_owned(),
             after: vec!["agent-utils-mirror-feed.service".to_owned()],
+            exclude_window: None,
             home,
             environment: vec![(
                 "XDG_STATE_HOME".to_owned(),
@@ -1671,6 +1691,54 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("global binary"), "{error}");
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn daily_turnover_writes_a_named_exclusion_window_and_only_then() {
+        // #3075: the window lives in the command, quoted as one
+        // argument, the timer stays persistent so a missed run is
+        // caught up and deferred rather than lost, and dropping it
+        // again is a differing entry. The default entry above holds
+        // no flag at all.
+        let (dest, chosen, mut daily, _) = daily_world("daily-turnover-window");
+        daily.exclude_window = Some(
+            crate::services::turnover::ExclusionWindow::parse("07:00-09:00 America/New_York")
+                .unwrap(),
+        );
+        let report = install_daily_turnover(&chosen, &daily).unwrap();
+        let entry = &report["entry"];
+        let command: Vec<&str> = entry["command"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let at = command
+            .iter()
+            .position(|word| *word == "--exclude-window")
+            .expect("the flag is in the command");
+        assert_eq!(command[at + 1], "07:00-09:00 America/New_York");
+        assert_eq!(entry["success_exit_status"], json!([0, 74]));
+        let service = fs::read_to_string(chosen.dest.join(DAILY_TURNOVER_SERVICE)).unwrap();
+        let timer = fs::read_to_string(chosen.dest.join(DAILY_TURNOVER_TIMER)).unwrap();
+        assert!(
+            service.contains("--exclude-window \"07:00-09:00 America/New_York\""),
+            "{service}"
+        );
+        assert!(timer.contains("Persistent=true\n"), "{timer}");
+        assert!(
+            timer.contains("OnCalendar=*-*-* 05:30:00 America/New_York\n"),
+            "{timer}"
+        );
+        let again = install_daily_turnover(&chosen, &daily).unwrap();
+        assert_eq!(again["restore_json_changed"], false, "{again}");
+        assert_eq!(again["unchanged"].as_array().unwrap().len(), 2, "{again}");
+        daily.exclude_window = None;
+        let error = install_daily_turnover(&chosen, &daily)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("different scheduled"), "{error}");
         let _ = fs::remove_dir_all(&dest);
     }
 

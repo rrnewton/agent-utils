@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.0] - 2026-12-14
+
+### Added
+
+- `services turnover --exclude-window 'HH:MM-HH:MM TIMEZONE'` and
+  the same flag on `install-units --daily-turnover` (#3075
+  turnover-exclusion-window), default none in both, so an unconfigured
+  run and entry are unchanged. A named IANA wall-clock window such as
+  `07:00-09:00 America/New_York` defers a run that starts inside it
+  before any discovery, in every mode, a `Persistent=true` timer's
+  boot catch-up included: `exclusion_window` names the reading and
+  the exit is 74, a scheduled success, for the next run to retry. An
+  applying run is judged again before its build, after it, before
+  each registry and group, per service, and before the global move,
+  so a build or service in hand finishes and nothing new starts
+  inside; 1, 4 and 75 keep their code and alert. The install writes
+  the window into the turnover command only when named. Rust edition;
+  the Python edition refuses `services` and `install-units` whole, as
+  before.
+
 ## [0.13.1] - 2026-12-14
 
 ### Fixed

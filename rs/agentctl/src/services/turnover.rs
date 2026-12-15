@@ -18,7 +18,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -38,6 +38,177 @@ const OTHER_BINARIES: [&str; 6] = [
     "agent-teams",
     "wrkviz",
 ];
+
+/// A local wall-clock window no turnover may start in (#3075
+/// turnover-exclusion-window), such as `07:00-09:00 America/New_York`:
+/// the start minute is inside, the end minute is outside, and a window
+/// whose end is not after its start runs through midnight. The zone is
+/// an IANA name, judged in that zone's wall time year-round, so a
+/// `Persistent=true` timer catching a missed run up at boot inside the
+/// window is deferred exactly as a run the timer fires on time would be.
+#[derive(Clone, Debug)]
+pub struct ExclusionWindow {
+    start_minute: u32,
+    end_minute: u32,
+    timezone: String,
+    zone: chrono_tz::Tz,
+}
+
+/// One reading of an [`ExclusionWindow`] against a clock: when it was
+/// read, in the window's zone, and why the run is deferred when it is.
+#[derive(Clone, Debug)]
+pub(crate) struct ExclusionCheck {
+    pub(crate) observed_at: String,
+    pub(crate) detail: Option<String>,
+}
+
+impl ExclusionWindow {
+    /// Read `HH:MM-HH:MM TIMEZONE`, refusing anything else by name: a
+    /// time that is not a wall minute, an empty window (its end its
+    /// start, which says neither nothing nor the whole day), and a
+    /// timezone that is not an IANA name.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let refused = || {
+            format!(
+                "--exclude-window must be 'HH:MM-HH:MM TIMEZONE' with wall \
+                 minutes and an IANA timezone, such as '07:00-09:00 \
+                 America/New_York', not {raw:?}"
+            )
+        };
+        let mut parts = raw.split_whitespace();
+        let (Some(span), Some(timezone), None) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(refused());
+        };
+        let (start, end) = span.split_once('-').ok_or_else(refused)?;
+        let minute = |text: &str| -> Result<u32, String> {
+            let (hour, minute) = text.split_once(':').ok_or_else(refused)?;
+            if hour.len() != 2
+                || minute.len() != 2
+                || !hour
+                    .bytes()
+                    .chain(minute.bytes())
+                    .all(|b| b.is_ascii_digit())
+            {
+                return Err(refused());
+            }
+            let hour: u32 = hour.parse().map_err(|_| refused())?;
+            let minute: u32 = minute.parse().map_err(|_| refused())?;
+            if hour > 23 || minute > 59 {
+                return Err(refused());
+            }
+            Ok(hour * 60 + minute)
+        };
+        let start_minute = minute(start)?;
+        let end_minute = minute(end)?;
+        if start_minute == end_minute {
+            return Err(format!(
+                "--exclude-window {raw:?} is empty: its end is its start, \
+                 which names neither no window nor the whole day; omit it \
+                 for no window"
+            ));
+        }
+        let zone = timezone.parse::<chrono_tz::Tz>().map_err(|_| {
+            format!(
+                "--exclude-window timezone {timezone:?} is not an IANA \
+                 timezone name such as America/New_York"
+            )
+        })?;
+        Ok(Self {
+            start_minute,
+            end_minute,
+            timezone: timezone.to_owned(),
+            zone,
+        })
+    }
+
+    fn label(minute: u32) -> String {
+        format!("{:02}:{:02}", minute / 60, minute % 60)
+    }
+
+    /// The window as one argument, with single spaces however it was
+    /// spelled, so an installed entry reruns identical.
+    #[must_use]
+    pub fn canonical(&self) -> String {
+        format!(
+            "{}-{} {}",
+            Self::label(self.start_minute),
+            Self::label(self.end_minute),
+            self.timezone
+        )
+    }
+
+    /// Judge `now` in the window's zone. A clock this cannot read
+    /// refuses rather than letting a run through unjudged. Wall time
+    /// decides, so a repeated fall-back hour is inside at both of its
+    /// readings and a spring-forward gap holds no reading at all.
+    pub(crate) fn check(&self, now: SystemTime) -> Result<ExclusionCheck, String> {
+        use chrono::Timelike as _;
+        let unreadable = || {
+            format!(
+                "the clock cannot be read against --exclude-window {:?}; \
+                 refusing to turn over unjudged",
+                self.canonical()
+            )
+        };
+        let since = now.duration_since(UNIX_EPOCH).map_err(|_| unreadable())?;
+        let unix = i64::try_from(since.as_secs()).map_err(|_| unreadable())?;
+        let moment = chrono::DateTime::from_timestamp(unix, since.subsec_nanos())
+            .ok_or_else(unreadable)?
+            .with_timezone(&self.zone);
+        let second = moment.hour() * 3600 + moment.minute() * 60 + moment.second();
+        let (start, end) = (self.start_minute * 60, self.end_minute * 60);
+        let inside = if start < end {
+            (start..end).contains(&second)
+        } else {
+            second >= start || second < end
+        };
+        let observed_at = moment.format("%Y-%m-%dT%H:%M:%S%:z").to_string();
+        let detail = inside.then(|| {
+            format!(
+                "exclusion-window: {observed_at} ({}) is inside {}; \
+                 turnover is deferred, no new snapshot build or unit \
+                 refresh starts inside the window, and the next scheduled \
+                 run or a run after the window retries",
+                self.timezone,
+                self.canonical()
+            )
+        });
+        Ok(ExclusionCheck {
+            observed_at,
+            detail,
+        })
+    }
+
+    fn json(&self, check: &ExclusionCheck) -> Value {
+        json!({
+            "window": self.canonical(),
+            "start": Self::label(self.start_minute),
+            "end": Self::label(self.end_minute),
+            "timezone": self.timezone,
+            "observed_at": check.observed_at,
+            "deferred": check.detail.is_some(),
+            "detail": check.detail,
+        })
+    }
+}
+
+/// The configured window read against the host's clock now, when one is
+/// configured. The host is the clock injection: the real one is the
+/// system time, a fake one is deterministic.
+fn exclusion_check(
+    host: &dyn Host,
+    options: &TurnoverOptions,
+) -> Result<Option<ExclusionCheck>, String> {
+    options
+        .exclude_window
+        .as_ref()
+        .map(|window| window.check(host.now()))
+        .transpose()
+}
+
+fn is_deferred(check: &Option<ExclusionCheck>) -> bool {
+    check.as_ref().is_some_and(|check| check.detail.is_some())
+}
 
 /// What a turnover run was asked to do.
 pub struct TurnoverOptions {
@@ -79,6 +250,10 @@ pub struct TurnoverOptions {
     pub global_only: bool,
     /// Explicit consent to adopt a global binary reporting no commit.
     pub adopt_unknown_global: bool,
+    /// A wall-clock window no run may start in, and no new build or
+    /// refresh may start in either (#3075); `None` is every run before
+    /// it, unchanged.
+    pub exclude_window: Option<ExclusionWindow>,
 }
 
 /// The designed notify identity for timer-driven turnover runs (#1220):
@@ -90,7 +265,9 @@ pub const TIMER_NOTIFY_AGENT: &str = "turnover-timer";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScheduledOutcome {
     /// The run completed: 0 (all current or refreshed) or 74 (report:
-    /// some behind or report-only, nothing failed).
+    /// some behind or report-only, nothing failed; or a configured
+    /// exclusion window deferred it, #3075, which is work left for the
+    /// next run rather than a failure a watch should alert on).
     Success,
     /// The run failed and the coordinator is alerted: 1 (a refresh failed
     /// and rolled back), 4 (a rollback failed), 75 (nothing could move,
@@ -964,7 +1141,11 @@ fn write_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
 /// refresh as usual). An unknown long-running unit systemd calls
 /// inactive is skipped and named in every mode without changing the
 /// exit code or joining an alert (#3074, see
-/// [`quiet_inactive_unknown`]).
+/// [`quiet_inactive_unknown`]). A configured exclusion window
+/// (#3075) defers a run that starts inside it before any discovery,
+/// in every mode, and defers the rest of an applying run when it opens
+/// mid-run; that is 74, a scheduled success, unless a harder failure
+/// above already decided the code.
 #[derive(Debug)]
 pub struct TurnoverReport {
     /// The JSON report (schema agentctl-services-turnover/v1).
@@ -1015,6 +1196,7 @@ fn global_only_turnover(
     host: &dyn Host,
     options: &TurnoverOptions,
     candidate: String,
+    mut exclusion: Option<ExclusionCheck>,
 ) -> Result<TurnoverReport, String> {
     let global = options.global_binary.as_deref().ok_or_else(|| {
         "--global-only needs a global binary; do not pass an empty --global-binary".to_owned()
@@ -1105,7 +1287,17 @@ fn global_only_turnover(
         Decision::Ahead | Decision::Unknown => 75,
         _ => 0,
     };
+    // #3075: judged again before the build and again before the move,
+    // so a window that opens while the binary is decided or the
+    // snapshot builds starts neither.
     if applying && decision == Decision::Refresh {
+        exclusion = exclusion_check(host, options)?;
+        if is_deferred(&exclusion) {
+            exit_code = 74;
+            notes.push("global binary not moved: the exclusion window deferred it".to_owned());
+        }
+    }
+    if applying && decision == Decision::Refresh && !is_deferred(&exclusion) {
         let (snapshot, _built) = snapshot::build(
             host,
             &BuildOptions {
@@ -1123,7 +1315,11 @@ fn global_only_turnover(
                 snapshot.commit
             ));
         }
-        if let Some(reason) = pin_reason(host, &pin_path)? {
+        exclusion = exclusion_check(host, options)?;
+        if is_deferred(&exclusion) {
+            exit_code = 74;
+            notes.push("global binary not moved: the exclusion window deferred it".to_owned());
+        } else if let Some(reason) = pin_reason(host, &pin_path)? {
             decision = Decision::Pinned;
             detail = format!("pinned: {reason}");
             notes.push("global binary pinned at its turn; skipped untouched".to_owned());
@@ -1186,6 +1382,7 @@ fn global_only_turnover(
         "",
         &[],
         options,
+        exclusion.as_ref(),
         exit_code,
     ))
 }
@@ -1197,8 +1394,33 @@ pub fn turnover(
     options: &TurnoverOptions,
 ) -> Result<TurnoverReport, String> {
     let candidate = snapshot::resolve_commit(&options.checkout, &options.revision)?;
+    // #3075: the window is judged before any discovery, in every
+    // mode, so a Persistent timer catching a missed run up at boot
+    // inside it discovers, builds, notifies and moves nothing, and a
+    // report or dry run carrying the same configured window says the
+    // same rather than a plan the timer would never run. A manual
+    // read-only run that wants the units anyway omits the flag. The
+    // candidate is resolved first, so the named report says what was
+    // deferred and a source that names no commit still fails by name.
+    let mut exclusion = exclusion_check(host, options)?;
+    if is_deferred(&exclusion) {
+        return Ok(render(
+            candidate,
+            &[],
+            None,
+            &[],
+            &[],
+            &["turnover deferred: nothing was discovered, built, notified, or moved".to_owned()],
+            &[],
+            "",
+            &[],
+            options,
+            exclusion.as_ref(),
+            74,
+        ));
+    }
     if options.global_only {
-        return global_only_turnover(host, options, candidate);
+        return global_only_turnover(host, options, candidate, exclusion);
     }
     if options.adopt_unknown_global {
         return Err("--adopt-unknown-global needs --global-only".to_owned());
@@ -1487,7 +1709,16 @@ pub fn turnover(
     // #3010: the named causes of a failure, collected as they happen so
     // the alert below never has to send a blank unit.
     let mut failures: Vec<RunFailure> = Vec::new();
+    // #3075: discovery and deciding took time too, so an applying run
+    // is judged again before its build, after it, before each registry
+    // and group, per service in refresh, and before the global move.
+    // A build or a service already in hand finishes; nothing new starts
+    // inside the window, and the rows it had already decided stay in
+    // the report beside the deferral.
     if !options.report_only && !options.dry_run && any_refresh {
+        exclusion = exclusion_check(host, options)?;
+    }
+    if !options.report_only && !options.dry_run && any_refresh && !is_deferred(&exclusion) {
         let (snapshot, _built) = snapshot::build(
             host,
             &BuildOptions {
@@ -1505,7 +1736,8 @@ pub fn turnover(
                 snapshot.commit
             ));
         }
-        let mut stopped = false;
+        exclusion = exclusion_check(host, options)?;
+        let mut stopped = is_deferred(&exclusion);
         for registry in &registries {
             if stopped {
                 break;
@@ -1521,6 +1753,11 @@ pub fn turnover(
                 .collect();
             if mine.is_empty() {
                 continue;
+            }
+            exclusion = exclusion_check(host, options)?;
+            if is_deferred(&exclusion) {
+                stopped = true;
+                break;
             }
             let command = notify_command(host, registry, options.notify.as_deref());
             let first = &rows[mine[0]];
@@ -1543,6 +1780,14 @@ pub fn turnover(
             let mut verdicts: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
             for group in [&rest, &bridges] {
                 if group.is_empty() || stopped {
+                    continue;
+                }
+                // #3075: before this group's pins, bridge warnings and
+                // refresh discovery, so a deferred bridge is never
+                // warned about a restart that will not happen.
+                exclusion = exclusion_check(host, options)?;
+                if is_deferred(&exclusion) {
+                    stopped = true;
                     continue;
                 }
                 // #2120: re-read this group's pins immediately before
@@ -1596,6 +1841,26 @@ pub fn turnover(
                     std::sync::Arc::new(move |host, service| {
                         fresh_pin_reason(host, &checked_registry, &service.unit)
                     });
+                // #3075: refresh judges the window per service and
+                // hands the deferral that stopped it back, observed at
+                // the reading that decided it.
+                let deferred_in_refresh: std::sync::Arc<std::sync::Mutex<Option<ExclusionCheck>>> =
+                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                let defer_check: Option<super::refresh::DeferCheck> =
+                    options.exclude_window.clone().map(|window| {
+                        let held = std::sync::Arc::clone(&deferred_in_refresh);
+                        std::sync::Arc::new(move |host: &dyn Host, _service: &Service| {
+                            let checked = window.check(host.now())?;
+                            if checked.detail.is_some() {
+                                if let Ok(mut held) = held.lock() {
+                                    if held.is_none() {
+                                        *held = Some(checked.clone());
+                                    }
+                                }
+                            }
+                            Ok(checked.detail)
+                        })
+                    });
                 let refresh_options = RefreshOptions {
                     snapshot: snapshot.clone(),
                     only,
@@ -1610,12 +1875,19 @@ pub fn turnover(
                     drop_in_dir: options.drop_in_dir.clone(),
                     interrupted: options.interrupted.clone(),
                     pin_check: Some(pin_check),
+                    defer_check,
                     allow_reload: options.allow_reload,
                 };
                 let report =
                     super::refresh(host, tables, registry, &options.root, &refresh_options)?;
                 refresh_text.push_str(&report.text);
                 exit_code = exit_code.max(report.exit_code);
+                if let Ok(mut held) = deferred_in_refresh.lock() {
+                    if let Some(checked) = held.take() {
+                        exclusion = Some(checked);
+                        stopped = true;
+                    }
+                }
                 // A unit whose rollback completed stays on its old binary
                 // and is reported at the end; the remaining units still
                 // move (#1890). Anything harder stops the run.
@@ -1718,7 +1990,13 @@ pub fn turnover(
                 let row = &rows[index];
                 let (verdict, old) = verdicts.get(&row.unit).cloned().unwrap_or_else(|| {
                     (
-                        "not-attempted: the run stopped before its group".to_owned(),
+                        exclusion
+                            .as_ref()
+                            .and_then(|check| check.detail.as_ref())
+                            .map(|detail| format!("deferred: {detail}"))
+                            .unwrap_or_else(|| {
+                                "not-attempted: the run stopped before its group".to_owned()
+                            }),
                         row.running.clone(),
                     )
                 });
@@ -1739,8 +2017,15 @@ pub fn turnover(
         if !stopped && exit_code == 0 {
             if let Some(row) = &mut global_row {
                 if row.decision == Decision::Refresh {
-                    // #2120: re-read the global pin right before moving it.
-                    if let Some(reason) = pin_reason(host, &options.root.join("global.pin"))? {
+                    exclusion = exclusion_check(host, options)?;
+                    if is_deferred(&exclusion) {
+                        notes.push(
+                            "global binary not moved: the exclusion window deferred it".to_owned(),
+                        );
+                    } else if let Some(reason) =
+                        // #2120: re-read the global pin right before moving it.
+                        pin_reason(host, &options.root.join("global.pin"))?
+                    {
                         row.decision = Decision::Pinned;
                         row.detail = format!("pinned: {reason}");
                         row.pin_path = Some(options.root.join("global.pin"));
@@ -1777,6 +2062,14 @@ pub fn turnover(
     // #3074: an inactive long-running one is in neither set.
     if !options.report_only && !options.dry_run && any_skipped && exit_code != 4 {
         exit_code = 75;
+    }
+
+    // #3075: a deferral is 74, which a scheduled service already
+    // counts success, so the watch does not alert hourly on a run
+    // that did what it was configured to do. A failure that already
+    // happened keeps its code and its alert: 1, 4 and 75 all win.
+    if !options.report_only && !options.dry_run && is_deferred(&exclusion) && exit_code == 0 {
+        exit_code = 74;
     }
 
     if options.report_only {
@@ -1920,6 +2213,7 @@ pub fn turnover(
         &refresh_text,
         &rolled_back,
         options,
+        exclusion.as_ref(),
         exit_code,
     ))
 }
@@ -1962,6 +2256,7 @@ fn render(
     refresh_text: &str,
     rolled_back: &[String],
     options: &TurnoverOptions,
+    exclusion: Option<&ExclusionCheck>,
     exit_code: i32,
 ) -> TurnoverReport {
     let row_json = |row: &Row| {
@@ -1989,7 +2284,7 @@ fn render(
         .iter()
         .filter(|row| row["decision"] == "refresh")
         .count();
-    let document = json!({
+    let mut document = json!({
         "schema": "agentctl-services-turnover/v1",
         "candidate_commit": candidate,
         "report_only": options.report_only,
@@ -2010,7 +2305,24 @@ fn render(
         "behind": behind,
         "exit_code": exit_code,
     });
+    // #3075: only a configured window is named, so a run without one
+    // reports exactly what it reported before.
+    if let (Some(window), Some(check)) = (&options.exclude_window, exclusion) {
+        document["exclusion_window"] = window.json(check);
+    }
     let mut text = String::new();
+    if let (Some(window), Some(check)) = (&options.exclude_window, exclusion) {
+        let _ = writeln!(
+            text,
+            "{}",
+            check.detail.clone().unwrap_or_else(|| format!(
+                "exclusion-window: {} ({}) is outside {}",
+                check.observed_at,
+                window.timezone,
+                window.canonical()
+            ))
+        );
+    }
     for row in rows.iter().chain(global_row) {
         let _ = writeln!(
             text,

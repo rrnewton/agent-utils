@@ -17,8 +17,8 @@ use super::refresh::{definition, refresh, RefreshOptions, DROP_IN};
 use super::snapshot::{self, Snapshot};
 use super::turnover::{
     move_global_binary, notify_env_problem, notify_message, notify_recipient, scheduled_outcome,
-    turnover, warn_agent_behind_bridge, ScheduledOutcome, TurnoverOptions, NOTIFY_UNIT_MAX_BYTES,
-    NOTIFY_VERDICT_MAX_BYTES, TIMER_NOTIFY_AGENT,
+    turnover, warn_agent_behind_bridge, ExclusionWindow, ScheduledOutcome, TurnoverOptions,
+    NOTIFY_UNIT_MAX_BYTES, NOTIFY_VERDICT_MAX_BYTES, TIMER_NOTIFY_AGENT,
 };
 use super::unit::{quote_word, shell_words, split_words, ExecCommand, UnitText};
 
@@ -935,6 +935,7 @@ fn options(world: &World) -> RefreshOptions {
         drop_in_dir: world.fake.drop_in_dir.clone(),
         interrupted: None,
         pin_check: None,
+        defer_check: None,
         // Tests of a normal move; the CLI default (no reload) is tested on its own.
         allow_reload: true,
     }
@@ -2269,6 +2270,7 @@ fn turnover_options(world: &World, checkout: PathBuf) -> TurnoverOptions {
         allow_reload: false,
         global_only: false,
         adopt_unknown_global: false,
+        exclude_window: None,
     }
 }
 
@@ -3207,6 +3209,7 @@ fn turnover_expands_percent_h_in_execstart_and_honours_the_pin_it_finds() {
         allow_reload: false,
         global_only: false,
         adopt_unknown_global: false,
+        exclude_window: None,
     };
     let report = turnover(&fake, &Tables, &options).unwrap();
     let rows = report.document["services"].as_array().unwrap();
@@ -5102,5 +5105,344 @@ fn turnover_unknown_units_that_are_not_proved_inactive_still_fail_and_alert() {
         !failed[0]["TURNOVER_UNIT"].contains("legacy-watch.service")
             && !failed[0]["TURNOVER_VERDICT"].contains("legacy-watch.service"),
         "the inactive legacy unit is not a cause: {failed:?}"
+    );
+}
+
+/// The #3075 use case, and a clock reading by its Unix second. Every
+/// reading below was taken from the IANA zone itself, and every
+/// applying one is after the fake world's own start, so no fixture
+/// process appears to start in its future.
+fn protected_window() -> ExclusionWindow {
+    ExclusionWindow::parse("07:00-09:00 America/New_York").unwrap()
+}
+
+fn at(unix: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(unix)
+}
+
+#[test]
+fn exclusion_window_judges_wall_time_boundaries_and_dst() {
+    // #3075: [07:00, 09:00) in New York wall time, winter and summer,
+    // through midnight when spelled so, and at both DST turns.
+    let window = protected_window();
+    assert_eq!(window.canonical(), "07:00-09:00 America/New_York");
+    assert_eq!(
+        ExclusionWindow::parse("  07:00-09:00   America/New_York ")
+            .unwrap()
+            .canonical(),
+        "07:00-09:00 America/New_York"
+    );
+    for (unix, inside, observed) in [
+        // 2027-01-18, EST.
+        (1_800_273_599, false, "2027-01-18T06:59:59-05:00"),
+        (1_800_273_600, true, "2027-01-18T07:00:00-05:00"),
+        (1_800_280_799, true, "2027-01-18T08:59:59-05:00"),
+        (1_800_280_800, false, "2027-01-18T09:00:00-05:00"),
+        // 2027-07-14, EDT: the same wall window an hour earlier in UTC.
+        (1_815_562_799, false, "2027-07-14T06:59:59-04:00"),
+        (1_815_562_800, true, "2027-07-14T07:00:00-04:00"),
+        (1_815_570_000, false, "2027-07-14T09:00:00-04:00"),
+    ] {
+        let check = window.check(at(unix)).unwrap();
+        assert_eq!(check.observed_at, observed);
+        assert_eq!(check.detail.is_some(), inside, "{observed}");
+        if inside {
+            let detail = check.detail.unwrap();
+            assert!(
+                detail.starts_with("exclusion-window: ")
+                    && detail.contains("07:00-09:00 America/New_York")
+                    && detail.contains("next scheduled run"),
+                "{detail}"
+            );
+        }
+    }
+    let overnight = ExclusionWindow::parse("22:00-06:00 America/New_York").unwrap();
+    for (unix, inside) in [
+        (1_800_333_000, true),  // 23:30
+        (1_800_268_200, true),  // 05:30
+        (1_800_270_000, false), // 06:00, the end minute
+        (1_800_291_600, false), // 12:00
+    ] {
+        assert_eq!(
+            overnight.check(at(unix)).unwrap().detail.is_some(),
+            inside,
+            "{unix}"
+        );
+    }
+    // Spring forward 2027-03-14: 01:59 EST, then 03:00 EDT, and no
+    // reading in the gap. Fall back 2027-11-07: 01:30 twice, both in.
+    let spring = ExclusionWindow::parse("01:30-03:30 America/New_York").unwrap();
+    assert!(spring.check(at(1_805_007_540)).unwrap().detail.is_some());
+    assert!(spring.check(at(1_805_007_600)).unwrap().detail.is_some());
+    assert!(spring.check(at(1_805_009_400)).unwrap().detail.is_none());
+    let fall = ExclusionWindow::parse("01:00-02:00 America/New_York").unwrap();
+    for unix in [1_825_565_400, 1_825_569_000] {
+        assert!(fall.check(at(unix)).unwrap().detail.is_some(), "{unix}");
+    }
+    assert!(fall.check(at(1_825_570_800)).unwrap().detail.is_none());
+    for refused in [
+        "",
+        "07:00-09:00",
+        "07:00-09:00 America/New_York extra",
+        "7:00-09:00 America/New_York",
+        "07:00-24:00 America/New_York",
+        "07:60-09:00 America/New_York",
+        "07:00/09:00 America/New_York",
+        "07:00-09:00 New_York",
+    ] {
+        assert!(ExclusionWindow::parse(refused).is_err(), "{refused:?}");
+    }
+    assert!(ExclusionWindow::parse("07:00-07:00 America/New_York")
+        .unwrap_err()
+        .contains("empty"));
+    assert!(ExclusionWindow::parse("07:00-09:00 New_York")
+        .unwrap_err()
+        .contains("IANA"));
+    assert!(window.check(UNIX_EPOCH - Duration::from_secs(1)).is_err());
+    assert_eq!(scheduled_outcome(74), ScheduledOutcome::Success);
+}
+
+#[test]
+fn turnover_inside_its_exclusion_window_defers_before_discovery() {
+    // #3075, the boot catch-up itself: the clock stands at 08:00 in
+    // New York, as a Persistent timer firing a missed 05:30 run at
+    // boot finds it. Every mode defers by name at 74, and nothing is
+    // discovered, built, notified or moved. Outside the window the
+    // same run proceeds and names the window; with no window, 08:00
+    // is an ordinary run and its report names none.
+    let world = world();
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    let mut options = turnover_options(&world, checkout);
+    options.exclude_window = Some(protected_window());
+    options.notify = Some(vec!["/bin/notify".to_owned()]);
+    options.global_binary = Some(PathBuf::from("/state/bin/agentctl-old"));
+    world.fake.clock.set(at(1_800_277_200)); // 2027-01-18 08:00 EST
+    let calls_before = world.fake.calls().len();
+    for (report_only, dry_run, global_only) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        options.report_only = report_only;
+        options.dry_run = dry_run;
+        options.global_only = global_only;
+        let report = turnover(&world.fake, &Tables, &options).unwrap();
+        assert_eq!(report.exit_code, 74, "{}", report.text);
+        assert_eq!(report.document["candidate_commit"], new, "{}", report.text);
+        assert_eq!(
+            report.document["services"].as_array().unwrap().len(),
+            0,
+            "{}",
+            report.text
+        );
+        let window = &report.document["exclusion_window"];
+        assert_eq!(window["window"], "07:00-09:00 America/New_York");
+        assert_eq!(window["start"], "07:00");
+        assert_eq!(window["end"], "09:00");
+        assert_eq!(window["timezone"], "America/New_York");
+        assert_eq!(window["observed_at"], "2027-01-18T08:00:00-05:00");
+        assert_eq!(window["deferred"], true);
+        assert!(
+            window["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("exclusion-window: "),
+            "{window}"
+        );
+        assert!(
+            report
+                .text
+                .contains("exclusion-window: 2027-01-18T08:00:00-05:00")
+                && report
+                    .text
+                    .contains("nothing was discovered, built, notified, or moved"),
+            "{}",
+            report.text
+        );
+        assert_eq!(world.fake.discovery_calls.get(), 0);
+        assert_eq!(world.fake.calls().len(), calls_before);
+        assert!(world.fake.notify_calls.borrow().is_empty());
+    }
+    // 09:00 is outside: the report discovers and says so.
+    options.report_only = true;
+    options.dry_run = false;
+    options.global_only = false;
+    world.fake.clock.set(at(1_800_280_800));
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert!(world.fake.discovery_calls.get() > 0, "{}", report.text);
+    assert!(
+        !report.document["services"].as_array().unwrap().is_empty(),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.document["exclusion_window"]["deferred"], false);
+    assert_eq!(
+        report.document["exclusion_window"]["observed_at"],
+        "2027-01-18T09:00:00-05:00"
+    );
+    assert!(
+        report.text.contains("is outside 07:00-09:00"),
+        "{}",
+        report.text
+    );
+    // No window configured: 08:00 reports as it always did.
+    options.exclude_window = None;
+    world.fake.clock.set(at(1_800_277_200));
+    let discovered = world.fake.discovery_calls.get();
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert!(world.fake.discovery_calls.get() > discovered);
+    assert!(
+        report.document.get("exclusion_window").is_none(),
+        "{report:?}"
+    );
+    assert!(!report.text.contains("exclusion-window"), "{}", report.text);
+}
+
+/// A watcher and a bridge to refresh, the clock at 06:59:45 in New
+/// York (#3075): the watcher's own health soak carries the fake clock
+/// past 07:00, so the window opens while a service is in hand.
+fn turnover_opening_window() -> (World, TurnoverOptions) {
+    let world = world();
+    world
+        .fake
+        .units
+        .borrow_mut()
+        .retain(|name, _| name == "watch.service" || name == "bridge.service");
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    fabricate_candidate(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    let mut options = turnover_options(&world, checkout);
+    options.report_only = false;
+    options.exclude_window = Some(protected_window());
+    options.notify = Some(vec!["/bin/notify".to_owned()]);
+    world.fake.clock.set(at(1_800_273_585)); // 2027-01-18 06:59:45 EST
+    (world, options)
+}
+
+#[test]
+fn turnover_window_opening_mid_run_starts_nothing_new() {
+    // #3075: the service in hand finishes, the bridge behind it is
+    // never warned, discovered for a refresh or touched, its
+    // unit-done verdict names the deferral, and no alert follows.
+    let (world, options) = turnover_opening_window();
+    let bridge_before = world.fake.service_text("bridge.service");
+    let calls_before = world.fake.calls().len();
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 74, "{}", report.text);
+    assert_eq!(report.document["exclusion_window"]["deferred"], true);
+    assert!(
+        report.document["exclusion_window"]["observed_at"]
+            .as_str()
+            .unwrap()
+            .starts_with("2027-01-18T07:"),
+        "{}",
+        report.text
+    );
+    assert_eq!(
+        turnover_refresh_entry(&report, "watch.service")["action"],
+        "refreshed",
+        "{}",
+        report.text
+    );
+    assert!(
+        report.document["refreshes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|document| document["services"].as_array().into_iter().flatten())
+            .all(|row| row["unit"] != "bridge.service"),
+        "{}",
+        report.text
+    );
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+    assert!(
+        !world.fake.calls()[calls_before..]
+            .iter()
+            .any(|call| call.contains("bridge.service")),
+        "{:?}",
+        world.fake.calls()
+    );
+    let done = turnover_notifies(&world, "unit-done");
+    let bridge = done
+        .iter()
+        .find(|environment| environment["TURNOVER_UNIT"] == "bridge.service")
+        .expect("the bridge is named");
+    assert!(
+        bridge["TURNOVER_VERDICT"].starts_with("deferred: exclusion-window: "),
+        "{bridge:?}"
+    );
+    assert!(turnover_notifies(&world, "run-failed").is_empty());
+}
+
+#[test]
+fn turnover_deferral_keeps_a_harder_failure_and_its_alert() {
+    // #3075: 74 is only a deferral with nothing failed. An active
+    // unknown beside the same mid-run deferral still exits 75 and is
+    // named in the alert, as it was before the window existed.
+    let (world, options) = turnover_opening_window();
+    add_unknown_unit(
+        &world,
+        "active-watch.service",
+        "/state/bin/agentctl-active",
+        "watch-agents",
+        "active",
+    );
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 75, "{}", report.text);
+    assert_eq!(report.document["exclusion_window"]["deferred"], true);
+    let failed = turnover_notifies(&world, "run-failed");
+    assert!(
+        failed
+            .iter()
+            .any(|environment| environment["TURNOVER_UNIT"].contains("active-watch.service")),
+        "{failed:?}"
+    );
+}
+
+#[test]
+fn refresh_defers_a_service_whose_turn_falls_inside_the_window() {
+    // #3075 at the refresh layer, one call holding both services: the
+    // watcher's health soak opens the window, so the bridge behind it
+    // in the same group is skipped untouched by the per-service check,
+    // not failed.
+    let world = world();
+    let bridge_before = world.fake.service_text("bridge.service");
+    let mut refresh_options = options(&world);
+    let window = protected_window();
+    refresh_options.defer_check = Some(std::sync::Arc::new(move |host, _service| {
+        Ok(window.check(host.now())?.detail)
+    }));
+    world.fake.clock.set(at(1_800_273_585)); // 2027-01-18 06:59:45 EST
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let report = refresh(&world.fake, &services, &refresh_options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    let rows = report.document["services"].as_array().unwrap();
+    let bridge = rows
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(bridge["action"], "skipped", "{}", report.text);
+    assert!(
+        bridge["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("exclusion-window: 2027-01-18T07:"),
+        "{bridge:?}"
+    );
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+    assert!(
+        rows.iter()
+            .any(|row| row["unit"] == "watch.service" && row["action"] == "refreshed"),
+        "{rows:?}"
     );
 }

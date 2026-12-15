@@ -1697,7 +1697,15 @@ notify command, and the global `~/.local/bin/agentctl` turnover moves rather tha
 running the install) goes into `restore.json` atomically, every other key and entry kept, and
 only its pair is written, bound to this host. A differing entry or pair refuses unless `--force`,
 an identical rerun changes no configuration, and `--dry-run` writes neither. One registry per
-host schedules it. The watch guards it report-only under `unit_repair`: an entry whose pair is
+host schedules it. `--exclude-window '07:00-09:00 America/New_York'` (#3075
+turnover-exclusion-window; default none, so the entry is otherwise the one every earlier install
+wrote) writes that IANA wall-clock window into the installed `services turnover` command: the
+timer stays `Persistent=true`, and a missed run caught up at boot inside the window discovers,
+builds, notifies and moves nothing, names `exclusion_window` in its report, and exits 74, a success
+the entry already names, for the next scheduled run to retry. An applying run is judged again
+before each build, registry, group, service and global move, so a service in hand finishes and
+nothing new starts inside, exit 74 unless a harder failure decided the code; the services guide
+has the boundary and DST rules. The watch guards it report-only under `unit_repair`: an entry whose pair is
 absent, bound to another host, disabled, inactive, without a next elapse, failed on its last run,
 or different on disk from the entry rendered here is a failing `daily-turnover` finding naming
 the remedy, and so is a loaded pair naming this registry with no entry behind it; nothing is

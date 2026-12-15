@@ -31,6 +31,13 @@ fn parse_term_backend(raw: &str) -> std::result::Result<String, String> {
     }
 }
 
+/// Validate a turnover `--exclude-window` value at parse time (#3075).
+fn parse_exclusion_window(
+    raw: &str,
+) -> std::result::Result<crate::services::turnover::ExclusionWindow, String> {
+    crate::services::turnover::ExclusionWindow::parse(raw)
+}
+
 #[derive(Parser)]
 #[command(
     name = "agentctl",
@@ -189,7 +196,7 @@ enum Commands {
     StartRecovery(StartRecovery),
     /// Write the user units that restore the team at boot: a persistent herdr-server.service, the agent-restore.service boot hook, agent-watch.service, and a drop-in that orders the chat bridge after Herdr and restarts it on failure (start limits stay with the bridge's own policy). With --bridge NAME, write only that bridge's persistent unit (agentctl-bridge-NAME.service) instead of a transient. With --scheduled, write only the persistent timer/service pairs the team spec names. With --daily-turnover --from CHECKOUT, write the daily services-turnover scheduled entry into restore.json and only its timer pair. With --teams-config PATH, write only agent-restore-teams.service, the boot unit that restores every team that teams file names. Never enables, starts, or reloads anything
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl --herdr-bin ~/bin/herdr install-units --dest ~/.config/systemd/user --bridge-unit chat-bridge.service --dry-run\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --bridge coordinator\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --scheduled\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --daily-turnover --from ~/project/source-mirror.git --after source-mirror-feed.service\n  agentctl install-units --dest ~/.config/systemd/user --teams-config ~/.config/agentctl/teams.json\n\nWith --teams-config PATH, only agent-restore-teams.service is written: a oneshot after\nherdr-server.service that runs `restore-teams --config PATH --boot`, treats exit 74 as\nsuccess, and retries only temporary failures, bounded. With --scheduled, every `scheduled` entry in REGISTRY/restore.json ({name, on_calendar,\ncommand}, command an argv whose first element is an absolute path; on_calendar may name a timezone such as *-*-* 05:30:00 America/New_York, and an entry may also declare timeout_start_seconds, environment, after and success_exit_status, rendered into the service) renders as\nagentctl-scheduled-NAME.service plus agentctl-scheduled-NAME.timer under --dest, each with\nConditionHost set to this host and the timer Persistent=true, so the pair replaces a\nsystemd-run transient and survives reboots. A command argument holding plain spaces is double-quoted, so turnover's --notify value renders\nas written; quotes, a backslash, a control character, $, ; and a backtick still refuse. With\n--daily-turnover, --from CHECKOUT is required and names the checkout or bare mirror turnover\nbuilds from, proved to hold --revision (default main) before anything is written; keeping that\nsource current stays the host's step (a mirror feed, ordered with --after UNIT, or a pull), and\nno source is guessed. It writes the scheduled turnover entry (05:30 America/New_York unless\n--on-calendar, a two-hour timeout, HOME, a built PATH, the XDG roots this shell sets and\nAGENTCTL_AGENT=turnover-timer, exits 0 and 74 as success, and services turnover-notify as the\nnotify command) into REGISTRY/restore.json atomically, keeping every other key and entry, then\nwrites only that pair for this host. A differing turnover entry or pair is refused unless\n--force, an identical rerun changes no configuration, and --dry-run writes neither. There\n--agentctl defaults to ~/.local/bin/agentctl, the global binary turnover moves, never the\nsnapshot running the install. Paths are rendered absolute: --agentctl\n(default: this executable, the global binary above for --daily-turnover), --herdr-bin (looked up on PATH when it is a bare name), and\n--registry. A file that exists with different contents is refused unless --force, and --force never\noverrides a unit whose one direct ExecStart names another registry, or a file that could\nnot be read. The other-registry refusal names both registries; either refusal applies\non a dry run too and writes none of the set. The\noutput lists the files and the systemctl commands an operator runs next."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl --herdr-bin ~/bin/herdr install-units --dest ~/.config/systemd/user --bridge-unit chat-bridge.service --dry-run\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --bridge coordinator\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --scheduled\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --daily-turnover --from ~/project/source-mirror.git --after source-mirror-feed.service\n  agentctl install-units --dest ~/.config/systemd/user --teams-config ~/.config/agentctl/teams.json\n\nWith --teams-config PATH, only agent-restore-teams.service is written: a oneshot after\nherdr-server.service that runs `restore-teams --config PATH --boot`, treats exit 74 as\nsuccess, and retries only temporary failures, bounded. With --scheduled, every `scheduled` entry in REGISTRY/restore.json ({name, on_calendar,\ncommand}, command an argv whose first element is an absolute path; on_calendar may name a timezone such as *-*-* 05:30:00 America/New_York, and an entry may also declare timeout_start_seconds, environment, after and success_exit_status, rendered into the service) renders as\nagentctl-scheduled-NAME.service plus agentctl-scheduled-NAME.timer under --dest, each with\nConditionHost set to this host and the timer Persistent=true, so the pair replaces a\nsystemd-run transient and survives reboots. A command argument holding plain spaces is double-quoted, so turnover's --notify value renders\nas written; quotes, a backslash, a control character, $, ; and a backtick still refuse. With\n--daily-turnover, --from CHECKOUT is required and names the checkout or bare mirror turnover\nbuilds from, proved to hold --revision (default main) before anything is written; keeping that\nsource current stays the host's step (a mirror feed, ordered with --after UNIT, or a pull), and\nno source is guessed. It writes the scheduled turnover entry (05:30 America/New_York unless\n--on-calendar, a two-hour timeout, HOME, a built PATH, the XDG roots this shell sets and\nAGENTCTL_AGENT=turnover-timer, exits 0 and 74 as success, and services turnover-notify as the\nnotify command) into REGISTRY/restore.json atomically, keeping every other key and entry, then\nwrites only that pair for this host. --exclude-window 'HH:MM-HH:MM TIMEZONE' (#3075, default none) writes that wall-clock window into the turnover command, so the Persistent timer's boot catch-up inside it, such as '07:00-09:00 America/New_York', defers with a named report at exit 74 and the next scheduled run retries. A differing turnover entry or pair is refused unless\n--force, an identical rerun changes no configuration, and --dry-run writes neither. There\n--agentctl defaults to ~/.local/bin/agentctl, the global binary turnover moves, never the\nsnapshot running the install. Paths are rendered absolute: --agentctl\n(default: this executable, the global binary above for --daily-turnover), --herdr-bin (looked up on PATH when it is a bare name), and\n--registry. A file that exists with different contents is refused unless --force, and --force never\noverrides a unit whose one direct ExecStart names another registry, or a file that could\nnot be read. The other-registry refusal names both registries; either refusal applies\non a dry run too and writes none of the set. The\noutput lists the files and the systemctl commands an operator runs next."
     )]
     InstallUnits(InstallUnits),
     /// Build compiled snapshots of agentctl and move this registry's long-running services (chat bridges, the agent watcher, headless wrappers run as systemd user units) onto them: list, build, refresh, prune, turnover
@@ -1078,7 +1085,7 @@ enum ServicesCommand {
     Prune(ServicesPrune),
     /// Turn every daemon on this host over to main, only where its code changed: build one snapshot, refresh each changed unpinned unit of every registry (bridges last, the global binary last of all), or only report who is behind
     #[command(
-        after_help = "Examples:\n  agentctl services turnover --report\n  agentctl services turnover --from ~/project/agent-utils --dry-run\n  agentctl services turnover --from ~/project/agent-utils --notify 'agentctl send coordinator'\n\nDiscovery is host-wide: every user unit running an agentctl binary, whatever registry it names (chat run, watch-agents, watch, restore, restore-teams, run-headless), plus other agent-utils daemons by binary name (reported; no snapshot carries them). Scope is opt-out: a pin at REGISTRY/turnover.pin or REGISTRY/turnover-pins/<unit>.pin (contents are the reason; an empty pin is refused) skips that registry or unit, and ROOT/global.pin pins the global binary. A service refreshes only when paths affecting it changed between its running commit (its binary's --version) and the candidate (--from at --revision); unchanged services are not restarted. Per registry, restore, watchers and headless wrappers go first and bridges last; the global binary (--global-binary, default ~/.local/bin/agentctl) moves last of all, with a backup under ROOT/global-backups/. --notify COMMAND (or a registry's turnover-notify file, which wins) runs before a registry's first refresh and after each of its units with TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT in its environment; its failure is reported, never fatal.\n\n--report changes nothing: one line per unit (kind, registry, unit, running and candidate commits, changed-path count, decision) plus one tab-gardening row per registry (behind naming agentctl tabs enable when neither the keeper nor the timer is active and no opt-out pin exists, held under a pin, current with a runner active; turnover refreshes a running keeper and never installs one silently), exit 0 all current, 74 some behind (a behind gardening row counts), 75 errors or unknown commits that fail it. An unknown long-running unit systemd calls inactive at discovery (no commit, or a commit the checkout cannot compare) is skipped untouched and named in the notes, with active_state on its JSON row, and changes no exit code in a report, a dry run or an apply run and joins no alert (#3074); an active, reloading, activating, deactivating or failed unknown, a restore oneshot (inactive between boots), an unreadable unit and the global binary still exit 75 and alert. --dry-run prints the ordered plan including pins and notify calls. A watch or watch-agents unit's health window scales from its configured pass budget or interval (plus 90 s) unless --health-timeout-for names it exactly. A turnover run exits 0 when everything current or refreshed is healthy (a needs-daemon-reload, known inactive or inactive unknown skip is named with its reason and does not fail the run), 1 when a refresh or the global binary move failed, 4 when a rollback failed; a completed rollback leaves that unit on its old binary and the run continues with the remaining units, naming the rolled-back ones at the end. For a scheduled (timer) run, exits 0 and 74 are successes and 1, 4 and 75 are failures that alert the coordinator through the notify command, naming each failing unit and why and never a blank unit; notify reasons carry no raw unit values, sh -c script, or systemd-run output (a definition difference names the differing keys only, with full detail in the local report), and the verdict and unit fields are bounded with a truncation marker (use 'agentctl services turnover-notify', which sends under the turnover-timer identity). Like services refresh, turnover never runs a user-manager daemon-reload unless --allow-reload: a unit-file service whose move needs one (its first move to link form, a changed command, or NeedDaemonReload=yes) is skipped unchanged and named in the notes, and the rest move; use --allow-reload only in a window where a reload is safe. --json prints schema agentctl-services-turnover/v1."
+        after_help = "Examples:\n  agentctl services turnover --report\n  agentctl services turnover --from ~/project/agent-utils --dry-run\n  agentctl services turnover --from ~/project/agent-utils --notify 'agentctl send coordinator'\n\nDiscovery is host-wide: every user unit running an agentctl binary, whatever registry it names (chat run, watch-agents, watch, restore, restore-teams, run-headless), plus other agent-utils daemons by binary name (reported; no snapshot carries them). Scope is opt-out: a pin at REGISTRY/turnover.pin or REGISTRY/turnover-pins/<unit>.pin (contents are the reason; an empty pin is refused) skips that registry or unit, and ROOT/global.pin pins the global binary. A service refreshes only when paths affecting it changed between its running commit (its binary's --version) and the candidate (--from at --revision); unchanged services are not restarted. Per registry, restore, watchers and headless wrappers go first and bridges last; the global binary (--global-binary, default ~/.local/bin/agentctl) moves last of all, with a backup under ROOT/global-backups/. --notify COMMAND (or a registry's turnover-notify file, which wins) runs before a registry's first refresh and after each of its units with TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT in its environment; its failure is reported, never fatal.\n\n--report changes nothing: one line per unit (kind, registry, unit, running and candidate commits, changed-path count, decision) plus one tab-gardening row per registry (behind naming agentctl tabs enable when neither the keeper nor the timer is active and no opt-out pin exists, held under a pin, current with a runner active; turnover refreshes a running keeper and never installs one silently), exit 0 all current, 74 some behind (a behind gardening row counts), 75 errors or unknown commits that fail it. An unknown long-running unit systemd calls inactive at discovery (no commit, or a commit the checkout cannot compare) is skipped untouched and named in the notes, with active_state on its JSON row, and changes no exit code in a report, a dry run or an apply run and joins no alert (#3074); an active, reloading, activating, deactivating or failed unknown, a restore oneshot (inactive between boots), an unreadable unit and the global binary still exit 75 and alert. --dry-run prints the ordered plan including pins and notify calls. A watch or watch-agents unit's health window scales from its configured pass budget or interval (plus 90 s) unless --health-timeout-for names it exactly. A turnover run exits 0 when everything current or refreshed is healthy (a needs-daemon-reload, known inactive or inactive unknown skip is named with its reason and does not fail the run), 1 when a refresh or the global binary move failed, 4 when a rollback failed; a completed rollback leaves that unit on its old binary and the run continues with the remaining units, naming the rolled-back ones at the end. For a scheduled (timer) run, exits 0 and 74 are successes and 1, 4 and 75 are failures that alert the coordinator through the notify command, naming each failing unit and why and never a blank unit; notify reasons carry no raw unit values, sh -c script, or systemd-run output (a definition difference names the differing keys only, with full detail in the local report), and the verdict and unit fields are bounded with a truncation marker (use 'agentctl services turnover-notify', which sends under the turnover-timer identity). Like services refresh, turnover never runs a user-manager daemon-reload unless --allow-reload: a unit-file service whose move needs one (its first move to link form, a changed command, or NeedDaemonReload=yes) is skipped unchanged and named in the notes, and the rest move; use --allow-reload only in a window where a reload is safe. --exclude-window 'HH:MM-HH:MM TIMEZONE' (#3075, default none) defers a run that starts inside that IANA wall-clock window, a Persistent timer's boot catch-up included, before any discovery in every mode, and judges an applying run again before its build, after it, before each registry and group, per service, and before the global move: a build or service in hand finishes, nothing new starts inside, exclusion_window names the reading, and the exit is 74 unless a harder failure decided it. --json prints schema agentctl-services-turnover/v1."
     )]
     Turnover(ServicesTurnover),
     /// Notify wrapper for a timer-driven turnover: read TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT, format them into a file, and send it to the coordinator under the timer identity (default: turnover-timer). Used as turnover's --notify command
@@ -1247,6 +1254,9 @@ struct ServicesTurnover {
     /// Explicit consent to adopt a global binary whose --version names agentctl but no commit; only with --global-only. Its previous target or file backup and SHA-256 are recorded under ROOT/global-backups
     #[arg(long, requires = "global_only")]
     adopt_unknown_global: bool,
+    /// Defer inside a local wall-clock window, 'HH:MM-HH:MM TIMEZONE' with an IANA timezone (#3075; default: none, so a run without it is unchanged). The start minute is inside, the end minute outside, and an end not after the start runs through midnight. A run that starts inside, a Persistent timer's boot catch-up included, discovers, builds, notifies and moves nothing in every mode and exits 74 with exclusion_window naming the reading; an applying run is judged again before its build, after it, before each registry and group, per service, and before the global move, so a build or service in hand finishes and nothing new starts inside, exit 74 unless a harder failure decided the code. Example: --exclude-window '07:00-09:00 America/New_York'
+    #[arg(long, value_name = "WINDOW", value_parser = parse_exclusion_window)]
+    exclude_window: Option<crate::services::turnover::ExclusionWindow>,
     /// Print the report as JSON (schema agentctl-services-turnover/v1) instead of text
     #[arg(long)]
     json: bool,
@@ -1317,6 +1327,9 @@ struct InstallUnits {
     /// With --daily-turnover: a user unit the turnover service is ordered after, such as the mirror feed that keeps --from current; repeat for several (default: none; ordering only, so the feed must be started by its own timer)
     #[arg(long, value_name = "UNIT", requires = "daily_turnover")]
     after: Vec<String>,
+    /// With --daily-turnover: write this exclusion window, 'HH:MM-HH:MM TIMEZONE' with an IANA timezone, into the installed turnover command (#3075; default: none, so the entry is the one every earlier install wrote). The timer stays Persistent=true; a missed run caught up at boot inside the window defers with a named report at exit 74, a success the entry already names, and the next scheduled run retries. Example: --exclude-window '07:00-09:00 America/New_York'
+    #[arg(long, value_name = "WINDOW", requires = "daily_turnover", value_parser = parse_exclusion_window)]
+    exclude_window: Option<crate::services::turnover::ExclusionWindow>,
 }
 
 #[derive(Args)]
@@ -5208,6 +5221,7 @@ fn run_services(registry: &Path, value: Services) -> Result<i32, Failure> {
                 drop_in_dir,
                 interrupted: None,
                 pin_check: None,
+                defer_check: None,
                 allow_reload: refresh.allow_reload,
             };
             // From here an interrupt, a hangup or a termination request no longer kills the
@@ -5347,6 +5361,7 @@ fn run_services(registry: &Path, value: Services) -> Result<i32, Failure> {
                 allow_reload: turnover.allow_reload,
                 global_only: turnover.global_only,
                 adopt_unknown_global: turnover.adopt_unknown_global,
+                exclude_window: turnover.exclude_window,
             };
             if !options.report_only && !options.dry_run {
                 let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -7154,6 +7169,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             .on_calendar
                             .unwrap_or_else(|| crate::units::DAILY_TURNOVER_SCHEDULE.to_owned()),
                         after: value.after,
+                        exclude_window: value.exclude_window,
                         home,
                         environment,
                     },
@@ -10755,6 +10771,107 @@ mod tests {
             "global binary turnover moves",
             "keeping that",
         ] {
+            assert!(help.contains(needle), "{needle}: {help}");
+        }
+    }
+
+    #[test]
+    fn exclusion_window_is_opt_in_on_turnover_and_its_daily_install() {
+        // #3075: no flag is the run and the entry before it; a named
+        // window is validated at parse time, and the install spelling
+        // belongs to --daily-turnover alone.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "services",
+            "turnover",
+            "--exclude-window",
+            "07:00-09:00 America/New_York",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::Services(services)) => match services.command {
+                ServicesCommand::Turnover(turnover) => assert_eq!(
+                    turnover.exclude_window.unwrap().canonical(),
+                    "07:00-09:00 America/New_York"
+                ),
+                _ => panic!("expected services turnover"),
+            },
+            _ => panic!("expected services"),
+        }
+        let parsed = Cli::try_parse_from(["agentctl", "services", "turnover"]).unwrap();
+        match parsed.command {
+            Some(Commands::Services(services)) => match services.command {
+                ServicesCommand::Turnover(turnover) => {
+                    assert!(turnover.exclude_window.is_none())
+                }
+                _ => panic!("expected services turnover"),
+            },
+            _ => panic!("expected services"),
+        }
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "install-units",
+            "--dest",
+            "/units",
+            "--daily-turnover",
+            "--from",
+            "/mirror.git",
+            "--exclude-window",
+            "07:00-09:00 America/New_York",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::InstallUnits(units)) => assert_eq!(
+                units.exclude_window.unwrap().canonical(),
+                "07:00-09:00 America/New_York"
+            ),
+            _ => panic!("expected install-units"),
+        }
+        for refused in [
+            vec![
+                "agentctl",
+                "install-units",
+                "--dest",
+                "/units",
+                "--exclude-window",
+                "07:00-09:00 America/New_York",
+            ],
+            vec![
+                "agentctl",
+                "services",
+                "turnover",
+                "--exclude-window",
+                "07:00-07:00 America/New_York",
+            ],
+            vec![
+                "agentctl",
+                "services",
+                "turnover",
+                "--exclude-window",
+                "07:00-09:00 New_York",
+            ],
+            vec![
+                "agentctl",
+                "install-units",
+                "--dest",
+                "/units",
+                "--daily-turnover",
+                "--from",
+                "/m.git",
+                "--exclude-window",
+                "mornings",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(refused.clone()).is_err(), "{refused:?}");
+        }
+        let mut command = Cli::command();
+        let services = command.find_subcommand_mut("services").unwrap();
+        let help = services
+            .find_subcommand_mut("turnover")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for needle in ["--exclude-window", "America/New_York", "exclusion_window"] {
             assert!(help.contains(needle), "{needle}: {help}");
         }
     }

@@ -469,6 +469,36 @@ timer: with no affecting change it restarts nothing, which is what
 makes a separate global-binary timer redundant on any host running
 turnover on a timer.
 
+A configured exclusion window (#3075 turnover-exclusion-window),
+`--exclude-window '07:00-09:00 America/New_York'`, is strict about
+what may start and opt-in: no flag is the run above, report included.
+The value is `HH:MM-HH:MM TIMEZONE` with an IANA timezone, judged in
+that zone's wall time year-round; the start minute is inside, the end
+minute outside, an end not after the start runs through midnight, and
+an empty window or an unknown zone is a usage error. The candidate is
+resolved first, so a source naming no commit still fails by name, and
+a run that then starts inside the window discovers, builds, notifies
+and moves nothing in every mode, `--report`, `--dry-run` and
+`--global-only` included. That is the boot case: a `Persistent=true`
+timer catching a missed 05:30 run up at 08:00 gets the same named
+deferral as a run fired on time. Its text and JSON name
+`exclusion_window` (the window, the reading in its zone, `deferred`,
+and the detail) and it exits 74, which a scheduled service already
+counts success, so the watch does not alert hourly on a run that did
+what it was configured to do; systemd counts the period run, and the
+next scheduled run, or a run after the window, retries. An applying
+run is judged again before its snapshot build, after it, before each
+registry and group, per service before planning and again before the
+apply, and before the global move. A build or a service already in
+hand finishes or rolls back, as for an interrupt, and nothing new
+starts inside; rows already decided and units already refreshed stay
+in the report, a started registry's deferred `unit-done` verdicts
+name the window, and the exit is 74 unless a failure that already happened
+decided it, since 1, 4 and 75 all keep their code and alert. There is
+no lead time and no waiting out the window: a run starting a minute
+before it can finish the service in hand inside it, and a manual
+read-only run that wants the units during it omits the flag.
+
 The daily timer has a supported install (#3072
 daily-turnover-enablement), because the entry it needs was otherwise a
 hand edit and a successor host that inherited the old host's units got
@@ -513,7 +543,17 @@ turnover itself is host-wide. `install-units --scheduled` still renders
 every `scheduled` entry a registry names, this one included, and a
 command argument holding plain spaces is double-quoted there, so the
 notify value below renders as written where a host script was once the
-only way to name it.
+only way to name it. `--exclude-window '07:00-09:00 America/New_York'`
+here (#3075) writes that window into the installed command itself,
+double-quoted the same way, so the watch's exact drift check guards it
+with the rest of the pair; without it the entry is the one every
+earlier install wrote, and adding or dropping it is a differing entry
+that refuses unless `--force`. The timer stays `Persistent=true` on
+purpose: a period missed while the host was off is caught up at boot
+and then deferred by name inside the window, rather than refreshes
+being skipped alike inside and outside it. Move the global binary to a
+build that knows the flag before enabling an entry that names it, as
+with any new argument an inactive oneshot runs.
 
 For turnover, exits 0 and 74 are scheduled successes; 1 (rolled back),
 4 (rollback failed) and 75 (nothing could move, or errors or unknowns
