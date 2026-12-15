@@ -507,19 +507,38 @@ fn claude_config_roots() -> Vec<PathBuf> {
     crate::harness::claude::config_roots()
 }
 
-
 /// Whether Claude already trusts `cwd`, from its own config. Exact
 /// cwd or its git root; doubt is untrusted, because the dialog would
 /// strand a switched pane with nobody to answer it.
 fn claude_workspace_trusted(cwd: &str) -> bool {
     let mut candidates = vec![cwd.to_owned()];
-    if let Ok(out) = std::process::Command::new("git").args(["-C", cwd, "rev-parse", "--show-toplevel"]).output() {
-        if out.status.success() { candidates.push(String::from_utf8_lossy(&out.stdout).trim().to_owned()); }
+    if let Ok(out) = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--show-toplevel"])
+        .output()
+    {
+        if out.status.success() {
+            candidates.push(String::from_utf8_lossy(&out.stdout).trim().to_owned());
+        }
     }
     for root in claude_config_roots() {
-        for file in [root.join(".claude.json"), root.parent().map(|p| p.join(".claude.json")).unwrap_or_default()] {
-            let Some(doc) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-            if candidates.iter().any(|c| doc["projects"][c]["hasTrustDialogAccepted"] == true) { return true; }
+        for file in [
+            root.join(".claude.json"),
+            root.parent()
+                .map(|p| p.join(".claude.json"))
+                .unwrap_or_default(),
+        ] {
+            let Some(doc) = fs::read(&file)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            else {
+                continue;
+            };
+            if candidates
+                .iter()
+                .any(|c| doc["projects"][c]["hasTrustDialogAccepted"] == true)
+            {
+                return true;
+            }
         }
     }
     false
@@ -5294,7 +5313,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }))
     }
 
-    /// Apply a planned cross-harness switch (#3090). The journal is
+    /// Apply a cross-harness switch (#3090). The journal is
     /// written before exit; bare revive and restart refuse it while the
     /// record still names the old harness.
     pub fn harness_switch(

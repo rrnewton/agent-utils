@@ -257,3 +257,14 @@ def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
         terminalreporter.write_line(
             "  run them with AGENTCTL_INCLUDE_QUARANTINED=1 or -m load_quarantine"
         )
+
+
+@pytest.fixture(autouse=True)
+def _fake_muse_catalogue(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    if "AGENTCTL_MUSE_BIN" in os.environ:
+        return
+    root = tmp_path_factory.mktemp("muse-catalogue")
+    fake = root / "muse"
+    fake.write_text("#!/bin/sh\necho chosen-model\necho live-model\n")
+    fake.chmod(0o700)
+    monkeypatch.setenv("AGENTCTL_MUSE_BIN", str(fake))

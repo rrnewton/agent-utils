@@ -95,7 +95,7 @@ pub type Result<T> = std::result::Result<T, AdapterError>;
 /// omission used to take the reason with it, so a later reader saw
 /// only `launch_failed` (#3087 muse-identity-launch-failed). This
 /// returns one of the fixed labels below, chosen by agentctl's own
-/// phrases, and never any part of `message`. The Python edition's
+/// phrases, and never any part of `message`. The other edition's
 /// `launch_failure_class` is the same table.
 pub fn launch_failure_class(message: &str) -> &'static str {
     const CLASSES: &[(&str, &[&str])] = &[

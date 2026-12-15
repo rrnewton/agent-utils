@@ -1548,7 +1548,7 @@ pub(crate) fn probe_muse_model(model: Option<&str>) -> Result<(), AgentError> {
 }
 
 fn probe_muse_model_with(binary: &Path, model: &str) -> Result<(), AgentError> {
-    let mut child = Command::new(&binary)
+    let mut child = Command::new(binary)
         .args(["exec", "--list-models"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

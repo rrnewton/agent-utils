@@ -1111,8 +1111,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = (sessions.alias_list() if args.alias_command == "list"
                       else sessions.alias_remove(args.name))
         elif args.command == "revive":
-            if args.switch_profile or args.dry_run or args.expected_token:
-                raise ValueError("harness switch is implemented only by the Rust edition; this edition has no same-pane reuse")
             if args.refresh_profile:
                 raise ValueError("--refresh-profile is implemented only by the Rust edition")
             if args.startup_timeout > 300:
@@ -1128,6 +1126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = sessions.revive(name, dry_run=args.dry_run, expected_token=args.expected_token,
                                      startup_timeout=args.startup_timeout)
         elif args.command == "restart":
+            if args.switch_profile or args.dry_run or args.expected_token:
+                raise ValueError("harness switch is implemented only by the Rust edition; this edition has no same-pane reuse")
             if args.refresh_profile:
                 raise ValueError("--refresh-profile is implemented only by the Rust edition")
             if args.team:

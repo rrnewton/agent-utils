@@ -914,6 +914,9 @@ save()
 
 _FAKE_MUSE_SKILLS = r'''import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
+if args == ["exec", "--list-models"]:
+    print("chosen-model\nlive-model\nkiki_gb300_mxfp8_6p2_840_nwr")
+    raise SystemExit(0)
 if args[:2] != ["skills", "install"] or len(args) < 8:
     print("unsupported fake Muse call", file=sys.stderr)
     raise SystemExit(2)
@@ -1614,7 +1617,7 @@ class Harness:
             str(root / "missing-muse")
             if fixture_state.get("missing_custom_executable")
             else str(root / "fake-muse-skills")
-            if tuple(arguments[:2]) == ("skill", "install")
+            if tuple(arguments[:2]) == ("skill", "install") or arguments[:1] == ("start",)
             else str(root / "fake-muse-runtime")
         )
         environment["XDG_CONFIG_HOME"] = str(root / "xdg-config")

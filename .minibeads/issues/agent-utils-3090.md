@@ -23,7 +23,9 @@ Design: `ai_docs/plans/2026-12-15-agentctl-harness-switch-in-place.md`.
 - Codex refuses by name until observed fresh-session capture exists; headless and cloud refuse.
 - Python and Rust agree, harness matrix and guides update, disposable real smoke both directions.
 
-# Slice 2026-12-15
+# Notes
+
+## Slice 2026-12-15
 
 Rust plan only: `restart NAME --switch-profile PROFILE --dry-run --expected-token TOKEN`. No exit or write. Apply, Python, and smoke remain.
 

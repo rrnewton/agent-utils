@@ -159,7 +159,7 @@ fn folder_trust(rows: &[&str]) -> Option<Question> {
             Some((option, is_selected)) => {
                 if first_option.is_none() {
                     first_option = Some(index);
-                } else if index != first_option.expect("checked") + options.len() {
+                } else if index != first_option.unwrap_or(index) + options.len() {
                     return None;
                 }
                 if is_selected {

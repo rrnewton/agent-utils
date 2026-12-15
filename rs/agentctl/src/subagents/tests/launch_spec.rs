@@ -1747,12 +1747,29 @@ fn harness_switch_applies_in_the_same_pane() {
         .exit_to_shell
         .store(true, std::sync::atomic::Ordering::Relaxed);
     let before = fixture.manager().load("worker").unwrap();
-    let error = fixture.manager().harness_switch("worker", "claude-fast", &before.token, Duration::from_secs(30), Duration::from_secs(30), true).unwrap_err();
-    assert!(error.to_string().contains("does not already trust"), "{error}");
+    let error = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "claude-fast",
+            &before.token,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("does not already trust"),
+        "{error}"
+    );
     assert_eq!(fixture.manager().load("worker").unwrap(), before);
     let config = fixture.root.join("claude-config");
     fs::create_dir_all(&config).unwrap();
-    fs::write(config.join(".claude.json"), json!({"projects": {before.cwd.clone(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
+    fs::write(
+        config.join(".claude.json"),
+        json!({"projects": {before.cwd.clone(): {"hasTrustDialogAccepted": true}}}).to_string(),
+    )
+    .unwrap();
     crate::subagents::revive::CLAUDE_CONFIG_ROOTS.with(|c| *c.borrow_mut() = Some(vec![config]));
     let result = fixture
         .manager()
