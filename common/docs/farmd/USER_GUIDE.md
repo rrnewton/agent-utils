@@ -106,8 +106,10 @@ Run `farmd help <command>` for each command's exact options.
   refusal is one synchronous refusal report (no attempt consumed) with no lease, log,
   directory, or spawn, and the poll then sleeps, so a buggy or relayed
   endpoint can neither erase live accounting nor spin refusals.
-- `doctor [--config FILE]` is discovery only — no job, pull, or container:
-  per profile executor (or host plus Podman/Docker on `PATH`) it prints
+- `doctor [--config FILE]` runs no job, pull, or container — a governed
+  config's ext4-image quota is proved by mounting one minimum-size image
+  under `state_dir`, `O_TRUNC` probe included, then removing it: per
+  profile executor (or host plus Podman/Docker on `PATH`) it prints
   version, rootless, storage root and driver, architecture, cgroup,
   pinned-image presence, and missing capabilities by name; it exits
   nonzero when any report cannot run jobs.
@@ -622,8 +624,20 @@ FUSE, so writes meet ENOSPC — hard, not polling, and not tmpfs spending
 memory. The daemon serving job I/O lives in the job's own cgroup, inside
 its caps and never frozen; mkfs, mount, and unmount are all timed.
 Costs: FUSE speed and POSIX quirks, ext4 overhead inside the declared
-bytes, checkout and log outside. Btrfs qgroups and XFS project quotas
-need an administrator to enable and are not claimed. Ungoverned
+bytes, checkout and log outside. One measured stack (fuse2fs 1.47.1,
+libfuse 3.10.2) silently ignored `O_TRUNC` and kept stale tails in
+rewritten files, so every mount proves truncation under a time bound
+before a job writes — a stack that lies refuses
+`disk-quota-unenforceable` with the measured sizes and the attempt is
+`could_not_run`, and `doctor` mounts a minimum image to say so up
+front. The mount's identity is proved first — that stack exits 0 on
+an unknown option having mounted nothing, so the mountpoint's device
+must change and `statfs` must say FUSE, or it refuses `not a fuse
+mount` rather than running unquota'd on the plain directory. Only `O_TRUNC` is proved, not POSIX in general, and governed
+builds made on an affected stack before the probe are suspect however
+green (#3077 farmd-fuse-trunc-probe). Btrfs qgroups and XFS project
+quotas need an administrator to enable and to set limits, answer
+`EDQUOT` rather than ENOSPC, and are not claimed. Ungoverned
 container disk remains admission accounting only (governed `/work`
 is the image above, checkout/log/store still outside) (confirmed live: see
 the reproducible-build measurement linked from OSS_HANDOFF.md).

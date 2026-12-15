@@ -282,7 +282,15 @@ job cgroup, payload memory the declaration minus 128 MiB); Docker,
 must be unset, and `doctor` names split support and the reserve before
 a box is trusted with it. Split on other Podman/crun versions, a cold
 store's runtime peak, and fuse2fs build performance are per-box trials,
-not claims.
+not claims. One measured fuse2fs stack ignored `O_TRUNC` outright, so
+`doctor` now mounts a minimum image under `state_dir` and probes
+truncation, and every attempt mount re-probes it: a box doctor refuses
+for `disk-quota-unenforceable` runs no governed jobs until its stack is
+fixed — ungoverned is the interim workaround, and no mount option
+rescues that stack (`direct_io` is a libfuse 2 option it lacks, and
+exits 0 mounting nothing; the mount identity proof refuses that) —
+and its earlier governed builds are suspect (#3077
+farmd-fuse-trunc-probe).
 
 ## Upgrade and rollback
 

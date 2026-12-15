@@ -14,6 +14,7 @@ use crate::*;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -1792,6 +1793,20 @@ fn lazy_detach(fusermount: &str, work: &Path) -> bool {
     )
     .is_ok()
 }
+/// Mountpoints visible to this process, mountinfo escapes undone.
+fn mounted_paths() -> Vec<String> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(4))
+        .map(|m| {
+            m.replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+        })
+        .collect()
+}
 /// The predecessor is proven not running, so any attempt mount is a
 /// dead daemon's stale FUSE entry: lazy-detach it (bounded), or
 /// retention can never remove that attempt.
@@ -1804,17 +1819,7 @@ fn detach_stale_mounts(state_dir: &Path) {
     {
         // Only real mountpoints: a retained plain work directory is
         // not a stale mount and must not read as one.
-        let mounted: Vec<String> = std::fs::read_to_string("/proc/self/mountinfo")
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| l.split_whitespace().nth(4))
-            .map(|m| {
-                m.replace("\\040", " ")
-                    .replace("\\011", "\t")
-                    .replace("\\012", "\n")
-                    .replace("\\134", "\\")
-            })
-            .collect();
+        let mounted = mounted_paths();
         for e in entries.flatten().take(256) {
             let work = e.path().join("work");
             if mounted.iter().any(|m| Path::new(m) == work) && !lazy_detach(&fusermount, &work) {
@@ -1941,12 +1946,17 @@ pub fn ensure_scope(state_dir: &Path, args: &[String]) -> Result<(), String> {
     Err(format!("governor-scope-unavailable: exec systemd-run: {e}"))
 }
 
-/// Doctor lines without creating a scope.
+/// Doctor lines without creating a scope. A configured ext4 image
+/// is really mounted once, at the minimum size under `state_dir`
+/// (where attempts live) and removed again: binaries resolving
+/// once read as healthy on a stack that ignored `O_TRUNC`, so
+/// doctor now claims only what the mount-time probe proved.
 pub fn doctor_lines(
     r: &Resolved,
     cfg_milli: u64,
     cfg_memory: u64,
     cpuset: bool,
+    state_dir: &Path,
 ) -> (Vec<String>, bool) {
     let own = own_cgroup().unwrap_or_else(|_| PathBuf::from("/sys/fs/cgroup"));
     let (milli, memory, notes) = base(cfg_milli, cfg_memory, &own);
@@ -1957,7 +1967,14 @@ pub fn doctor_lines(
     .unwrap_or_default();
     let scope_ok = help.contains("--slice-inherit");
     let carried = cg_read(&own.join("cgroup.controllers"));
-    let quota_ok = r.disk_quota == "none" || disk_tools().is_ok();
+    let quota = if r.disk_quota == "none" {
+        Ok("no hard disk quota".to_string())
+    } else {
+        probe_ext4_image(state_dir)
+            .map(|()| "minimum image mounted, O_TRUNC probe passed".to_string())
+    };
+    let quota_ok = quota.is_ok();
+    let quota = quota.unwrap_or_else(|e| e);
     let o = probe(r);
     (vec![
         format!("governor {}: cpu {}..{}% memory {}..{}% idle_after {}s step {} every {}s poll {}ms external_block {}% reserve {}%",
@@ -1966,7 +1983,7 @@ pub fn doctor_lines(
         format!("  base {milli} millicores {memory} bytes (configured {cfg_milli}/{cfg_memory}); {}", notes.join("; ")),
         format!("  scope: systemd-run slice-inherit={scope_ok} controllers={carried:?} cpuset={}", if cpuset { "opted in" } else { "off (quota+thread-cap env; nproc may report the host)" }),
         format!("  probe {}: {} idle_secs={:?} {}", r.probe.kind, o.state, o.idle_secs, o.reason),
-        format!("  disk_quota {} (tools ok={quota_ok}); host profiles, or podman --cgroups=split network none (docker/oci-runner and egress/host containers refuse), setup/checkout outside caps", r.disk_quota),
+        format!("  disk_quota {} ({quota}); host profiles, or podman --cgroups=split network none (docker/oci-runner and egress/host containers refuse), setup/checkout outside caps", r.disk_quota),
     ], scope_ok && quota_ok
         && controllers(cpuset).iter().all(|c| carried.split_whitespace().any(|x| x == *c)))
 }
@@ -1990,13 +2007,171 @@ fn disk_tools() -> Result<(String, String, String), String> {
     ))
 }
 
+/// Sizes the truncation probe writes: large enough that a stale
+/// tail is unmistakable, small inside the minimum image.
+const TRUNC_PROBE_LARGE: usize = 100_000;
+const TRUNC_PROBE_SMALL: usize = 1_000;
+
+fn unique_suffix() -> String {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    )
+}
+
+/// `statfs` `f_type` for a FUSE mount (`FUSE_SUPER_MAGIC`).
+const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+
+/// The verdict half of the mount-identity proof, split out so it
+/// can be tested without a mount tool that lies. A zero exit is
+/// not a mount: measured, this FUSE stack answered an unknown
+/// option with `fuse: unknown option(s)`, exit 0, and nothing
+/// mounted, so a probe then passed on the plain directory under
+/// the mountpoint. The sized check caught that only because the
+/// state filesystem was far larger than the image — it is an
+/// upper bound, so the same failure on a small state filesystem
+/// would pass size and truncation unquota'd. Identity is proved
+/// two ways, because either alone can be satisfied by the wrong
+/// filesystem (a different device that is not FUSE, or a state
+/// directory that already lived on some FUSE mount): the
+/// mountpoint's device changed across the mount, and what is
+/// there now is FUSE.
+fn verify_mount_identity(before: u64, after: u64, f_type: u64) -> Result<(), String> {
+    if after == before {
+        return Err(format!(
+            "disk-quota-unenforceable: not a fuse mount, device unchanged (st_dev {before} before and after the mount); the mount tool may have exited 0 without mounting, and the plain directory under the mountpoint carries no quota"
+        ));
+    }
+    if f_type != FUSE_SUPER_MAGIC {
+        return Err(format!(
+            "disk-quota-unenforceable: not a fuse mount (statfs f_type 0x{f_type:x}, want FUSE 0x{FUSE_SUPER_MAGIC:x}); what changed the mountpoint's device is not the image daemon, so its quota and truncation are not this mount's to claim"
+        ));
+    }
+    Ok(())
+}
+
+/// The verdict half of the truncation probe, split out so a
+/// stale-tail readback can be tested without a filesystem that
+/// lies: size and content must be exactly the smaller write.
+fn verify_truncated(got: &[u8], want: &[u8]) -> Result<(), String> {
+    if got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "disk-quota-unenforceable: fuse filesystem ignores O_TRUNC \
+         (wrote {TRUNC_PROBE_LARGE} bytes, reopened O_TRUNC and wrote {} \
+         bytes, read back {} bytes{}); a work directory on it would keep \
+         stale tails, so no governed job runs there",
+        want.len(),
+        got.len(),
+        if got.len() == want.len() {
+            " with different content"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Prove `dir` honours `O_TRUNC`: a large pattern, then a smaller
+/// different one through `O_TRUNC`, each fsynced, read back exact.
+/// Measured on one host (fuse2fs 1.47.1, libfuse 3.10.2) the stack
+/// silently kept the tail — 100000 bytes stayed 100000 after an
+/// `O_TRUNC` write of 1000, while `ftruncate` and rename behaved —
+/// so builds that rewrite a file in place shipped stale bytes.
+/// The probe name is a unique dotfile created `O_EXCL`: the image
+/// is fresh and no job has run, but a fixed name would still be a
+/// job-visible file to collide with if removal ever failed. The
+/// file is removed on every path that returns; a pass whose
+/// removal fails refuses, a failure removes best-effort.
+fn probe_truncate(dir: &Path) -> Result<(), String> {
+    let path = dir.join(format!(".farmd-trunc-probe-{}", unique_suffix()));
+    let run = || -> Result<(), String> {
+        let err = |what: &str, e: std::io::Error| {
+            format!("disk-quota-unenforceable: O_TRUNC probe {what}: {e}")
+        };
+        let large: Vec<u8> = (0..TRUNC_PROBE_LARGE).map(|i| (i % 251) as u8).collect();
+        let small: Vec<u8> = (0..TRUNC_PROBE_SMALL)
+            .map(|i| 255 - (i % 251) as u8)
+            .collect();
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| err("create", e))?;
+        f.write_all(&large).map_err(|e| err("large write", e))?;
+        f.sync_all().map_err(|e| err("large fsync", e))?;
+        drop(f);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|e| err("O_TRUNC reopen", e))?;
+        f.write_all(&small).map_err(|e| err("small write", e))?;
+        f.sync_all().map_err(|e| err("small fsync", e))?;
+        drop(f);
+        let got = std::fs::read(&path).map_err(|e| err("readback", e))?;
+        verify_truncated(&got, &small)
+    };
+    let verdict = run();
+    match (verdict, std::fs::remove_file(&path)) {
+        (Ok(()), Err(e)) => Err(format!(
+            "disk-quota-unenforceable: O_TRUNC probe passed but its file would not remove: {e}"
+        )),
+        (verdict, _) => verdict,
+    }
+}
+
+/// Mount one minimum-size ext4 image under `scratch`, truncation
+/// probe included, unmount it, and remove the scratch directory —
+/// what `doctor` claims and what test capability gates ask, so a
+/// host whose FUSE stack lies is named before a job meets it. No
+/// job cgroup: this is supervisor work, bounded by the same tool
+/// and probe timeouts as an attempt mount. A mount that would not
+/// detach is left in place and named, never walked.
+pub fn probe_ext4_image(scratch: &Path) -> Result<(), String> {
+    let dir = scratch.join(format!(".farmd-disk-probe-{}", unique_suffix()));
+    let work = dir.join("work");
+    std::fs::create_dir_all(&work).map_err(|e| {
+        format!(
+            "disk-quota-unenforceable: probe directory {}: {e}",
+            dir.display()
+        )
+    })?;
+    // Canonical before the mount: mountinfo names that path, and
+    // asking a hung FUSE mount to canonicalize itself could block.
+    let canon = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
+    let verdict = match DiskImage::mount_in(&dir, &work, DISK_QUOTA_MIN_BYTES, None, false) {
+        Ok(image) => {
+            drop(image);
+            Ok(())
+        }
+        Err(e) => Err(e),
+    };
+    if mounted_paths().iter().any(|m| Path::new(m) == canon) {
+        return Err(format!(
+            "disk-quota-unenforceable: probe mount {} would not detach; left for the operator",
+            work.display()
+        ));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    verdict
+}
+
 /// A hard size for the attempt work directory: a real ext4 image of the
 /// declared bytes, mounted unprivileged over FUSE, so the kernel
 /// filesystem returns ENOSPC. Not polling, not tmpfs (which would spend
-/// memory). Costs, named: FUSE speed and POSIX quirks, ext4 overhead
+/// memory). Costs, named: FUSE speed and POSIX quirks (one measured
+/// stack ignored `O_TRUNC`, so every mount proves truncation before
+/// a job sees it and refuses by name where it cannot), ext4 overhead
 /// inside the declared bytes, checkout/log outside, and a same-UID
 /// cooperative boundary. Btrfs qgroups and XFS project quotas need an
-/// administrator to enable and are not claimed here.
+/// administrator to enable and to set limits, and are not claimed here.
 pub struct DiskImage {
     mount: PathBuf,
     fusermount: String,
@@ -2010,6 +2185,17 @@ impl DiskImage {
         work: &Path,
         bytes: u64,
         storage: &Path,
+        container: bool,
+    ) -> Result<DiskImage, String> {
+        Self::mount_in(attempt, work, bytes, Some(storage), container)
+    }
+    /// The mount itself; `storage` is absent only for the doctor and
+    /// capability probe, which serves no job I/O.
+    fn mount_in(
+        attempt: &Path,
+        work: &Path,
+        bytes: u64,
+        storage: Option<&Path>,
         container: bool,
     ) -> Result<DiskImage, String> {
         if bytes < DISK_QUOTA_MIN_BYTES {
@@ -2043,6 +2229,16 @@ impl DiskImage {
             120,
             None,
         )?;
+        // The mountpoint's device before anything is mounted over
+        // it, for the identity proof below; a mountpoint that
+        // cannot even be stat'ed refuses rather than mounting
+        // unprovably.
+        let device_before = std::fs::metadata(work).map(|m| m.dev()).map_err(|e| {
+            format!(
+                "disk-quota-unenforceable: mountpoint {}: {e}",
+                work.display()
+            )
+        })?;
         if let Err(e) = run(
             vec![
                 fuse2fs,
@@ -2066,33 +2262,72 @@ impl DiskImage {
                 work.display().to_string(),
             ],
             30,
-            Some(storage),
+            storage,
         ) {
             // A timed-out or failed mount may still have left a daemon
             // and a mount behind, and no guard exists yet to drop.
             lazy_detach(&fusermount, work);
             return Err(e);
         }
-        // Prove the mount is the sized filesystem, not the directory,
-        // under a bound: a hung FUSE daemon must not hold the attempt
-        // thread in statvfs forever (the probe thread is left to the
-        // lazy detach).
+        // Prove the mount is the image daemon's FUSE filesystem at
+        // the sized capacity, not the directory under it, under one
+        // bound: a hung FUSE daemon must not hold the attempt thread
+        // in stat, statfs, or statvfs forever (the probe thread is
+        // left to the lazy detach). Identity first: an exit-0 mount
+        // that mounted nothing is named as that, not as a size
+        // mismatch it might not even have.
         let (tx, rx) = std::sync::mpsc::channel();
         let probe = work.to_path_buf();
         std::thread::spawn(move || {
-            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
             let c = std::ffi::CString::new(probe.display().to_string()).unwrap();
+            let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+            let identity = (unsafe { libc::statfs(c.as_ptr(), &mut fs) } == 0)
+                .then(|| {
+                    std::fs::metadata(&probe)
+                        .ok()
+                        .map(|m| (m.dev(), fs.f_type as u64))
+                })
+                .flatten();
+            let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
             let sized = (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0)
                 .then_some(st.f_blocks * st.f_frsize);
-            let _ = tx.send(sized);
+            let _ = tx.send(identity.map(|(dev, f_type)| (dev, f_type, sized)));
         });
-        if !matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Some(n)) if n <= bytes + 1024 * 1024)
-        {
+        let identity = rx.recv_timeout(Duration::from_secs(5)).ok().flatten();
+        let Some((device_after, f_type, sized)) = identity else {
             lazy_detach(&fusermount, work);
             return Err(
-                "disk-quota-unenforceable: mounted size does not match the image (or statvfs timed out)"
+                "disk-quota-unenforceable: mount identity probe failed or timed out".into(),
+            );
+        };
+        if let Err(e) = verify_mount_identity(device_before, device_after, f_type) {
+            lazy_detach(&fusermount, work);
+            return Err(e);
+        }
+        if !matches!(sized, Some(n) if n <= bytes + 1024 * 1024) {
+            lazy_detach(&fusermount, work);
+            return Err(
+                "disk-quota-unenforceable: mounted size does not match the image (or statvfs failed)"
                     .into(),
             );
+        }
+        // Sized is not correct: a measured fuse2fs stack ignored
+        // O_TRUNC and kept stale tails, so truncation is proved on
+        // this mount, before any job writes, under the same kind of
+        // bound as statvfs (the probe thread is left to the lazy
+        // detach). The caller reports a mount error could_not_run,
+        // never a job failure.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = work.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe_truncate(&probe));
+        });
+        if let Err(e) = rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| Err("disk-quota-unenforceable: O_TRUNC probe timed out".into()))
+        {
+            lazy_detach(&fusermount, work);
+            return Err(e);
         }
         Ok(DiskImage {
             mount: work.to_path_buf(),
@@ -2429,5 +2664,76 @@ mod tests {
             "{out}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trunc_probe_passes_a_correct_directory_and_refuses_a_stale_tail() {
+        let dir = std::env::temp_dir().join(format!("farmd-trunc-{}", unique_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("kept"), b"job output").unwrap();
+        probe_truncate(&dir).unwrap();
+        // Cleaned up after itself, and nothing else touched.
+        let names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["kept"]);
+        // A directory that is not there refuses by name, not a pass.
+        let e = probe_truncate(&dir.join("absent")).unwrap_err();
+        assert!(
+            e.starts_with("disk-quota-unenforceable: O_TRUNC probe"),
+            "{e}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // The measured lie, as a readback: the smaller write in front
+        // of the large pattern's tail. No fake FUSE needed — the
+        // verdict is the code under test.
+        let small: Vec<u8> = (0..TRUNC_PROBE_SMALL)
+            .map(|i| 255 - (i % 251) as u8)
+            .collect();
+        let mut stale = small.clone();
+        stale.extend((TRUNC_PROBE_SMALL..TRUNC_PROBE_LARGE).map(|i| (i % 251) as u8));
+        let e = verify_truncated(&stale, &small).unwrap_err();
+        assert!(
+            e.contains("ignores O_TRUNC")
+                && e.contains("wrote 100000 bytes")
+                && e.contains("wrote 1000 bytes")
+                && e.contains("read back 100000 bytes"),
+            "{e}"
+        );
+        // Right size, wrong bytes, and a short readback refuse too;
+        // only the exact smaller write passes.
+        assert!(verify_truncated(&vec![0u8; TRUNC_PROBE_SMALL], &small)
+            .unwrap_err()
+            .contains("different content"));
+        assert!(verify_truncated(&small[..999], &small).is_err());
+        assert!(verify_truncated(&small, &small).is_ok());
+    }
+
+    #[test]
+    fn mount_identity_refuses_an_exit_zero_non_mount() {
+        // The measured false positive: unknown option, exit 0,
+        // nothing mounted, so the device never changed — refused
+        // whatever the state filesystem is, FUSE included.
+        for f_type in [0x9123_683e, FUSE_SUPER_MAGIC] {
+            let e = verify_mount_identity(42, 42, f_type).unwrap_err();
+            assert!(
+                e.starts_with("disk-quota-unenforceable: not a fuse mount, device unchanged")
+                    && e.contains("st_dev 42"),
+                "{e}"
+            );
+        }
+        // A changed device that is not FUSE is somebody else's
+        // filesystem, not the image daemon's.
+        let e = verify_mount_identity(42, 43, 0x9123_683e).unwrap_err();
+        assert!(
+            e.starts_with("disk-quota-unenforceable: not a fuse mount")
+                && e.contains("0x9123683e")
+                && e.contains("0x65735546"),
+            "{e}"
+        );
+        // Only a changed device that is FUSE passes.
+        assert!(verify_mount_identity(42, 43, FUSE_SUPER_MAGIC).is_ok());
     }
 }

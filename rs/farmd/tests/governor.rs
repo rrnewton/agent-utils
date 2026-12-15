@@ -282,6 +282,27 @@ fn scope_available(cpuset: bool) -> bool {
             || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
                 .any(|d| d.join("mkfs.ext4").exists()));
     let ok = ok && tools && milli >= 4000 && memory >= 512 * 1024 * 1024;
+    // Tools resolving is not a correct filesystem: one measured
+    // fuse2fs stack ignores O_TRUNC, and farmd now refuses every
+    // such mount by design. Ask the mount-time probe itself, once,
+    // so that host skips by name and a correct stack still runs the
+    // full assertions. FARMD_GOVERNOR_REQUIRED still fails: it
+    // asserts this host can prove the governor, and it cannot.
+    if ok {
+        static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+        let probe = PROBE.get_or_init(|| {
+            let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+            farmd::governor::probe_ext4_image(&PathBuf::from(base))
+        });
+        if let Err(e) = probe {
+            assert!(
+                std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),
+                "governor required but the ext4-image probe refuses: {e}"
+            );
+            eprintln!("SKIP governor: ext4-image probe refuses on this host: {e}");
+            return false;
+        }
+    }
     if !ok {
         assert!(
             std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),

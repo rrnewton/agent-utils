@@ -1929,6 +1929,21 @@ fn governed_container_scope() -> Option<Vec<String>> {
         && split
         && milli >= 4000
         && memory >= 512 * 1024 * 1024;
+    // As the governor suite: farmd refuses a FUSE stack that
+    // ignores O_TRUNC, so ask its mount-time probe and skip by
+    // name there; a correct stack runs the full proof, and
+    // FARMD_GOVERNOR_REQUIRED still fails.
+    if ok {
+        let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
+        if let Err(e) = farmd::governor::probe_ext4_image(&PathBuf::from(base)) {
+            assert!(
+                std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),
+                "governor required but the ext4-image probe refuses: {e}"
+            );
+            eprintln!("SKIP governed container: ext4-image probe refuses on this host: {e}");
+            return None;
+        }
+    }
     if !ok {
         assert!(
             std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),

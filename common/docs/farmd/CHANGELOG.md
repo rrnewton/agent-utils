@@ -5,6 +5,39 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.9.0] - 2026-12-14
+
+### Changed
+
+- A governed ext4-image mount must prove it honours `O_TRUNC`, or no
+  job runs on it (#3077 farmd-fuse-trunc-probe). A measured stack
+  (fuse2fs 1.47.1, libfuse 3.10.2) silently kept the tail when a file
+  was reopened `O_TRUNC` and written smaller — real governed output
+  carried stale bytes after a correct prefix — so after the
+  mount-identity and sized-mount proofs, under a 10 s bound, farmd writes 100000 bytes to
+  a uniquely named `O_EXCL` dotfile, fsyncs, reopens `O_TRUNC`, writes
+  1000 different bytes, and requires that exact readback; the file is
+  removed on every returning path, and any failure lazy-detaches and
+  refuses `disk-quota-unenforceable` with the measured sizes, reported
+  `could_not_run`. **Behaviour change:** a box whose FUSE stack lies
+  now runs no governed jobs at all, where it once ran them wrongly,
+  and its earlier governed builds are suspect however green. `doctor`
+  mounts and probes one minimum-size image under `state_dir` instead
+  of resolving binaries, so it says so up front and exits nonzero;
+  only `O_TRUNC` is proved, not POSIX in general. Identity is proved
+  too, because that stack answers an unknown mount option with exit
+  0 and nothing mounted (`direct_io`, a libfuse 2 option it does not
+  have, did exactly that, and a probe then "passed" on the plain
+  directory): the mountpoint's device must change and `statfs` must
+  say FUSE, or the mount refuses `not a fuse mount` — the sized check
+  is only an upper bound and a small state filesystem would have
+  passed unquota'd. No replacement is chosen and no fixed fuse2fs is
+  claimed; the issue ranks establishing an upstream fix first, then
+  administrator btrfs simple quotas on an explicit decision, then a
+  vendored patch or another FUSE, with tmpfs rejected for merging the
+  disk and memory caps and ungoverned the interim workaround.
+  Governed tests skip by name where the probe refuses.
+
 ## [0.8.0] - 2026-12-14
 
 ### Changed
