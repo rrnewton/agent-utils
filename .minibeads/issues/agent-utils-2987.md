@@ -72,3 +72,10 @@ of the designated coordinator (`rs/agentctl/src/tab_order.rs`).
 - Tests cover the tree and status rendering with and without a designation,
   the notify copy, the stale-recipient skip, and that no control edge,
   restore order or check flag changed.
+
+# Notes
+
+Display half done in the misc stack at agentctl 0.11.1: tree marker and
+status `owner_principal` for the designated coordinator only, no record,
+edge or routing change. The optional coordinator-notify edge remains, so
+this stays open.

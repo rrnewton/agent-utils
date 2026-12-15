@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - agentctl
 created_at: 2026-12-14T21:46:08+00:00
-updated_at: 2026-12-14T21:46:08+00:00
+updated_at: 2026-12-15T00:20:00+00:00
 ---
 
 # Description
@@ -66,3 +66,10 @@ start and a provider retry fit inside it; no notice fallback means the
 existing owner alarm; the health-monitor agent wake is slice 3, because a
 deterministic finding notice is enough until a drill proves the brief.
 Modes are notify and dry-run in effect: there is no unattended value.
+
+Status 2026-12-14: slices 1-3 are in the stack at agentctl 0.11.1 —
+typed detection, the hourly dry-run sweep coordinator first, and the
+off-by-default validated monitor wake, notify-only throughout. The
+scripted drill tests and brief seed exist; the person-graded brief, a
+healthy-fleet notify week, unread-notice escalation and any restart path
+remain, so this stays open.

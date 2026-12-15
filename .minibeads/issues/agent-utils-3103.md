@@ -44,3 +44,9 @@ bug and do not change. Only cap arithmetic does.
   no-edges start.
 - Tests in both editions cover unmanaged, other-registry and recorded
   reports.
+
+# Notes
+
+Fixed in the misc stack at agentctl 0.11.1, both editions, focused tests
+green; open until it lands. `--takes-reports` takes only counted recorded
+reports, while a standalone `delegate` of free-floating lanes stays.
