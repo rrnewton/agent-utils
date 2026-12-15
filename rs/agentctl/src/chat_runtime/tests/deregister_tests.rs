@@ -54,6 +54,7 @@ fn fixture(name: &str, adapter: &str, request: bool) -> (PathBuf, PathBuf, Optio
                 &crate::chat_runtime::OpenBindPolicy {
                     allow_existing: true,
                     opened_by: Some("owner-terminal".to_owned()),
+                    context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
                 },
                 &mut transport,
             )

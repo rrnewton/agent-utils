@@ -1941,6 +1941,7 @@ mod tests {
             adapter: "herdr".to_owned(),
             harness: "codex".to_owned(),
             paused: false,
+            pane_id: None,
         }
     }
 

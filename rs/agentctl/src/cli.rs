@@ -2937,7 +2937,7 @@ enum ChatCommand {
     /// and never posted (#2205), oldest first, without writes
     #[command(
         name = "late-blocks",
-        after_help = "Examples:\n  agentctl chat late-blocks\n  agentctl chat late-blocks 007\n\nRead-only: lists each late continuation block (written before the bridge last started, under a continuation number, for a thread that already holds a reply) with its request, assigned and printed reply IDs, written time, and text. Nothing is posted or changed."
+        after_help = "Examples:\n  agentctl chat late-blocks\n  agentctl chat late-blocks 007\n\nRead-only: lists each late continuation block (written before the bridge last started, under a continuation number, for a thread that already holds a reply) with its agent, request, assigned and printed reply IDs, written time, and text. The target's transcript and each bound agent's are read, each scoped to its own requests. Nothing is posted or changed."
     )]
     LateBlocks(ChatSent),
     /// List the replies a restarted bridge holds back as stale, or send or drop one
@@ -2999,7 +2999,7 @@ enum ChatCommand {
     /// Store one reply for an open request from a file, and wake a running service to send it.
     /// Normally an agent replies between the prompt's two marker lines instead
     #[command(
-        after_help = "Examples:\n  agentctl chat reply 001 --file reply.md\n  agentctl chat reply --bridge-state ~/.local/state/agentctl/chat \\\n    --request <KEY> --reply-id 001 --file reply.md\n\nFinding the bridge (#707 chat-prompt-anatomy): --bridge-state DIR, or --bridge NAME for\nREGISTRY/bridges/NAME, when given; else $AGENTCTL_CHAT_BRIDGE; else every bridge registered for\ndiscovery (REGISTRY/bridges/ and the per-user index $XDG_STATE_HOME/agentctl/chat-bridges/, which\n`chat run` writes at start and reads back). Damaged, crowded or conflicting discovery evidence\nthat could target you refuses rather than prove a partial pool (#3049); repair it or pass\n--bridge-state. Of the proved bridges it keeps those whose target agent is you (the registered\nagent whose harness runs this command, over every record asked, else $AGENTCTL_AGENT in the\nworking registry), and asks the reply ID first, so a stopped bridge that gave it outranks a\nrunning one and a corrupt alias record is its own error; the ID also names the request, so\n--request is needed only with an explicit state. REGISTRY is --registry, or when that is the\nbare default .agentctl and absent here, the nearest .agentctl above the working directory\n(./.agentctl is this directory's own). None or several fitting is an error naming the bridges\nconsidered.\n\nUse this command only when the two marker lines cannot do the job, or when a\nbound-thread or operator-forced command-only prompt gives it as the only way to reply. A reply printed between\nthe request's two marker lines is the normal way: it reaches the user in the chat and also stays\nin the agent's terminal, where the owner may be reading. Use the command to send a reply before\nthe agent's turn ends, such as a progress update during long work, or to send again a reply that\nwas written between the lines but did not reach the chat: one reported as not sent, or one that\n`agentctl chat sent` does not list, as when the screen was redrawn before the service read it.\nSend each reply one way only. A copy printed in the terminal without the marker lines sends\nnothing, so it is a safe way to show a reply sent by the command.\n\nA marker prompt never names this command. When `chat run` has --offer-reply-command, a reply\nreminder and a mid-turn notice print the exact command, only as a fallback for a reply the\nbridge did not capture or one that must land before the turn ends; `agentctl chat help ID`\nalways gives it too, with the explicit form last, and `agentctl chat help ID --bridge-state\nDIR` prints that form when caller lookup cannot find the bridge.\n\nThe command stores the file's text as a reply of that request, as if the service had read it\nbetween the reply ID's two marker lines on the agent's screen, and the service sends it like\nany reply it reads. Line breaks at the end of the file are dropped. A text the request already\nholds is not stored again, so running the command twice sends it once, and neither is a text\nthat reads the same as a held reply once drawn on the screen, so a reply sent this way and also\nread from the screen is sent once. A text matching a post in the same channel and thread from the\nlast 30 minutes at 99% or more is refused with the earlier post's ET time and id, unless\n--allow-duplicates is given; a text the request already holds is never refused. Once stored,\nthe file is removed and its removal printed (--keep-file keeps it; --file - reads standard\ninput; a symlink or another uid's file is refused before anything is stored). It then asks a service\nrunning on the same state directory to send the reply at once; a service that cannot listen\nsends it at its next reconciliation, when the agent goes idle, or when it starts.\n\nOn success it prints one JSON object: request, reply_id, outcome (stored or already_stored),\nordinal, phase, and service_woken, which says whether the wake was sent to a socket of the\ncurrent user in the state directory; nothing confirms that a service received it. Exit\nstatus: 0 when the request holds the reply; 1 when the reply is refused, with the reason on\nstandard error and nothing stored, as for an empty or blank text or one over 30,000 bytes;\n1 also when the state cannot be read or written, or when the result cannot be printed after\nthe reply was stored; 75 when nothing was stored but the same command can succeed later; 2\nfor a usage error, which includes a file that cannot be read or is not UTF-8. It never\ncontacts Herdr, a helper, or a provider.\n\nAuthorship (#3060 chat-authorship-events): an event sink stamps the caller proved in the\nregistry this command resolved, never the routed target: checked ancestry first, else exactly one\nmatching cloud session record, over every record, with that record's generation marker; no\nrelay proof names a chat caller; a proved owner terminal as operator; an unreadable record,\nambiguous pin, consulted duplicate session, or anything else unknown. Gathering contacts no\nHerdr, helper, or provider and never refuses the reply. Nothing verifies --registry is the\nbridge's registry, so a wrong registry can yield unknown or a name proved only there. The cloud session word is not a cryptographic claim. A text the request already\nholds restamps nothing."
+        after_help = "Examples:\n  agentctl chat reply 001 --file reply.md\n  agentctl chat reply --bridge-state ~/.local/state/agentctl/chat \\\n    --request <KEY> --reply-id 001 --file reply.md\n\nFinding the bridge (#707 chat-prompt-anatomy): --bridge-state DIR, or --bridge NAME for\nREGISTRY/bridges/NAME, when given; else $AGENTCTL_CHAT_BRIDGE; else every bridge registered for\ndiscovery (REGISTRY/bridges/ and the per-user index $XDG_STATE_HOME/agentctl/chat-bridges/, which\n`chat run` writes at start and reads back). Damaged, crowded or conflicting discovery evidence\nthat could target you refuses rather than prove a partial pool (#3049); repair it or pass\n--bridge-state. Of the proved bridges it keeps those whose target agent is you (the registered\nagent whose harness runs this command, over every record asked, else $AGENTCTL_AGENT in the\nworking registry), and asks the reply ID first, so a stopped bridge that gave it outranks a\nrunning one and a corrupt alias record is its own error; the ID also names the request, so\n--request is needed only with an explicit state. REGISTRY is --registry, or when that is the\nbare default .agentctl and absent here, the nearest .agentctl above the working directory\n(./.agentctl is this directory's own). None or several fitting is an error naming the bridges\nconsidered.\n\nUse this command only as the worst fallback, when the two marker lines cannot do the job, or\nwhen an operator-forced command-only prompt gives it as the only way to reply. Bound-thread\nagents are harvested like the target, each from its own transcript, screen, event log or\nsession history, so their prompts give marker lines too; a bound fallback needs the explicit\nform, because caller lookup names the target. A reply printed between\nthe request's two marker lines is the normal way: it reaches the user in the chat and also stays\nin the agent's terminal, where the owner may be reading. Use the command to send a reply before\nthe agent's turn ends, such as a progress update during long work, or to send again a reply that\nwas written between the lines but did not reach the chat: one reported as not sent, or one that\n`agentctl chat sent` does not list, as when the screen was redrawn before the service read it.\nSend each reply one way only. A copy printed in the terminal without the marker lines sends\nnothing, so it is a safe way to show a reply sent by the command.\n\nA marker prompt never names this command. When `chat run` has --offer-reply-command, a reply\nreminder and a mid-turn notice print the exact command, only as a fallback for a reply the\nbridge did not capture or one that must land before the turn ends; `agentctl chat help ID`\nalways gives it too, with the explicit form last, and `agentctl chat help ID --bridge-state\nDIR` prints that form when caller lookup cannot find the bridge.\n\nThe command stores the file's text as a reply of that request, as if the service had read it\nbetween the reply ID's two marker lines on the agent's screen, and the service sends it like\nany reply it reads. Line breaks at the end of the file are dropped. A text the request already\nholds is not stored again, so running the command twice sends it once, and neither is a text\nthat reads the same as a held reply once drawn on the screen, so a reply sent this way and also\nread from the screen is sent once. A text matching a post in the same channel and thread from the\nlast 30 minutes at 99% or more is refused with the earlier post's ET time and id, unless\n--allow-duplicates is given; a text the request already holds is never refused. Once stored,\nthe file is removed and its removal printed (--keep-file keeps it; --file - reads standard\ninput; a symlink or another uid's file is refused before anything is stored). It then asks a service\nrunning on the same state directory to send the reply at once; a service that cannot listen\nsends it at its next reconciliation, when the agent goes idle, or when it starts.\n\nOn success it prints one JSON object: request, reply_id, outcome (stored or already_stored),\nordinal, phase, and service_woken, which says whether the wake was sent to a socket of the\ncurrent user in the state directory; nothing confirms that a service received it. Exit\nstatus: 0 when the request holds the reply; 1 when the reply is refused, with the reason on\nstandard error and nothing stored, as for an empty or blank text or one over 30,000 bytes;\n1 also when the state cannot be read or written, or when the result cannot be printed after\nthe reply was stored; 75 when nothing was stored but the same command can succeed later; 2\nfor a usage error, which includes a file that cannot be read or is not UTF-8. It never\ncontacts Herdr, a helper, or a provider.\n\nAuthorship (#3060 chat-authorship-events): an event sink stamps the caller proved in the\nregistry this command resolved, never the routed target: checked ancestry first, else exactly one\nmatching cloud session record, over every record, with that record's generation marker; no\nrelay proof names a chat caller; a proved owner terminal as operator; an unreadable record,\nambiguous pin, consulted duplicate session, or anything else unknown. Gathering contacts no\nHerdr, helper, or provider and never refuses the reply. Nothing verifies --registry is the\nbridge's registry, so a wrong registry can yield unknown or a name proved only there. The cloud session word is not a cryptographic claim. A text the request already\nholds restamps nothing."
     )]
     Reply(ChatReply),
     /// Stop accepting fenced replies for one exact retained request
@@ -3819,10 +3819,10 @@ struct ChatRun {
     /// Ignore new messages starting with PREFIX after leading whitespace (case-sensitive; repeat up to 32 times; default: none). Prefixes must be nonempty, at most 256 UTF-8 bytes, without control characters; applies only to this run.
     #[arg(long = "ignore-text-prefix", value_name = "PREFIX", value_parser = chat_ignored_text_prefix)]
     ignored_text_prefixes: Vec<String>,
-    /// Print the exact `agentctl chat reply` command in a reply reminder and a mid-turn notice, only as a fallback for a reply the bridge did not capture or one that must land before the turn ends (default: off). A request prompt never names it beside the two reply marker lines, so harvesting is the default for every target the bridge reads, known, unknown or headless, and a `--file` prompt is only a bound-thread agent or operator-forced command-only replies. A reminder or notice leaves the command out, in general terms, when no file is left at this executable's path or a word of the command cannot be printed safely; `chat help` always gives it. With or without this option, a service with outbound replies enabled listens for that command's wakes on the state directory's .wake.sock, unless the socket's absolute path exceeds 107 bytes. The agent must be able to run this executable and write the state directory; applies only to this run. Example: `agentctl chat run --bridge-state ~/.local/state/agentctl/chat --offer-reply-command`
+    /// Print the exact `agentctl chat reply` command in a reply reminder and a mid-turn notice, only as a fallback for a reply the bridge did not capture or one that must land before the turn ends (default: off). A request prompt never names it beside the two reply marker lines, so harvesting is the default for every target the bridge reads, known, unknown or headless, and bound-thread agents are harvested from their own source too, so a `--file` prompt is operator-forced command-only replies, apart from a state with no reader for its headless target. A reminder or notice leaves the command out, in general terms, when no file is left at this executable's path or a word of the command cannot be printed safely; `chat help` always gives it. With or without this option, a service with outbound replies enabled listens for that command's wakes on the state directory's .wake.sock, unless the socket's absolute path exceeds 107 bytes. The agent must be able to run this executable and write the state directory; applies only to this run. Example: `agentctl chat run --bridge-state ~/.local/state/agentctl/chat --offer-reply-command`
     #[arg(long)]
     offer_reply_command: bool,
-    /// Force command-only replies for this run (default: off; the bridge configuration's `command_only_replies` key forces the same mode for every run, and this flag overrides it): each request prompt gives only the `agentctl chat reply` command with no reply marker lines, and no reply block is captured from the coordinator's transcript or screen, including the startup recovery scan, whatever harness the target runs; a printed block the capture-miss watch finds for a request this bridge retains is warned about, never posted from the transcript, and a block for another bridge's request in the same transcript earns no warning (#3093 foreign-marker-miss). Replies sent with `agentctl chat reply` still store and post, once each, and replies already stored and waiting to send still go out, so quarantine stored duplicates before restarting. A repoint keeps the forced mode. `chat status` records the mode with the reason `commanded only by run flag`. Use it to restart a bridge safely while transcript capture is distrusted; applies only to this run. Example: `agentctl chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies`
+    /// Force command-only replies for this run (default: off; the bridge configuration's `command_only_replies` key forces the same mode for every run, and this flag overrides it): each request prompt gives only the `agentctl chat reply` command with no reply marker lines, and no reply block is captured from any target or bound transcript, log, history or screen, including the startup recovery scan, whatever harness the target runs; a printed block the capture-miss watch finds for a request this bridge retains is warned about, never posted from the transcript, and a block for another bridge's request in the same transcript earns no warning (#3093 foreign-marker-miss). Replies sent with `agentctl chat reply` still store and post, once each, and replies already stored and waiting to send still go out, so quarantine stored duplicates before restarting. A repoint keeps the forced mode. `chat status` records the mode with the reason `commanded only by run flag`. Use it to restart a bridge safely while transcript capture is distrusted; applies only to this run. Example: `agentctl chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies`
     #[arg(long)]
     command_only_replies: bool,
     /// Post the agent's non-reply transcript text to one trace thread (#714 chat-transcript-primary): one root per day in the bridge channel, titled "<agent> main session trace, <date> ET", and trace text as replies in it (default: off). Fenced replies are unchanged. Each post carries Slack message metadata of event type agentctl_trace with payload {v, kind (root or entry), agent, team, session, day (ET date), seq, trigger}; entries are v2 and also carry sent, the pending refs of chat replies posted since the last entry (at most 8, oldest first, whole payload under 2 KB, #1907), while roots stay v1 with no sent; the prompt that started the turn is in the trigger only, never in the text (#832). Bare file names are put in inline code and relative links become "label (`path`)", so neither turns into a stray link
@@ -14082,7 +14082,13 @@ mod tests {
         row("no_state", &["userguide"]);
         row(
             "mutation",
-            &["init", "--bridge-state", state, "--config", "/tmp/bridge.json"],
+            &[
+                "init",
+                "--bridge-state",
+                state,
+                "--config",
+                "/tmp/bridge.json",
+            ],
         );
         row(
             "mutation",
@@ -14099,7 +14105,14 @@ mod tests {
         row("read_only", &["status", "--bridge-state", state]);
         row(
             "mutation",
-            &["grant", "--bridge-state", state, "users/guest", "--for", "12h"],
+            &[
+                "grant",
+                "--bridge-state",
+                state,
+                "users/guest",
+                "--for",
+                "12h",
+            ],
         );
         row("read_only", &["grants", "--bridge-state", state, "--json"]);
         row(
@@ -14127,7 +14140,10 @@ mod tests {
                 "--json",
             ],
         );
-        row("mutation", &["latency", "--bridge-state", state, "--export"]);
+        row(
+            "mutation",
+            &["latency", "--bridge-state", state, "--export"],
+        );
         row(
             "mutation",
             &["latency", "--bridge-state", state, "--backfill"],
@@ -14155,7 +14171,10 @@ mod tests {
                 "other",
             ],
         );
-        row("read_only", &["stranded", "--bridge-state", state, "--all", "--json"]);
+        row(
+            "read_only",
+            &["stranded", "--bridge-state", state, "--all", "--json"],
+        );
         row("read_only", &["help"]);
         row("read_only", &["help", "reply"]);
         row("read_only", &["help", "--bridge-state", state, "001"]);
@@ -14241,7 +14260,10 @@ mod tests {
         for flag in ["--send", "--drop"] {
             // The handle's shape is judged by the handler, after
             // the gate, so any word classifies the split.
-            row("mutation", &["held", "--bridge-state", state, flag, "key/1"]);
+            row(
+                "mutation",
+                &["held", "--bridge-state", state, flag, "key/1"],
+            );
         }
         row(
             "mutation",
@@ -14364,7 +14386,13 @@ mod tests {
         );
         row(
             "mutation",
-            &["launch", "--bridge-state", state, "--config", "/tmp/bridge.json"],
+            &[
+                "launch",
+                "--bridge-state",
+                state,
+                "--config",
+                "/tmp/bridge.json",
+            ],
         );
         // No state argument stands here, so no fence test is
         // possible; the class row and the pidfd mismatch test in

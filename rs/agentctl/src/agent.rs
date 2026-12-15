@@ -1009,6 +1009,15 @@ impl AgentRuntime for UntilRuntime<'_> {
         Some(self.inner.deadline_free().unwrap_or(self.inner))
     }
 
+    fn deadline_remaining(&self) -> Option<Duration> {
+        let own = self.until.saturating_sub(self.inner.monotonic());
+        Some(
+            self.inner
+                .deadline_remaining()
+                .map_or(own, |inner| own.min(inner)),
+        )
+    }
+
     fn input_started(&self) {
         self.inner.input_started();
     }
@@ -1057,6 +1066,13 @@ pub trait AgentRuntime {
     /// this runtime carries no deadline of its own. Cancellation by the caller or a signal still
     /// stops typing.
     fn deadline_free(&self) -> Option<&dyn AgentRuntime> {
+        None
+    }
+    /// How much of this runtime's deadline remains, when it carries one.
+    /// A call that cannot observe [`Self::cancelled`] while it runs, such
+    /// as one cloud history subprocess, takes this as its own timeout;
+    /// `None` keeps that call's ordinary timeout.
+    fn deadline_remaining(&self) -> Option<Duration> {
         None
     }
     /// Note that Herdr confirmed one input effect of this delivery in the target pane, right
@@ -1287,6 +1303,17 @@ struct WithdrawingRuntime<'a> {
 pub(crate) struct WithdrawUnacceptedRuntime<'a> {
     pub(crate) inner: &'a dyn AgentRuntime,
     pub(crate) message_id: &'a str,
+    free: std::sync::OnceLock<Option<Box<WithdrawUnacceptedRuntime<'a>>>>,
+}
+
+impl<'a> WithdrawUnacceptedRuntime<'a> {
+    pub(crate) fn new(inner: &'a dyn AgentRuntime, message_id: &'a str) -> Self {
+        Self {
+            inner,
+            message_id,
+            free: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 impl AgentRuntime for WithdrawUnacceptedRuntime<'_> {
@@ -1350,6 +1377,23 @@ impl AgentRuntime for WithdrawUnacceptedRuntime<'_> {
 
     fn withdraws_unaccepted(&self, message_id: &str) -> bool {
         message_id == self.message_id || self.inner.withdraws_unaccepted(message_id)
+    }
+
+    fn deadline_free(&self) -> Option<&dyn AgentRuntime> {
+        // Typing keeps this wrapper, so a prompt the agent never accepts
+        // is still taken back after the caller's deadline (#3073).
+        self.free
+            .get_or_init(|| {
+                self.inner
+                    .deadline_free()
+                    .map(|inner| Box::new(WithdrawUnacceptedRuntime::new(inner, self.message_id)))
+            })
+            .as_deref()
+            .map(|free| free as &dyn AgentRuntime)
+    }
+
+    fn deadline_remaining(&self) -> Option<Duration> {
+        self.inner.deadline_remaining()
     }
 
     fn input_started(&self) {
@@ -15790,10 +15834,7 @@ exit 2
         screen.state().drop_submit_keys = true;
         let (fake, target) = idle_claude(screen);
         let runtime = FakeRuntime::default();
-        let asking = WithdrawUnacceptedRuntime {
-            inner: &runtime,
-            message_id: "reminder-3",
-        };
+        let asking = WithdrawUnacceptedRuntime::new(&runtime, "reminder-3");
         let error = send_identified_with_runtime(
             &fake,
             &target,

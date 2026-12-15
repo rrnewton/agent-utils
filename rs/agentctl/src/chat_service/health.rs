@@ -675,6 +675,103 @@ pub fn health<A: ManagedApi + ?Sized>(
     Ok(assess(observed, options))
 }
 
+/// Bound readers in `chat health` (#3073): the lines to show, and what
+/// degrades a running bridge. A reader with no readable source, a screen
+/// that will not read, and either conflict degrade it, because a bound
+/// agent unreadable for a day must not read healthy. Capture misses
+/// degrade it by their own count, with late continuations counted apart
+/// and never judged, as the target's are.
+fn bound_health(record: &Value, running: bool) -> (Vec<String>, Vec<String>) {
+    let mut lines = Vec::new();
+    let mut degraded = Vec::new();
+    for reader in record["readers"].as_array().into_iter().flatten() {
+        let agent = reader["agent"].as_str().unwrap_or("?");
+        let reason = reader["reason"].as_str().unwrap_or("source not recorded");
+        lines.push(format!(
+            "bound reply text: {agent}: {reason}{}",
+            reader["screen_problem"]
+                .as_str()
+                .map(|problem| format!("; {problem}"))
+                .unwrap_or_default()
+        ));
+        let late = reader["late_continuation_count"]
+            .as_u64()
+            .unwrap_or_else(|| {
+                reader["capture_misses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|miss| miss["kind"] == "late-continuation")
+                    .count() as u64
+            });
+        if late > 0 {
+            lines.push(format!(
+                "late continuations: {late} late continuation block(s) of bound agent \
+                 {agent} were not posted; `agentctl chat late-blocks` lists them"
+            ));
+        }
+        if !running {
+            continue;
+        }
+        if reader["source_available"] == Value::Bool(false) {
+            degraded.push(format!(
+                "bound agent {agent} has a reply reader but no readable source: {reason}"
+            ));
+        }
+        if let Some(problem) = reader["screen_problem"].as_str() {
+            degraded.push(format!("bound agent {agent}: {problem}"));
+        }
+        if reader["pane_conflict"] == Value::Bool(true) {
+            degraded.push(format!(
+                "bound agent {agent} shares its recorded pane with another registered \
+                 agent, so that screen is not read"
+            ));
+        }
+        if reader["transcript_conflict"] == Value::Bool(true) {
+            degraded.push(format!(
+                "bound agent {agent} shares its transcript or log with another reader, \
+                 so that source is not trusted"
+            ));
+        }
+        let misses: Vec<&Value> = reader["capture_misses"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|miss| miss["kind"] != "late-continuation")
+            .collect();
+        // The degraded count is its own field: the total also holds late
+        // continuations, which the list below has already filtered out.
+        let count = reader["degraded_miss_count"]
+            .as_u64()
+            .unwrap_or(misses.len() as u64);
+        if count > 0 {
+            degraded.push(format!(
+                "{count} reply block(s) of bound agent {agent} were never captured or \
+                 never printed (reply ID {}); warnings were sent",
+                misses
+                    .iter()
+                    .take(MAX_LISTED)
+                    .map(|miss| miss["reply_id"].as_str().unwrap_or("?"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    for problem in record["problems"].as_array().into_iter().flatten() {
+        let line = format!(
+            "bound agent {} has no reply reader ({}): {}",
+            problem["stored_agent"].as_str().unwrap_or("?"),
+            problem["problem"].as_str().unwrap_or("unknown"),
+            problem["detail"].as_str().unwrap_or("no detail recorded")
+        );
+        if running {
+            degraded.push(line.clone());
+        }
+        lines.push(line);
+    }
+    (lines, degraded)
+}
+
 /// Judge what `chat health` read.
 fn assess(observed: Observed, options: HealthOptions) -> Health {
     let Observed {
@@ -908,6 +1005,14 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
             configuration.agent_name
         )
     });
+    let bound_sources = status["bound_reply_sources"]
+        .as_object()
+        .filter(|record| record["agent"] == configuration.agent_name)
+        .map(|_| status["bound_reply_sources"].clone());
+    let (bound_lines, bound_degraded) = bound_sources
+        .as_ref()
+        .map_or_else(Default::default, |record| bound_health(record, running));
+    problems.degraded.extend(bound_degraded);
     if running && !misses.is_empty() {
         problems.degraded.push(format!(
             "{} reply block(s) in {}'s transcript were never captured or never printed \
@@ -1313,6 +1418,9 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
             configuration.agent_name
         );
     }
+    for line in &bound_lines {
+        let _ = writeln!(text, "{line}");
+    }
     let _ = writeln!(text, "last admitted: {}", when(last_admitted, now));
     let _ = writeln!(text, "last delivered: {}", when(last_delivered, now));
     let _ = writeln!(text, "last reply sent: {}", when(last_replied, now));
@@ -1425,6 +1533,7 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
             "native_session": session,
         })),
         "reply_source": reply_source,
+        "bound_reply_sources": bound_sources,
         "held_replies": held,
     });
     Health {
@@ -1852,7 +1961,7 @@ mod tests {
         );
         assert!(
             health.text.contains(
-                "reply text: the agentcloud session's history: the target is an agentcloud session"
+                "reply text: the agentcloud session's history: the agent is an agentcloud session"
             ),
             "{}",
             health.text
@@ -2346,5 +2455,62 @@ mod tests {
         assert_eq!(health.exit_code(), 1);
         assert_eq!(health.document["deregistration"]["stage"], "unreadable");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bound_health_counts_degraded_misses_apart_and_judges_unreadable_readers() {
+        let record = json!({
+            "readers": [
+                {
+                    "agent": "worker", "reason": "replies are read from its transcript",
+                    "source_available": true, "pane_conflict": false,
+                    "transcript_conflict": false, "screen_problem": null,
+                    "capture_miss_count": 40, "degraded_miss_count": 3,
+                    "late_continuation_count": 37,
+                    "capture_misses": [
+                        {"kind": "never-printed", "reply_id": "001"},
+                        {"kind": "late-continuation", "reply_id": "002"}
+                    ]
+                },
+                {
+                    "agent": "stopped", "reason": "no source can be read",
+                    "source_available": false, "pane_conflict": true,
+                    "transcript_conflict": true,
+                    "screen_problem": "its screen cannot be read: refused",
+                    "capture_misses": []
+                }
+            ],
+            "problems": []
+        });
+        let (lines, degraded) = bound_health(&record, true);
+        assert!(
+            degraded
+                .iter()
+                .any(|line| line.starts_with("3 reply block(s) of bound agent worker")),
+            "{degraded:?}"
+        );
+        assert!(
+            !degraded.iter().any(|line| line.starts_with("40 ")),
+            "{degraded:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("37 late continuation")),
+            "{lines:?}"
+        );
+        for part in [
+            "no readable source",
+            "its screen cannot be read",
+            "shares its recorded pane",
+            "shares its transcript or log",
+        ] {
+            assert!(
+                degraded.iter().any(|line| line.contains(part)),
+                "{part}: {degraded:?}"
+            );
+        }
+        // A bridge that is not running is not degraded by its last record.
+        assert!(bound_health(&record, false).1.is_empty());
     }
 }

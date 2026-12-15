@@ -28,7 +28,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use agentctl::chat_runtime::{BridgeConfiguration, BridgeState};
+use agentctl::chat_runtime::{BridgeConfiguration, BridgeState, PostContext};
 use chat_subscription::{
     ChannelId, CommittableEvent, DeliveryBatch, DeliveryId, EventSequence, InboundMessage,
     MessageId, ProviderCursor, SenderId, ThreadId,
@@ -217,7 +217,7 @@ impl Scratch {
             .expect("open request")
             .identifier;
         bridge
-            .submit_reply(&key, &reply_id, REPLY_WORDS)
+            .submit_reply_authored(&key, &reply_id, REPLY_WORDS, &PostContext::unknown())
             .expect("store reply");
         let now = u64::try_from(
             std::time::SystemTime::now()
@@ -744,7 +744,11 @@ fn every_mutation_fences_on_a_real_archive_and_every_read_answers_from_it() {
     let d = destination.as_str();
     let mut mutations: Vec<(&str, i32, Vec<String>)> = Vec::new();
     let mut mutation = |label: &'static str, code: i32, argv: &[&str]| {
-        mutations.push((label, code, argv.iter().map(|word| word.to_string()).collect()));
+        mutations.push((
+            label,
+            code,
+            argv.iter().map(|word| word.to_string()).collect(),
+        ));
     };
     mutation(
         "grant",
@@ -998,7 +1002,11 @@ fn every_mutation_fences_on_a_real_archive_and_every_read_answers_from_it() {
     // record_hints and headless_events_dir both need the record.
     let mut reads: Vec<(&str, Vec<String>, &str)> = Vec::new();
     let mut read = |label: &'static str, argv: &[&str], marker: &'static str| {
-        reads.push((label, argv.iter().map(|word| word.to_string()).collect(), marker));
+        reads.push((
+            label,
+            argv.iter().map(|word| word.to_string()).collect(),
+            marker,
+        ));
     };
     read("quickstart", &["quickstart"], "# agentctl chat quickstart");
     read("userguide", &["userguide"], "durable event-driven");

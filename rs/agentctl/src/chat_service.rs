@@ -42,6 +42,7 @@ use crate::stale_composer::{HerdrComposerPane, StaleComposer};
 use crate::subagents::{ManagedAgents, ManagedApi};
 
 mod binding_health;
+mod bound_readers;
 pub mod channel_lock;
 pub(crate) mod gap_reconcile;
 #[cfg(test)]
@@ -675,8 +676,8 @@ pub fn sent_replies(
 }
 
 /// What `chat late-blocks` prints (#2205, liaison 1539): the late continuation
-/// blocks of answered threads, read-only, following the target's transcript as
-/// the service does. Each entry names its thread (request key), assigned and
+/// blocks of answered threads, read-only, following the target's and each bound
+/// agent's transcript as the service does (#3073). Each entry names its thread (request key), assigned and
 /// printed reply IDs, written time, and text; nothing is posted or changed.
 pub fn late_blocks(
     registry: &Path,
@@ -706,14 +707,21 @@ pub fn late_blocks(
         None => state,
     };
     let state = state.with_transcript_replies(Box::new(transcript));
-    let entries = state.late_continuation_blocks()?;
+    let mut entries: Vec<(String, chat_runtime::LateContinuation)> = state
+        .late_continuation_blocks()?
+        .into_iter()
+        .map(|entry| (state.config().agent_name.clone(), entry))
+        .collect();
+    // Bound transcripts too (#3073), each scoped to its own requests.
+    entries.extend(bound_readers::BoundReplyReaders::new(&state).late_blocks(&state, registry));
+    entries.sort_by_key(|(_, entry)| entry.at_millis);
     let mut lines = Vec::new();
-    for entry in entries {
+    for (agent, entry) in entries {
         if request.is_some_and(|wanted| wanted != entry.key) {
             continue;
         }
         lines.push(format!(
-            "request {} reply ID {} printed as {} written {}:",
+            "agent {agent} request {} reply ID {} printed as {} written {}:",
             entry.key,
             entry.assigned,
             entry.printed,
@@ -2621,6 +2629,19 @@ pub fn tick<A: ManagedApi + ?Sized>(
         },
         &mut control,
     )?;
+    // Bound agents are harvested in a tick too (#3073), one poll slice of
+    // them: a tick is one bounded pass, its cursor rides in the sources
+    // document, and `more_work` says another tick has readers to read.
+    let mut bound = bound_readers::BoundReplyReaders::new(&state);
+    report.merge(bound.poll(
+        &state,
+        manager,
+        options.delivery,
+        &mut routes,
+        &mut control,
+        true,
+        true,
+    ));
     report.merge(recover_pass(
         &state,
         manager,
@@ -4400,18 +4421,38 @@ fn process_keys<A: ManagedApi + ?Sized>(
     keys: &[String],
     control: &mut PassControl<'_>,
 ) -> Result<CycleReport, ChatServiceError> {
-    match control.stop {
-        Some(stop) => process_keys_with_delivery(
+    process_keys_until(state, manager, delivery, keys, control, None)
+}
+
+/// [`process_keys`] with one bound reader's deadline on every agent
+/// operation (#3073): the queue reads, the typing guard's screen read,
+/// and the waits before a prompt is typed. A prompt already typing
+/// finishes under the delivery's own timeouts, and publishing a captured
+/// reply keeps the provider's bounds, so an expired deadline never
+/// strands a reply this pass stored.
+fn process_keys_until<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+    delivery: DrainOptions,
+    keys: &[String],
+    control: &mut PassControl<'_>,
+    deadline: Option<Instant>,
+) -> Result<CycleReport, ChatServiceError> {
+    match (control.stop, deadline) {
+        (None, None) => process_keys_with_delivery(state, manager, delivery, keys, control),
+        (stop, deadline) => process_keys_with_delivery(
             state,
             &CancellableDelivery {
                 manager,
-                runtime: StopRuntime::new(stop),
+                runtime: match deadline {
+                    Some(at) => StopRuntime::until(stop, at),
+                    None => StopRuntime::new(stop.expect("a stop or a deadline")),
+                },
             },
             delivery,
             keys,
             control,
         ),
-        None => process_keys_with_delivery(state, manager, delivery, keys, control),
     }
 }
 
@@ -4872,14 +4913,15 @@ fn prompt_gate<A: ManagedApi + ?Sized>(
     stop: Option<&StopState>,
 ) -> Result<chat_runtime::PromptGate, ChatRuntimeError> {
     match stop {
-        Some(stop) => state.prompt_gate(
+        Some(stop) => state.prompt_gate_scoped(
             &CancellableDelivery {
                 manager,
                 runtime: StopRuntime::new(stop),
             },
             only,
+            &chat_runtime::ReplyScope::Target,
         ),
-        None => state.prompt_gate(manager, only),
+        None => state.prompt_gate_scoped(manager, only, &chat_runtime::ReplyScope::Target),
     }
 }
 
@@ -4898,13 +4940,13 @@ fn refresh_matched_route(
     routes: &mut RouteCache,
     identifier: &str,
 ) -> Result<MatchedRoute, ChatRuntimeError> {
-    let Some((key, open)) = routes.identifier_route(identifier) else {
+    let Some((key, capturable)) = routes.identifier_route(identifier) else {
         return Ok(MatchedRoute::Unknown);
     };
     let key = key.to_owned();
     let well_formed = chat_runtime::parse_reply_alias(identifier).is_some()
         || chat_runtime::has_reply_ordinal(identifier);
-    if !open || !well_formed {
+    if !capturable || !well_formed {
         return Ok(MatchedRoute::Stale);
     }
     let current = state.next_reply_route(&key)?;
@@ -5042,6 +5084,10 @@ struct RouteCache {
     by_alias: BTreeMap<String, String>,
     /// The keys of open requests that have stored no reply yet.
     unanswered: BTreeSet<String>,
+    /// Requests the bridge target's pane may answer (#3073). Every route
+    /// stays known for log lines, but only these arm its subscription,
+    /// saturate its patterns, or capture from its output.
+    pane_keys: BTreeSet<String>,
 }
 
 impl RouteCache {
@@ -5057,6 +5103,7 @@ impl RouteCache {
                     nonce: route.nonce,
                     current_identifier: Some(route.identifier),
                     answered: route.answered,
+                    pane_target: route.pane_target,
                 })
                 .collect(),
         )
@@ -5069,14 +5116,18 @@ impl RouteCache {
             by_nonce: BTreeMap::new(),
             by_alias: BTreeMap::new(),
             unanswered: BTreeSet::new(),
+            pane_keys: BTreeSet::new(),
         };
         for entry in entries {
-            if let Some(identifier) = entry.current_identifier.as_ref() {
-                result
-                    .by_identifier
-                    .insert(identifier.clone(), entry.key.clone());
-                if !entry.answered {
-                    result.unanswered.insert(entry.key.clone());
+            if entry.pane_target {
+                result.pane_keys.insert(entry.key.clone());
+                if let Some(identifier) = entry.current_identifier.as_ref() {
+                    result
+                        .by_identifier
+                        .insert(identifier.clone(), entry.key.clone());
+                    if !entry.answered {
+                        result.unanswered.insert(entry.key.clone());
+                    }
                 }
             }
             if let Some(alias) = entry.alias {
@@ -5098,9 +5149,13 @@ impl RouteCache {
             self.by_identifier.remove(identifier);
         }
         self.unanswered.remove(key);
+        self.pane_keys.remove(key);
         if let Some(route) = route {
-            if !route.answered {
-                self.unanswered.insert(route.key.clone());
+            if route.pane_target {
+                self.pane_keys.insert(route.key.clone());
+                if !route.answered {
+                    self.unanswered.insert(route.key.clone());
+                }
             }
             self.by_nonce.insert(route.nonce.clone(), route.key.clone());
             if chat_runtime::parse_reply_alias(&route.identifier).is_some() {
@@ -5111,7 +5166,9 @@ impl RouteCache {
                 route.key.clone(),
                 (route.nonce, Some(route.identifier.clone())),
             );
-            self.by_identifier.insert(route.identifier, route.key);
+            if route.pane_target {
+                self.by_identifier.insert(route.identifier, route.key);
+            }
         } else if let Some((nonce, _)) = previous {
             self.by_nonce.insert(nonce.clone(), key.to_owned());
             self.by_key.insert(key.to_owned(), (nonce, None));
@@ -5137,15 +5194,23 @@ impl RouteCache {
         Some((key.as_str(), self.is_open(key)))
     }
 
-    /// The request a reply ID names, and whether its capture was open when last read: the
-    /// owner of a reply alias, or of the nonce of `<nonce>_<ordinal>`.
+    /// The request a reply ID names, and whether that request is capturable from this pane:
+    /// the owner of a reply alias, or of the nonce of `<nonce>_<ordinal>`. A known route
+    /// stays known whatever the answer to the second half is. Closed and retired requests
+    /// are not pane targets, and neither is an open bound-thread request (#3073
+    /// bound-thread-reply-reader), but `None` would call all three unknown and buy a full
+    /// recovery read for a marker the bridge can already place; not capturable reads as
+    /// stale instead, which is a quiet no-op.
     fn identifier_route(&self, identifier: &str) -> Option<(&str, bool)> {
         let key = if chat_runtime::parse_reply_alias(identifier).is_some() {
             self.by_alias.get(identifier)?
         } else {
             self.by_nonce.get(identifier.rsplit_once('_')?.0)?
         };
-        Some((key.as_str(), self.is_open(key)))
+        Some((
+            key.as_str(),
+            self.is_open(key) && self.pane_keys.contains(key),
+        ))
     }
 
     /// The reply ID a log line names the reply numbered `ordinal` of request `key` by: the
@@ -5412,15 +5477,37 @@ impl StopState {
 }
 
 struct StopRuntime<'a> {
-    stop: &'a StopState,
+    stop: Option<&'a StopState>,
     origin: Instant,
+    deadline: Option<Instant>,
+    free: Option<Box<StopRuntime<'a>>>,
 }
 
 impl<'a> StopRuntime<'a> {
     fn new(stop: &'a StopState) -> Self {
         Self {
-            stop,
+            stop: Some(stop),
             origin: Instant::now(),
+            deadline: None,
+            free: None,
+        }
+    }
+
+    /// The loop's stop, when there is one, and a deadline for one bound
+    /// reader's agent operations (#3073). A tick has no stop, so the
+    /// deadline is what bounds its lock and screen waits there.
+    fn until(stop: Option<&'a StopState>, deadline: Instant) -> Self {
+        let origin = Instant::now();
+        Self {
+            stop,
+            origin,
+            deadline: Some(deadline),
+            free: Some(Box::new(Self {
+                stop,
+                origin,
+                deadline: None,
+                free: None,
+            })),
         }
     }
 }
@@ -5431,11 +5518,27 @@ impl AgentRuntime for StopRuntime<'_> {
     }
 
     fn sleep(&self, duration: Duration) {
-        self.stop.wait(duration);
+        let duration = self
+            .deadline_remaining()
+            .map_or(duration, |left| duration.min(left));
+        match self.stop {
+            Some(stop) => stop.wait(duration),
+            None => thread::sleep(duration),
+        }
     }
 
     fn cancelled(&self) -> bool {
-        self.stop.is_stopped()
+        self.stop.is_some_and(StopState::is_stopped)
+            || self.deadline.is_some_and(|at| Instant::now() >= at)
+    }
+
+    fn deadline_free(&self) -> Option<&dyn AgentRuntime> {
+        self.free.as_deref().map(|free| free as &dyn AgentRuntime)
+    }
+
+    fn deadline_remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
     fn delivery_wait_chunk(&self) -> Option<Duration> {
@@ -5524,10 +5627,7 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
                 prompt,
                 options,
                 message_id,
-                &chat_runtime::PrintReporter {
-                    runtime: &self.runtime,
-                    printed,
-                },
+                &chat_runtime::PrintReporter::new(&self.runtime, printed),
             )
             .map(|_| ())
             .map_err(|error| {
@@ -5550,10 +5650,7 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
             .drain_with_runtime(
                 agent_name,
                 options,
-                &chat_runtime::PrintReporter {
-                    runtime: &self.runtime,
-                    printed,
-                },
+                &chat_runtime::PrintReporter::new(&self.runtime, printed),
             )
             .map(|result| {
                 for id in result
@@ -5592,10 +5689,7 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
                 prompt,
                 options,
                 message_id,
-                &chat_runtime::PrintReporter {
-                    runtime: &self.runtime,
-                    printed,
-                },
+                &chat_runtime::PrintReporter::new(&self.runtime, printed),
             )
             .map_err(|error| error.to_string())
     }
@@ -5846,8 +5940,49 @@ fn deliver_feedback<A: ManagedApi + ?Sized>(
     stop: Option<&StopState>,
     notes: &TypingNotes,
 ) -> Result<CoordinatorDeliveryResult, ChatRuntimeError> {
-    match stop {
-        Some(stop) => chat_runtime::deliver_fence_feedback_covering(
+    deliver_feedback_scoped(
+        state,
+        manager,
+        &chat_runtime::ReplyScope::Target,
+        unknown_ids,
+        covered_ids,
+        options,
+        stop,
+        None,
+        notes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_feedback_scoped<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+    scope: &chat_runtime::ReplyScope,
+    unknown_ids: &[String],
+    covered_ids: &[(String, String)],
+    options: DrainOptions,
+    stop: Option<&StopState>,
+    deadline: Option<Instant>,
+    notes: &TypingNotes,
+) -> Result<CoordinatorDeliveryResult, ChatRuntimeError> {
+    match (stop, deadline) {
+        (stop, Some(at)) => chat_runtime::deliver_fence_feedback_scoped(
+            state,
+            &TypingWatch {
+                delivery: &CancellableDelivery {
+                    manager,
+                    runtime: StopRuntime::until(stop, at),
+                },
+                notes,
+                state,
+                receipts: stop.and_then(|stop| stop.ack_queue.as_ref()),
+            },
+            scope,
+            unknown_ids,
+            covered_ids,
+            options,
+        ),
+        (Some(stop), None) => chat_runtime::deliver_fence_feedback_scoped(
             state,
             &TypingWatch {
                 delivery: &CancellableDelivery {
@@ -5858,11 +5993,12 @@ fn deliver_feedback<A: ManagedApi + ?Sized>(
                 state,
                 receipts: stop.ack_queue.as_ref(),
             },
+            scope,
             unknown_ids,
             covered_ids,
             options,
         ),
-        None => chat_runtime::deliver_fence_feedback_covering(
+        (None, None) => chat_runtime::deliver_fence_feedback_scoped(
             state,
             &TypingWatch {
                 delivery: manager,
@@ -5870,6 +6006,7 @@ fn deliver_feedback<A: ManagedApi + ?Sized>(
                 state,
                 receipts: None,
             },
+            scope,
             unknown_ids,
             covered_ids,
             options,
@@ -7931,6 +8068,21 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
     )?;
     enqueue_report_backlog(&mut direct_keys, &initial_report, overflowed);
     notes.log(&initial_report);
+    let mut bound = bound_readers::BoundReplyReaders::new(state);
+    {
+        let _step = SlowStep::new("bound reply readers");
+        let report = bound.poll(
+            state,
+            manager,
+            options.delivery,
+            &mut routes,
+            &mut control,
+            true,
+            false,
+        );
+        enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+        notes.log(&report);
+    }
     // The loop looks Herdr's status up after each wait for a pane event, and the first wait on a
     // new subscription returns at once, as `install_output_stream` arms it, so the loop learns the
     // status as soon as its first pass subscribes, or, if that lookup fails, from the first of
@@ -8042,6 +8194,26 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
         }
         send_parent_notices(state, manager);
         end_dead_bindings(state, manager, sweep_deferral);
+        {
+            let _step = SlowStep::new("bound reply readers");
+            let report = bound.poll(
+                state,
+                manager,
+                options.delivery,
+                &mut routes,
+                &mut control,
+                false,
+                // Sync before any pass this round may compose a prompt:
+                // queued keys, an overflow rescan, a due retry scan, or a
+                // reconciliation.
+                !direct_keys.is_empty()
+                    || overflowed.load(Ordering::SeqCst)
+                    || watch.due()
+                    || Instant::now() >= next_reconciliation,
+            );
+            enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+            notes.log(&report);
+        }
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         // A rescan tries every prompt waiting to be typed, so a due scan retries none of its own
         // when one runs. Nor does it while the status the loop last learned from Herdr is other
@@ -8267,6 +8439,18 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 options.delivery,
                 outbound(control.transport),
             );
+            let report = bound.poll(
+                state,
+                manager,
+                options.delivery,
+                &mut routes,
+                &mut control,
+                true,
+                false,
+            );
+            enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+            notes.log(&report);
+            bound.watch_step(state, manager, stop, options.delivery, &mut control);
         }
         if let Some(run) = stale_composer.as_mut().filter(|_| scanned) {
             let _step = SlowStep::new("stale composer check");
@@ -8347,6 +8531,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                 turn.report(&report);
                 poll_at = saturated_poll!(&snapshot);
             }
+            bound.prepare_prompts(state, manager.registry());
             let report = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             notes.log(&report);
@@ -8417,13 +8602,18 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
         if let Some(active) = stream.as_mut() {
             let subscribed_pane = active.pane_id().to_owned();
             let timeout = if direct_keys.is_empty() {
-                [poll_at, lookup_retry_at, Some(watch.next_scan)]
-                    .into_iter()
-                    .flatten()
-                    .fold(next_reconciliation, Instant::min)
-                    .saturating_duration_since(Instant::now())
-                    // A quiet loop still turns, so its heartbeat says it is alive.
-                    .min(OWNER_LOOP_WAIT_MAX)
+                [
+                    poll_at,
+                    lookup_retry_at,
+                    bound.next_due(),
+                    Some(watch.next_scan),
+                ]
+                .into_iter()
+                .flatten()
+                .fold(next_reconciliation, Instant::min)
+                .saturating_duration_since(Instant::now())
+                // A quiet loop still turns, so its heartbeat says it is alive.
+                .min(OWNER_LOOP_WAIT_MAX)
             } else {
                 Duration::ZERO
             };
@@ -8547,6 +8737,10 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                                 notes.log(&report);
                                 turn.report(&report);
                                 poll_at = saturated_poll!(&snapshot);
+                                // A request the provider admitted during
+                                // the wait has no notice taken yet, so sync
+                                // before this pass may prompt it.
+                                bound.prepare_prompts(state, manager.registry());
                                 let recovery = recover_pass(
                                     state,
                                     manager,
@@ -9173,6 +9367,20 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
     // Poll the event log before any prompt of this pass is composed, so its reply mode
     // reflects whether the log is followed now (#1974, per-prompt with no restart).
     let _ = state.transcript_blocks();
+    let mut bound = bound_readers::BoundReplyReaders::new(state);
+    {
+        let report = bound.poll(
+            state,
+            manager,
+            options.delivery,
+            &mut routes,
+            &mut control,
+            true,
+            false,
+        );
+        enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+        notes.log(&report);
+    }
     let recovery = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
     enqueue_report_backlog(&mut direct_keys, &recovery, overflowed);
     starts.note(&recovery);
@@ -9239,6 +9447,25 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         // with no redelivery coming, must not strand the stored
         // answers until the next provider batch (#2953).
         end_dead_bindings(state, manager, sweep_deferral);
+        {
+            let report = bound.poll(
+                state,
+                manager,
+                options.delivery,
+                &mut routes,
+                &mut control,
+                false,
+                // Sync before any pass this round may compose a prompt:
+                // queued keys, an overflow rescan, a due retry scan, or a
+                // reconciliation.
+                !direct_keys.is_empty()
+                    || overflowed.load(Ordering::SeqCst)
+                    || watch.due()
+                    || Instant::now() >= next_reconciliation,
+            );
+            enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+            notes.log(&report);
+        }
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         let retry = watch.due() && {
             headless_scan(
@@ -9352,6 +9579,18 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
                 options.delivery,
                 outbound(control.transport),
             );
+            let report = bound.poll(
+                state,
+                manager,
+                options.delivery,
+                &mut routes,
+                &mut control,
+                true,
+                false,
+            );
+            enqueue_report_backlog(&mut direct_keys, &report, overflowed);
+            notes.log(&report);
+            bound.watch_step(state, manager, stop, options.delivery, &mut control);
             let report = recover_pass(state, manager, options.delivery, &mut routes, &mut control)?;
             enqueue_report_backlog(&mut direct_keys, &report, overflowed);
             starts.note(&report);
@@ -14569,18 +14808,21 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 nonce: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
                 identifier: "AAAAAAAAAAAAAAAAAAAAAA_2".to_owned(),
                 answered: false,
+                pane_target: true,
             },
             ReplyRoute {
                 key: second_key.clone(),
                 nonce: "BBBBBBBBBBBBBBBBBBBBBB".to_owned(),
                 identifier: "BBBBBBBBBBBBBBBBBBBBBB_1".to_owned(),
                 answered: false,
+                pane_target: true,
             },
             ReplyRoute {
                 key: third_key.clone(),
                 nonce: "CCCCCCCCCCCCCCCCCCCCCC".to_owned(),
                 identifier: "CCCCCCCCCCCCCCCCCCCCCC_1".to_owned(),
                 answered: false,
+                pane_target: true,
             },
         ]);
         let old = "  </CHAT_REPLY_AAAAAAAAAAAAAAAAAAAAAA_1>";
@@ -14619,6 +14861,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 nonce: "BBBBBBBBBBBBBBBBBBBBBB".to_owned(),
                 identifier: "BBBBBBBBBBBBBBBBBBBBBB_2".to_owned(),
                 answered: false,
+                pane_target: true,
             }),
         );
         let next_patterns = routes.patterns().expect("advanced patterns");
@@ -14655,12 +14898,14 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 nonce: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
                 identifier: "AAAAAAAAAAAAAAAAAAAAAA_1".to_owned(),
                 answered: false,
+                pane_target: true,
             },
             ReplyRoute {
                 key: second_key,
                 nonce: "BBBBBBBBBBBBBBBBBBBBBB".to_owned(),
                 identifier: "BBBBBBBBBBBBBBBBBBBBBB_7".to_owned(),
                 answered: false,
+                pane_target: true,
             },
         ]);
         let patterns = routes.patterns().expect("route patterns");
@@ -14679,6 +14924,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 nonce: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
                 identifier: "AAAAAAAAAAAAAAAAAAAAAA_2".to_owned(),
                 answered: false,
+                pane_target: true,
             }),
         );
         assert_eq!(routes.key("AAAAAAAAAAAAAAAAAAAAAA_1"), None);
@@ -14697,6 +14943,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 nonce: "CCCCCCCCCCCCCCCCCCCCCC".to_owned(),
                 identifier: "CCCCCCCCCCCCCCCCCCCCCC_1".to_owned(),
                 answered: false,
+                pane_target: true,
             }),
         );
         assert_ne!(
@@ -14732,6 +14979,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 nonce: format!("{index:022x}"),
                 identifier: format!("{index:022x}_999999"),
                 answered: false,
+                pane_target: true,
             })
             .collect::<Vec<_>>();
         let cache = RouteCache::new(routes);
@@ -14770,6 +15018,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             nonce: "AAAAAAAAAAAAAAAAAAAAAA".to_owned(),
             identifier: "AAAAAAAAAAAAAAAAAAAAAA_.*".to_owned(),
             answered: false,
+            pane_target: true,
         }]);
         assert!(invalid.patterns().is_err());
         let over_budget = RouteCache::new(
@@ -14779,6 +15028,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                     nonce: format!("{index:022x}"),
                     identifier: format!("{index:022x}_999999"),
                     answered: false,
+                    pane_target: true,
                 })
                 .collect(),
         );
@@ -15042,6 +15292,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             nonce: "BBBBBBBBBBBBBBBBBBBBBB".to_owned(),
             identifier: long_id.to_owned(),
             answered: false,
+            pane_target: true,
         }]);
         let legacy_text = format!("<CHAT_REPLY_{long_id}>\nanswer\n</CHAT_REPLY_{long_id}>\n");
         assert!(next_saturated_poll(&legacy, &legacy_text, SATURATED_POLL_INTERVAL).is_none());
@@ -15698,12 +15949,72 @@ arrive after it; chat provider worker panicked"
             alias: None,
             current_identifier: Some("AAAAAAAAAAAAAAAAAAAAAA_2".to_owned()),
             answered: true,
+            pane_target: true,
         }]);
         routes.replace(&key, None);
         assert_eq!(
             refresh_matched_route(&state, &mut routes, "AAAAAAAAAAAAAAAAAAAAAA_1")
                 .expect("stale route"),
             MatchedRoute::Stale
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn an_open_bound_route_in_the_target_pane_is_known_and_captures_nothing() {
+        // #3073 bound-thread-reply-reader: the target's cache knows an
+        // open bound-thread request, because its marker can sit in the
+        // target's pane, but that pane mustn't answer it. The route
+        // therefore reads as known and not capturable, and a direct
+        // capture of its marker is a quiet no-op — no reply, and no
+        // recovery read of the kind an unknown nonce asks for.
+        let (state, key, root) = state_with_request();
+        let mut route = state
+            .next_reply_route(&key)
+            .expect("route")
+            .expect("active route");
+        route.pane_target = false;
+        let identifier = route.identifier.clone();
+        let mut routes = RouteCache::new(vec![route]);
+        assert!(routes.is_open(&key), "the bound request is still open");
+        assert_eq!(
+            routes.identifier_route(&identifier),
+            Some((key.as_str(), false))
+        );
+        assert_eq!(
+            routes.key(&identifier),
+            None,
+            "patterns and saturation stay scoped to pane targets"
+        );
+        let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+            .expect("construct client");
+        let manager = ManagedAgents::new(&client, &root.join("registry")).expect("manager");
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        let text = format!("<CHAT_REPLY_{identifier}>\nbound answer\n</CHAT_REPLY_{identifier}>\n");
+        let report = capture_direct(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &identifier,
+            SnapshotInput {
+                text: &text,
+                truncated: false,
+                revision: Some(1),
+            },
+            &mut control,
+        )
+        .expect("direct capture");
+        assert!(report.captured.is_empty(), "{report:?}");
+        assert!(!report.recovery_requested, "{report:?}");
+        assert!(report.notes.is_empty(), "{report:?}");
+        assert!(
+            state.next_reply_route(&key).expect("route").is_some(),
+            "the bound request itself stays open for its own reader"
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
@@ -27412,6 +27723,207 @@ request. No open chat request has been sent to you."]
         );
     }
 
+    #[test]
+    fn a_bound_pane_and_headless_agent_are_harvested_and_recorded() {
+        // #3073: the service keeps a reader for each bound agent with open
+        // requests. A pane agent's screen block and a headless agent's log
+        // block both land, a delayed recheck stores neither again, and
+        // status names each source without a raw token.
+        let fixture = crate::subagents::tests::Fixture::new();
+        fixture.start(None);
+        fixture.use_pane("bound3073pane");
+        fixture
+            .manager()
+            .start(
+                "liaison",
+                &fixture.root,
+                crate::subagents::StartOptions {
+                    workspace_id: Some("workspace".to_owned()),
+                    harness: "claude".to_owned(),
+                    ..crate::subagents::StartOptions::default()
+                },
+            )
+            .expect("start bound pane agent");
+        fixture
+            .manager()
+            .start_headless(
+                "quiet",
+                &fixture.root,
+                crate::subagents::HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    ..crate::subagents::HeadlessStart::default()
+                },
+            )
+            .expect("register bound headless agent");
+        let (root, state) = worker_bridge_state(&fixture, true);
+        let state =
+            state.with_latency_profile(Some(fixture.manager().registry().to_path_buf()), false);
+        let batch = |sequence: u64, id: &str, thread: &str, text: &str| {
+            let message = InboundMessage::new(
+                ChannelId::new("spaces/example").expect("channel"),
+                MessageId::new(format!("spaces/example/messages/{id}")).expect("message"),
+                ThreadId::new(format!("spaces/example/threads/{thread}")).expect("thread"),
+                SenderId::new("users/owner").expect("sender"),
+                text,
+                "2026-09-21T12:00:00Z",
+                false,
+            )
+            .expect("message");
+            DeliveryBatch::new(
+                EventSequence::new(sequence).expect("sequence"),
+                ProviderCursor::new(format!("cursor-{id}")).expect("cursor"),
+                DeliveryId::new(format!("delivery-{id}")).expect("delivery"),
+                vec![CommittableEvent::message_created(message)],
+            )
+            .expect("batch")
+        };
+        let pane_key = state
+            .admit_batch(&batch(1, "a", "a", "!@liaison hello liaison"))
+            .expect("bind pane")
+            .new_request_keys[0]
+            .clone();
+        let log_key = state
+            .admit_batch(&batch(2, "b", "b", "!@quiet hello quiet"))
+            .expect("bind headless")
+            .new_request_keys[0]
+            .clone();
+        // The sync that precedes prompt composition proves both readers,
+        // so neither prompt ships marker lines ahead of one.
+        let manager = fixture.manager();
+        let mut bound = bound_readers::BoundReplyReaders::new(&state);
+        bound.prepare_prompts(&state, manager.registry());
+        // Prompt and deliver both through a recording delivery, so no fake
+        // pane typing stands between the reader and its blocks.
+        let delivery = RecordingDelivery::default();
+        for key in [&pane_key, &log_key] {
+            chat_runtime::deliver_request_with(&state, &delivery, key, DrainOptions::default())
+                .expect("deliver bound");
+        }
+        let prompts = delivery.prompts.lock().expect("prompts").clone();
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| prompt.contains("CHAT_REPLY_") && !prompt.contains("--file")),
+            "{prompts:?}"
+        );
+        // The headless log gains its block after delivery.
+        let directory = fixture.manager().agent_directory("quiet");
+        let events = crate::headless::events::directory(&directory);
+        let mut writer = crate::headless::events::EventWriter::open(&events, "quiet").expect("log");
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_002>\nFrom the bound log.\n</CHAT_REPLY_002>"}),
+            )
+            .expect("append");
+        drop(writer);
+        *fixture.client.screen.lock().expect("screen") =
+            Some("<CHAT_REPLY_001>\nFrom the bound screen.\n</CHAT_REPLY_001>\n".to_owned());
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        // Bound IDs arm no target subscription.
+        assert!(
+            !routes
+                .patterns()
+                .expect("patterns")
+                .iter()
+                .any(|pattern| pattern.contains("001") || pattern.contains("002")),
+            "{:?}",
+            routes.patterns()
+        );
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        let report = bound.poll(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            true,
+            true,
+        );
+        assert_eq!(report.captured.len(), 2, "{report:?}");
+        assert!(state.has_unsent_reply(&pane_key));
+        assert!(state.has_unsent_reply(&log_key));
+        // A delayed forced recheck of the same screen and log is a no-op.
+        let again = bound.poll(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut control,
+            true,
+            true,
+        );
+        assert!(again.captured.is_empty(), "{again:?}");
+        let status = state.status().expect("status");
+        let sources = &status["bound_reply_sources"];
+        assert_eq!(
+            sources["readers"].as_array().expect("readers").len(),
+            2,
+            "{sources}"
+        );
+        assert!(
+            sources
+                .to_string()
+                .contains("headless event log of bound agent quiet"),
+            "{sources}"
+        );
+        assert!(sources.to_string().contains("liaison"), "{sources}");
+        assert!(
+            !sources.to_string().contains("\"token\""),
+            "no raw token: {sources}"
+        );
+        // A replacement under the resolved name refuses inside the manager
+        // load, before a screen is read or a prompt is typed.
+        {
+            let _expected = manager.expect_agent(&["liaison".to_owned()], "t-replaced");
+            let runtime = StopRuntime::until(None, Instant::now() + Duration::from_secs(5));
+            let error = manager
+                .peek_capture_with_runtime("liaison", 20, &runtime)
+                .expect_err("a replacement is not read");
+            assert!(error.to_string().contains("was replaced"), "{error}");
+            assert!(manager
+                .message_state_with_runtime("liaison", "m", &runtime)
+                .is_err());
+        }
+        // A spent reader deadline cancels waits, while its typing runtime
+        // stays live so a prompt already typing finishes.
+        let spent = StopRuntime::until(None, Instant::now());
+        assert!(AgentRuntime::cancelled(&spent));
+        assert_eq!(spent.deadline_remaining(), Some(Duration::ZERO));
+        assert!(!spent.deadline_free().expect("typing").cancelled());
+        // A restart with no bound request replaces its predecessor's
+        // document, and an oversized document becomes a degraded summary.
+        let mut configuration = crate::chat_runtime::tests::config();
+        configuration.agent_name = "worker".to_owned();
+        let fresh = BridgeState::initialize(&fixture.root.join("chat-stale"), configuration)
+            .expect("fresh state");
+        fresh.note_bound_reply_sources(&json!({
+            "schema": 1, "agent": "worker",
+            "readers": [{"agent": "gone"}], "problems": [], "limits": {},
+            "written_at_millis": 1
+        }));
+        bound_readers::BoundReplyReaders::new(&fresh).prepare_prompts(&fresh, manager.registry());
+        let sources = fresh.bound_reply_sources().expect("sources");
+        assert_eq!(sources["readers"], json!([]), "{sources}");
+        fresh.note_bound_reply_sources(&json!({
+            "schema": 1, "agent": "worker",
+            "readers": [{"agent": "gone", "reason": "x".repeat(1_100_000)}],
+            "problems": [], "limits": {}, "written_at_millis": 2
+        }));
+        let sources = fresh.bound_reply_sources().expect("summary");
+        assert_eq!(
+            sources["problems"][0]["problem"], "sources-oversized",
+            "{sources}"
+        );
+        let _ = root;
+    }
+
     /// What the driver of `a_service_that_offers_chat_reply_sends_each_reply_it_stores_at_once`
     /// found at each step, kept to be checked after the owner loop stops, since a panic in the
     /// driver would leave the loop running.
@@ -30318,6 +30830,7 @@ has been seen working and is idle again, or for 1s if it is not seen working"),
                 nonce: "m".repeat(22),
                 current_identifier: Some("5002".to_owned()),
                 answered: false,
+                pane_target: true,
                 alias: Some("5002".to_owned()),
             },
             ReplyRouteEntry {
@@ -30325,6 +30838,7 @@ has been seen working and is idle again, or for 1s if it is not seen working"),
                 nonce: nonce.clone(),
                 current_identifier: Some(format!("{nonce}_3")),
                 answered: true,
+                pane_target: true,
                 alias: None,
             },
         ]);

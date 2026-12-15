@@ -74,7 +74,6 @@ impl Deregistration {
             _ => None,
         }
     }
-
 }
 
 /// Whether any journal entry stands. Only a proved absence is

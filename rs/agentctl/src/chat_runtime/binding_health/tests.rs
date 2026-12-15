@@ -15,6 +15,7 @@ fn agent(name: &str, token: &str, lifecycle: &str) -> BindingRegistryAgent {
         adapter: "herdr".to_owned(),
         harness: "codex".to_owned(),
         paused: false,
+        pane_id: None,
     }
 }
 

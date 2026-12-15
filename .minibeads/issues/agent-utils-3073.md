@@ -1,6 +1,6 @@
 ---
 title: 'bound-thread-reply-reader: harvest marker replies from a bound-thread agent'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 labels:
@@ -65,3 +65,19 @@ The work is the reader lifecycle, not the prompt branch:
 Until this lands, a bound prompt keeps the explicit command and says nothing
 printed reaches the chat, because for that agent it is true. Do not ship the
 marker prompt ahead of the reader.
+
+## Resolution
+
+[pluto_preview_int] Implemented in the Rust edition. The service keeps one
+bounded reader for each bound agent with open requests, using the target's
+transcript, screen, headless log and session-history architecture, scoped
+to exact request keys. It keeps the prompt gate, content dedup, delayed
+recheck, late-block, capture-miss, held and routing rules; idle reminders
+and mid-turn notices stay target-only for the reason the guide states.
+Renamed, revived, stopped, missing, unreadable, ambiguous, unknown, pane-
+gone, no-transcript, headless, cloud, conflicting and over-limit cases are
+recorded honestly in `bound_reply_sources`. Forced command-only replies
+capture nothing, and `--file` is only the worst fallback or that mode.
+`chat rebind-thread` (#3058 chat-rebind-thread) already covers an
+existing thread, so no second command was added. The Python edition has
+no bound threads.

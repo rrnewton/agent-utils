@@ -80,9 +80,9 @@ pub(crate) use reply_notices::{compose_notice, PendingNotice};
 #[cfg(test)]
 pub(crate) use reply_reminders::REPLY_REMINDER_FILE;
 pub(crate) use reply_reminders::{
-    compose_reminder, deliver_reminder, record_reminder_outcome, settle_reminder, PendingReminder,
-    RemindedRequest, ReminderCandidate, ReminderOutcome, ReplyReminderRecord,
-    MAX_REPLY_REMINDER_AGE,
+    compose_reminder, deliver_reminder, deliver_reminder_scoped, record_reminder_outcome,
+    settle_reminder, PendingReminder, RemindedRequest, ReminderCandidate, ReminderOutcome,
+    ReplyReminderRecord, MAX_REPLY_REMINDER_AGE,
 };
 
 const STATE_VERSION: u32 = 1;
@@ -6443,6 +6443,8 @@ type HeldScreenBlocks = BTreeMap<[u8; 32], (u64, bool)>;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ScreenTableRefusal {
     pub(crate) key: String,
+    /// The agent whose screen held it, so its notice goes to that agent.
+    pub(crate) agent: String,
     pub(crate) identifier: String,
     /// When a capture first read the block, in Unix milliseconds.
     pub(crate) first_seen_millis: u64,
@@ -6493,6 +6495,9 @@ pub struct ReplyRoute {
     pub identifier: String,
     /// Whether the request has stored at least one reply.
     pub answered: bool,
+    /// Whether this route belongs to the bridge target's pane (#3073). A
+    /// bound route stays known for logging, but arms no target subscription.
+    pub pane_target: bool,
 }
 
 /// One retained nonce route, including closed routes that must remain stale rather than unknown.
@@ -6510,6 +6515,8 @@ pub struct ReplyRouteEntry {
     /// Whether the request has stored at least one reply, as `ReplyRoute::answered` says. A
     /// closed or retired route reports `false`; only open routes use it.
     pub answered: bool,
+    /// Whether this route belongs to the bridge target's pane (#3073).
+    pub pane_target: bool,
 }
 
 /// One relay post dispatched to its channel's configured command during
@@ -7204,6 +7211,97 @@ pub(crate) trait CoordinatorDelivery {
     }
 }
 
+/// Which agent one reply capture, routing notice, or capture-miss check reads
+/// (#3073 bound-thread-reply-reader). The bridge target's scope is every
+/// request with no bound agent, plus a thread bound to the target under its
+/// current configured name. A bound scope names the current agent the service
+/// resolved and the exact requests it resolved for that agent, each with
+/// the stored name and generation token the request held at sync, because
+/// a request can keep a pre-rename name or an earlier token. That pair,
+/// not the key alone, is the isolation boundary: a request rebound after
+/// sync is no longer this reader's, however familiar its key looks, and
+/// capture judges it again under the state lock.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum ReplyScope {
+    Target,
+    Bound {
+        /// The current registered name to read and to type notices to.
+        agent: String,
+        /// A stable, body-free identity for this reader's feedback record.
+        id: String,
+        /// The open bound requests resolved to `agent` at the last sync,
+        /// by key, with the binding each held then.
+        requests: BTreeMap<String, BoundRequestIdentity>,
+    },
+}
+
+impl ReplyScope {
+    pub(crate) fn agent<'a>(&'a self, state: &'a BridgeState) -> &'a str {
+        match self {
+            Self::Target => &state.config.agent_name,
+            Self::Bound { agent, .. } => agent,
+        }
+    }
+
+    fn contains(&self, state: &BridgeState, record: &RequestRecord) -> bool {
+        match self {
+            Self::Target => state.pane_target(record),
+            Self::Bound { requests, .. } => requests
+                .get(&record.key)
+                .is_some_and(|identity| identity.matches(record)),
+        }
+    }
+
+    pub(crate) fn contains_key(&self, state: &BridgeState, key: &str) -> bool {
+        state
+            .read_request(key)
+            .is_ok_and(|record| self.contains(state, &record))
+    }
+}
+
+/// The binding one bound request held when a reader resolved it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BoundRequestIdentity {
+    pub(crate) stored_agent: String,
+    pub(crate) token: Option<String>,
+}
+
+impl BoundRequestIdentity {
+    fn matches(&self, record: &RequestRecord) -> bool {
+        record.target_agent.as_deref() == Some(self.stored_agent.as_str())
+            && record.target_token == self.token
+    }
+}
+
+/// What the last reader sync proved about one bound request's prompt:
+/// marker lines only where a reader and a readable source stand, and the
+/// explicit command everywhere else (#3073).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BoundReplyMode {
+    pub(crate) identity: BoundRequestIdentity,
+    pub(crate) command_only: bool,
+    pub(crate) reason: String,
+}
+
+/// One open bound request as the service's reader sync needs it (#3073). No
+/// message text leaves the runtime in this shape.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BoundReplyRequest {
+    pub(crate) key: String,
+    pub(crate) stored_agent: String,
+    pub(crate) token: Option<String>,
+    pub(crate) reply_id: String,
+}
+
+impl BoundReplyRequest {
+    pub(crate) fn identity(&self) -> BoundRequestIdentity {
+        BoundRequestIdentity {
+            stored_agent: self.stored_agent.clone(),
+            token: self.token.clone(),
+        }
+    }
+}
+
 /// The open requests whose prompt has not reached the coordinator, or may not have, among those
 /// with a reply alias: [`BridgeState::prompt_gate`] finds them. The coordinator never saw an
 /// unprompted request's prompt, so it did not write a block under that alias as the request's
@@ -7346,10 +7444,7 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
             prompt,
             options,
             message_id,
-            &PrintReporter {
-                runtime: &agent::SystemRuntime::default(),
-                printed,
-            },
+            &PrintReporter::new(&agent::SystemRuntime::default(), printed),
         )
         .map(|_| ())
         .map_err(|error| {
@@ -7368,10 +7463,7 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
             self,
             agent_name,
             options,
-            &PrintReporter {
-                runtime: &agent::SystemRuntime::default(),
-                printed,
-            },
+            &PrintReporter::new(&agent::SystemRuntime::default(), printed),
         )
         .map(|result| {
             for id in result
@@ -7411,10 +7503,7 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
             prompt,
             options,
             message_id,
-            &PrintReporter {
-                runtime: &agent::SystemRuntime::default(),
-                printed,
-            },
+            &PrintReporter::new(&agent::SystemRuntime::default(), printed),
         )
         .map_err(|error| error.to_string())
     }
@@ -7458,6 +7547,17 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
 pub(crate) struct PrintReporter<'a> {
     pub(crate) runtime: &'a dyn agent::AgentRuntime,
     pub(crate) printed: &'a dyn Fn(&str),
+    free: std::sync::OnceLock<Option<Box<PrintReporter<'a>>>>,
+}
+
+impl<'a> PrintReporter<'a> {
+    pub(crate) fn new(runtime: &'a dyn agent::AgentRuntime, printed: &'a dyn Fn(&str)) -> Self {
+        Self {
+            runtime,
+            printed,
+            free: std::sync::OnceLock::new(),
+        }
+    }
 }
 
 impl agent::AgentRuntime for PrintReporter<'_> {
@@ -7484,6 +7584,23 @@ impl agent::AgentRuntime for PrintReporter<'_> {
 
     fn withdraws_unaccepted(&self, message_id: &str) -> bool {
         self.runtime.withdraws_unaccepted(message_id)
+    }
+
+    fn deadline_free(&self) -> Option<&dyn agent::AgentRuntime> {
+        // Typing keeps the printed callback, so a receipt is not lost
+        // when a prompt finishes after the caller's deadline (#3073).
+        self.free
+            .get_or_init(|| {
+                self.runtime
+                    .deadline_free()
+                    .map(|runtime| Box::new(PrintReporter::new(runtime, self.printed)))
+            })
+            .as_deref()
+            .map(|free| free as &dyn agent::AgentRuntime)
+    }
+
+    fn deadline_remaining(&self) -> Option<Duration> {
+        self.runtime.deadline_remaining()
     }
 }
 
@@ -7593,6 +7710,11 @@ pub struct BridgeState {
     who_status_probe: Option<Arc<dyn who::WhoStatusProbe>>,
     // Where that transcript reader last found the text, shared with it; also process-local.
     reply_source: Option<crate::chat_transcript::SharedReplySource>,
+    // What the service's last reader sync proved for each open bound
+    // request (#3073). Absence proves no reader in this process, so a
+    // prompt then gives the explicit command, never marker lines ahead
+    // of a reader.
+    bound_reply_modes: Arc<std::sync::Mutex<BTreeMap<String, BoundReplyMode>>>,
     // Screen blocks held back while a transcript is followed: when a capture first read each,
     // by `transcript_digest`, and whether it was refused; also process-local.
     screen_held: Arc<std::sync::Mutex<HeldScreenBlocks>>,
@@ -7744,6 +7866,7 @@ impl BridgeState {
                 root.join("retirement-receipts"),
                 "chat retirement receipt directory",
             ),
+            (root.join("fence-feedback"), "chat fence feedback directory"),
         ] {
             agent::create_private_directory(&directory, label, true, true)?;
         }
@@ -7781,6 +7904,7 @@ impl BridgeState {
             transcript_replies: None,
             who_status_probe: None,
             reply_source: None,
+            bound_reply_modes: Arc::default(),
             screen_held: Arc::default(),
             screen_refusals: Arc::default(),
             transcript_settled: Arc::default(),
@@ -7827,6 +7951,7 @@ impl BridgeState {
                 root.join("retirement-receipts"),
                 "chat retirement receipt directory",
             ),
+            (root.join("fence-feedback"), "chat fence feedback directory"),
             (root.join("bang-posts"), "chat bang post directory"),
         ] {
             if fs::symlink_metadata(&directory).is_err() {
@@ -7913,6 +8038,7 @@ impl BridgeState {
             transcript_replies: None,
             who_status_probe: None,
             reply_source: None,
+            bound_reply_modes: Arc::default(),
             screen_held: Arc::default(),
             screen_refusals: Arc::default(),
             transcript_settled: Arc::default(),
@@ -8199,13 +8325,18 @@ impl BridgeState {
     /// its transcript recorded from the start of the delivery, and the first tool call after
     /// that prompt (or after delivery) and before `until`. `unavailable` while no transcript is
     /// followed.
-    fn turn_timing_now(&self, record: &RequestRecord, until: u64) -> TurnTiming {
+    fn turn_timing_with(
+        &self,
+        record: &RequestRecord,
+        until: u64,
+        marks: Option<&crate::chat_transcript::SharedTurnMarks>,
+    ) -> TurnTiming {
         let unavailable = || TurnTiming {
             split: "unavailable".to_owned(),
             turn_started_at_millis: None,
             first_tool_at_millis: None,
         };
-        let (Some(marks), Some(delivered)) = (&self.turn_marks, record.delivered_at_millis) else {
+        let (Some(marks), Some(delivered)) = (marks, record.delivered_at_millis) else {
             return unavailable();
         };
         let marks = marks
@@ -8409,39 +8540,48 @@ impl BridgeState {
         let Some(source) = self.transcript_replies.as_ref() else {
             return;
         };
-        // Only a closing marker alone on its row (after a harness's bullet, if any) can end a
-        // block; one inside a line, as in a request prompt's own instructions, cannot.
-        let mut identifiers = Vec::new();
-        for line in rendered.lines() {
-            let line = line.trim();
-            let line = ['⏺', '●', '•', '◆']
-                .iter()
-                .find_map(|bullet| line.strip_prefix(*bullet))
-                .map_or(line, str::trim_start);
-            let Some(identifier) = line
-                .strip_prefix("</CHAT_REPLY_")
-                .and_then(|rest| rest.strip_suffix('>'))
-                .filter(|identifier| {
-                    !identifier.is_empty()
-                        && identifier
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                })
-            else {
-                continue;
-            };
-            if !identifiers.iter().any(|known| known == identifier) {
-                identifiers.push(identifier.to_owned());
-            }
-        }
-        if !identifiers.is_empty() {
-            source
+        settle_reader(
+            &mut **source
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .settle(&identifiers);
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            rendered,
+        );
+    }
+}
+
+/// [`BridgeState::settle_transcript`] for a bound agent's own reader.
+pub(crate) fn settle_reader(source: &mut dyn TranscriptReplies, rendered: &str) {
+    // Only a closing marker alone on its row (after a harness's bullet, if any) can end a
+    // block; one inside a line, as in a request prompt's own instructions, cannot.
+    let mut identifiers = Vec::new();
+    for line in rendered.lines() {
+        let line = line.trim();
+        let line = ['⏺', '●', '•', '◆']
+            .iter()
+            .find_map(|bullet| line.strip_prefix(*bullet))
+            .map_or(line, str::trim_start);
+        let Some(identifier) = line
+            .strip_prefix("</CHAT_REPLY_")
+            .and_then(|rest| rest.strip_suffix('>'))
+            .filter(|identifier| {
+                !identifier.is_empty()
+                    && identifier
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
+        else {
+            continue;
+        };
+        if !identifiers.iter().any(|known| known == identifier) {
+            identifiers.push(identifier.to_owned());
         }
     }
+    if !identifiers.is_empty() {
+        source.settle(&identifiers);
+    }
+}
 
+impl BridgeState {
     /// Every reply block the transcript holds, at least `grace` old at `now_millis`, that no
     /// capture stored (#2205 agentctl-chat-headless-midturn-replies-lost): a block addressed
     /// to a delivered request this bridge admitted and still retains (by its assigned ID, a
@@ -8454,10 +8594,26 @@ impl BridgeState {
     /// alias range cannot decide it alone, because a bridge with no range configured could
     /// have assigned any number, so the retained request is the proof. A block with no time,
     /// or younger than the grace, is never judged.
+    #[cfg(test)]
     pub(crate) fn printed_unsent_blocks(
         &self,
         now_millis: u64,
         grace: Duration,
+    ) -> Result<Vec<PrintedUnsent>> {
+        let transcript = self.transcript_blocks();
+        self.printed_unsent_blocks_scoped(now_millis, grace, &ReplyScope::Target, &transcript)
+    }
+
+    /// [`Self::printed_unsent_blocks`] in one agent's transcript (#3073).
+    /// Attribution still sees every request, so a block continuing another
+    /// agent's run is dropped, and a block naming no retained request
+    /// earns no entry anywhere (#3093 foreign-marker-miss).
+    pub(crate) fn printed_unsent_blocks_scoped(
+        &self,
+        now_millis: u64,
+        grace: Duration,
+        scope: &ReplyScope,
+        transcript: &[TranscriptBlock],
     ) -> Result<Vec<PrintedUnsent>> {
         // Under forced command-only replies nothing is captured, so no printed
         // block is judged unsent here: the capture-miss watch still warns from
@@ -8503,9 +8659,8 @@ impl BridgeState {
                 .map(|(record, _)| (record.reply_nonce.clone(), record.next_reply_ordinal)),
             &aliases,
         );
-        let transcript = self.transcript_blocks();
         let block_nonces = transcript_block_nonces(
-            &transcript,
+            transcript,
             &known_nonces,
             &aliases,
             &self.config.reply_alias_numbers(),
@@ -8523,7 +8678,8 @@ impl BridgeState {
             let Some(record) = (*named).and_then(|nonce| by_nonce.get(nonce)) else {
                 continue;
             };
-            if record.reply_closed
+            if !scope.contains(self, record)
+                || record.reply_closed
                 || record.phase != RequestPhase::Delivered
                 || record
                     .delivered_at_millis
@@ -8569,6 +8725,16 @@ impl BridgeState {
     /// was written). They are warned about, never posted; `chat late-blocks`
     /// lists them so nothing is unreachable.
     pub fn late_continuation_blocks(&self) -> Result<Vec<LateContinuation>> {
+        let transcript = self.transcript_blocks();
+        self.late_continuation_blocks_scoped(&ReplyScope::Target, &transcript)
+    }
+
+    /// [`Self::late_continuation_blocks`] in one agent's transcript (#3073).
+    pub(crate) fn late_continuation_blocks_scoped(
+        &self,
+        scope: &ReplyScope,
+        transcript: &[TranscriptBlock],
+    ) -> Result<Vec<LateContinuation>> {
         let _snapshot = self.lock_state_snapshot()?;
         let records = self.request_records()?;
         let aliases = self.alias_routes_all();
@@ -8587,9 +8753,8 @@ impl BridgeState {
                 .map(|(record, _)| (record.reply_nonce.clone(), record.next_reply_ordinal)),
             &aliases,
         );
-        let transcript = self.transcript_blocks();
         let block_nonces = transcript_block_nonces(
-            &transcript,
+            transcript,
             &known_nonces,
             &aliases,
             &self.config.reply_alias_numbers(),
@@ -8611,7 +8776,10 @@ impl BridgeState {
             let Some(record) = by_nonce.get(nonce) else {
                 continue;
             };
-            if record.reply_closed || record.next_reply_ordinal <= 1 {
+            if !scope.contains(self, record)
+                || record.reply_closed
+                || record.next_reply_ordinal <= 1
+            {
                 continue;
             }
             // As the capture gate judges it (chat-fallback-dedup), not byte equality.
@@ -8671,7 +8839,14 @@ impl BridgeState {
 
     /// Remember that the screen block `body` of request `key` was refused, and queue the
     /// refusal for the owner loop.
-    fn refuse_screen_table(&self, key: &str, identifier: &str, body: &str, first_seen: u64) {
+    fn refuse_screen_table(
+        &self,
+        key: &str,
+        agent: &str,
+        identifier: &str,
+        body: &str,
+        first_seen: u64,
+    ) {
         self.screen_held
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -8681,6 +8856,7 @@ impl BridgeState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(ScreenTableRefusal {
                 key: key.to_owned(),
+                agent: agent.to_owned(),
                 identifier: identifier.to_owned(),
                 first_seen_millis: first_seen,
             });
@@ -8701,13 +8877,30 @@ impl BridgeState {
     }
 
     /// The screen-table refusals not taken yet, oldest first.
+    #[cfg(test)]
     pub(crate) fn take_screen_refusals(&self) -> Vec<ScreenTableRefusal> {
-        std::mem::take(
-            &mut *self
-                .screen_refusals
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
+        self.take_screen_refusals_scoped(&ReplyScope::Target)
+    }
+
+    /// The screen-table refusals of one agent's scope (#3073), leaving every
+    /// other agent's for its own watch.
+    pub(crate) fn take_screen_refusals_scoped(
+        &self,
+        scope: &ReplyScope,
+    ) -> Vec<ScreenTableRefusal> {
+        let mut held = self
+            .screen_refusals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut taken = Vec::new();
+        held.retain(|refusal| {
+            let own = refusal.agent == scope.agent(self) && scope.contains_key(self, &refusal.key);
+            if own {
+                taken.push(refusal.clone());
+            }
+            !own
+        });
+        taken
     }
 
     /// The transcript blocks captures already settled; see [`transcript_digest`].
@@ -11927,6 +12120,9 @@ impl BridgeState {
         status["repoint"] = self.repoint_status_locked();
         // How the last prompt asked for replies (#896 chat-receipt-needs-evidence).
         status["reply_path"] = self.recorded_reply_path().unwrap_or(Value::Null);
+        // Each bound agent's reader and source (#3073), as the service last
+        // recorded them; null until a service with bound readers has run.
+        status["bound_reply_sources"] = self.bound_reply_sources().unwrap_or(Value::Null);
         // The replies a restart held back as stale (#781 chat-no-stale-replies-on-restart).
         status["held_replies"] = serde_json::to_value(self.held_replies_locked()?)
             .map_err(|error| ChatRuntimeError::invalid(error.to_string()))?;
@@ -13280,26 +13476,26 @@ adding one to the last number in both lines for each later reply.",
             fields.push(format!("message: :email:{number}"));
         }
         let executable = || env::current_exe();
-        // Decided for this delivery, from the target served now (#896, #3055): every target
-        // the bridge reads gets the marker lines, whatever source it reads them from. A bound
-        // thread's agent (#917) always replies by command: the bridge reads only its own
-        // target's screen and transcript, never a bound agent's (#3073).
-        let bound = record.target_agent.is_some();
-        // A forced switch's reason takes precedence in the recorded reply path
-        // (chat-fallback-dedup): it is why nothing is captured at all, which a bound
-        // thread's command-only prompt alone does not say.
-        let (command_only, reply_path_reason) = if let Some(source) = self.command_only_forced {
-            (true, source.reason())
-        } else if bound {
-            (true, "bound thread: replies by the chat reply command")
-        } else {
-            self.reply_mode()
-        };
-        self.record_reply_path(command_only, reply_path_reason);
+        // Decided for this delivery (#896, #3055, #3073): every agent the
+        // bridge reads gets the marker lines, bound agents included where
+        // the last sync proved a reader and a readable source. A forced
+        // switch, a headless target with no reader, and a bound agent with
+        // no proved reader or source command the explicit file instead.
+        let bound = !self.pane_target(&record);
+        let (command_only, reply_path_reason) = self.request_reply_mode(&record);
+        self.record_reply_path_for(
+            command_only,
+            &reply_path_reason,
+            bound
+                .then(|| record.agent_for(&self.config.agent_name))
+                .as_deref(),
+        );
         // Only a command-only prompt names the command (#3055): offering it is
         // reminder-and-notice-only, so a marker prompt never presents a file as an
         // equal alternative to harvesting.
-        let command = if bound {
+        let command = if bound && command_only {
+            // Caller lookup names the bridge target, so a forced bound
+            // prompt keeps the explicit command (#917).
             self.explicit_reply_command(key, &reply_id)
         } else {
             command_only
@@ -13375,6 +13571,121 @@ and running this, once per reply: {command}{sent}"
             self.prompt_header(message, &fields),
             footer.join("\n")
         ))
+    }
+
+    /// Whether the bridge target's own reader owns `record` (#3073): no bound
+    /// agent, or a thread bound to the target under its configured name. A
+    /// bound request that kept a pre-rename name stays with the bound readers,
+    /// which resolve its token, even when that token now names the target.
+    fn pane_target(&self, record: &RequestRecord) -> bool {
+        record
+            .target_agent
+            .as_deref()
+            .is_none_or(|agent| agent == self.config.agent_name)
+    }
+
+    /// Every open request a bound-agent reader may own (#3073), body-free and
+    /// in key order. Raw text expects no reply, so it earns no reader.
+    pub(crate) fn bound_reply_requests(&self) -> Result<Vec<BoundReplyRequest>> {
+        if !self.config.outbound_enabled {
+            return Ok(Vec::new());
+        }
+        let _snapshot = self.lock_state_snapshot()?;
+        let alias_record = self.read_reply_aliases().ok();
+        let aliases = alias_record
+            .as_ref()
+            .map(ReplyAliasRecord::by_key)
+            .unwrap_or_default();
+        let mut requests = self
+            .request_records()?
+            .into_iter()
+            .filter(|(record, _)| {
+                !record.reply_closed && record.raw_text.is_none() && !self.pane_target(record)
+            })
+            .filter_map(|(record, _)| {
+                Some(BoundReplyRequest {
+                    reply_id: current_reply_id(&record, aliases.get(record.key.as_str()).copied()),
+                    key: record.key,
+                    stored_agent: record.target_agent?,
+                    token: record.target_token,
+                })
+            })
+            .collect::<Vec<_>>();
+        requests.sort_by(|left, right| left.key.cmp(&right.key));
+        Ok(requests)
+    }
+
+    /// Record what the last sync proved for each bound request, so the
+    /// next prompt follows it (#3073). Requests absent from `modes` lose
+    /// any older proof, and a mode whose binding no longer matches the
+    /// record proves nothing either: a rebind must not inherit one.
+    pub(crate) fn set_bound_reply_modes(&self, modes: BTreeMap<String, BoundReplyMode>) {
+        *self
+            .bound_reply_modes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = modes;
+    }
+
+    fn bound_reply_mode(&self, record: &RequestRecord) -> (bool, String) {
+        match self
+            .bound_reply_modes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&record.key)
+            .filter(|mode| mode.identity.matches(record))
+        {
+            Some(mode) => (mode.command_only, mode.reason.clone()),
+            None => (
+                true,
+                format!(
+                    "replies are commanded only: no bound-agent reader is proved for {} \
+                     in this process, so nothing printed is captured for it now",
+                    record.target_agent.as_deref().unwrap_or("the bound agent")
+                ),
+            ),
+        }
+    }
+
+    /// The thread ids `scope` owns, so a runaway warning names its own agent.
+    pub(crate) fn scope_threads(&self, scope: &ReplyScope) -> BTreeSet<String> {
+        let Ok(_snapshot) = self.lock_state_snapshot() else {
+            return BTreeSet::new();
+        };
+        self.request_records()
+            .map(|records| {
+                records
+                    .into_iter()
+                    .filter(|(record, _)| scope.contains(self, record))
+                    .map(|(record, _)| record.message.thread_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The reply mode of one request (#3073): a forced switch first, then a
+    /// bound agent's own reader, then the bridge target's mode. A bound
+    /// agent is never commanded merely for being bound. It is commanded
+    /// where the last sync proved no reader or no readable source, or
+    /// where no sync proved either, because marker lines there would
+    /// lose the reply.
+    fn request_reply_mode(&self, record: &RequestRecord) -> (bool, String) {
+        if let Some(source) = self.command_only_forced {
+            return (true, source.reason().to_owned());
+        }
+        if !self.pane_target(record) {
+            // A headless target with no reader does not command its bound
+            // threads: each has its own proved mode.
+            return self.bound_reply_mode(record);
+        }
+        if self.command_only_replies {
+            return (
+                true,
+                "replies are commanded only: the bridge does not read this target's replies"
+                    .to_owned(),
+            );
+        }
+        let (command_only, reason) = self.reply_mode();
+        (command_only, reason.to_owned())
     }
 
     /// Whether this bridge's prompts give only the `chat reply` command, and why (#896
@@ -13463,12 +13774,17 @@ and running this, once per reply: {command}{sent}"
     /// Save the reply path of the prompt being composed as `reply-path.json`, for `chat status`.
     /// Best-effort: a failed write changes nothing about the prompt.
     pub(crate) fn record_reply_path(&self, command_only: bool, reason: &str) {
+        self.record_reply_path_for(command_only, reason, None);
+    }
+
+    fn record_reply_path_for(&self, command_only: bool, reason: &str, bound_agent: Option<&str>) {
         if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
             return;
         }
         let document = serde_json::json!({
             "schema": REPLY_PATH_SCHEMA,
             "agent_name": self.config.agent_name,
+            "bound_agent": bound_agent,
             "command_only": command_only,
             "reason": reason,
             "at_millis": unix_millis(),
@@ -13704,6 +14020,14 @@ and running this, once per reply: {command}{sent}"
     /// `reply_id`, as its prompt would print it, or else the explicit one: a capture-miss notice
     /// prints it (#783 chat-reply-capture-miss).
     pub(crate) fn capture_miss_reply_command(&self, key: &str, reply_id: &str) -> Option<String> {
+        // Caller lookup names the bridge target, so a bound agent's worst
+        // fallback is always the explicit command (#3073).
+        if self
+            .read_request(key)
+            .is_ok_and(|record| !self.pane_target(&record))
+        {
+            return self.explicit_reply_command(key, reply_id);
+        }
         self.reply_command(env::current_exe(), key, reply_id)
             .or_else(|| self.explicit_reply_command(key, reply_id))
     }
@@ -14327,6 +14651,57 @@ and the replies captured for them. The provider's own thread is the complete rec
         gate: &PromptGate,
         after_state_scan: impl FnOnce(),
     ) -> Result<SnapshotCapture> {
+        // The transcript is read before the state lock is taken, so its reads never hold it.
+        let transcript = self.transcript_blocks();
+        let following = self.transcript_following();
+        self.capture_snapshot_scoped_with_hook(
+            rendered,
+            gate,
+            &ReplyScope::Target,
+            transcript,
+            following,
+            self.turn_marks.as_ref(),
+            after_state_scan,
+        )
+    }
+
+    /// [`Self::capture_snapshot_with_gate`] for one agent's scope (#3073),
+    /// with that agent's transcript blocks and turn marks. Every request
+    /// stays recognized, so another agent's ID is a silent no-op here, but
+    /// only `scope`'s requests can store a reply, burn a withheld block, or
+    /// earn routing feedback from this screen.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn capture_snapshot_scoped(
+        &self,
+        rendered: &str,
+        gate: &PromptGate,
+        scope: &ReplyScope,
+        transcript: Vec<TranscriptBlock>,
+        following: bool,
+        marks: Option<&crate::chat_transcript::SharedTurnMarks>,
+    ) -> Result<SnapshotCapture> {
+        self.capture_snapshot_scoped_with_hook(
+            rendered,
+            gate,
+            scope,
+            transcript,
+            following,
+            marks,
+            || {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_snapshot_scoped_with_hook(
+        &self,
+        rendered: &str,
+        gate: &PromptGate,
+        scope: &ReplyScope,
+        transcript: Vec<TranscriptBlock>,
+        following: bool,
+        marks: Option<&crate::chat_transcript::SharedTurnMarks>,
+        after_state_scan: impl FnOnce(),
+    ) -> Result<SnapshotCapture> {
         if !self.config.outbound_enabled {
             return Ok(SnapshotCapture {
                 replies: Vec::new(),
@@ -14341,9 +14716,6 @@ and the replies captured for them. The provider's own thread is the complete rec
                 late_blocks: Vec::new(),
             });
         }
-        // The transcript is read before the state lock is taken, so its reads never hold it.
-        let transcript = self.transcript_blocks();
-        let following = self.transcript_following();
         let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
@@ -14356,7 +14728,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         // A feedback record that cannot be read only disables this filter. Fence feedback reads
         // the record again and reports the failure, so capture itself never stalls on it.
         let reported = self
-            .read_fence_feedback()
+            .read_fence_feedback_scoped(scope)
             .map(|record| record.reported.into_iter().collect::<BTreeSet<_>>())
             .unwrap_or_default();
         after_state_scan();
@@ -14371,12 +14743,12 @@ and the replies captured for them. The provider's own thread is the complete rec
         );
         let nonce_to_key = records
             .iter()
-            .filter(|(record, _)| !record.reply_closed)
+            .filter(|(record, _)| !record.reply_closed && scope.contains(self, record))
             .map(|(record, _)| (record.reply_nonce.clone(), record.key.clone()))
             .collect::<BTreeMap<_, _>>();
         let mut next_by_nonce = records
             .iter()
-            .filter(|(record, _)| !record.reply_closed)
+            .filter(|(record, _)| !record.reply_closed && scope.contains(self, record))
             .map(|(record, _)| (record.reply_nonce.clone(), record.next_reply_ordinal))
             .collect::<BTreeMap<_, _>>();
         // A reply alias record that cannot be read leaves every alias unrecognized, so blocks
@@ -14420,6 +14792,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                             })
                         }),
                         answered: !record.reply_closed && record.next_reply_ordinal > 1,
+                        pane_target: self.pane_target(record),
                         alias,
                         key: record.key.clone(),
                         nonce: record.reply_nonce.clone(),
@@ -14432,6 +14805,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                 nonce: retired.reply_nonce.clone(),
                 current_identifier: None,
                 answered: false,
+                pane_target: false,
             }));
             return Ok(SnapshotCapture {
                 replies: Vec::new(),
@@ -14464,7 +14838,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         )?;
         let open_since = records
             .iter()
-            .filter(|(record, _)| !record.reply_closed)
+            .filter(|(record, _)| !record.reply_closed && scope.contains(self, record))
             .filter_map(|(record, _)| {
                 Some((
                     record.reply_nonce.clone(),
@@ -14556,14 +14930,17 @@ and the replies captured for them. The provider's own thread is the complete rec
                 &withheld,
                 &text,
                 ReplyOrigin::Agent,
-                // The agent whose source this scan chose, stored
-                // with the reply; no generation, because source
-                // and record token are not one snapshot (#3060).
+                // The agent whose source this scan chose, bound agent
+                // included, stored with the reply; no generation,
+                // because source and record token are not one
+                // snapshot (#3060, #3073).
                 Some(&PostContext::agent(
                     AuthorOrigin::CapturedReply,
-                    &self.config.agent_name,
+                    scope.agent(self),
                     None,
                 )),
+                scope.agent(self),
+                marks,
             )?;
             // A refusal may be temporary (a limit reached), so its blocks are weighed again.
             if capture.refused.is_empty() {
@@ -14621,6 +14998,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                             .unwrap_or_else(|| format!("{}_{next_ordinal}", record.reply_nonce))
                     }),
                     answered: !record.reply_closed && next_ordinal > 1,
+                    pane_target: self.pane_target(record),
                     alias,
                 }
             })
@@ -14630,6 +15008,7 @@ and the replies captured for them. The provider's own thread is the complete rec
             nonce: retired.reply_nonce.clone(),
             current_identifier: None,
             answered: false,
+            pane_target: false,
             alias: alias_by_key.get(&retired.request_key).cloned(),
         }));
         Ok(SnapshotCapture {
@@ -14676,10 +15055,33 @@ and the replies captured for them. The provider's own thread is the complete rec
     /// is read after the state lock is released, as [`Self::open_requests`] reads it, so read the
     /// pane first: a request found here with its prompt not typed had it not typed when the pane
     /// was read either.
+    #[cfg(test)]
     pub(crate) fn prompt_gate(
         &self,
         delivery: &dyn CoordinatorDelivery,
         only: Option<&str>,
+    ) -> Result<PromptGate> {
+        self.prompt_gate_filtered(delivery, only, None, None)
+    }
+
+    /// [`Self::prompt_gate`] for one agent's scope (#3073). The queue read
+    /// goes to that agent under its current name, so a renamed bound agent's
+    /// prompt is not judged by the coordinator's queue or by a stale name.
+    pub(crate) fn prompt_gate_scoped(
+        &self,
+        delivery: &dyn CoordinatorDelivery,
+        only: Option<&str>,
+        scope: &ReplyScope,
+    ) -> Result<PromptGate> {
+        self.prompt_gate_filtered(delivery, only, Some(scope), None)
+    }
+
+    fn prompt_gate_filtered(
+        &self,
+        delivery: &dyn CoordinatorDelivery,
+        only: Option<&str>,
+        scope: Option<&ReplyScope>,
+        agent: Option<&str>,
     ) -> Result<PromptGate> {
         let mut gate = PromptGate::default();
         if !self.config.outbound_enabled {
@@ -14705,7 +15107,9 @@ and the replies captured for them. The provider's own thread is the complete rec
         };
         let aliases = alias_record.as_ref().map(ReplyAliasRecord::by_key);
         for record in records {
-            if record.reply_closed
+            if scope.is_some_and(|scope| !scope.contains(self, &record))
+                || agent.is_some_and(|agent| record.agent_for(&self.config.agent_name) != agent)
+                || record.reply_closed
                 || !matches!(
                     record.phase,
                     RequestPhase::Pending | RequestPhase::Submitting
@@ -14716,7 +15120,10 @@ and the replies captured for them. The provider's own thread is the complete rec
             {
                 continue;
             }
-            match delivery.message_state(&self.config.agent_name, &record.delivery_message_id) {
+            let queue_agent = scope
+                .map(|scope| scope.agent(self).to_owned())
+                .unwrap_or_else(|| record.agent_for(&self.config.agent_name));
+            match delivery.message_state(&queue_agent, &record.delivery_message_id) {
                 Ok(None | Some(QueueMessageState::Pending)) => {
                     gate.unprompted.insert(record.key);
                 }
@@ -14811,7 +15218,11 @@ and the replies captured for them. The provider's own thread is the complete rec
     /// delivery records that fault. Each listed request says how far its prompt is known to have
     /// gone, since only one that left the inbox can be the probable target. The queue is read
     /// after the state lock is released.
-    fn open_requests(&self, delivery: &dyn CoordinatorDelivery) -> Result<Vec<OpenRequest>> {
+    fn open_requests(
+        &self,
+        delivery: &dyn CoordinatorDelivery,
+        scope: &ReplyScope,
+    ) -> Result<Vec<OpenRequest>> {
         if !self.config.outbound_enabled {
             return Ok(Vec::new());
         }
@@ -14827,7 +15238,7 @@ and the replies captured for them. The provider's own thread is the complete rec
             .unwrap_or_default();
         let mut open = Vec::new();
         for (record, _) in records {
-            if record.reply_closed {
+            if record.reply_closed || !scope.contains(self, &record) {
                 continue;
             }
             let reach = match record.phase {
@@ -14836,9 +15247,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                 }
                 RequestPhase::Pending if record.delivery_started_at_millis.is_none() => None,
                 RequestPhase::Pending | RequestPhase::Submitting => {
-                    match delivery
-                        .message_state(&self.config.agent_name, &record.delivery_message_id)
-                    {
+                    match delivery.message_state(scope.agent(self), &record.delivery_message_id) {
                         // A prompt set aside untyped never reaches the coordinator.
                         Ok(None | Some(QueueMessageState::Cancelled)) => None,
                         Ok(Some(QueueMessageState::Pending)) => Some(PromptReach::Queued),
@@ -14869,6 +15278,18 @@ and the replies captured for them. The provider's own thread is the complete rec
         Ok(open)
     }
 
+    /// Where one scope's fence feedback record stands (#3073).
+    fn fence_feedback_path(&self, scope: &ReplyScope) -> PathBuf {
+        match scope {
+            ReplyScope::Target => self.root.join("fence-feedback.json"),
+            // One record per bound reader, in the collection's own directory.
+            ReplyScope::Bound { id, .. } => self
+                .root
+                .join("fence-feedback")
+                .join(format!("{:x}.json", Sha256::digest(id.as_bytes()))),
+        }
+    }
+
     /// Record one fence feedback prompt. A prompt the queue still holds stays pending, so later
     /// scans settle it instead of composing another; a settled prompt marks its markers reported,
     /// so no later scan reports them again, even after a restart. The covered entries of
@@ -14876,6 +15297,7 @@ and the replies captured for them. The provider's own thread is the complete rec
     /// crash cannot keep the prompt and lose them.
     fn record_fence_feedback(
         &self,
+        scope: &ReplyScope,
         unavailable: &[String],
         prompt: &str,
         queued: bool,
@@ -14884,7 +15306,7 @@ and the replies captured for them. The provider's own thread is the complete rec
         let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
-        let mut record = self.read_fence_feedback()?;
+        let mut record = self.read_fence_feedback_scoped(scope)?;
         if queued {
             record.pending = Some(PendingFenceFeedback {
                 unavailable: unavailable.to_vec(),
@@ -14900,7 +15322,18 @@ and the replies captured for them. The provider's own thread is the complete rec
         }
         record.cover(covered, &[]);
         record.validate()?;
-        write_document(&self.root.join("fence-feedback.json"), &record)
+        let path = self.fence_feedback_path(scope);
+        if matches!(scope, ReplyScope::Bound { .. }) {
+            if let Some(parent) = path.parent() {
+                agent::create_private_directory(
+                    parent,
+                    "chat fence feedback directory",
+                    true,
+                    true,
+                )?;
+            }
+        }
+        write_document(&path, &record)
     }
 
     /// Record as reported, with no prompt, the covered entries of `covered` that
@@ -14908,6 +15341,7 @@ and the replies captured for them. The provider's own thread is the complete rec
     /// `deliver_fence_feedback_covering`.
     fn record_covered_feedback(
         &self,
+        scope: &ReplyScope,
         covered: &[(String, String)],
         unnamed: &[String],
     ) -> Result<()> {
@@ -14917,16 +15351,32 @@ and the replies captured for them. The provider's own thread is the complete rec
         let state_lock = self.state_lock_for_mutation()?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
-        let mut record = self.read_fence_feedback()?;
+        let mut record = self.read_fence_feedback_scoped(scope)?;
         if !record.cover(covered, unnamed) {
             return Ok(());
         }
         record.validate()?;
-        write_document(&self.root.join("fence-feedback.json"), &record)
+        let path = self.fence_feedback_path(scope);
+        if matches!(scope, ReplyScope::Bound { .. }) {
+            if let Some(parent) = path.parent() {
+                agent::create_private_directory(
+                    parent,
+                    "chat fence feedback directory",
+                    true,
+                    true,
+                )?;
+            }
+        }
+        write_document(&path, &record)
     }
 
+    #[cfg(test)]
     fn read_fence_feedback(&self) -> Result<FenceFeedbackRecord> {
-        let path = self.root.join("fence-feedback.json");
+        self.read_fence_feedback_scoped(&ReplyScope::Target)
+    }
+
+    fn read_fence_feedback_scoped(&self, scope: &ReplyScope) -> Result<FenceFeedbackRecord> {
+        let path = self.fence_feedback_path(scope);
         let unusable = |error: ChatRuntimeError| {
             ChatRuntimeError::invalid(format!(
                 "fence feedback record {} is unusable: {error}; unavailable reply ID diagnostics \
@@ -15351,25 +15801,24 @@ write no reply markers and send no replies.\n",
         } else {
             "For each later reply to this request, add one to the last number in both lines"
         };
-        // A bound thread's agent is never read by this bridge (#3073), recorded mode or
-        // none, and caller lookup names the bridge's own target, so its command is the
-        // explicit one its prompt gave.
+        // A bound agent is harvested like the target where its reader was
+        // proved (#3073), so its recorded mode or a forced switch decides
+        // this page. Caller lookup still
+        // names the bridge's own target, so the fallback command below is
+        // the explicit one.
         let bound = self
             .read_request(key)
-            .is_ok_and(|record| record.target_agent.is_some());
+            .is_ok_and(|record| !self.pane_target(&record));
         let reply = if bound {
             self.explicit_reply_command(key, reply_id)
         } else {
             self.reply_command(executable(), key, reply_id)
         }
         .unwrap_or_else(|| "(the command cannot be printed for this request)".to_owned());
-        if bound || self.command_only_replies {
+        if self.command_only_replies {
             let why = if self.command_only_forced.is_some() {
                 "This bridge captures no printed reply blocks: nothing you print reaches \
                  the chat."
-            } else if bound {
-                "This bridge never reads a bound agent's screen or transcript: nothing you \
-                 print reaches the chat."
             } else {
                 "This request's prompt gave only the reply command."
             };
@@ -16043,6 +16492,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .filter(|(record, _)| !record.reply_closed)
             .map(|(record, _)| ReplyRoute {
                 identifier: current_reply_id(&record, aliases.get(record.key.as_str()).copied()),
+                pane_target: self.pane_target(&record),
                 answered: record.reply_count > 0,
                 key: record.key,
                 nonce: record.reply_nonce,
@@ -16077,6 +16527,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     current_identifier: (!record.reply_closed)
                         .then(|| current_reply_id(&record, alias)),
                     answered: !record.reply_closed && record.reply_count > 0,
+                    pane_target: self.pane_target(&record),
                     alias: alias.map(format_reply_alias),
                     key: record.key,
                     nonce: record.reply_nonce,
@@ -16093,6 +16544,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 nonce: retired.reply_nonce,
                 current_identifier: None,
                 answered: false,
+                pane_target: false,
             }
         }));
         Ok(entries)
@@ -16142,6 +16594,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .and_then(|aliases| aliases.alias_of(key));
         Ok(Some(ReplyRoute {
             identifier: current_reply_id(&record, alias),
+            pane_target: self.pane_target(&record),
             answered: record.reply_count > 0,
             key: record.key,
             nonce: record.reply_nonce,
@@ -16291,6 +16744,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             &TranscriptText::default(),
             origin,
             author,
+            &request.agent_for(&self.config.agent_name),
+            self.pane_target(&request)
+                .then_some(self.turn_marks.as_ref())
+                .flatten(),
         )?;
         if let Some(refusal) = capture.refused.first() {
             return Err(ChatRuntimeError::invalid(refusal.reason.clone()));
@@ -17155,7 +17612,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
         let request = self.read_request(key)?;
-        if request.reply_closed {
+        if request.reply_closed || !self.pane_target(&request) {
+            // A bound request is captured only from its own agent (#3073);
+            // the coordinator's pane events never answer it.
             return Ok(ReplyCapture::default());
         }
         // A reply alias record that cannot be read leaves the request's alias unrecognized, so
@@ -17264,6 +17723,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         &self.config.agent_name,
                         None,
                     )),
+                    &self.config.agent_name,
+                    self.turn_marks.as_ref(),
                 )?;
                 if capture.refused.is_empty() {
                     self.settle_transcript_bodies(key, &text.consumed);
@@ -17302,6 +17763,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         transcript: &TranscriptText,
         origin: ReplyOrigin,
         author: Option<&PostContext>,
+        agent: &str,
+        marks: Option<&crate::chat_transcript::SharedTurnMarks>,
     ) -> Result<ReplyCapture> {
         let mut latency_first_reply: Option<RequestRecord> = None;
         let mut request = self.read_request(key)?;
@@ -17440,7 +17903,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     // warning at most, never hold): the screen may have drawn the table mangled.
                     // The owner and the coordinator are told once, and the mark keeps a later
                     // sighting of the same block from being stored twice.
-                    self.refuse_screen_table(key, &block.identifier, body, first_seen);
+                    self.refuse_screen_table(key, agent, &block.identifier, body, first_seen);
                     screen_table_warning = true;
                 }
             }
@@ -17541,7 +18004,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     // the summary folds after the final writes below.
                     request.latency_folded_at = Some(unix_millis());
                     if request.turn_timing.is_none() {
-                        request.turn_timing = Some(self.turn_timing_now(&request, unix_millis()));
+                        request.turn_timing =
+                            Some(self.turn_timing_with(&request, unix_millis(), marks));
                     }
                     latency_first_reply = Some(request.clone());
                 }
@@ -18478,7 +18942,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         record.phase = phase;
         if submitting {
             // Decided again for every attempt, as its prompt is (#896).
-            let command_only = record.target_agent.is_some() || self.reply_mode().0;
+            let command_only = self.request_reply_mode(&record).0;
             record.reply_mode = Some(if command_only { "command" } else { "blocks" }.to_owned());
         }
         if submitting && record.delivery_started_at_millis.is_none() {
@@ -20832,6 +21296,27 @@ pub(crate) fn deliver_fence_feedback_covering(
     covered: &[(String, String)],
     options: DrainOptions,
 ) -> Result<CoordinatorDeliveryResult> {
+    deliver_fence_feedback_scoped(
+        state,
+        delivery,
+        &ReplyScope::Target,
+        unknown_ids,
+        covered,
+        options,
+    )
+}
+
+/// [`deliver_fence_feedback_covering`] for one agent's scope (#3073): its own
+/// feedback record, its own open requests, and its own queue. A bound agent
+/// is told about blocks on its own screen, and the coordinator never is.
+pub(crate) fn deliver_fence_feedback_scoped(
+    state: &BridgeState,
+    delivery: &dyn CoordinatorDelivery,
+    scope: &ReplyScope,
+    unknown_ids: &[String],
+    covered: &[(String, String)],
+    options: DrainOptions,
+) -> Result<CoordinatorDeliveryResult> {
     if unknown_ids.len() > MAX_FEEDBACK_UNAVAILABLE_IDS
         || covered.len() > MAX_FEEDBACK_UNAVAILABLE_IDS
         || !unknown_ids
@@ -20847,7 +21332,7 @@ pub(crate) fn deliver_fence_feedback_covering(
     // before the queue is read, so a delivery that fails does not lose them and such a block is
     // not reported again in its other form. They leave the history room for the entries the
     // notice composed below may name.
-    state.record_covered_feedback(covered, unknown_ids)?;
+    state.record_covered_feedback(scope, covered, unknown_ids)?;
     if unknown_ids.is_empty() {
         return Ok(CoordinatorDeliveryResult::AlreadyDelivered);
     }
@@ -20856,7 +21341,7 @@ pub(crate) fn deliver_fence_feedback_covering(
     // queued before it, after the blocks this notice reports were read, so none of them answers
     // such a request. A notice that lists the open requests takes them before that drain, where
     // such a request still counts as queued and is never named as a block's probable target.
-    let feedback = state.read_fence_feedback()?;
+    let feedback = state.read_fence_feedback_scoped(scope)?;
     let mut settled = None;
     let mut open_before_settling = None;
     if let Some(pending) = feedback.pending {
@@ -20871,10 +21356,11 @@ pub(crate) fn deliver_fence_feedback_covering(
                 .iter()
                 .filter(|identifier| !feedback_reported(&reported, identifier)),
         ) {
-            open_before_settling = Some(state.open_requests(delivery)?);
+            open_before_settling = Some(state.open_requests(delivery, scope)?);
         }
         let result = drive_fence_feedback(
             state,
+            scope,
             delivery,
             &pending.unavailable,
             &pending.prompt,
@@ -20883,10 +21369,10 @@ pub(crate) fn deliver_fence_feedback_covering(
         if matches!(result, CoordinatorDeliveryResult::Pending(_)) {
             return Ok(result);
         }
-        state.record_fence_feedback(&pending.unavailable, &pending.prompt, false, &[])?;
+        state.record_fence_feedback(scope, &pending.unavailable, &pending.prompt, false, &[])?;
         settled = Some(result);
     }
-    let history = state.read_fence_feedback()?.reported;
+    let history = state.read_fence_feedback_scoped(scope)?.reported;
     let length = history.len();
     let reported = history.into_iter().collect::<BTreeSet<_>>();
     let mut unavailable = unknown_ids
@@ -20905,7 +21391,7 @@ pub(crate) fn deliver_fence_feedback_covering(
     let open = if lists_unmatched_id(unavailable.iter()) {
         match open_before_settling {
             Some(open) => open,
-            None => state.open_requests(delivery)?,
+            None => state.open_requests(delivery, scope)?,
         }
     } else {
         Vec::new()
@@ -20942,9 +21428,10 @@ pub(crate) fn deliver_fence_feedback_covering(
     // result can be recorded. Otherwise a later superset could report the same marker again.
     // The covered entries the notice left out are recorded in the same write, before the queue is
     // read, so a delivery that fails or a crash does not lose them.
-    state.record_fence_feedback(&unavailable, &prompt, true, covered)?;
-    let result = drive_fence_feedback(state, delivery, &unavailable, &prompt, options)?;
+    state.record_fence_feedback(scope, &unavailable, &prompt, true, covered)?;
+    let result = drive_fence_feedback(state, scope, delivery, &unavailable, &prompt, options)?;
     state.record_fence_feedback(
+        scope,
         &unavailable,
         &prompt,
         matches!(result, CoordinatorDeliveryResult::Pending(_)),
@@ -20988,8 +21475,17 @@ pub(crate) fn withdraw_answered_feedback(
     state: &BridgeState,
     delivery: &dyn CoordinatorDelivery,
 ) -> Result<bool> {
+    withdraw_answered_feedback_scoped(state, delivery, &ReplyScope::Target)
+}
+
+/// [`withdraw_answered_feedback`] for one agent's scope (#3073).
+pub(crate) fn withdraw_answered_feedback_scoped(
+    state: &BridgeState,
+    delivery: &dyn CoordinatorDelivery,
+    scope: &ReplyScope,
+) -> Result<bool> {
     let _gate = state.begin_mutation()?;
-    let Some(pending) = state.read_fence_feedback()?.pending else {
+    let Some(pending) = state.read_fence_feedback_scoped(scope)?.pending else {
         return Ok(false);
     };
     for entry in &pending.unavailable {
@@ -21010,13 +21506,10 @@ pub(crate) fn withdraw_answered_feedback(
         }
     }
     let message_id = fence_feedback_message_id(&pending.unavailable)?;
-    if !matches!(
-        delivery.withdraw(&state.config.agent_name, &message_id),
-        Ok(true)
-    ) {
+    if !matches!(delivery.withdraw(scope.agent(state), &message_id), Ok(true)) {
         return Ok(false);
     }
-    state.record_fence_feedback(&pending.unavailable, &pending.prompt, false, &[])?;
+    state.record_fence_feedback(scope, &pending.unavailable, &pending.prompt, false, &[])?;
     Ok(true)
 }
 
@@ -21025,13 +21518,14 @@ pub(crate) fn withdraw_answered_feedback(
 /// rescan of one stale marker a new prompt, a new reply and a new post.
 fn drive_fence_feedback(
     state: &BridgeState,
+    scope: &ReplyScope,
     delivery: &dyn CoordinatorDelivery,
     unavailable: &[String],
     prompt: &str,
     options: DrainOptions,
 ) -> Result<CoordinatorDeliveryResult> {
     let message_id = fence_feedback_message_id(unavailable)?;
-    let agent_name = &state.config.agent_name;
+    let agent_name = scope.agent(state);
     let initial = delivery
         .message_state(agent_name, &message_id)
         .map_err(ChatRuntimeError::invalid)?;
@@ -21053,10 +21547,9 @@ fn drive_fence_feedback(
         // Either one drains the queue, which types the prompts in its inbox, owner requests
         // first and then the rest in the order they were queued (#698
         // chat-requests-unbatched), until it reaches one it cannot type.
-        Some(QueueMessageState::Pending) => {
-            guard_typing(state, delivery, None).and_then(|()| delivery.drain(agent_name, options))
-        }
-        None => guard_typing(state, delivery, None)
+        Some(QueueMessageState::Pending) => guard_typing_scoped(state, delivery, scope, None)
+            .and_then(|()| delivery.drain(agent_name, options)),
+        None => guard_typing_scoped(state, delivery, scope, None)
             .and_then(|()| delivery.submit(agent_name, prompt, &message_id, options)),
     };
     if operation.is_ok() && initial.is_none() {
@@ -21584,7 +22077,7 @@ pub(crate) fn deliver_request_with(
         // Either one drains the queue, which types the prompts in its inbox, owner requests
         // first and then the rest in the order they were queued (#698
         // chat-requests-unbatched), until it reaches one it cannot type.
-        Some(QueueMessageState::Pending) => match guard_typing(state, delivery, None) {
+        Some(QueueMessageState::Pending) => match guard_typing(state, delivery, agent_name, None) {
             Ok(()) => match delivery.drain_reporting(agent_name, options) {
                 Ok(reason) => {
                     blocked = reason;
@@ -21598,7 +22091,7 @@ pub(crate) fn deliver_request_with(
         // item, never wrapped in a request prompt (#1136 raw-message-bridge).
         None if record.raw_text.is_some() => {
             let text = record.raw_text.clone().unwrap_or_default();
-            match guard_typing(state, delivery, None) {
+            match guard_typing(state, delivery, agent_name, None) {
                 Ok(()) => delivery
                     .submit_raw(agent_name, &text, message_id, options)
                     .err(),
@@ -21609,7 +22102,7 @@ pub(crate) fn deliver_request_with(
         // command, rather than wrapped in a request prompt: see [`BridgeState::goal_command`].
         None if state.goal_command(&record).is_some() => {
             let command = state.goal_command(&record).unwrap_or_default();
-            match guard_typing(state, delivery, None) {
+            match guard_typing(state, delivery, agent_name, None) {
                 Ok(()) => delivery
                     .submit(agent_name, &command, message_id, options)
                     .err(),
@@ -21619,7 +22112,7 @@ pub(crate) fn deliver_request_with(
         None => {
             offer_approval_answer(delivery, agent_name, &record);
             match prompt_screen(state, delivery, agent_name) {
-                Ok(screen) => match guard_typing(state, delivery, Some(&screen)) {
+                Ok(screen) => match guard_typing(state, delivery, agent_name, Some(&screen)) {
                     Ok(()) => delivery
                         .submit(
                             agent_name,
@@ -22045,26 +22538,51 @@ fn offer_approval_answer(
 fn guard_typing(
     state: &BridgeState,
     delivery: &dyn CoordinatorDelivery,
+    agent: &str,
+    screen: Option<&str>,
+) -> std::result::Result<(), String> {
+    guard_typing_filtered(state, delivery, agent, None, screen)
+}
+
+/// [`guard_typing`] for one reader's scope (#3073), whose agent may have a
+/// current name its requests do not store yet.
+fn guard_typing_scoped(
+    state: &BridgeState,
+    delivery: &dyn CoordinatorDelivery,
+    scope: &ReplyScope,
+    screen: Option<&str>,
+) -> std::result::Result<(), String> {
+    guard_typing_filtered(state, delivery, scope.agent(state), Some(scope), screen)
+}
+
+fn guard_typing_filtered(
+    state: &BridgeState,
+    delivery: &dyn CoordinatorDelivery,
+    agent: &str,
+    scope: Option<&ReplyScope>,
     screen: Option<&str>,
 ) -> std::result::Result<(), String> {
     if !state.config.outbound_enabled {
         return Ok(());
     }
     let not_typed = |error: ChatRuntimeError| format!("queued prompts were not typed: {error}");
-    let gate = state.prompt_gate(delivery, None).map_err(not_typed)?;
+    let gate_of = |state: &BridgeState| {
+        state.prompt_gate_filtered(delivery, None, scope, scope.is_none().then_some(agent))
+    };
+    let gate = gate_of(state).map_err(not_typed)?;
     if gate.unprompted.is_empty() {
         return Ok(());
     }
     let (screen, gate) = match screen {
         Some(screen) => (screen.to_owned(), gate),
         None => {
-            let screen = delivery.screen(&state.config.agent_name).map_err(|error| {
+            let screen = delivery.screen(agent).map_err(|error| {
                 format!(
-                    "the coordinator's pane could not be read before queued prompts were typed, \
+                    "the pane of {agent} could not be read before queued prompts were typed, \
 so they were not typed: {error}"
                 )
             })?;
-            let gate = state.prompt_gate(delivery, None).map_err(not_typed)?;
+            let gate = gate_of(state).map_err(not_typed)?;
             (screen, gate)
         }
     };
@@ -22073,7 +22591,7 @@ so they were not typed: {error}"
         .map_err(not_typed)
 }
 
-/// What the coordinator's pane shows just before a request's prompt is written, which the prompt
+/// What the named agent's pane shows just before a request's prompt is written, which the prompt
 /// needs only when it gives a reply ID: see [`BridgeState::reveal_reply_alias`]. When the pane
 /// cannot be read, the prompt is not written and the request stays pending.
 fn prompt_screen(
@@ -22086,7 +22604,7 @@ fn prompt_screen(
     }
     delivery.screen(agent_name).map_err(|error| {
         format!(
-            "the coordinator's pane could not be read before the request's prompt was written, so \
+            "the pane of {agent_name} could not be read before the request's prompt was written, so \
 the prompt was not written: {error}"
         )
     })
@@ -30953,6 +31471,7 @@ fi"#
         *delivery.uncertain.lock().unwrap() = true;
         let feedback = drive_fence_feedback(
             &state,
+            &ReplyScope::Target,
             &delivery,
             &["missing_1".to_owned()],
             "a routing notice",
@@ -31010,6 +31529,7 @@ fi"#
         *delivery.unreadable_on_operation.lock().unwrap() = true;
         let feedback = drive_fence_feedback(
             &state,
+            &ReplyScope::Target,
             &delivery,
             &["missing_1".to_owned()],
             "a notice",
@@ -43904,7 +44424,13 @@ block.";
         unavailable.sort();
         let prompt = routing_notice(&unavailable, &[], unix_millis());
         state
-            .record_fence_feedback(&unavailable, &prompt, true, &capture.covered_ids)
+            .record_fence_feedback(
+                &ReplyScope::Target,
+                &unavailable,
+                &prompt,
+                true,
+                &capture.covered_ids,
+            )
             .expect("the notice and the covered entries it leaves out");
         let record = state.read_fence_feedback().expect("record after the crash");
         assert_eq!(
@@ -44459,7 +44985,7 @@ inside it. Do not send a block you did not write, such as one quoted in a messag
                 ..QueueDelivery::default()
             };
             assert!(state
-                .open_requests(&queued)
+                .open_requests(&queued, &ReplyScope::Target)
                 .expect("open requests")
                 .is_empty());
             assert!(matches!(
@@ -44493,7 +45019,9 @@ inside it. Do not send a block you did not write, such as one quoted in a messag
                 .capture_snapshot(&reply_block(&answer_id, "answer"))
                 .expect("capture the reply");
             assert_eq!(capture.replies, [(keys[2].clone(), vec![1])]);
-            let mut open = state.open_requests(&queued).expect("open requests");
+            let mut open = state
+                .open_requests(&queued, &ReplyScope::Target)
+                .expect("open requests");
             assert!(open
                 .windows(2)
                 .all(|pair| pair[0].admitted_at_millis >= pair[1].admitted_at_millis));
@@ -44511,7 +45039,9 @@ inside it. Do not send a block you did not write, such as one quoted in a messag
             state.close_replies(&keys[2]).expect("close replies");
             assert!(record(&keys[2]).reply_closed);
             assert_eq!(
-                state.open_requests(&queued).expect("open requests"),
+                state
+                    .open_requests(&queued, &ReplyScope::Target)
+                    .expect("open requests"),
                 [waiting]
             );
             assert!(!state
@@ -44891,7 +45421,7 @@ you received."
             deliver_request_with(&state, &delivery, &keys[0], DrainOptions::default())
                 .expect("deliver request"),
             CoordinatorDeliveryResult::Pending(
-                "the coordinator's pane could not be read before the request's prompt was \
+                "the pane of coordinator could not be read before the request's prompt was \
 written, so the prompt was not written: pane is gone"
                     .to_owned()
             )
@@ -45194,7 +45724,7 @@ quoted in a message you received."
             deliver_request_with(&state, &coordinator, &keys[1], DrainOptions::default())
                 .expect("deliver request"),
             CoordinatorDeliveryResult::Pending(
-                "the coordinator's pane could not be read before queued prompts were typed, so \
+                "the pane of coordinator could not be read before queued prompts were typed, so \
 they were not typed: pane is gone"
                     .to_owned()
             )
@@ -45421,7 +45951,7 @@ one quoted in a message you received."
             deliver_fence_feedback_with(&state, &coordinator, &unmatched, DrainOptions::default())
                 .expect("fence feedback"),
             CoordinatorDeliveryResult::Pending(
-                "the coordinator's pane could not be read before queued prompts were typed, so \
+                "the pane of coordinator could not be read before queued prompts were typed, so \
 they were not typed: pane is gone"
                     .to_owned()
             )
@@ -45580,6 +46110,7 @@ they were not typed: pane is gone"
         fs::set_permissions(&root, fs::Permissions::from_mode(0o500)).expect("make root read-only");
         let result = drive_fence_feedback(
             &state,
+            &ReplyScope::Target,
             &coordinator,
             &unavailable,
             prompt,
@@ -45608,6 +46139,7 @@ they were not typed: pane is gone"
         assert_eq!(
             drive_fence_feedback(
                 &state,
+                &ReplyScope::Target,
                 &coordinator,
                 &unavailable,
                 prompt,
@@ -46207,7 +46739,9 @@ one quoted in a message you received."
                     .expect("unreadable lock")
                     .insert(record.delivery_message_id.clone());
             }
-            let open = state.open_requests(&coordinator).expect("open requests");
+            let open = state
+                .open_requests(&coordinator, &ReplyScope::Target)
+                .expect("open requests");
             let expected = reach
                 .map(|reach| OpenRequest {
                     reach,
@@ -46258,7 +46792,9 @@ one quoted in a message you received."
                 .lock()
                 .expect("queue lock")
                 .remove(&message_id);
-            let open = state.open_requests(&coordinator).expect("open requests");
+            let open = state
+                .open_requests(&coordinator, &ReplyScope::Target)
+                .expect("open requests");
             assert_eq!(
                 open,
                 vec![OpenRequest {
@@ -54475,10 +55011,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
         let runtime = NotingRuntime::default();
         let reported = std::cell::RefCell::new(Vec::new());
         let printed = |id: &str| reported.borrow_mut().push(id.to_owned());
-        let reporter = PrintReporter {
-            runtime: &runtime,
-            printed: &printed,
-        };
+        let reporter = PrintReporter::new(&runtime, &printed);
         let reporter: &dyn agent::AgentRuntime = &reporter;
         assert_eq!(reporter.monotonic(), Duration::from_secs(7));
         reporter.sleep(Duration::from_millis(5));
@@ -58290,11 +58823,14 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
         fs::remove_dir_all(root).expect("cleanup");
     }
 
-    /// chat-fallback-dedup: a bound thread's prompt is command-only either way, but
-    /// under a forced switch the recorded reply-path reason names the switch, not
-    /// the binding, so `chat status` says why nothing is captured at all.
+    /// #3073: a bound thread gets marker lines like the target only where
+    /// a sync proved its reader and source; no proof, a refused source,
+    /// and a forced switch each command the explicit file. Help follows
+    /// the recorded mode, so
+    /// an older command-only bound request keeps matching help while a new
+    /// one reads harvesting first and the command as the worst fallback.
     #[test]
-    fn a_bound_thread_prompt_records_the_forced_reason_over_the_binding() {
+    fn a_bound_thread_prompt_harvests_by_default_and_records_the_forced_reason() {
         let registry = bang_registry("bound-forced-registry");
         let root = temporary("bound-forced");
         let state = BridgeState::initialize(&root, config())
@@ -58312,34 +58848,279 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
                 .as_deref(),
             Some("worker")
         );
-        // With no mode recorded yet, help already gives a bound agent the explicit
-        // command (#3055): nobody reads its screen or transcript.
+        // With no mode recorded yet, help already gives harvesting first.
         let page = state.help_page("001", &key);
-        assert!(page.contains("never reads a bound agent"), "{page}");
+        assert!(page.contains("The normal way to reply"), "{page}");
         assert!(page.contains(" chat reply --bridge-state "), "{page}");
-        assert!(page.contains("--file FILE"), "{page}");
-        assert!(!page.contains("The normal way to reply"), "{page}");
-        // Unforced, the bound thread's own reason is recorded, and the prompt is the
-        // one unforced `--file` prompt.
-        let prompt = state.prompt(&key, "").expect("bound prompt");
-        assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        assert!(!page.contains("never reads a bound agent"), "{page}");
+        // No sync in this process proved a reader, so the prompt must not
+        // ship marker lines ahead of one.
+        let prompt = state.prompt(&key, "").expect("unproved bound prompt");
         assert!(prompt.contains(" chat reply --bridge-state "), "{prompt}");
-        assert!(prompt.contains("--file FILE"), "{prompt}");
-        assert_eq!(
-            state.recorded_reply_path().expect("reply path")["reason"],
-            "bound thread: replies by the chat reply command"
+        assert!(!prompt.contains("CHAT_REPLY_001>"), "{prompt}");
+        let recorded = state.recorded_reply_path().expect("reply path");
+        assert_eq!(recorded["command_only"], true, "{recorded}");
+        assert!(
+            recorded["reason"]
+                .as_str()
+                .unwrap()
+                .contains("no bound-agent reader is proved for worker"),
+            "{recorded}"
         );
-        // Forced, the switch's reason takes precedence in the same record.
+        let identity = state.bound_reply_requests().expect("bound")[0].identity();
+        let prove = |command_only: bool, reason: &str, identity: BoundRequestIdentity| {
+            state.set_bound_reply_modes(BTreeMap::from([(
+                key.clone(),
+                BoundReplyMode {
+                    identity,
+                    command_only,
+                    reason: reason.to_owned(),
+                },
+            )]));
+        };
+        // A reader with no readable source commands the file too, and a
+        // proof for a binding the request no longer holds proves nothing.
+        prove(
+            true,
+            "replies are commanded only: no source of bound agent worker can be read",
+            identity.clone(),
+        );
+        assert!(state
+            .prompt(&key, "")
+            .expect("no source")
+            .contains(" chat reply --bridge-state "));
+        prove(
+            false,
+            "replies are read from the screen of bound agent worker",
+            BoundRequestIdentity {
+                stored_agent: "someone-else".to_owned(),
+                token: identity.token.clone(),
+            },
+        );
+        assert!(state
+            .prompt(&key, "")
+            .expect("stale proof")
+            .contains(" chat reply --bridge-state "));
+        prove(
+            false,
+            "replies are read from the screen of bound agent worker",
+            identity.clone(),
+        );
+        let prompt = state.prompt(&key, "").expect("bound prompt");
+        assert!(prompt.contains("CHAT_REPLY_001"), "{prompt}");
+        assert!(!prompt.contains("chat reply"), "{prompt}");
+        assert!(!prompt.contains("--file"), "{prompt}");
+        let recorded = state.recorded_reply_path().expect("reply path");
+        assert_eq!(recorded["command_only"], false, "{recorded}");
+        assert_eq!(recorded["bound_agent"], "worker", "{recorded}");
+        assert!(
+            recorded["reason"]
+                .as_str()
+                .unwrap()
+                .contains("screen of bound agent worker"),
+            "{recorded}"
+        );
+        // An older recorded command mode keeps command-only help.
+        let older = state.clone().with_command_only_replies(true);
+        let page = older.help_page("001", &key);
+        assert!(page.contains("only the reply command"), "{page}");
+        assert!(!page.contains("The normal way to reply"), "{page}");
+        // Forced, the switch's reason takes precedence and the explicit
+        // command returns, because caller lookup names the target.
         let forced = state
             .clone()
             .with_forced_command_only_replies(CommandOnlySource::RunFlag);
-        forced.prompt(&key, "").expect("forced bound prompt");
+        let prompt = forced.prompt(&key, "").expect("forced bound prompt");
+        assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        assert!(prompt.contains(" chat reply --bridge-state "), "{prompt}");
         let recorded = forced.recorded_reply_path().expect("reply path recorded");
         assert_eq!(recorded["command_only"], true, "{recorded}");
         assert_eq!(
             recorded["reason"], "commanded only by run flag",
             "{recorded}"
         );
+        // Forced capture takes nothing from a bound screen either.
+        let scope = ReplyScope::Bound {
+            agent: "worker".to_owned(),
+            id: "t-w".to_owned(),
+            requests: BTreeMap::from([(key.clone(), identity)]),
+        };
+        assert!(forced
+            .capture_snapshot_scoped(
+                &reply_block("001", "printed anyway"),
+                &PromptGate::default(),
+                &scope,
+                Vec::new(),
+                false,
+                None
+            )
+            .expect("forced capture")
+            .replies
+            .is_empty());
+        fs::remove_dir_all(root).expect("cleanup");
+        fs::remove_dir_all(registry).expect("cleanup registry");
+    }
+
+    /// #3073: exact bindings isolate bound and target capture in both
+    /// directions, content dedup makes a delayed recheck store nothing new,
+    /// and a distinct later block still lands as the next reply.
+    #[test]
+    fn bound_and_target_capture_cannot_answer_each_other() {
+        let registry = bang_registry("bound-isolation-registry");
+        let root = temporary("bound-isolation");
+        let state = BridgeState::initialize(&root, config())
+            .expect("initialize state")
+            .with_latency_profile(Some(registry.clone()), false);
+        let bound_key = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .expect("bound")
+            .new_request_keys[0]
+            .clone();
+        let target_key = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "plain",
+                "plain",
+                "hello coordinator",
+                "users/owner",
+                false,
+            ))
+            .expect("target")
+            .new_request_keys[0]
+            .clone();
+        let identity = state.bound_reply_requests().expect("bound")[0].identity();
+        state.set_bound_reply_modes(BTreeMap::from([(
+            bound_key.clone(),
+            BoundReplyMode {
+                identity: identity.clone(),
+                command_only: false,
+                reason: "replies are read from the screen of bound agent worker".to_owned(),
+            },
+        )]));
+        // Prompt both, so each owns its short ID, then deliver both.
+        let bound_prompt = state.prompt(&bound_key, "").expect("bound prompt");
+        let target_prompt = state.prompt(&target_key, "").expect("target prompt");
+        assert!(bound_prompt.contains("CHAT_REPLY_001"), "{bound_prompt}");
+        assert!(target_prompt.contains("CHAT_REPLY_002"), "{target_prompt}");
+        for key in [&bound_key, &target_key] {
+            state
+                .set_delivery_phase(key, RequestPhase::Delivered, None)
+                .expect("deliver");
+        }
+        let scope = ReplyScope::Bound {
+            agent: "worker".to_owned(),
+            id: "t-w".to_owned(),
+            requests: BTreeMap::from([(bound_key.clone(), identity.clone())]),
+        };
+        let both = format!(
+            "{}{}",
+            reply_block("001", "from worker"),
+            reply_block("002", "from coordinator")
+        );
+        // A scope holding the key under a binding the request no longer
+        // has, as after a rebind during the poll, captures nothing.
+        let stale = ReplyScope::Bound {
+            agent: "worker".to_owned(),
+            id: "t-w".to_owned(),
+            requests: BTreeMap::from([(
+                bound_key.clone(),
+                BoundRequestIdentity {
+                    stored_agent: identity.stored_agent.clone(),
+                    token: Some("t-replaced".to_owned()),
+                },
+            )]),
+        };
+        assert!(state
+            .capture_snapshot_scoped(
+                &both,
+                &PromptGate::default(),
+                &stale,
+                Vec::new(),
+                false,
+                None
+            )
+            .expect("stale scope")
+            .replies
+            .is_empty());
+        assert!(!stale.contains_key(&state, &bound_key));
+        // The coordinator's screen cannot answer the bound request, and the
+        // worker's screen cannot answer the target's.
+        assert_eq!(
+            state
+                .capture_snapshot(&both)
+                .expect("target capture")
+                .replies,
+            [(target_key.clone(), vec![1])]
+        );
+        assert_eq!(
+            state
+                .capture_snapshot_scoped(
+                    &both,
+                    &PromptGate::default(),
+                    &scope,
+                    Vec::new(),
+                    false,
+                    None
+                )
+                .expect("bound capture")
+                .replies,
+            [(bound_key.clone(), vec![1])]
+        );
+        // A delayed recheck of the same screen and transcript stores
+        // nothing new, even through the command fallback.
+        let at = Some(unix_millis() + 1_000);
+        assert!(state
+            .capture_snapshot_scoped(
+                &both,
+                &PromptGate::default(),
+                &scope,
+                vec![transcript_block("001", "from worker", at)],
+                true,
+                None
+            )
+            .expect("recheck")
+            .replies
+            .is_empty());
+        assert!(matches!(
+            state.submit_reply(&bound_key, "001", "from worker").expect("command again"),
+            ReplyStoreOutcome::Stored(stored) if stored.already_stored && stored.ordinal == 1
+        ));
+        // A distinct later reply is not deduped away.
+        assert_eq!(
+            state
+                .capture_snapshot_scoped(
+                    &reply_block("001", "a later answer"),
+                    &PromptGate::default(),
+                    &scope,
+                    Vec::new(),
+                    false,
+                    None
+                )
+                .expect("later")
+                .replies,
+            [(bound_key.clone(), vec![2])]
+        );
+        assert_eq!(
+            state.read_reply(&bound_key, 2).expect("later reply").body,
+            "a later answer"
+        );
+        // Reminder candidates stay with their own agent too.
+        assert!(state
+            .reply_reminder_candidates()
+            .expect("target candidates")
+            .candidates
+            .is_empty());
+        assert!(state
+            .reply_reminder_candidates_scoped(&scope)
+            .expect("bound candidates")
+            .candidates
+            .is_empty());
+        // Direct pane capture refuses a bound key outright.
+        assert!(state
+            .capture_replies(&bound_key, &reply_block("001", "coordinator quote"))
+            .expect("direct")
+            .ordinals
+            .is_empty());
         fs::remove_dir_all(root).expect("cleanup");
         fs::remove_dir_all(registry).expect("cleanup registry");
     }

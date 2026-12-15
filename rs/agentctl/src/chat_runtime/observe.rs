@@ -80,6 +80,9 @@ const OWNER_LOOP_ALIVE_FILE: &str = "owner-loop-alive";
 /// Where the coordinator's reply text comes from, and the replies its transcript holds that the
 /// bridge never captured, as the owner loop last recorded them (#783 chat-reply-capture-miss).
 const REPLY_SOURCE_FILE: &str = "reply-source.json";
+const BOUND_REPLY_SOURCES_FILE: &str = "bound-reply-sources.json";
+/// Most bound readers one document names, each with bounded misses (#3073).
+const MAX_BOUND_REPLY_SOURCES_BYTES: usize = 1024 * 1024;
 /// The largest small document or `reply-source.json` read, and the largest small document
 /// written, so the writer never writes an alarm file its reader drops.
 const MAX_SMALL_DOCUMENT_BYTES: usize = 256 * 1024;
@@ -535,6 +538,63 @@ impl BridgeState {
     #[must_use]
     pub fn reply_source_record(&self) -> Option<Value> {
         read_document(&self.root.join(REPLY_SOURCE_FILE), MAX_SMALL_DOCUMENT_BYTES).ok()
+    }
+
+    /// Rewrite `bound-reply-sources.json` (#3073): every bound reader, its
+    /// source or honest problem, and its capture misses. Best effort, as
+    /// [`Self::note_reply_source`] is. An oversized document becomes a
+    /// small degraded summary in its place, because leaving the previous
+    /// readers there would report a fleet that no longer stands.
+    pub(crate) fn note_bound_reply_sources(&self, document: &Value) {
+        // Best effort never means ungated (#3085): an archived or
+        // fenced bridge takes no sources document either.
+        if !matches!(self.try_begin_mutation(), Ok(Some(_))) {
+            return;
+        }
+        let encoded = format!("{document}\n");
+        let encoded = if encoded.len() > MAX_BOUND_REPLY_SOURCES_BYTES {
+            let summary = serde_json::json!({
+                "schema": document["schema"],
+                "agent": document["agent"],
+                "readers": [],
+                "problems": [{
+                    "stored_agent": "(all bound agents)",
+                    "problem": "sources-oversized",
+                    "detail": format!(
+                        "the bound reply sources document was {} bytes, over the \
+                         {MAX_BOUND_REPLY_SOURCES_BYTES}-byte limit, so its {} reader(s) and \
+                         {} problem(s) are counted here rather than named; the previous \
+                         document was replaced, not kept",
+                        encoded.len(),
+                        document["readers"].as_array().map_or(0, Vec::len),
+                        document["problems"].as_array().map_or(0, Vec::len),
+                    ),
+                    "request_count": 0,
+                    "reply_ids": [],
+                }],
+                "limits": document["limits"],
+                "cursors": document["cursors"],
+                "written_at_millis": document["written_at_millis"],
+            });
+            format!("{summary}\n")
+        } else {
+            encoded
+        };
+        let _ = write_atomic_bytes(
+            &self.root.join(BOUND_REPLY_SOURCES_FILE),
+            encoded.as_bytes(),
+            false,
+        );
+    }
+
+    /// `bound-reply-sources.json`, when a service recorded one and it parses.
+    #[must_use]
+    pub fn bound_reply_sources(&self) -> Option<Value> {
+        read_document(
+            &self.root.join(BOUND_REPLY_SOURCES_FILE),
+            MAX_BOUND_REPLY_SOURCES_BYTES,
+        )
+        .ok()
     }
 
     /// The process holding this state's runner lease, that is the running `chat run`, if any.

@@ -37,6 +37,13 @@ fn control_timeout() -> Duration {
 }
 /// Extra process allowance beyond the wait bound passed to `agentcloudctl wait`.
 const WAIT_MARGIN: Duration = Duration::from_secs(60);
+
+/// One history read's timeout: the caller's remaining deadline when it
+/// carries one (#3073), never past the ordinary control timeout. A
+/// journaled send keeps the ordinary timeout, as typing does.
+fn history_timeout(timeout: Option<Duration>) -> Duration {
+    timeout.map_or_else(control_timeout, |left| left.min(control_timeout()))
+}
 const MAX_NOTE_CHARS: usize = 2000;
 const VALID_EFFORTS: [&str; 8] = [
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
@@ -1988,6 +1995,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         message_id: &str,
+        timeout: Option<Duration>,
     ) -> Result<Option<agent::QueueMessageState>> {
         if !super::message_id(message_id) {
             return Ok(None);
@@ -2000,7 +2008,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if Self::noted_cloud_input_accepted(&noted, message_id) {
             return Ok(Some(agent::QueueMessageState::Processed));
         }
-        match self.cloud_history_seq(record, message_id) {
+        match self.cloud_history_seq(record, message_id, timeout) {
             Ok(Some(seq)) => {
                 self.note_cloud_input(
                     &record.name,
@@ -2030,6 +2038,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         session: &str,
         endpoint: Option<&str>,
         arguments: &[&str],
+        timeout: Option<Duration>,
     ) -> Result<String> {
         let executable = resolve_tool(&self.cloud_tools.agentcloudctl, "--agentcloudctl-bin")?;
         let mut words = vec!["history".to_owned()];
@@ -2039,7 +2048,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let run = run_tool(
             &executable,
             &with_endpoint(words, &endpoint),
-            self.cloud_list_timeout.unwrap_or_else(control_timeout),
+            // Both bounds hold: the caller's remaining deadline (#3073)
+            // and the manager's pass budget for cloud reads (#3100),
+            // never past the ordinary control timeout.
+            history_timeout(timeout).min(self.cloud_list_timeout.unwrap_or_else(control_timeout)),
             self.child_session(),
         )?;
         if run.code != Some(0) {
@@ -2057,6 +2069,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         record: &AgentRecord,
         message_id: &str,
         queued: Option<agent::QueueMessageState>,
+        timeout: Option<Duration>,
     ) -> Result<Option<agent::QueueMessageState>> {
         if queued != Some(agent::QueueMessageState::Failed) || !super::message_id(message_id) {
             return Ok(queued);
@@ -2087,6 +2100,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &view.session,
             view.endpoint.as_deref(),
             &["--type", "user_input", "--last", &limit, "--raw"],
+            timeout,
         ) {
             Ok(raw) => raw,
             Err(_) => return Ok(queued),
@@ -2107,11 +2121,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// The reply text of the agentcloud session that unknown-harness `record`'s pane views
     /// through agentterm, from the session's history: its last `lines` rows (#852 D).
-    pub(super) fn viewed_capture(&self, view: &ViewedSession, lines: usize) -> Result<String> {
+    pub(super) fn viewed_capture(
+        &self,
+        view: &ViewedSession,
+        lines: usize,
+        timeout: Option<Duration>,
+    ) -> Result<String> {
         let raw = self.session_history(
             &view.session,
             view.endpoint.as_deref(),
             &["--raw", "--last", "300"],
+            timeout,
         )?;
         let text = reply_text_from_history(&raw);
         let all: Vec<&str> = text.lines().collect();
@@ -2121,7 +2141,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
 
     /// The durable seq of the newest input the session history of `record` holds under the
     /// idempotency key `message_id`, among its last [`CLOUD_HISTORY_INPUTS`] inputs.
-    fn cloud_history_seq(&self, record: &AgentRecord, message_id: &str) -> Result<Option<u64>> {
+    fn cloud_history_seq(
+        &self,
+        record: &AgentRecord,
+        message_id: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Option<u64>> {
         let session = self.cloud_session_of(record)?;
         let endpoint = self.cloud_endpoint(record)?;
         let executable = resolve_tool(&self.cloud_tools.agentcloudctl, "--agentcloudctl-bin")?;
@@ -2141,7 +2166,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let run = run_tool(
             &executable,
             &arguments,
-            control_timeout(),
+            history_timeout(timeout),
             self.child_session(),
         )?;
         if run.code != Some(0) {
@@ -2329,6 +2354,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         record: &AgentRecord,
         lines: usize,
+        timeout: Option<Duration>,
     ) -> Result<String> {
         let session = self.cloud_session_of(record)?;
         let executable = resolve_tool(&self.cloud_tools.agentcloudctl, "--agentcloudctl-bin")?;
@@ -2345,7 +2371,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ],
                 &self.cloud_endpoint(record)?,
             ),
-            control_timeout(),
+            history_timeout(timeout),
             self.child_session(),
         )?;
         if run.code != Some(0) {
@@ -2386,6 +2412,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             session,
             Some(&endpoint),
             &["--raw", "--type", TURN_EVENTS, "--last", TURN_EVENTS_READ],
+            None,
         )?;
         if !valid_cloud_journal(&raw) {
             return Err(fail("cloud journal has no parseable frame"));
@@ -2409,6 +2436,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             session,
             Some(&endpoint),
             &["--raw", "--type", TURN_EVENTS, "--last", TURN_EVENTS_READ],
+            None,
         )?;
         Ok(turn_from_history(&raw))
     }

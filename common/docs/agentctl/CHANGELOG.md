@@ -5,6 +5,37 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.0] - 2026-12-15
+
+### Added
+
+- Bound-thread agents are harvested like the bridge target where the
+  service has just proved a reader and a readable source (#3073
+  bound-thread-reply-reader), so those prompts give the `CHAT_REPLY`
+  marker lines. The service syncs before it composes prompts; a missing,
+  unreadable, ambiguous, starting or over-limit agent, an incomplete
+  registry, a stopped pane with no transcript, a conflicting headless
+  log, and a refused screen and transcript each give the explicit `chat
+  reply` command instead, never marker lines ahead of a reader. At most
+  64 readers exist, a sync discovers eight transcripts, a poll or tick
+  captures eight readers and a capture-miss step walks eight, each in
+  round-robin order that survives a restart; one ten-second deadline ends
+  a reader's lock, screen, history and queue waits, while typing, cloud
+  sends, headless control calls and publishing keep their own timeouts. Capture is scoped to the
+  binding each request held at sync and judged again under the state
+  lock, transcript reads are bracketed by the record, and the manager
+  refuses a replacement under the resolved name, so a rebind or
+  replacement during a poll captures and types nothing for the wrong
+  agent. Nothing is typed to a stopped or paused agent. Idle reminders
+  and mid-turn notices stay target-only. A stale sources document is
+  replaced on restart, unreadable requests stop the pass, and health
+  degrades on unreadable sources and either conflict, with capture
+  misses counted apart from late continuations. Operator-forced
+  command-only replies still capture nothing. The Python edition has no
+  bound threads, so only its version copy moves. No existing-thread bind
+  command was added: `chat rebind-thread` (#3058 chat-rebind-thread)
+  already covers it.
+
 ## [0.24.0] - 2026-12-15
 
 ### Added

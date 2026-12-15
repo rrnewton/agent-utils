@@ -50,10 +50,11 @@ For the compiled bridge, use the installed command as the authority:
 
 ## When the prompt gives only the command
 
-Marker lines are the default for every agent the bridge reads, known, unknown
-or headless, with a transcript or event log found or not. Only a bound-thread
-agent, which the bridge never reads, and an operator-forced command-only
-bridge get no marker lines. That prompt's footer says `Nothing you print
+Marker lines are the default for every agent the bridge reads, bound or
+target, known, unknown or headless. An operator-forced command-only
+bridge gets no marker lines, and neither does a state with no reader for
+its headless target or a bound agent whose reader or source the bridge
+could not prove; those prompts give the explicit command. That prompt's footer says `Nothing you print
 reaches the chat` and names the `chat reply` command: write each reply to a
 file, run that command once per reply, then confirm it with `agentctl chat
 sent ID`. Follow each prompt's own instructions; an older bridge may still
@@ -246,12 +247,15 @@ moves no tab.
 ## Bound threads: the owner talking to you directly
 
 The owner can open a Slack thread bound to you with `!@your-name <message>`
-(the bridge's `!who` lists the agents). A request from a bound thread looks
-like any other chat request, except its prompt always gives only the
-`agentctl chat reply` command, with the explicit `--bridge-state` form: the
-bridge does not read your screen or transcript, so printed marker lines
-reach nobody. Reply with that command, once per reply, and confirm with
-`agentctl chat sent`. The bridge told your parent coordinator once that the
+(the bridge's `!who` lists the agents). A request from a bound thread
+looks like any other chat request, marker lines included where the
+bridge proved a reader and a readable source for you: it harvests your
+transcript, screen, event log or session history, scoped to your exact
+requests. Reply between the marker lines then. Where it could not prove
+either, the prompt itself gives the explicit `chat reply` command, so
+follow that prompt; otherwise `--file` is only the worst fallback
+`agentctl chat help ID --bridge-state DIR` gives. Its explicit form is
+the one to use, because caller lookup names the bridge target. The bridge told your parent coordinator once that the
 owner is talking to you directly; work the thread as your own.
 
 ## Reads go through vibe-talk or bridge state

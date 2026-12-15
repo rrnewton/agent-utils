@@ -763,7 +763,10 @@ fn rename_scan_creates_no_lock_and_a_journal_or_writer_is_unchecked() {
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
     let holder = fs::File::open(&lock_path).unwrap();
     FileExt::lock_exclusive(&holder).unwrap();
-    let error = manager.scan_chat_bindings("worker", &tokens, &[]).err().expect("scan refuses");
+    let error = manager
+        .scan_chat_bindings("worker", &tokens, &[])
+        .err()
+        .expect("scan refuses");
     assert!(error.to_string().contains("unchecked"), "{error}");
     drop(holder);
 
@@ -773,7 +776,10 @@ fn rename_scan_creates_no_lock_and_a_journal_or_writer_is_unchecked() {
     let name = std::ffi::CString::new(lock_path.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: `name` is a valid NUL-terminated path; mkfifo only creates the node.
     assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0, "mkfifo");
-    let error = manager.scan_chat_bindings("worker", &tokens, &[]).err().expect("scan refuses");
+    let error = manager
+        .scan_chat_bindings("worker", &tokens, &[])
+        .err()
+        .expect("scan refuses");
     assert!(
         error
             .to_string()

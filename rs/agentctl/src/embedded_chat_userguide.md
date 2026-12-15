@@ -271,9 +271,10 @@ there is no way to answer, so `!` text is admitted normally instead.)
 - `!@NAME <message>` opens a new thread bound to NAME and sends it
   `<message>`. Later owner messages in that thread are requests for NAME,
   delivered to its pane or queue with the usual admission and receipt
-  rules; because the bridge reads only its own target's screen and
-  transcript, a bound agent replies with the explicit `agentctl chat
-  reply` command its prompt prints. Replies post back into the thread.
+  rules. The bridge keeps a reply reader for NAME while it has open
+  requests, so its prompts give the usual marker lines and its printed
+  replies are harvested from its own transcript, screen, event log or
+  session history. Replies post back into the thread.
   A bare `!@NAME` binds without sending anything. The bridge tells NAME's
   parent (its manager, else the designated coordinator) exactly once per
   bound thread, with the `agentctl read NAME` and `agentctl chat thread`
@@ -1226,7 +1227,7 @@ it when it types the prompt: the bridge queues the create time, and the drain
 rewrites the field in the first line. (Prompts queued by an earlier release
 open with `Sent 2026.10.07:08:45 EDT.` instead, and are still retimed.)
 `reply:` names the request's reply markers, or the reply command of a
-bound-thread or operator-forced command-only prompt that agents find by caller
+operator-forced command-only prompt that agents find by caller
 lookup (below). An
 inbound-only bridge's header has no `reply:`, and its footer says that nothing
 the agent writes reaches the chat.
@@ -2610,14 +2611,69 @@ and a mid-turn notice print the exact command only as a fallback for a reply
 the bridge did not capture, or one that must land before the turn ends, and
 `chat help` always gives it in the same terms.
 
-The `chat reply` command only, with no marker lines, is for a bound-thread
-agent, which the bridge never reads (#3073 bound-thread-reply-reader), and
-for the operator-forced mode below. Its footer reads `Nothing you print
-reaches the chat: send each reply by writing it to a file and running this,
-once per reply: ...` and, where the bridge is found by caller lookup, `then
-check it with agentctl chat sent ID`. A bound prompt always gives the explicit
-command. Outbound off asks for neither.
+Bound-thread agents get the marker lines too, where the service has just
+proved a reader and a readable source for them (#3073
+bound-thread-reply-reader). The service syncs before a pass that may compose
+prompts, and it keeps one reader for each bound agent with open requests.
+Each reader uses the target's sources above: transcript, screen, headless
+event log (which the screen setting never removes), or session history.
 
+Where that sync proves no reader or no readable source, the prompt gives the
+explicit `chat reply` command instead, with the reason recorded. That
+covers a missing, unreadable, ambiguous, starting or over-limit agent, an
+incomplete registry (which proves no token or pane claim unique, so it
+starts no reader), a stopped pane with no transcript, a conflicting
+headless log, and a pane whose screen and transcript are both refused. A
+headless log that has not appeared still earns marker lines, because the
+reader follows it when it does. No process that has not synced gives a bound
+agent marker lines either.
+
+Capture is scoped to the binding each request held at sync, and capture
+judges it again under the state lock. A transcript read is bracketed by the
+agent's record, and the manager refuses the agent's name unless it still
+holds the resolved token under its lifecycle lock. A replacement or a rebind
+during a poll therefore captures and types nothing for the wrong agent, and
+bound IDs arm no target-pane subscription. The same prompt gate, content
+dedup, delayed recheck, late-block, capture-miss, held-reply and
+routing-notice rules apply, each notice going to its own agent. Nothing is
+typed to a stopped or paused agent, cloud included; its transcript or
+history is still read and the owner is still warned. Idle reminders and
+mid-turn notices stay target-only, because they need a proved idle or
+working pane for every bound agent.
+
+The bounds are by count and by one deadline a reader. At most 64 readers
+exist; a sync discovers at most eight new transcripts, a poll or a tick
+captures at most eight readers, and a capture-miss step walks at most eight,
+each in round-robin order that survives a restart through the sources
+document. A ten-second deadline ends that reader's lifecycle and queue lock
+waits, its screen and cloud history reads, its prompt gate, and the waits
+before a notice or request prompt is typed, so a sender holding one agent's
+locks cannot stall the bridge. It is not a wall clock on the whole pass: a
+prompt already typing finishes under the delivery timeouts, a cloud send and
+headless control calls keep their own, publishing keeps the provider's, and the
+local registry, request and transcript scans are bounded by their
+populations. `chat late-blocks` is the one explicit all-reader read, and it
+reads local transcripts only.
+
+`chat status` names every reader and problem under `bound_reply_sources`,
+without bodies or tokens, and a restart or an unreadable request store
+replaces an older document rather than leaving it standing. `chat health`
+degrades on a problem, an unreadable source, either conflict, and capture
+misses counted apart from late continuations. A rename moves a reader by
+generation token and a revive starts a fresh one. A request stored before
+tokens has only its name, so a replacement under that name cannot be told
+apart; token-bearing requests never follow a familiar name to a new agent.
+Two records claiming one pane or transcript lose that source rather than
+earn a guess.
+
+The `chat reply` command only, with no marker lines, is for the
+operator-forced mode below, a state with no reader for its headless target,
+and a bound agent with no proved reader or source. Its footer reads
+`Nothing you print reaches the chat: send each reply by writing it to a file
+and running this, once per reply: ...`. A commanded bound prompt gives the
+explicit command, because caller lookup names the target; otherwise the
+command is only the worst fallback `chat help` gives when capture cannot do
+the job. Outbound off asks for neither.
 The mode of each request's latest prompt is kept in its request record as
 `reply_mode` (`blocks` or `command`), and `chat status` gives the last prompt's
 as `reply_path`: `command_only`, the `reason`, the agent and when. The reason
@@ -2626,7 +2682,7 @@ event log when it appears. `chat help` follows a recorded mode where capture
 is still on, so a request an older build prompted command-only keeps matching
 help. Forced bridge configuration outranks a recorded marker mode, because
 nothing printed is captured then; with none recorded it defaults to the
-marker lines, forced bridge configuration and a bound request excepted.
+marker lines, forced bridge configuration excepted.
 
 Harvesting can still miss or delay one reply. A screen may collapse, mangle,
 scroll or redraw a block before a capture reads it, a headless log may never
@@ -2639,8 +2695,8 @@ a bridge safely while transcript capture is distrusted: `chat run
 --command-only-replies` for one run, or `"command_only_replies": true` in the
 bridge configuration (`bridge.json`) for every run (the flag overrides the
 key). While forced, prompts give only the `chat reply` command and no reply
-block is captured from the transcript or the screen, including the startup
-recovery scan; blocks printed anyway are not captured, and a reminder and a
+block is captured from any target or bound transcript, log, history or
+screen, including the startup recovery scan; blocks printed anyway are not captured, and a reminder and a
 mid-turn notice give the command as the way to reply instead of asking for
 marker lines. The capture-miss watch warns about such a block for a request
 this bridge retains, and directs the coordinator to the `chat reply` command

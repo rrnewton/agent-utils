@@ -172,17 +172,16 @@ pub(crate) type SharedTurnMarks = Arc<Mutex<TurnMarks>>;
 type SharedTarget = Arc<Mutex<Option<String>>>;
 
 /// The evidence recorded for an agentcloud target, whose replies come from its session history.
-pub(crate) const CLOUD_EVIDENCE: &str =
-    "the target is an agentcloud session: the bridge reads its \
+pub(crate) const CLOUD_EVIDENCE: &str = "the agent is an agentcloud session: the bridge reads its \
      replies from the session's own history (`agentcloudctl history`), and through `agentctl chat \
      reply`";
 
 /// The evidence recorded while a headless target's event log is followed.
-pub(crate) const HEADLESS_EVIDENCE: &str = "the target is headless: the bridge reads its replies \
+pub(crate) const HEADLESS_EVIDENCE: &str = "the agent is headless: the bridge reads its replies \
      from its event log's assistant text, and through `agentctl chat reply`";
 
 /// The evidence recorded while a headless target has no event log the bridge follows yet.
-pub(crate) const HEADLESS_NO_LOG_EVIDENCE: &str = "the target is headless but no event log of it \
+pub(crate) const HEADLESS_NO_LOG_EVIDENCE: &str = "the agent is headless but no event log of it \
      is followed yet: its marker replies are read from the log when it appears";
 
 /// The evidence recorded while the reader follows no target agent.
@@ -590,9 +589,9 @@ impl CoordinatorTranscript {
         let Some((reader, found, discovered, bind)) = found else {
             self.follower = None;
             let line = if self.trace {
-                "agentctl: no transcript of the coordinator was found; the trace is idle"
+                "agentctl: no transcript of the agent was found; the trace is idle"
             } else {
-                "agentctl: no transcript of the coordinator was found; replies keep the \
+                "agentctl: no transcript of the agent was found; replies keep the \
                         text read from its screen"
             };
             // An agentcloud session's replies come from the session's own history, which the
@@ -606,7 +605,7 @@ impl CoordinatorTranscript {
                     ..ReplySource::default()
                 });
                 self.report(
-                    "agentctl: the coordinator is an agentcloud session; replies are read from \
+                    "agentctl: the agent is an agentcloud session; replies are read from \
                      its session history"
                         .to_owned(),
                 );
@@ -614,11 +613,11 @@ impl CoordinatorTranscript {
             }
             let evidence = match unread_harness {
                 Some(harness) => format!(
-                    "the target's harness ({harness}) writes no transcript agentctl reads: its \
+                    "the agent's harness ({harness}) writes no transcript agentctl reads: its \
                      replies come from CHAT_REPLY blocks on its screen, or through `agentctl chat \
                      reply`"
                 ),
-                None => "no transcript of the coordinator was found: its record names no \
+                None => "no transcript of the agent was found: its record names no \
                          conversation or process that finds one, and none was discovered"
                     .to_owned(),
             };
@@ -655,12 +654,12 @@ impl CoordinatorTranscript {
         self.ever_opened = true;
         self.follower = Some(Follower::open(&found.path, reader.decoder(), tail));
         self.report(format!(
-            "agentctl: reply text comes from the coordinator's {} transcript {} ({}{})",
+            "agentctl: reply text comes from the agent's {} transcript {} ({}{})",
             reader.name(),
             found.path.display(),
             found.evidence,
             if discovered {
-                "; discovered: the coordinator's record names no conversation that finds it"
+                "; discovered: the agent's record names no conversation that finds it"
             } else {
                 ""
             }
@@ -755,7 +754,7 @@ impl CoordinatorTranscript {
                     self.follower = None;
                     self.share_following(false);
                     self.report(format!(
-                        "agentctl: the coordinator's transcript {path} cannot be read ({error}); {}",
+                        "agentctl: the agent's transcript {path} cannot be read ({error}); {}",
                         if self.trace {
                             "the trace is idle"
                         } else {

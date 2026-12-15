@@ -1485,7 +1485,8 @@ pub(crate) fn report(state_root: &Path, registry_root: &Path, options: &Options)
             .filter(|request| request.phase == phase)
             .count()
     };
-    let journal_place = std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
+    let journal_place =
+        std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf());
     let journal = crate::chat_runtime::deregister::deregistration(&journal_place);
     if let Some(code) = journal.code() {
         problems.push(format!(

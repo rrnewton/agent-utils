@@ -23,9 +23,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    current_reply_id, format_age, guard_typing, read_document, valid_key, write_document,
+    current_reply_id, format_age, guard_typing_scoped, read_document, valid_key, write_document,
     BridgeState, ChatRuntimeError, CoordinatorDelivery, DrainOptions, QueueMessageState,
-    ReplyAliasRecord, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
+    ReplyAliasRecord, ReplyScope, RequestPhase, RequestRecord, Result, MAX_REQUESTS,
 };
 
 /// The record of reply reminders in the bridge state directory.
@@ -355,6 +355,16 @@ then start again from that time",
     /// the post-rate breaker holds back included, newest delivery first, each with the reply ID
     /// its prompt gave; and the key of every request the state retains.
     pub(crate) fn reply_reminder_candidates(&self) -> Result<ReminderCandidates> {
+        self.reply_reminder_candidates_scoped(&ReplyScope::Target)
+    }
+
+    /// [`Self::reply_reminder_candidates`] for one agent's scope (#3073). A
+    /// bridge repoint excludes only unbound work typed to the previous
+    /// target; bound work went to its own agent whatever the target was.
+    pub(crate) fn reply_reminder_candidates_scoped(
+        &self,
+        scope: &ReplyScope,
+    ) -> Result<ReminderCandidates> {
         // A prompt typed before the bridge was repointed went to the previous agent, which the
         // current one cannot answer for (#677 chat-bridge-repoint).
         let (retargeted_at, left_to_previous) = self.last_retarget().unwrap_or_default();
@@ -374,7 +384,7 @@ then start again from that time",
         let answered: Vec<&RequestRecord> = records
             .iter()
             .map(|(record, _)| record)
-            .filter(|record| record.reply_count > 0)
+            .filter(|record| record.reply_count > 0 && scope.contains(self, record))
             .collect();
         let burst_settled = |candidate: &RequestRecord| {
             let Some(delivered) = candidate.delivered_at_millis else {
@@ -397,7 +407,8 @@ then start again from that time",
         let mut found = ReminderCandidates::default();
         for (record, _) in &records {
             found.retained.insert(record.key.clone());
-            if record.reply_closed
+            if !scope.contains(self, record)
+                || record.reply_closed
                 || record.reply_count > 0
                 || record.phase != RequestPhase::Delivered
                 || left_to_previous.contains(&record.key)
@@ -407,7 +418,7 @@ then start again from that time",
             }
             let Some(delivered_at_millis) = record
                 .delivered_at_millis
-                .filter(|delivered| *delivered >= retargeted_at)
+                .filter(|delivered| record.target_agent.is_some() || *delivered >= retargeted_at)
             else {
                 continue;
             };
@@ -613,10 +624,22 @@ pub(crate) fn deliver_reminder(
     reminder: &PendingReminder,
     options: DrainOptions,
 ) -> ReminderOutcome {
-    if let Err(why) = guard_typing(state, delivery, None) {
+    deliver_reminder_scoped(state, delivery, &ReplyScope::Target, reminder, options)
+}
+
+/// [`deliver_reminder`] to one agent's queue (#3073): a capture-miss or
+/// held-replies notice goes to the agent whose reply it names.
+pub(crate) fn deliver_reminder_scoped(
+    state: &BridgeState,
+    delivery: &dyn CoordinatorDelivery,
+    scope: &ReplyScope,
+    reminder: &PendingReminder,
+    options: DrainOptions,
+) -> ReminderOutcome {
+    if let Err(why) = guard_typing_scoped(state, delivery, scope, None) {
         return ReminderOutcome::Withdrawn(why);
     }
-    let agent_name = &state.config.agent_name;
+    let agent_name = scope.agent(state);
     match delivery.submit_once(
         agent_name,
         &reminder.prompt,

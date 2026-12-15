@@ -848,9 +848,17 @@ last event, model output, open request, and tool call in flight
 For Claude Code, Codex and Muse a transcript not found or lost likewise
 keeps the marker prompt, from the screen, while the reader keeps looking.
 A marker prompt never names the reply command, with or without
-`--offer-reply-command`, which is reminder-and-notice-only. A `--file`
-prompt is only a bound-thread agent, which no reader follows yet (#3073
-bound-thread-reply-reader), or operator-forced command-only replies.
+`--offer-reply-command`, which is reminder-and-notice-only. Bound-thread
+agents are harvested the same way where the last sync proved a reader
+and a readable source (#3073 bound-thread-reply-reader): one bounded
+reader a bound agent with open requests, scoped to the binding each
+request held at sync, with a transcript, screen, headless log or session
+history as the record gives. A `--file` prompt is therefore
+operator-forced command-only replies, a state with no reader for its
+headless target, or a bound agent with no proved reader or source in any
+cell. Idle reminders and mid-turn notices stay target-only in every cell;
+bound agents get capture-miss, held and routing notices, and nothing is
+typed to a stopped or paused one.
 
 Capture-miss ownership is the same on every transcript source above (#3093
 foreign-marker-miss; `printed_unsent_blocks` and `transcript_block_nonces`

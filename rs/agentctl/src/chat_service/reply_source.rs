@@ -37,14 +37,14 @@
 //! this bridge's range to the coordinator.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::agent::DrainOptions;
 use crate::chat_runtime::{
     self, AuthorOrigin, BridgeState, HeldReply, PendingReminder, PostContext, ReminderCandidate,
-    ReminderOutcome, RootMessageTransport, TranscriptBlock,
+    ReminderOutcome, ReplyScope, RootMessageTransport, TranscriptBlock,
 };
 use crate::chat_transcript::ReplySource;
 use crate::subagents::{ManagedAgents, ManagedApi};
@@ -184,7 +184,7 @@ fn post_missed_block(
     match state.submit_reply_authored(&miss.key, &miss.reply_id, &body, &context) {
         Ok(chat_runtime::ReplyStoreOutcome::Stored(_)) => {
             service_log(format_args!(
-                "agentctl: CAPTURE MISS POSTED: the coordinator's transcript held a reply block for \
+                "agentctl: CAPTURE MISS POSTED: the agent's transcript held a reply block for \
                  reply ID {} (request {}) since {} that no capture stored; it is posted from the \
                  transcript with a warning line",
                 miss.reply_id,
@@ -196,7 +196,7 @@ fn post_missed_block(
         Ok(other) => {
             service_log(format_args!(
                 "agentctl: CAPTURE MISS: the transcript block for reply ID {} could not be posted \
-                 from the transcript ({other:?}); the owner and the coordinator are told",
+                 from the transcript ({other:?}); the owner and the agent are told",
                 miss.reply_id
             ));
             false
@@ -204,7 +204,7 @@ fn post_missed_block(
         Err(error) => {
             service_log(format_args!(
                 "agentctl: CAPTURE MISS: the transcript block for reply ID {} could not be posted \
-                 from the transcript ({error}); the owner and the coordinator are told",
+                 from the transcript ({error}); the owner and the agent are told",
                 miss.reply_id
             ));
             false
@@ -311,6 +311,17 @@ struct Told {
     attempts: u32,
 }
 
+/// One agent's transcript as a watch reads it (#3073). `blocks` polls the
+/// reader each time, so the delayed recheck before a never-printed warning
+/// sees a reply printed during this step, exactly as the target's does.
+pub(crate) struct TranscriptView<'a> {
+    pub(crate) source: ReplySource,
+    pub(crate) blocks: &'a dyn Fn() -> Vec<TranscriptBlock>,
+    pub(crate) tool_times: &'a dyn Fn() -> Vec<u64>,
+    pub(crate) end_times: &'a dyn Fn() -> Vec<u64>,
+    pub(crate) prompt_times: &'a dyn Fn() -> Vec<u64>,
+}
+
 /// The capture-miss watch and conversation binding of one `chat run`: see the module
 /// documentation.
 #[derive(Debug)]
@@ -400,6 +411,15 @@ impl ReplySourceWatch {
         }
     }
 
+    /// A bound reader's watch, seeded with the previous process's
+    /// late-continuation entries for that reader (#3073, #2205).
+    pub(crate) fn seeded(pending_seed: Vec<(String, String, u64)>) -> Self {
+        Self {
+            pending_seed,
+            ..Self::default()
+        }
+    }
+
     /// This watch, judging a block a miss once it is `grace` old.
     #[cfg(test)]
     pub(super) fn with_grace(grace: Duration) -> Self {
@@ -442,6 +462,47 @@ impl ReplySourceWatch {
             // No transcript reader, or screen text by request.
             return;
         };
+        let view = TranscriptView {
+            source,
+            blocks: &|| state.transcript_blocks(),
+            tool_times: &|| state.transcript_tool_times(),
+            end_times: &|| state.transcript_end_times(),
+            prompt_times: &|| state.transcript_prompt_times(),
+        };
+        self.step_scoped(
+            state,
+            manager,
+            stop,
+            delivery,
+            transport,
+            &ReplyScope::Target,
+            &view,
+            None,
+            true,
+        );
+    }
+
+    /// One step for one agent's scope and transcript (#3073). The target's
+    /// step also writes `reply-source.json`; a bound reader's manager writes
+    /// every bound source together, from [`Self::misses_value`]. A bound
+    /// step carries that reader's deadline on its agent notices, and
+    /// `tell_agent` is false for a stopped or paused agent: the owner is
+    /// still warned and a missed block still posts, but nothing is typed
+    /// to an agent that cannot take it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_scoped<A: ManagedApi + ?Sized>(
+        &mut self,
+        state: &BridgeState,
+        manager: &ManagedAgents<'_, A>,
+        stop: &StopState,
+        delivery: DrainOptions,
+        transport: Option<&mut dyn RootMessageTransport>,
+        scope: &ReplyScope,
+        view: &TranscriptView<'_>,
+        deadline: Option<Instant>,
+        tell_agent: bool,
+    ) {
+        let source = &view.source;
         let now = chat_runtime::unix_millis();
         let began = *self.began_at_millis.get_or_insert(now);
         if source.evidence == crate::chat_transcript::HEADLESS_NO_LOG_EVIDENCE
@@ -449,14 +510,16 @@ impl ReplySourceWatch {
         {
             // No transcript is followed (a headless agent whose event log has not appeared, or
             // no target agent): there is nothing to miss captures in.
-            self.record(state, &source, now);
+            if matches!(scope, ReplyScope::Target) {
+                self.record(state, source, now);
+            }
             return;
         }
-        let agent = state.config().agent_name.clone();
+        let agent = scope.agent(state).to_owned();
         if let Some(session) = &source.unbound_session {
             self.bind(manager, &agent, session);
         }
-        let candidates = match state.reply_reminder_candidates() {
+        let candidates = match state.reply_reminder_candidates_scoped(scope) {
             Ok(candidates) => candidates.candidates,
             Err(error) => {
                 service_log(format_args!(
@@ -466,12 +529,13 @@ impl ReplySourceWatch {
                 return;
             }
         };
-        let mut misses = find_misses(&candidates, &state.transcript_blocks(), now, self.grace);
+        let mut misses = find_misses(&candidates, &(view.blocks)(), now, self.grace);
         // Printed but never stored, for answered requests too (#2205): `find_misses`
         // only sees unanswered candidates, so a request whose first reply landed hid
-        // every later block from this watch. Every entry names a retained request, so
-        // another bridge's block in the same transcript never reaches here (#3093).
-        match state.printed_unsent_blocks(now, self.grace) {
+        // every later block from this watch. Every entry names a retained request in
+        // this scope, so another bridge's block in the same transcript, and a block
+        // for another agent's request, never reaches here (#3093, #3073).
+        match state.printed_unsent_blocks_scoped(now, self.grace, scope, &(view.blocks)()) {
             Ok(unsent) => {
                 for entry in unsent {
                     // A block already past the grace when this watch began is never
@@ -514,10 +578,10 @@ impl ReplySourceWatch {
         // is held, dropped or delayed (warn-and-deliver).
         let mut never_printed = find_never_printed(
             &candidates,
-            &state.transcript_blocks(),
-            &state.transcript_tool_times(),
-            &state.transcript_end_times(),
-            &state.transcript_prompt_times(),
+            &(view.blocks)(),
+            &(view.tool_times)(),
+            &(view.end_times)(),
+            &(view.prompt_times)(),
             now,
             self.grace,
             began,
@@ -561,7 +625,7 @@ impl ReplySourceWatch {
             Kind::ScreenTable => now.saturating_sub(told.miss.block_at_millis) < 7 * 24 * 3_600_000,
         });
         let mut owner = Vec::new();
-        for refusal in state.take_screen_refusals() {
+        for refusal in state.take_screen_refusals_scoped(scope) {
             // A screen table is posted with its warning (#2420 C3), so its request is answered
             // by then: the notice goes out whether or not the request is still a candidate.
             // Told per block (#2205), so a later block for the same request is told too.
@@ -579,7 +643,7 @@ impl ReplySourceWatch {
             service_log(format_args!(
                 "agentctl: SCREEN TABLE POSTED WITH A WARNING: a reply block for reply ID {} \
                  (request {}) holds a table that was read only from the screen, and the \
-                 coordinator's transcript has held no such block since {}; it was posted with a \
+                 transcript of {agent} has held no such block since {}; it was posted with a \
                  warning line (#2420)",
                 refusal.identifier,
                 refusal.key.get(..12).unwrap_or(&refusal.key),
@@ -631,7 +695,7 @@ impl ReplySourceWatch {
                 ));
             }
         }
-        let blocks = state.transcript_blocks();
+        let blocks = (view.blocks)();
         for miss in &misses {
             if self.told.contains_key(&told_key(miss)) {
                 continue;
@@ -659,12 +723,17 @@ impl ReplySourceWatch {
             // command-only replies (chat-fallback-dedup) `post_missed_block` stores
             // nothing, so every miss is only told: the coordinator is directed to the
             // `chat reply` command and the printed block is never posted.
+            if !scope.contains_key(state, &miss.key) {
+                // Rebound during this step: this transcript no longer
+                // answers that request, and no warning names it here.
+                continue;
+            }
             if post_missed_block(state, miss, &blocks, now) {
                 continue;
             }
             let forced = state.forced_command_only();
             service_log(format_args!(
-                "agentctl: CAPTURE MISS: the coordinator's transcript has held a reply block \
+                "agentctl: CAPTURE MISS: the transcript of {agent} has held a reply block \
                  for reply ID {} (request {}) since {}, but the bridge captured no reply to it",
                 miss.reply_id,
                 miss.key.get(..12).unwrap_or(&miss.key),
@@ -703,14 +772,14 @@ impl ReplySourceWatch {
         // print the reply while they run, with capture still behind this step
         // (#3055, reply 126). Recheck a fresh transcript poll before any warning
         // is built, and again before a coordinator notice is typed.
-        self.drop_settled_never_printed(state, &mut never_printed);
+        self.drop_settled_never_printed(state, scope, view, &mut never_printed);
         for miss in &never_printed {
             if self.told.contains_key(&told_key(miss)) {
                 continue;
             }
             service_log(format_args!(
                 "agentctl: CAPTURE MISS (never printed): the request with reply ID {} (request \
-                 {}) was delivered at {}, the coordinator's transcript shows tool calls after \
+                 {}) was delivered at {}, the transcript of {agent} shows tool calls after \
                  that and no reply block for it, and the bridge holds no reply to it",
                 miss.reply_id,
                 miss.key.get(..12).unwrap_or(&miss.key),
@@ -739,8 +808,12 @@ impl ReplySourceWatch {
         // per (thread, body) trip, distinctly from pacing.
         {
             let breaker = state.reply_breaker_report();
+            let own_threads = state.scope_threads(scope);
             for hold in breaker["identical_holds"].as_array().into_iter().flatten() {
                 let thread = hold["thread_id"].as_str().unwrap_or("?");
+                if !own_threads.contains(thread) {
+                    continue;
+                }
                 let handle = format!(
                     "identical:{thread}:{}@{}",
                     hold["body_hash"].as_str().unwrap_or("?"),
@@ -769,6 +842,9 @@ impl ReplySourceWatch {
             }
             for runaway in breaker["runaways"].as_array().into_iter().flatten() {
                 let thread = runaway["thread_id"].as_str().unwrap_or("?");
+                if !own_threads.contains(thread) {
+                    continue;
+                }
                 let handle = format!("{thread}@{}", runaway["at_millis"]);
                 if self.runaways_told.insert(handle) {
                     service_log(format_args!(
@@ -794,13 +870,18 @@ impl ReplySourceWatch {
             chat_runtime::BridgeLevel::Warning,
             AuthorOrigin::ReplyWarning,
         );
-        self.tell_coordinator(state, manager, stop, delivery, now);
-        self.announce_held(state, manager, stop, delivery, now);
-        self.record(state, &source, now);
+        if tell_agent {
+            self.tell_coordinator(state, manager, stop, delivery, now, scope, view, deadline);
+            self.announce_held(state, manager, stop, delivery, now, scope, deadline);
+        }
+        if matches!(scope, ReplyScope::Target) {
+            self.record(state, source, now);
+        }
     }
 
     /// Tell the coordinator, once, of the replies held back as stale that it has not been told
     /// of, naming the `chat held` command that sends or drops each.
+    #[allow(clippy::too_many_arguments)]
     fn announce_held<A: ManagedApi + ?Sized>(
         &mut self,
         state: &BridgeState,
@@ -808,9 +889,14 @@ impl ReplySourceWatch {
         stop: &StopState,
         delivery: DrainOptions,
         now: u64,
+        scope: &ReplyScope,
+        deadline: Option<Instant>,
     ) {
         let held = match state.held_replies() {
-            Ok(held) => held,
+            Ok(held) => held
+                .into_iter()
+                .filter(|entry| scope.contains_key(state, &entry.key))
+                .collect::<Vec<_>>(),
             Err(error) => {
                 service_log(format_args!(
                     "agentctl: the held replies cannot be read; a later scan tries again: {error}"
@@ -842,11 +928,21 @@ impl ReplySourceWatch {
                 tried_at_millis: None,
             });
         }
+        if !held
+            .iter()
+            .all(|entry| scope.contains_key(state, &entry.key))
+        {
+            // A rebind during this step moved a held reply elsewhere; the
+            // next scan composes what this agent still owns.
+            self.held_notice = None;
+            return;
+        }
         let retry = u64::try_from(NOTICE_RETRY.as_millis()).unwrap_or(u64::MAX);
         let Some(notice) = self.held_notice.as_mut() else {
             return;
         };
         if stop.is_stopped()
+            || deadline.is_some_and(|at| Instant::now() >= at)
             || notice
                 .tried_at_millis
                 .is_some_and(|at| now.saturating_sub(at) < retry)
@@ -855,17 +951,21 @@ impl ReplySourceWatch {
         }
         notice.tried_at_millis = Some(now);
         let notes = TypingNotes::default();
-        let outcome = chat_runtime::deliver_reminder(
+        let outcome = chat_runtime::deliver_reminder_scoped(
             state,
             &TypingWatch {
                 delivery: &CancellableDelivery {
                     manager,
-                    runtime: StopRuntime::new(stop),
+                    runtime: match deadline {
+                        Some(at) => StopRuntime::until(Some(stop), at),
+                        None => StopRuntime::new(stop),
+                    },
                 },
                 notes: &notes,
                 state,
                 receipts: stop.ack_queue.as_ref(),
             },
+            scope,
             &PendingReminder {
                 message_id: notice.message_id.clone(),
                 keys: held.iter().map(|entry| entry.key.clone()).collect(),
@@ -940,6 +1040,8 @@ impl ReplySourceWatch {
     fn drop_settled_never_printed(
         &mut self,
         state: &BridgeState,
+        scope: &ReplyScope,
+        view: &TranscriptView<'_>,
         pending: &mut Vec<Miss>,
     ) -> BTreeSet<String> {
         if pending.is_empty()
@@ -950,9 +1052,9 @@ impl ReplySourceWatch {
         {
             return BTreeSet::new();
         }
-        let blocks = state.transcript_blocks();
+        let blocks = (view.blocks)();
         let candidates = state
-            .reply_reminder_candidates()
+            .reply_reminder_candidates_scoped(scope)
             .ok()
             .map(|found| found.candidates);
         if let Some(found) = &candidates {
@@ -1051,6 +1153,7 @@ impl ReplySourceWatch {
     }
 
     /// Give the coordinator each notice it has not been given, as a reply reminder is typed.
+    #[allow(clippy::too_many_arguments)]
     fn tell_coordinator<A: ManagedApi + ?Sized>(
         &mut self,
         state: &BridgeState,
@@ -1058,6 +1161,9 @@ impl ReplySourceWatch {
         stop: &StopState,
         delivery: DrainOptions,
         now: u64,
+        scope: &ReplyScope,
+        view: &TranscriptView<'_>,
+        deadline: Option<Instant>,
     ) {
         let retry = u64::try_from(NOTICE_RETRY.as_millis()).unwrap_or(u64::MAX);
         for key in self.told.keys().cloned().collect::<Vec<_>>() {
@@ -1069,6 +1175,8 @@ impl ReplySourceWatch {
                     .tried_at_millis
                     .is_some_and(|at| now.saturating_sub(at) < retry)
                 || stop.is_stopped()
+                || deadline.is_some_and(|at| Instant::now() >= at)
+                || !scope.contains_key(state, &told.miss.key)
             {
                 continue;
             }
@@ -1078,7 +1186,7 @@ impl ReplySourceWatch {
             let never_printed = told.kind == Kind::NeverPrinted;
             if never_printed
                 && self
-                    .drop_settled_never_printed(state, &mut Vec::new())
+                    .drop_settled_never_printed(state, scope, view, &mut Vec::new())
                     .contains(&key)
             {
                 continue;
@@ -1098,17 +1206,21 @@ impl ReplySourceWatch {
                 prompt: coordinator_notice(state, &told.miss, told.kind, now),
             };
             let notes = TypingNotes::default();
-            let outcome = chat_runtime::deliver_reminder(
+            let outcome = chat_runtime::deliver_reminder_scoped(
                 state,
                 &TypingWatch {
                     delivery: &CancellableDelivery {
                         manager,
-                        runtime: StopRuntime::new(stop),
+                        runtime: match deadline {
+                            Some(at) => StopRuntime::until(Some(stop), at),
+                            None => StopRuntime::new(stop),
+                        },
                     },
                     notes: &notes,
                     state,
                     receipts: stop.ack_queue.as_ref(),
                 },
+                scope,
                 &notice,
                 delivery,
             );
@@ -1125,8 +1237,13 @@ impl ReplySourceWatch {
         }
     }
 
-    /// Write `reply-source.json` when what it says changed.
-    fn record(&mut self, state: &BridgeState, source: &ReplySource, now: u64) {
+    pub(crate) fn began_at_millis(&self) -> Option<u64> {
+        self.began_at_millis
+    }
+
+    /// This watch's capture misses, including unmatched seed entries, as
+    /// `reply-source.json` and `bound-reply-sources.json` record them.
+    pub(crate) fn misses_value(&self) -> Vec<Value> {
         let misses: Vec<Value> = self
             .told
             .values()
@@ -1169,6 +1286,12 @@ impl ReplySourceWatch {
                 }));
             }
         }
+        misses
+    }
+
+    /// Write `reply-source.json` when what it says changed.
+    fn record(&mut self, state: &BridgeState, source: &ReplySource, now: u64) {
+        let misses = self.misses_value();
         let document = json!({
             "schema": "agentctl-chat-reply-source/v1",
             "agent": state.config().agent_name,

@@ -1571,6 +1571,9 @@ pub(crate) struct BindingRegistryAgent {
     pub adapter: String,
     pub harness: String,
     pub paused: bool,
+    /// Recorded pane, if any, so bound readers can refuse a screen
+    /// two records claim (#3073). Binding health publishes it not.
+    pub pane_id: Option<String>,
 }
 
 /// One narrow binding-health registry read: completeness, the
@@ -1739,6 +1742,7 @@ pub(crate) fn binding_registry_snapshot(registry: &Path) -> BindingRegistry {
                     adapter: record.adapter.clone(),
                     harness: record.harness.clone(),
                     paused: record.paused,
+                    pane_id: record.pane_id.clone(),
                 });
             }
             Err(_) => complete = false,
@@ -1754,6 +1758,25 @@ pub(crate) fn binding_registry_snapshot(registry: &Path) -> BindingRegistry {
         alias_target: None,
         names,
     }
+}
+
+/// One registered record by its exact name, for a bound reader checking
+/// the generation it resolved before and after a transcript read (#3073).
+/// No alias is followed: a rename during a poll fails the check, that
+/// poll captures nothing, and the next sync moves the reader by token.
+/// An unreadable or absent record is `None`, never a guess.
+pub(crate) fn binding_registry_agent(registry: &Path, name: &str) -> Option<BindingRegistryAgent> {
+    let record = read_record_at(registry, name).ok()?;
+    (record.name == name).then(|| BindingRegistryAgent {
+        name: record.name.clone(),
+        token: record.token.clone(),
+        former_tokens: record.former_tokens(),
+        lifecycle: record.lifecycle.clone(),
+        adapter: record.adapter.clone(),
+        harness: record.harness.clone(),
+        paused: record.paused,
+        pane_id: record.pane_id.clone(),
+    })
 }
 
 /// The node `edge` names among `nodes`, when the edge belongs to `registry`.

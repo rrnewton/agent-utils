@@ -63,10 +63,11 @@ pub(crate) use cloud::{
 };
 pub use cloud::{CloudLaunch, CloudTools};
 pub(crate) use control::{
-    acknowledge_team_notice, agent_teams_state_dir, binding_registry, binding_registry_snapshot,
-    controller_of, declared_team_for_registry, designated_coordinator_name, prune_host_index,
-    registry_tree_view, restore_agent_names, team_declaration_flags, team_undeliverable_notices,
-    tree_order, BindingRegistry, BindingRegistryAgent, RegistryCompleteness,
+    acknowledge_team_notice, agent_teams_state_dir, binding_registry, binding_registry_agent,
+    binding_registry_snapshot, controller_of, declared_team_for_registry,
+    designated_coordinator_name, prune_host_index, registry_tree_view, restore_agent_names,
+    team_declaration_flags, team_undeliverable_notices, tree_order, BindingRegistry,
+    BindingRegistryAgent, RegistryCompleteness,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};
@@ -9082,6 +9083,22 @@ pub(crate) fn expected_token_valid(value: &str) -> bool {
     }
 }
 
+/// A held generation-token expectation for one agent name (#3073).
+/// Dropping it restores the expectation the manager held before.
+pub(crate) struct ExpectedAgentGuard<'a> {
+    slot: &'a Mutex<Option<(Vec<String>, String)>>,
+    previous: Option<(Vec<String>, String)>,
+}
+
+impl Drop for ExpectedAgentGuard<'_> {
+    fn drop(&mut self) {
+        *self
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.previous.take();
+    }
+}
+
 /// Registry-backed coordinator interface to visible foreign-harness workers.
 pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     client: &'a A,
@@ -9119,6 +9136,9 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     /// answers in strings, so without this a vanished input read as
     /// absent and the bridge submitted it again.
     uncertain_deliveries: Mutex<BTreeSet<(String, String)>>,
+    /// The names a bound reader resolved, current and stored, and the token it
+    /// resolved to (#3073): see [`Self::expect_agent`].
+    expected_agent: Mutex<Option<(Vec<String>, String)>>,
     #[cfg(test)]
     revive_wrkslots_executable: Option<PathBuf>,
     /// The registry launch environment as a test pretends it, instead of `profiles.json`.
@@ -9224,6 +9244,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             idle_transcripts: crate::harness::transcript::Cache::default(),
             start_edges: Mutex::new(control::StartEdges::default()),
             uncertain_deliveries: Mutex::new(BTreeSet::new()),
+            expected_agent: Mutex::new(None),
             #[cfg(test)]
             revive_wrkslots_executable: None,
             #[cfg(test)]
@@ -9270,6 +9291,44 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// The agent registry directory this manager works in.
     pub(crate) fn registry(&self) -> &Path {
         &self.registry
+    }
+
+    /// Refuse each of `names` unless it still holds generation `token`, while the
+    /// guard lives (#3073 bound-thread-reply-reader). A bound reader
+    /// resolves a token at sync and then reads and types by name, so a
+    /// replacement under a familiar name would otherwise be captured
+    /// under the old agent's requests. Every managed screen, history,
+    /// queue and typing operation loads its record under that agent's
+    /// lifecycle lock, and the check lives in that load, so the record
+    /// an operation acts on is the record the reader resolved. Other
+    /// names are not judged: an operation may still look a session's
+    /// owner up. The names include the stored ones, because a renamed
+    /// request is still delivered by the name it was bound under. The
+    /// manager serves one sequential pass at a time here,
+    /// as its lock rank already assumes.
+    pub(crate) fn expect_agent(&self, names: &[String], token: &str) -> ExpectedAgentGuard<'_> {
+        let previous = self
+            .expected_agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace((names.to_vec(), token.to_owned()));
+        ExpectedAgentGuard {
+            slot: &self.expected_agent,
+            previous,
+        }
+    }
+
+    /// Whether an expectation on `name`, when one is held, still holds.
+    /// Operations that read a queue without loading a record ask this
+    /// first, so they prove nothing about a replacement.
+    fn expected_agent_holds(&self, name: &str) -> bool {
+        let expected = self
+            .expected_agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        !matches!(&expected, Some((held, _)) if held.iter().any(|held| held == name))
+            || self.load(name).is_ok()
     }
 
     /// Select the `agentcloudctl` and `agentterm` executables for agentcloud agents.
@@ -10549,11 +10608,30 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if let Some(alias) = alias.as_ref().filter(|_| note) {
             self.note_alias(agent_name, alias);
         }
+        let requested = agent_name;
         let agent_name = effective.as_str();
         self.directory(agent_name)?;
         agent::validate_private_directory(&self.registry, "agent registry", false)?;
         self.refuse_pending_rename_with_stop_advice(&[agent_name], recovery)?;
         let record = self.read_record(agent_name)?;
+        // The bound reader's token, judged on the name it asked for: a
+        // rename alias to the same generation passes, and a replacement
+        // under that name refuses before anything is read or typed.
+        let expected = self
+            .expected_agent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some((_, token)) =
+            expected.filter(|(held, _)| held.iter().any(|held| held == requested))
+        {
+            if record.token != token {
+                return Err(fail(format!(
+                    "agent {requested:?} was replaced after its bound reader resolved it; \
+                     nothing was read or typed for the replacement"
+                )));
+            }
+        }
         self.require_record_backend(&record)?;
         Ok(record)
     }
@@ -18733,10 +18811,7 @@ its drain would also type, so it was not queued",
             expected_workspace: self.project_workspace()?,
             readback: None,
         };
-        let withdrawing = agent::WithdrawUnacceptedRuntime {
-            inner: runtime,
-            message_id,
-        };
+        let withdrawing = agent::WithdrawUnacceptedRuntime::new(runtime, message_id);
         let error = match agent::send_identified_managed_with_runtime(
             &client,
             &self.target(&record)?,
@@ -20544,12 +20619,12 @@ its drain would also type, so it was not queued",
         }
         if record.is_cloud() {
             // Delivered only with evidence that agentcloud journaled it (#896).
-            return self.cloud_message_state(&record, message_id);
+            return self.cloud_message_state(&record, message_id, None);
         }
         record.supported()?;
         let queued = agent::message_state(&self.queue(agent_name)?, message_id)?;
         // An agentterm view of a cloud session: its history is the evidence (#852 D).
-        self.viewed_message_state(&record, message_id, queued)
+        self.viewed_message_state(&record, message_id, queued, None)
     }
 
     /// The recipient stamps a send to `record`'s agent records at enqueue (#2874): its
@@ -20841,12 +20916,12 @@ its drain would also type, so it was not queued",
         }
         if record.is_cloud() {
             // Delivered only with evidence that agentcloud journaled it (#896).
-            return self.cloud_message_state(&record, message_id);
+            return self.cloud_message_state(&record, message_id, runtime.deadline_remaining());
         }
         record.supported()?;
         let queued = agent::message_state(&self.queue(agent_name)?, message_id)?;
         // An agentterm view of a cloud session: its history is the evidence (#852 D).
-        self.viewed_message_state(&record, message_id, queued)
+        self.viewed_message_state(&record, message_id, queued, runtime.deadline_remaining())
     }
 
     /// What the queue of `agent_name` recorded for a typed `/goal` command `message_id`: the
@@ -20857,6 +20932,9 @@ its drain would also type, so it was not queued",
         agent_name: &str,
         message_id: &str,
     ) -> (Option<String>, Option<String>) {
+        if !self.expected_agent_holds(agent_name) {
+            return (None, None);
+        }
         if message_id.is_empty()
             || !message_id
                 .bytes()
@@ -20891,6 +20969,9 @@ its drain would also type, so it was not queued",
     /// accepted record alone never delivers a prompt the queue and the
     /// history between them did not settle.
     pub(crate) fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        if !self.expected_agent_holds(agent_name) {
+            return false;
+        }
         // Both records belong to the agent, so a kept old name is resolved
         // once here and both legs read the renamed agent's directory
         // (#1777): the queue path resolved it, `cloud-inputs/` did not, so
@@ -21848,12 +21929,12 @@ its drain would also type, so it was not queued",
         let _lock = self.lock(agent_name)?;
         let record = self.load(agent_name)?;
         if record.is_cloud() {
-            let text = self.cloud_capture_record(&record, lines)?;
+            let text = self.cloud_capture_record(&record, lines, None)?;
             self.snapshot(&record, &text)?;
             return Ok(text);
         }
         if let Some(view) = self.viewed_session_of(&record) {
-            let text = self.viewed_capture(&view, lines)?;
+            let text = self.viewed_capture(&view, lines, None)?;
             self.snapshot(&record, &text)?;
             return Ok(text);
         }
@@ -21904,7 +21985,7 @@ its drain would also type, so it was not queued",
         // A cloud agent's replies are its session's own text blocks, read
         // from its journal — never a scrape of its `agentterm` pane.
         if record.is_cloud() {
-            let text = self.cloud_capture_record(&record, lines)?;
+            let text = self.cloud_capture_record(&record, lines, runtime.deadline_remaining())?;
             if persist {
                 self.snapshot(&record, &text)?;
             }
@@ -21912,7 +21993,7 @@ its drain would also type, so it was not queued",
         }
         // So are those of a session an unknown-harness pane views through agentterm (#852 D).
         if let Some(view) = self.viewed_session_of(&record) {
-            let text = self.viewed_capture(&view, lines)?;
+            let text = self.viewed_capture(&view, lines, runtime.deadline_remaining())?;
             if persist {
                 self.snapshot(&record, &text)?;
             }
