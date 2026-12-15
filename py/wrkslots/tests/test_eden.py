@@ -1946,6 +1946,176 @@ def test_peer_group_under_the_root_unmounts_deepest_first(
     ]
 
 
+def _current_eden_validate(
+    tmp_path: Path, slot: str = "eden-a"
+) -> tuple[wrkslots_cli.Config, wrkslots_cli.ActiveRecord, Path, Path]:
+    """One current-layout Eden validate row (#3076).
+
+    The slot is ``worktrees/validate/<slot>`` and the mount is
+    ``<eden_mount_root>/validate/<slot>``, outside the worktrees.
+    Neither path is named ``checkout``.
+    """
+
+    config = dataclasses.replace(
+        _direct_config(tmp_path),
+        root=tmp_path / "project",
+        worktrees=tmp_path / "project" / "worktrees",
+        control=tmp_path / "project" / "control",
+        eden_mount_root=tmp_path / "eden-mounts",
+    )
+    record = _eden_validate_record(config, "/backing/repo", slot=slot)
+    slot_path = wrkslots_cli._record_slot_directory(config, record)
+    mount = wrkslots_cli._eden_mount_path(config, slot, "validate")
+    record = dataclasses.replace(
+        record,
+        checkouts=(dataclasses.replace(record.checkouts[0], path=str(mount)),),
+    )
+    (slot_path / ".eden-state").mkdir(parents=True, exist_ok=True)
+    mount.mkdir(parents=True, exist_ok=True)
+    return config, record, slot_path, mount
+
+
+def _active_systemd_unit(unit_id: str, exec_start: str) -> dict[str, str]:
+    return {
+        "Id": unit_id,
+        "LoadState": "loaded",
+        "ActiveState": "active",
+        "SubState": "running",
+        "MainPID": "0",
+        "ControlGroup": f"/user.slice/{unit_id}",
+        "WorkingDirectory": "",
+        "ExecStart": exec_start,
+        "Environment": "",
+        "PendingJob": "no",
+    }
+
+
+def test_own_eden_daemon_unit_is_not_a_validation_run(tmp_path: Path) -> None:
+    """#3076: the exemption follows the slot, not a ``checkout`` name."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    own = _active_systemd_unit(
+        wrkslots_cli._edenfs_unit_name(str(slot_path / ".eden-state")),
+        f"edenfs\0--edenDir\0{slot_path}/.eden-state\0{mount}",
+    )
+    paths = wrkslots_cli._validation_run_row_paths(config, record)
+    assert paths[0] == slot_path and mount in paths
+
+    wrkslots_cli._assert_absent_validate_systemd_unrelated(
+        ((record, paths),), {}, (), snapshot=(own,)
+    )
+    # The in-slot layout the exemption was written for still passes.
+    wrkslots_cli._assert_absent_validate_systemd_unrelated(
+        ((record, (slot_path, slot_path / "checkout")),),
+        {},
+        (),
+        snapshot=(own,),
+    )
+
+
+def test_only_the_exact_own_eden_daemon_unit_is_exempt(tmp_path: Path) -> None:
+    """#3076: another daemon, a mount-local state dir and a Git row refuse."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    paths = wrkslots_cli._validation_run_row_paths(config, record)
+    names_slot = f"tool\0--checkout={slot_path}"
+    for unit_id in (
+        wrkslots_cli._edenfs_unit_name(
+            str(slot_path.parent / "eden-b" / ".eden-state")
+        ),
+        wrkslots_cli._edenfs_unit_name(str(mount / ".eden-state")),
+        "validate-run.service",
+    ):
+        with pytest.raises(wrkslots_cli.Refusal, match="names validation row eden-a"):
+            wrkslots_cli._assert_absent_validate_systemd_unrelated(
+                ((record, paths),),
+                {},
+                (),
+                snapshot=(_active_systemd_unit(unit_id, names_slot),),
+            )
+    git = dataclasses.replace(
+        record,
+        checkouts=(dataclasses.replace(record.checkouts[0], vcs="git"),),
+    )
+    own_id = wrkslots_cli._edenfs_unit_name(str(slot_path / ".eden-state"))
+    with pytest.raises(wrkslots_cli.Refusal, match="names validation row eden-a"):
+        wrkslots_cli._assert_absent_validate_systemd_unrelated(
+            ((git, paths),),
+            {},
+            (),
+            snapshot=(_active_systemd_unit(own_id, names_slot),),
+        )
+    # One row's daemon does not clear another row it names.
+    _config, other, other_slot, _other_mount = _current_eden_validate(
+        tmp_path, slot="eden-b"
+    )
+    other_paths = wrkslots_cli._validation_run_row_paths(config, other)
+    with pytest.raises(wrkslots_cli.Refusal, match="names validation row eden-b"):
+        wrkslots_cli._assert_absent_validate_systemd_unrelated(
+            ((record, paths), (other, other_paths)),
+            {},
+            (),
+            snapshot=(
+                _active_systemd_unit(own_id, f"tool\0--checkout={other_slot}"),
+            ),
+        )
+
+
+def _peer_table(points: Sequence[Path]) -> str:
+    return "\n".join(
+        f"{index + 1} 0 0:1 / {point} ro shared:14071 - fuse.edenfs edenfs rw"
+        for index, point in enumerate(points)
+    )
+
+
+def test_external_eden_mount_is_its_own_managed_peer_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: a shared external mount is in its own peer group.
+
+    The exact slot mount is managed, so the mount itself, a copy
+    under it and a worktrees copy unmount deepest first. The whole
+    mount root is not managed.
+    """
+
+    config, record, _slot_path, mount = _current_eden_validate(tmp_path)
+    roots = wrkslots_cli._eden_peer_managed_roots(config, record)
+    assert str(mount) in roots
+    assert str(tmp_path / "eden-mounts") not in roots
+    nested = mount / "nested"
+    view = config.worktrees / "view"
+    calls = _fake_peer_table(monkeypatch, _peer_table((mount, nested, view)))
+
+    wrkslots_cli._unmount_eden_peer_group(str(mount), roots)
+
+    assert {tuple(call) for call in calls} == {
+        ("umount", str(mount)),
+        ("umount", str(nested)),
+        ("umount", str(view)),
+    }
+    assert calls.index(["umount", str(nested)]) < calls.index(
+        ["umount", str(mount)]
+    )
+
+
+@pytest.mark.parametrize("peer", ("eden-b", "eden-a-evil"))
+def test_peer_at_another_external_mount_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, peer: str
+) -> None:
+    """#3076: exact-slot roots never authorise a sibling or prefix."""
+
+    config, record, _slot_path, mount = _current_eden_validate(tmp_path)
+    other = mount.parent / peer
+    calls = _fake_peer_table(monkeypatch, _peer_table((mount, other)))
+
+    with pytest.raises(wrkslots_cli.Refusal, match="outside the managed"):
+        wrkslots_cli._unmount_eden_peer_group(
+            str(mount), wrkslots_cli._eden_peer_managed_roots(config, record)
+        )
+
+    assert calls == []
+
+
 class _StubEdenNotMounted:
     """Eden already removed the checkout: list shows it (not mounted)."""
 
@@ -2017,11 +2187,13 @@ def test_remove_resumes_when_eden_lists_the_checkout_not_mounted(
     _write_row(config, record)
     daemon = _StubEdenNotMounted(mount)
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
-    unmounted: list[str] = []
+    unmounted: list[tuple[str, tuple[str, ...]]] = []
+
+    def capture_peer_group(mount_arg: str, roots: Sequence[str]) -> None:
+        unmounted.append((mount_arg, tuple(roots)))
+
     monkeypatch.setattr(
-        wrkslots_cli,
-        "_unmount_eden_peer_group",
-        lambda mount, roots: unmounted.append(mount),
+        wrkslots_cli, "_unmount_eden_peer_group", capture_peer_group
     )
     journal: dict[str, object] = {
         "removed": [],
@@ -2041,7 +2213,10 @@ def test_remove_resumes_when_eden_lists_the_checkout_not_mounted(
     assert result["removed"] == ["main"]
     assert not any(call[0] == "sl" for call in daemon.calls)
     assert not slot_path.exists()
-    assert unmounted == [str(mount)]
+    assert [point for point, _roots in unmounted] == [str(mount)]
+    # #3076: removal passes the exact slot mount, not the mount root.
+    assert str(mount) in unmounted[0][1]
+    assert str(config.eden_mount_root) not in unmounted[0][1]
 
 
 # ------------------------------------------- discovery guard (#1555)

@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.3] - 2026-12-14
+
+### Fixed
+
+- A current Eden validate slot no longer refuses removal for its own
+  `edenfs@` daemon or its own shared external mount (#3076
+  eden-validate-remove). Only the exact slot daemon is exempt from
+  validation-run liveness in both editions, and only the exact derived
+  slot mount joins the peer-unmount roots; another daemon, run or
+  peer still refuses.
+
 ## [0.12.2] - 2026-12-14
 
 ### Fixed

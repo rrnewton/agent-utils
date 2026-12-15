@@ -6266,6 +6266,9 @@ fn cgroup_matches(recorded: &str, observed: &str) -> bool {
         || (prefix == "/" && observed.starts_with('/'))
 }
 
+/// One row's paths, its slot directory first, then its checkouts
+/// and any fences. The slot directory is not recoverable from a
+/// checkout name in the current external-mount layout (#3076).
 pub(crate) fn validation_row_paths(cfg: &Cfg, record: &Value) -> Vec<PathBuf> {
     let slot = record
         .get("slot")
@@ -6305,6 +6308,72 @@ pub(crate) fn validation_row_paths(cfg: &Cfg, record: &Value) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+/// The exact Eden daemon unit of one row, or none (#3076), like
+/// the oracle's `_own_eden_daemon_unit`. `row_paths` carries the
+/// slot directory first, so the state directory is known in every
+/// layout: the current slot and external mount are both
+/// `validate/<slot>`, and only an all-Eden row has such a unit.
+/// The escaping is the oracle's `eden.unit_name`.
+fn own_eden_daemon_unit(record: &Value, row_paths: &[PathBuf]) -> Option<String> {
+    let checkouts = record.get("checkouts")?.as_array()?;
+    if checkouts.is_empty()
+        || !checkouts
+            .iter()
+            .all(|checkout| checkout.get("vcs").and_then(Value::as_str) == Some("eden"))
+    {
+        return None;
+    }
+    let state = row_paths.first()?.join(".eden-state");
+    let escaped = state
+        .to_string_lossy()
+        .trim_start_matches('/')
+        .replace('-', "\\x2d")
+        .replace('/', "-");
+    Some(format!("edenfs@{escaped}.service"))
+}
+
+#[cfg(test)]
+mod own_eden_daemon_tests {
+    use super::{own_eden_daemon_unit, unit_names_path};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    #[test]
+    fn only_the_exact_slot_daemon_of_an_all_eden_row_is_own() {
+        // #3076: neither current path is named `checkout`, and a
+        // state directory under the mount is a different daemon.
+        let slot = PathBuf::from("/project/worktrees/validate/eden-a");
+        let mount = PathBuf::from("/eden-mounts/validate/eden-a");
+        let paths = vec![slot.clone(), mount.clone()];
+        let eden = json!({"checkouts": [{"vcs": "eden"}]});
+        assert_eq!(
+            own_eden_daemon_unit(&eden, &paths).as_deref(),
+            Some("edenfs@project-worktrees-validate-eden\\x2da-.eden\\x2dstate.service")
+        );
+        // The unit it exempts really does name the row.
+        assert_eq!(
+            unit_names_path(
+                &format!("edenfs --edenDir {}/.eden-state", slot.display()),
+                &paths
+            ),
+            Some(slot)
+        );
+        assert_ne!(
+            own_eden_daemon_unit(&eden, &paths),
+            own_eden_daemon_unit(&eden, std::slice::from_ref(&mount))
+        );
+        for record in [
+            json!({"checkouts": [{"vcs": "git"}]}),
+            json!({"checkouts": [{"vcs": "eden"}, {"vcs": "git"}]}),
+            json!({"checkouts": []}),
+            json!({}),
+        ] {
+            assert_eq!(own_eden_daemon_unit(&record, &paths), None);
+        }
+        assert_eq!(own_eden_daemon_unit(&eden, &[]), None);
+    }
 }
 
 /// Validation-row liveness from the run authority. Stable
@@ -6574,7 +6643,15 @@ pub(crate) fn validation_liveness(
             }
         }
     }
+    // A slot's own Eden daemon names its slot by design and is
+    // stopped by the Eden remove sequence, never a validation run
+    // (#1204, #3076). A retained handle bound to it was already
+    // judged above; every other unit is read as before.
+    let own_eden_unit = own_eden_daemon_unit(record, &row_paths);
     for unit in &units {
+        if Some(unit.id.as_str()) == own_eden_unit.as_deref() {
+            continue;
+        }
         let active = !matches!(unit.active_state.as_str(), "inactive" | "failed");
         if !active && unit.job_id == 0 {
             continue;

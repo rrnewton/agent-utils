@@ -58813,15 +58813,37 @@ def _eden_peer_unmount_order(
     )
 
 
+def _eden_peer_managed_roots(
+    config: Config, record: ActiveRecord
+) -> tuple[str, ...]:
+    """The roots one Eden slot's peer copies may be unmounted from (#3076).
+
+    A shared mount is an entry of its own peer group, and the current
+    mount is outside the worktrees (#1730), so the worktrees and image
+    roots alone refused every such removal for the mount itself. The
+    added root is the exact derived slot mount,
+    ``<eden_mount_root>/<slot-type>/<slot>``: never the stored checkout
+    path, which a corrupt row could point elsewhere, and never the
+    whole mount root, which would authorise a sibling slot's mount.
+    """
+
+    return (
+        str(config.worktrees),
+        str(_eden_mount_path(config, record.slot, record.slot_type)),
+        *_eden_image_roots(config),
+    )
+
+
 def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
     """Unmount every peer-group FUSE entry of ``mount`` on the host (#1805).
 
     Runs before ``eden remove`` so Eden's rmdir finds no copy pinning the
-    mount. Only points under a managed root (the worktrees directory and
-    its image/bind views) are ever unmounted: peer detection is a
-    heuristic, so any peer outside them refuses, naming the point, and
-    nothing is unmounted. The host table and host-namespace unmount go
-    through ``slotimage``'s host routing, exactly as for image mounts.
+    mount. Only points under a managed root (the worktrees directory,
+    the exact slot mount and the image/bind views; see
+    ``_eden_peer_managed_roots``) are ever unmounted: peer detection is
+    a heuristic, so any peer outside them refuses, naming the point,
+    and nothing is unmounted. The host table and host-namespace unmount
+    go through ``slotimage``'s host routing, exactly as for image mounts.
     """
 
     try:
@@ -58840,7 +58862,7 @@ def _unmount_eden_peer_group(mount: str, roots: Sequence[str]) -> None:
     if outside:
         raise Refusal(
             "Eden peer(s) of "
-            f"{mount} outside the managed worktrees root: "
+            f"{mount} outside the managed roots: "
             + ", ".join(outside)
             + "; unmount them yourself, then retry the remove"
         )
@@ -83698,8 +83720,7 @@ def _finish_remove_paths_in_policy(
                 )
                 orphaned_before = eden.parse_orphaned_bytes(out) if rc == 0 else 0
             _unmount_eden_peer_group(
-                str(mount),
-                (str(config.worktrees), *_eden_image_roots(config)),
+                str(mount), _eden_peer_managed_roots(config, record)
             )
             problems = eden.remove_sequence(
                 _eden_runner, config_dir, str(mount), targets,
@@ -109315,6 +109336,13 @@ def _read_absent_validate_rows_input(
 
 
 def _absent_validate_row_paths(config: Config, record: ActiveRecord) -> tuple[Path, ...]:
+    """One row's paths, its slot directory first, then its checkouts.
+
+    Callers rely on that order: the slot directory is not recoverable
+    from a checkout name in the current external-mount layout (#3076),
+    and fenced counterparts are appended after these paths.
+    """
+
     paths = [_record_slot_directory(config, record)]
     paths.extend(
         _stored_path(config, checkout.path, "validation checkout path")
@@ -117770,6 +117798,25 @@ def _assert_retained_handle_processes_dead(
                 )
 
 
+def _own_eden_daemon_unit(
+    record: ActiveRecord, paths: Sequence[Path]
+) -> str | None:
+    """The exact Eden daemon unit of one row, or None (#3076).
+
+    ``paths`` carries the slot directory first
+    (``_absent_validate_row_paths``), so the state directory is known
+    in every layout. Deriving it from a checkout named ``checkout``
+    missed the current one, where the slot and the external mount are
+    both ``validate/<slot>``, and deriving it from every path named
+    for the slot would also exempt a daemon whose state stood under
+    the mount. Only an all-Eden row has such a unit.
+    """
+
+    if not paths or not _record_is_eden(record):
+        return None
+    return _edenfs_unit_name(str(paths[0] / ".eden-state"))
+
+
 def _assert_absent_validate_systemd_unrelated(
     rows: Sequence[tuple[ActiveRecord, tuple[Path, ...]]],
     bindings: Mapping[str, tuple[_RetainedValidationHandle, ...]],
@@ -117828,25 +117875,25 @@ def _assert_absent_validate_systemd_unrelated(
                     )
     if resolver is None:
         resolver = _UnitPathResolver()
-    targets = tuple((record, resolver.row(path)) for record, paths in rows for path in paths)
     # A slot's own Eden daemon unit names its slot by design; it is
     # stopped by the Eden remove sequence, never a validation run
-    # still using the row (#1204).
-    eden_units = {
-        _edenfs_unit_name(str(path.parent / ".eden-state"))
+    # still using the row (#1204, #3076). The exemption is per row:
+    # that daemon naming another row still refuses, and a retained
+    # handle bound to it was already judged above.
+    targets = tuple(
+        (record, resolver.row(path), own_eden_unit)
         for record, paths in rows
-        if _record_is_eden(record)
+        for own_eden_unit in (_own_eden_daemon_unit(record, paths),)
         for path in paths
-        if path.name == "checkout"
-    }
+    )
     for unit in snapshot:
-        if unit["Id"] in eden_units:
-            continue
         active = unit["ActiveState"] not in {"inactive", "failed"}
         queued = unit["PendingJob"] == "yes"
         if not active and not queued:
             continue
-        for record, target in targets:
+        for record, target, own_eden_unit in targets:
+            if unit["Id"] == own_eden_unit:
+                continue
             if resolver.names(unit, target):
                 raise _ValidationRunMayUseRow(
                     f"user-systemd unit {unit['Id']} names validation row "
