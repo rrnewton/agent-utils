@@ -72,8 +72,8 @@ healthy: every registered agent's status, transcript turn error, screen
 failure cause, queue age, and the coordinator first. Findings wake one
 health-monitor agent, which either tells a healthy coordinator what looks
 broken or, when the coordinator is the broken one and the proof bundle
-below holds, launches the rescue agent. Cost is a subprocess an hour plus a
-model turn only on findings.
+below holds, prepares a rescue brief and stops, in the slices that
+exist. Cost is a subprocess an hour plus a model turn only on findings.
 
 ## Rescue brief template
 
@@ -124,10 +124,15 @@ is notify-only and every step up is explicit:
 1. **Landed with this plan, notify-only:** the three Muse causes, the
    repeated-row count, and the dedicated coordinator check noticing them,
    with scrubbed fixtures. Nothing restarts anybody.
-2. Coordinator transcript and liveness reading; unread-notice escalation
-   to the fallback or owner.
-3. The 60-minute deterministic sweep and health-monitor wake.
-4. Rescue drill on a disposable agent, dry-run first.
+2. **Done, notify-only:** the 60-minute deterministic dry-run sweep,
+   coordinator first, transcript and liveness included, with a gone,
+   paused, taken-over, handback, headless or cloud coordinator each named
+   as what it is. Unread-notice escalation is not in it.
+3. **Done, off by default:** `--health-monitor NAME` wakes a validated
+   monitor on findings, one wake per agent fingerprint per six hours,
+   forbidden to stop, restart, designate or answer approvals.
+4. **Scripted half done:** the drill tests and brief seed below. The
+   person-graded brief and a healthy-fleet notify week remain.
 5. Unattended mode, only on the owner's word after the drill evidence.
 
 ## Disposable drill runbook
