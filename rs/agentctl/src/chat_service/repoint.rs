@@ -118,9 +118,9 @@ pub fn validate_target<A: ManagedApi + ?Sized>(
 /// answers. Once it has stopped, its queue lives on only in its archived records, which nothing
 /// drains again: a prompt found processed there was typed, one in flight or failed may have been,
 /// and one still waiting, or not there at all, never will be, so it moves.
-struct PreviousQueue<'a, A: ManagedApi + ?Sized> {
-    inner: &'a dyn chat_runtime::CoordinatorDelivery,
-    manager: &'a ManagedAgents<'a, A>,
+pub(super) struct PreviousQueue<'a, A: ManagedApi + ?Sized> {
+    pub(super) inner: &'a dyn chat_runtime::CoordinatorDelivery,
+    pub(super) manager: &'a ManagedAgents<'a, A>,
 }
 
 impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for PreviousQueue<'_, A> {
@@ -186,6 +186,10 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for PreviousQueue
 
     fn withdraw(&self, agent_name: &str, message_id: &str) -> Result<bool, String> {
         self.inner.withdraw(agent_name, message_id)
+    }
+
+    fn goal_outcome(&self, agent_name: &str, message_id: &str) -> (Option<String>, Option<String>) {
+        self.inner.goal_outcome(agent_name, message_id)
     }
 
     fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {

@@ -207,6 +207,42 @@ with the thread the command printed. If you cannot open it (no bridge rights, no
 a cross-host agent), reply with the exact line for the owner to paste,
 filling in the resolved name and their words: `!@NAME <text>`.
 
+## Repairing one broken thread
+
+When one existing thread's agent is missing, stopped, renamed,
+name-only, or ended, or the thread was never bound, do not edit a
+binding row by hand and do not open a replacement thread to work
+around it. Check `agentctl chat binding-health --bridge-state <DIR>`,
+then dry-run the repair, then apply it, then check fresh binding
+health:
+
+```sh
+agentctl --registry <REG> chat rebind-thread --bridge-state <DIR> --thread <THREAD> --agent <NAME> --dry-run
+agentctl --registry <REG> chat rebind-thread --bridge-state <DIR> --thread <THREAD> --agent <NAME>
+```
+
+The dry run writes, withdraws, wakes, and posts nothing, and its
+classes are predictions (`would_try_to_move` is not moved); the apply
+rechecks every fact. The new agent must be registered and
+record-running or starting, which is not pane proof, so report
+"bound, record running" and never "connected" without a probe.
+`--channel-id` and `--root-message-id` are optional checked names; a
+rowless thread still needs a retained request, because an unproved
+canonical thread cannot be asserted. As an agent caller you are
+restricted: the command refuses beside the new agent's other active
+thread in this bridge, and only a proved owner terminal replaces it,
+so end that other binding only if the user asked you to. Rebinding to
+the same agent is a real rebind that settles fallback work, not a
+no-op. Only the thread's retained permanent-owner work settles:
+never-queued work moves, queued work moves only when taken back
+provably, typed work stays delivered, and uncertain work stays
+uncertain and listed, never typed again or dropped. Exit 75 means the
+recorded operation is still pending; rerun the same arguments to join
+it rather than starting a different repair, and remember a rerun
+after completion is a new operation. Use `chat repoint` instead when
+the bridge target or every unbound request must move. The command
+moves no tab.
+
 ## Bound threads: the owner talking to you directly
 
 The owner can open a Slack thread bound to you with `!@your-name <message>`

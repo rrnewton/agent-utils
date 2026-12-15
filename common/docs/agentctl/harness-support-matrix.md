@@ -1268,7 +1268,19 @@ health (#3056 chat-binding-health) changes no cell: `chat binding-health`
 and the running bridge's `binding-health.json` report durable record
 state for every bound agent alike, with no pane probe, so no harness
 gains or loses support. Both editions stamp the advisory ended time
-when they end a binding.
+when they end a binding. Thread rebind (#3058 chat-rebind-thread,
+`rs/agentctl/src/chat_runtime/rebind.rs`) is bridge state the same
+way and changes no table cell: the journaled flip, the open-thread
+caller proof above, and the record-running rule have no per-harness
+branch, so a dead pane under a running record can be bound on any
+pane harness. Only its queue evidence differs, by the repoint rules it
+reuses. A pane prompt still in its inbox, an unknown TUI's included,
+and a headless prompt still in its wrapper-drained inbox can each be
+withdrawn under the agent's lifecycle lock and move; typed work stays
+delivered and uncertain or unreadable work stays uncertain. A cloud
+prompt has no queued copy to withdraw, because it is journaled at
+submission: an evidenced input reads processed and stays delivered,
+and no evidence follows the same queue-absent rule as a repoint.
 
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
@@ -1324,7 +1336,9 @@ Harness-neutral manager code, so no cell diverges by harness
 ranks in `rs/agentctl/src/subagents.rs`, waiter records in
 `rs/agentctl/src/lock_wait.rs`; Python ordinary deference in
 `py/agentctl/agent.py` and `py/agentctl/registry_layout.py`). In Rust, urgent
-covers the chat bridge and repoint,
+covers the chat bridge, a repoint, and a thread rebind (#3058
+chat-rebind-thread, whose command and applying service both wait
+urgent),
 interactive `send --urgent`, and a headless send whose urgent flag is set —
 including the handoff request of `turnover --interrupt`, which sets that flag
 for the request, so the request waits urgent and the rise ends with that send;
@@ -1857,7 +1871,9 @@ differential lockstep for the interactive core, but it is not identical:
   journal, bridge notices) is mirrored here, because rename is
   interactive core and a Python rename must not strand a Rust bridge's
   bindings. `chat binding-health` and its published file (#3056
-  chat-binding-health) are Rust-only with the bridge; a Python rename
+  chat-binding-health) are Rust-only with the bridge, and
+  `chat rebind-thread` with its `rebind.json` journal (#3058
+  chat-rebind-thread) is Rust-only the same way; a Python rename
   ending a binding stamps the same advisory `ended_at_millis`.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form

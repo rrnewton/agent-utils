@@ -316,7 +316,9 @@ every bridge registered for discovery or one named with `--bridge-state`.
 binding, records who ended it, and posts an `[agentctl chat bridge]`
 notice in the thread. `agentctl chat binding-health --bridge-state DIR`
 shows every current thread of one bridge and whether its agent still
-answers, without tokens; see "Binding health" below.
+answers, without tokens; see "Binding health" below. When one existing
+thread is broken, `agentctl chat rebind-thread` moves that thread alone
+to a live agent; see "Repairing one broken thread" below.
 
 Renaming a bound agent is guarded the same way, in both editions:
 `agentctl rename OLD NEW` refuses while OLD has an active binding,
@@ -3994,6 +3996,106 @@ usage error. The registry is `--registry`, as for `chat bindings`; pass
 it when reading another project's bridge. The chat commands are the
 Rust edition's. The Python edition guards its rename against these
 bindings and stamps the same advisory ended time.
+
+### Repairing one broken thread
+
+`chat rebind-thread` (#3058 chat-rebind-thread) moves one existing
+thread to a live agent without moving the bridge. Use it when that
+thread's bound agent is missing, stopped, renamed, name-only, or
+ended, or when the thread was never bound. `chat open-thread` still
+makes a new thread, and `chat repoint` is still the right tool when
+the bridge target itself, or every unbound request, must move. The
+repair sequence is binding health, a dry run, the apply, then fresh
+binding health:
+
+```sh
+agentctl --registry ~/project/.agentctl chat binding-health \
+  --bridge-state ~/.local/state/agentctl/project-chat
+agentctl --registry ~/project/.agentctl chat rebind-thread \
+  --bridge-state ~/.local/state/agentctl/project-chat \
+  --thread spaces/example/threads/abc --agent lane --dry-run
+agentctl --registry ~/project/.agentctl chat rebind-thread \
+  --bridge-state ~/.local/state/agentctl/project-chat \
+  --thread spaces/example/threads/abc --agent lane
+agentctl --registry ~/project/.agentctl chat binding-health \
+  --bridge-state ~/.local/state/agentctl/project-chat
+```
+
+A dry run writes no logical bridge or queue state, and withdraws,
+wakes, and posts nothing. Its request classes are predictions when
+read: a queued prompt is `would_try_to_move`, never moved. An apply
+rechecks every fact, so a dry plan is never authority.
+
+The thread must be in a configured non-relay channel with outbound
+enabled. No helper is required, because the thread notice is durable
+and stays pending until one can post it. `--channel-id` and
+`--root-message-id` are optional checked names. Without
+`--channel-id`, one unique row, retained request, or configured
+`<channel>/threads/` match must name the channel. A thread with no
+row needs a retained request as bridge evidence: an operator may not
+assert an unproved canonical thread. Its root is then the canonical
+`<channel>/messages/<id>`, or a `--root-message-id` naming that root
+or a retained message in the thread. An existing row keeps its exact
+root. Duplicate active or duplicated rows, an unknown row state, a
+pending repoint or conflicting rebind, a rename journal, and a
+partial or unavailable registry refuse or defer with no flip. One
+pending bridge operation stands at a time, so a repoint beside a
+pending rebind refuses too.
+
+The new agent follows `open-thread` rules. It must be registered and
+record-running or starting, not pane-proved, so a dead pane under a
+running record can be bound; say "bound, record running", as for
+binding health. This thread's own row never blocks. A caller not
+proved to be the owner at a terminal refuses beside the agent's other
+active thread in this bridge. A proved owner terminal replaces those
+rows with notices, one live direct thread per agent. Rebinding to the
+same agent is a real rebind, not a no-op, and settles fallback work.
+The old active row ends with reason `rebound` and a new row is
+appended; no row is mutated into the new agent. One durable thread
+notice and one parent notice for the new binding are queued. The chat
+command moves no tab; tab pinning (#2950
+agentctl-tab-ordering-policy) may repin at its next pass.
+
+An apply records one durable operation in `rebind.json` and wakes the
+running service. Only the service between owner-loop passes, a tick
+or startup holding the runner lease, or the command itself holding
+that lease when no service runs applies it, so no prompt is being
+typed while the binding flips. The applier rechecks every fact and
+journals the exact retained requests of the thread in the same
+state-lock hold that ends the old row and appends the new one, and
+then settles only those journaled requests. A crash after the flip
+leaves the journal prepared, and every typing pass is held until that
+journal finishes, so this bridge never types a journaled prompt into
+its old queue meanwhile. The same arguments join a pending operation,
+and a crash rerun finishes the same journal with no second notice. A
+rerun after completion is a new operation.
+
+Only that thread's retained permanent-owner requests settle, across
+every historical queue, raw and `/goal` work included:
+
+- never-queued work moves to the new agent;
+- queued work moves only when it is taken back provably;
+- work already in the new queue is adopted;
+- typed work stays delivered where it was typed;
+- uncertain or unreadable work stays uncertain and is listed.
+
+Granted-sender, settled, answered, and closed work stays. Uncertain
+work keeps the bridge's existing 30-minute resolver, which may later
+return a still-queued prompt to its old queue. Nothing typed or
+uncertain is typed again or dropped by the rebind.
+
+The command prints one JSON object (schema
+`agentctl-chat-rebind-thread/v1`): status, operation, channel,
+thread, root, the old stored and current agents and their resolution,
+the new agent and row, replaced threads, true counts and bounded
+entries per request class, notice states, and the service wake. No
+token, message text, or sender appears. `--wait SECONDS` bounds how
+long the command waits for a running service to apply the operation
+(1-600, 30 by default; ignored with `--dry-run`). Exit status: 0 for
+a valid dry plan or an applied rebind, 1 for a refusal or unreadable
+durable state, 75 while the recorded operation stays pending within
+`--wait`, and 2 for a usage error. The chat commands are the Rust
+edition's.
 
 ### Stranded requests
 

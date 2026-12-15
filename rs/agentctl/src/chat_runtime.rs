@@ -59,6 +59,7 @@ mod reply_reminders;
 pub(crate) mod reply_windows;
 pub(crate) mod who;
 pub use reply_windows::{ReplyWindowSettings, RequestCapacityHold};
+mod rebind;
 mod repoint;
 mod retire;
 pub(crate) mod screen_layout;
@@ -67,6 +68,7 @@ pub use held_replies::{parse_held_handle, HeldReply, HoldReason, DEFAULT_HOLD_RE
 
 pub use grants::{parse_grant_duration, SenderGrant, DEFAULT_MAX_GRANT_SECONDS};
 pub use observe::{parse_rfc3339_millis, RequestTimes, UnsentReply};
+pub(crate) use rebind::{RebindApply, RebindArgs, RebindCaller, RebindOutcome, MAX_REBIND_LISTED};
 pub use rejections::RejectionSaves;
 pub use repoint::{RepointOutcome, RepointRequest, UncertainRequest};
 pub use retire::{RetireOutcome, RetireRequest, OLDEST_TOMBSTONE_DRAINER};
@@ -18977,6 +18979,22 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         let mut bindings = self.thread_bindings()?;
         for binding in &mut bindings {
             if binding.thread_id == thread_id {
+                binding.parent_notified = true;
+            }
+        }
+        self.save_thread_bindings(&bindings)
+    }
+
+    /// Record that one exact binding row's parent notice has been queued
+    /// (#3058 chat-rebind-thread). A thread can hold a row per binding, each
+    /// with one parent notice of its own, so marking by thread would silence
+    /// a later binding's parent.
+    pub(crate) fn mark_parent_notified_exact(&self, expected: &bang::ThreadBinding) -> Result<()> {
+        let _state_lock = self.lock_state()?;
+        let mut bindings = self.thread_bindings()?;
+        let target = RenameBindingTarget::of(expected);
+        for binding in &mut bindings {
+            if target.matches(binding) && binding.parent_notice_id == expected.parent_notice_id {
                 binding.parent_notified = true;
             }
         }

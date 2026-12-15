@@ -169,4 +169,12 @@ verdict (OK, DEGRADED or DOWN) and why, and `agentctl chat latency
 percentiles, from the bridge's own records. `agentctl chat binding-health
 --bridge-state DIR` shows every bound thread's durable record state without
 tokens; a running bridge publishes the same document as
-`binding-health.json` for a local reader.
+`binding-health.json` for a local reader. To repair one existing thread
+whose agent is missing, stopped, renamed, name-only, ended, or never
+bound, without moving the bridge, run binding health, then
+`agentctl --registry REG chat rebind-thread --bridge-state DIR --thread
+THREAD --agent NAME --dry-run`, then the same command without
+`--dry-run`, then fresh binding health. Only that thread's retained
+permanent-owner work settles by queue evidence, so nothing typed or
+uncertain is typed again or dropped, and `chat repoint` stays the tool
+when the bridge target or every unbound request must move.

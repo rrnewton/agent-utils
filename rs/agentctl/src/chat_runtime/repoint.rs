@@ -232,6 +232,14 @@ impl BridgeState {
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
         FileExt::lock_exclusive(&state_lock).map_err(ChatRuntimeError::Io)?;
         let _state_lock = agent_queue::fsio::HeldLock::new(state_lock);
+        // One pending bridge operation at a time (#3058): a rebind journal
+        // settles journaled requests by name, and a repoint beside it could
+        // move the same prompts first.
+        if self.pending_rebind_locked()? {
+            return Err(ChatRuntimeError::invalid(
+                "a thread rebind is pending; let it apply before repointing the bridge",
+            ));
+        }
         let envelope = self.read_grant_configuration_locked()?;
         let mut document = self.read_target_locked()?;
         let request = RepointRequest {

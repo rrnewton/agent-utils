@@ -188,7 +188,7 @@ pub(crate) fn parent_notice_body(binding: &ThreadBinding, bridge_state_dir: &Pat
         "[agentctl chat bridge] NOTICE: The owner is talking directly to {} in a bound Slack thread.\n\
          You are not in that loop. Catch up any time:\n  agentctl read {}\n  \
          agentctl chat thread --bridge-state {} --thread {}\n\
-         This notice is sent once per bound thread.",
+         This notice is sent once per binding.",
         binding.agent_name,
         binding.agent_name,
         bridge_state_dir.display(),

@@ -2900,6 +2900,11 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat --thread spaces/example/threads/abc\n  agentctl chat unbind --bridge-state DIR --thread THREAD --reason \"the user asked to move this conversation\"\n\nEnds the one active binding naming --thread: the binding's state becomes ended durably, the reason records who ended it (cli-end:owner-terminal, cli-end:agent:NAME or cli-end:unproved-caller, plus --reason words when given), and one [agentctl chat bridge] notice posts in the thread saying later messages there go to the coordinator. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, agent, ended, reason and notice_posted (whether the notice was posted at once rather than left for the running service).\n\nEnd a binding only if the user has asked you to end it. `agentctl chat open-thread` refuses while the agent has an active binding and prints this command for each one; run it when the user asked for the rebind, then open the new thread. Check bindings first with `agentctl chat bindings NAME`. Exit status: 0 when the binding ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
     )]
     Unbind(ChatUnbind),
+    /// Move one existing thread to a live agent safely (#3058 chat-rebind-thread)
+    #[command(
+        after_help = "Examples:\n  agentctl chat rebind-thread --bridge-state ~/.local/state/agentctl/chat --thread spaces/example/threads/abc --agent lane --dry-run\n  agentctl chat rebind-thread --bridge-state DIR --thread THREAD --agent NAME\n  agentctl --registry ~/project/.agentctl chat rebind-thread --bridge coord --thread THREAD --agent NAME --channel-id spaces/example --root-message-id spaces/example/messages/abc\n\nRepair one existing thread whose bound agent is missing, stopped, renamed, name-only, ended, or never bound, without moving the bridge. Use `chat repoint` instead when the bridge target or every unbound request must move. Start with `chat binding-health`, then a dry run, then the apply, then fresh binding health. A dry run writes no logical bridge or queue state, withdraws, wakes, and posts nothing; its request classes are predictions when read, and a queued prompt is would_try_to_move, never moved. An apply rechecks every fact, so a dry plan is never authority.\n\nThe thread must be in a configured non-relay channel with outbound enabled; no helper is required, because the thread notice is durable and stays pending until one can post it. Without --channel-id, one unique row, retained request, or configured <channel>/threads/ match must name it. A thread with no row needs a retained request as bridge evidence: an operator may not assert an unproved canonical thread. Its root is the canonical <channel>/messages/<id>, or --root-message-id naming that root or a retained message in the thread. An existing row keeps its exact root. Duplicate active or duplicated rows, an unknown row state, a pending repoint or conflicting rebind, a rename journal, and a partial or unavailable registry refuse or defer with no flip.\n\nThe new agent follows open-thread rules: registered and record-running or starting, not pane-proved, so a dead pane under a running record can be bound. This thread's own row never blocks. A caller not proved to be the owner at a terminal refuses beside the agent's other active thread in this bridge; a proved owner terminal replaces those rows with notices, one live direct thread per agent. Rebinding to the same agent is a real rebind and settles fallback work. The old active row ends with reason rebound and a new row is appended; no row is mutated into the new agent. One durable thread notice and one parent notice for the new binding are queued. The chat command moves no tab; tab pinning may repin at its next pass.\n\nOne durable operation is recorded in rebind.json and the running service is woken; it applies between passes, at startup, or in a tick, and with no service this command applies under the runner lease. The same arguments join a pending operation, and a crash rerun finishes the same journal with no second notice. Only that thread's retained permanent-owner requests settle, across every historical queue, raw and /goal work included: never-queued work moves, queued work moves only when taken back provably, work already in the new queue is adopted, typed work stays delivered there, and uncertain or unreadable work stays uncertain and is listed. Granted-sender, settled, answered, and closed work stays. Uncertain work keeps the bridge's existing 30-minute resolver, which may later return a still-queued prompt to its old queue. Nothing typed or uncertain is typed again or dropped by the rebind.\n\nPrints one JSON object (schema agentctl-chat-rebind-thread/v1): status, operation, channel, thread, root, old stored and current agents and resolution, new agent and row, replaced threads, true counts and bounded entries per request class, notice states, and service wake. No token, message text, or sender appears. Exit status: 0 for a valid dry plan or an applied rebind; 1 for a refusal or unreadable durable state; 75 while the recorded operation stays pending within --wait; 2 for a usage error."
+    )]
+    RebindThread(ChatRebindThread),
     /// Show one bridge's binding health without tokens, read-only (#3056 chat-binding-health)
     #[command(
         after_help = "Examples:\n  agentctl chat binding-health --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat binding-health --bridge coord --json\n\nComputes one bridge's binding truth fresh and writes nothing. A running bridge publishes the same document atomically as binding-health.json in its state directory: its owner loop recomputes every 10 seconds of loop progress, writes when the revision changed, and rewrites at the first check 30 seconds or more after its last write, only trying the state lock, so a file that stops advancing is itself a stall signal. The registry read is --registry (or the nearest .agentctl above the working directory when that default is absent), as for `chat bindings`; pass it when reading another project's bridge. --json prints one document (schema agentctl-chat-binding-health/v1); without it, the same facts as text. Times are Unix milliseconds.\n\nThe document carries as_of_millis, a revision hash of every other published fact (it excludes as_of_millis itself, so a heartbeat with the same facts keeps it, and a request crossing the stalled bound changes it), channel ids, registry status (ok, partial or unavailable; an absent registry is unavailable, never an empty fleet), the bridge target's record health and lifecycle, pending and last actual repoint agents and time, and request counts with the oldest undelivered admission. Undelivered is not delivered and not settled; stalled follows `chat health` (undelivered, not uncertain, admitted 60 seconds ago or more); uncertain is unsettled delivery_uncertain at any age. Rows are one current row per channel and thread, active first, else the last ended row in file order. Duplicate active rows and unknown states are stable-coded anomalies with no row; a duplicate identity tuple suppresses only a duplicated current row. The route is the permanent-owner case: outbound off routes no binding, and an unconfigured or relay channel routes unknown. Row request counts need not sum to the bridge count, because unbound and anomalous threads hold requests too.\n\nA nonempty generation token resolves only by current or former token, never by a reused name. Missing needs a complete registry read; partial or unavailable state leaves a token row unknown. An empty-token row needs no registry: it is name-only and, while active, unconfirmed even when the registry is unavailable, with no holder or lifecycle claimed then, and routes by its stored name as admission does; an active token a complete empty registry cannot answer also keeps the stored name. Health is durable record state, not proved pane liveness: running means the record says running or starting. Thread-pinned under #2950 agentctl-tab-ordering-policy is not a synonym for healthy, and this command changes no routing or tab order. No raw token appears even with --show-tokens, and no path, request key, message text, error, actor or free-form ended reason appears at all; generation is the sha256 marker or null. Read-only; never contacts Herdr or the provider. Exit status: 0 whenever a document is produced, broken bindings included; 1 when the bridge, bindings file, repoint or a request record cannot be read; 2 for a usage error."
@@ -3448,6 +3453,34 @@ struct ChatUnbind {
     /// Why the binding ends, recorded after the actor in the ended reason (default: none recorded)
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+}
+
+#[derive(Args)]
+struct ChatRebindThread {
+    #[command(flatten)]
+    state: ChatState,
+    /// Exact provider thread ID of the existing thread to rebind
+    #[arg(long, value_name = "THREAD", allow_hyphen_values = true)]
+    thread: String,
+    /// Registered name of the record-running or starting agent to bind it to
+    #[arg(long, value_name = "NAME")]
+    agent: String,
+    /// Exact configured non-relay provider channel (default: the one unique channel a binding
+    /// row, a retained request, or the canonical thread form names)
+    #[arg(long, value_name = "CHANNEL")]
+    channel_id: Option<String>,
+    /// Exact checked root message ID (default: the current row's root, or the canonical root
+    /// of a rowless thread with retained evidence)
+    #[arg(long, value_name = "ROOT", allow_hyphen_values = true)]
+    root_message_id: Option<String>,
+    /// Print the checked plan and predicted request classes; write, withdraw, wake, and post
+    /// nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Seconds to wait for a running service to apply the operation, 1-600 (default: 30;
+    /// ignored with --dry-run)
+    #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=600))]
+    wait: u16,
 }
 
 #[derive(Args)]
@@ -10177,6 +10210,30 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             write_json(&result).map_err(Failure::Output)?;
             Ok(0)
         }
+        ChatCommand::RebindThread(value) => {
+            let proof = bind_caller_proof(&registry, &herdr_bin);
+            let client =
+                HerdrClient::with_executable("direct", &herdr_bin).map_err(AgentError::from)?;
+            // A thread rebind is urgent work, like the bridge and a repoint.
+            let manager = ManagedAgents::new(&client, &registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Urgent);
+            let (result, code) = crate::chat_service::rebind_thread(
+                &value.state.dir(&registry),
+                &manager,
+                &crate::chat_service::RebindThreadOptions {
+                    thread_id: &value.thread,
+                    channel_id: value.channel_id.as_deref(),
+                    root_message_id: value.root_message_id.as_deref(),
+                    agent_name: &value.agent,
+                    dry_run: value.dry_run,
+                    wait: Duration::from_secs(u64::from(value.wait)),
+                },
+                &proof,
+            )
+            .map_err(Failure::Chat)?;
+            write_json(&result).map_err(Failure::Output)?;
+            Ok(code)
+        }
         ChatCommand::BindingHealth(value) => {
             let report =
                 crate::chat_service::binding_health(&registry, &value.state.dir(&registry))
@@ -13582,6 +13639,87 @@ mod tests {
             "--bridge-state",
             "--bridge",
             "--json",
+        ] {
+            assert!(flat.contains(phrase), "{phrase:?} missing from {flat}");
+        }
+    }
+
+    #[test]
+    fn chat_rebind_thread_parses_and_its_help_states_the_contract() {
+        // #3058 chat-rebind-thread.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "rebind-thread",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--thread",
+            "-thread",
+            "--agent",
+            "lane",
+            "--channel-id",
+            "spaces/example",
+            "--root-message-id",
+            "-root",
+            "--dry-run",
+            "--wait",
+            "600",
+        ])
+        .expect("rebind-thread");
+        let Some(Commands::Chat(Chat {
+            command: ChatCommand::RebindThread(rebind),
+        })) = parsed.command
+        else {
+            panic!("expected rebind-thread command");
+        };
+        assert_eq!(rebind.thread, "-thread");
+        assert_eq!(rebind.root_message_id.as_deref(), Some("-root"));
+        assert!(rebind.dry_run);
+        assert_eq!(rebind.wait, 600);
+        let base = [
+            "agentctl",
+            "chat",
+            "rebind-thread",
+            "--bridge",
+            "coord",
+            "--thread",
+            "t",
+            "--agent",
+            "lane",
+        ];
+        assert!(Cli::try_parse_from(base).is_ok());
+        for wait in ["0", "601"] {
+            let mut arguments = base.to_vec();
+            arguments.extend(["--wait", wait]);
+            assert!(Cli::try_parse_from(arguments).is_err(), "--wait {wait}");
+        }
+        assert!(Cli::try_parse_from(["agentctl", "chat", "rebind-thread"]).is_err());
+        let help = Cli::command()
+            .find_subcommand_mut("chat")
+            .expect("chat")
+            .find_subcommand_mut("rebind-thread")
+            .expect("chat rebind-thread")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "agentctl-chat-rebind-thread/v1",
+            "Use `chat repoint` instead",
+            "would_try_to_move, never moved",
+            "no helper is required",
+            "may not assert an unproved canonical thread",
+            "record-running or starting, not pane-proved",
+            "one live direct thread per agent",
+            "same agent is a real rebind",
+            "raw and /goal work included",
+            "Granted-sender, settled, answered, and closed work stays",
+            "existing 30-minute resolver",
+            "No token, message text, or sender appears",
+            "75 while the recorded operation stays pending",
+            "--channel-id",
+            "--root-message-id",
+            "--dry-run",
+            "--wait",
         ] {
             assert!(flat.contains(phrase), "{phrase:?} missing from {flat}");
         }

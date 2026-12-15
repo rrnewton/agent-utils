@@ -5,6 +5,39 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.0] - 2026-12-14
+
+### Added
+
+- `agentctl chat rebind-thread --bridge-state DIR --thread THREAD
+  --agent NAME [--dry-run]` moves one existing thread to a live agent
+  safely (#3058 chat-rebind-thread), so a thread whose agent is
+  missing, stopped, renamed, name-only, ended, or never bound can be
+  repaired without moving the bridge or editing a binding row by
+  hand; `chat repoint` stays the tool when the bridge target or every
+  unbound request must move. A dry run writes no logical bridge or
+  queue state and withdraws, wakes, and posts nothing, and its request
+  classes are predictions. An apply records one durable operation in
+  `rebind.json`, wakes the running service, and is applied between
+  passes, at startup, or in a tick, or by the command under the runner
+  lease when no service runs. It rechecks every fact, journals the
+  thread's exact retained requests in the same state-lock hold that
+  ends the old row with reason `rebound` and appends the new one, and
+  holds every typing pass until a prepared journal finishes. The new
+  agent follows `open-thread` rules (registered and record-running or
+  starting, not pane-proved; a restricted caller refuses beside its
+  other active thread, a proved owner terminal replaces it), and
+  rebinding to the same agent is a real rebind. Only that thread's
+  retained permanent-owner work settles by queue evidence, raw and
+  `/goal` included: never-queued work moves, queued work moves only
+  when taken back provably, typed work stays delivered, and uncertain
+  or unreadable work stays uncertain and listed, never typed again or
+  dropped. One JSON object (`agentctl-chat-rebind-thread/v1`) names
+  the operation, rows, true counts and bounded entries per class, and
+  notice states, with no token, message text, or sender; exit 75
+  while the operation stays pending within `--wait`. Rust edition; the
+  Python edition has no chat rebind, as it has no bind guard commands.
+
 ## [0.14.2] - 2026-12-14
 
 ### Fixed

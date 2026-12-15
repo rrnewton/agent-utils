@@ -49,6 +49,7 @@ mod headless_reminders;
 pub mod health;
 pub mod latency;
 pub mod owner_alarm;
+mod rebind;
 #[cfg(test)]
 mod rejection_tests;
 mod reply_reminders;
@@ -59,6 +60,7 @@ mod sender_grants;
 mod who_probe;
 
 pub use binding_health::{binding_health, BindingHealthReport};
+pub(crate) use rebind::{rebind_thread, RebindThreadOptions};
 pub use repoint::{repoint, validate_target as validate_repoint_target};
 pub use sender_grants::{grant, grant_limit, grants, revoke};
 
@@ -2156,7 +2158,9 @@ fn receive_reply_wakes(
     while !stopping.load(Ordering::SeqCst) {
         match socket.recv(&mut buffer) {
             Ok(length) => {
-                if &buffer[..length] == repoint::REPOINT_WAKE.as_bytes() {
+                if &buffer[..length] == repoint::REPOINT_WAKE.as_bytes()
+                    || &buffer[..length] == rebind::REBIND_WAKE.as_bytes()
+                {
                     repoint.store(true, Ordering::SeqCst);
                     wake_output(output_wake);
                     continue;
@@ -2311,6 +2315,10 @@ pub fn tick<A: ManagedApi + ?Sized>(
     let _resume_request = state.subscribe_request()?;
     validate_service_outbound(state.config())?;
     let _lease = state.acquire_runner_lease()?;
+    // A pending thread rebind applies before capture or delivery (#3058), and a
+    // prepared journal that cannot finish holds this tick: its requests must not
+    // be typed into their old queues.
+    apply_rebind_under_lease(&state, manager)?;
     let info = manager.pane_info(&state.config().agent_name)?;
     let snapshot = manager.read_capture(&state.config().agent_name, SNAPSHOT_LINES)?;
     let mut routes = RouteCache::from_entries(state.reply_route_entries()?);
@@ -2533,8 +2541,12 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
     // agent is gone starts on the agent named to replace it (#677 chat-bridge-repoint). Applying
     // it needs the runner lease, which this service holds from here until it exits.
     let _lease = state.acquire_runner_lease()?;
+    // A thread rebind first (#3058): one pending operation per bridge is the
+    // contract, and an older command that recorded both must not let a repoint
+    // move a rebind journal's requests.
+    apply_rebind_under_lease(&state, manager)?;
     let state = match state.pending_repoint()? {
-        Some(_) => {
+        Some(_) if state.pending_rebind()?.is_none() => {
             let mut transport = state.outbound_transport()?;
             match repoint::apply_pending(
                 &state,
@@ -2548,7 +2560,7 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
                 _ => state,
             }
         }
-        None => state,
+        _ => state,
     };
     // A headless coordinator has no screen to read or composer to type into: its requests go to
     // its queue, which its wrapper drains. Its replies are read from its event log, followed
@@ -6668,11 +6680,39 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
             || state
                 .pending_repoint()
                 .is_ok_and(|request| request.is_some())
+            || state
+                .pending_rebind()
+                .map_or(true, |request| request.is_some())
         {
             *output_wake
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-            apply_waiting_repoint(&mut state, manager, stop, transport, &mut reminders);
+            if apply_waiting_rebind(&state, manager, stop) {
+                // A prepared rebind journal stands: hold every typing pass until
+                // it finishes. A queue drain is agent-wide, so a per-key fence
+                // could not prove a journaled prompt stays untyped. Provider
+                // admission keeps running; its new records target the new row.
+                if stop.is_stopped() {
+                    break Ok(());
+                }
+                if let Err(error) = backoff_wait(
+                    &state,
+                    stop,
+                    notices,
+                    overflowed,
+                    &mut health,
+                    Duration::from_secs(5),
+                ) {
+                    break Err(error);
+                }
+                continue;
+            }
+            if state
+                .pending_rebind()
+                .is_ok_and(|request| request.is_none())
+            {
+                apply_waiting_repoint(&mut state, manager, stop, transport, &mut reminders);
+            }
         }
         let state = &mut state;
         let started = Instant::now();
@@ -6833,12 +6873,72 @@ fn apply_waiting_repoint<A: ManagedApi + ?Sized>(
     }
 }
 
+/// Apply a pending thread rebind under the runner lease (#3058), for startup
+/// and a tick. A prepared journal that still stands is an error, never a pass.
+fn apply_rebind_under_lease<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+) -> Result<(), ChatServiceError> {
+    rebind::apply_pending(state, manager, manager, "service", None, false)?;
+    if state.rebind_pass_blocked()? {
+        return Err(ChatServiceError::Generation(
+            "a prepared thread rebind could not finish; its journaled requests are held until it does"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Apply the waiting thread rebind between passes (#3058); whether a prepared
+/// journal still holds the next typing pass. A failure is logged and leaves the
+/// journal standing, so the hold is read from durable state, not the attempt.
+fn apply_waiting_rebind<A: ManagedApi + ?Sized>(
+    state: &BridgeState,
+    manager: &ManagedAgents<'_, A>,
+    stop: &StopState,
+) -> bool {
+    match state.pending_rebind() {
+        Ok(Some(_)) => {}
+        Ok(None) => return false,
+        Err(error) => {
+            service_log(format_args!(
+                "agentctl: warning: the rebind journal could not be read: {error}"
+            ));
+            return true;
+        }
+    }
+    let delivery = CancellableDelivery {
+        manager,
+        runtime: StopRuntime::new(stop),
+    };
+    match rebind::apply_pending(
+        state,
+        manager,
+        &delivery,
+        "service",
+        stop.ack_queue.as_ref(),
+        true,
+    ) {
+        Ok(chat_runtime::RebindApply::Deferred(reason)) => service_log(format_args!(
+            "agentctl: the thread rebind is deferred: {reason}"
+        )),
+        Ok(_) => {}
+        Err(error) => service_log(format_args!(
+            "agentctl: warning: the thread rebind could not be applied: {error}; trying again between passes"
+        )),
+    }
+    state.rebind_pass_blocked().unwrap_or(true)
+}
+
 /// Ask for the waiting repoint request to be applied after this pass, for a service whose wake
 /// socket the request's command could not reach.
 fn note_waiting_repoint(state: &BridgeState, stop: &StopState) {
     if state
         .pending_repoint()
         .is_ok_and(|request| request.is_some())
+        || state
+            .pending_rebind()
+            .map_or(true, |request| request.is_some())
     {
         stop.repoint.store(true, Ordering::SeqCst);
     }
@@ -7294,7 +7394,7 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
             .or_else(|| snapshot.coordinator.clone());
         let Some(parent) = parent else { continue };
         if parent == binding.agent_name {
-            if state.mark_parent_notified(&binding.thread_id).is_err() {
+            if state.mark_parent_notified_exact(&binding).is_err() {
                 continue;
             }
             continue;
@@ -7308,7 +7408,7 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
             None,
         ) {
             Ok(_) => {
-                let _ = state.mark_parent_notified(&binding.thread_id);
+                let _ = state.mark_parent_notified_exact(&binding);
             }
             Err(error) => service_log(format_args!(
                 "agentctl: chat bang: parent notice for {} to {parent} failed, will retry: {error}",
