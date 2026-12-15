@@ -2226,6 +2226,64 @@ fn cmd_retract(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     ))
 }
 
+fn held_terminal(s: &str) -> bool {
+    is_terminal(s) || crate::sender::delivery_outcome(s) != "pending"
+}
+
+/// A peer held object reduced to its proved fields (#2326). Times must
+/// parse; the reason and target are control-sanitized and bounded, so
+/// a broken peer cannot persist terminal escapes or an unbounded draft
+/// on the sender host. The receiver caps its own reason before ledger.
+fn sanitized_held(value: &Value) -> Option<Value> {
+    let since = format_rfc3339_ms(parse_rfc3339_ms(value.get("since")?.as_str()?)?);
+    let checked = format_rfc3339_ms(parse_rfc3339_ms(value.get("checked_at")?.as_str()?)?);
+    let reason = value
+        .get("reason")?
+        .as_str()
+        .filter(|r| !r.trim().is_empty())?;
+    let clean = |text: &str, cap: usize| {
+        crate::envelope::sanitize_controls(text)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(cap)
+            .collect::<String>()
+    };
+    let mut held = json!({
+        "since": since, "reason": clean(reason, 512), "checked_at": checked,
+    });
+    if let Some(target) = value
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+    {
+        held["target"] = json!(clean(target, 128));
+    }
+    Some(held)
+}
+
+fn held_visible(entry: &Value, exit_state: Option<&str>) -> bool {
+    entry
+        .get("held")
+        .is_some_and(|held| sanitized_held(held).is_some())
+        && !held_terminal(entry["state"].as_str().unwrap_or_default())
+        && !exit_state.is_some_and(held_terminal)
+        && !entry["delivery_outcome_recipient_state"]
+            .as_str()
+            .is_some_and(held_terminal)
+        && entry["delivery_outcome"]
+            .as_str()
+            .is_none_or(|o| o == "pending")
+}
+fn expired_held(entry: &Value, outcome: Option<&str>, now: i64) -> bool {
+    entry["held"].is_object()
+        && outcome == Some("pending")
+        && entry["envelope"]["not_after"]
+            .as_str()
+            .and_then(parse_rfc3339_ms)
+            .is_some_and(|ms| ms <= now)
+}
 fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let id = positional(args)
         .into_iter()
@@ -2271,6 +2329,17 @@ fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                                         entry,
                                         &state,
                                     );
+                                    match (!held_terminal(&state))
+                                        .then(|| sanitized_held(&answer["held"]))
+                                        .flatten()
+                                    {
+                                        Some(held) => entry["held"] = held,
+                                        None => {
+                                            if let Some(o) = entry.as_object_mut() {
+                                                o.remove("held");
+                                            }
+                                        }
+                                    }
                                     recipient_state = Some(state);
                                     let _ = crate::jsonfile::write_json_atomic(
                                         &crate::sender::outbox_path(&globals.state, &id),
@@ -2307,6 +2376,28 @@ fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             .as_ref()
             .and_then(|(_, entry)| entry["state"].as_str().map(str::to_string))
     });
+    let expired = outbox.as_ref().is_some_and(|e| {
+        held_visible(e, exit_state.as_deref()) && expired_held(e, outcome.as_deref(), now_unix_ms())
+    });
+    // Heal a stale held object an older build persisted, in JSON too.
+    if let Some(entry) = outbox.as_mut() {
+        if entry.get("held").is_some() && !held_visible(entry, exit_state.as_deref()) {
+            if let Some(fields) = entry.as_object_mut() {
+                fields.remove("held");
+            }
+            let _ = crate::jsonfile::write_json_atomic(
+                &crate::sender::outbox_path(&globals.state, &id),
+                entry,
+            );
+        } else if let Some(held) = entry.get("held").and_then(sanitized_held) {
+            entry["held"] = held;
+        }
+    }
+    let outcome = if expired {
+        Some("expired undelivered (held)".to_string())
+    } else {
+        outcome
+    };
     if globals.json || has_flag(args, "--json") {
         println!(
             "{}",
@@ -2315,7 +2406,21 @@ fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 "outbox": outbox,
                 "delivery_outcome": outcome,
                 "recipient_state": recipient_state,
-                "ledger": ledger.map(|(team, entry)| json!({"team": team, "entry": entry})),
+                "expired_held": expired,
+                "ledger": ledger.map(|(team, mut entry)| {
+                    match (!held_terminal(entry["state"].as_str().unwrap_or_default()))
+                        .then(|| entry.get("held").and_then(sanitized_held))
+                        .flatten()
+                    {
+                        Some(held) => entry["held"] = held,
+                        None => {
+                            if let Some(fields) = entry.as_object_mut() {
+                                fields.remove("held");
+                            }
+                        }
+                    }
+                    json!({"team": team, "entry": entry})
+                }),
             }))?
         );
         let state = exit_state
@@ -2338,6 +2443,13 @@ fn cmd_status(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             );
             if let Some(outcome) = &outcome {
                 println!("delivery_outcome: {outcome}");
+            }
+            if held_visible(entry, exit_state.as_deref()) {
+                println!(
+                    "held at the receiver since {}: {}",
+                    entry["held"]["since"].as_str().unwrap_or("?"),
+                    entry["held"]["reason"].as_str().unwrap_or("?")
+                );
             }
             if let Some(attempts) = entry["attempts"].as_array() {
                 for attempt in attempts {
@@ -2515,6 +2627,15 @@ fn cmd_outbox(globals: &Globals) -> Result<i32, DataError> {
             }
         }
     }
+    for row in &mut rows {
+        if row.get("held").is_some() && !held_visible(row, None) {
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("held");
+            }
+        } else if let Some(held) = row.get("held").and_then(sanitized_held) {
+            row["held"] = held;
+        }
+    }
     rows.sort_by_key(|row| row["id"].as_str().unwrap_or_default().to_string());
     if globals.json {
         println!("{}", serde_json::to_string_pretty(&json!(rows))?);
@@ -2534,6 +2655,11 @@ fn cmd_outbox(globals: &Globals) -> Result<i32, DataError> {
                 .as_str()
                 .map(|reason| format!(" (undeliverable: {reason})"))
                 .unwrap_or_default()
+                + if held_visible(row, None) {
+                    " (held)"
+                } else {
+                    ""
+                }
         );
     }
     Ok(0)
@@ -4974,5 +5100,21 @@ mod accepts_tests {
         assert!(raw["accepts_from"][0].get("kinds").is_none());
         let mut raw = json!({"accepts_from":[{"sender":"a","kinds":[123]}]});
         assert!(amend_accepts(&mut raw, true, "a", &["info".into()]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+    #[test]
+    fn expired_only_pending_past() {
+        let e = json!({"held":{},"envelope":{"not_after":"2026-01-01T00:00:00Z"}});
+        let now = parse_rfc3339_ms("2026-01-02T00:00:00Z").unwrap();
+        assert!(expired_held(&e, Some("pending"), now));
+        assert!(!expired_held(&e, Some("delivered"), now));
+        assert!(!expired_held(&e, Some("pending"), now - 172_800_000));
+        assert!(held_terminal("stranded"));
+        assert!(held_terminal("delivered"));
+        assert!(!held_terminal("accepted"));
     }
 }

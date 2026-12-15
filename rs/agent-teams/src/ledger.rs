@@ -1895,6 +1895,16 @@ pub fn note_held(state: &Path, team: &str, id: &str, reason: &str) -> bool {
             return None;
         }
         let now = format_rfc3339_ms(now_unix_ms());
+        // Opaque drain reason, capped receiver-side before ledger (#2326).
+        // Agentctl already cuts its own draft excerpt to 40 characters and
+        // never quotes a person's draft; this bounds every other reason.
+        let reason: String = crate::envelope::sanitize_controls(reason)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(512)
+            .collect();
         let since = entry
             .get("held")
             .and_then(|held| held.get("since"))

@@ -773,3 +773,11 @@ one-line sender-header grammar every `agentctl send` prompt opens with — then
 a receiver-generated line (kind, topic, expiry, proof, route), then the body
 with any line starting with `[` indented so a body cannot forge a header, then
 a reply command. Agents never write the tag themselves.
+
+On a direct receipt route, status shows a receiver-held message's
+since and bounded, sanitized reason; JSON carries `outbox.held` and
+`expired_held`, and outbox marks `(held)`. Past `not_after` the display
+outcome is `expired undelivered (held)`, although late delivery may
+still happen. A terminal recipient or local state ends the held mark.
+Relay-only receipts, the deliverer target and the 30-minute notice
+remain open (#2326 agent-teams-status-held-reason).

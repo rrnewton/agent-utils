@@ -180,7 +180,13 @@ explicit rule.
 - `reply ID ...` — replies to the sender's team; key defaults to
   `reply:<ID>`, so answering twice sends one reply.
 - `retract ID` — cancels a message not yet typed (this host's ledger).
-- `status ID [--json]`, `outbox [--json]` — sender-side views.
+- `status ID [--json]`, `outbox [--json]` — sender-side views. On a direct receipt route, status shows a receiver-held message's
+since and bounded, sanitized reason; JSON carries `outbox.held` and
+`expired_held`, and outbox marks `(held)`. Past `not_after` the display
+outcome is `expired undelivered (held)`, although late delivery may
+still happen. A terminal recipient or local state ends the held mark.
+Relay-only receipts, the deliverer target and the 30-minute notice
+remain open (#2326 agent-teams-status-held-reason).
 - `pump [--retry-refused]` — retries deferred and ambiguous messages: asks
   the receiver first, resends the same ID only when the receipt says
   unknown, and never tries a second contact after ambiguity without a

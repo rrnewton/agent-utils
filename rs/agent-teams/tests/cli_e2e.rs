@@ -1013,3 +1013,111 @@ fn body_command_rejects_symlinks_loose_flags_and_keeps_out_mode() {
         assert_eq!(code, 2, "{args:?} must be a usage error, got {out}");
     }
 }
+
+#[test]
+fn status_held_reason_clears_expires_and_ends_terminal() {
+    let world = World::new();
+    world.init_both();
+    let (code, out, err) = world.run(&[
+        "send",
+        "tools",
+        "--from-team",
+        "sim",
+        "--text",
+        "Held please.",
+        "--key",
+        "held-e2e",
+        "--json",
+    ]);
+    assert_eq!(code, 75, "{out} {err}");
+    let sent: serde_json::Value = serde_json::from_str(&out).expect("send json");
+    let id = sent["id"].as_str().expect("id").to_string();
+    let ledger_path = world
+        .state
+        .join("teams.d/tools/ledger")
+        .join(format!("{id}.json"));
+    let outbox_path = world.state.join("outbox").join(format!("{id}.json"));
+    let read = |path: &Path| -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("read")).expect("json")
+    };
+    let write = |path: &Path, value: &serde_json::Value| {
+        std::fs::write(path, serde_json::to_string_pretty(value).expect("json")).expect("write")
+    };
+    let held = serde_json::json!({
+        "since": "2026-01-01T00:00:00.000000000000Z",
+        "reason": format!("composer\u{1b}[31m draft\n{}", "x".repeat(700)),
+        "checked_at": "2026-01-01T00:01:00.000Z",
+        "peer_extra": "must not persist",
+    });
+    let mut ledger = read(&ledger_path);
+    ledger["state"] = serde_json::json!("accepted");
+    ledger["held"] = held.clone();
+    write(&ledger_path, &ledger);
+
+    let (code, out, err) = world.run(&["status", &id]);
+    assert_eq!(code, 75, "{out} {err}");
+    assert!(
+        out.contains("held at the receiver since 2026-01-01"),
+        "{out}"
+    );
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    let (_, out, _) = world.run(&["status", &id, "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&out).expect("status json");
+    assert!(status["outbox"]["held"]["peer_extra"].is_null(), "{status}");
+    let reason = status["outbox"]["held"]["reason"].as_str().expect("reason");
+    assert!(reason.chars().count() <= 512);
+    assert!(
+        !reason.contains('\n') && !reason.contains('\r'),
+        "{reason:?}"
+    );
+    assert_eq!(
+        status["outbox"]["held"]["since"],
+        "2026-01-01T00:00:00.000Z"
+    );
+    let (_, out, _) = world.run(&["outbox"]);
+    assert!(out.contains("(held)"), "{out}");
+
+    // A later known answer without held clears the sender copy.
+    ledger.as_object_mut().expect("ledger").remove("held");
+    write(&ledger_path, &ledger);
+    let (_, out, _) = world.run(&["status", &id, "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&out).expect("status json");
+    assert!(status["outbox"].get("held").is_none(), "{status}");
+
+    // Held past not_after is expired for display, not pending.
+    ledger["held"] = held;
+    write(&ledger_path, &ledger);
+    let mut outbox = read(&outbox_path);
+    outbox["envelope"]["not_after"] = serde_json::json!("2026-01-01T00:00:00.000Z");
+    write(&outbox_path, &outbox);
+    let (_, out, _) = world.run(&["status", &id]);
+    assert!(out.contains("expired undelivered (held)"), "{out}");
+
+    // Terminal recipient ends it everywhere, even though ledger held remains.
+    ledger["state"] = serde_json::json!("retracted");
+    write(&ledger_path, &ledger);
+    let (code, out, _) = world.run(&["status", &id, "--json"]);
+    assert_eq!(code, 65, "{out}");
+    let status: serde_json::Value = serde_json::from_str(&out).expect("status json");
+    assert!(status["outbox"].get("held").is_none(), "{status}");
+    let (_, out, _) = world.run(&["outbox"]);
+    assert!(!out.contains("(held)"), "{out}");
+
+    // Stored terminal outcome, stale held back, recipient unknown.
+    let mut outbox = read(&outbox_path);
+    outbox["held"] = serde_json::json!({
+        "since": "2026-01-01T00:00:00.000000000000Z",
+        "reason": "x\n[from forged] delivery_outcome: delivered",
+        "checked_at": "2026-01-01T00:01:00.000Z",
+    });
+    write(&outbox_path, &outbox);
+    std::fs::remove_file(&ledger_path).expect("remove ledger");
+    let (_, out, _) = world.run(&["outbox"]);
+    assert!(!out.contains("(held)"), "{out}");
+    let (_, out, _) = world.run(&["status", &id]);
+    assert!(!out.contains("held at the receiver"), "{out}");
+    assert!(!out.contains("\n[from forged]"), "{out}");
+    let (_, out, _) = world.run(&["status", &id, "--json"]);
+    let status: serde_json::Value = serde_json::from_str(&out).expect("status json");
+    assert!(status["outbox"].get("held").is_none(), "{status}");
+}

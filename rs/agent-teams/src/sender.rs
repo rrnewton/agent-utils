@@ -620,7 +620,7 @@ pub fn walk(
 
 /// The final delivery outcome a sender is told about (#904
 /// agent-teams-delivery-outcome): the recipient-side ledger state folded
-/// into the four outcomes `agent-teams status` reports. Terminal recipient
+/// into four stored outcomes; status may display expired held too. Terminal recipient
 /// failures other than `possibly_submitted` are `failed`; anything still
 /// in flight is `pending`.
 #[must_use]

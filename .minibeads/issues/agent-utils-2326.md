@@ -28,3 +28,5 @@ When the receiving host accepts a team message but its deliverer holds it (for e
 # Notes
 
 Found in the #2108 debugging pass (owner request 392, 2026-11-26). Companion to #2325.
+
+Slice: direct-route receipt held persisted sanitized, status/JSON/outbox, expired display, terminal clears it. Remaining: deliverer target, 30-minute notice, relay-only held; agentctl cuts its own draft excerpt to 40 characters and never quotes a person's draft, and the receiver caps the opaque reason at 512 characters.
