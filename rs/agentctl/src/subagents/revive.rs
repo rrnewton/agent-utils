@@ -507,6 +507,24 @@ fn claude_config_roots() -> Vec<PathBuf> {
     crate::harness::claude::config_roots()
 }
 
+
+/// Whether Claude already trusts `cwd`, from its own config. Exact
+/// cwd or its git root; doubt is untrusted, because the dialog would
+/// strand a switched pane with nobody to answer it.
+fn claude_workspace_trusted(cwd: &str) -> bool {
+    let mut candidates = vec![cwd.to_owned()];
+    if let Ok(out) = std::process::Command::new("git").args(["-C", cwd, "rev-parse", "--show-toplevel"]).output() {
+        if out.status.success() { candidates.push(String::from_utf8_lossy(&out.stdout).trim().to_owned()); }
+    }
+    for root in claude_config_roots() {
+        for file in [root.join(".claude.json"), root.parent().map(|p| p.join(".claude.json")).unwrap_or_default()] {
+            let Some(doc) = fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+            if candidates.iter().any(|c| doc["projects"][c]["hasTrustDialogAccepted"] == true) { return true; }
+        }
+    }
+    false
+}
+
 /// Whether a Claude Code transcript of `session` begun in `cwd` exists under any of `roots`:
 /// `Some(true)` found, `Some(false)` missing from every root that has a `projects` directory,
 /// `None` when no root has one (nowhere to look, so no verdict).
@@ -3894,12 +3912,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             {
                 return Err(fail("recorded pane, workspace, or cwd changed"));
             }
-            let stale_custom = matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay")
+            let switch = record.extra.get("harness_switch");
+            let stale_harness = switch
+                .and_then(|value| value["from"].as_str())
+                .unwrap_or(&record.harness);
+            let stale_custom = (matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay")
+                || switch.is_some())
                 && record.pane_reported_by_agentctl;
             if info
                 .agent
                 .as_deref()
-                .is_some_and(|agent| !stale_custom || agent != record.harness)
+                .is_some_and(|agent| !stale_custom || agent != stale_harness)
             {
                 return Err(fail("recorded pane still reports an unexpected agent"));
             }
@@ -3907,8 +3930,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 (None, None) => {}
                 (Some(agent), Some(value))
                     if stale_custom
-                        && agent == &record.harness
-                        && value == &conversation(record, pinned)?.value => {}
+                        && agent == stale_harness
+                        && switch.is_some_and(|marker| {
+                            marker["from_session"].as_str() == Some(value.as_str())
+                        })
+                        || stale_custom
+                            && agent == &record.harness
+                            && value == &conversation(record, pinned)?.value => {}
                 _ => {
                     return Err(fail(
                         "recorded idle pane reports contradictory native session identity",
@@ -4659,7 +4687,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             && proof.reported_session_value.is_none()
             && record.environment_names.is_empty()
             && record.workspace_id.as_deref() == Some(proof.workspace_id.as_str())
-            && matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay"))
+            && (matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay")
+                || record.extra.contains_key("harness_switch")))
         .then(|| proof.pane_id.clone());
         // The recorded pane's stale report, which the proof just
         // agreed with, is a pin too: planning must not discover the
@@ -5157,6 +5186,323 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(())
     }
 
+    fn switch_journal(&self, record: &AgentRecord) -> Option<Value> {
+        fs::read(
+            self.registry
+                .join(".restarts")
+                .join(format!("{}.json", record.token)),
+        )
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|doc| doc["name"] == record.name && doc.get("harness_switch").is_some())
+    }
+
+    fn refuse_switch_journal(&self, record: &AgentRecord, action: &str) -> Result<()> {
+        if let Some(doc) = self.switch_journal(record) {
+            let target = doc["harness_switch"]["harness"]
+                .as_str()
+                .unwrap_or_default();
+            if record.harness != target {
+                return Err(fail(format!(
+                    "agent '{}' has an interrupted harness switch to {target}; rerun that switch instead of {action}",
+                    record.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Plan a cross-harness in-place switch (#3090
+    /// agentctl-harness-switch-in-place), changing nothing. Identity
+    /// that can survive is the name, pane and tab, queue, slot, edges,
+    /// and chat bindings through former-token succession; the native
+    /// conversation cannot, so the target starts fresh with a handoff.
+    pub fn harness_switch_plan(
+        &self,
+        agent_name: &str,
+        profile_name: &str,
+        expected_token: &str,
+    ) -> Result<Value> {
+        let record = self.load(agent_name)?;
+        if !token_matches(expected_token, &record.token) {
+            return Err(fail(format!(
+                "agent {agent_name:?} was replaced since it was read; nothing changed"
+            )));
+        }
+        if record.agentcloud.is_some() || record.mode != "interactive" {
+            return Err(fail(
+                "harness switch supports a local interactive pane only",
+            ));
+        }
+        let Some(pane) = record.pane_id.clone() else {
+            return Err(fail(format!(
+                "agent '{agent_name}' has no recorded pane to switch in"
+            )));
+        };
+        let cwd = fs::canonicalize(&record.cwd)
+            .map_err(|_| fail("recorded starting directory is unavailable"))?;
+        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
+        let profile = profiles
+            .get(profile_name)
+            .ok_or_else(|| fail(format!("launch profile {profile_name:?} is not defined")))?;
+        if profile.cloud.is_some() || profile.mode != "interactive" {
+            return Err(fail("target profile must name a local interactive harness"));
+        }
+        if !matches!(
+            (record.harness.as_str(), profile.harness.as_str()),
+            ("muse", "claude") | ("claude", "muse")
+        ) {
+            return Err(fail(format!(
+                "harness switch slice supports muse to claude and claude to muse, not {:?} to {:?}; Codex has no agentctl-chosen fresh conversation, so it needs observed-session capture first",
+                record.harness, profile.harness
+            )));
+        }
+        Ok(json!({
+            "name": agent_name,
+            "action": "harness-switch-plan",
+            "dry_run": true,
+            "from": {"harness": record.harness, "profile": record.profile},
+            "to": {"harness": profile.harness, "profile": profile_name,
+                   "model": profile.model, "reasoning_effort": profile.reasoning_effort},
+            "pane_id": pane,
+            "tab_id": record.tab_id,
+            "workspace_id": record.workspace_id,
+            "slot": record.slot,
+            "keeps": ["name", "pane", "tab", "queue", "slot", "edges",
+                      "chat channel and thread bindings by former token"],
+            "loses": ["native conversation", "background shells",
+                      "monitors", "session crons", "goal session"],
+            "conversation": "fresh with handoff brief",
+            "token": "new generation; old token kept in former_tokens",
+            "apply": "not in this slice; restart journal must carry target profile and fresh session before exit",
+        }))
+    }
+
+    /// Apply a planned cross-harness switch (#3090). The journal is
+    /// written before exit; bare revive and restart refuse it while the
+    /// record still names the old harness.
+    pub fn harness_switch(
+        &self,
+        name: &str,
+        profile_name: &str,
+        expected: &str,
+        wait_idle: Duration,
+        startup_timeout: Duration,
+        stop_background: bool,
+    ) -> Result<Value> {
+        let pending = journals(&self.registry)?
+            .into_iter()
+            .find(|j| j.name == name);
+        let record = match &pending {
+            Some(journal) => {
+                let (mut old, _) = stopped_artifact(&self.registry, journal)?;
+                old.lifecycle = "running".into();
+                old
+            }
+            None => self.load(name)?,
+        };
+        if !token_matches(expected, &record.token) {
+            return Err(fail(
+                "agent was replaced since it was read; nothing changed",
+            ));
+        }
+        let journal_path = self
+            .registry
+            .join(".restarts")
+            .join(format!("{}.json", record.token));
+        let prior = self.switch_journal(&record);
+        if let Some(doc) = &prior {
+            if doc["harness_switch"]["profile"] != profile_name {
+                return Err(fail(
+                    "an interrupted switch names another target profile; finish that switch",
+                ));
+            }
+        } else if journal_path.exists() {
+            return Err(fail(
+                "a restart journal already exists; finish that restart first",
+            ));
+        }
+        if prior.is_none() && journals(&self.registry)?.iter().any(|j| j.name == name) {
+            return Err(fail("a revive is already pending; finish it first"));
+        }
+        let pane = record
+            .pane_id
+            .clone()
+            .ok_or_else(|| fail("no recorded pane"))?;
+        let (target, fresh, from, from_session) = if prior.is_some()
+            && record.extra.contains_key("harness_switch")
+        {
+            let marker = &record.extra["harness_switch"];
+            (
+                record.clone(),
+                marker["session"].as_str().unwrap_or_default().to_owned(),
+                marker["from"].as_str().unwrap_or_default().to_owned(),
+                marker["from_session"].as_str().map(str::to_owned),
+            )
+        } else {
+            let plan = self.harness_switch_plan(name, profile_name, expected)?;
+            let to = plan["to"]["harness"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let fresh = prior
+                .as_ref()
+                .and_then(|d| d["harness_switch"]["session"].as_str().map(str::to_owned))
+                .map_or_else(new_conversation_id, Ok)?;
+            let from_session = record
+                .effective_native_session()
+                .map(|n| n.value)
+                .or_else(|| record.session_value.clone());
+            let mut target = record.clone();
+            target.harness = to.clone();
+            target.profile = Some(profile_name.to_owned());
+            target.adapter = if to == "muse" {
+                "herdr-pane".into()
+            } else {
+                "herdr".into()
+            };
+            target.model = None;
+            target.reasoning_effort = None;
+            target.model_override = None;
+            target.args_override = None;
+            target.resolved_model = None;
+            target.effective_reasoning_effort = None;
+            target.goal_session_id = None;
+            target.resume = None;
+            target.native_session = None;
+            target.session_agent = None;
+            target.session_value = None;
+            let predecessor = if record.anchors_with_harness_identity() {
+                record.harness_anchor().cloned()
+            } else {
+                record.custom_process_identity.clone()
+            };
+            target.custom_process_identity = None;
+            target.harness_identity = None;
+            target.anchor_rule = None;
+            if target.adapter == "herdr" {
+                target.harness_identity = predecessor;
+                target.anchor_rule = Some(ANCHOR_RULE);
+            } else {
+                target.custom_process_identity = predecessor;
+            }
+            target.launch_spec = Some(json!({"argv": []}));
+            target.extra.insert(
+                "harness_switch".into(),
+                json!({
+                "from": record.harness, "from_session": from_session,
+                "session": fresh, "profile": profile_name}),
+            );
+            let (mut target, _) = self.refreshed_from_profile(&target)?;
+            if !target.environment_names.is_empty() {
+                return Err(fail("target profile names environment variables; a same-pane launch cannot inject them"));
+            }
+            target.extra.insert(FRESH_REVIVE.into(), json!({"schema": FRESH_REVIVE_SCHEMA, "session": fresh, "reason": "harness switch"}));
+            if target.harness == "claude" && !claude_workspace_trusted(&record.cwd) {
+                return Err(fail(format!(
+                    "Claude does not already trust {}; refusing before exit, because its trust dialog would strand the pane. Trust the workspace in Claude first",
+                    record.cwd)));
+            }
+            self.revive_launch_plan(&target, startup_timeout, Some(pane.clone()), None)?;
+            (target, fresh, record.harness.clone(), from_session)
+        };
+        let switch = json!({"from": from, "from_session": from_session,
+            "harness": target.harness, "profile": profile_name, "session": fresh});
+        let write = |phase: &str, notes: &ExitNotes| -> Result<()> {
+            agent::create_private_directory(
+                &self.registry.join(".restarts"),
+                "restart journal directory",
+                false,
+                false,
+            )?;
+            agent::atomic_json(
+                &journal_path,
+                &json!({
+                "schema":"agentctl-restart/v1","name":name,"token":record.token,
+                "session":fresh,"phase":phase,"discarded_queued_input":notes.discarded_queued_input,"stopped_background_items":notes.stopped_background_items,"harness_switch":switch,
+                "started_at": unix_seconds()}),
+            )
+        };
+        if !record.extra.contains_key("harness_switch") {
+            let mut notes = ExitNotes::default();
+            write("planned", &notes)?;
+            if self.revive_liveness(&record) != ProcessLiveness::Dead {
+                self.exit_to_shell_stopping(
+                    &record,
+                    false,
+                    wait_idle,
+                    stop_background,
+                    false,
+                    &mut notes,
+                    &|n| write("exiting", n),
+                )?;
+                write("exited", &notes)?;
+            }
+            if let Some(id) = if record.anchors_with_harness_identity() {
+                record.harness_anchor().cloned()
+            } else {
+                record.custom_process_identity.clone()
+            } {
+                self.await_harness_gone(name, &id)?;
+            }
+            self.save(&target)?;
+        }
+        if journals(&self.registry)?.iter().any(|j| j.name == name) {
+            // Our own revive journal: revive_with_mode resumes it.
+        } else {
+            let (plan, _) = self.preflight_revive(&target, startup_timeout, None)?;
+            if plan.options.reuse_pane.as_deref() != Some(&pane) {
+                return Err(fail(
+                    "the recorded pane did not prove reusable; the switch journal and shell remain",
+                ));
+            }
+        }
+        let mut result = self.revive_with_mode(
+            name,
+            false,
+            Some(&record.token),
+            startup_timeout,
+            false,
+            false,
+            None,
+        )?;
+        let new = self.load(name)?;
+        if new.pane_id.as_deref() != Some(&pane) {
+            return Err(fail(
+                "switch revive landed in another pane; journal remains",
+            ));
+        }
+        if let Some(tab) = &new.tab_id {
+            let _ = self.client.rename_tab(tab, name);
+        }
+        let mut notes = Vec::new();
+        if new.slot.is_some() {
+            if let Err(e) = self.rebind_slot(name) {
+                notes.push(format!("slot rebind owed: {e}"));
+            }
+        }
+        let brief = format!("[agentctl harness switch] You are {name}, now running {} in the same pane. Your previous {} conversation{} did not carry over; name, queue, slot and chat bindings did. Background shells, monitors, crons and goals from before are gone, so re-arm what the work needs.",
+            new.harness, from, from_session.as_deref().map(|s| format!(" ({s})")).unwrap_or_default());
+        if let Err(e) = self.send_identified(
+            name,
+            &brief,
+            DrainOptions {
+                ready_timeout: Duration::from_secs(60),
+                ..DrainOptions::default()
+            },
+            Some(&format!("harness-switch-{}", &fresh[..8.min(fresh.len())])),
+            None,
+        ) {
+            notes.push(format!("handoff notice not queued: {e}"));
+        }
+        let _ = fs::remove_file(&journal_path);
+        result["harness_switch"] = switch;
+        result["pane_id"] = json!(pane);
+        result["notes"] = json!(notes);
+        Ok(result)
+    }
+
     /// Restart one live agent in its own pane (R1 restart-when-idle): wait
     /// for an idle turn with nothing queued, exit the harness gracefully,
     /// then revive in the same pane with the recorded session. Refuses with
@@ -5227,6 +5573,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             None => self.load(agent_name)?,
         };
+        self.refuse_switch_journal(&record, "a plain restart")?;
         if record.agentcloud.is_some() {
             return self.restart_cloud(agent_name);
         }
@@ -6173,6 +6520,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "no recorded native session; recorded-only revive refuses discovery",
             ));
         }
+        self.refuse_switch_journal(&record, "a bare revive")?;
         let (plan, proof) = self.preflight_revive(&record, startup_timeout, planned)?;
         let pinned = self.pinned_agent_directory(agent_name)?;
         let original = self.record_bytes(&pinned)?;
@@ -6249,7 +6597,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // The new generation is a flat schema-1 record whatever form the old one had.
         candidate.nested = None;
         // Edges naming the old generation still reach the new one, and its own edges survive.
-        candidate.succeed(&record, self.token_referenced(&record.token));
+        candidate.succeed(
+            &record,
+            self.token_referenced(&record.token) || record.extra.contains_key("harness_switch"),
+        );
         candidate.storage_directory = Some(StorageDirectory {
             path: new_path,
             device: new_directory.device,

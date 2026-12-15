@@ -512,6 +512,12 @@ def parser() -> argparse.ArgumentParser:
     restart.add_argument("--refresh-profile", action="store_true",
         help="relaunch from the launch profile's current definition instead of the recorded launch "
         "(the Rust edition only; this edition refuses it)")
+    restart.add_argument("--switch-profile", metavar="PROFILE",
+        help="plan a cross-harness in-place switch (the Rust edition only; this edition refuses it because it has no same-pane reuse)")
+    restart.add_argument("--dry-run", action="store_true",
+        help="print the harness-switch plan without changing anything (Rust edition)")
+    restart.add_argument("--expected-token", metavar="TOKEN",
+        help="exact record generation for a harness-switch plan (Rust edition)")
     restart.add_argument("--when-idle", action="store_true",
         help="wait until the agent finishes its turn and is idle with nothing queued, instead of refusing")
     restart.add_argument("--wait-idle", type=_ascii_float, default=3600.0, metavar="SECONDS",
@@ -1105,6 +1111,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = (sessions.alias_list() if args.alias_command == "list"
                       else sessions.alias_remove(args.name))
         elif args.command == "revive":
+            if args.switch_profile or args.dry_run or args.expected_token:
+                raise ValueError("harness switch is implemented only by the Rust edition; this edition has no same-pane reuse")
             if args.refresh_profile:
                 raise ValueError("--refresh-profile is implemented only by the Rust edition")
             if args.startup_timeout > 300:

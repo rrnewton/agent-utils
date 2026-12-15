@@ -2061,6 +2061,15 @@ struct Restart {
     /// Relaunch from the launch profile's current definition (argv, environment, model, reasoning effort), keeping the conversation, queue and token. A plain restart already rebuilds this way through its revive (#1928); this flag additionally rewrites the recorded launch before the harness exits. Checked before the harness exits; refused when the profile now names another harness or mode
     #[arg(long, conflicts_with = "team")]
     refresh_profile: bool,
+    /// Plan switching this pane to PROFILE's harness in place, changing nothing (#3090); Muse and Claude only in this slice, and --dry-run is required
+    #[arg(long, value_name = "PROFILE", conflicts_with_all = ["team", "refresh_profile"], requires = "expected_token")]
+    switch_profile: Option<String>,
+    /// Print the harness-switch plan without exiting or changing anything (default: perform the restart)
+    #[arg(long, requires = "switch_profile")]
+    dry_run: bool,
+    /// Require this exact record generation for a harness-switch plan: raw token or its sha256 marker
+    #[arg(long, value_name = "TOKEN", requires = "switch_profile")]
+    expected_token: Option<String>,
     /// How long --when-idle may wait in seconds, greater than 0 and at most 3600 (default: 3600)
     #[arg(long, default_value = "3600", value_name = "SECONDS")]
     wait_idle: f64,
@@ -8329,17 +8338,36 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 )?
             } else {
                 let name = value.name.as_deref().expect("clap requires NAME or --team");
-                let result = manager.restart_stopping(
-                    name,
-                    value.when_idle,
-                    Duration::from_secs_f64(value.wait_idle),
-                    Duration::from_secs_f64(value.startup_timeout),
-                    value.stop_background_tasks,
-                    value.refresh_profile,
-                    value.discard_queued_input,
-                )?;
-                manager.bring_coordinator_tab_forward(name, tab_socket);
-                result
+                if let Some(profile) = value.switch_profile.as_deref() {
+                    if value.dry_run {
+                        manager.harness_switch_plan(
+                            name,
+                            profile,
+                            value.expected_token.as_deref().expect("token"),
+                        )?
+                    } else {
+                        manager.harness_switch(
+                            name,
+                            profile,
+                            value.expected_token.as_deref().expect("token"),
+                            Duration::from_secs_f64(value.wait_idle),
+                            Duration::from_secs_f64(value.startup_timeout),
+                            value.stop_background_tasks,
+                        )?
+                    }
+                } else {
+                    let result = manager.restart_stopping(
+                        name,
+                        value.when_idle,
+                        Duration::from_secs_f64(value.wait_idle),
+                        Duration::from_secs_f64(value.startup_timeout),
+                        value.stop_background_tasks,
+                        value.refresh_profile,
+                        value.discard_queued_input,
+                    )?;
+                    manager.bring_coordinator_tab_forward(name, tab_socket);
+                    result
+                }
             }
         }
         Commands::Shutdown(value) => {

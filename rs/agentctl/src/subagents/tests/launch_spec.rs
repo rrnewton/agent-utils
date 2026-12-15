@@ -1665,3 +1665,114 @@ fn revive_after_binding_rebuilds_from_the_attached_profile() {
         "{new:?}"
     );
 }
+
+#[test]
+fn harness_switch_plan_keeps_identity_and_refuses_codex() {
+    let fixture = Fixture::new();
+    write_profiles(
+        &fixture,
+        &[
+            ("muse-fast", "muse", &["--yolo"]),
+            ("codex-fast", "codex", &["--yolo"]),
+        ],
+    );
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "claude".to_owned(),
+                harness_args: strings(&["--dangerously-skip-permissions"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let before = fixture.manager().load("worker").unwrap();
+    let plan = fixture
+        .manager()
+        .harness_switch_plan("worker", "muse-fast", &before.token)
+        .unwrap();
+    assert_eq!(plan["pane_id"], json!(before.pane_id));
+    assert_eq!(plan["to"]["harness"], "muse");
+    assert_eq!(fixture.manager().load("worker").unwrap(), before);
+    let error = fixture
+        .manager()
+        .harness_switch_plan("worker", "codex-fast", &before.token)
+        .unwrap_err();
+    assert!(error.to_string().contains("Codex has no"), "{error}");
+    let error = fixture
+        .manager()
+        .harness_switch_plan("worker", "muse-fast", "wrong")
+        .unwrap_err();
+    assert!(error.to_string().contains("was replaced"), "{error}");
+}
+
+#[test]
+fn harness_switch_applies_in_the_same_pane() {
+    let fixture = Fixture::new();
+    write_profiles(
+        &fixture,
+        &[("claude-fast", "claude", &["--dangerously-skip-permissions"])],
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let rule = "─".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "old\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+    ));
+    fixture
+        .client
+        .started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .client
+        .custom_alive
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .client
+        .exit_to_shell
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = fixture.manager().load("worker").unwrap();
+    let error = fixture.manager().harness_switch("worker", "claude-fast", &before.token, Duration::from_secs(30), Duration::from_secs(30), true).unwrap_err();
+    assert!(error.to_string().contains("does not already trust"), "{error}");
+    assert_eq!(fixture.manager().load("worker").unwrap(), before);
+    let config = fixture.root.join("claude-config");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join(".claude.json"), json!({"projects": {before.cwd.clone(): {"hasTrustDialogAccepted": true}}}).to_string()).unwrap();
+    crate::subagents::revive::CLAUDE_CONFIG_ROOTS.with(|c| *c.borrow_mut() = Some(vec![config]));
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "claude-fast",
+            &before.token,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+        )
+        .unwrap();
+    let after = fixture.manager().load("worker").unwrap();
+    assert_eq!(after.harness, "claude", "{result}");
+    assert_eq!(after.pane_id, before.pane_id);
+    assert_eq!(after.tab_id, before.tab_id);
+    assert_ne!(after.token, before.token);
+    assert!(
+        after.former_tokens().contains(&before.token),
+        "{:?}",
+        after.extra
+    );
+}

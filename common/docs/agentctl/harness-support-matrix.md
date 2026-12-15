@@ -1062,6 +1062,13 @@ it only reports records without a profile (owner rule 257).
 - **Headless**: none — wrapper launches keep their recorded arguments;
   the headless approval surface is a separate path (#671).
 
+### Cross-harness switch (#3090 agentctl-harness-switch-in-place)
+
+- **Claude Code and Muse**: Rust plan only, either direction, exact
+  token and local interactive pane. Apply is not implemented.
+- **Codex**: none — agentctl cannot choose or prove a fresh conversation.
+- **Unknown TUI and headless**: none.
+
 ### Effort control
 
 `--effort` at launch and `agentctl set-effort` on a live agent (#1216
