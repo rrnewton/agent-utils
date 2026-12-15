@@ -100,6 +100,39 @@ staleness and tokens. Pass is no correctness regression and fewer tokens or
 fresher answers; anything else is reported as no improvement. Run before and
 after each dreaming change. No eval, no claim.
 
+Frozen questions, first set (answers are graded, never written here):
+
+1. How does a routine change land here, and when is a pull request allowed?
+2. Why must main stay linear, and what enforces it?
+3. What runs before a push, and why must it not be piped?
+4. How is an issue titled, and how is it referred to in chat?
+5. What identifier rides in a commit body?
+6. When is an issue closed rather than left open?
+7. Where do living plans, reports and settled docs each live?
+8. Why may a consuming project never be named?
+9. How does an agent message another agent?
+10. What does the harness support matrix require of a per-harness change?
+11. How are workstream captures checked, and what makes one stale?
+12. What does the direct-report cap count, and what counts for nobody?
+13. How is a team split while the coordinator is already full?
+14. Who does a watch notice about the coordinator go to?
+15. What does the hourly health sweep decide, and what can it never do?
+16. When does the health monitor wake, and how often?
+17. What proof is needed before a rescue restart is even discussed?
+18. How is a dead coordinator distinguished from a taken-over one?
+19. What does agentctl tree show above the coordinator?
+20. How is a tool version bumped, and which copies move?
+21. Is a version number alone proof a binary is latest?
+22. How are slots adopted and heartbeated?
+23. What may never be pushed to a public remote?
+24. How is network git reached from a restricted host?
+25. Where does a growing collection live in a state directory?
+26. What is a standing agent?
+27. How does delegate brief a sub-coordinator?
+28. What does check-only promise about watcher state?
+29. How are nightly baselines advanced?
+30. What remains before unattended rescue could be discussed?
+
 ## Risks and first slice
 
 Transcript access raises retention and format questions, and anything
