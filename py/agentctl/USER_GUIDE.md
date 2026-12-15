@@ -3323,11 +3323,20 @@ designated coordinator's own check notices them past its queue instead of
 prompts alone. Nothing restarts anybody. `agentctl tree` shows an owner-principal
 marker above the designated coordinator, display only, and status names
 the principal for that coordinator; the notify edge remains in #2987. An
-hourly dry-run health sweep in the watch
-report reads the coordinator first; `--health-monitor NAME` (off by default)
-wakes that agent with findings, rate-limited, and forbids stop or restart.
-Unrecognised error wording still
-falls back to ordinary idle/stall monitoring.
+hourly dry-run health sweep in the watch report reads the coordinator
+first, one row per agent: `working`, `healthy`, `idle-expected` (paused,
+moving, turning over or taken over included), `failure-typed`,
+`delivered-no-turn` (idle or done, a prompt after the last turn end, and
+20 minutes with no progress or approval prompt), `unreachable`, or
+`unproven` when nothing could be read. A finding names its proof items,
+recheck always missing, and only a coordinator finding the screen check
+could not see is noticed here. `--health-monitor NAME` (off by default)
+wakes that agent, when it is itself a healthy row, on a coordinator
+finding or two failure-typed lanes: one wake per agent fingerprint per
+six hours, a failed channel retrying in five minutes without re-sending
+the one that succeeded, and a brief that forbids stop, restart,
+designation and approvals. There is no unattended mode. Unrecognised
+error wording still falls back to ordinary idle/stall monitoring.
 
 `--auto-recover NAME` (repeatable, default none) opts that agent into recovery
 for model capacity and API rate limits only. It waits 60 seconds, then retries
