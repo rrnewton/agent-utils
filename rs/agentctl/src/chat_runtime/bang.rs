@@ -143,7 +143,7 @@ pub struct ThreadBinding {
     pub pending_notice: Option<PendingBindingNotice>,
     /// When the ending was durably recorded, Unix milliseconds
     /// (#3056 chat-binding-health). Advisory display history only:
-    /// legacy rows and rows an older writer rewrote lack it, so no
+    /// older rows and rows an older writer rewrote lack it, so no
     /// routing, guard, notice, or repair decision ever reads it.
     /// A sweep time is when the bridge ended the row, not when the
     /// agent stopped.

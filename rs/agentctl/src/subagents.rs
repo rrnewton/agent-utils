@@ -12845,7 +12845,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// A live harness orphaned by its pinned leader, with its remedy.
     ///
     /// One row for status and doctor (#1603
-    /// agentctl-orphaned-harness), as in the Python edition. The pin
+    /// agentctl-orphaned-harness). The pin
     /// is the one identity selector, so a Muse pane's custom
     /// launcher counts beside a native anchor; a relay's boxed
     /// process, a wrapper, and a record with no pin prove no group

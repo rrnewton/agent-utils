@@ -62,7 +62,7 @@ struct PaneProcessState {
 }
 
 /// Live same-kind processes the pinned leader left behind (#1603
-/// agentctl-orphaned-harness), as in the Python edition.
+/// agentctl-orphaned-harness).
 ///
 /// The strict group shape only: the pinned process led its job, so a
 /// child its launcher exited under keeps that process group and the
@@ -4398,7 +4398,7 @@ impl HerdrClient {
     }
 
     /// Same-kind processes a dead pinned leader left in this pane
-    /// (#1603 agentctl-orphaned-harness), as in the Python edition.
+    /// (#1603 agentctl-orphaned-harness).
     /// Empty unless the pinned generation is positively dead in this
     /// boot and the pane's shell and foreground stand through the
     /// scan. A pane that cannot be read proves nothing: this names a

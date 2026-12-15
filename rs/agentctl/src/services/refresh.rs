@@ -64,8 +64,8 @@ pub type PinCheck =
 
 /// A fresh deferral check for one service (#3075
 /// turnover-exclusion-window): `Ok(Some(reason))` when no new refresh
-/// may start now, `Ok(None)` when this one may. Called before a service
-/// is planned and again immediately before it is applied, so a window
+/// may start now, `Ok(None)` when this one may. Called before planning
+/// a service and again immediately before applying it, so a window
 /// that opens while an earlier service, a headless wait or a preflight
 /// is in hand still starts nothing new; the service in hand finishes
 /// or rolls back, as it does for an interrupt.

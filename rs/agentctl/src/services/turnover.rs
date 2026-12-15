@@ -558,7 +558,7 @@ struct Row {
 /// #3074: an unknown long-running unit systemd calls `inactive` is
 /// skipped and named without failing the run. Nothing running depends
 /// on it, and a known one in that state already skips without failing,
-/// so legacy units left on a host must not make every daily turnover
+/// so unknown units left on a host must not make every daily turnover
 /// exit 75 and alert. Only that proved state is quiet: active,
 /// reloading, activating, deactivating, failed and an unread state all
 /// still fail, as does a restore oneshot, which is inactive between
