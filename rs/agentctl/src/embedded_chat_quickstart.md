@@ -179,3 +179,7 @@ THREAD --agent NAME --dry-run`, then the same command without
 permanent-owner work settles by queue evidence, so nothing typed or
 uncertain is typed again or dropped, and `chat repoint` stays the tool
 when the bridge target or every unbound request must move.
+`watch-agents` also alerts
+on a down bridge (#3059): missing target, old bridge work, or
+unreadable state, notify only; `chat alarm ack --bridge-down`
+acknowledges it.

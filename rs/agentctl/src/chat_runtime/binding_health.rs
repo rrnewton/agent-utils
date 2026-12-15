@@ -75,7 +75,7 @@ impl RequestFact {
     }
 }
 
-fn registry_status(status: RegistryCompleteness) -> &'static str {
+pub(crate) fn registry_status(status: RegistryCompleteness) -> &'static str {
     match status {
         RegistryCompleteness::Ok => "ok",
         RegistryCompleteness::Partial => "partial",
@@ -86,7 +86,7 @@ fn registry_status(status: RegistryCompleteness) -> &'static str {
 /// A record lifecycle as the document may carry it: the raw word
 /// when it is one bounded token, so a future lifecycle stays
 /// visible, and nothing when a record carries free-form words.
-fn shown_lifecycle(lifecycle: &str) -> Option<String> {
+pub(crate) fn shown_lifecycle(lifecycle: &str) -> Option<String> {
     (!lifecycle.is_empty()
         && lifecycle.len() <= 64
         && lifecycle.as_bytes()[0].is_ascii_alphabetic()
@@ -99,7 +99,7 @@ fn shown_lifecycle(lifecycle: &str) -> Option<String> {
 /// Record-state health of one lifecycle: `running` and `starting`
 /// are `running`, every other word, known or future, is
 /// `not_running`.
-fn lifecycle_health(lifecycle: &str) -> &'static str {
+pub(crate) fn lifecycle_health(lifecycle: &str) -> &'static str {
     match lifecycle {
         "running" | "starting" => "running",
         _ => "not_running",
@@ -690,6 +690,110 @@ impl BindingHealthPublisher {
         self.revision = Some(revision);
         Ok(true)
     }
+}
+
+/// One retained request for the bridge-down watcher (#3059),
+/// narrowed at the read: no key, text, target, or raw reason. The
+/// closed code is the shared owner-alarm reason kind, or
+/// `busy_or_unattempted` under the shared busy rule.
+#[derive(Clone, Debug)]
+pub(crate) struct BridgeAlertRequest {
+    pub phase: RequestPhase,
+    pub settled: bool,
+    pub admitted_at_millis: u64,
+    pub busy: bool,
+    pub code: &'static str,
+}
+
+/// One bridge for the bridge-down watcher (#3059): config target
+/// and channel count, retained request facts, the acknowledgement
+/// stamp, and the runner lease. No bindings, so bad bindings
+/// cannot hide old work, and no replies, keys, text, tokens, or
+/// channel ids.
+#[derive(Clone, Debug)]
+pub(crate) struct BridgeAlertState {
+    pub target: String,
+    pub channels: u64,
+    pub requests: Vec<BridgeAlertRequest>,
+    pub acked_at_millis: Option<u64>,
+    pub ack_unreadable: bool,
+    pub runner_running: bool,
+}
+
+/// Read the bridge at `root` fresh for the watcher (#3059), under
+/// one try-locked shared state lock. `Ok(None)` is a busy lock,
+/// deferred and never waited on; any other failure is the
+/// caller's `state_unreadable`, state written elsewhere or older state
+/// included, never a skip. An unreadable silence file is no
+/// acknowledgement, said as a fact rather than a failed read.
+/// The runner lease is asked after the lock.
+pub(crate) fn bridge_alert_state(root: &Path) -> Result<Option<BridgeAlertState>> {
+    let state = BridgeState::inspect(root)?;
+    let lock = open_existing_private_state_lock(&state.root.join(".state.lock"))?;
+    let snapshot = match FileExt::try_lock_shared(&lock) {
+        Ok(()) => agent_queue::fsio::HeldLock::new(lock),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+        Err(error) => return Err(ChatRuntimeError::Io(error)),
+    };
+    let (target, channels, requests, acked_at_millis, ack_unreadable) = {
+        let _snapshot = snapshot;
+        let config = state.read_grant_configuration_locked()?.config;
+        let requests = state
+            .request_records()?
+            .into_iter()
+            .map(|(record, _bytes)| {
+                let reason = record
+                    .delivery_error
+                    .as_deref()
+                    .filter(|_| record.phase != RequestPhase::Delivered)
+                    .map(without_composer_preview);
+                let busy =
+                    crate::chat_service::owner_alarm::waiting_on_busy_agent(reason.as_deref());
+                BridgeAlertRequest {
+                    code: if busy {
+                        "busy_or_unattempted"
+                    } else {
+                        crate::chat_service::owner_alarm::reason_kind(
+                            reason.as_deref().unwrap_or_default(),
+                            false,
+                        )
+                    },
+                    phase: record.phase,
+                    settled: record.settlement.is_some(),
+                    admitted_at_millis: record.admitted_at_millis,
+                    busy,
+                }
+            })
+            .collect::<Vec<_>>();
+        let silence_path = state
+            .root
+            .join(crate::chat_service::owner_alarm::SILENCE_FILE);
+        let present = fs::symlink_metadata(&silence_path).is_ok();
+        let silence = state
+            .small_document(crate::chat_service::owner_alarm::SILENCE_FILE)
+            .and_then(|document| {
+                crate::forward_compat::decode::<crate::chat_service::owner_alarm::Silence>(document)
+                    .ok()
+            })
+            .map(|(silence, _)| silence);
+        (
+            config.agent_name,
+            count(config.channel_ids.iter()),
+            requests,
+            silence
+                .as_ref()
+                .and_then(|silence| silence.bridge_down_acked_at_millis),
+            present && silence.is_none(),
+        )
+    };
+    Ok(Some(BridgeAlertState {
+        target,
+        channels,
+        requests,
+        acked_at_millis,
+        ack_unreadable,
+        runner_running: state.runner_lease_held(),
+    }))
 }
 
 #[cfg(test)]

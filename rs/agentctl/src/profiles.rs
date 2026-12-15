@@ -2707,13 +2707,13 @@ fn seconds_setting(
 /// One key of `registry/settings.json`, read tolerantly: a missing file,
 /// key, or `null` is absent; an unreadable, oversized, non-JSON, or
 /// non-object file is a problem for the caller to warn about.
-enum SettingValue {
+pub(crate) enum SettingValue {
     Absent,
     Value(Value),
     Problem(String),
 }
 
-fn setting_value(registry: &Path, key: &str) -> SettingValue {
+pub(crate) fn setting_value(registry: &Path, key: &str) -> SettingValue {
     let path = registry.join(SETTINGS_FILE);
     let mut text = String::new();
     match fs::File::open(&path) {

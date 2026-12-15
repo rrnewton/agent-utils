@@ -1932,6 +1932,9 @@ mod tests {
             token: token.to_owned(),
             former_tokens: Vec::new(),
             lifecycle: lifecycle.to_owned(),
+            adapter: "herdr".to_owned(),
+            harness: "codex".to_owned(),
+            paused: false,
         }
     }
 

@@ -8,7 +8,7 @@ labels:
 - chat
 - watch
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-14T23:45:49-08:00
+updated_at: 2026-12-15T00:00:00-08:00
 ---
 
 # Description
@@ -115,3 +115,45 @@ absent end, a cycle, partial, unavailable, and no alias file removed by a
 read. Cargo was unrun in this lane while a broad gate ran, so those fixtures
 are authored, not yet proved here. Every decision above still stands before
 a read-only row.
+
+## Implemented notify-only, 2026-12-15
+
+[spacecraft-preview] The approved decisions are coded in one commit,
+untested in this lane (no cargo, build, or gate), so this stays open
+for the coordinator gate. Three filed words change. A stopped bridge
+with a missing target alerts even with no local work; "stopped and
+quiet" covers only a target that still stands. Binding health and
+the watcher agree on record target state; `chat health` may say DOWN
+sooner because it probes panes. Scope damage no one watcher owns
+fails the report but sends no notice.
+
+`watch-agents` checks its registry's discovered bridges every full
+pass: missing target, old bridge work, or attributable unreadable
+state, no liveness probe for any kind, one episode per bridge to a
+proved-live agent else the owner-alarm bridge else a failing report.
+Settings and flag switches, opt-out, budget and rotation, ack
+stamp, backoff, recovery, and `bridge_alerts` under v1 stand as
+decided. Agentctl 0.16.0, assembled on the #3058
+chat-rebind-thread landing and the amended alias prerequisite: the
+registry read's target stays optional, and thread rebind passes
+none and reads no alias.
+
+Cold review then closed the route. A cloud notice carries no
+withdrawable id and a recipient proved gone has no queue, so
+neither refusal silences a reminder; only a copy in flight or a
+queue state a pass cannot judge holds one back, and a queue copy is
+withdrawn under the exact id it was sent with, a requeue's
+included. Recipient proof is per kind, so a stopped headless
+wrapper or an unrecognised word is never the route. A reason change
+never reuses the id before it, an entry name rides escaped, and a
+gone bridge keeps its id under a symlinked spelling. Fixtures add
+those shapes, production discovery and facts to a notice, and
+`chat alarm ack --bridge-down` through the binary, all unrun in
+this lane.
+
+Limits: the four-full-bridge budget measurement was not
+run, so 20 seconds rests on the #3056 chat-binding-health fixture;
+acceptance fixtures are core, reader, discovery, production-facts,
+and CLI fixtures, not
+one live-shape fixture per audit layer; two watchers on one registry
+stay an operator limit. Python none.

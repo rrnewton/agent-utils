@@ -63,10 +63,10 @@ pub(crate) use cloud::{
 };
 pub use cloud::{CloudLaunch, CloudTools};
 pub(crate) use control::{
-    acknowledge_team_notice, agent_teams_state_dir, binding_registry, controller_of,
-    declared_team_for_registry, designated_coordinator_name, prune_host_index, registry_tree_view,
-    restore_agent_names, team_declaration_flags, team_undeliverable_notices, tree_order,
-    BindingRegistry, BindingRegistryAgent, RegistryCompleteness,
+    acknowledge_team_notice, agent_teams_state_dir, binding_registry, binding_registry_snapshot,
+    controller_of, declared_team_for_registry, designated_coordinator_name, prune_host_index,
+    registry_tree_view, restore_agent_names, team_declaration_flags, team_undeliverable_notices,
+    tree_order, BindingRegistry, BindingRegistryAgent, RegistryCompleteness,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};
@@ -9183,8 +9183,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// of `turnover --interrupt`, which sets that flag for the request; the
     /// urgent sends raise their own rank for the send, so no caller sets it
     /// here for them, and the rise ends with the send. Watcher covers only the
-    /// watch-agents urgent notices (`notify_urgent` and
-    /// `notify_urgent_expiring`): child-done, batch, and status notices,
+    /// watch-agents urgent notices (`notify_urgent`,
+    /// `notify_urgent_identified`, and `notify_urgent_expiring`):
+    /// child-done, batch, and status notices,
     /// watcher drains, compact, restore, drains, and lifecycle work apart from
     /// that request keep the ordinary default. A console line takes no lifecycle lock, so it gets
     /// no rank. Raising a manager never lowers a rank it already holds.

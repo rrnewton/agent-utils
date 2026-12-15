@@ -188,6 +188,12 @@ pub(crate) struct Silence {
     /// No warning until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) snoozed_until_millis: Option<u64>,
+    /// When the operator acknowledged the watcher's bridge-down
+    /// episode (#3059, `chat alarm ack --bridge-down`). It silences
+    /// no in-bridge warning; the watcher judges which episode, if
+    /// any, stood at this stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) bridge_down_acked_at_millis: Option<u64>,
     #[serde(flatten)]
     pub(crate) unknown: KeptKeys,
 }

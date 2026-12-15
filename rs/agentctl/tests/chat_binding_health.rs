@@ -1,6 +1,7 @@
-//! `chat binding-health` through the binary (#3056): no Herdr, no
-//! provider, no raw token even under `--show-tokens`, and the exit
-//! contract. Each test uses only its own scratch state.
+//! `chat binding-health` through the binary (#3056), and the
+//! watcher's `chat alarm ack --bridge-down` stamp (#3059): no
+//! Herdr, no provider, no raw token even under `--show-tokens`, and
+//! the exit contract. Each test uses only its own scratch state.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -198,4 +199,47 @@ fn binding_health_is_read_only_token_free_and_exits_by_its_contract() {
     assert_eq!(failed.code, Some(1), "{}", failed.stderr);
     assert!(failed.stdout.is_empty());
     assert_eq!(scratch.run(&["chat", "binding-health"]).code, Some(2));
+}
+
+#[test]
+fn bridge_down_ack_stamps_without_an_in_bridge_episode() {
+    // #3059 chat-bridge-down-alert: a bridge that never admitted
+    // work has no warning to acknowledge, and the watcher's stamp
+    // must still land, alone, until `clear` takes it off.
+    let scratch = Scratch::new();
+    let state = scratch.state.display().to_string();
+    let alarm = |extra: &[&str]| {
+        let mut arguments = vec!["chat", "alarm"];
+        arguments.extend(extra);
+        arguments.extend(["--bridge-state", &state]);
+        scratch.run(&arguments)
+    };
+    assert_eq!(alarm(&["ack"]).code, Some(1), "no messages are held");
+    assert_eq!(
+        alarm(&["status", "--bridge-down"]).code,
+        Some(2),
+        "the flag is ack's alone"
+    );
+    let run = alarm(&["ack", "--bridge-down"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let outcome: Value = serde_json::from_str(&run.stdout).expect("outcome");
+    assert_eq!(outcome["outcome"], "bridge_down_acknowledged");
+    let stamp = outcome["acked_at_millis"].as_u64().expect("stamp");
+    assert!(stamp > 0);
+    let silence: Value = serde_json::from_str(
+        &fs::read_to_string(scratch.state.join("owner-alarm-silence.json")).expect("silence"),
+    )
+    .expect("silence document");
+    assert_eq!(silence["bridge_down_acked_at_millis"], stamp);
+    assert!(
+        silence.get("acked_at_millis").is_none(),
+        "no in-bridge warning was acknowledged: {silence}"
+    );
+    let run = alarm(&["clear"]);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let silence: Value = serde_json::from_str(
+        &fs::read_to_string(scratch.state.join("owner-alarm-silence.json")).expect("silence"),
+    )
+    .expect("silence document");
+    assert!(silence.get("bridge_down_acked_at_millis").is_none());
 }

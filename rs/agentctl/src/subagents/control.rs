@@ -1565,6 +1565,12 @@ pub(crate) struct BindingRegistryAgent {
     pub former_tokens: Vec<String>,
     /// Recorded lifecycle, raw.
     pub lifecycle: String,
+    /// Recorded adapter, harness, and paused flag, for the
+    /// watcher's internal kind and route proof (#3059). Binding
+    /// health publishes none of them.
+    pub adapter: String,
+    pub harness: String,
+    pub paused: bool,
 }
 
 /// One narrow binding-health registry read: completeness, the
@@ -1580,6 +1586,32 @@ pub(crate) struct BindingRegistry {
     /// registry is unavailable, or no live alias proves a record,
     /// so the caller keeps missing or unknown by completeness.
     pub alias_target: Option<BindingRegistryAgent>,
+    /// Every registered name, readable or not, so a per-target
+    /// alias question never follows a registered name (#3059).
+    pub names: Vec<String>,
+}
+
+impl BindingRegistry {
+    /// The record `target` resolves to in this snapshot: its own
+    /// registered record, else its live rename alias at
+    /// `as_of_millis`. An unavailable registry resolves nothing.
+    pub(crate) fn record(
+        &self,
+        registry: &Path,
+        target: &str,
+        as_of_millis: u64,
+    ) -> Option<BindingRegistryAgent> {
+        if self.completeness == RegistryCompleteness::Unavailable {
+            return None;
+        }
+        if let Some(agent) = self.agents.iter().find(|agent| agent.name == target) {
+            return Some(agent.clone());
+        }
+        if self.names.iter().any(|name| name == target) {
+            return None;
+        }
+        live_alias_target(registry, target, as_of_millis, &self.agents)
+    }
 }
 
 /// The record `requested`'s live rename alias reaches at
@@ -1652,10 +1684,31 @@ fn live_alias_target(
 /// target and the document time; `None` reads no alias, for a
 /// caller judging the registered records alone.
 pub(crate) fn binding_registry(registry: &Path, target: Option<(&str, u64)>) -> BindingRegistry {
+    let mut read = binding_registry_snapshot(registry);
+    // Registered names, not the readable records, decide the
+    // follow: a target whose own record did not read is registered
+    // still, and its health is unknown, never an alias's. `None`
+    // is the snapshot alone, so thread rebind never follows one.
+    read.alias_target = target
+        .filter(|_| read.completeness != RegistryCompleteness::Unavailable)
+        .filter(|(target, _)| !read.names.iter().any(|registered| registered == target))
+        .and_then(|(target, as_of_millis)| {
+            live_alias_target(registry, target, as_of_millis, &read.agents)
+        });
+    read
+}
+
+/// [`binding_registry`] without a target (#3059): one snapshot a
+/// watcher pass asks per bridge and per route candidate, through
+/// [`BindingRegistry::record`], instead of one registry read each.
+/// Its `alias_target` is always `None`; a per-target question is
+/// [`BindingRegistry::record`]'s, never a field read.
+pub(crate) fn binding_registry_snapshot(registry: &Path) -> BindingRegistry {
     let unavailable = || BindingRegistry {
         completeness: RegistryCompleteness::Unavailable,
         agents: Vec::new(),
         alias_target: None,
+        names: Vec::new(),
     };
     if matches!(
         fs::symlink_metadata(registry),
@@ -1683,19 +1736,14 @@ pub(crate) fn binding_registry(registry: &Path, target: Option<(&str, u64)>) -> 
                     token: record.token.clone(),
                     former_tokens,
                     lifecycle: record.lifecycle.clone(),
+                    adapter: record.adapter.clone(),
+                    harness: record.harness.clone(),
+                    paused: record.paused,
                 });
             }
             Err(_) => complete = false,
         }
     }
-    // Registered names, not the readable records, decide the
-    // follow: a target whose own record did not read is registered
-    // still, and its health is unknown, never an alias's.
-    let alias_target = target
-        .filter(|(target, _)| !names.iter().any(|registered| registered == target))
-        .and_then(|(target, as_of_millis)| {
-            live_alias_target(registry, target, as_of_millis, &agents)
-        });
     BindingRegistry {
         completeness: if complete {
             RegistryCompleteness::Ok
@@ -1703,7 +1751,8 @@ pub(crate) fn binding_registry(registry: &Path, target: Option<(&str, u64)>) -> 
             RegistryCompleteness::Partial
         },
         agents,
-        alias_target,
+        alias_target: None,
+        names,
     }
 }
 

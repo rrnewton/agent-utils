@@ -236,15 +236,26 @@ struct Unchecked {
     attribution: Attribution,
     reason: String,
     gone: bool,
+    /// Closed code for the watcher (#3059); `reason` words stay internal.
+    code: &'static str,
+    entry_name: Option<String>,
+    source: Option<&'static str>,
 }
 
 impl Unchecked {
     fn any(path: PathBuf, reason: String) -> Self {
+        Self::coded(path, reason, "index_entry_unreadable")
+    }
+
+    fn coded(path: PathBuf, reason: String, code: &'static str) -> Self {
         Self {
             path,
             attribution: Attribution::Any,
             reason,
             gone: false,
+            code,
+            entry_name: None,
+            source: None,
         }
     }
 
@@ -260,6 +271,7 @@ struct Claim {
     state: PathBuf,
     registry: PathBuf,
     source: &'static str,
+    entry_name: Option<String>,
 }
 
 /// The names in one evidence directory, sorted, with what could not be listed named.
@@ -283,6 +295,13 @@ fn listed_names(
                 attribution: attribution.clone(),
                 reason: format!("cannot inspect it: {error}"),
                 gone: false,
+                code: if private {
+                    "index_unreadable"
+                } else {
+                    "bridges_unreadable"
+                },
+                entry_name: None,
+                source: None,
             });
             return None;
         }
@@ -299,6 +318,13 @@ fn listed_names(
                 "not a real directory; a link is never followed".to_owned()
             },
             gone: false,
+            code: if private {
+                "index_unreadable"
+            } else {
+                "bridges_unreadable"
+            },
+            entry_name: None,
+            source: None,
         });
         return None;
     }
@@ -310,6 +336,13 @@ fn listed_names(
                 attribution: attribution.clone(),
                 reason: format!("cannot list it: {error}"),
                 gone: false,
+                code: if private {
+                    "index_unreadable"
+                } else {
+                    "bridges_unreadable"
+                },
+                entry_name: None,
+                source: None,
             });
             return None;
         }
@@ -323,6 +356,13 @@ fn listed_names(
                 attribution: attribution.clone(),
                 reason: format!("cannot read an entry of it: {error}"),
                 gone: false,
+                code: if private {
+                    "index_unreadable"
+                } else {
+                    "bridges_unreadable"
+                },
+                entry_name: None,
+                source: None,
             }),
         }
     }
@@ -541,12 +581,13 @@ fn index_entries_in(
         .filter(|name| name.as_bytes().ends_with(b".json"))
         .collect();
     if names.len() > MAX_INDEX_ENTRIES {
-        unchecked.push(Unchecked::any(
+        unchecked.push(Unchecked::coded(
             directory.to_path_buf(),
             format!(
                 "{} index entries, over the {MAX_INDEX_ENTRIES} read; the rest are not checked",
                 names.len()
             ),
+            "crowded_index",
         ));
     }
     let mut entries = Vec::new();
@@ -739,6 +780,83 @@ pub struct Candidate {
     pub source: &'static str,
     /// The agent its `bridge.json` targets.
     pub agent: String,
+    /// The registry `bridges/` entry name, when discovery proved one
+    /// (#3059); never a basename or a target name.
+    pub entry_name: Option<String>,
+}
+
+/// One discovery fact the watcher may publish (#3059
+/// chat-bridge-down-alert): a closed code and scope, with the path
+/// kept for internal use only. Reason words stay in this module.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveryEvidence {
+    /// Closed code: `gone`, `conflict`, `crowded_bridges`,
+    /// `crowded_index`, `bridges_unreadable`, `index_unreadable`,
+    /// `index_entry_unreadable`, or `state_unreadable` for an own
+    /// state the watcher rows as a bridge, never as discovery.
+    pub code: &'static str,
+    /// `own`, `any`, or `conflict`.
+    pub scope: &'static str,
+    /// The evidence path. Internal: no watcher row carries it.
+    pub path: PathBuf,
+    /// Bridge id where one state is named.
+    pub bridge_id: Option<String>,
+    /// Registry entry name, when proved.
+    pub entry_name: Option<String>,
+    /// `registry` or `index`, when a claim proved one.
+    pub source: Option<&'static str>,
+}
+
+/// The path [`bridge_id`] hashes: canonical where the state
+/// stands, and for a gone one its dangling links followed, then
+/// the nearest ancestor that still stands canonicalised with the
+/// rest kept, so a symlinked spelling of a removed bridge keeps
+/// the id its episode was opened under. A link cycle and a path
+/// with no standing ancestor keep their absolute spelling.
+fn bridge_id_path(state: &Path) -> PathBuf {
+    let mut path = state.to_path_buf();
+    for _ in 0..8 {
+        if let Ok(canonical) = fs::canonicalize(&path) {
+            return canonical;
+        }
+        let Ok(target) = fs::read_link(&path) else {
+            break;
+        };
+        path = if target.is_absolute() {
+            target
+        } else {
+            path.parent().unwrap_or(Path::new("")).join(target)
+        };
+    }
+    let absolute = std::path::absolute(&path).unwrap_or_else(|_| path.clone());
+    let mut ancestor = absolute.as_path();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut canonical) = fs::canonicalize(ancestor) {
+            for name in rest.iter().rev() {
+                canonical.push(name);
+            }
+            return canonical;
+        }
+        let (Some(parent), Some(name)) = (ancestor.parent(), ancestor.file_name()) else {
+            return absolute;
+        };
+        rest.push(name.to_os_string());
+        ancestor = parent;
+    }
+}
+
+/// A bridge's stable id (#3059): the first 16 hex characters of the
+/// SHA-256 of its canonical state path bytes, the index entry rule.
+/// A gone state keeps that id under a symlinked spelling.
+#[must_use]
+pub fn bridge_id(state: &Path) -> String {
+    let path = bridge_id_path(state);
+    Sha256::digest(path.as_os_str().as_encoded_bytes())
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Every proved bridge registered for discovery: the registry's `bridges/` entries, then the
@@ -777,10 +895,14 @@ fn discovery_with_index(registry: &Path, index: Option<&Path>) -> (Vec<Candidate
                     names.len()
                 ),
                 gone: false,
+                code: "crowded_bridges",
+                entry_name: None,
+                source: None,
             });
         }
         for name in names.into_iter().take(MAX_BRIDGE_ENTRIES) {
             claims.push(Claim {
+                entry_name: name.to_str().map(str::to_owned),
                 state: bridges.join(name),
                 registry: registry.to_path_buf(),
                 source: "registry",
@@ -793,6 +915,7 @@ fn discovery_with_index(registry: &Path, index: Option<&Path>) -> (Vec<Candidate
                 state: entry.state,
                 registry: entry.registry,
                 source: "index",
+                entry_name: None,
             });
         }
     }
@@ -814,7 +937,13 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
         }
     }
     for (_, group) in groups {
-        let first = group[0].clone();
+        // A registry claim outranks an index claim (#3059): only it
+        // proves an entry name.
+        let first = group
+            .iter()
+            .find(|claim| claim.source == "registry")
+            .unwrap_or(&group[0])
+            .clone();
         let mut registries: Vec<PathBuf> = Vec::new();
         for claim in &group {
             if !registries
@@ -844,6 +973,9 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
                 ),
                 attribution: Attribution::Registries(registries),
                 gone,
+                code: "conflict",
+                entry_name: first.entry_name.clone(),
+                source: Some(first.source),
             });
             continue;
         }
@@ -854,6 +986,9 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
                 attribution,
                 reason: "the state is gone".to_owned(),
                 gone: true,
+                code: "gone",
+                entry_name: first.entry_name.clone(),
+                source: Some(first.source),
             });
             continue;
         }
@@ -867,12 +1002,16 @@ fn judge_claims(claims: Vec<Claim>, found: &mut Vec<Candidate>, unchecked: &mut 
                 registry: first.registry,
                 source: first.source,
                 agent: bridge.config().agent_name.clone(),
+                entry_name: first.entry_name.clone(),
             }),
             Err(error) => unchecked.push(Unchecked {
                 path: first.state,
                 attribution,
                 reason: format!("cannot inspect the bridge: {error}"),
                 gone: false,
+                code: "state_unreadable",
+                entry_name: first.entry_name.clone(),
+                source: Some(first.source),
             }),
         }
     }
@@ -908,6 +1047,10 @@ pub struct RegistryDiscovery {
     pub candidates: Vec<Candidate>,
     /// Evidence of this registry not checked: a state, entry or directory.
     pub unchecked: Vec<PathBuf>,
+    /// The same evidence with closed codes and scopes (#3059).
+    pub evidence: Vec<DiscoveryEvidence>,
+    /// Whether the per-user index was in scope at all.
+    pub index_on: bool,
 }
 
 /// [`RegistryDiscovery`] for `registry`.
@@ -916,17 +1059,43 @@ pub fn discovery_for_registry(registry: &Path) -> RegistryDiscovery {
     discovery_for_registry_with_index(registry, index_directory().as_deref())
 }
 
-fn discovery_for_registry_with_index(registry: &Path, index: Option<&Path>) -> RegistryDiscovery {
-    let (found, evidence) = discovery_with_index(registry, index);
+pub(crate) fn discovery_for_registry_with_index(
+    registry: &Path,
+    index: Option<&Path>,
+) -> RegistryDiscovery {
+    let (found, items) = discovery_with_index(registry, index);
     let mut unchecked: Vec<PathBuf> = Vec::new();
-    for item in evidence {
-        if item.attribution.covers(registry) && !unchecked.contains(&item.path) {
-            unchecked.push(item.path);
+    let mut evidence = Vec::new();
+    for item in items {
+        if !item.attribution.covers(registry) {
+            continue;
+        }
+        if !unchecked.contains(&item.path) {
+            unchecked.push(item.path.clone());
+        }
+        let scope = match &item.attribution {
+            Attribution::Any => "any",
+            Attribution::Registries(paths) if paths.len() > 1 => "conflict",
+            Attribution::Registries(_) => "own",
+        };
+        let row = DiscoveryEvidence {
+            code: item.code,
+            scope,
+            bridge_id: matches!(item.code, "gone" | "conflict" | "state_unreadable")
+                .then(|| bridge_id(&item.path)),
+            path: item.path,
+            entry_name: item.entry_name,
+            source: item.source,
+        };
+        if !evidence.contains(&row) {
+            evidence.push(row);
         }
     }
     RegistryDiscovery {
         candidates: serving_registry(found, registry),
         unchecked,
+        evidence,
+        index_on: index.is_some(),
     }
 }
 
@@ -2148,6 +2317,8 @@ mod tests {
         assert_eq!(serving.len(), 1, "only the own bridge serves: {serving:?}");
         assert_eq!(serving[0].state, fs::canonicalize(&own_state).unwrap());
         assert_eq!(serving[0].agent, "shared");
+        assert_eq!(serving[0].entry_name.as_deref(), Some("slack"));
+        assert_eq!(bridge_id(&own_state).len(), 16);
         // Canonical equality: a symlinked spelling of the registry is
         // the same registry.
         let alias = root.join("own-alias");
@@ -2155,6 +2326,28 @@ mod tests {
         assert!(same_registry(&alias, &own));
         assert!(!same_registry(&other, &own));
         assert_eq!(serving_registry(found, &alias).len(), 1);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_gone_bridge_keeps_its_id_under_a_symlinked_spelling() {
+        // #3059 chat-bridge-down-alert: an episode opened under the
+        // canonical id must be the one a gone row ends, whether the
+        // link is a parent or the entry itself.
+        let root = scratch("bridge-id");
+        let state = root.join("real/bridge");
+        fs::create_dir_all(&state).unwrap();
+        let id = bridge_id(&state);
+        let parent = root.join("alias");
+        std::os::unix::fs::symlink(root.join("real"), &parent).unwrap();
+        let entry = root.join("entry");
+        std::os::unix::fs::symlink("real/bridge", &entry).unwrap();
+        assert_eq!(bridge_id(&parent.join("bridge")), id);
+        assert_eq!(bridge_id(&entry), id);
+        fs::remove_dir_all(&state).unwrap();
+        assert_eq!(bridge_id(&parent.join("bridge")), id, "gone, linked parent");
+        assert_eq!(bridge_id(&entry), id, "gone, dangling entry");
+        assert_ne!(bridge_id(&root.join("real/other")), id);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2194,6 +2387,16 @@ mod tests {
             .unchecked
             .iter()
             .any(|path| path.ends_with("other-indexed")));
+        // #3059: closed codes and scopes, reason words internal.
+        assert!(discovery.index_on);
+        assert!(discovery
+            .evidence
+            .iter()
+            .all(|item| item.code == "state_unreadable" && item.scope == "own"));
+        assert!(discovery
+            .evidence
+            .iter()
+            .any(|item| item.entry_name.as_deref() == Some("broken")));
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2236,7 +2439,9 @@ mod tests {
             discovery_for_registry_with_index(&registry, Some(&index)),
             RegistryDiscovery {
                 candidates: Vec::new(),
-                unchecked: Vec::new()
+                unchecked: Vec::new(),
+                evidence: Vec::new(),
+                index_on: true
             }
         );
         let _ = fs::remove_dir_all(&root);

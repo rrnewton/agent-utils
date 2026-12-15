@@ -49,7 +49,12 @@ use serde_json::{json, Value};
 
 use crate::agent::{AgentError, DrainOptions, QueueMessageState};
 
+mod bridge_alerts;
 mod digest_ledger;
+pub use bridge_alerts::{
+    BridgeAlertFacts, BridgeAlertRequest, BridgeAlertSettings, BridgeDiscoveryFact, BridgeFact,
+    BridgeRead, BridgeRecordFact, BridgeRequestFact, BridgeRosterFact, BridgeStateFact,
+};
 #[path = "agent_watch_recovery.rs"]
 mod recovery;
 #[path = "agent_watch_teams.rs"]
@@ -187,6 +192,16 @@ pub struct WatchAgentsOptions {
     /// Agent woken with health-sweep findings (#3100 slice 3); None is off.
     /// Notify only: the sweep never stops, restarts or designates anyone.
     pub health_monitor: Option<String>,
+    /// Turn the bridge-down check off for this run (#3059). It then
+    /// reads nothing at all, settings included.
+    pub no_bridge_alerts: bool,
+    /// How long owner work may be held in bridge state before the
+    /// bridge-down alert; zero means no age bound, never off.
+    pub bridge_undelivered: Duration,
+    /// Budget for bridge state reads alone, outside the pass budget.
+    pub bridge_check_budget: Duration,
+    /// The configured owner-alarm bridge, when one is named.
+    pub owner_alarm_bridge: Option<PathBuf>,
 }
 
 /// The auto-interrupt policy (#574 harness-adapters): the watcher interrupts an agent's turn
@@ -1253,6 +1268,10 @@ struct WatchState {
     /// watcher that rewrites the state cannot drop it (it never opens that file).
     #[serde(skip)]
     delivery_notices: DeliveryNotices,
+    /// Bridge-down episodes (#3059), in `bridge-alerts.json` beside
+    /// this state and never in it, loaded on the first on pass.
+    #[serde(skip)]
+    bridge_memory: bridge_alerts::BridgeMemory,
     /// Where this state is persisted, when it is: a digest batch is
     /// written there before it is sent (#3014), so a crash between
     /// queueing and the end-of-pass save keeps the batch and its ID.
@@ -1886,6 +1905,24 @@ pub trait Probe {
     fn coordinator_observation(&mut self) -> Option<Observation> {
         None
     }
+    /// Whether this probe can read bridges (#3059). Without one the
+    /// report has no `bridge_alerts` field at all.
+    fn has_bridge_alert_source(&self) -> bool {
+        false
+    }
+    /// This pass's bridge-alert settings, reread every pass.
+    fn bridge_alert_settings(&mut self) -> Option<BridgeAlertSettings> {
+        None
+    }
+    /// Discovery, narrow bridge reads, one registry snapshot, and
+    /// the pass roster, as facts. Episodes, route, and sends are
+    /// the pass's.
+    fn bridge_alert_facts(
+        &mut self,
+        _request: &BridgeAlertRequest<'_>,
+    ) -> Option<BridgeAlertFacts> {
+        None
+    }
     /// Sleep for `duration` on `clock`, ending early, with `true`, when a status file changes.
     /// The default watches nothing and sleeps it all.
     fn wait_for_status_change(&mut self, clock: &dyn Clock, duration: Duration) -> bool {
@@ -1913,11 +1950,29 @@ pub trait Notifier {
     fn notify(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String>;
     /// [`Self::notify`] for a notice that must not wait behind the jam it reports: it waits
     /// for the lifecycle lock at watcher rank, below urgent work and above ordinary work
-    /// (#2834 agentctl-delivery-lag). Only this route and
+    /// (#2834 agentctl-delivery-lag). Only this route,
+    /// [`Self::notify_urgent_identified`], and
     /// [`Self::notify_urgent_expiring`] get that rank; child-done, batch, and
     /// status notices stay ordinary. The default sends it as any other.
     fn notify_urgent(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
         self.notify(coordinator, text, message_id)
+    }
+    /// [`Self::notify_urgent`] naming the exact queue id the copy
+    /// stands under (#3059 chat-bridge-down-alert): a copy requeued
+    /// past a failed one carries a `-rN` suffix, and a caller that
+    /// later withdraws its unread copy must withdraw that id, not
+    /// the base one a live requeue would survive. The default
+    /// sends urgently and names the asked id.
+    fn notify_urgent_identified(
+        &mut self,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<(String, String)> {
+        Ok((
+            self.notify_urgent(coordinator, text, message_id)?,
+            message_id.to_owned(),
+        ))
     }
     /// [`Self::notify`] for a periodic automated notice (#1157 automated-notice-ttl):
     /// `ttl` (about the notice's own period) bounds how long it may wait untyped before
@@ -6198,6 +6253,22 @@ fn watch_agents_once(
     };
     let held = report_held_queues(probe, notifier, state, &mut queue_drains, now, options);
     let owner_waits = report_waiting_owner_prompts(probe, notifier, state, now, options);
+    // Bridges next (#3059), so queue cover and jammed agents are
+    // current, and even when the agent probe failed: bridge state
+    // does not need Herdr. Notify only.
+    let blocked_coordinator = coordinator_blocked
+        .as_ref()
+        .filter(|row| row["blocked"] == true)
+        .and_then(|row| row["agent"].as_str().map(str::to_owned));
+    let bridge_alerts = bridge_alerts::report_bridge_alerts(
+        probe,
+        notifier,
+        state,
+        &owner_waits,
+        blocked_coordinator.as_deref(),
+        now,
+        options,
+    );
     let quarantines = report_quarantines(probe, notifier, state, now, options);
     let undelivered = report_undelivered(probe, notifier, state, now, options);
     let sender_states = report_sender_states(probe, notifier, state, now, options);
@@ -6320,7 +6391,8 @@ fn watch_agents_once(
                 .is_none_or(|row| row["blocked"] != true)
             && hook_confirmations
                 .iter()
-                .all(|row| row["blocked"] != true || row["reported"] == true),
+                .all(|row| row["blocked"] != true || row["reported"] == true)
+            && bridge_alerts.as_ref().is_none_or(|(_, ok)| *ok),
         "probe_error": probe_error,
         "agents": seen.len(),
         "episodes": episodes,
@@ -6369,6 +6441,9 @@ fn watch_agents_once(
             })
             .collect::<Vec<_>>(),
     });
+    if let Some((bridge_alerts, _)) = bridge_alerts {
+        report["bridge_alerts"] = bridge_alerts;
+    }
     report["sender_states"] = json!(sender_states);
     report["health_sweep"] = health;
     report
@@ -9192,6 +9267,9 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     /// [`Probe::coordinator_screen`]; refreshed by each pass and quick check.
     coordinator_latest: Option<(String, Option<String>, String)>,
     coordinator_observation_latest: Option<Observation>,
+    /// This pass's narrow roster for bridge route proof (#3059),
+    /// kept even when the pass ends in the all-gone error.
+    bridge_roster: Vec<BridgeRosterFact>,
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
@@ -9216,6 +9294,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             status_watch: None,
             coordinator_latest: None,
             coordinator_observation_latest: None,
+            bridge_roster: Vec::new(),
         }
     }
 
@@ -9995,6 +10074,18 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             .flatten()
     }
 
+    fn has_bridge_alert_source(&self) -> bool {
+        true
+    }
+
+    fn bridge_alert_settings(&mut self) -> Option<BridgeAlertSettings> {
+        Some(bridge_alerts::managed_settings(self))
+    }
+
+    fn bridge_alert_facts(&mut self, request: &BridgeAlertRequest<'_>) -> Option<BridgeAlertFacts> {
+        Some(bridge_alerts::managed_facts(self, request))
+    }
+
     fn coordinator_screen(&mut self) -> Option<(String, Option<String>, String)> {
         self.coordinator_latest.clone()
     }
@@ -10213,6 +10304,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     }
 
     fn observe(&mut self) -> Result<Vec<Observation>> {
+        self.bridge_roster = Vec::new();
         let started = Instant::now();
         let deadline = self.budget.map(|budget| started + budget);
         self.client.begin_pass(deadline);
@@ -10353,6 +10445,26 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             reused,
             unchecked.len()
         ));
+        // The bridge roster (#3059) from the rows this pass already
+        // built, cloud listing included, before the all-gone error
+        // can end the pass. No second listing is ever made.
+        self.bridge_roster = rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                Some(BridgeRosterFact {
+                    name: row["name"].as_str()?.to_owned(),
+                    adapter: row["adapter"].as_str().map(str::to_owned),
+                    lifecycle: row["lifecycle"].as_str().map(str::to_owned),
+                    paused: row["paused"] == true,
+                    move_pending: row["move_pending"] == true,
+                    status: row["agent_status"].as_str().map(str::to_owned),
+                    probe_error: !row["probe_error"].is_null(),
+                    record_error: row["record_error"] == true,
+                    unchecked: unchecked.contains(&index),
+                })
+            })
+            .collect();
         // When every watched agent is unreachable at once the terminal server, not
         // every harness, is gone; `agentctl watch` reports and repairs that.
         // A partial pass cannot say that: the agents it had no time for may be fine.
@@ -10526,6 +10638,23 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
 
     fn notify_urgent(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
         self.queue_notice(
+            ManagedAgents::new(self.client, &self.registry)?
+                .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
+            coordinator,
+            text,
+            message_id,
+            None,
+            None,
+        )
+    }
+
+    fn notify_urgent_identified(
+        &mut self,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<(String, String)> {
+        self.queue_notice_identified(
             ManagedAgents::new(self.client, &self.registry)?
                 .with_lock_rank(agent_queue::fsio::LockRank::Watcher),
             coordinator,
@@ -10762,6 +10891,22 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
         ttl: Option<Duration>,
         supersede_key: Option<&str>,
     ) -> Result<String> {
+        Ok(self
+            .queue_notice_identified(manager, coordinator, text, message_id, ttl, supersede_key)?
+            .0)
+    }
+
+    /// [`Self::queue_notice`] with the exact attempt id the copy
+    /// stands under, a `-rN` requeue's included.
+    fn queue_notice_identified(
+        &self,
+        manager: ManagedAgents<'_, A>,
+        coordinator: &str,
+        text: &str,
+        message_id: &str,
+        ttl: Option<Duration>,
+        supersede_key: Option<&str>,
+    ) -> Result<(String, String)> {
         // One deadline for every attempt in this call: a requeue after a failed
         // copy keeps the original expiry instead of extending it.
         let not_after = ttl.map(|ttl| {
@@ -10773,9 +10918,11 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
             // A previous attempt may have queued this batch just before the watcher
             // was stopped; the recorded ID proves it either way.
             match manager.message_state(coordinator, &attempt_id) {
-                Ok(Some(QueueMessageState::Pending)) => return Ok("already-queued".to_owned()),
+                Ok(Some(QueueMessageState::Pending)) => {
+                    return Ok(("already-queued".to_owned(), attempt_id))
+                }
                 Ok(Some(QueueMessageState::Processed)) => {
-                    return Ok("already-delivered".to_owned());
+                    return Ok(("already-delivered".to_owned(), attempt_id));
                 }
                 // Still crossing the injection barrier: neither sent nor lost yet.
                 // Keep the batch and recheck next pass instead of forgetting it.
@@ -10789,7 +10936,9 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
                 // notice. A repeated notice is a lesser harm than a lost one.
                 Ok(Some(QueueMessageState::Failed)) => continue,
                 // Someone cancelled the notice, or it expired: it is not sent again.
-                Ok(Some(QueueMessageState::Cancelled)) => return Ok("cancelled".to_owned()),
+                Ok(Some(QueueMessageState::Cancelled)) => {
+                    return Ok(("cancelled".to_owned(), attempt_id))
+                }
                 Ok(None) => {
                     let result = manager.send_identified(
                         coordinator,
@@ -10803,11 +10952,14 @@ impl<A: ManagedApi + ?Sized> ManagedNotifier<'_, A> {
                         Some(&attempt_id),
                         supersede_key,
                     )?;
-                    return Ok(if attempt == 0 {
-                        result.outcome.as_str().to_owned()
-                    } else {
-                        format!("requeued-after-failed:{}", result.outcome.as_str())
-                    });
+                    return Ok((
+                        if attempt == 0 {
+                            result.outcome.as_str().to_owned()
+                        } else {
+                            format!("requeued-after-failed:{}", result.outcome.as_str())
+                        },
+                        attempt_id,
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -11224,6 +11376,10 @@ mod tests {
             notice_fallback: Vec::new(),
             standing: Vec::new(),
             health_monitor: None,
+            no_bridge_alerts: false,
+            bridge_undelivered: Duration::from_secs(300),
+            bridge_check_budget: Duration::from_secs(20),
+            owner_alarm_bridge: None,
         }
     }
 

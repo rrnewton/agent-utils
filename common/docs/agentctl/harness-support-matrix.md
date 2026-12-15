@@ -85,6 +85,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
 | Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | none (skipped) |
+| Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
 | Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | none (skipped) |
 | Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
@@ -1284,6 +1285,21 @@ delivered and uncertain or unreadable work stays uncertain. A cloud
 prompt has no queued copy to withdraw, because it is journaled at
 submission: an evidenced input reads processed and stays delivered,
 and no evidence follows the same queue-absent rule as a repoint.
+The bridge-down alert (#3059
+chat-bridge-down-alert, `rs/agentctl/src/agent_watch/bridge_alerts.rs`)
+is by record state and bridge work age for pane, headless, cloud, and
+unknown-harness targets alike, with no liveness probe for any of
+them: a dead pane, no harness, a gone cloud session, or a dead
+wrapper surfaces as old bridge work. Headless gains the watcher
+alert its loop's missing in-bridge alarm never gave it. Its recipient
+proof, from the roster the pass already made, is per kind: a pane
+status a successful probe proved, an unknown TUI's included; headless
+only `idle`, `working`, or `starting`, so a stopped wrapper or an
+unrecognised word is never the route; and cloud `idle`, `working`,
+`starting`, or `waiting`. A cloud notice is journaled at submission,
+so no reminder or recovery withdraws it, while a pane or headless
+notice is withdrawn under the exact queue id it was sent with.
+Rust only.
 
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 

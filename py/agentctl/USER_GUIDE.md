@@ -3039,6 +3039,78 @@ are sent at watcher lock rank to the coordinator:
   FILE`; for an owner's chat request, the chat bridge tells the owner, who can
   send it again in chat. The pass JSON lists them under `quarantines`.
 
+#### A chat bridge down
+
+Every full `watch-agents` pass also checks the bridges discovered for
+its own registry, right after the owner-queue check and even when the
+agent probe failed (#3059 chat-bridge-down-alert). Notify only: it
+restarts, repoints, and repairs nothing, and unit repair still needs
+`watch`. One `watch-agents` per registry must run. A bridge in neither
+`bridges/` nor the per-user index is invisible, index off leaves
+`bridges/` only and the report says so, another registry's bridge is
+never checked, and two watchers on one registry in two state
+directories can each tell a bridge once. Scope damage no one watcher
+owns — a two-registry conflict, crowding, an unattributable index
+entry — fails the report and pages nobody.
+
+Three things alert. A proved missing target alerts at once, stopped
+and empty included, because new provider work may never be admitted;
+"stopped and quiet" covers only a target that still stands. Owner
+work held in bridge state alerts past `--bridge-undelivered-minutes`
+(default 5; 0 is no age bound, never off): non-busy pending or
+submitting work at the bound, busy or never-tried work at the later
+of 10 minutes and twice it, all threads, uncertain and settled work
+never. An attributable state that cannot be read alerts as
+could-not-check. Target truth is record state, exactly as binding
+health states it, live alias included; `chat health` may say DOWN
+sooner because it probes panes, and the watcher does not copy it. No
+pane, cloud, Herdr, or provider probe is added for pane, headless,
+cloud, unknown-harness, or future targets. Not-running with no old
+work, a stopped runner with a standing target, a dead pane, no
+harness, a stalled owner loop, a full request store, provider gaps,
+reply backlog, and binding anomalies are not covered as themselves:
+each stays quiet by design or surfaces as old work, in `chat health`,
+or in `watch`. On a partial or unavailable registry an unfound target
+is could-not-check with no notice, and old work still alerts.
+
+One deduped episode per bridge goes at watcher rank to a proved-live
+coordinator, `--notice-fallback`, or `--health-monitor`, falling
+through on proof and on send error, else one `--owner-alarm-bridge`
+alarm, else a logged failing report tried again in 5 minutes. The
+notice never goes to the target, a jammed or blocked agent, or a name
+this pass did not prove live: a headless wrapper answering stopped or
+a word this build does not know is no route, however running its
+record is, and neither is a cloud session its listing cannot prove.
+It carries counts, age, state, and
+the exact health, repair, and acknowledge commands, with no message
+text, request key, token, channel id, raw reason, or path beyond a
+command. Repeats back off after 1, 3, 6, and 12 bases, then every 36
+(the base is the later of the bound and 5 minutes), replacing an
+unread queue copy under the exact id it was sent with; recovery
+withdraws it and sends none. A cloud notice is journaled, so no
+reminder withdraws it, and a recipient proved gone never silences
+the reminder that follows it.
+`chat alarm ack --bridge-down` silences speech, not truth: the row
+still says down and the pass still fails. A queue notice for the same
+target covers old-work notices that pass; the in-bridge owner warning
+never suppresses the watcher.
+
+`--bridge-check-budget-seconds` (default 20) bounds serial bridge
+state reads alone, outside `--pass-budget-seconds`; deferred bridges
+read first, a busy lock defers, and deferred or unchecked rows
+advance and end nothing. Latency is a sum: the age bound, plus
+`--interval`, plus the pass work before this check, whose serial
+queue drain has no global bound, so there is no hard promise.
+`--no-bridge-alerts` is the restart switch; `"bridge_alerts": false`
+in `REGISTRY/settings.json`, reread every pass, is the fast one, and
+`"bridge_alerts_opt_out"` lists bridge ids or `bridges/` entry names.
+An unusable value leaves the check on with `config_error: true`.
+Episodes live in `bridge-alerts.json` beside the watcher state; with
+no state directory they are memory only, and a restart may alert
+again. An unreadable episode file is never overwritten and sends no
+notice. `--check-only` reports due rows and writes nothing. Rust
+only; Python-written bridge state reads, or is could-not-check.
+
 #### Requests in agents' status files
 
 A team can have its agents write their requests to the coordinator in their

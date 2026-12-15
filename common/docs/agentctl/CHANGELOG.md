@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.16.0] - 2026-12-15
+
+### Added
+
+- `watch-agents` alerts on a down chat bridge, notify only (#3059
+  chat-bridge-down-alert). Every full pass checks its own
+  registry's discovered bridges, even when the agent probe failed:
+  a proved missing target at once, stopped and empty included,
+  because never-admitted work is the incident; owner work held in
+  bridge state past `--bridge-undelivered-minutes` (default 5, busy
+  work later); and attributable unreadable state. Target truth is
+  record state as binding health states it, with no pane, cloud,
+  Herdr, or provider probe for any kind, so `chat health` may say
+  DOWN sooner. One deduped episode per bridge in
+  `bridge-alerts.json` goes to a proved-live agent, else the
+  configured owner-alarm bridge, else a visibly failing
+  `bridge_alerts` report under `agentctl-agent-watch/v1`; scope
+  damage no one watcher owns fails the report and pages nobody.
+  `--bridge-check-budget-seconds`, `--no-bridge-alerts`, the
+  `bridge_alerts` and `bridge_alerts_opt_out` settings, and
+  `chat alarm ack --bridge-down` are the controls. Guides state the
+  one-watcher-per-registry scope and the limits. Rust only.
+  Unverified at commit time: no cargo run, and the 20-second budget
+  rests on the binding-health fixture number, not a new
+  four-bridge measurement.
+
 ## [0.15.1] - 2026-12-14
 
 ### Fixed

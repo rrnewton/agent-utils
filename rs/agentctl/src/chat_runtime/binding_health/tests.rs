@@ -12,6 +12,9 @@ fn agent(name: &str, token: &str, lifecycle: &str) -> BindingRegistryAgent {
         token: token.to_owned(),
         former_tokens: Vec::new(),
         lifecycle: lifecycle.to_owned(),
+        adapter: "herdr".to_owned(),
+        harness: "codex".to_owned(),
+        paused: false,
     }
 }
 
@@ -56,6 +59,7 @@ fn registry_read(status: RegistryCompleteness, agents: &[BindingRegistryAgent]) 
         completeness: status,
         agents: agents.to_vec(),
         alias_target: None,
+        names: agents.iter().map(|agent| agent.name.clone()).collect(),
     }
 }
 
@@ -1485,5 +1489,65 @@ fn the_schema_keys_are_frozen_and_durable_gates_route() {
     assert_eq!(
         keys(&document["anomalies"][0]),
         ["channel_id", "code", "thread_id"]
+    );
+}
+
+#[test]
+fn the_bridge_down_reader_ignores_bad_bindings_and_names_a_bad_ack() {
+    // #3059: bad bindings must not hide old work, and an unreadable
+    // silence file is no acknowledgement, said as a fact. Binding
+    // health and the watcher read target truth from the same
+    // snapshot and lifecycle rule; `chat health` may say more,
+    // because it probes panes.
+    let (root, state, registry) = bridge("bridge-down-reader");
+    let document = state
+        .binding_health_document(&registry, Some(AS_OF))
+        .expect("document");
+    let snapshot = crate::subagents::binding_registry_snapshot(&registry);
+    let record = snapshot
+        .record(&registry, "coordinator", AS_OF)
+        .expect("record");
+    assert_eq!(
+        document["bridge"]["target"]["health"],
+        lifecycle_health(&record.lifecycle)
+    );
+    fs::write(root.join("thread-bindings.json"), "{bad").expect("bindings");
+    fs::write(root.join("owner-alarm-silence.json"), "{bad").expect("silence");
+    let fact = bridge_alert_state(&root).expect("read").expect("lock free");
+    assert_eq!(fact.target, "coordinator");
+    assert!(fact.ack_unreadable && fact.acked_at_millis.is_none());
+    assert!(!fact.runner_running);
+    // The rebind assembly (#3058 chat-rebind-thread): with a live
+    // alias standing, a `None` target reads the registered records
+    // alone and follows nothing, a `Some` target follows it, and
+    // the watcher's snapshot answers only when asked per target.
+    fs::remove_dir_all(registry.join("agents/coordinator")).expect("renamed away");
+    write_agent(&registry, "renamed-coord", "t-coord", "running");
+    write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        2_000.0,
+    );
+    let alone = crate::subagents::binding_registry(&registry, None);
+    assert!(
+        alone.alias_target.is_none(),
+        "None reads no alias, however live one stands"
+    );
+    assert!(alone.agents.iter().all(|agent| agent.name != "coordinator"));
+    let followed = crate::subagents::binding_registry(&registry, Some(("coordinator", AS_OF)));
+    assert_eq!(
+        followed.alias_target.map(|agent| agent.name).as_deref(),
+        Some("renamed-coord")
+    );
+    let snapshot = crate::subagents::binding_registry_snapshot(&registry);
+    assert!(snapshot.alias_target.is_none());
+    assert_eq!(
+        snapshot
+            .record(&registry, "coordinator", AS_OF)
+            .map(|agent| agent.name)
+            .as_deref(),
+        Some("renamed-coord")
     );
 }

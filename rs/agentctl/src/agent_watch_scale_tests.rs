@@ -350,6 +350,8 @@ fn sixty() -> Vec<Member> {
 fn watch_options() -> WatchAgentsOptions {
     WatchAgentsOptions {
         check_only: true,
+        // #3059: a scale fixture never reads a live bridge index.
+        no_bridge_alerts: true,
         ..tests::options()
     }
 }

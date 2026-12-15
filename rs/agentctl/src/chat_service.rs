@@ -639,6 +639,9 @@ pub enum AlarmAction {
     Status,
     /// Silence the warning until the held messages or the reason change.
     Ack,
+    /// Stamp the watcher's bridge-down acknowledgement (#3059),
+    /// with no in-bridge episode needed.
+    AckBridgeDown,
     /// Silence the warning for this long.
     Snooze(Duration),
     /// Take the acknowledgement and snooze off.
@@ -716,6 +719,10 @@ pub fn alarm(
             silence.acked_at_millis = Some(now);
             json!({"outcome": "acknowledged", "held": episode.held})
         }
+        AlarmAction::AckBridgeDown => {
+            silence.bridge_down_acked_at_millis = Some(now);
+            json!({"outcome": "bridge_down_acknowledged", "acked_at_millis": now})
+        }
         AlarmAction::Snooze(duration) => {
             let until = now.saturating_add(u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
             silence.snoozed_until_millis = Some(until);
@@ -726,6 +733,7 @@ pub fn alarm(
             silence.acked_fingerprint = None;
             silence.acked_at_millis = None;
             silence.snoozed_until_millis = None;
+            silence.bridge_down_acked_at_millis = None;
             json!({"outcome": "cleared"})
         }
     };

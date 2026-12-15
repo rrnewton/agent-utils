@@ -2885,6 +2885,15 @@ or the reason change, `chat alarm snooze DURATION` silences it for that long,
 and `chat alarm clear` takes both off; they are saved in
 `owner-alarm-silence.json` and read at the next scan. None of them touches a
 request: the held messages stay queued and are delivered when they can be.
+Outside the bridge, `watch-agents` checks every discovered bridge each
+full pass (#3059 chat-bridge-down-alert): a missing target even with no
+admitted work, old bridge work, or unreadable state, by record state
+with no liveness probe, one episode to a proved-live agent else the
+owner alarm else a failing report. `chat alarm ack --bridge-down
+--bridge-state DIR` acknowledges that watcher episode, with no
+in-bridge episode needed; plain `ack` and `snooze` silence no watcher
+notice, `clear` removes the stamp too, and the row still says down.
+The agent guide states the scope, limits, and switches. Rust only.
 
 A request whose prompt was quarantined as a PROBABLE MISROUTE (the pane failed
 its recipient check right after input was written, so the prompt may have
