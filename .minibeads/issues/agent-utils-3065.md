@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - farmd
 created_at: 2026-12-14T21:46:08+00:00
-updated_at: 2026-12-15T11:59:01+00:00
+updated_at: 2026-12-15T12:37:14+00:00
 ---
 
 # Description
@@ -616,3 +616,474 @@ kache-store-identity; kache normalisation-on if the measurement
 only pays that way; and the rest of the list above. After this
 slice the remaining code in this issue is gated on those decisions
 or their measurements, the admission floor first.
+
+### Kache/target sharing slice, designed 2026-12-15
+
+[spacecraft-preview] Design only, read against `origin/main`
+`104635674` plus slice 3 above; no code, build, live box, or daemon
+touched, and no kache in farm v1 stands. This belongs here, not in
+#3067 kache-store-identity: that issue owns one-store/one-daemon
+identity, writer attribution, the GC trigger from source, and orphan
+retirement, all prerequisites below, while the cached-dev tier,
+admission, and credit are this tracker's. The unwired
+`manifest.rs` `cached-dev` contract is the identity half only.
+Nothing else it needs exists: worker `Profile` has no mode or
+environment, no `ProfileManifest` is derived or fingerprint
+advertised anywhere, `slots` is a count with no slot identity in
+`RunningJob`, containers get exactly `/work` + `/checkout:ro` plus
+thread caps over the image environment, and no report, replica,
+ledger, or farm result cache carries `ResultCredit`. Wiring is
+therefore not "add two mounts"; the slice below is the smallest
+honest whole, and it is gated, not next.
+
+#### The measurement comes first, and may kill it
+
+No wiring code is decision-free before this, because sections 1/4
+gate it on a hit measurement and the owner picks box, workload,
+image, and the pass threshold in advance (a threshold chosen after
+seeing the numbers is not one). Run it outside farmd, in the exact
+proposed shape — rootless Podman, network `none`, read-only root,
+fresh read-only `/checkout`, store at `/cache/kache`, target at
+`/cache/target`, pinned image carrying the wrapper, all three
+switches off (below), a disposable store under its own custody unit,
+never a box's live store. Three hypotheses are on trial, none is
+evidence yet:
+
+1. **Relocation.** Slot boxes bind a store at its host path, where
+   the client reaches the daemon socket under `<store>/run`. Farmd
+   would mount it at `/cache/kache`: whether client, `kache.toml`,
+   socket protocol, and host daemon agree about a store neither
+   side names alike is unknown. Failure is a stop, not a licence to
+   mount the host path (that leaks layout into every job and
+   rewrites the manifest) or to start a daemon in the container.
+2. **Exact paths pay with normalisation off.** Fixed `/checkout`,
+   `/cache/target`, and `/work` make path-sensitive keys identical
+   across slots and submitters in principle, unlike the 1-in-78 slot
+   measurement. Embedded host, store, or runtime paths may still
+   defeat it; diagnose those before reaching for normalisation.
+3. **A persistent target is worth anything over a fresh checkout.**
+   Every attempt clones and checks out anew, so source mtimes are
+   newer than the retained target and cargo may call everything
+   dirty and lean entirely on kache. If so, the target is disk,
+   locking, and residue bought for nothing, and the slice shrinks
+   or dies — farmd does not rewrite checkout mtimes to rescue it
+   without its own correctness design.
+
+Cells, each labelled with exactly what was warm, set-up timed
+apart, one exclusive box at a fixed CPU declaration: plain cold
+twice (the nondeterminism control: no wrapper, store mount, or
+`KACHE_*`, but the same `/cache/target` mount, mount options, and
+`CARGO_TARGET_DIR` as every cached cell, a fresh target each time,
+else embedded paths and output hashes are not comparable); kache
+cold (fresh store and target); same commit, fresh checkout, warm
+target and store; same commit, fresh target, warm store; that cell
+again from a different host slot/submitter directory at the same
+mounts (the sharing cell); a one-file or next-commit change; and
+two concurrent slots, cold and warm. At least three repeats where
+the state can be reset, spread reported, no single-run claim.
+Dependencies are settled before any cell, at network `none`:
+vendored in the checkout or pre-seeded in the image, the profile
+argv's offline/frozen spelling named, and `CARGO_HOME` — path,
+writability, and contents — identical in every cell and in neither
+target nor store; a workload that must download is ineligible, and
+the wiring below generates no `CARGO_HOME`. Per cell: wall time;
+payload CPU from its cgroup and daemon CPU/RSS separately (the
+daemon is outside the job cgroup, so job CPU "saved" without it is
+accounting fraud); rustc invocations and kache hits/misses with
+that denominator stated (build scripts are not cached and not in
+it), from a stats source identified without a bare kache invocation
+that can self-spawn a daemon; store and target apparent and
+allocated bytes (reflinks make apparent a lie in one direction);
+exit code and declared-output hashes against the plain cells;
+image digest, toolchain and kache client/daemon versions,
+filesystem, and whether reflink actually happened. Hash equality
+gates only the outputs the two plain cells agree on (nondeterministic
+outputs are named before the cached cells run, not excused after).
+A warm store that does not beat plain beyond the spread, a hit rate
+under the pre-set threshold, output disagreement beyond that
+control, or daemon CPU eating the wall win ends the slice here.
+
+#### First wiring slice, if earned: exact shape
+
+One shape only: ungoverned rootless Podman, network `none`, no
+`CONTAINER_HOST`, no devices, non-empty `allowed_submitters`,
+digest-pinned image. Every other *spellable* shape refuses by name
+at config load and is rechecked at plan, as devices are: governed
+(the target is outside the ext4 `/work` and the daemon outside the
+job cgroup, so both hard bounds would be fiction), host, Docker
+and the OCI runner (unproven with a socket-bearing store),
+egress/host, devices, empty submitters; `CONTAINER_HOST` is
+runtime state, so the probe snapshot below withholds under it
+instead. HTCondor gets neither cache on both its real surfaces
+(startd attributes and the node recheck), as devices already do,
+never silent omission. Hermetic, `buck-re`, and donor are not named
+config refusals and no test is promised for them: worker `Profile`
+gains no mode field (a profile without `cached_dev` simply has no
+cache), and `buck-re` and donors are unbuilt systems with nothing
+to spell. A job names a profile, never a store, target, wrapper,
+or switch; no wire field lets a submitter widen, opt into, or key
+a cache.
+
+- **Config, operator-only, default absent.** Worker-level
+  `kache_store: {path, id, daemon_unit, trigger_bytes}` and
+  `cache_target_bytes` (the whole target pool); profile-level
+  `cached_dev: {wrapper, target_max_bytes}`. Mounts are not
+  config: `/cache/kache` and `/cache/target`, fixed, or exact-path
+  sharing is per-operator luck. One store per worker is what farmd
+  can enforce; one per filesystem stays an operator assertion
+  checked only as far as #3067 kache-store-identity can see
+  (same-uid daemons), and is said that way. Closure at load, all
+  by name: store, pool, and at least one `cached_dev` profile are
+  all-or-none (a cached profile without either, and a store or
+  pool with no cached profile, both refuse — no reserved pool or
+  advertised reduction for a cache nothing can use);
+  `cache_target_bytes` in `1..=disk_bytes` (so a cached worker's
+  `disk_bytes` is non-zero, itself at most 2^55), `trigger_bytes`
+  — the budget including the eviction trigger, required, because
+  a nominal budget is not a cap — in `1..=2^55`, and
+  `target_max_bytes` in `1..=cache_target_bytes`, inside
+  `manifest.rs`'s 2^55 target cap by construction; every later sum
+  (reservations, walked bytes, doctor arithmetic) checked or
+  saturating, overflow read as over the ceiling, never wrapping.
+  The store `path` is absolute and mountable (no `:` or `,`, the
+  refusal attempt paths already get at plan, here at load, the
+  resolved `cache-targets/` path judged the same way), and `id`,
+  `daemon_unit`, and `wrapper` pass `manifest.rs`'s own rules at
+  load — reused, not copied — not first at fingerprint time, when
+  only a claimed attempt would learn it. Overlap is all pairs, not
+  the store joining a rule the other trees escape: with a cache
+  configured, `attempts/`, `bundles/`, `cache-targets/`, the kache
+  store, and each distinct configured `storage_root` are
+  pairwise disjoint as `resolved_tier` resolves them (symlinks
+  as far as they exist,
+  unresolvable failing closed as slice 2 does with a configured
+  store), either direction, equality included — profiles sharing
+  exactly one `storage_root` the sole exception, as today. That
+  catches a `storage_root` or a symlinked `cache-targets/` landing
+  on any other tree, which slices 2/3 (attempts, bundles, roots)
+  do not; uncached configs keep slices 2/3 exactly, and enabling
+  a cache later is judged then. Identity at load only, as there:
+  later symlink swaps and bind mounts are not claimed.
+- **Custody and probe.** Farmd never creates, starts, prunes,
+  repairs, or invokes kache or its daemon. A probe snapshot on
+  the device probes' contract — refreshed at most every 60 s,
+  invalidated by a per-attempt failure, no cache configured
+  probing nothing — withholds cached profiles from the
+  advertisement while it fails, so no attempt burns. The probe,
+  never a kache call: no `CONTAINER_HOST`; the store itself a
+  directory by `lstat`, not a symlink, with `kache.toml` a regular
+  file and `run/` a directory (contents and socket deliberately
+  not read: farmd has not modelled either); and the custody unit
+  active by one bounded `systemctl --user` call (2 s; absent
+  binary or user manager, timeout, and non-active are distinct
+  named failures, not an assumption). Admission rechecks the
+  snapshot, and a fresh recheck before spawn that fails is
+  could-not-run by name and invalidates the snapshot, never a
+  plain build over a wrapped target and never the default store.
+  That is weaker than the fd+env identity in the shipped Python
+  doctor (`py/wrkslots/kachedoctor.py`, #3067
+  kache-store-identity's first slice — its issue text does not
+  name that mechanism) and does not reimplement it in Rust: a unit
+  active beside a directory is not proof the daemon serves it, so
+  the slice waits for that issue's identity to be settled on the
+  box, and says so in doctor.
+- **Identity, fingerprint, mounts.** Two extra mounts and eight
+  variables change what a job can observe, so the wiring slice
+  bumps `SANDBOX_VERSION` 2 to 3, as its own rule requires —
+  mode-in-fingerprint is not an exemption, since the recipe
+  (mount options below included) is exactly what the version
+  names, and every fingerprint changes once, said in the
+  changelog. The mounts, in the plan-vector contract beside
+  today's `/work:rw` and `/checkout:ro`, exactly
+  `<store>:/cache/kache:rw,exec,nosuid,nodev,rprivate` and
+  `<target>:/cache/target:rw,exec,nosuid,nodev,rprivate`
+  (canonicalised sources; `exec` because cargo runs build scripts
+  and loads proc macros out of the target, and trusted code
+  already has an exec `/work`; the measurement runs these options,
+  so Podman's accepting them is proven, not assumed). After image
+  preflight, farmd derives the local `ProfileManifest` — executor,
+  resolved platform and digest (next), argv with
+  `{checkout}`/`{work}` expanded (`{job_id}` refuses a cached
+  profile at load), the eight generated variables below (per-job
+  thread caps stay out, below), network, pids, empty devices and
+  capabilities, seccomp, sandbox version 3, and the `cached-dev`
+  payload — and fingerprints it; advertising fingerprints or job
+  manifests is not this slice. Digest and platform come from the
+  one preflight `image inspect` object, never from splitting the
+  configured `name@sha256:...`: `Digest`, `ManifestType`, `Os`,
+  `Architecture`, `Variant`. `ProfileManifest` wants the resolved
+  per-platform manifest for an index, and inspect today reads
+  arch/os only, so the first slice refuses the ambiguity instead
+  of resolving it: a cached profile's pin must inspect as a single
+  image manifest (the exact `ManifestType` strings and index-pin
+  inspect behaviour pinned by fixture in the measurement; an
+  index/list, absent, or unknown type refuses by name, the
+  operator pinning the per-platform manifest digest directly),
+  `Digest` present, well-formed, and equal to the pin (not `Id`,
+  not a `RepoDigests` echo), and platform
+  `linux/<normalised Architecture>` plus `/<Variant>` where
+  inspect reports a non-empty variant, a
+  malformed variant refusing. Non-cached profiles keep today's
+  preflight, index pins included. The image digest is the toolchain
+  and wrapper identity, no more: a checkout selecting another
+  installed toolchain, kernel and CPU features, runtime version,
+  per-job thread caps and CPU set, the host daemon's version and
+  `kache.toml` contents, and store contents are all outside it.
+  The operator rotates the store `id` when daemon or config
+  changes (a new fingerprint, so new targets); farmd does not
+  hash a config it has not modelled.
+- **Environment, exactly eight generated variables** over the
+  thread caps: `RUSTC_WRAPPER` (the profile's absolute image path
+  ending `/kache`, manifest rules), `KACHE_RUSTC_PATH_NORMALIZE=0`,
+  `KACHE_CC_PATH_NORMALIZE=0`, `KACHE_BUILD_SCRIPT_CACHE=0`,
+  `KACHE_CACHE_DIR=/cache/kache`,
+  `KACHE_CONFIG=/cache/kache/kache.toml`,
+  `KACHE_RUNTIME_DIR=/cache/kache/run`, and
+  `CARGO_TARGET_DIR=/cache/target`. Worker environment already
+  cannot leak into a container (only `--env` thread caps are set),
+  but the image's own environment can: preflight inspection
+  refuses a cached image setting `RUSTC_WRAPPER`, any `KACHE_*`, or
+  `CARGO_TARGET_DIR` by name, rather than overriding some and
+  inheriting an unmodelled switch. Non-cached containers are
+  unchanged (an image wrapper there reaches no host store), and
+  the host-profile leak — a host payload inheriting the unit's
+  wrapper into a default or shared store — is not fixed or decided
+  here; it stays the owner call with #3067
+  kache-store-identity, and a cached slice must not be sold as
+  closing it. Trusted payload code can of course unset all of this
+  and write the store directly, `kache.toml` and other submitters'
+  entries included: the environment is a default for trusted code,
+  not a boundary, and a box whose submitters must not poison or
+  observe each other does not enable it.
+- **Slot and target.** Admission, under the accounting lock, assigns
+  the lowest free slot in `0..<slots` to every running job, held
+  exactly as custody is: unproven custody keeps slot, resources,
+  and target until a successor reaps it. The target is
+  `state_dir/cache-targets/<hash>/target`, the hash over a domain,
+  slot, profile fingerprint, and the authenticated submitter —
+  never a payload, job id, commit, or profile name, so two names
+  for one manifest share and no two live attempts or submitters
+  do. Beside the mount, never inside it: a farmd record (slot,
+  fingerprint, submitter, last use, root device/inode, holder and
+  its reserved bytes; atomic, like every custody record) and a
+  lock file. A retained root from a larger `slots` or a dead
+  fingerprint is evictable residue, not an error. State moved to
+  another CPU or filesystem invalidates the unstated half of the
+  fingerprint: the operator clears `cache-targets/`, doctor says
+  so, farmd does not detect it.
+- **Concurrency.** The store's concurrency is the daemon's; farmd
+  adds no store lock, which would serialise the thing being bought,
+  and the two-slot measurement cell is what proves concurrent
+  clients. The target is farmd's: an exclusive non-blocking
+  `flock` from preparation until custody is proven and the
+  post-check done, plus a holder (job, generation, reserved
+  bytes) in the record. The record order is the proof: holder
+  first, then the attempt's `container.json` (which `executor.rs`
+  already writes before spawn), then spawn — a spawned container
+  therefore had both. In process the holder clears only on proven
+  removal or proven non-spawn; the lock dies with a panicked
+  thread, the holder and the running entry do not. Start-up
+  reconciliation, in the reap pass and before retention or any
+  claim (`reap_recorded` reporting which attempts it proved, not
+  file absence alone — a proven record whose unlink failed is
+  still settled): a holder whose attempt the reap proved removed
+  clears; a holder with no `container.json` when scanned clears
+  too, because it is provably either a crash between holder and
+  container record, which precedes spawn, or records already
+  discarded on proven removal or non-spawn (retention spares
+  record-bearing attempts, so a pruned directory is no third
+  case), last use left unstamped so a crash refreshes nothing; a
+  holder beside an unproven or unparsable container record, or a
+  malformed holder, refuses the start by name, as the reap already
+  does. A successful restart therefore holds no root and re-adds
+  no reservation: each retained root is counted exactly once,
+  by its walked bytes in the pool pass below, while in process an
+  unproven attempt counts exactly once the other way, by its
+  reservation and never its root bytes. Candidate lock contention
+  is a second worker on one `state_dir` or a bug (ungoverned farmd
+  holds no state lock today): refused by name under the pool latch
+  below, never waited on locally. Cargo's own target lock is
+  inside the mount and is not custody.
+- **Disk, advertisement, admission, GC.** Neither cache is
+  hard-bounded while a job runs, and there is no worst-case byte
+  sum to inherit: cached is ungoverned-only, so slice 1's governed
+  `disk_bytes + bundle_cache_bytes` does not transfer —
+  declarations are accounting, checkout/setup/log and 20 retained
+  attempt directories are unbounded, the bundle quota sits
+  unreserved beside (unchanged, its reservation still gated, no
+  joint cache-plus-bundle bound claimed), and target and store can
+  exceed their ceilings while running. All that is said is the
+  accounting: running declarations admitted against
+  `disk_bytes - cache_target_bytes`, plus the pool, is
+  `disk_bytes` of accounting and no bound on bytes present. The
+  store stays outside `disk_bytes`; doctor names `trigger_bytes`
+  beside the state arithmetic where store and state share an
+  `st_dev` and apart where they do not, never as a hard worst
+  case, reflink possible only in the first case and promised in
+  neither. No `statvfs` admission floor is invented here: whose
+  free bytes a worker may claim is still the owner's.
+  `advertise()`, which today sends total and free `disk_bytes`
+  unreduced and knows no pool, sends the reduction instead: total
+  `disk_bytes - cache_target_bytes`, free that minus running
+  declarations, cached and non-cached alike (a job declaring more
+  than the reduction never fits this worker; that is the pool's
+  price, said in help). Admission refusal alone is not the
+  device-style shape, so a cached profile is advertised only
+  while the probe snapshot passes, live-plus-unproven reservations
+  plus that profile's own `target_max_bytes` fit the pool, and no
+  pool latch (below) stands against it; retained evictable roots
+  are not counted there, the pre-spawn pass being what evicts them.
+  Withholding the last profile is legal: `validate_ad` learns an
+  empty profile list with `can_claim: false`, which it rejects
+  today. Admission, under the accounting lock, rechecks snapshot
+  and reservations and reserves `target_max_bytes` in the running
+  entry, refusing (requeue, no attempt burned) where reservations
+  plus the candidate exceed the pool. Before holder or spawn,
+  under a pool lock that only ever try-locks other roots: the
+  candidate root over its ceiling, unwalkable, recordless (never
+  held — the holder lives in the record), or no longer matching
+  its recorded identity is deleted whole and remade (cargo has no
+  safe partial GC; symlinks are never followed and a swapped root
+  is unlinked, not emptied, the walk is bounded, apparent bytes
+  price it, conservatively under reflink), then
+  least-recently-used evictable retained roots go whole until the
+  remaining retained bytes plus reservations fit the pool — every
+  live or unproven root its reservation only, the candidate's
+  included, never also its bytes. Locked-without-a-reservation,
+  malformed-record, or unpriceable retained roots and a failed
+  deletion are un-evictable, and if the candidate's own lock is
+  contended or the pool still does not fit
+  the outcome is named, not a spawn over the pool: `refused`
+  (the server requeues and `consumed_attempts` excludes it, so no
+  attempt burns; could-not-run stays the probe's failure), slot,
+  reservation, and lock released, and that profile latched out of
+  the advertisement until the next 60 s snapshot refresh, a
+  reservation release, or restart — claim/refuse churn bounded to
+  once per refresh, not once per poll. After proven removal the
+  same ceiling/identity check deletes an over-ceiling root whole
+  or stamps last use by farmd, not read off a target the payload
+  could touch. Cardinality is the pool's, not the profile's:
+  slots x fingerprints x submitters roots at `target_max_bytes`
+  each is exactly the unbounded sum the pool exists to refuse.
+  Store eviction is never farmd's — no prune, no nudge, no budget
+  rewrite — and a full store is the daemon's named failure, not a
+  plain-build fallback.
+- **Credit, server-known at claim or not at all.** Dev-only in a
+  comment credits nothing, and a worker-reported report field is
+  little better: `ReportBody`, `Attempt`, and `ProfileAd` carry no
+  cache or credit today, an omitted field would read as ordinary,
+  and server-made terminal records would have no source. One
+  optional field, `credit: "dev-only"` (the only value; absent is
+  ordinary, serialisation skips absence), in three places.
+  `ProfileAd` carries it from the worker's configured profile —
+  `validate_ad` refusing an unknown value, and dev-only beside a
+  governor or a network but `none`, the part the server can check
+  — and claim stamps it durably into the `Attempt` it creates,
+  copied from the matched advertised profile before the job is
+  saved or granted. The worker checks the stamp against its
+  configured profile before admission (cached if and only if
+  dev-only) and runs nothing on a mismatch, so an omission bug or
+  a server that never stamped cannot run a cached job as ordinary.
+  `ReportBody` echoes the stamp and the server refuses a report
+  whose credit differs from the attempt's, absent on a dev-only
+  attempt and present on an ordinary one included, before any
+  outcome is recorded; lease loss and cancellation need no report,
+  the stamp already being in the record they close. A submitter
+  cannot set or clear it (`SubmitBody` gains no field, under
+  `deny_unknown_fields`), the submitter sees it on the attempt,
+  and any later farm result cache, replica, or ledger refuses a
+  result whose producing attempt is dev-only, however many
+  replicas agree. Compatibility, settled here: an old worker to a
+  new server advertises, is stamped, and reports absent
+  throughout — ordinary only, it has no cached profile to claim
+  with; old job and worker records default absent and re-serialise
+  unchanged; a new uncached worker to an old server sends no new
+  field anywhere and is byte-compatible; a new worker whose
+  advertisement carries dev-only is refused by an old server's
+  `deny_unknown_fields`, so rollout is server first and the worker
+  never degrades by omitting the field (a withheld cached profile
+  is simply not granted, and the stamp check stands behind it);
+  an old binary reading a record that carries dev-only refuses it,
+  so downgrade after the first stamp is unsupported, said in the
+  changelog. Until all of that lands in the same slice, there is
+  no cached profile.
+
+#### Normalisation on is a different slice and a manifest change
+
+All three off is the only first slice. If the measurement pays
+only with normalisation on, that is the owner decision this issue
+already holds, and it is not relaxing `KACHE_OFF_VARS` to accept a
+`1`: path normalisation lets the store answer for a path the job
+did not run at, which is a trust statement about every writer the
+store has ever had, slot builds included. It lands, if at all, as
+an explicit modelled term in the mode with a profile-schema bump
+(so fingerprints and therefore targets separate by construction,
+not by an environment value a validator happens to allow), rustc
+and C normalisation decided and measured separately, and
+`KACHE_BUILD_SCRIPT_CACHE` staying `0` in every case — a cached
+build script is undeclared code execution from a mutable store,
+not a normalisation knob. Cross-project sharing is #3067
+kache-store-identity's pair measurement; fixed farm mounts may
+make the whole question moot here, which is a reason to measure
+before deciding it.
+
+#### Proof, stop lines, and what is whose
+
+Fixture proof, no daemon invoked: every spellable config refusal
+above by name (each executor, network, governed, device, empty
+submitters, `{job_id}`; all-or-none store/pool/profile, zero and
+over-cap pool, trigger, and target bytes, relative or
+`:`/`,`-carrying store, bad id/unit/wrapper at load; all-pairs tier
+overlap, a `storage_root` and a symlinked `cache-targets/` on each
+other tree included), HTCondor's two surfaces, and no fixture for
+a shape that cannot be spelled. The exact plan vector (two extra
+mounts with their options, eight variables, byte-identical plan
+where no cache is configured) and the `SANDBOX_VERSION` 3 pin;
+inspect fixtures for the single-manifest digest, an index pin
+refused, platform variant present and absent, and
+image-environment refusal. Advertisement disk total and free
+reduced by the pool, per-profile pool and probe withholding, the
+empty-profile `can_claim: false` record, `CONTAINER_HOST` and
+probe-down withholding with no plain fallback, and pre-spawn
+could-not-run. Claim-stamped credit: dev-only stamped from the
+advertisement, a report that omits, adds, or changes it refused, a
+stamp/profile mismatch running nothing, lease loss and
+cancellation closing a stamped attempt, old worker and old records
+absent throughout, uncached new-to-old byte-identical, and an
+unknown credit refused. Slot assignment and custody hold, target
+key separation (slot, fingerprint, submitter), lock contention,
+reservation admission, whole-root LRU and over-ceiling eviction
+sparing reserved roots, the un-evictable pool (`refused`, no
+attempt consumed, profile latched, churn bounded), and restart:
+holder without a container record, holder proved by the reap,
+holder beside an unproven record refusing the start, and each
+retained root counted once. Live proof is the measurement cells
+re-run through farmd on one box, two slots included, plus residue:
+after success, failure, timeout, cancellation, and worker loss the
+only residue is the named target and store entries, bounded as
+above between attempts and not while running. Doctor gains the
+store and pool lines (paths, `st_dev`, trigger and pool bytes, root
+count) without walking targets or invoking kache; help, guide,
+operations, and changelog in the same commit, version bumped.
+Stop lines: relocation fails; warm does not beat plain; the target
+is all dirty and kache alone does not pay; daemon CPU or disk is
+the win; identity on the box is unsettled (#3067
+kache-store-identity); credit cannot ride the wire; or the only
+paying shape is governed, Docker, host, a device, or normalisation
+on — each is a new design and decision, not a flag in this slice.
+Device cacheability stays unsettled by refusing devices here.
+
+Not decision-free, and not claimed so: the credit wire and its
+server-first rollout, the `SANDBOX_VERSION` bump, reduced
+advertisement, and the un-evictable-pool refusal are design
+decisions, settled above rather than left to whoever wires it.
+What remains once the measurement earns it and the operator
+supplies the config numbers needs no *further* owner number,
+threshold, or trust call — all three switches off, ungoverned
+Podman at `none`, trusted named submitters, dev-only, pool inside
+`disk_bytes` accounting, no floor invented. Still the owner's:
+whether and where to measure, the threshold, and the workload;
+normalisation on; the host-profile wrapper leak; the admission
+disk floor; governed or device caches; and enabling it on any
+given box, submitters named. Nothing here authorises the code, and
+the admission floor is still the natural next slice in this issue.
