@@ -167,3 +167,38 @@ def test_combined_export_errors_match(
     _export(
         archives, missing, ["--team", "alpha", "--team", "nope"], expect=2
     )
+
+
+def test_combined_export_sweeps_seeded_render_leftover(
+    tmp_path: Path, rust_wrkviz: Path
+) -> None:
+    """#2140: twins seeded identically; dead swept, doubt kept, ignored."""
+    import os
+    import subprocess
+
+    archives = _archives(tmp_path, rust_wrkviz)
+    targets = {label: tmp_path / f"{label}-combined" for label in ("py", "rs")}
+    _export(archives, targets, ["--team", "alpha", "--team", "beta"])
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    for target in targets.values():
+        ignore = target / ".gitignore"
+        assert "/.wrkviz-render/" in ignore.read_text(encoding="utf-8")
+        ignore.write_text(
+            "custom\n" + ignore.read_text(encoding="utf-8").replace(
+                "/.wrkviz-render/\n", ""
+            ),
+            encoding="utf-8",
+        )
+        stale = target / ".wrkviz-render" / f"render-{dead.pid}-old"
+        stale.mkdir(parents=True)
+        (stale / "big.json").write_bytes(b"x" * 123)
+        (target / ".wrkviz-render" / "render-999999999999-x").mkdir()
+        (target / ".wrkviz-render" / f"render-{os.getpid()}-live").mkdir()
+    _export(archives, targets, ["--team", "alpha", "--team", "beta"])
+    for target in targets.values():
+        text = (target / ".gitignore").read_text(encoding="utf-8")
+        assert text.startswith("custom\n") and "/.wrkviz-render/" in text
+        assert not (target / ".wrkviz-render" / f"render-{dead.pid}-old").exists()
+        assert (target / ".wrkviz-render" / "render-999999999999-x").is_dir()
+        assert (target / ".wrkviz-render" / f"render-{os.getpid()}-live").is_dir()

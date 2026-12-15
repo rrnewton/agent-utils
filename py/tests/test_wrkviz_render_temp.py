@@ -52,3 +52,19 @@ def test_render_lives_under_output_and_reports_reclaimed(tmp_path: Path) -> None
         assert f"render-{os.getpid()}-" in root.name
         assert reclaimed == 7
     assert not (tmp_path / ".wrkviz-render").exists()
+
+
+def test_malformed_and_symlink_root(tmp_path: Path) -> None:
+    import pytest
+
+    state = tmp_path / ".wrkviz-render"
+    for name in ("render-999999999999-x", "render-0-x", "render-123", "render-+123-x"):
+        (state / name).mkdir(parents=True)
+    assert sweep_stale_renders(state) == 0
+    assert len(list(state.iterdir())) == 4
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".wrkviz-render").symlink_to(state, target_is_directory=True)
+    with pytest.raises(ValueError, match="not a directory"):
+        with render_directory(other):
+            pass

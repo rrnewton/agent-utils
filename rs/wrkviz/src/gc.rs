@@ -903,6 +903,18 @@ fn trash_category(root: &Path) -> GcCategory {
     }
 }
 
+fn render_category(root: &Path) -> GcCategory {
+    GcCategory {
+        name: "temporary-render".into(),
+        reclaimable: false,
+        reason: "held: a combined export render or its leftover; the next export sweeps dead owners, and gc never deletes a live one".into(),
+        files: walk_files(root, ".wrkviz-render")
+            .into_iter()
+            .map(|(path, size)| GcFile { relative_path: path, bytes: size })
+            .collect(),
+    }
+}
+
 fn empty_directories(root: &Path, pending: &BTreeSet<String>) -> Vec<String> {
     let data = root.join("data");
     if !data.is_dir() || is_symlink(&data) {
@@ -981,6 +993,7 @@ pub fn plan_collection(root: &Path) -> GcReport {
         retained_objects,
         source_snapshot_category(root),
         trash_category(root),
+        render_category(root),
     ];
     let pending: BTreeSet<String> = categories
         .iter()

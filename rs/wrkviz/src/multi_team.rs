@@ -891,67 +891,119 @@ impl Drop for TempRoot {
 }
 
 /// Sweep dead owners' renders under `state`; doubt never deletes (#2140).
-fn sweep_stale_renders(state: &Path) -> i64 {
-    fn bytes(root: &Path) -> i64 {
+/// Malformed names, live or reused pids, symlinks, and kill doubt are
+/// kept. An unreadable or undeletable dead tree errors, never counts.
+/// Bytes are apparent sizes, hard links and sparse files included.
+fn sweep_stale_renders(state: &Path) -> Result<i64, String> {
+    fn bytes(root: &Path) -> Result<i64, String> {
         let mut total = 0;
-        if let Ok(entries) = std::fs::read_dir(root) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_symlink() {
-                    continue;
-                }
-                if path.is_dir() {
-                    total += bytes(&path);
-                } else if let Ok(meta) = path.metadata() {
-                    total += meta.len() as i64;
-                }
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(root)
+            .map_err(|error| os_error(&error, root))?
+            .map(|entry| {
+                entry
+                    .map(|item| item.path())
+                    .map_err(|error| os_error(&error, root))
+            })
+            .collect::<Result<_, _>>()?;
+        entries.sort();
+        for path in entries {
+            if path.is_symlink() {
+                continue;
+            }
+            if path.is_dir() {
+                total += bytes(&path)?;
+            } else if path.is_file() {
+                total += path
+                    .metadata()
+                    .map_err(|error| os_error(&error, &path))?
+                    .len() as i64;
             }
         }
-        total
+        Ok(total)
+    }
+    if state.is_symlink() || !state.is_dir() {
+        return Err(format!(
+            "temporary render root is not a directory: {}",
+            state.display()
+        ));
     }
     let mut reclaimed = 0;
-    let Ok(entries) = std::fs::read_dir(state) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(pid) = name
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(state)
+        .map_err(|error| os_error(&error, state))?
+        .map(|entry| {
+            entry
+                .map(|item| item.path())
+                .map_err(|error| os_error(&error, state))
+        })
+        .collect::<Result<_, _>>()?;
+    entries.sort();
+    for path in entries {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some((digits, suffix)) = name
             .strip_prefix("render-")
-            .and_then(|rest| rest.split('-').next())
-            .and_then(|pid| pid.parse::<i32>().ok())
+            .and_then(|rest| rest.split_once('-'))
         else {
             continue;
         };
-        if path.is_symlink() || !path.is_dir() {
+        if suffix.is_empty()
+            || digits.is_empty()
+            || !digits.bytes().all(|byte| byte.is_ascii_digit())
+            || path.is_symlink()
+            || !path.is_dir()
+        {
+            continue;
+        }
+        let Ok(pid) = digits.parse::<i64>() else {
+            continue;
+        };
+        if !(1..=i64::from(i32::MAX)).contains(&pid) {
             continue;
         }
         // Signal 0 only probes existence; this crate forbids unsafe.
-        let alive = rustix::process::Pid::from_raw(pid).is_none_or(|pid| {
-            matches!(
-                rustix::process::test_kill_process(pid),
-                Ok(()) | Err(rustix::io::Errno::PERM)
-            )
+        // Dead iff ESRCH: every doubt is kept.
+        let dead = rustix::process::Pid::from_raw(pid as i32).is_some_and(|pid| {
+            rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
         });
-        if !alive {
-            reclaimed += bytes(&path);
-            let _ = std::fs::remove_dir_all(&path);
+        if dead {
+            let size = bytes(&path)?;
+            std::fs::remove_dir_all(&path).map_err(|error| os_error(&error, &path))?;
+            reclaimed += size;
         }
     }
-    reclaimed
+    Ok(reclaimed)
 }
 
 fn temp_root(output: &Path) -> Result<(TempRoot, i64), String> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let base = output.join(".wrkviz-render");
-    std::fs::create_dir_all(&base).map_err(|error| os_error(&error, &base))?;
-    let reclaimed = sweep_stale_renders(&base);
+    if base.is_symlink() || (base.exists() && !base.is_dir()) {
+        return Err(format!(
+            "temporary render root is not a directory: {}",
+            base.display()
+        ));
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&base)
+        .map_err(|error| os_error(&error, &base))?;
+    if base.is_symlink() || !base.is_dir() {
+        return Err(format!(
+            "temporary render root is not a directory: {}",
+            base.display()
+        ));
+    }
+    let reclaimed = sweep_stale_renders(&base)?;
     loop {
         let serial = NEXT.fetch_add(1, Ordering::Relaxed);
         let path = base.join(format!("render-{}-{serial}", std::process::id()));
-        match std::fs::create_dir(&path) {
-            Ok(()) => return Ok((TempRoot(path), reclaimed)),
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => {
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+                return Ok((TempRoot(path), reclaimed));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(os_error(&error, &path)),
         }
@@ -1006,6 +1058,7 @@ fn build_combined_archive_locked(
     }
     crate::pipeline::ensure_archive_pub(output, &ordered_slugs[0], true)?;
     let previous_files = previous_generated_files(output)?;
+    let ignore_changed = i64::from(crate::ingest::ensure_bulk_content_ignored(output)?);
 
     let (temp, temporary_bytes_reclaimed) = temp_root(output)?;
     let temporary_root = temp.0.clone();
@@ -1050,7 +1103,7 @@ fn build_combined_archive_locked(
         .map(|item| item.to_string())
         .collect();
     let mut gzip_only_files: BTreeSet<String> = BTreeSet::new();
-    let mut changed: i64 = 0;
+    let mut changed: i64 = ignore_changed;
 
     let first_root = rendered_teams[0].root.clone();
     for relative in COMMON_FILES {
@@ -1427,4 +1480,54 @@ pub fn build_combined_archive(
         display_window,
         rollup_kinds,
     )
+}
+
+#[cfg(test)]
+mod render_temp_tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("wrkviz-render-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn stale_swept_malformed_live_and_symlink_kept() {
+        let root = scratch("sweep");
+        let state = root.join(".wrkviz-render");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let stale = state.join(format!("render-{dead}-old"));
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("x"), vec![b'x'; 123]).unwrap();
+        for name in [
+            format!("render-{}-live", std::process::id()),
+            "render-999999999999-x".into(),
+            "render-0-x".into(),
+            "render-123".into(),
+            "render-+123-x".into(),
+            "keep".into(),
+        ] {
+            std::fs::create_dir_all(state.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(&root, state.join(format!("render-{dead}-link"))).unwrap();
+        assert_eq!(sweep_stale_renders(&state).unwrap(), 123);
+        assert!(!stale.exists());
+        assert_eq!(std::fs::read_dir(&state).unwrap().count(), 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn symlink_state_root_refuses() {
+        let root = scratch("link");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join(".wrkviz-render")).unwrap();
+        assert!(temp_root(&root).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

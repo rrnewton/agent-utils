@@ -25,6 +25,7 @@ from wrkviz.pipeline import (
     _archive_writer_locks,
     _build_archive_locked,
     _ensure_archive,
+    _ensure_bulk_content_ignored,
     load_archived_team,
 )
 from wrkviz.model import TeamData
@@ -550,6 +551,7 @@ def _build_combined_archive_locked(
         raise ValueError("combined export team slugs must be unique")
     _ensure_archive(output, ordered_slugs[0], create=True)
     previous_files = _previous_generated_files(output)
+    ignore_changed = int(_ensure_bulk_content_ignored(output))
 
     with render_directory(output) as (temporary_root, reclaimed_bytes):
         rendered_teams: list[_RenderedTeam] = []
@@ -613,7 +615,7 @@ def _build_combined_archive_locked(
         #: Relatives whose stored form is ``<relative>.gz`` alone. Disjoint from
         #: `compressible_files`, which keeps an identity file and gains a companion.
         gzip_only_files: set[str] = set()
-        changed = 0
+        changed = ignore_changed
 
         first_root = rendered_teams[0].root
         for relative in _COMMON_FILES:

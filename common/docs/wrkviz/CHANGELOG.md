@@ -5,12 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.3] - 2026-12-15
+
+### Fixed
+
+- Render leftovers are git-ignored before creation and GC-held, a symlink state root refuses, both editions share one exact pid grammar and failure semantics, and apparent bytes count only after proven removal (#2140 wrkviz-export-temp-dirs-leak).
+
 ## [0.1.2] - 2026-12-15
 
 ### Fixed
 
 - Combined export renders under its output, sweeps dead owners' leftovers,
-  and reports `temporary_bytes_reclaimed` (#2140).
+  and reports `temporary_bytes_reclaimed` (#2140 wrkviz-export-temp-dirs-leak).
 
 ## [0.1.1] - 2026-12-14
 

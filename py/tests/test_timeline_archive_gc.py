@@ -425,6 +425,7 @@ def test_a_dry_run_touches_nothing_and_explains_every_category(tmp_path: Path) -
         "schema-3-orphan-shards",
         "ingest-source-snapshots",
         "trash",
+        "temporary-render",
     }
     # Every category carries its reason even when it is empty, so a zero is never unexplained.
     assert all(item.reason for item in report.categories)

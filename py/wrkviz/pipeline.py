@@ -1059,6 +1059,9 @@ def _ensure_bulk_content_ignored(archive: Path) -> bool:
         # --delete` on a tracked archive does not find a quarter-gigabyte of deleted files
         # proposed as an addition to their next commit.
         f"/{ARCHIVE_TRASH_ROOT}/",
+        # Temporary combined renders (#2140): local, uncompressed, swept
+        # by the next export; ignored before one can be created.
+        "/.wrkviz-render/",
     )
     if path.exists() and not path.is_file():
         raise ValueError(f"archive .gitignore is not a file: {path}")

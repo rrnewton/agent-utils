@@ -390,6 +390,7 @@ def test_pipeline_snapshots_claude_and_reuses_unchanged_archive(tmp_path: Path) 
         "/teams/*/source_snapshots/",
         "/teams/*/payloads/",
         "/.wrkviz-trash/",
+        "/.wrkviz-render/",
     ]
     manifest = json.loads(
         (

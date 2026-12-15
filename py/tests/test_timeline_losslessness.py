@@ -231,6 +231,8 @@ def test_payload_tree_is_gitignored_and_tracked_files_stay_clean(tmp_path: Path)
         # rather than unlinking it, and a quarter-gigabyte of reclaimed files must not turn up
         # as a proposed addition to the operator's next commit.
         "/.wrkviz-trash/",
+        # Temporary combined renders (#2140): local and swept by the next export.
+        "/.wrkviz-render/",
     ]
     tracked = "\n".join(
         path.read_text(encoding="utf-8")

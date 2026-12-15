@@ -1383,6 +1383,16 @@ def _trash_category(root: Path) -> GcCategory:
     )
 
 
+def _render_category(root: Path) -> GcCategory:
+    return GcCategory(
+        "temporary-render",
+        False,
+        "held: a combined export render or its leftover; the next export "
+        "sweeps dead owners, and gc never deletes a live one",
+        tuple(GcFile(path, size) for path, size in _walk_files(root, ".wrkviz-render")),
+    )
+
+
 def _empty_directories(root: Path, pending: frozenset[str]) -> tuple[str, ...]:
     """Directories under ``data/`` that hold nothing, innermost first.
 
@@ -1444,6 +1454,7 @@ def plan_collection(root: Path) -> GcReport:
         retained_objects,
         _source_snapshot_category(root),
         _trash_category(root),
+        _render_category(root),
     )
     pending = frozenset(
         item.relative_path

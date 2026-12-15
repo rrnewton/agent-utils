@@ -211,7 +211,7 @@ fn build_raw(archive: &Path, team_slug: &str, name: &str) -> Result<PathBuf, Str
     Ok(team_build_root(archive, team_slug)?.join("raw").join(name))
 }
 
-fn ensure_bulk_content_ignored(archive: &Path) -> Result<bool, String> {
+pub(crate) fn ensure_bulk_content_ignored(archive: &Path) -> Result<bool, String> {
     let path = archive.join(".gitignore");
     if path.exists() && !path.is_file() {
         return Err(format!(
@@ -224,6 +224,7 @@ fn ensure_bulk_content_ignored(archive: &Path) -> Result<bool, String> {
         "/teams/*/source_snapshots/",
         "/teams/*/payloads/",
         "/.wrkviz-trash/",
+        "/.wrkviz-render/",
     ];
     let existing = if path.is_file() {
         std::fs::read_to_string(&path).map_err(|error| crate::json::os_error(&error, &path))?
