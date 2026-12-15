@@ -654,6 +654,23 @@ _ISOLATED_HISTORY_ENV: Mapping[str, str] = {
     "GIT_GRAFT_FILE": "/dev/null",
 }
 CONFIG_NAME = ".wrkslots.yml"
+#: Untracked per-host override beside the tracked configuration
+#: (#3081 wrkslots-host-override). Only the host keys below may
+#: differ per host; every shared key stays in the tracked file, so
+#: a host file can never quietly relocate the registry, change a
+#: remote, or widen what a box may write.
+LOCAL_CONFIG_NAME = ".wrkslots.local.yml"
+LOCAL_OVERRIDE_KEYS = (
+    "eden_host_cap",
+    "eden_mount_root",
+    "machine",
+    "sandbox.limits.slot_cpu_quotas",
+    "worktrees_image.machines",
+)
+#: First version that reads the local override (#3081). An older
+#: reader would ignore the file outright, so a tracked file beside
+#: one must name this floor and make that reader refuse by version.
+LOCAL_OVERRIDE_MIN_VERSION = "0.13.0"
 #: The shared kache daemon unit when kache_daemon_unit is absent (#2946).
 DEFAULT_KACHE_DAEMON_UNIT = "kache-engine-449.service"
 # Configuration keys that may be absent. Absent is a meaning, not a default to
@@ -1950,6 +1967,13 @@ class Config:
     #: ceiling this build's level.
     reader_floor: int = 1
     writer_ceiling: int = SCHEMA_LEVEL
+    #: The untracked host override this load merged (#3081), and the
+    #: dotted host keys it set, sorted. None and empty when absent,
+    #: which is the historical behaviour exactly. Compared, unlike
+    #: the diagnostics above: a mutation reload must see an override
+    #: that appeared, vanished, or changed keys while it queued.
+    local_config_path: Path | None = None
+    local_config_keys: tuple[str, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -6132,10 +6156,11 @@ def _assert_writer_level(config: Config, level: int, what: str) -> None:
         )
 
 
-def _parse_config_bytes(data: bytes, path: Path) -> Mapping[str, object]:
+def _parse_config_bytes(
+    data: bytes, path: Path, label: str = "configuration"
+) -> Mapping[str, object]:
     """Parse configuration bytes exactly as `_read_config_document` parses text."""
 
-    label = "configuration"
     try:
         text = data.decode("utf-8")
     except UnicodeError as exc:
@@ -6152,6 +6177,275 @@ def _parse_config_bytes(data: bytes, path: Path) -> Mapping[str, object]:
     if not isinstance(value, dict):
         raise StateError(f"{label} must be a mapping: {path}")
     return {str(key): item for key, item in value.items()}
+
+
+def _merge_local_override(
+    raw: Mapping[str, object], override: Mapping[str, object], path: Path
+) -> tuple[dict[str, object], tuple[str, ...]]:
+    """Deep-merge one host override, refusing every key off the allowlist.
+
+    Mappings on the way to an allowlisted key merge, so
+    ``sandbox.limits.slot_cpu_quotas`` keeps the tracked limits it
+    does not name; the allowlisted value itself replaces, lists
+    included. A shared key and a typo refuse the same way, by dotted
+    name, because neither may differ per host. The merged document
+    then takes the ordinary validation whole, so an override value
+    is judged exactly as the tracked value it replaces.
+    """
+
+    keys: list[str] = []
+
+    def merge(
+        base: Mapping[str, object], over: Mapping[str, object], prefix: str
+    ) -> dict[str, object]:
+        children = {
+            leaf[len(prefix) :].partition(".")[0]
+            for leaf in LOCAL_OVERRIDE_KEYS
+            if leaf.startswith(prefix)
+        }
+        unknown = sorted(set(over) - children)
+        if unknown:
+            raise StateError(
+                f"local configuration override {path} may not set "
+                f"{', '.join(prefix + name for name in unknown)}: only "
+                f"{', '.join(LOCAL_OVERRIDE_KEYS)} may differ per host, and "
+                f"every other key belongs in {CONFIG_NAME}"
+            )
+        merged = dict(base)
+        for name, value in over.items():
+            dotted = prefix + name
+            if dotted in LOCAL_OVERRIDE_KEYS:
+                merged[name] = value
+                keys.append(dotted)
+                continue
+            if not isinstance(value, dict):
+                raise StateError(
+                    f"local configuration override {path}: {dotted} must be a mapping"
+                )
+            current = merged.get(name, {})
+            if not isinstance(current, dict):
+                raise StateError(
+                    f"configuration.{dotted} must be a mapping to apply "
+                    f"local configuration override {path}"
+                )
+            merged[name] = merge(
+                cast("Mapping[str, object]", current),
+                cast("Mapping[str, object]", value),
+                dotted + ".",
+            )
+        return merged
+
+    return merge(raw, override, ""), tuple(sorted(keys))
+
+
+def _read_local_override(local: Path) -> bytes:
+    """Read the override without ever waiting on a special file.
+
+    ``O_NONBLOCK`` keeps a FIFO swapped in after the path check from
+    hanging the load, ``O_NOFOLLOW`` keeps a swapped-in symlink
+    unread, and the open inode itself must be the regular file.
+    """
+
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(local, flags)
+    except OSError as exc:
+        raise StateError(f"cannot read local configuration override {local}: {exc}") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise StateError(f"local configuration override is not a regular file: {local}")
+        chunks: list[bytes] = []
+        while chunk := os.read(descriptor, 64 * 1024):
+            chunks.append(chunk)
+    except StateError:
+        raise
+    except OSError as exc:
+        raise StateError(f"cannot read local configuration override {local}: {exc}") from exc
+    finally:
+        os.close(descriptor)
+    return b"".join(chunks)
+
+
+def _has_ancestor_git_marker(root: Path) -> bool:
+    """Whether a ``.git`` at or above ``root`` might name a repository.
+
+    Only asked when Git says there is none: an empty or unreadable
+    marker blocks discovery of the repository above it, so its
+    presence makes that answer indeterminate, never proof.
+    """
+
+    for directory in (root, *root.parents):
+        try:
+            (directory / ".git").lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return True
+        return True
+    return False
+
+
+def _refuse_tracked_local_override(root: Path, local: Path) -> None:
+    """Refuse an override the Git index at ``root`` tracks or stages.
+
+    The index is the criterion: it holds a committed file and a
+    staged, intent-to-add or unmerged one alike, and it releases
+    the file the moment ``git rm --cached`` runs, before that
+    removal is committed. No repository is nothing tracking it;
+    any other Git answer refuses rather than trusting the file.
+    Only a present override pays for the one Git process.
+    """
+
+    result = _GitVcs._run(
+        root,
+        (
+            "-c",
+            "core.fsmonitor=false",
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "-z",
+            "--",
+            LOCAL_CONFIG_NAME,
+        ),
+        check=False,
+        env_overrides={"GIT_OPTIONAL_LOCKS": "0"},
+    )
+    if result.returncode == 0:
+        if result.stdout:
+            raise StateError(
+                f"local configuration override {local} is tracked or staged in "
+                "Git: a host override must be untracked, or it would take "
+                "effect on every host; remove it from the index "
+                f"(git rm --cached {LOCAL_CONFIG_NAME}) and add it to .gitignore"
+            )
+        return
+    detail = result.stderr.strip() or result.stdout.strip()
+    if (
+        result.returncode == 128
+        and detail.startswith("fatal: not a git repository")
+        and not _has_ancestor_git_marker(root)
+    ):
+        return
+    raise StateError(
+        f"cannot determine whether local configuration override {local} is "
+        "tracked or staged in Git; refusing rather than trusting it"
+        + (f": {detail}" if detail else "")
+    )
+
+
+def _apply_local_override(
+    root: Path, path: Path, raw: Mapping[str, object]
+) -> tuple[Mapping[str, object], Path | None, tuple[str, ...], bytes | None]:
+    """Merge ``.wrkslots.local.yml`` over the tracked document (#3081).
+
+    Absent returns the tracked document untouched. Present, it must
+    be an untracked regular file (never a symlink or a FIFO), and
+    the tracked file must name the floor that reads the override:
+    an older reader ignores the file outright, so without the floor
+    it would act on the shared defaults as if they were this host's.
+    No owner or mode is checked: the file is trusted exactly as the
+    broader tracked file beside it, whose directory a writer
+    already controls. Writers never call this: they rewrite the
+    tracked document they read raw, so an override value is never
+    baked into it.
+    """
+
+    local = root / LOCAL_CONFIG_NAME
+    if not local.exists() and not local.is_symlink():
+        return raw, None, (), None
+    _refuse_symlink(local, "local configuration override")
+    try:
+        metadata = local.lstat()
+    except OSError as exc:
+        raise StateError(f"cannot inspect local configuration override {local}: {exc}") from exc
+    if not stat.S_ISREG(metadata.st_mode):
+        raise StateError(f"local configuration override is not a regular file: {local}")
+    _refuse_tracked_local_override(root, local)
+    required = raw.get("min_wrkslots_version")
+    if required is None or _version_tuple(
+        _as_str(required, "configuration.min_wrkslots_version"),
+        "configuration.min_wrkslots_version",
+    ) < _version_tuple(LOCAL_OVERRIDE_MIN_VERSION, "local override version"):
+        raise StateError(
+            f"local configuration override {local} requires "
+            f"min_wrkslots_version {LOCAL_OVERRIDE_MIN_VERSION} or later in "
+            f"{path}, so every older reader sharing the registry refuses by "
+            "version before it can ignore the override; set "
+            "min_wrkslots_version and upgrade every reader before using it"
+        )
+    data = _read_local_override(local)
+    override = _parse_config_bytes(data, local, "local configuration override")
+    merged, keys = _merge_local_override(raw, override, local)
+    return merged, local, keys, data
+
+
+def _effective_config_sha256(data: bytes, local_data: bytes | None) -> str:
+    """Hash the configuration a load parsed, override included.
+
+    Absent is the tracked bytes' hash exactly, as before #3081.
+    Present, each file is length-framed, so no edit that moves bytes
+    between the two files keeps the digest.
+    """
+
+    if local_data is None:
+        return hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256()
+    for part in (data, local_data):
+        digest.update(len(part).to_bytes(8, "big"))
+        digest.update(part)
+    return digest.hexdigest()
+
+
+def _current_config_sha256(config: Config) -> str | None:
+    """The effective configuration hash now, or None when it cannot be read."""
+
+    try:
+        data = config.config_path.read_bytes()
+    except OSError:
+        return None
+    local = config.root / LOCAL_CONFIG_NAME
+    local_data: bytes | None
+    try:
+        metadata = local.lstat()
+    except FileNotFoundError:
+        local_data = None
+    except OSError:
+        return None
+    else:
+        # A symlink, FIFO or other special file is no hash at all,
+        # never a read that waits for a writer.
+        if not stat.S_ISREG(metadata.st_mode):
+            return None
+        try:
+            local_data = _read_local_override(local)
+        except StateError:
+            return None
+    return _effective_config_sha256(data, local_data)
+
+
+def _local_override_field(config: Config) -> dict[str, object]:
+    """The status and doctor JSON field naming the override, only when present."""
+
+    if config.local_config_path is None:
+        return {}
+    return {
+        "local_override": {
+            "path": str(config.local_config_path),
+            "keys": list(config.local_config_keys),
+        }
+    }
+
+
+def _local_override_line(config: Config) -> str | None:
+    """The status and doctor human line naming the override, only when present."""
+
+    if config.local_config_path is None:
+        return None
+    keys = ",".join(config.local_config_keys) or "-"
+    return f"local-override: {config.local_config_path} keys={keys}"
 
 
 def _load_config_with_sha(
@@ -6174,10 +6468,18 @@ def _load_config_with_sha(
     except OSError as exc:
         raise StateError(f"cannot read configuration {path}: {exc}") from exc
     raw = _forward_compatible_config(_parse_config_bytes(data, path), path)
+    raw, local_path, local_keys, local_data = _apply_local_override(root, path, raw)
     config = _config_from_raw(
-        root, path, raw, machine_override, mount_images=False, establish_binds=False
+        root,
+        path,
+        raw,
+        machine_override,
+        mount_images=False,
+        establish_binds=False,
+        local_config_path=local_path,
+        local_config_keys=local_keys,
     )
-    return config, hashlib.sha256(data).hexdigest()
+    return config, _effective_config_sha256(data, local_data)
 
 
 def _load_config(
@@ -6190,6 +6492,7 @@ def _load_config(
     root = _discover_root(explicit_root)
     path = root / CONFIG_NAME
     raw = _forward_compatible_config(_read_config(path), path)
+    raw, local_path, local_keys, _local_data = _apply_local_override(root, path, raw)
     return _config_from_raw(
         root,
         path,
@@ -6197,6 +6500,8 @@ def _load_config(
         machine_override,
         mount_images=mount_images,
         establish_binds=establish_binds,
+        local_config_path=local_path,
+        local_config_keys=local_keys,
     )
 
 
@@ -6208,6 +6513,8 @@ def _config_from_raw(
     *,
     mount_images: bool,
     establish_binds: bool,
+    local_config_path: Path | None = None,
+    local_config_keys: tuple[str, ...] = (),
 ) -> Config:
     try:
         _exact_keys(raw, set(REQUIRED_CONFIG_KEYS), OPTIONAL_CONFIG_KEYS, "configuration")
@@ -6242,7 +6549,12 @@ def _config_from_raw(
         if configured_machine == "auto":
             machine, machine_source = _short_hostname(), "host name (machine: auto)"
         else:
-            machine, machine_source = configured_machine, "configuration.machine"
+            machine = configured_machine
+            machine_source = (
+                f"{LOCAL_CONFIG_NAME} machine"
+                if "machine" in local_config_keys
+                else "configuration.machine"
+            )
     _validate_name(machine, "machine")
     relative, worktrees = _relative_inside(
         root, _as_str(raw["worktrees_dir"], "configuration.worktrees_dir"), "worktrees_dir"
@@ -6576,6 +6888,8 @@ def _config_from_raw(
             if "writer_ceiling" not in raw
             else _as_int(raw["writer_ceiling"], "configuration.writer_ceiling", minimum=1)
         ),
+        local_config_path=local_config_path,
+        local_config_keys=local_config_keys,
     )
     if config.worktrees_image is not None:
         # Re-establish the image mount and recorded slot binds on every
@@ -9922,7 +10236,7 @@ def _mutation_locks_unmarked(
                 exclusive=not shared,
                 wait_seconds=_remaining_lock_wait(effective_deadline),
             ):
-                if _file_sha256(config.config_path) != config_sha256:
+                if _current_config_sha256(config) != config_sha256:
                     raise Refusal(
                         "configuration changed while this command was queueing "
                         "for its locks. state: REFUSED -- nothing was written",
@@ -9978,7 +10292,7 @@ def _lock_scope_fingerprint(
         generation=record.generation,
         record_sha256=_record_sha256(record),
         active_sha256=_file_sha256(_active_path(config)),
-        config_sha256=_file_sha256(config.config_path),
+        config_sha256=_current_config_sha256(config),
         heads=tuple(heads),
     )
 
@@ -10177,7 +10491,7 @@ def _registry_identity(config: Config) -> _RegistryIdentity:
             or name in (quarantine, slotimage.IMAGES_DIRECTORY)
         ):
             entries.append((name, _registry_entry_identity(entry)))
-    return _RegistryIdentity(_file_sha256(config.config_path), tuple(entries))
+    return _RegistryIdentity(_current_config_sha256(config), tuple(entries))
 
 
 def _describe_registry_change(before: _RegistryIdentity, after: _RegistryIdentity) -> str:
@@ -77689,6 +78003,7 @@ def _doctor_quick(args: argparse.Namespace, config: Config) -> int:
                         "worktrees_dir": str(config.worktrees),
                         "control_dir": str(config.control),
                         "layout": config.layout,
+                        **_local_override_field(config),
                         "machines": [state.machine for state in states],
                         "active": rows,
                         "max_active_slots": config.max_active_slots,
@@ -77712,6 +78027,8 @@ def _doctor_quick(args: argparse.Namespace, config: Config) -> int:
                 f"control={config.control} layout={config.layout} "
                 f"active={len(rows)} findings={len(findings)} quick=true"
             )
+            if _local_override_line(config) is not None:
+                print(_local_override_line(config))
             for kind in sorted(counts):
                 print(f"  {counts[kind]:4d}  {kind}")
             for report in reports:
@@ -78055,6 +78372,7 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                     "worktrees_dir": str(config.worktrees),
                     "control_dir": str(config.control),
                     "layout": config.layout,
+                    **_local_override_field(config),
                     **({"worktrees_image": wt_scope} if wt_scope is not None else {}),
                     **({"eden": eden_section} if eden_section is not None else {}),
                     **({"kache": kache_section} if kache_section is not None else {}),
@@ -78106,6 +78424,8 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
             f"active={len(rows)} cap={'none' if cap is None else cap} "
             f"findings={len(findings)}"
         )
+        if _local_override_line(config) is not None:
+            print(_local_override_line(config))
         if wt_scope is not None:
             print(f"worktrees-image: {wt_scope}")
         if eden_section is not None:
@@ -78708,6 +79028,7 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
                     "harness_checkouts": [
                         v["slot"] for v in records if v.get("harness_checkout") is True
                     ],
+                    **_local_override_field(config),
                     **({"eden": eden_section} if eden_section is not None else {}),
                     **(
                         {"partial": True, "scan_timeout": partial_detail}
@@ -78743,6 +79064,8 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
         f"registry_storage={registry_state} "
         f"inconsistencies={registry_count}"
     )
+    if _local_override_line(config) is not None:
+        print(_local_override_line(config))
     if eden_section is not None:
         if eden_section.get("error") is not None:
             print(f"eden: error: {eden_section['error']}")
@@ -125605,7 +125928,13 @@ usage or audit gate unknown, 3 fail-closed refusal.
         description=(
             f"{CONFIG_NAME} is literate YAML (a strict subset: block mappings and sequences, "
             "one-line flow collections, quoted and plain scalars, comments) or, for projects "
-            "created before YAML support, JSON. Every command reads both the same way."
+            "created before YAML support, JSON. Every command reads both the same way. "
+            f"An untracked {LOCAL_CONFIG_NAME} beside it deep-merges the host keys "
+            f"{', '.join(LOCAL_OVERRIDE_KEYS)} only, refusing every other key by name "
+            "and a tracked, staged or non-regular override outright; "
+            f"the tracked file must name min_wrkslots_version {LOCAL_OVERRIDE_MIN_VERSION} "
+            "or later, status and doctor name the override and its keys, and no "
+            "command writes an override value into the tracked file."
         ),
         formatter_class=_HelpFormatter,
     )

@@ -22,9 +22,23 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.12.6";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.13.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
+/// Untracked per-host override beside the tracked configuration
+/// (#3081 wrkslots-host-override), as the Python edition names it.
+/// Only the host keys below may differ per host.
+const LOCAL_CONFIG_NAME: &str = ".wrkslots.local.yml";
+const LOCAL_OVERRIDE_KEYS: [&str; 5] = [
+    "eden_host_cap",
+    "eden_mount_root",
+    "machine",
+    "sandbox.limits.slot_cpu_quotas",
+    "worktrees_image.machines",
+];
+/// First version that reads the local override (#3081); a tracked
+/// file beside one must name it, as Python requires.
+const LOCAL_OVERRIDE_MIN_VERSION: &str = "0.13.0";
 const REQUIRED: [&str; 6] = [
     "schema",
     "worktrees_dir",
@@ -2020,7 +2034,8 @@ fn is_executable(path: &Path) -> bool {
 
 /// Validate the project at `root` (or discovered from the cwd) and return
 /// the normalized configuration document.
-/// One top-level section of the raw configuration document,
+/// One top-level section of the effective configuration document
+/// (the tracked file with any host override merged, #3081),
 /// unvalidated and unnormalized, for dispatch glue that feeds a
 /// handler its raw input (for example the `sandbox` section).
 pub(crate) fn raw_section(root: Option<&Path>, key: &str) -> Result<Option<Value>> {
@@ -2033,6 +2048,7 @@ pub(crate) fn raw_section(root: Option<&Path>, key: &str) -> Result<Option<Value
     let raw = document
         .as_object()
         .ok_or_else(|| format!("configuration must be a mapping: {}", path.display()))?;
+    let (raw, _local, _data) = apply_local_override(&root, &path, raw.clone())?;
     Ok(raw.get(key).cloned())
 }
 
@@ -2362,6 +2378,318 @@ fn normpath_absolute(raw: &str) -> String {
     format!("/{}", out.join("/"))
 }
 
+/// Deep-merge one host override, refusing every key off the
+/// allowlist by dotted name, mirroring Python
+/// `_merge_local_override`: mappings on the way to an allowlisted
+/// key merge, the allowlisted value itself replaces, lists
+/// included, and the merged document takes the ordinary
+/// validation whole.
+fn merge_local_override(
+    base: &Map<String, Value>,
+    over: &Map<String, Value>,
+    path: &Path,
+    prefix: &str,
+    keys: &mut Vec<String>,
+) -> Result<Map<String, Value>> {
+    let children: BTreeSet<&str> = LOCAL_OVERRIDE_KEYS
+        .iter()
+        .filter_map(|leaf| leaf.strip_prefix(prefix))
+        .map(|rest| rest.split('.').next().unwrap_or(rest))
+        .collect();
+    let mut unknown: Vec<&str> = over
+        .keys()
+        .map(String::as_str)
+        .filter(|name| !children.contains(name))
+        .collect();
+    unknown.sort_unstable();
+    if !unknown.is_empty() {
+        return Err(format!(
+            "local configuration override {} may not set {}: only {} may differ per host, and every other key belongs in .wrkslots.yml",
+            path.display(),
+            unknown
+                .iter()
+                .map(|name| format!("{prefix}{name}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            LOCAL_OVERRIDE_KEYS.join(", ")
+        ));
+    }
+    let mut merged = base.clone();
+    for (name, value) in over {
+        let dotted = format!("{prefix}{name}");
+        if LOCAL_OVERRIDE_KEYS.contains(&dotted.as_str()) {
+            merged.insert(name.clone(), value.clone());
+            keys.push(dotted);
+            continue;
+        }
+        let Some(section) = value.as_object() else {
+            return Err(format!(
+                "local configuration override {}: {dotted} must be a mapping",
+                path.display()
+            ));
+        };
+        let current = match merged.get(name) {
+            None => Map::new(),
+            Some(value) => value
+                .as_object()
+                .ok_or_else(|| {
+                    format!(
+                        "configuration.{dotted} must be a mapping to apply local configuration override {}",
+                        path.display()
+                    )
+                })?
+                .clone(),
+        };
+        merged.insert(
+            name.clone(),
+            Value::Object(merge_local_override(
+                &current,
+                section,
+                path,
+                &format!("{dotted}."),
+                keys,
+            )?),
+        );
+    }
+    Ok(merged)
+}
+
+/// Read the override without ever waiting on a special file,
+/// mirroring Python `_read_local_override`: `O_NONBLOCK` keeps a
+/// FIFO swapped in after the path check from hanging the load,
+/// `O_NOFOLLOW` keeps a swapped-in symlink unread, and the open
+/// inode itself must be the regular file.
+fn read_local_override(local: &Path) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let cannot = |error: std::io::Error| {
+        format!(
+            "cannot read local configuration override {}: {error}",
+            local.display()
+        )
+    };
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(local)
+        .map_err(cannot)?;
+    if !file.metadata().map_err(cannot)?.is_file() {
+        return Err(format!(
+            "local configuration override is not a regular file: {}",
+            local.display()
+        ));
+    }
+    let mut data = Vec::new();
+    file.read_to_end(&mut data).map_err(cannot)?;
+    Ok(data)
+}
+
+/// Whether a `.git` at or above `root` might name a repository,
+/// mirroring Python `_has_ancestor_git_marker`: an empty or
+/// unreadable marker blocks discovery of the repository above it,
+/// so its presence makes Git's no-repository answer indeterminate.
+fn has_ancestor_git_marker(root: &Path) -> bool {
+    root.ancestors().any(
+        |directory| match directory.join(".git").symlink_metadata() {
+            Ok(_) => true,
+            Err(error) => !matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)),
+        },
+    )
+}
+
+/// Refuse an override the Git index at `root` tracks or stages,
+/// mirroring Python `_refuse_tracked_local_override` -- the same
+/// scrubbed environment and index-only query, so a committed,
+/// staged, intent-to-add or unmerged file refuses alike and
+/// `git rm --cached` releases it at once. No repository is nothing
+/// tracking it; any other Git answer refuses rather than trusting
+/// the file. Only a present override pays for the one Git process.
+fn refuse_tracked_local_override(root: &Path, local: &Path) -> Result<()> {
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["--no-replace-objects", "-c", "core.useReplaceRefs=false"])
+        .arg("-C")
+        .arg(root)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "-z",
+            "--",
+            LOCAL_CONFIG_NAME,
+        ])
+        .env_clear();
+    for (key, value) in std::env::vars() {
+        if !key.starts_with("GIT_") {
+            command.env(key, value);
+        }
+    }
+    command
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    if root.join(".git").exists() {
+        command.env("GIT_WORK_TREE", root);
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("cannot execute Git: {error}"))?;
+    if output.status.success() {
+        if output.stdout.is_empty() {
+            return Ok(());
+        }
+        return Err(format!(
+            "local configuration override {} is tracked or staged in Git: a host override must be untracked, or it would take effect on every host; remove it from the index (git rm --cached {LOCAL_CONFIG_NAME}) and add it to .gitignore",
+            local.display()
+        ));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = if stderr.trim().is_empty() {
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    } else {
+        stderr.trim().to_owned()
+    };
+    if output.status.code() == Some(128)
+        && detail.starts_with("fatal: not a git repository")
+        && !has_ancestor_git_marker(root)
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "cannot determine whether local configuration override {} is tracked or staged in Git; refusing rather than trusting it{}",
+        local.display(),
+        if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        }
+    ))
+}
+
+type LocalOverride = (Map<String, Value>, Option<Value>, Option<Vec<u8>>);
+
+/// Merge `.wrkslots.local.yml` over the tracked document (#3081),
+/// mirroring Python `_apply_local_override`. Absent returns the
+/// tracked document untouched; present, it must be an untracked
+/// regular file (never a symlink or a FIFO), and the tracked file
+/// must name the floor that reads the override, so an older reader
+/// refuses by version instead of ignoring it. No owner or mode is
+/// checked: the file is trusted exactly as the broader tracked
+/// file beside it, whose directory a writer already controls.
+/// Returns the merged document, the status and doctor field naming
+/// the file and its keys, and the bytes parsed. Writers never call
+/// this: they rewrite the tracked document they read raw.
+fn apply_local_override(
+    root: &Path,
+    path: &Path,
+    raw: Map<String, Value>,
+) -> Result<LocalOverride> {
+    let local = root.join(LOCAL_CONFIG_NAME);
+    if !local.exists() && !local.is_symlink() {
+        return Ok((raw, None, None));
+    }
+    refuse_symlink(&local, "local configuration override")?;
+    let metadata = std::fs::symlink_metadata(&local).map_err(|error| {
+        format!(
+            "cannot inspect local configuration override {}: {error}",
+            local.display()
+        )
+    })?;
+    if !metadata.is_file() {
+        return Err(format!(
+            "local configuration override is not a regular file: {}",
+            local.display()
+        ));
+    }
+    refuse_tracked_local_override(root, &local)?;
+    let floored = match raw.get("min_wrkslots_version") {
+        Some(value) => {
+            version_tuple(
+                as_str(value, "configuration.min_wrkslots_version")?,
+                "configuration.min_wrkslots_version",
+            )? >= version_tuple(LOCAL_OVERRIDE_MIN_VERSION, "local override version")?
+        }
+        None => false,
+    };
+    if !floored {
+        return Err(format!(
+            "local configuration override {} requires min_wrkslots_version {LOCAL_OVERRIDE_MIN_VERSION} or later in {}, so every older reader sharing the registry refuses by version before it can ignore the override; set min_wrkslots_version and upgrade every reader before using it",
+            local.display(),
+            path.display()
+        ));
+    }
+    let data = read_local_override(&local)?;
+    let text = String::from_utf8(data.clone()).map_err(|error| {
+        format!(
+            "cannot read local configuration override {}: {error}",
+            local.display()
+        )
+    })?;
+    // The Python byte reader's universal-newline translation; the
+    // hash still covers the raw bytes.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let (document, _format) = yamlconfig::load_document(&text).map_err(|error| {
+        format!(
+            "local configuration override is malformed: {}: {error}",
+            local.display()
+        )
+    })?;
+    let over = document.as_object().ok_or_else(|| {
+        format!(
+            "local configuration override must be a mapping: {}",
+            local.display()
+        )
+    })?;
+    let mut keys = Vec::new();
+    let merged = merge_local_override(&raw, over, &local, "", &mut keys)?;
+    keys.sort();
+    let field = json!({"path": local.to_string_lossy(), "keys": keys});
+    Ok((merged, Some(field), Some(data)))
+}
+
+/// Hash the configuration a load parsed, override included,
+/// mirroring Python `_effective_config_sha256`: absent is the
+/// tracked bytes' hash exactly, present each file is
+/// length-framed.
+fn effective_config_sha256(data: &[u8], local_data: Option<&[u8]>) -> String {
+    use sha2::{Digest, Sha256};
+    let Some(local) = local_data else {
+        return format!("{:x}", Sha256::digest(data));
+    };
+    let mut digest = Sha256::new();
+    for part in [data, local] {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part);
+    }
+    format!("{:x}", digest.finalize())
+}
+
+/// The status and doctor human line naming the override, only when
+/// the validated configuration carries one.
+pub(crate) fn local_override_line(config: &Value) -> Option<String> {
+    let local = config.get("local_override")?;
+    let path = local.get("path")?.as_str()?;
+    let keys: Vec<&str> = local
+        .get("keys")?
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(format!(
+        "local-override: {path} keys={}",
+        if keys.is_empty() {
+            "-".to_owned()
+        } else {
+            keys.join(",")
+        }
+    ))
+}
+
 pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -> Result<Value> {
     Ok(load_config_with_sha(root, machine_override)?.0)
 }
@@ -2383,16 +2711,20 @@ pub(crate) fn load_config_with_sha(
             format!("cannot read configuration {}: {error}", path.display())
         }
     })?;
-    let config_sha256 = {
-        use sha2::{Digest, Sha256};
-        format!("{:x}", Sha256::digest(text.as_bytes()))
-    };
     let (document, _format) = yamlconfig::load_document(&text)
         .map_err(|error| format!("configuration is malformed: {}: {error}", path.display()))?;
     let raw = document
         .as_object()
         .ok_or_else(|| format!("configuration must be a mapping: {}", path.display()))?;
-    let raw = &forward_compatible(raw, &path)?;
+    let raw = forward_compatible(raw, &path)?;
+    let (raw, local_override, local_data) = apply_local_override(&root, &path, raw)?;
+    let config_sha256 = effective_config_sha256(text.as_bytes(), local_data.as_deref());
+    let local_machine = local_override
+        .as_ref()
+        .and_then(|local| local.get("keys"))
+        .and_then(Value::as_array)
+        .is_some_and(|keys| keys.iter().any(|key| key.as_str() == Some("machine")));
+    let raw = &raw;
     exact_keys(raw, "configuration").map_err(|error| {
         format!(
             "{error} in {}. Migrate it with `wrkslots init --repair` (it refuses to change any field that already has a conflicting value).",
@@ -2422,6 +2754,8 @@ pub(crate) fn load_config_with_sha(
                     let configured = as_str(value, "configuration.machine")?;
                     if configured == "auto" {
                         (short_hostname()?, "host name (machine: auto)")
+                    } else if local_machine {
+                        (configured.to_owned(), ".wrkslots.local.yml machine")
                     } else {
                         (configured.to_owned(), "configuration.machine")
                     }
@@ -2858,6 +3192,12 @@ pub(crate) fn load_config_with_sha(
         "reservation_image": res_value,
         "reservation_image_skipped": res_skipped,
     });
+    if let Some(value) = local_override {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("local_override".to_owned(), value);
+    }
     if let Some(value) = eden_cap {
         payload
             .as_object_mut()

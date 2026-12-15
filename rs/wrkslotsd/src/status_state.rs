@@ -1257,6 +1257,7 @@ fn status_cli_once(
     human: bool,
 ) -> Result<(String, i32)> {
     let (cfg, selected) = load_cfg(root, machine_override)?;
+    let config = crate::config_validate::load_config(root, machine_override)?;
     // Refuse a partial atomic update, like the Python status.
     {
         let mut leftovers: Vec<std::path::PathBuf> = Vec::new();
@@ -1399,7 +1400,7 @@ fn status_cli_once(
     // 0, as for every other typed inconsistency (#1700).
     let exit_code = 0;
     if !human {
-        let envelope = json!({
+        let mut envelope = json!({
             "schema": 2,
             "project_root": cfg.root.to_string_lossy(),
             "worktrees_dir": cfg.worktrees.to_string_lossy(),
@@ -1413,6 +1414,11 @@ fn status_cli_once(
             "registry_storage_inconsistencies": inconsistencies,
             "harness_checkouts": records.iter().filter(|r| r.get("harness_checkout").and_then(Value::as_bool) == Some(true)).filter_map(|r| r.get("slot").cloned()).collect::<Vec<_>>(),
         });
+        if let (Some(local), Some(object)) =
+            (config.get("local_override"), envelope.as_object_mut())
+        {
+            object.insert("local_override".to_string(), local.clone());
+        }
         return Ok((
             format!(
                 "{}\n",
@@ -1443,6 +1449,9 @@ fn status_cli_once(
         if inconsistencies.is_empty() { "CONSISTENT" } else { "INCONSISTENT" },
         inconsistencies.len(),
     );
+    if let Some(line) = crate::config_validate::local_override_line(&config) {
+        out.push_str(&format!("{line}\n"));
+    }
     for journal in &journals {
         out.push_str(&format!("RECOVERY REQUIRED: {journal}\n"));
     }

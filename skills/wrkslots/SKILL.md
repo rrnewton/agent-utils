@@ -63,6 +63,13 @@ three disk thresholds or none. A global `--cache-glob PATH` applies to every che
 heterogeneous nested slot, repeat `--repo-cache-glob NAME=PATH-GLOB`; those patterns are additive
 only for the matching `--repo NAME=...` checkout.
 
+Per-host values belong in an untracked `.wrkslots.local.yml` beside the tracked file, never in
+uncommitted hunks of it (#3081 wrkslots-host-override). It deep-merges `eden_host_cap`,
+`eden_mount_root`, `machine`, `sandbox.limits.slot_cpu_quotas`, and `worktrees_image.machines`
+only, refuses every other key by name and a tracked, staged or non-regular override outright, and
+needs `min_wrkslots_version: 0.13.0` or later in the tracked file. Status and doctor name the
+override and its keys.
+
 A configuration written by an older build that lacks required fields makes commands refuse.
 `init --repair` adds compatible fields and prints every change, but must not be used to reinterpret
 populated nested storage as flat storage. It also upgrades the exact empty schema-1 active and

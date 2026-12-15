@@ -244,6 +244,52 @@ attempted at load, slot creation uses the ordinary representation, and `doctor` 
 was skipped and why. On a listed host nothing changes. A malformed `machines` list refuses on
 every host, so a typo cannot silently widen or narrow the scope.
 
+### A host override file
+
+A tracked file can still need a few values that are true on one host only. Those belong in an
+untracked `.wrkslots.local.yml` beside it (add that name to the project's `.gitignore`), never in
+uncommitted hunks of the tracked file that a pull or checkout can lose. The tracked file holds the
+shared defaults, and the host file deep-merges over it at load:
+
+```yaml
+machine: image-host
+eden_host_cap: 9
+eden_mount_root: /scratch/me/eden-mounts
+sandbox:
+  limits:
+    slot_cpu_quotas: [{slot_prefix: wide, cpu_quota: 1600%}]
+worktrees_image: {machines: [image-host]}
+```
+
+Only `eden_host_cap`, `eden_mount_root`, `machine`, `sandbox.limits.slot_cpu_quotas`, and
+`worktrees_image.machines` may differ per host. A shared key or a typo refuses by dotted name, so a
+host file can never quietly relocate the registry, change a remote, or widen what a box may write.
+Mappings on the way to an allowlisted key merge, so tracked sandbox limits and image fields stand;
+the allowlisted value itself replaces, lists included. The merged document then takes the ordinary
+validation whole. The image section itself stays tracked: the host file names only the hosts it
+applies on, and a host list with no tracked section refuses. `--machine` and `WRKSLOTS_MACHINE`
+still win over the host file, as over the tracked one. With no host file, every command behaves
+exactly as before.
+
+Untracked is enforced, not merely advised. When the file is present, each load asks the Git index
+at the project root, and a committed, staged, intent-to-add or unmerged override refuses, because
+it would take effect on every host; `git rm --cached .wrkslots.local.yml` releases it at once,
+before that removal is committed. No repository is nothing tracking it, and a Git that cannot
+answer refuses rather than trusting the file. It must be a regular file: a symlink, FIFO or other
+special file refuses instead of hanging a load. No owner or mode is checked, deliberately — the
+file is trusted exactly as the broader tracked file beside it, whose directory a writer already
+controls — so keep its permissions no wider than that file's.
+
+An older wrkslots would ignore the file outright, so the tracked file beside one must name
+`min_wrkslots_version: 0.13.0` or later, the version that first reads it; upgrade every reader
+sharing the registry first, and an older reader then refuses by version instead of acting on the
+shared defaults. `status` and
+`doctor` name the override file and the keys it set (`local_override` in JSON, one
+`local-override:` line otherwise), and no command writes an override value into the tracked file:
+`config convert` and the other configuration writers rewrite the tracked document they read raw.
+The mutation coherence hash covers both files, so an override that appears, vanishes, or changes
+while a command queues refuses like any other configuration change.
+
 ### A validation root outside the project
 
 `validate_root` (wrkslots 0.11.0, #2698 wrkslots-configurable-validate-root) puts every new
@@ -897,7 +943,8 @@ the fallback bundle under the control directory (`ttl-rescue/<slot>.bundle`), an
 JSON rows also carry the slot `generation`, so `ttl-teardown --expected-generation` can be
 pinned from this report without reading a status row. The field is output only.
 `--format health` prints the same rows as `HEALTH:` lines for a scheduled tick to consume.
-It runs no Git, writes nothing, and removes nothing; `--now ISO8601` judges the ladder at a fixed
+It runs no Git beyond the index check a present host override needs, writes nothing, and removes
+nothing; `--now ISO8601` judges the ladder at a fixed
 time instead of the current UTC time. Example: `wrkslots ttl-report --only-overdue --format json`.
 The rescue namespace root is the `ttl_rescue_ref_root` configuration key (absent means
 `refs/rescue`, outside `refs/heads` so rescues never appear as branches); `--rescue-ref-root`

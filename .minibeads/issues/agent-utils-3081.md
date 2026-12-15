@@ -71,3 +71,44 @@ implicit does not meet acceptance:
   edition separately.
 
 [spacecraft-preview] Design filed; no live change.
+
+## Progress
+
+[spacecraft-preview] Core delivered in wrkslots 0.13.0, both editions:
+an untracked `.wrkslots.local.yml` deep-merges exactly the evidenced
+host keys (`eden_host_cap`, `eden_mount_root`, `machine`,
+`sandbox.limits.slot_cpu_quotas`, `worktrees_image.machines`), lists
+replacing and mappings merging; a shared or unknown key refuses by
+dotted name, and the merged document takes the ordinary validation.
+The tracked file must name `min_wrkslots_version: 0.13.0` or later,
+the version that first reads it (0.12.0-0.12.6 shipped without it),
+because an older reader would ignore the override outright.
+Untracked is enforced when the file is present: the Git index at
+the project root is asked, and a committed, staged, intent-to-add
+or unmerged override refuses (`git rm --cached` releases it at
+once); no repository is nothing tracking it, and a Git that cannot
+answer refuses. It must be a regular file, never a symlink or a
+FIFO, opened nonblocking and no-follow. No owner or mode is checked,
+deliberately: it is trusted exactly as the broader tracked file
+beside it, whose directory a writer already controls, and the guide
+says to keep its permissions no wider. Status
+and doctor (full and quick, JSON and human) name the file and its
+keys only when present, the coherence hash covers both files,
+writers rewrite the tracked document raw so nothing is baked in, and
+an absent override keeps the tracked hash and every output field
+exactly. The image section itself stays tracked; only its host list
+may move.
+
+Still open for a migration command that
+moves differing host keys out safely. Its shape (dry run, what
+"differing" compares against, and tracked-file rewriting under the
+config lock) was outside this slice. No live configuration changed.
+
+Tests: the focused Python override suite (33, including the
+0.12.6 floor, tracked, staged, intent-to-add, repository-above,
+indeterminate-Git, FIFO, directory and environment-machine cases)
+and the version and help cases (2) passed; strict mypy on the
+touched Python, rustfmt on the touched Rust, and repository
+hygiene checks passed. The Rust differential is written but unrun:
+this slice ran no Cargo or broad build, so Rust compilation and
+parity are unverified.

@@ -64,9 +64,9 @@ pub(crate) struct Cfg {
     pub(crate) validation_exclusion_roots: Vec<PathBuf>,
     /// Declared per-remote SSH settings (#1940), from the config payload.
     pub(crate) remote_ssh_commands: Vec<Value>,
-    /// SHA-256 of the configuration file bytes this `Cfg` was loaded
-    /// from (#2000): the Rust mirror of the Python registry identity's
-    /// `config_sha256`, so a mutation-lock re-check can gate on the
+    /// SHA-256 of the configuration bytes this `Cfg` was loaded from,
+    /// host override included (#2000, #3081): the Rust mirror of
+    /// the Python registry identity's `config_sha256`, so a mutation-lock re-check can gate on the
     /// whole configuration, not only the fields this struct carries.
     /// Empty for fixture configurations built by hand in tests.
     pub(crate) config_sha256: String,

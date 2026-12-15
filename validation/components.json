@@ -584,6 +584,8 @@
         "py/wrkslots/tests/test_hook_worktree.py",
         "py/wrkslots/tests/test_host_alias.py",
         "py/wrkslots/tests/test_host_alias_rust.py",
+        "py/wrkslots/tests/test_host_override.py",
+        "py/wrkslots/tests/test_host_override_rust.py",
         "py/wrkslots/tests/test_image_convert_rust.py",
         "py/wrkslots/tests/test_image_mount_family_rust.py",
         "py/wrkslots/tests/test_image_set_default_rust.py",

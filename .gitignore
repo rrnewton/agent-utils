@@ -97,3 +97,6 @@ py/tests/js/browser/qa-archive-report.txt
 
 # --- agent-teams private route files (never commit; design 6.3) ---
 *.private.json
+
+# Per-host wrkslots override (#3081): host keys only, never tracked.
+.wrkslots.local.yml

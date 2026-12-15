@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.13.0] - 2026-12-15
+
+### Added
+
+- An untracked `.wrkslots.local.yml` holds per-host configuration
+  instead of uncommitted hunks (#3081 wrkslots-host-override). It
+  deep-merges over the tracked shared defaults in both editions,
+  for the host keys `eden_host_cap`, `eden_mount_root`, `machine`,
+  `sandbox.limits.slot_cpu_quotas`, and `worktrees_image.machines`
+  only; a shared or unknown key refuses by dotted name. Untracked
+  is enforced: a present override the Git index tracks or stages,
+  or that is not a regular file, refuses, as does a Git that cannot
+  answer; no owner or mode is checked, because it is trusted as the
+  tracked file beside it. The tracked file must name
+  `min_wrkslots_version: 0.13.0` or later, the version that first
+  reads it, so an older reader refuses instead of ignoring the
+  override. Status
+  and doctor name the file and its keys, the coherence hash covers
+  both files, writers never bake an override value into the tracked
+  file, and an absent override is the historical behaviour exactly.
+  The migration command in #3081 wrkslots-host-override remains.
+
 ## [0.12.6] - 2026-12-14
 
 ### Fixed

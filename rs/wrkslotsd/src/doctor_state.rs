@@ -529,7 +529,7 @@ fn doctor_quick(
         "kache store identity findings",
     ]);
     if !human {
-        let quick_envelope = json!({
+        let mut quick_envelope = json!({
             "schema": 2,
             "quick": true,
             "project_root": cfg.root.to_string_lossy(),
@@ -549,6 +549,11 @@ fn doctor_quick(
             "timings": {"snapshot": total, "total": total},
             "subprocesses": 0,
         });
+        if let (Some(local), Some(object)) =
+            (config.get("local_override"), quick_envelope.as_object_mut())
+        {
+            object.insert("local_override".to_string(), local.clone());
+        }
         return Ok(format!(
             "{}\n",
             serde_json::to_string_pretty(&quick_envelope)
@@ -568,6 +573,9 @@ fn doctor_quick(
         active,
         findings.len(),
     );
+    if let Some(line) = crate::config_validate::local_override_line(&config) {
+        out.push_str(&format!("{line}\n"));
+    }
     let mut kinds: Vec<(&String, &Value)> = counts.iter().collect();
     kinds.sort_by(|a, b| a.0.cmp(b.0));
     for (kind, number) in kinds {
@@ -1012,6 +1020,11 @@ fn doctor_cli_once(
             "timings": {"total": doctor_started.elapsed().as_secs_f64()},
             "subprocesses": Value::Null,
         });
+        if let (Some(local), Some(object)) =
+            (config.get("local_override"), envelope.as_object_mut())
+        {
+            object.insert("local_override".to_string(), local.clone());
+        }
         if let (Some(scope), Some(object)) = (&wt_scope, envelope.as_object_mut()) {
             object.insert("worktrees_image".to_string(), json!(scope));
         }
@@ -1045,6 +1058,9 @@ fn doctor_cli_once(
         cap_text,
         findings.len(),
     );
+    if let Some(line) = crate::config_validate::local_override_line(&config) {
+        out.push_str(&format!("{line}\n"));
+    }
     if let Some(scope) = &wt_scope {
         out.push_str(&format!("worktrees-image: {scope}\n"));
     }
