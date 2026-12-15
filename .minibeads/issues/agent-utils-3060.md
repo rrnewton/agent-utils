@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-15T03:08:26-08:00
+updated_at: 2026-12-15T04:16:50-08:00
 ---
 
 # Description
@@ -183,8 +183,11 @@ path over every record, ancestry before the cloud word, no relay proof
 for chat, and errors unknown and restricted; nothing verifies the
 resolved registry is the bridge's, in help, guide, and matrix alike.
 Publisher, worker, and startup transport share one sink config, the
-wake label comes from the written document, cap trims batch under one
-count rewrite, and a wake never waits for the count lock. No wall-time
+wake label comes from the written document, and cap trims batch under
+one count rewrite where the count lock can be taken. A wake never waits
+for that lock, so a busy lock alone defers trimming; any other lock
+error still drops the excess oldest, logged uncounted, so the cap holds
+for posts and wakes and the count can understate a gap. No wall-time
 loop bound is claimed. A publish first caller stands only for a
 standing ledger entry. Rule 7 above states the Python regeneration.
 The legacy fixed-text backfill seam is explicitly accepted for this
@@ -197,9 +200,10 @@ Breaking Rust API is named in the 0.18.0 changelog.
 Observed-sink tests now cover publish and threaded publish, relay
 receipt, rebind and replaced rows, trace driver root and collector
 parts, and caller-proof gathering, plus config edit without restart,
-the busy lock, boundary names, and the durable bound. Still owed for
-the filed matrix: sweep and already-bound ids; goal, goal-failure, and
-retire notices; bang who, refusal, and collision; trace retry,
+the busy lock, a link or pipe count lock trimming a post
+and a wake to the cap uncounted, boundary names, and the durable bound.
+Still owed for the filed matrix: sweep and already-bound ids; goal,
+goal-failure, and retire notices; bang who, refusal, and collision; trace retry,
 stand-alone omission creation, and wire parts (a later part's derived
 id is not a UUID today); capture across rename or repoint; edits and
 deletes emitting no event; no-token and request-key negatives on the

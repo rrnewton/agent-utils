@@ -44,8 +44,8 @@
 //! wake per changed binding-health revision the running bridge publishes). The wake is explicit
 //! opt-in with no default change: a sink takes one only where its `kinds` list names it, so an
 //! older configuration simply takes none. Optional per sink:
-//! `max_queued` (records kept while the sink cannot be reached; default 1000, oldest dropped and
-//! counted), `max_age_seconds` (older records are dropped and counted; default 900, which is as
+//! `max_queued` (records kept while the sink cannot be reached; default 1000, oldest dropped),
+//! `max_age_seconds` (older records are dropped; default 900, which is as
 //! long as a reader applying pushes usually takes one as news), and `curl` (`executable` and extra
 //! `arguments`, for a CA bundle or a proxy; default `curl` on `PATH`).
 //!
@@ -91,9 +91,11 @@
 //! before queueing. Queueing is synchronous on the owner loop: per opted-in sink, one synced
 //! file, one queue listing, any cap removals, and at most one dropped-count rewrite. A wake
 //! never waits for the dropped-count lock; if it is busy the wake stands and trimming waits
-//! for a later enqueue. A stalled filesystem, a huge queue, or many sinks can still delay
-//! the loop, so no wall-time bound stands. Upgrade the consumer first, then each bridge
-//! (author keys need no config), then add `binding.changed` to a sink and restart that
+//! for a later enqueue. A lock that cannot be taken for any other reason (a link, a pipe, a
+//! wrong owner, an unopenable file) disables no cap: the excess oldest still go, logged
+//! uncounted, for a post as for a wake. A stalled filesystem, a huge queue, or many sinks
+//! can still delay the loop, so no wall-time bound stands. Upgrade the consumer first, then
+//! each bridge (author keys need no config), then add `binding.changed` to a sink and restart that
 //! bridge: an edit alone wakes nobody, and the new kind in an older bridge's
 //! config fails the whole sinks file, with a log line and every sink off.
 //!
@@ -103,15 +105,18 @@
 //! can delay it; HTTP delivery runs in the worker. The record is written to
 //! `event-sinks/<sink>/queue/` (one file each, oldest first) and the running bridge's delivery
 //! worker posts it with `curl`, one at a time per sink, in order. A 2xx answer delivers it; a
-//! 400, 413, 415 or 422 refuses it for good, and it is dropped and counted; anything else (no
+//! 400, 413, 415 or 422 refuses it for good, and it is dropped; anything else (no
 //! answer, 401, 403, 404, 429, 5xx, or a `curl` that exits nonzero or outlives its bound) is
 //! retried with a growing pause, up to five minutes. Agentctl, not `curl`, reads a queued record
 //! (#3047 chat-event-sink-state-failures): only a file with a name this module writes, regular,
 //! unlinked and holding a record of this schema is posted, from the proved bytes, so a record
 //! that vanished from a snapshot is skipped, never empty-posted, and a damaged entry is logged
-//! once beside the good records behind it. What is dropped is counted in
-//! `event-sinks/<sink>/dropped.json`, under a short per-sink lock and only when its removal
-//! succeeded, so a reader of the sink can tell a gap from a quiet bridge.
+//! once beside the good records behind it. A drop is counted in
+//! `event-sinks/<sink>/dropped.json` only when its removal succeeded and the short per-sink
+//! count lock could be taken, so a reader of the sink can tell a gap from a quiet bridge.
+//! Where it cannot be taken for a reason other than a wake finding it busy, the removal
+//! still stands and is logged uncounted, and a crash between cap removals and their count
+//! rewrite can lose that batch, so the count can understate a gap.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -600,16 +605,19 @@ impl EventSink {
             return Ok(());
         }
         // One lock and at most one count rewrite for the whole trim
-        // (#3060). A wake never waits for it: a busy or damaged lock
-        // leaves every record standing past the cap, so no removal
-        // goes uncounted; posts keep the blocking lock. A crash
-        // between removals and the count loses that batch count.
+        // (#3060). A wake never waits for it, so a busy lock alone
+        // leaves the queue past the cap for a later enqueue; posts
+        // keep the blocking lock. Any other lock error (a link, a
+        // pipe, a wrong owner, an unopenable file) must not disable
+        // the cap for good, so the excess oldest still go and that
+        // batch is logged uncounted. A crash between removals and the
+        // count loses that batch count too.
         let directory = self.sink_dir(sink);
-        let _lock = match sink_lock(
+        let (_lock, lock_error) = match sink_lock(
             &directory.join(".dropped.lock"),
             kind != Kind::BindingChanged,
         ) {
-            Ok(Some(lock)) => lock,
+            Ok(Some(lock)) => (Some(lock), None),
             Ok(None) => {
                 eprintln!(
                     "agentctl: chat event sink {:?} left its queue past max_queued: \
@@ -618,13 +626,7 @@ impl EventSink {
                 );
                 return Ok(());
             }
-            Err(error) => {
-                eprintln!(
-                    "agentctl: chat event sink {:?} left its queue past max_queued: {error}",
-                    sink.name
-                );
-                return Ok(());
-            }
+            Err(error) => (None, Some(error)),
         };
         let mut dropped = 0_u64;
         for oldest in queued.iter().take(excess) {
@@ -640,13 +642,23 @@ impl EventSink {
             }
         }
         if dropped > 0 {
-            if let Err(error) =
-                Self::count_dropped_under_lock(&directory, "the queue was full", dropped)
-            {
-                eprintln!(
-                    "agentctl: chat event sink {:?} could not count a dropped record: {error}",
+            match lock_error {
+                Some(error) => eprintln!(
+                    "agentctl: chat event sink {:?} dropped {dropped} record(s) past \
+                     max_queued uncounted: {error}",
                     sink.name
-                );
+                ),
+                None => {
+                    if let Err(error) =
+                        Self::count_dropped_under_lock(&directory, "the queue was full", dropped)
+                    {
+                        eprintln!(
+                            "agentctl: chat event sink {:?} could not count {dropped} \
+                             dropped record(s): {error}",
+                            sink.name
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -3314,5 +3326,85 @@ mod tests {
         assert_eq!(queued_records(&dir).len(), 1);
         assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3060: a lock that cannot be taken for a reason other than
+    /// a wake finding it busy disables no cap. The excess oldest
+    /// go uncounted, for a post as for a wake, on every enqueue.
+    #[test]
+    fn a_damaged_dropped_lock_still_trims_posts_and_wakes_to_the_cap() {
+        use std::os::unix::fs::FileTypeExt as _;
+        for damage in ["link", "pipe"] {
+            let dir = temp_dir(&format!("damaged-lock-{damage}"));
+            let curl = fake_curl(&dir, 202);
+            configure_kinds(
+                &dir,
+                &curl,
+                r#"["message.posted", "binding.changed"]"#,
+                r#", "max_queued": 1"#,
+            );
+            let sink = EventSink::load(&dir, "lane-a").expect("configured");
+            let queue = queue_dir(&dir);
+            private_dirs(&queue).expect("a queue");
+            let lock = dir
+                .join(SINKS_DIRECTORY)
+                .join("reader")
+                .join(".dropped.lock");
+            let outside = dir.join("outside-lock");
+            if damage == "link" {
+                write_private(&outside, "outside\n");
+                std::os::unix::fs::symlink(&outside, &lock).expect("a link");
+            } else {
+                fifo(&lock);
+            }
+            // Stamped at millisecond one, so each enqueue must drop
+            // the whole excess, never itself.
+            let plant_old = |queue: &Path| {
+                for count in 0..2 {
+                    write_private(
+                        &queue.join(canonical(1, count)),
+                        &record_text("old", &format!("old-{count}")),
+                    );
+                }
+            };
+            plant_old(&queue);
+            let posted = Arc::clone(&sink);
+            promptly(move || {
+                posted.record_posted(
+                    "C1",
+                    "C1/messages/9",
+                    None,
+                    "new",
+                    "r9",
+                    &PostContext::unknown(),
+                );
+            });
+            let records = queued_records(&dir);
+            assert_eq!(records.len(), 1, "{damage}: a post stays at the cap");
+            assert_eq!(records[0]["kind"], "message.posted", "{damage}");
+            assert_eq!(records[0]["text"], "new", "{damage}");
+            assert!(dropped_count(&dir).is_none(), "{damage}: uncounted");
+            for path in queued(&queue).expect("listed") {
+                fs::remove_file(path).expect("removed");
+            }
+            plant_old(&queue);
+            let woken = Arc::clone(&sink);
+            let revision = format!("sha256:{}", "a".repeat(64));
+            promptly(move || {
+                woken.record_binding_changed("lane-a", &["C1".to_owned()], &revision);
+            });
+            let records = queued_records(&dir);
+            assert_eq!(records.len(), 1, "{damage}: a wake stays at the cap");
+            assert_eq!(records[0]["kind"], "binding.changed", "{damage}");
+            assert!(dropped_count(&dir).is_none(), "{damage}: still uncounted");
+            let kind = fs::symlink_metadata(&lock).expect("the lock").file_type();
+            if damage == "link" {
+                assert!(kind.is_symlink());
+                assert_eq!(fs::read_to_string(&outside).expect("left"), "outside\n");
+            } else {
+                assert!(kind.is_fifo());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

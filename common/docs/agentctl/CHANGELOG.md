@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.2] - 2026-12-15
+
+### Fixed
+
+- A damaged chat sink dropped-count lock disables no queue cap: only a busy lock defers a wake's trim, and any other lock error still removes the excess oldest and logs that batch uncounted, so the count can understate a gap (#3060 chat-authorship-events).
+
 ## [0.18.1] - 2026-12-15
 
 ### Fixed

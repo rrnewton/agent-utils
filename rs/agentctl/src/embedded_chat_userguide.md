@@ -814,12 +814,15 @@ that wake. The revision still advances, and poll catches it.
 
 One queue serves every kind, so count and age drops stay in force. A flood
 of posts can drop a wake, and a flood of wakes can drop a post. The default
-bound stays 1000 records and 900 seconds. A refused record is dropped and
-counted, as before. Health is written before queueing. Queueing is
+bound stays 1000 records and 900 seconds. A refused record is dropped, as
+before. Health is written before queueing. Queueing is
 synchronous on the owner loop: per opted-in sink, one synced file, one queue
 listing, any cap removals, and at most one dropped-count rewrite. A wake
 never waits for the dropped-count lock; if it is busy, the wake stands past
-the cap and trimming waits for a later enqueue. A stalled filesystem, a
+the cap and trimming waits for a later enqueue. A lock that cannot be taken
+for any other reason, such as a link, a pipe, a wrong owner, or an
+unopenable file, disables no cap. The excess oldest still go, logged
+uncounted, for a post as for a wake. A stalled filesystem, a
 huge queue directory, or many sinks can still delay the loop, so no
 wall-time bound stands. Exactly-once is per process and successful enqueue:
 a crash between sinks, or a transient failure the revision advances past,
@@ -835,8 +838,8 @@ Upgrade in this order:
    nobody.
 
 The other orders are stated, not repaired. New author keys reach an older
-consumer and are ignored. A wake to an older consumer is refused, and its
-drop is counted. New config on an older bridge fails the whole sinks file,
+consumer and are ignored. A wake to an older consumer is refused and
+dropped. New config on an older bridge fails the whole sinks file,
 so every sink is off with a log line. A wake queued before a downgrade is
 damaged to the older worker. Good records behind it still go, and age or
 count drops it. An older config simply takes no wake. Nothing here repairs
@@ -871,11 +874,15 @@ holds a newline cannot be named exactly in `curl`'s configuration, so it is
 named in the service log and its records stay queued and retry, rather than a
 missing file being posted as an empty body in a record's place.
 
-Every dropped record is counted in `event-sinks/<name>/dropped.json`, with the
-time and reason of the last drop, so a gap can be told from a quiet bridge. A
-drop is counted only when its removal succeeded, under a short per-sink lock,
-so concurrent commands lose no count and an unremovable record is logged once
-rather than counted on every look. A delivered record that cannot be removed
+Dropped records are counted in `event-sinks/<name>/dropped.json`, with the
+time and reason of the last counted drop, so a gap can be told from a quiet
+bridge. A drop is counted only when its removal succeeded and the short
+per-sink count lock could be taken, so concurrent commands under a good lock
+lose no count and an unremovable record is logged once rather than counted
+on every look. Where that lock cannot be taken for a reason other than a wake
+finding it busy, the removal still stands and is logged uncounted. A crash
+between cap removals and their count rewrite can lose that batch, so the
+count can understate a gap. A delivered record that cannot be removed
 is posted again next time and deduplicated by `event_id`. A damaged count file
 is logged and left exactly as it stands, never reset. The service log says when
 sinks are on and when one starts failing.
