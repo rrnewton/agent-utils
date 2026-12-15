@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.1] - 2026-12-14
+
+### Fixed
+
+- Delivery outcome notices are kind-specific, directed, service-safe and re-emitted on a later successful status query when the old unwatched mark has no new or told notice; terminal, unreachable or unknown entries get none (#904 agent-teams-delivery-outcome).
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

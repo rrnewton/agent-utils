@@ -618,7 +618,7 @@ pub fn walk(
     })
 }
 
-/// The final delivery outcome a sender is told about (#904
+/// The reported delivery outcome a sender is told about (#904
 /// agent-teams-delivery-outcome): the recipient-side ledger state folded
 /// into four stored outcomes; status may display expired held too. Terminal recipient
 /// failures other than `possibly_submitted` are `failed`; anything still
@@ -660,7 +660,7 @@ pub fn query_recipient_state(
 /// Record a recipient-reported state in the sender's ledger (its outbox
 /// entry): `delivery_outcome`, when it was reported and the raw recipient
 /// state. When the outcome first becomes `possibly_submitted` or `failed`
-/// the sender gets a durable notice — `notices/<id>.json` in its state,
+/// the sender gets a durable notice — `teams.d/<team>/notices/delivery-outcome-<id>.json`,
 /// kind `reply` (an outcome report is a reply from the recipient team,
 /// accepted under the same allowlist as any reply; it carries no body to
 /// act on) plus a team-log event — once, not on every later query.
@@ -677,21 +677,44 @@ pub fn record_delivery_outcome(state: &Path, entry: &mut Value, recipient_state:
     entry["delivery_outcome"] = json!(outcome);
     entry["delivery_outcome_recipient_state"] = json!(recipient_state);
     entry["delivery_outcome_at"] = json!(format_rfc3339_ms(now_unix_ms()));
-    if matches!(outcome.as_str(), "possibly_submitted" | "failed") && !already_noticed {
-        entry["outcome_notice_at"] = json!(format_rfc3339_ms(now_unix_ms()));
-        let notice = json!({
-            "event": "delivery-outcome",
-            "kind": "reply",
-            "id": id,
-            "outcome": outcome,
-            "recipient_state": recipient_state,
-            "addressed_to": entry["addressed_to"],
-            "at": entry["outcome_notice_at"],
-        });
-        log_event(state, &notice);
-        let notices = state.join("notices");
-        let _ = fs::create_dir_all(&notices);
-        let _ = write_json_atomic(&notices.join(format!("{id}.json")), &notice);
+    if matches!(outcome.as_str(), "possibly_submitted" | "failed") {
+        let sender = entry["envelope"]["from"]["team"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let team = entry["envelope"]["reply_to"]["team"]
+            .as_str()
+            .filter(|team| crate::model::valid_team_name(team))
+            .unwrap_or(&sender)
+            .to_string();
+        if crate::model::valid_team_name(&team) && crate::envelope::peer_id_is_renderable(&id) {
+            let team_dir = state.join("teams.d").join(&team);
+            let name = format!("delivery-outcome-{id}.json");
+            let path = team_dir.join("notices").join(&name);
+            let told = team_dir.join("notices-told").join(&name);
+            // Old builds marked an unwatched notice as told; re-emit only
+            // when neither the new notice nor its told record exists.
+            if !already_noticed || (!path.exists() && !told.exists()) {
+                let at = format_rfc3339_ms(now_unix_ms());
+                let notice = json!({
+                    "event": "delivery-outcome", "direction": "sent", "kind": "reply",
+                    "team": team, "sender": sender, "id": id, "outcome": outcome,
+                    "recipient_state": recipient_state,
+                    "addressed_to": entry["addressed_to"],
+                    "reason": recipient_state, "at": at,
+                });
+                let write = || -> std::io::Result<()> {
+                    fs::create_dir_all(path.parent().expect("notice dir"))?;
+                    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+                    fs::write(&tmp, format!("{notice:#}\n"))?;
+                    fs::rename(&tmp, &path)
+                };
+                if write().is_ok() {
+                    log_event(state, &notice);
+                    entry["outcome_notice_at"] = json!(at);
+                }
+            }
+        }
     }
     outcome
 }
@@ -860,7 +883,7 @@ mod outcome_tests {
         // End to end (#904): the recipient accepted a message, its queue
         // item was cancelled before typing and parked in failed/, and the
         // sender — who only ever saw `accepted` — queries the recipient
-        // through serve/route and records the final outcome.
+        // through serve/route and records the reported outcome.
         let receiver = temp_state("receiver");
         let sender = temp_state("sender");
         let id = "tm-sim-0123456789abcdef";
@@ -887,7 +910,7 @@ mod outcome_tests {
         // Sender outbox: still `accepted`.
         let mut entry = json!({
             "id": id, "addressed_to": "recv@host-a", "state": "accepted",
-            "envelope": {"id": id, "key": "k1"}, "attempts": [],
+            "envelope": {"id": id, "key": "k1", "from": {"team": "sim"}}, "attempts": [],
         });
         let routes: Vec<Box<dyn Route>> = vec![Box::new(ServeRoute {
             state: receiver.clone(),
@@ -900,7 +923,9 @@ mod outcome_tests {
         assert_eq!(outcome, "possibly_submitted");
         assert_eq!(entry["delivery_outcome"], "possibly_submitted");
         // The sender got a notice, once.
-        let notice_path = sender.join("notices").join(format!("{id}.json"));
+        let notice_path = sender
+            .join("teams.d/sim/notices")
+            .join(format!("delivery-outcome-{id}.json"));
         let notice: Value =
             serde_json::from_str(&fs::read_to_string(&notice_path).unwrap()).unwrap();
         assert_eq!(notice["kind"], "reply");
@@ -914,10 +939,37 @@ mod outcome_tests {
         // The recipient recorded its reply-kind outcome report too.
         assert!(receiver
             .join("teams.d/recv/notices")
-            .join(format!("{id}.json"))
+            .join(format!("delivery-outcome-{id}.json"))
             .is_file());
         let _ = fs::remove_dir_all(&receiver);
         let _ = fs::remove_dir_all(&sender);
+    }
+
+    #[test]
+    fn outcome_notice_uses_reply_team_and_reemits_an_old_unwatched_notice() {
+        let state = temp_state("outcome-migration");
+        let id = "tm-svc.nightly-0123456789abcdef";
+        let told = state.join("teams.d/tools/notices-told");
+        fs::create_dir_all(&told).unwrap();
+        fs::write(told.join(format!("{id}.json")), "{}").unwrap();
+        let mut entry = json!({
+            "id": id, "addressed_to": "recv@host-a", "state": "accepted",
+            "outcome_notice_at": "2026-01-01T00:00:00.000Z",
+            "envelope": {"id": id, "from": {"team": "svc.nightly"},
+                         "reply_to": {"team": "tools"}},
+        });
+        assert_eq!(
+            record_delivery_outcome(&state, &mut entry, "failed"),
+            "failed"
+        );
+        let path = state
+            .join("teams.d/tools/notices")
+            .join(format!("delivery-outcome-{id}.json"));
+        let notice: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(notice["team"], "tools");
+        assert_eq!(notice["sender"], "svc.nightly");
+        assert_eq!(notice["direction"], "sent");
+        let _ = fs::remove_dir_all(&state);
     }
 
     const MIRROR_ID: &str = "tm-sim-0123456789abcdef";

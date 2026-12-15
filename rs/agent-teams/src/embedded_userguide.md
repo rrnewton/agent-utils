@@ -781,3 +781,12 @@ outcome is `expired undelivered (held)`, although late delivery may
 still happen. A terminal recipient or local state ends the held mark.
 Relay-only receipts, the deliverer target and the 30-minute notice
 remain open (#2326 agent-teams-status-held-reason).
+
+`status ID` reports `delivery_outcome` pending, delivered,
+possibly_submitted or failed. This is pull-only today: a non-terminal
+outbox entry is queried when status runs, and a failed or
+possibly-submitted result writes one kind-specific notice under the
+reply team's `teams.d/<team>/notices/`, with recipient state as reason
+and query time. The watcher tells it as a reported outcome only for a
+declaration naming its registry. Pump/terminal recording, receipt
+detail and outcome time remain open (#904 agent-teams-delivery-outcome).

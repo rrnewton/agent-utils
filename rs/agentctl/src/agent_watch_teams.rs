@@ -48,6 +48,10 @@ fn is_team_alarm(notice: &Value) -> bool {
         .is_some_and(|event| TEAM_ALARM_EVENTS.contains(&event))
 }
 
+fn is_team_outcome(notice: &Value) -> bool {
+    notice["event"].as_str() == Some("delivery-outcome")
+}
+
 fn is_team_removal(notice: &Value) -> bool {
     notice["event"]
         .as_str()
@@ -205,6 +209,9 @@ pub(super) fn report_team_notices(
         let (removals, rest): (Vec<&TeamNotice>, Vec<&TeamNotice>) = fresh
             .iter()
             .partition(|(_, notice)| is_team_removal(notice));
+        let (outcomes, rest): (Vec<&TeamNotice>, Vec<&TeamNotice>) = rest
+            .into_iter()
+            .partition(|(_, notice)| is_team_outcome(notice));
         let (alarms, refusals): (Vec<&TeamNotice>, Vec<&TeamNotice>) = rest
             .into_iter()
             .partition(|(_, notice)| is_team_alarm(notice));
@@ -229,6 +236,46 @@ pub(super) fn report_team_notices(
                 "agent-teams REMOVED the parked texts of {} message(s) sent in parts: their retention ran out, and the text is gone from this host. Each was parked earlier with a notice naming its file; ask its sender for anything you still need:\n{}",
                 removals.len(),
                 lines_of(&removals)
+            ));
+        }
+        if !outcomes.is_empty() {
+            let mut lines: Vec<String> = outcomes
+                .iter()
+                .take(TEAM_NOTICE_LINES)
+                .map(|(_, notice)| {
+                    let reason = notice["reason"]
+                        .as_str()
+                        .or_else(|| notice["detail"].as_str())
+                        .unwrap_or("?");
+                    if notice["direction"].as_str() == Some("sent") {
+                        format!(
+                            "- team {}: {} to {}: {} ({reason})",
+                            notice["team"].as_str().unwrap_or("?"),
+                            notice["id"].as_str().unwrap_or("?"),
+                            notice["addressed_to"].as_str().unwrap_or("?"),
+                            notice["outcome"].as_str().unwrap_or("?")
+                        )
+                    } else {
+                        format!(
+                            "- team {}: {} from {}: {} ({reason})",
+                            notice["team"].as_str().unwrap_or("?"),
+                            notice["id"].as_str().unwrap_or("?"),
+                            notice["sender"].as_str().unwrap_or("?"),
+                            notice["outcome"].as_str().unwrap_or("?")
+                        )
+                    }
+                })
+                .collect();
+            if outcomes.len() > TEAM_NOTICE_LINES {
+                lines.push(format!(
+                    "- and {} more under teams.d/<team>/notices-told/",
+                    outcomes.len() - TEAM_NOTICE_LINES
+                ));
+            }
+            paragraphs.push(format!(
+                "agent-teams reported {} delivery outcome(s), not refusals. Check each state before resending: possibly_submitted and stranded may have been typed and need a human; pump cannot settle them:\n{}",
+                outcomes.len(),
+                lines.join("\n")
             ));
         }
         let text = agent_queue::pane::sanitize_pane_text_with_headers(
@@ -658,5 +705,68 @@ mod tests {
         assert_eq!(row["next_at"], 1_600.0, "{row}");
         drive_team_pump(&mut probe, &mut notifier, &mut state, 1_600.0, &options);
         assert_eq!(notifier.pumps, 2);
+    }
+    #[test]
+    fn delivery_outcomes_are_told_as_outcomes_not_refusals() {
+        let options = options();
+        let mut probe = TeamsProbe {
+            notices: vec![
+                (
+                    PathBuf::from("/state/teams.d/tools/notices/delivery-outcome-tm-a.json"),
+                    json!({"event": "delivery-outcome", "direction": "sent", "team": "tools",
+                        "sender": "svc.nightly", "id": "tm-a", "addressed_to": "sim@host-b",
+                        "outcome": "possibly_submitted", "reason": "possibly_submitted"}),
+                ),
+                (
+                    PathBuf::from("/state/teams.d/tools/notices/delivery-outcome-tm-b.json"),
+                    json!({"event": "delivery-outcome", "direction": "received", "team": "tools",
+                        "sender": "sim", "id": "tm-b", "outcome": "stranded",
+                        "reason": "stranded"}),
+                ),
+            ],
+            ..TeamsProbe::default()
+        };
+        let mut notifier = TeamsNotifier::default();
+        report_team_notices(&mut probe, &mut notifier, 1_000.0, &options);
+        let text = &notifier.sent[0].1;
+        assert!(text.contains("delivery outcome"), "{text}");
+        assert!(
+            text.contains("tm-a to sim@host-b: possibly_submitted"),
+            "{text}"
+        );
+        assert!(text.contains("tm-b from sim: stranded"), "{text}");
+        assert!(!text.contains("refused 2 inter-team"), "{text}");
+        assert!(text.contains("Check each state before resending"), "{text}");
+        assert!(
+            !text.contains("final") && !text.contains("did not arrive"),
+            "{text}"
+        );
+    }
+    #[test]
+    fn outcome_overflow_names_the_told_path() {
+        let mut probe = TeamsProbe {
+            notices: (0..21)
+                .map(|i| {
+                    (
+                        PathBuf::from(format!(
+                            "/state/teams.d/tools/notices/delivery-outcome-tm-{i}.json"
+                        )),
+                        json!({"event": "delivery-outcome", "direction": "sent", "team": "tools",
+                       "id": format!("tm-{i}"), "addressed_to": "sim",
+                       "outcome": "failed", "reason": "stranded"}),
+                    )
+                })
+                .collect(),
+            ..TeamsProbe::default()
+        };
+        let mut notifier = TeamsNotifier::default();
+        report_team_notices(&mut probe, &mut notifier, 1_000.0, &options());
+        let text = &notifier.sent[0].1;
+        assert!(text.contains("failed (stranded)"), "{text}");
+        assert!(
+            text.contains("and 1 more under teams.d/<team>/notices-told/"),
+            "{text}"
+        );
+        assert!(text.contains("may have been typed"), "{text}");
     }
 }

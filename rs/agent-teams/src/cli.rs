@@ -81,7 +81,9 @@ MESSAGING
                                        refused destinations name the allowed front door.
   reply ID (--file FILE | --text TEXT) [--key KEY] [--json]
   retract ID [--json]
-  status ID [--json]                   One message, from the outbox and receipts.
+  status ID [--json]                   One message, from the outbox and receipts;
+                                       delivery_outcome is pending, delivered,
+                                       possibly_submitted or failed.
   body ID [--team FLEET] [--out FILE] [--force]
                                        The stored body of ID, byte-exact: printed
                                        exactly as sent (never the rendered,

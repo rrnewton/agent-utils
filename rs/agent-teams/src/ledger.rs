@@ -1846,14 +1846,15 @@ pub fn reconcile_queue_delivery(state: &Path, team: &str, id: &str) -> Option<St
     // the message may not have arrived instead of seeing bare `accepted`.
     if matches!(new_state, "possibly_submitted" | "failed" | "stranded") {
         let notice = json!({
-            "event": "delivery-outcome", "kind": "reply", "team": team, "id": id,
-            "outcome": new_state, "detail": detail,
+            "event": "delivery-outcome", "direction": "received", "kind": "reply",
+            "team": team, "sender": entry.get("sender"), "id": id,
+            "outcome": new_state, "detail": detail.clone(), "reason": detail,
             "at": format_rfc3339_ms(now_unix_ms()),
         });
         crate::sender::log_event(state, &notice);
         write_notice(
             &state.join("teams.d").join(team).join("notices"),
-            id,
+            &format!("delivery-outcome-{id}"),
             &notice,
         );
     }
