@@ -1651,7 +1651,10 @@ def _profiles(harness: Harness, report: Report) -> None:
                        f"profile selected wrong adapter: {status!r}")
         if profile == "watermelon":
             for edition, outcome in zip(("python", "rust"), (python, rust), strict=True):
-                raw_status = _json(outcome) if outcome.stdout else {}
+                try:
+                    raw_status = json.loads(outcome.stdout) if outcome.stdout else {}
+                except ValueError:
+                    raw_status = {}
                 if not isinstance(raw_status, dict): raw_status = {}
                 identity = raw_status.get("custom_process_identity")
                 report.require(
