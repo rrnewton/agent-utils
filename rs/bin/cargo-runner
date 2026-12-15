@@ -19,9 +19,12 @@
 # slow path, which re-verifies with the full content fingerprint before building; a wholly
 # absent or unusable compiler is not a changed one (#2929, #2952, see toolchain_matches_stamp).
 # Git's own stat, fsmonitor, and untracked caches are trusted exactly as `git status` trusts
-# them. The slow path also skips Cargo entirely when that fingerprint, the target hash, and
-# the toolchain token
-# already match the stamp.
+# them. The slow path also skips Cargo entirely when that fingerprint, the target hash, the
+# toolchain token, and HEAD already match the stamp. HEAD must match because build scripts
+# embed it (and the dirty flag beside it): a docs-only commit leaves rs/ byte-identical, yet
+# the stamped bytes still name the old commit, so only Cargo -- whose build-script rerun
+# triggers watch HEAD -- may bless or rebuild them. No path here restamps a HEAD onto bytes
+# Cargo did not just consider.
 #
 # Caller modes (environment): AGENT_UTILS_RS_ENSURE_ONLY=1 is the install/pin-bump prebuild: it
 # takes the slow path, publishes the verified snapshot, prints the Cargo target path, and exits
@@ -66,7 +69,8 @@ fi
 for toolchain_env_name in $(compgen -e); do
   case "$toolchain_env_name" in
     RUSTC | RUSTC_* | RUSTDOC | RUSTDOCFLAGS | RUSTFLAGS | RUSTUP_* | CARGO | CARGO_* | \
-      AGENTCTL_SOURCE_FP | CC | CXX | AR | CFLAGS | CXXFLAGS | CPPFLAGS | LDFLAGS)
+      AGENTCTL_SOURCE_FP | *_SOURCE_COMMIT | *_SOURCE_DIRTY | \
+      CC | CXX | AR | CFLAGS | CXXFLAGS | CPPFLAGS | LDFLAGS)
       if [[ -z "${!toolchain_env_name:-}" ]]; then
         unset "$toolchain_env_name"
       fi
@@ -194,8 +198,20 @@ fi
 
 # The build-affecting environment the toolchain token stamps, beside the dynamic
 # CARGO_PROFILE_* names. Empty values were unset above, so a set name here is an override.
+# The source commit and dirty flag of every package this launcher can build belong here:
+# their build scripts embed those values when they are set, ahead of anything git says, so
+# setting, changing, or removing one must miss every stamp the old values earned.
 BUILD_ENV_NAMES=(RUSTC RUSTUP_TOOLCHAIN RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS
-  CARGO_ENCODED_RUSTFLAGS AGENTCTL_SOURCE_FP)
+  CARGO_ENCODED_RUSTFLAGS AGENTCTL_SOURCE_FP
+  AGENTCTL_SOURCE_COMMIT AGENTCTL_SOURCE_DIRTY
+  DAGRUN_SOURCE_COMMIT DAGRUN_SOURCE_DIRTY
+  DIRSIZE_SOURCE_COMMIT DIRSIZE_SOURCE_DIRTY
+  HERDR_RUN_SOURCE_COMMIT HERDR_RUN_SOURCE_DIRTY
+  LOCAL_CI_HUB_SOURCE_COMMIT LOCAL_CI_HUB_SOURCE_DIRTY
+  PLANNER_SOURCE_COMMIT PLANNER_SOURCE_DIRTY
+  TICK_HUB_SOURCE_COMMIT TICK_HUB_SOURCE_DIRTY
+  WRKSLOTS_SOURCE_COMMIT WRKSLOTS_SOURCE_DIRTY
+  WRKVIZ_SOURCE_COMMIT WRKVIZ_SOURCE_DIRTY)
 
 # Whether the resolved compiler is usable, caching its host target in RUSTC_HOST (#2952).
 # Usable means `rustc -vV`, run from / so no enclosing toolchain file selects a different
@@ -254,6 +270,18 @@ index_bits_clean() {
     esac
   done
   return 0
+}
+
+# Print HEAD when this checkout has one, and nothing otherwise (no git, no commit yet, or a
+# value that is not a commit). Unlike the fast token below, dirt does not hide HEAD: a dirty
+# build embeds its commit too, so its stamp must name that commit and a later call must be
+# able to tell that HEAD moved.
+current_head() {
+  local head
+  command -v git >/dev/null 2>&1 || return 0
+  head="$(GIT_OPTIONAL_LOCKS=0 git rev-parse --verify 'HEAD^{commit}' 2>/dev/null)" || return 0
+  [[ "$head" =~ ^[0-9a-f]{40,64}$ ]] || return 0
+  printf '%s\n' "$head"
 }
 
 # Set FAST_HEAD/FAST_RS_TREE when HEAD and the HEAD:rs tree identify a clean rs/ tree; clear both
@@ -600,16 +628,21 @@ if [[ "$(cat "$HOST_CACHE_FILE" 2>/dev/null || true)" != "$HOST_TARGET" ]]; then
 fi
 
 # Write a provenance stamp for one built tool: the full source fingerprint and binary hash (the
-# slow path's authority) plus the fast warm path's git/toolchain tokens, empty when the rs/ tree
-# is dirty or uncommitted at stamp time. $source_after must hold the verified fingerprint and
-# $TOOLCHAIN_NOW the current toolchain token.
+# slow path's authority), the HEAD the build ran under, and the fast warm path's rs-tree and
+# toolchain tokens. HEAD is always stamped when the checkout has one, dirty or not, because
+# the build embedded it; the rs tree rides along only when a clean rs/ at that same HEAD
+# identifies the source, so the fast path still needs both. $source_after must hold the
+# verified fingerprint and $TOOLCHAIN_NOW the current toolchain token.
 stamp_provenance_file() {
-  local stamp_target="$1" stamp_sha="$2"
-  local stamp_tmp
+  local stamp_target="$1" stamp_sha="$2" stamp_head="$3"
+  local stamp_tmp stamp_tree=""
   compute_fast_token || true
+  if [[ -n "$stamp_head" && "$FAST_HEAD" == "$stamp_head" ]]; then
+    stamp_tree="$FAST_RS_TREE"
+  fi
   stamp_tmp="$(mktemp "$TARGET_RELEASE/.$(basename "$stamp_target").provenance.XXXXXX")"
   printf 'source_fp=%s\nbinary_sha256=%s\ngit_head=%s\ngit_rs_tree=%s\ntoolchain_fp=%s\n' \
-    "$source_after" "$stamp_sha" "$FAST_HEAD" "$FAST_RS_TREE" "$TOOLCHAIN_NOW" >"$stamp_tmp"
+    "$source_after" "$stamp_sha" "$stamp_head" "$stamp_tree" "$TOOLCHAIN_NOW" >"$stamp_tmp"
   mv -f -- "$stamp_tmp" "$stamp_target.provenance"
 }
 
@@ -634,6 +667,7 @@ before_binary=""
 stamped_source=""
 stamped_binary=""
 ST_TOOLCHAIN=""
+ST_HEAD=""
 source_before="$("$FINGERPRINT")"
 TOOLCHAIN_NOW="$(toolchain_token)"
 if [[ -f "$TARGET" && -x "$TARGET" && -f "$PROVENANCE" ]]; then
@@ -754,12 +788,22 @@ fi
 attempt=1
 while ((attempt <= 3)); do
   source_before="$("$FINGERPRINT")"
+  head_before="$(current_head)"
+  if [[ "$cache_state" == "verified" && "$force_refresh" == "0" &&
+    -z "$ST_HEAD" && -n "$head_before" ]]; then
+    # Bytes built before this checkout had a HEAD carry no build-script HEAD trigger for
+    # Cargo to notice, so a plain build could leave them unstamped forever. Clean the
+    # package once; from here the stamp always names HEAD and the triggers exist.
+    refresh_package
+  fi
   stamped_current_sha=""
   if [[ "$cache_state" == "verified" && "$force_refresh" == "0" &&
-    "$ST_TOOLCHAIN" == "$TOOLCHAIN_NOW" ]]; then
-    # The full content fingerprint, target hash, and toolchain token all match the stamp: nothing
-    # to build. Skip Cargo (its no-op pass was pure overhead here) and go to snapshot publication.
-    # A toolchain mismatch takes the build branch instead, where Cargo stays the authority.
+    "$ST_TOOLCHAIN" == "$TOOLCHAIN_NOW" && "$ST_HEAD" == "$head_before" ]]; then
+    # The full content fingerprint, target hash, toolchain token, and HEAD all match the stamp:
+    # nothing to build. Skip Cargo (its no-op pass was pure overhead here) and go to snapshot
+    # publication. A toolchain or HEAD mismatch takes the build branch instead, where Cargo
+    # stays the authority: a build script that embeds HEAD reruns on its HEAD trigger, and one
+    # that ignores git leaves the bytes alone, so this launcher never has to guess which.
     if [[ "$source_before" != "$stamped_source" ]]; then
       refresh_package
       attempt=$((attempt + 1))
@@ -773,12 +817,9 @@ while ((attempt <= 3)); do
     fi
     source_after="$source_before"
     stamped_current_sha="$binary_sha"
-    # Upgrade a stamp that predates the fast warm path (or whose HEAD moved without touching rs/)
-    # so the next call can take the fast path. The bytes are already verified; this never rebuilds.
-    if compute_fast_token &&
-      [[ "$ST_HEAD" != "$FAST_HEAD" || "$ST_TREE" != "$FAST_RS_TREE" ]]; then
-      stamp_provenance_file "$TARGET" "$binary_sha"
-    fi
+    # The stamp is left exactly as the build earned it. Restamping git state here is what
+    # once blessed bytes embedding an old commit; a stamp whose HEAD or toolchain token is
+    # missing or stale misses the skip above and earns a fresh stamp from Cargo instead.
   else
     build_targets=(--bin "$TOOL")
     if [[ "$force_refresh" == "1" ]]; then
@@ -791,7 +832,9 @@ while ((attempt <= 3)); do
       exit 3
     fi
     source_after="$("$FINGERPRINT")"
-    if [[ "$source_before" != "$source_after" ]]; then
+    # HEAD is rechecked after the fingerprint, here and in every window below: a commit that
+    # touches nothing under rs/ still changes what the build script embedded, or would have.
+    if [[ "$source_before" != "$source_after" || "$(current_head)" != "$head_before" ]]; then
       echo "[$TOOL] Rust source changed during build; retrying ($attempt/3)" >&2
       refresh_package
       attempt=$((attempt + 1))
@@ -811,7 +854,7 @@ while ((attempt <= 3)); do
       if [[ "$stamp_tool" == "$TOOL" ]]; then
         stamped_current_sha="$stamp_binary_sha"
       fi
-      stamp_provenance_file "$stamp_target" "$stamp_binary_sha"
+      stamp_provenance_file "$stamp_target" "$stamp_binary_sha" "$head_before"
     done
     binary_sha="$(sha256sum -- "$TARGET" | cut -d' ' -f1)"
     if [[ -z "$stamped_current_sha" || "$binary_sha" != "$stamped_current_sha" ]]; then
@@ -823,7 +866,7 @@ while ((attempt <= 3)); do
   fi
 
   # Close the source-change window before publishing this executable to the caller.
-  if [[ "$("$FINGERPRINT")" != "$source_after" ]]; then
+  if [[ "$("$FINGERPRINT")" != "$source_after" || "$(current_head)" != "$head_before" ]]; then
     refresh_package
     echo "[$TOOL] Rust source changed while stamping; retrying ($attempt/3)" >&2
     attempt=$((attempt + 1))
@@ -866,7 +909,7 @@ while ((attempt <= 3)); do
   fi
 
   # Snapshotting may take long enough for an editor to advance source after the earlier check.
-  if [[ "$("$FINGERPRINT")" != "$source_after" ]]; then
+  if [[ "$("$FINGERPRINT")" != "$source_after" || "$(current_head)" != "$head_before" ]]; then
     refresh_package
     echo "[$TOOL] Rust source changed while snapshotting; retrying ($attempt/3)" >&2
     attempt=$((attempt + 1))
