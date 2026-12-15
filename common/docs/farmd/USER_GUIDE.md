@@ -196,7 +196,13 @@ longest existing ancestor, so a symlinked store is judged where it
 lands and a dangling symlink refuses as `storage-tier-unresolvable`.
 A sibling such as `state_dir/podman`, shared exactly by several
 profiles, stays ordinary, and a profile with no `storage_root` is
-not checked against the runtime's own store. `argv[0]` is an absolute
+not checked against the runtime's own store. The two farmd trees may
+not be one tree either: a pre-existing symlink making `attempts/`
+and `bundles/` overlap in either direction — `attempts/` onto
+`state_dir` itself included — refuses at load by the same name,
+cache on or off, while `attempts/` symlinked to a separate scratch
+tree stays ordinary and an unresolvable tree with no configured
+store keeps doctor's unreadable finding. `argv[0]` is an absolute
 in-container path and becomes the entrypoint; `{work}` is `/work`,
 `{checkout}` is `/checkout`. The supervisor stays outside: per attempt,
 one ephemeral container, `--pull=never`, the profile's network mode

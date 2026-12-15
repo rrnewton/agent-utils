@@ -232,21 +232,27 @@ fn resolved_tier(path: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-/// One tree, one owner (#3065 passive-worker-tiers, slice 2). A
-/// configured image store may not overlap the trees farmd reaps or
+/// One tree, one owner (#3065 passive-worker-tiers, slices 2 and 3).
+/// A configured image store may not overlap the trees farmd reaps or
 /// reserves, in either direction: retention treats a child of
 /// `attempts/` with no custody record as a finished attempt, removed past the newest
 /// 20 (governed, past the retained budget sooner), so a store under
 /// `attempts/` is an image store retention may delete, a
 /// store over `state_dir` puts attempts inside the runtime's tree,
 /// and `bundles/` stays the bundle cache's even with the cache off.
+/// Those two trees may not overlap each other either, however a
+/// pre-existing symlink spells them: `attempts/` landing on
+/// `state_dir` itself puts `bundles/` among the children retention
+/// may remove, and either tree inside the other gives one tier two
+/// owners. A symlink to a separate scratch tree stays ordinary.
 /// Two distinct stores may not nest either; profiles resolving to
 /// exactly one store share it, and a sibling under `state_dir`
 /// (`state_dir/podman`) is an ordinary layout this does not touch.
-/// No `storage_root`, no check: a runtime's own resolved store is
-/// doctor's to name, not a path this config chose. Refusing at load
-/// is what keeps doctor, health, and the worker saying one thing,
-/// before any prune or eviction can act on the overlap.
+/// No `storage_root` still means no check against a runtime's own
+/// resolved store, which is doctor's to name, not a path this config
+/// chose. Refusing at load is what keeps doctor, health, and the
+/// worker saying one thing, before any prune or eviction can act on
+/// the overlap.
 fn storage_tier_error(cfg: &WorkerConfig) -> Result<(), String> {
     let mut roots = Vec::new();
     for (name, p) in &cfg.profiles {
@@ -254,18 +260,33 @@ fn storage_tier_error(cfg: &WorkerConfig) -> Result<(), String> {
             roots.push((name, root, resolved_tier(root)?));
         }
     }
-    if roots.is_empty() {
-        return Ok(());
+    let attempts_path = cfg.state_dir.join("attempts");
+    let bundles_path = cfg.state_dir.join("bundles");
+    // Only a proven overlap is new at load. With no configured store
+    // to judge against them, an unresolvable tree (a symlink loop,
+    // say) keeps its existing names — doctor's unreadable finding,
+    // the worker's startup and bundle-directory proofs — rather than
+    // becoming a load failure that hides the rest of the report.
+    // A configured store keeps slice 2's fail-closed reading.
+    let (attempts, bundles) = match (resolved_tier(&attempts_path), resolved_tier(&bundles_path)) {
+        (Ok(attempts), Ok(bundles)) => (attempts, bundles),
+        (Err(e), _) | (_, Err(e)) if !roots.is_empty() => return Err(e),
+        _ => return Ok(()),
+    };
+    if attempts.starts_with(&bundles) || bundles.starts_with(&attempts) {
+        return Err(format!(
+            "storage-tier-overlap: attempts {attempts_path:?} resolves to {attempts:?}, overlapping bundles {bundles_path:?} at {bundles:?} (retention removes children of attempts/ as finished attempts, and bundles/ is the bundle cache's tree even with the cache off); give each tier a tree of its own"
+        ));
     }
     let reserved = [
         (
             "attempts",
-            resolved_tier(&cfg.state_dir.join("attempts"))?,
+            attempts,
             "retention removes children of attempts/ as finished attempts",
         ),
         (
             "bundles",
-            resolved_tier(&cfg.state_dir.join("bundles"))?,
+            bundles,
             "bundles/ is the bundle cache's tree even with the cache off",
         ),
     ];
@@ -3368,6 +3389,74 @@ mod tests {
         load(json!({"a": boxed(&store), "b": boxed(&shared),
             "c": boxed(&state.join("attempts2"))}))
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attempts_and_bundles_may_not_be_one_tree() {
+        let dir = cache_state("tier-alias");
+        // Host-only and cache off: no configured store, and bundles/
+        // is still the bundle cache's tree.
+        let load = |state: &Path| {
+            let f = dir.join("worker.json");
+            std::fs::write(
+                &f,
+                json!({"state_dir": state, "slots": 1, "cpus": 1,
+                    "memory_bytes": 1000, "disk_bytes": 1000,
+                    "profiles": {"h": {"argv": ["/bin/true"], "classes": ["ci"]}}})
+                .to_string(),
+            )
+            .unwrap();
+            load_config(&f)
+        };
+        let state = |name: &str| {
+            let s = dir.join(name);
+            std::fs::create_dir_all(&s).unwrap();
+            s
+        };
+        let mut bad = Vec::new();
+        // One tree under both names.
+        let s = state("equal");
+        std::fs::create_dir_all(s.join("bundles")).unwrap();
+        std::os::unix::fs::symlink(s.join("bundles"), s.join("attempts")).unwrap();
+        bad.push(s);
+        // Attempts inside bundles, and bundles inside attempts.
+        let s = state("attempts-in-bundles");
+        std::fs::create_dir_all(s.join("bundles/inner")).unwrap();
+        std::os::unix::fs::symlink(s.join("bundles/inner"), s.join("attempts")).unwrap();
+        bad.push(s);
+        let s = state("bundles-in-attempts");
+        std::fs::create_dir_all(s.join("attempts/inner")).unwrap();
+        std::os::unix::fs::symlink(s.join("attempts/inner"), s.join("bundles")).unwrap();
+        bad.push(s);
+        // Attempts over state_dir itself, bundles not yet created:
+        // retention's children would include the bundle tree.
+        let s = state("attempts-over-state");
+        std::os::unix::fs::symlink(&s, s.join("attempts")).unwrap();
+        bad.push(s);
+        for s in &bad {
+            let err = load(s).unwrap_err();
+            assert!(
+                err.starts_with("storage-tier-overlap: attempts ")
+                    && err.contains("overlapping bundles "),
+                "{s:?}: {err}"
+            );
+        }
+        // What stays ordinary: a state_dir that does not exist yet,
+        // and attempts symlinked to a separate scratch tree.
+        load(&dir.join("missing")).unwrap();
+        let s = state("scratch");
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, s.join("attempts")).unwrap();
+        load(&s).unwrap();
+        // An unresolvable tree with no store to judge proves no
+        // overlap, so it keeps doctor's unreadable finding and the
+        // worker's startup proofs instead of failing the load.
+        let s = state("loop");
+        std::fs::create_dir_all(s.join("attempts")).unwrap();
+        std::os::unix::fs::symlink(s.join("bundles"), s.join("bundles")).unwrap();
+        load(&s).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

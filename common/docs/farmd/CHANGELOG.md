@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.13.0] - 2026-12-15
+
+### Changed
+
+- **Breaking:** `state_dir/attempts/` and `state_dir/bundles/` may
+  not resolve to overlapping trees (#3065 passive-worker-tiers,
+  slice 3). Slice 2 kept a configured image store out of both, but a
+  pre-existing symlink could still make the two tiers one tree —
+  `attempts/` landing on `state_dir` itself puts `bundles/` among
+  the children retention may remove as finished attempts — with no
+  `storage_root` configured at all. A proven overlap in either
+  direction, cache on or off, now refuses the config at load as
+  `storage-tier-overlap`. A missing `state_dir` and `attempts/`
+  symlinked to a separate scratch tree stay ordinary, and an
+  unresolvable tree with no configured store to judge proves no
+  overlap, so it keeps doctor's unreadable finding and the worker's
+  startup proofs rather than failing the load; a configured store
+  keeps slice 2's fail-closed `storage-tier-unresolvable`. This is
+  path identity at load, not a proof about later symlink swaps or
+  bind mounts, and no admission floor, cache, device, or
+  `privileged` field rides along.
+
 ## [0.12.0] - 2026-12-15
 
 ### Changed

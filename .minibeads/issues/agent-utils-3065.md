@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - farmd
 created_at: 2026-12-14T21:46:08+00:00
-updated_at: 2026-12-15T10:19:02+00:00
+updated_at: 2026-12-15T11:59:01+00:00
 ---
 
 # Description
@@ -576,3 +576,43 @@ consumer job that sizes it; device cacheability; and the original
 machine, credential, linger, and operator list. The admission floor
 is the natural next code slice once its number and shared-filesystem
 claim are decided; inventing a default here would have decided them.
+
+### Slice 3 built, 2026-12-15
+
+[spacecraft-preview] Slice 2 as landed (`987f57576`, on slice 1
+`396245fde`) kept a configured store out of `attempts/` and
+`bundles/`, but returned before resolving either tree when no
+`storage_root` was configured, so the two farmd tiers themselves
+could be one tree under a pre-existing symlink — `attempts/` onto
+`state_dir` puts `bundles/` among the children `prune_attempts` may
+remove as finished attempts, and the bundle directory's own proof
+says nothing about where `attempts/` lands. Farmd 0.13.0 (breaking
+below 1.0, hence minor), authored light and unrun: no cargo, gate,
+or live worker or doctor. A proven overlap of the resolved
+`attempts/` and `bundles/` trees in either direction now refuses
+the config at load as `storage-tier-overlap`, host-only and cache
+off included, through slice 2's one resolver. Only the proven
+overlap is new: with no configured store to judge, an unresolvable
+tree keeps doctor's unreadable finding (slice 1's symlink-loop
+fixture still loads) and the worker's startup and bundle-directory
+proofs, rather than failing a load that would hide the rest of the
+report; a configured store keeps slice 2's fail-closed
+`storage-tier-unresolvable`. A missing `state_dir` and `attempts/`
+symlinked to a separate scratch tree stay ordinary. Path identity
+at load only, as slice 2: later symlink swaps and bind mounts
+proving one inode under two paths are not claimed. One loader test
+through the real `load_config` covers one tree under both names,
+each tree inside the other, `attempts/` over `state_dir` with
+`bundles/` uncreated, and the ordinary and unresolvable layouts.
+Docs in the worker help, user guide, operations, and changelog; no
+config field, wire, admission, or device change, and devices stay
+explicit and default-empty with no `privileged` field.
+
+Still the owner's, unchanged and undecided here: the admission disk
+floor number and whose free bytes a worker on a shared filesystem
+may claim; governed device cgroup proof versus an ungoverned device
+box; host-profile compiler-wrapper inheritance, with #3067
+kache-store-identity; kache normalisation-on if the measurement
+only pays that way; and the rest of the list above. After this
+slice the remaining code in this issue is gated on those decisions
+or their measurements, the admission floor first.
