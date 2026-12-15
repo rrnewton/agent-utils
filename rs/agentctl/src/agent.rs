@@ -111,8 +111,69 @@ pub struct QueueResult {
     /// of the command's JSON output, which stays as other drainers of the queue print it.
     #[serde(skip)]
     pub blocked_id: Option<String>,
+    /// Prompt identifiers in `delivered` that this drain didn't type: a filing the
+    /// transcript check proved delivered, so an earlier drain typed it (#2875). Watch
+    /// needs the split, because counting those as typed this pass credits the pass
+    /// with input it never sent (#1434). Not part of the command's JSON output, where
+    /// `delivered` already names them.
+    #[serde(skip)]
+    pub reclassified: Vec<String>,
     /// Machine-readable aggregate state.
     pub outcome: QueueOutcome,
+}
+
+impl QueueResult {
+    /// The prompts this drain itself typed and confirmed: `delivered` with the
+    /// reclassified filings taken back out, one delivered copy per reclassified
+    /// copy, so a prompt that was both reclassified and typed under a duplicate
+    /// identifier still counts once for the typing.
+    pub(crate) fn typed(&self) -> Vec<String> {
+        let mut reclassified = self.reclassified.clone();
+        self.delivered
+            .iter()
+            .filter(
+                |id| match reclassified.iter().position(|other| other == *id) {
+                    Some(index) => {
+                        reclassified.remove(index);
+                        false
+                    }
+                    None => true,
+                },
+            )
+            .cloned()
+            .collect()
+    }
+
+    /// Fold a later probe of the same drain into this result: what either probe
+    /// settled stays settled, while the later probe decides what still waits and
+    /// why it stopped. A drain that probes again must not lose the recovery or
+    /// reclassification its first probe did (#1434).
+    pub(crate) fn absorb(&mut self, later: Self) {
+        // Proof can arrive between probes: an item an earlier probe
+        // quarantined and this one reclassified isn't retained in failed/
+        // any more, so that earlier copy leaves the list. What the later
+        // probe itself quarantined stays, duplicate identifier or not.
+        for id in &later.reclassified {
+            if let Some(index) = self.quarantined.iter().position(|other| other == id) {
+                self.quarantined.remove(index);
+            }
+        }
+        self.delivered.extend(later.delivered);
+        self.quarantined.extend(later.quarantined);
+        self.cancelled.extend(later.cancelled);
+        self.superseded.extend(later.superseded);
+        self.reclassified.extend(later.reclassified);
+        self.pending = later.pending;
+        self.blocked = later.blocked;
+        self.blocked_id = later.blocked_id;
+        self.outcome = if self.blocked.is_some() {
+            QueueOutcome::Pending
+        } else if self.quarantined.is_empty() {
+            QueueOutcome::Delivered
+        } else {
+            QueueOutcome::PossiblySubmitted
+        };
+    }
 }
 
 /// Validated live-agent identity plus observational queue state.
@@ -2933,8 +2994,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     // A filing the transcript now proves delivered is reclassified before this drain
     // types anything (#2875): its sender is told it arrived, and no resend duplicates it.
     // A target that cannot be resolved proves nothing and leaves every filing standing.
+    // The result names these apart from the prompts this drain types, and an item
+    // recovery had just quarantined leaves that list too, because it isn't retained
+    // in failed/ any more (#1434).
+    let mut reclassified = Vec::new();
     if let Ok(info) = resolve_target(client, target) {
-        delivered.extend(reclassify_unproven_locked(client, &info, root, runtime));
+        reclassified = reclassify_unproven_locked(client, &info, root, runtime);
+        quarantined.retain(|id| !reclassified.contains(id));
+        delivered.extend(reclassified.iter().cloned());
     }
     let mut typed = 0_usize;
     let mut blocked = None;
@@ -4627,6 +4694,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         superseded: Vec::new(),
         blocked,
         blocked_id,
+        reclassified,
         outcome,
     })
 }
@@ -4874,6 +4942,7 @@ pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
         superseded: Vec::new(),
         blocked: None,
         blocked_id: None,
+        reclassified: Vec::new(),
         outcome: QueueOutcome::Delivered,
     }
 }
@@ -5267,6 +5336,7 @@ pub(crate) fn queue_identified_managed(
         superseded: enqueued.superseded,
         blocked: None,
         blocked_id: None,
+        reclassified: Vec::new(),
         outcome: QueueOutcome::Pending,
     })
 }
@@ -5289,6 +5359,7 @@ fn answer_existing_queue_only(
             superseded: Vec::new(),
             blocked: None,
             blocked_id: None,
+            reclassified: Vec::new(),
             outcome: QueueOutcome::Pending,
         }),
         ExistingId::Inflight => Err(AgentError::Pending(UndeliveredMessage {
@@ -5669,6 +5740,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
+                reclassified: Vec::new(),
                 outcome: QueueOutcome::Pending,
             };
             return match send_outcome(root, identifier.clone(), unjudged) {
@@ -5929,6 +6001,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
         superseded: result.superseded,
         blocked: result.blocked,
         blocked_id: result.blocked_id,
+        reclassified: result.reclassified,
         outcome: QueueOutcome::Delivered,
     })
 }

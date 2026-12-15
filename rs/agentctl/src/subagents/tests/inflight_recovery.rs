@@ -189,6 +189,9 @@ fn a_watch_pass_leaves_a_live_claim_exactly_as_it_found_it() {
     );
     assert_eq!(rows[0]["quarantined"], json!([]), "{rows:?}");
     assert_eq!(rows[0]["typed"], 0, "{rows:?}");
+    // The queue isn't clean, though: work it couldn't settle is still in
+    // flight, so neither watcher may read this row as healthy.
+    assert!(!queue_drain_row_ok(&rows[0]), "{rows:?}");
     assert_eq!(fs::read(&item).unwrap(), before, "the item is untouched");
     assert!(queue.join("inflight/live-claim.json.claim").is_file());
     assert!(!queue.join("failed/live-claim.json").exists());
@@ -271,4 +274,138 @@ fn a_watch_pass_delivers_a_provably_never_typed_inflight_item_exactly_once() {
     let rows = watch_pass(&manager, false);
     assert!(rows.is_empty(), "{rows:?}");
     assert_eq!(fixture.client.literal_pastes.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_reclassified_recovery_is_not_counted_as_typed_by_the_pass() {
+    // The drain quarantines this dead claimant's item, and the transcript
+    // check right after it proves the pane took the prompt after all, so the
+    // same drain reclassifies it into processed/. Reading filenames around
+    // the drain would call that one prompt typed this pass. The pass typed
+    // nothing, and the row has to say so from the drain's own result.
+    let fixture = Fixture::new();
+    fixture.use_pane("inflight-reclassified-1434");
+    let manager = fixture.manager();
+    manager
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "claude".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let prompt = "the dead drainer did land me, it turns out";
+    let queue = claim_inflight(&manager, prompt, "landed-claim", Claim::Ambiguous);
+    // The pane shows the prompt taken, above an empty composer: that's the
+    // screen proof the reclassification reads.
+    let rule = "─".repeat(60);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "❯ {prompt}\n{rule}\n❯ \n{rule}\n  ⏵⏵ bypass permissions on"
+    ));
+
+    let rows = watch_pass(&manager, false);
+
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["inflight"], json!(["landed-claim"]), "{rows:?}");
+    assert_eq!(rows[0]["typed"], 0, "{rows:?}");
+    assert_eq!(rows[0]["quarantined"], json!([]), "{rows:?}");
+    assert_eq!(rows[0]["reclassified"], json!(["landed-claim"]), "{rows:?}");
+    assert_eq!(rows[0]["inflight_remaining"], json!([]), "{rows:?}");
+    assert_eq!(rows[0]["drain_error"], Value::Null, "{rows:?}");
+    let processed = agent::read_private_json(&queue.join("processed/landed-claim.json")).unwrap();
+    assert!(processed["reclassified_at"].is_number(), "{processed}");
+    assert!(!queue.join("failed/landed-claim.json").exists());
+    no_input(&fixture);
+}
+
+#[test]
+fn earlier_filings_under_the_same_ids_do_not_count_for_the_pass() {
+    // Both items stay with their live owners, so this pass neither types nor
+    // quarantines anything. An earlier filing already sits in processed/
+    // under one id and in failed/ under the other, though, and counting
+    // filenames for the selected ids would credit the pass with both.
+    let fixture = Fixture::new();
+    let manager = start_busy_muse(&fixture, "inflight-earlier-1434");
+    let queue = claim_inflight(
+        &manager,
+        "a live drain holds me, whatever processed says",
+        "earlier-processed",
+        Claim::NeverTyped,
+    );
+    claim_inflight(
+        &manager,
+        "a live drain holds me, whatever failed says",
+        "earlier-failed",
+        Claim::NeverTyped,
+    );
+    agent::atomic_json(
+        &queue.join("processed/earlier-processed.json"),
+        &json!({"id": "earlier-processed", "text": "an earlier prompt"}),
+    )
+    .unwrap();
+    agent::atomic_json(
+        &queue.join("failed/earlier-failed.json"),
+        &json!({
+            "id": "earlier-failed",
+            "text": "an earlier prompt",
+            "delivery_error": "invalid_message: filed long ago",
+            "delivery_failed_at": 1.0,
+        }),
+    )
+    .unwrap();
+    // The agent was already told about that filing, so the pass queues no
+    // digest for it and the counts below are the pass's alone.
+    crate::failed_digest::record_shown(&queue, &["earlier-failed".to_owned()]).unwrap();
+    let directories = agent_queue::queue::QueueDirectories::new(&queue);
+    let _owners: Vec<_> = ["earlier-processed.json", "earlier-failed.json"]
+        .into_iter()
+        .map(|filename| {
+            agent_queue::queue::take_claim_lock(&directories, std::ffi::OsStr::new(filename))
+                .unwrap()
+                .expect("the claim lock is free for its owner to take")
+        })
+        .collect();
+
+    let rows = watch_pass(&manager, false);
+
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["inflight_remaining"],
+        json!(["earlier-failed", "earlier-processed"]),
+        "{rows:?}"
+    );
+    assert_eq!(rows[0]["typed"], 0, "{rows:?}");
+    assert_eq!(rows[0]["quarantined"], json!([]), "{rows:?}");
+    assert_eq!(rows[0]["reclassified"], json!([]), "{rows:?}");
+    assert_eq!(rows[0]["remaining"], 0, "{rows:?}");
+    no_input(&fixture);
+}
+
+#[test]
+fn a_later_probe_keeps_what_the_earlier_one_settled() {
+    // One drain probes more than once, and the watch pass retries after it.
+    // Proof can arrive in between, so the item the first probe quarantined
+    // is the item the next one reclassifies; the merged answer shouldn't
+    // call it both, and it shouldn't lose the first probe's other work.
+    let result = |delivered: &[&str], quarantined: &[&str], reclassified: &[&str]| QueueResult {
+        message_id: String::new(),
+        delivered: delivered.iter().map(|id| (*id).to_owned()).collect(),
+        quarantined: quarantined.iter().map(|id| (*id).to_owned()).collect(),
+        pending: Vec::new(),
+        cancelled: Vec::new(),
+        superseded: Vec::new(),
+        blocked: None,
+        blocked_id: None,
+        reclassified: reclassified.iter().map(|id| (*id).to_owned()).collect(),
+        outcome: agent::QueueOutcome::Delivered,
+    };
+    let mut merged = result(&["typed-first"], &["landed", "lost"], &[]);
+    merged.absorb(result(&["landed", "typed-next"], &[], &["landed"]));
+    assert_eq!(merged.typed(), ["typed-first", "typed-next"]);
+    assert_eq!(merged.quarantined, ["lost"]);
+    assert_eq!(merged.reclassified, ["landed"]);
+    assert_eq!(merged.outcome, agent::QueueOutcome::PossiblySubmitted);
 }

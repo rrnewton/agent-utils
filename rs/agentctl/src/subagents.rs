@@ -17855,8 +17855,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     /// this same pass. With `check_only`, nothing is typed, nothing on disk
     /// changes, and the rows only report. Each row names the agent, how many were
     /// queued and typed, how many remain, the oldest pending prompt's age in
-    /// seconds, and the inflight items the pass found, quarantined, and left in
-    /// flight; `stale` marks a remainder older than `stale`. Headless agents are
+    /// seconds, and the inflight items the pass found and left in flight, with
+    /// what its drains quarantined and reclassified; the typed, quarantined, and
+    /// reclassified figures come from the drain results themselves, never from
+    /// filenames observed around them. `stale` marks a remainder older than
+    /// `stale`, and a row still holding inflight work isn't healthy however
+    /// young its pending work is ([`queue_drain_row_ok`]). Headless agents are
     /// left to their own wake path. This is the one drain both watchers run.
     pub fn drain_pending(
         &self,
@@ -17975,21 +17979,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         "inflight": inflight,
                         "inflight_remaining": [],
                         "quarantined": [],
+                        "reclassified": [],
                     }));
                 }
                 continue;
-            }
-            // Every prompt this pass is answerable for. What the row calls typed
-            // and quarantined is read back from where these ended up, so a
-            // recovered item the pass then typed counts as typed, a quarantined
-            // one never does, and a filing the transcript reclassified as
-            // delivered — typed by an earlier drain, not this one — counts as
-            // neither.
-            let mut selected: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
-            for id in &inflight {
-                if !selected.contains(id) {
-                    selected.push(id.clone());
-                }
             }
             let oldest_seconds = pending
                 .iter()
@@ -18005,6 +17998,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     None,
                     None,
                     None,
+                    Vec::new(),
                     Vec::new(),
                     inflight.clone(),
                 )
@@ -18037,7 +18031,23 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         }
                     }
                 }
-                let drain_error = drained.err().map(|error| error.to_string());
+                // What the row calls typed, quarantined, and reclassified
+                // comes from these results and nowhere else (#1434). A
+                // filename in processed/ or failed/ can't say which drain
+                // put it there: an earlier filing under the same id, a
+                // filing this drain reclassified on transcript proof, and a
+                // prompt another drainer settled after this pass released
+                // its locks would all read as this pass's own work. A drain
+                // that errors returns no result, so the row claims nothing
+                // for it and names the error instead.
+                let mut results: Option<QueueResult> = None;
+                let drain_error = match drained {
+                    Ok(result) => {
+                        results = Some(result);
+                        None
+                    }
+                    Err(error) => Some(error.to_string()),
+                };
                 let mut remaining = self
                     .pending_prompts(name)
                     .map(|left| left.len())
@@ -18058,7 +18068,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         .and_then(|left| left.into_iter().next())
                         .filter(|(identifier, _)| Some(identifier) != digest_id.as_ref())
                     {
-                        let _ = self.drain_one(
+                        // The retry is part of this pass, so what it types
+                        // or quarantines counts for the pass too.
+                        if let Ok(result) = self.drain_one(
                             name,
                             &identifier,
                             DrainOptions {
@@ -18069,32 +18081,44 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 max_attempts: 1,
                                 ..DrainOptions::default()
                             },
-                        );
+                        ) {
+                            match &mut results {
+                                Some(earlier) => earlier.absorb(result),
+                                None => results = Some(result),
+                            }
+                        }
                         remaining = self
                             .pending_prompts(name)
                             .map(|left| left.len())
                             .unwrap_or(remaining);
                     }
                 }
-                let settled_in = |phase: &str| -> Vec<String> {
-                    selected
-                        .iter()
-                        .filter(|id| queue.join(phase).join(format!("{id}.json")).is_file())
-                        .cloned()
-                        .collect()
+                let named = |pick: fn(&QueueResult) -> &[String]| -> Vec<String> {
+                    results
+                        .as_ref()
+                        .map_or_else(Vec::new, |result| pick(result).to_vec())
                 };
                 (
-                    settled_in("processed").len(),
+                    results.as_ref().map_or(0, |result| result.typed().len()),
                     remaining,
                     drain_error,
                     blocked,
                     blocked_id,
-                    settled_in("failed"),
+                    named(|result| &result.quarantined),
+                    named(|result| &result.reclassified),
                     agent::inflight_prompts(&queue).unwrap_or_else(|_| inflight.clone()),
                 )
             };
-            let (typed, remaining, drain_error, blocked, blocked_id, quarantined, inflight_left) =
-                outcome;
+            let (
+                typed,
+                remaining,
+                drain_error,
+                blocked,
+                blocked_id,
+                quarantined,
+                reclassified,
+                inflight_left,
+            ) = outcome;
             // The prompt the drain stopped at, and how long it has waited (#2804): watch names
             // it with the reason. A prompt delivered or filed since has no age here.
             let blocked_age_seconds = blocked_id.as_ref().and_then(|id| {
@@ -18120,6 +18144,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "inflight": inflight,
                 "inflight_remaining": inflight_left,
                 "quarantined": quarantined,
+                "reclassified": reclassified,
             }));
         }
         rows
@@ -18274,6 +18299,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 superseded: Vec::new(),
                                 blocked: None,
                                 blocked_id: None,
+                                reclassified: Vec::new(),
                                 outcome: agent::QueueOutcome::Pending,
                             });
                         }
@@ -18414,6 +18440,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             superseded: Vec::new(),
             blocked: None,
             blocked_id: None,
+            reclassified: Vec::new(),
             outcome: agent::QueueOutcome::Delivered,
         })
     }
@@ -21053,6 +21080,7 @@ its drain would also type, so it was not queued",
         let deadline = options
             .deadline
             .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
+        let mut total: Option<QueueResult> = None;
         loop {
             let probe = DrainOptions {
                 // A short in-call wait for a typeable frame (#804), bounded so
@@ -21092,6 +21120,17 @@ its drain would also type, so it was not queued",
                     probe,
                 )?
             };
+            // Every probe runs recovery and the transcript check too, so a
+            // probe that only found the pane unready may still have
+            // quarantined or reclassified something. The answer carries
+            // all of it rather than the last probe alone (#1434).
+            let result = match total.take() {
+                None => result,
+                Some(mut earlier) => {
+                    earlier.absorb(result);
+                    earlier
+                }
+            };
             let retryable = result
                 .blocked
                 .as_deref()
@@ -21123,6 +21162,7 @@ its drain would also type, so it was not queued",
                 });
                 return Ok(result);
             }
+            total = Some(result);
             std::thread::sleep(READINESS_PROBE_INTERVAL);
         }
     }
@@ -21204,6 +21244,7 @@ its drain would also type, so it was not queued",
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
+                reclassified: Vec::new(),
                 outcome: agent::QueueOutcome::Delivered,
             });
         }
@@ -21264,20 +21305,9 @@ its drain would also type, so it was not queued",
             let mut merged = match total.take() {
                 None => result,
                 Some(mut earlier) => {
-                    earlier.delivered.extend(result.delivered);
-                    earlier.quarantined.extend(result.quarantined);
-                    earlier.cancelled.extend(result.cancelled);
-                    earlier.pending = result.pending;
-                    earlier.blocked = result.blocked;
+                    earlier.absorb(result);
                     earlier
                 }
-            };
-            merged.outcome = if merged.blocked.is_some() {
-                agent::QueueOutcome::Pending
-            } else if merged.quarantined.is_empty() {
-                agent::QueueOutcome::Delivered
-            } else {
-                agent::QueueOutcome::PossiblySubmitted
             };
             let typed = merged.delivered.len() + merged.quarantined.len();
             let finished = !merged
@@ -21343,6 +21373,7 @@ its drain would also type, so it was not queued",
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
+                reclassified: Vec::new(),
                 outcome: agent::QueueOutcome::Delivered,
             });
         }
@@ -24778,6 +24809,25 @@ fn latest_confirmed_delivery(queue: &Path) -> Option<f64> {
         }
     }
     latest
+}
+
+/// Whether a `queue_drains` row reads healthy, which is the one judgement both
+/// watchers make of it: `watch` turns it into its queue finding's `ok`, and
+/// `watch-agents` folds it into the pass's `ok`.
+///
+/// A queue still holding inflight work after the pass isn't healthy (#1434),
+/// whatever its pending work looks like. A live claim means another drainer is
+/// midway through a prompt this pass couldn't settle, and a claim the pass
+/// couldn't even judge — its drain errored first, say — says less than that;
+/// neither is a clean queue, and saying so is how a stuck claim stays visible
+/// instead of hiding behind a zero remainder. Unsettled isn't `stale`, though:
+/// `stale` is about how long pending work waited, and the held-queue notices
+/// keyed to it shouldn't fire for a claim that's simply in flight.
+pub(crate) fn queue_drain_row_ok(row: &Value) -> bool {
+    row["stale"] != true
+        && row["inflight_remaining"]
+            .as_array()
+            .is_none_or(|left| left.is_empty())
 }
 
 #[cfg(test)]

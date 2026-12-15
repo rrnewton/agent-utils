@@ -5,6 +5,30 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.2] - 2026-12-15
+
+### Fixed
+
+- A queue still holding inflight work after a watch pass no longer reads
+  healthy (#1434 inflight-only-queue-recovery). Both watchers judged a
+  `queue_drains` row by its pending remainder alone, so a live claim, or a
+  claim the pass never got to judge because its drain errored first, hid
+  behind a zero remainder. `watch` now reports it as a failing queue
+  finding that names the items still in flight, check-only included, and
+  `watch-agents` keeps the pass not ok. Unsettled isn't stale, because the
+  held-queue notices keyed to a pending age shouldn't fire for a claim
+  that's simply in flight.
+- The row's `typed`, `quarantined`, and new `reclassified` figures come
+  from the drain results themselves, retry included, instead of filenames
+  observed around the drain. A filename can't say which drain put it
+  there, so a recovery the transcript then proved delivered used to count
+  as typed by a pass that sent no input, and an earlier filing under the
+  same id counted the same way. A drain result now names its
+  reclassifications apart from what it typed, an item recovery quarantined
+  and the transcript then proved leaves the quarantined list, and a drain
+  that probes again keeps what its earlier probes settled. Rust edition,
+  as before. No harness cell moves.
+
 ## [0.17.1] - 2026-12-15
 
 ### Fixed

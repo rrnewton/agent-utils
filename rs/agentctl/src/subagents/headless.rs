@@ -658,6 +658,7 @@ fn queue_result(
         superseded,
         blocked,
         blocked_id: None,
+        reclassified: Vec::new(),
         outcome,
     }
 }

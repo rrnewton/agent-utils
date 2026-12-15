@@ -98,3 +98,35 @@ clippy under rustc 1.99, which fails on two files this change doesn't touch
 and which already fail on `origin/main`: a needless borrow in farmd and a
 deprecated `fetch_update` in headless control. Close this when the change
 lands.
+
+## Review fixes, 0.17.2
+
+[galaxy_preview_int] Lead review of `5adebfa1` found two ways the row could
+mislead, and both are fixed on the same branch.
+
+A queue still holding inflight work after a pass no longer reads healthy.
+Both watchers had judged the row by its pending remainder alone, so a live
+claim, or a claim the pass never got to judge because its drain errored
+first, hid behind a zero remainder. One shared judgement,
+`queue_drain_row_ok`, now decides it: `watch` reports a failing queue
+finding that names the items still in flight, check-only included, and
+`watch-agents` keeps the pass not ok. Unsettled isn't stale, because the
+held-queue notices keyed to a pending age shouldn't fire for a claim that's
+simply in flight.
+
+The row's typed, quarantined, and new `reclassified` figures come from the
+drain results themselves, retry included, instead of filenames observed
+around the drain. A filename can't say which drain put it there. The drain
+result names its transcript reclassifications apart from what it typed, an
+item recovery quarantined and the transcript then proved leaves the
+quarantined list, and a drain that probes again keeps what its earlier
+probes settled — `drain_one` had been returning its last probe alone.
+
+The new boundary tests failed before the fix in exactly those ways. A pass
+that sent no input reported `typed: 1` for a recovery the transcript proved
+delivered, earlier filings in `processed/` and `failed/` under live claims'
+ids credited the pass with a typing and a quarantine, and a pass holding
+only a live claim reported `ok: true`. `rust.agentctl.test` passed through
+dagrun with its dependencies, 4739 of 4741 cases and none failed, and the
+focused inflight tests passed with it. I didn't run the full selected gate
+again, and the known workspace clippy red under rustc 1.99 stays untouched.

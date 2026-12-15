@@ -60,7 +60,7 @@ mod recovery;
 #[path = "agent_watch_teams.rs"]
 mod teams;
 use crate::status_requests;
-use crate::subagents::{controller_of, ManagedAgents, ManagedApi};
+use crate::subagents::{controller_of, queue_drain_row_ok, ManagedAgents, ManagedApi};
 use recovery::recover_due;
 
 /// Schema of the persisted watcher state and of the per-pass report.
@@ -6241,7 +6241,9 @@ fn watch_agents_once(
     };
     // Queued prompts are typed here, not parked (#804): this pass drains every
     // interactive agent's queue, and a remainder past the stale threshold keeps
-    // the pass not-ok with the agent and the oldest prompt's age named.
+    // the pass not-ok with the agent and the oldest prompt's age named. So does
+    // inflight work the pass couldn't settle (#1434), which no pending age
+    // describes.
     let mut queue_drains = if probe_error.is_null() {
         probe.drain_queues(
             options.queue_stale,
@@ -6380,7 +6382,7 @@ fn watch_agents_once(
             && scrolled.is_empty()
             && unchecked.is_empty()
             && owner_waits.iter().all(|row| row["stuck"] != true)
-            && queue_drains.iter().all(|row| row["stale"] != true)
+            && queue_drains.iter().all(queue_drain_row_ok)
             && episodes.iter().all(|row| {
                 // A finished child is news for its coordinator, not a fault in the team.
                 row["kind"] == EpisodeKind::ChildDone.as_str()
@@ -11841,6 +11843,53 @@ mod tests {
         assert_eq!(report["ok"], false, "{report}");
         assert_eq!(report["queue_drains"][0]["name"], "lane");
         assert_eq!(report["queue_drains"][0]["oldest_seconds"], 3600);
+    }
+
+    /// A probe whose drain left a queue holding only an item a live drain
+    /// still claims, as `drain_pending` reports it (#1434).
+    struct InflightProbe;
+
+    impl Probe for InflightProbe {
+        fn observe(&mut self) -> Result<Vec<Observation>> {
+            Ok(vec![observation("lane", "idle", None)])
+        }
+        fn drain_queues(
+            &mut self,
+            _stale: Duration,
+            _check_only: bool,
+            _now_millis: u64,
+        ) -> Vec<Value> {
+            vec![json!({
+                "name": "lane", "queued": 0, "typed": 0, "remaining": 0,
+                "oldest_seconds": null, "stale": false, "drain_error": null,
+                "blocked": null, "inflight": ["live-claim"],
+                "inflight_remaining": ["live-claim"], "quarantined": [],
+                "reclassified": [],
+            })]
+        }
+    }
+
+    #[test]
+    fn unsettled_inflight_work_keeps_the_pass_not_ok() {
+        // #1434: nothing is pending and nothing is stale, but the queue
+        // still holds claimed work the pass couldn't settle. That isn't a
+        // clean queue, so the pass must not read healthy.
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let report = watch_agents_once(
+            &mut InflightProbe,
+            &mut notifier,
+            &mut state,
+            1_000.0,
+            &options,
+        );
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(
+            report["queue_drains"][0]["inflight_remaining"],
+            json!(["live-claim"]),
+            "{report}"
+        );
     }
 
     /// The refusal the incident recorded (#834), verbatim but for the pane.

@@ -3987,8 +3987,14 @@ inflight-only-queue-recovery), because recovery runs inside it. An item whose
 claimant died is quarantined as possibly submitted and never retyped, a live
 claim stays with its owner, and an item whose stamps prove no input began
 returns to pending and is typed by the same pass. Each `queue_drains` row
-names the inflight items the pass found, quarantined, and left in flight, and
-`--check-only` reports them without changing anything on disk.
+names the inflight items the pass found and left in flight, along with what its
+drains quarantined and what they reclassified as delivered on transcript
+proof. Those figures, typed included, come from the drain results themselves,
+so an earlier filing under the same id never counts for a pass that sent no
+input. A queue still holding inflight work after the pass isn't a clean queue:
+`watch` reports it as a failing queue finding and `watch-agents` keeps the
+pass not ok, however young its pending work is, and `--check-only` reports the
+items the same way without changing anything on disk.
 A stale queue held by a refusal that types nothing (an unreadable composer, a
 refused recipient check, a draft in the editor; not a busy agent) is also
 escalated by `watch-agents`, once per hold, at watcher lock rank.
