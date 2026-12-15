@@ -3186,14 +3186,26 @@ class HerdrClient:
             )
             deadline = time.monotonic() + timeout
             observed: CustomProcessIdentity | None = None
+            last_failure: HerdrUnavailable | None = None
             while time.monotonic() < deadline:
-                observed = self._pane_process_identity(
-                    self.process_info(pane_id), executable, launch_image=launch_image
-                )
+                # A process mid-exec and a torn terminal-host snapshot
+                # both yield one incoherent look (#3087
+                # muse-identity-launch-failed, as enter_slot_sandbox
+                # already assumes); only the bound ends the wait.
+                try:
+                    observed = self._pane_process_identity(
+                        self.process_info(pane_id), executable,
+                        launch_image=launch_image,
+                    )
+                    last_failure = None
+                except HerdrUnavailable as exc:
+                    observed, last_failure = None, exc
                 if observed is not None:
                     break
                 self._sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             if observed is None:
+                if last_failure is not None:
+                    raise last_failure
                 raise HerdrUnavailable(
                     f"custom harness {kind!r} was not the foreground process in pane {pane_id}"
                 )
@@ -3201,13 +3213,31 @@ class HerdrClient:
                 on_observed(observed)
         finally:
             os.close(descriptor)
+        assert observed is not None
         ready = False
         hooks_waiting = False
         hooks_answered = False
         hooks_refused_noted = False
+        last_failure = None
+
+        def unsettled(exc: HerdrUnavailable) -> None:
+            # One look that did not settle (#3087). A pinned process
+            # the kernel proves dead is the exception: no later look
+            # revives it, so that failure stands at once. Anything
+            # else waits, and the bound reports this last look.
+            nonlocal last_failure
+            if self.process_liveness(observed) == "dead":
+                raise exc
+            last_failure = exc
+            self._sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
         while time.monotonic() < deadline:
-            self.verify_custom_harness(pane_id, kind, observed)
-            screen = self.read(pane_id, source="visible", lines=200)
+            try:
+                self.verify_custom_harness(pane_id, kind, observed)
+                screen = self.read(pane_id, source="visible", lines=200)
+            except HerdrUnavailable as exc:
+                unsettled(exc)
+                continue
             if muse_trust_prompt(screen) and "--trust-workspace" not in arguments:
                 raise HerdrUnavailable(
                     f"{kind} workspace trust prompt requires human attention; no input was submitted"
@@ -3216,33 +3246,52 @@ class HerdrClient:
             # started is answered per policy (#1932): select the policy's
             # option, confirm, then keep waiting for the composer. A
             # looser match only names the wait, as before (#1893), and a
-            # near-miss is reported once and never answered.
+            # near-miss is reported once and never answered. The answer
+            # re-reads the strict dialog before every key, so a failed
+            # look inside it may simply be taken again (#3087).
+            answered_now = False
             if kind == "muse" and hooks_trust is not None:
                 if muse_hooks_trust_dialog(screen):
                     if not hooks_answered:
-                        count = self.answer_hooks_trust_dialog(
-                            pane_id, hooks_trust, deadline=deadline,
-                        )
+                        try:
+                            count = self.answer_hooks_trust_dialog(
+                                pane_id, hooks_trust, deadline=deadline,
+                            )
+                        except HerdrUnavailable as exc:
+                            unsettled(exc)
+                            continue
                         if count is not None:
                             hooks_answered = True
+                            answered_now = True
                             if on_hooks_trust is not None:
                                 on_hooks_trust(hooks_trust, count)
-                            continue
                 elif muse_hooks_trust_prompt(screen) and not hooks_refused_noted:
                     hooks_refused_noted = True
                     if on_hooks_trust_refused is not None:
                         on_hooks_trust_refused()
+            if answered_now:
+                last_failure = None
+                continue
             hooks_waiting = muse_hooks_trust_prompt(screen)
             # An arrow alone is also used by choice dialogs. Muse's idle screen couples its
             # composer marker with exactly one status footer, whatever its mode says.
             # The process generation is pinned and re-verified around every
             # read, so the headerless verified-process proof applies: a
             # resumed Muse scrolls its version header off screen (#946).
+            last_failure = None
             ready = muse_verified_process_idle_composer(screen)
             if ready:
+                try:
+                    self.verify_custom_harness(pane_id, kind, observed)
+                except HerdrUnavailable as exc:
+                    ready = False
+                    unsettled(exc)
+                    continue
                 break
             self._sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         if not ready:
+            if last_failure is not None:
+                raise last_failure
             if hooks_waiting:
                 raise HerdrUnavailable(
                     f"pane {pane_id} is waiting: hooks trust ({kind} plugin-hooks trust prompt "
@@ -3251,8 +3300,14 @@ class HerdrClient:
             raise HerdrUnavailable(
                 f"custom harness {kind!r} did not reach a verified idle composer in pane {pane_id}"
             )
-        self.verify_custom_harness(pane_id, kind, observed)
-        self.report_pane_agent(pane_id, kind, "idle")
+        while True:
+            try:
+                self.report_pane_agent(pane_id, kind, "idle")
+                break
+            except HerdrUnavailable as exc:
+                if time.monotonic() >= deadline:
+                    raise exc
+                unsettled(exc)
         return observed
 
     def start_pane_agent_in_box(

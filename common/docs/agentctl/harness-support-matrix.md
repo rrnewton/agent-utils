@@ -1188,8 +1188,15 @@ and remedy (`HarnessAdapter::launch_failure` in
   the `--no-daemon` relaunch (for example `--harness-arg=--no-daemon`);
   the flag is reported, never added silently (#1553, landed 8a0d30a5).
   Other launch backends keep the generic launch error.
-- **Claude Code, Muse, Unknown TUI, Headless**: none — the generic
-  launch error stands.
+- **Muse**: none as a screen hint, with the generic error now kept
+  honest (#3087 muse-identity-launch-failed, both editions). The
+  custom-pane launch takes identity and screen looks until its bound,
+  so one torn snapshot or failed read is not `launch_failed`, while a
+  kernel-dead pin fails at once; an environment-bearing record keeps
+  a fixed reason label in place of the omitted raw error.
+- **Claude Code, Unknown TUI, Headless**: none — the generic launch
+  error stands, with that same fixed label on an interactive
+  environment-bearing record.
 
 ### Launch-env replay
 

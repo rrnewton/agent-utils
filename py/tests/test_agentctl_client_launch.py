@@ -42,7 +42,7 @@ from agentctl.client import (
     muse_verified_process_prompt_transcript_count,
     muse_verified_process_turn_running,
 )
-from agentctl.errors import HerdrUnavailable
+from agentctl.errors import HerdrUnavailable, launch_failure_class
 from agentctl.procstat import ProcessStat, parse_process_stat
 import pytest
 
@@ -1095,6 +1095,91 @@ def test_custom_muse_launch_names_the_hooks_trust_dialog_and_never_answers_it() 
     # Nothing was typed and no agent was reported: the dialog is only named.
     assert not any(call[1:3] == ["pane", "report-agent"] for call in calls)
     assert not any(call[1:2] == ["pane"] and "send" in call[2] for call in calls)
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="Linux pidfd identity required")
+def test_custom_muse_launch_rides_out_transient_identity_looks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #3087 muse-identity-launch-failed: one torn process-info look, one
+    # look whose foreground group disagrees, and one failed screen read
+    # inside the startup bound are observations that did not settle, not
+    # a failed launch. The bound still ends a launch whose identity
+    # never settles, naming that last look rather than the composer.
+    executable = tmp_path / "muse"
+    shutil.copyfile("/usr/bin/sleep", executable)
+    executable.chmod(0o700)
+    process = subprocess.Popen([str(executable), "30"], start_new_session=True)
+    try:
+        while os.readlink(f"/proc/{process.pid}/exe") != str(executable):
+            time.sleep(0.01)
+        good = ProcessInfo("p1", 10, process.pid, ((
+            process.pid, "muse", f"{executable} 30", str(executable), str(executable)),))
+        torn = replace(good, foreground_pgid=process.pid + 1)
+        screen = ("Muse Code 1.4.24\n────────────────\n❯\n────────────────\n"
+                  "short · xhigh · /work/project · YOLO\n")
+
+        def client(looks: list[object], reads: list[object]) -> HerdrClient:
+            made = HerdrClient(herdr_bin="fixture-herdr", run=Runner({}))
+            monkeypatch.setattr(made, "_harness_executable", lambda _kind: str(executable))
+
+            def process_info(_pane: str) -> ProcessInfo:
+                look = looks.pop(0) if looks else good
+                if isinstance(look, Exception):
+                    raise look
+                return look  # type: ignore[return-value]
+
+            def read(_pane: str, *, source: str = "visible",
+                     lines: int | None = None) -> str:
+                del source, lines
+                found = reads.pop(0) if reads else screen
+                if isinstance(found, Exception):
+                    raise found
+                return found  # type: ignore[return-value]
+
+            monkeypatch.setattr(made, "process_info", process_info)
+            monkeypatch.setattr(made, "read", read)
+            return made
+
+        observed: list[CustomProcessIdentity] = []
+        identity = client(
+            [HerdrUnavailable("pane process-info p1: server_unavailable"), good, torn],
+            [HerdrUnavailable("pane read p1: server_unavailable")],
+        ).start_pane_agent("worker", "muse", "p1", (), timeout=5,
+                           on_observed=observed.append)
+        assert observed == [identity] and identity.pid == process.pid
+        # Identity that never settles fails at the bound as itself.
+        unsettled = client([good], [])
+        # First look pins the real process; every later look is torn.
+        looks: list[object] = [good]
+        monkeypatch.setattr(
+            unsettled, "process_info",
+            lambda _pane: looks.pop(0) if looks else torn)
+        with pytest.raises(HerdrUnavailable, match="not the foreground process"):
+            unsettled.start_pane_agent("worker", "muse", "p1", (), timeout=0.3)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_launch_failure_class_keeps_the_reason_and_never_the_message() -> None:
+    # #3087: an environment-bearing record keeps a fixed label only.
+    secret = "literal-sensitive-value"
+    cases = {
+        f"pane p1 is waiting: hooks trust ({secret})": "waiting: hooks trust",
+        f"muse workspace trust prompt requires human attention {secret}": "workspace trust prompt",
+        f"custom harness 'muse' did not reach a verified idle composer {secret}": "readiness timeout",
+        f"the slot relay program in pane p1 exited during startup {secret}": "process exited",
+        f"started agent native session changed during identity commit {secret}": "native session identity",
+        f"custom harness 'muse' is not the foreground process {secret}": "process identity",
+        f"refusing pane p1: cwd is elsewhere {secret}": "pane or workspace identity",
+        f"refusing unsafe muse executable {secret}": "executable",
+        f"pane read p1: server_unavailable {secret}": "terminal host unavailable",
+        f"something else entirely {secret}": "other launch failure",
+    }
+    for message, label in cases.items():
+        assert launch_failure_class(message) == label
+        assert secret not in launch_failure_class(message)
 
 
 _HOOKS_OPTIONS = ("Review hooks", "Trust all and continue", "Continue without trusting")

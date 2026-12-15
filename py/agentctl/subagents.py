@@ -60,6 +60,7 @@ from agentctl.client import (
 from agentctl.errors import (
     AgentDeliveryError, AgentRefused, HerdrRunError, HerdrUnavailable, InputExpectationFailed,
     MisrouteRecovered, ProbableMisroute, RecipientChanged, RecoveryAction, _with_recovery,
+    launch_failure_class,
 )
 from agentctl.profiles import (
     DIRECT_REPORT_WARNING_AT,
@@ -6313,7 +6314,8 @@ class ManagedAgents:
                 except (HerdrRunError, ValueError, OSError) as exc:
                     record.lifecycle = "launch_failed"
                     record.error = (
-                        "launch failed with caller-supplied environment; "
+                        "launch failed with caller-supplied environment "
+                        f"({launch_failure_class(str(exc))}); "
                         "details omitted from status"
                         if environment else str(exc)
                     )

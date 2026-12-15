@@ -35,7 +35,7 @@ use crate::client::{
     HerdrClient, HooksTrustAnswer, MuseModelAnswer, MusePasteDrawn, Pane, PaneShellProof,
     ProcessLiveness, ReexecutedCommand,
 };
-use crate::error::{AdapterError, AdapterErrorKind};
+use crate::error::{launch_failure_class, AdapterError, AdapterErrorKind};
 use crate::sender_header::RawSlashProvenance;
 use crate::submission::{GuardedInput, GuardedPrompt, Submission};
 
@@ -14727,8 +14727,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             record.error = Some(if options.environment.is_empty() {
                 error.to_string()
             } else {
-                "launch failed with caller-supplied environment; details omitted from status"
-                    .to_owned()
+                format!(
+                    "launch failed with caller-supplied environment ({}); details omitted from status",
+                    launch_failure_class(&error.to_string())
+                )
             });
             self.save(&record)?;
             return Err(fail(format!("launch of {agent_name:?} failed: {error}; record and any created tab retained at {}", agent_queue::error::display_path(&directory))));
@@ -29523,7 +29525,7 @@ fi
         assert_eq!(record.lifecycle, "launch_failed");
         assert_eq!(
             record.error.as_deref(),
-            Some("launch failed with caller-supplied environment; details omitted from status")
+            Some("launch failed with caller-supplied environment (other launch failure); details omitted from status")
         );
         assert!(!serde_json::to_string(&record).unwrap().contains(secret));
     }

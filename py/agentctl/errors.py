@@ -119,6 +119,52 @@ def resend_decision(exc: AgentDeliveryError) -> str:
             "it reached the pane")
 
 
+def launch_failure_class(message: str) -> str:
+    """One fixed label for a launch failure, safe beside an environment.
+
+    A record whose launch carried caller or profile environment omits
+    the raw error, because a terminal host may echo a value back. The
+    omission used to take the reason with it, so a later reader saw
+    only ``launch_failed`` (#3087 muse-identity-launch-failed). This
+    returns one of the fixed labels below, chosen by agentctl's own
+    phrases, and never any part of ``message``.
+    """
+    classes = (
+        ("waiting: hooks trust", ("waiting: hooks trust",)),
+        ("workspace trust prompt", ("trust prompt", "waiting for human attention")),
+        ("readiness timeout", (
+            "did not reach a verified idle composer",
+            "did not reach an idle screen",
+            "did not reach a recognisable composer",
+            "startup timeout", "did not return to a wrkslots-boxed shell",
+            "did not return to its shell prompt")),
+        ("process exited", ("exited during startup", "died during startup")),
+        ("native session identity", (
+            "native session", "native conversation",
+            "expected exactly one live pane for session")),
+        ("process identity", (
+            "foreground process", "identity changed",
+            "multiple matching custom harness processes", "custom process",
+            "no slot relay program", "not running behind the slot relay",
+            "relayed harness process changed")),
+        ("pane or workspace identity", (
+            "refusing pane", "workspace identity", "another workspace",
+            "pane_not_found", "no longer owns its recorded pane",
+            "is already registered as", "different pane identity",
+            "expected exact pane")),
+        ("executable", ("executable", "ELF image", "needs its runtime")),
+        ("terminal host unavailable", (
+            "pane process-info", "pane read", "pane get", "pane run",
+            "herdr returned", "Herdr response", "cannot invoke Herdr",
+            "control command timed out", "server_unavailable",
+            "tab create", "workspace list", "workspace get")),
+    )
+    for label, phrases in classes:
+        if any(phrase in message for phrase in phrases):
+            return label
+    return "other launch failure"
+
+
 class AgentPossiblySubmitted(AgentDeliveryError):
     """Injection may have succeeded; automatic retry could duplicate a turn."""
 

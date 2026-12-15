@@ -1303,6 +1303,18 @@ resumed Codex launch (`resume ID`) is accepted when Herdr reports Codex working
 in the launched pane, any native session Herdr reports is the resumed one, and
 the same pinned harness process stays the pane's only foreground process.
 
+A Muse pane launch takes its identity and screen looks until the
+startup bound, in both editions (#3087 muse-identity-launch-failed).
+One torn process snapshot, one look whose foreground group disagrees,
+or one failed screen read did not settle, so none of them ends the
+launch; a pinned process the kernel proves dead still fails at once,
+and a bound that expires on an unsettled look reports that look
+instead of a missing composer. A record whose launch carried caller
+or profile environment still omits the raw error, but it now keeps a
+fixed reason label — readiness timeout, process identity, native
+session identity, and the like — so `launch_failed` is never the
+whole story.
+
 For a record that still ended as `launch_failed` while its harness runs:
 
 ```sh

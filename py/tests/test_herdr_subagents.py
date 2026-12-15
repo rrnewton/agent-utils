@@ -2038,7 +2038,8 @@ def test_failed_launch_status_does_not_retain_environment_values(
     record = manager.get("worker")
     assert record.lifecycle == "launch_failed"
     assert record.error == (
-        "launch failed with caller-supplied environment; details omitted from status"
+        "launch failed with caller-supplied environment "
+        "(workspace trust prompt); details omitted from status"
     )
     assert secret not in json.dumps(manager.status("worker"))
 

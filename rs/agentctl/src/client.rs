@@ -3075,6 +3075,28 @@ impl HerdrClient {
         Ok(Some(block.count))
     }
 
+    /// One launch look that did not settle (#3087
+    /// muse-identity-launch-failed): remember it and pace the next
+    /// look, because only the startup bound ends the wait. A pinned
+    /// process the kernel proves dead is the exception, since no
+    /// later look revives it and that failure stands at once.
+    fn launch_unsettled(
+        &self,
+        observed: &CustomProcessIdentity,
+        deadline: Instant,
+        last_failure: &mut Option<AdapterError>,
+        error: AdapterError,
+    ) -> Result<()> {
+        if self.process_liveness(observed) == ProcessLiveness::Dead {
+            return Err(error);
+        }
+        *last_failure = Some(error);
+        thread::sleep(
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        Ok(())
+    }
+
     /// Launch an otherwise unsupported TUI through one exact pane.
     ///
     /// This path never supplies input to a workspace-trust prompt. It proves
@@ -3195,8 +3217,19 @@ impl HerdrClient {
         )?;
         let deadline = Instant::now() + timeout;
         let mut observed = None;
+        let mut last_failure = None;
         while Instant::now() < deadline {
-            observed = self.custom_harness_observed(pane_id, &executable, &|| false)?;
+            // A process mid-exec, a short-lived helper, and a torn
+            // terminal-host snapshot all yield one incoherent look
+            // (#3087, as enter_slot_sandbox already assumes); only
+            // the bound ends the wait, reporting that last look.
+            match self.custom_harness_observed(pane_id, &executable, &|| false) {
+                Ok(found) => {
+                    observed = found;
+                    last_failure = None;
+                }
+                Err(error) => last_failure = Some(error),
+            }
             if observed.is_some() {
                 break;
             }
@@ -3204,11 +3237,15 @@ impl HerdrClient {
                 Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
-        let observed = observed.ok_or_else(|| {
-            AdapterError::unavailable(format!(
-                "custom harness {kind:?} was not the foreground process in pane {pane_id}"
-            ))
-        })?;
+        let observed = match (observed, last_failure) {
+            (Some(observed), _) => observed,
+            (None, Some(error)) => return Err(error),
+            (None, None) => {
+                return Err(AdapterError::unavailable(format!(
+                    "custom harness {kind:?} was not the foreground process in pane {pane_id}"
+                )))
+            }
+        };
         // Persist before trust/readiness/report checks. If any later step fails, stop still has
         // enough kernel identity to close only this observed process's pane.
         persist_identity(observed.clone())?;
@@ -3216,13 +3253,28 @@ impl HerdrClient {
         let mut hooks_waiting = false;
         let mut hooks_answered = false;
         let mut hooks_refused_noted = false;
-        while Instant::now() < deadline {
-            if !self.recorded_custom_harness_observed(pane_id, &observed, &|| false)? {
-                return Err(AdapterError::unavailable(format!(
-                    "custom harness {kind:?} identity changed before readiness in pane {pane_id}"
-                )));
+        let mut last_failure = None;
+        // The pinned identity as one look: the recorded process in
+        // the pane's foreground, or the failure that look produced.
+        let identity_look = |client: &Self, phase: &str| -> Result<()> {
+            if client.recorded_custom_harness_observed(pane_id, &observed, &|| false)? {
+                Ok(())
+            } else {
+                Err(AdapterError::unavailable(format!(
+                    "custom harness {kind:?} identity changed {phase} in pane {pane_id}"
+                )))
             }
-            let screen = self.read(pane_id, "visible", Some(200))?;
+        };
+        while Instant::now() < deadline {
+            let screen = match identity_look(self, "before readiness")
+                .and_then(|()| self.read(pane_id, "visible", Some(200)))
+            {
+                Ok(screen) => screen,
+                Err(error) => {
+                    self.launch_unsettled(&observed, deadline, &mut last_failure, error)?;
+                    continue;
+                }
+            };
             if muse_trust_prompt(&screen)
                 && !arguments.iter().any(|value| value == "--trust-workspace")
             {
@@ -3234,17 +3286,31 @@ impl HerdrClient {
             // started is answered per policy (#1932): select the policy's
             // option, confirm, then keep waiting for the composer. A
             // looser match only names the wait, as before (#1893), and a
-            // near-miss is reported once and never answered.
+            // near-miss is reported once and never answered. The answer
+            // re-reads the strict dialog before every key, so a failed
+            // look inside it may simply be taken again (#3087).
+            let mut answered_now = false;
             if kind == "muse" {
                 if let Some(hooks) = hooks_trust.as_mut() {
                     if muse_hooks_trust_dialog(&screen) {
                         if !hooks_answered {
-                            if let Some(count) =
-                                self.answer_hooks_trust_dialog(pane_id, hooks.decision, deadline)?
+                            match self.answer_hooks_trust_dialog(pane_id, hooks.decision, deadline)
                             {
-                                hooks_answered = true;
-                                (hooks.answered)(hooks.decision, count);
-                                continue;
+                                Ok(Some(count)) => {
+                                    hooks_answered = true;
+                                    answered_now = true;
+                                    (hooks.answered)(hooks.decision, count);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    self.launch_unsettled(
+                                        &observed,
+                                        deadline,
+                                        &mut last_failure,
+                                        error,
+                                    )?;
+                                    continue;
+                                }
                             }
                         }
                     } else if muse_hooks_trust_prompt(&screen) && !hooks_refused_noted {
@@ -3253,19 +3319,34 @@ impl HerdrClient {
                     }
                 }
             }
+            if answered_now {
+                last_failure = None;
+                continue;
+            }
             hooks_waiting = muse_hooks_trust_prompt(&screen);
             // The process generation is pinned and re-verified around every
             // read, so the headerless verified-process proof applies: a
             // resumed Muse scrolls its version header off screen (#946).
+            last_failure = None;
             ready = muse_verified_process_idle_composer(&screen);
             if ready {
-                break;
+                match identity_look(self, "before report") {
+                    Ok(()) => break,
+                    Err(error) => {
+                        ready = false;
+                        self.launch_unsettled(&observed, deadline, &mut last_failure, error)?;
+                        continue;
+                    }
+                }
             }
             thread::sleep(
                 Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
             );
         }
         if !ready {
+            if let Some(error) = last_failure {
+                return Err(error);
+            }
             return Err(AdapterError::unavailable(if hooks_waiting {
                 format!(
                     "pane {pane_id} is waiting: hooks trust ({kind} plugin-hooks trust prompt \
@@ -3277,27 +3358,30 @@ impl HerdrClient {
                 )
             }));
         }
-        if !self.recorded_custom_harness_observed(pane_id, &observed, &|| false)? {
-            return Err(AdapterError::unavailable(format!(
-                "custom harness {kind:?} identity changed before report in pane {pane_id}"
-            )));
+        loop {
+            match self.call_ok(
+                &strings(&[
+                    "pane",
+                    "report-agent",
+                    pane_id,
+                    "--source",
+                    "agentctl",
+                    "--agent",
+                    kind,
+                    "--state",
+                    "idle",
+                    "--message",
+                    "agentctl custom harness",
+                ]),
+                &format!("report custom agent {pane_id}"),
+            ) {
+                Ok(()) => break,
+                Err(error) if Instant::now() < deadline => {
+                    self.launch_unsettled(&observed, deadline, &mut last_failure, error)?;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        self.call_ok(
-            &strings(&[
-                "pane",
-                "report-agent",
-                pane_id,
-                "--source",
-                "agentctl",
-                "--agent",
-                kind,
-                "--state",
-                "idle",
-                "--message",
-                "agentctl custom harness",
-            ]),
-            &format!("report custom agent {pane_id}"),
-        )?;
         Ok(())
     }
     /// Run one literal executable through `pane run` and pin its foreground process identity.
@@ -7445,6 +7529,117 @@ elif args[:2] == ["pane", "send-keys"]:
             .client()
             .verify_custom_harness("pane", "muse", Some(&identity))
             .expect("verification uses the recorded image, not the replaced pathname");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn custom_launch_rides_out_transient_identity_looks() {
+        // #3087 muse-identity-launch-failed, as the Python edition: a
+        // failed process-info look, one whose foreground group
+        // disagrees, and one failed screen read inside the startup
+        // bound did not settle, so they are not a failed launch. The
+        // bound still ends a launch whose identity never settles,
+        // naming that look rather than the composer. A kind of this
+        // test's own keeps its executable override out of other tests;
+        // the custom-pane path and composer proof are Muse's.
+        let herdr = FakeExecutable::new("{}");
+        let harness = herdr.root.join("harness");
+        install_test_elf("/bin/sleep", &harness);
+        let process = spawn_long_lived_test_process(&harness);
+        let pid = process.0.id();
+        wait_until_execd(pid, &harness);
+        let good = process_info_response(pid, &harness);
+        let torn = serde_json::json!({
+            "result": {"process_info": {
+                "pane_id": "pane",
+                "foreground_process_group_id": u64::from(pid) + 1,
+                "foreground_processes": [{
+                    "pid": pid, "argv": [harness.display().to_string(), "30"]
+                }]
+            }}
+        })
+        .to_string();
+        let screen = "Muse Code 1.4.24\n────────────────\n❯\n────────────────\n\
+                      short · xhigh · /work/project · YOLO\n";
+        let script = |process_looks: &str| {
+            [
+                "args = sys.argv[1:]".to_owned(),
+                "root = pathlib.Path(__file__).parent".to_owned(),
+                "def count(name):".to_owned(),
+                "    path = root / name".to_owned(),
+                "    n = int(path.read_text()) + 1 if path.exists() else 1".to_owned(),
+                "    path.write_text(str(n))".to_owned(),
+                "    return n".to_owned(),
+                "if args[:2] == ['pane', 'process-info'] :".to_owned(),
+                "    n = count('process-count')".to_owned(),
+                process_looks.to_owned(),
+                "elif args[:2] == ['pane', 'read'] :".to_owned(),
+                "    n = count('read-count')".to_owned(),
+                "    if n == 1 and not (root / 'persistent').exists():".to_owned(),
+                "        sys.stderr.write('server_unavailable')".to_owned(),
+                "        sys.exit(1)".to_owned(),
+                format!("    sys.stdout.write({screen:?})"),
+                "else:".to_owned(),
+                "    print('{}')".to_owned(),
+            ]
+            .join("\n")
+        };
+        herdr.set_script(&script(
+            &[
+                "    if n == 1:".to_owned(),
+                "        sys.stderr.write('server_unavailable')".to_owned(),
+                "        sys.exit(1)".to_owned(),
+                format!("    print({torn:?} if n == 3 else {good:?})"),
+            ]
+            .join("\n"),
+        ));
+        // SAFETY: the fixture guard serialises these tests, and the
+        // variable names a kind no other test resolves.
+        unsafe { std::env::set_var("AGENTCTL_MUSE3087_BIN", &harness) };
+        let mut pinned = Vec::new();
+        let launched = herdr.client().start_pane_agent(
+            "worker",
+            "muse3087",
+            "pane",
+            &[],
+            Duration::from_secs(10),
+            &mut |identity| {
+                pinned.push(identity);
+                Ok(())
+            },
+            None,
+        );
+        assert!(launched.is_ok(), "{launched:?}");
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].pid, u64::from(pid));
+        // Identity that never settles fails at the bound as itself.
+        for name in ["process-count", "read-count"] {
+            let _ = fs::remove_file(herdr.root.join(name));
+        }
+        fs::write(herdr.root.join("persistent"), "").unwrap();
+        herdr.set_script(&script(&format!(
+            "    print({good:?} if n == 1 else {torn:?})"
+        )));
+        let error = herdr
+            .client()
+            .start_pane_agent(
+                "worker",
+                "muse3087",
+                "pane",
+                &[],
+                Duration::from_millis(1500),
+                &mut |_| Ok(()),
+                None,
+            )
+            .unwrap_err();
+        // SAFETY: as above.
+        unsafe { std::env::remove_var("AGENTCTL_MUSE3087_BIN") };
+        assert!(
+            error
+                .to_string()
+                .contains("identity changed before readiness"),
+            "{error}"
+        );
     }
 
     #[cfg(target_os = "linux")]

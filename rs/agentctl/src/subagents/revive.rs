@@ -6720,7 +6720,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             candidate.error = Some(if plan.options.environment.is_empty() {
                 error.to_string()
             } else {
-                "launch failed with profile environment; details omitted from status".to_owned()
+                format!(
+                    "launch failed with profile environment ({}); details omitted from status",
+                    launch_failure_class(&error.to_string())
+                )
             });
             self.save(&candidate)?;
             return Err(fail(format!("revive launch of {agent_name:?} is incomplete; staged artifacts and journal retained; inspect the candidate before rerunning `agentctl revive {agent_name}`")));

@@ -19,7 +19,7 @@ from typing import cast
 
 from agentctl import agent, launch_spec, registry_layout, sender_header
 from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, herdr_error_code, muse_hooks_trust_dialog
-from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable, RecoveryAction, _with_recovery
+from agentctl.errors import AgentDeliveryError, HerdrRunError, HerdrUnavailable, RecoveryAction, _with_recovery, launch_failure_class
 from agentctl.profiles import LaunchProfile, check_required_env, check_stored_override, configuration_root, effective_environment, enforce_safety_arguments, hooks_trust_policy, load_profiles, reasoning_arguments, require_permission_bypass, required_env_for_launch, validate_structured_harness_argument_conflicts
 from agentctl.subagents import (
     AgentRecord, ManagedAgents, _MAX_AGENT_RECORD_BYTES, _NAME, _SHA256, _bind_command,
@@ -1965,7 +1965,7 @@ def revive(manager: ManagedAgents, name: str, *, dry_run: bool = False, expected
                 _ready(manager, candidate, old, proof)
             except (HerdrRunError, OSError, ValueError) as exc:
                 candidate.lifecycle = "launch_failed"
-                candidate.error = "revive launch failed; inspect its retained terminal" if policy.environment else str(exc)
+                candidate.error = (f"revive launch failed ({launch_failure_class(str(exc))}); inspect its retained terminal" if policy.environment else str(exc))
                 manager._save(candidate)
                 raise AgentDeliveryError(f"revive launch failed; inspect {display_token_shapes(str(stage / 'agent.json'))} and its terminal; rerun `agentctl revive {name}`") from exc
         return _complete(manager, journal)
