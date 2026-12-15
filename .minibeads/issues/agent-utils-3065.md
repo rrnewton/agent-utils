@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - farmd
 created_at: 2026-12-14T21:46:08+00:00
-updated_at: 2026-12-14T21:46:08+00:00
+updated_at: 2026-12-15T09:28:47+00:00
 ---
 
 # Description
@@ -211,3 +211,267 @@ the device security call in section 2; consumer input shape and
 validation level; the cache normalisation experiment and duplicate-
 store retirement; operator and watcher names. None of these is decided
 by filing this issue, and no other machine was touched for it.
+
+## Reconciliation and next slice, 2026-12-15
+
+[spacecraft-preview] Design only, read against farmd 0.10.1; nothing
+below is implemented by this note, no machine was probed, and the
+original text above is kept as filed. Where they disagree, this
+section is the current reading: "nothing here is implemented" and
+section 2's "profiles have no device field today" are stale.
+
+### What has landed since filing
+
+- **Devices (#3066 farmd-device-profiles, 0.7.0/0.7.1).** Default-empty
+  `executor.devices`, closed allowlist of exactly `/dev/kvm` `rw`,
+  ungoverned rootless Podman at `network: "none"` only, non-empty
+  `allowed_submitters` required, probe-generated `dev-kvm` (typed
+  labels refuse), admission and per-attempt recheck, exact
+  `--device=` beside `--cap-drop=ALL`, settled `privileged` emptied,
+  and devices/capabilities/seccomp in manifest schema v2 /
+  `SANDBOX_VERSION` 2. Host, Docker, oci-runner, egress/host,
+  governed, `CONTAINER_HOST`, and HTCondor refuse by name. Recorded
+  live on one host (not the `0660 root:kvm` case, no standing worker,
+  no guest workload). Section 2's acceptance is met in code for that
+  one shape; a device on a given box remains its own owner go/no-go,
+  and device cacheability must be settled before any cache wiring.
+- **Store identity (#3067 kache-store-identity, first slice).** A
+  Python full-doctor kache section with identity, second-daemon,
+  default-store, and wrapper-without-store findings, fixture-tested.
+  Writer attribution, the GC trigger from source, budget/registered
+  bytes, the build-path refusal, the Rust half, and orphan retirement
+  remain that issue's, not this one's.
+- **Runbook and accounting that already exist.**
+  `common/docs/farmd/OPERATIONS.md` carries the passive-worker
+  checklist and the honest disk arithmetic; setup timings (cache
+  state, bundle bytes, fetch/hash/clone/checkout/verify ms) ride the
+  terminal reason; a governed `/work` is an ext4 image of the declared
+  bytes; the opt-in bundle cache is quota- and count-bounded; finished
+  attempts are pruned to the newest 20 and, governed, inside the disk
+  left by running declarations and the whole cache quota.
+- **Pure contracts, unwired.** `manifest.rs` `cached-dev` (shared
+  kache store plus persistent target, network `none`, dev-only
+  credit) and `image_gc.rs` (dedicated filesystem, hysteresis) are
+  called by no worker path. Neither is a tier a box can be put in.
+
+### Four axes, not one tier enum
+
+Do not add a machine `tier` field or enum (`devserver` / `desktop` /
+`donor` / `untrusted`). The word tier in this issue is a storage
+location; the other distinctions already have owners, and they vary
+independently — a desktop can be trusted, a devserver governed or
+not, an untrusted node either shape. One enum would either duplicate
+them or, worse, start granting by tier.
+
+1. **Governor profile and presence** (`governor.rs`, optional;
+   absence is ungoverned). `devserver`: 50% CPU/memory floor ramping
+   to 90% on proven idle, no-session may count as idle. `desktop`:
+   0% floor (payloads frozen, setup/collection uncapped supervisor
+   work), no-session is not idle. Unknown presence never means idle
+   in either. These are envelope defaults an operator may override
+   within bounds; they confer no trust, device, cache, or network.
+2. **Trust**, from credential and enrollment, never worker-asserted
+   (`Trust` in `quarantine.rs`; OSS_HANDOFF tiers 0–3). Shipped pull
+   workers are trusted machines running trusted code; HTCondor
+   execute nodes are the untrusted tier (no devices, no bundle or
+   compiler cache, checked one-upload outputs); untrusted donors are a
+   different, unbuilt system (public work, quorum or a checker).
+   "Desktop donor" names nothing shipped: a donated desktop is
+   either a trusted governed pull worker or tier 3, and calling it a
+   tier must not blur which.
+3. **Profile/executor** (worker-administered): host (trusted
+   same-UID code, accident boundary), digest-pinned container,
+   network, cpuset, and explicit device grants default empty. A job
+   names a profile, never a device, store, or command. **No blanket
+   privileged, and no device, capability, cache, or network grant by
+   governor profile, trust, or storage tier alone** — each is named
+   in the profile or refused, default off.
+4. **Storage tiers**, below: where bytes live, who owns and deletes
+   them. Placement on a tier grants a job nothing.
+
+One collision the axes expose: the checklist's passive worker is
+governed and capped, but a device grant today is ungoverned only
+(`device-governed-unproven`). A KVM workload therefore cannot be both
+governed and device-granted; proving the governed device cgroup or
+accepting an ungoverned box is a decision, not a config spelling.
+
+### Storage tiers as shipped, and the gaps
+
+`disk_bytes` is one asserted number, not a detected filesystem and not
+the sum of these tiers. Admission compares running declarations with
+it and reads no `statvfs`; no disk floor is enforced before admission.
+
+- **Durable state and credentials.** Worker `state_dir` (0700, one
+  worker per directory) and credentials under
+  `~/.local/state/farmd/credentials/`, local and excluded from sync.
+  Owner: the operator. Nothing reaps it; custody never proven removed
+  is never pruned. Server state is its own tier on its own box
+  (`--max-state-bytes` and friends, OPERATIONS) and is not worker
+  scratch however the boxes are co-located.
+- **Image store.** Per-profile Podman `storage_root` where set, else
+  the runtime's resolved store, which may be shared with non-farm
+  work. Unbounded by farmd: it never pulls or prunes, image GC is
+  unwired, and removal is a drained operator act against named
+  digests. Budget current plus rollback plus next seed. A shared
+  default store is two owners on one tier; a passive worker should
+  name `storage_root` or record the sharing as a departure.
+- **Bundle cache.** `state_dir/bundles/`, opt-in (`bundle_cache_bytes`
+  default 0, at most `disk_bytes`), content-hash keyed with no
+  submitter in the key, oldest-used eviction, no TTL, never
+  advertised. Trusted pull worker only: containers cannot reach it,
+  host profiles are same-UID code that can read all of state, and
+  HTCondor/donor tiers get none. Admission does not reserve for it,
+  so governed bounded bytes worst-case at `disk_bytes +
+  bundle_cache_bytes` (full declarations beside a full cache,
+  retention then pruned to nothing), not `disk_bytes`.
+- **Attempt scratch.** `state_dir/attempts/<job>-g<n>/`: checkout,
+  work, log. One directory per attempt, never shared. Hard-bounded
+  only where governed, and then only `/work` (ext4 image of the
+  declaration); checkout, setup, and log are outside every
+  declaration on every shape, ungoverned container and host disk have
+  no quota, and ungoverned retention bounds a count of directories of
+  any size. Container `/tmp` and friends are bounded tmpfs charged to
+  payload memory, not disk. This is section 3's unmeasured tier: no
+  peak or final scratch bytes are recorded anywhere.
+- **Compiler cache and target.** Absent from farm version 1, below.
+  On the box generally it is #3067 kache-store-identity's tier, with
+  a budget that includes its eviction trigger; farmd neither knows
+  nor bounds it.
+
+Same-filesystem placement is an operator fact farmd does not check:
+state, bundles, and attempts are one tree by default (a mount can
+still split them), while `storage_root` and any compiler store may
+or may not join them.
+Reflink/dedup between checkout, target, and store is possible only
+where they do, and is a reason to report the layout, not to promise
+a speedup.
+
+### Kache and target sharing, if it is ever earned
+
+The issue/design do tie it in, and the answer is already mostly
+settled in the unwired `cached-dev` contract — restated here so this
+tracker does not re-decide it:
+
+- **No kache in farm v1** (#3067 kache-store-identity acceptance),
+  and no wiring until the normalisation/hit measurement in section 1
+  earns it. Note the tension to resolve then, not now: the manifest
+  pins path normalisation and the build-script cache to `0`, so a
+  measurement that only pays with normalisation on is a manifest and
+  trust change, not a config flag. Fixed in-container `/checkout` and
+  `/cache/...` mounts may make exact-path hits likelier than the
+  1-in-78 slot measurement; that is a hypothesis for the measurement,
+  not evidence.
+- **Shared store, per-worker target — never the reverse, never
+  cross-trust.** One kache store per filesystem under its own custody
+  unit (farmd never starts, creates, prunes, or repairs it, and
+  refuses rather than degrades when unit or store is absent); the
+  persistent target derived from worker slot, profile fingerprint,
+  and submitter credential, so no two live attempts and no two
+  submitters share a root, bounded by `max_bytes` between attempts.
+  Trusted submitters only, network `none`, wrapper from the pinned
+  image, whole store identity exported or no wrapper, inherited
+  `RUSTC_WRAPPER`/`KACHE_*` dropped first. HTCondor, donor, host, and
+  hermetic profiles get neither.
+- **Credit does not follow the bytes.** Cache contents are undeclared
+  mutable inputs: dev-only, no farm cache entry, no verification
+  replica, no ledger credit, however many replicas agree. A shared
+  store is also a shared poisoning and existence surface among the
+  trusted submitters who may use it; per-submitter targets do not
+  undo that, and a box whose submitters must not see each other's
+  build residue does not enable `cached-dev` at all.
+- **The host-profile leak, named.** Container jobs get image
+  environment plus thread caps, but a host payload inherits the
+  worker's environment — so a unit carrying `RUSTC_WRAPPER=kache`
+  without `KACHE_CACHE_DIR` writes farm jobs into the default store
+  today, against section 1's "a farm job names no store". Scrubbing,
+  refusing, or exporting the whole identity each break a different
+  trusted operator's working setup, and #3067
+  kache-store-identity already holds the build-path refusal as an
+  owner decision on unverifiable identity. Recorded here so the
+  passive-worker checklist is not read as covering it; not decided.
+
+### Code slice 1, decision-free: doctor names the tiers
+
+The smallest slice that needs no owner number, new config, wire
+change, or admission change: `farmd doctor --config FILE` gains
+storage lines for the config it already loads, so the checklist's
+"budget each box in writing" starts from resolved facts instead of
+prose. Not built here — unrun code beside a design note would still
+owe a version, docs, and tests, and the shape below is the contract
+for whoever builds and runs it.
+
+Read-only describes only the new storage probe, not doctor as a
+whole. The existing governed `ext4-image` doctor already calls
+`secure_state_root` before its mount probe (#3079
+farmd-doctor-state-permissions): an absent `state_dir` is created
+mode 700, an existing wider one is refused by name without being
+probed under, and on success the probe writes a minimum image under
+the root. Ordering is therefore part of
+the contract: compute and print the storage lines after the
+existing governor lines and before the profile reports. A governed
+`ext4-image` root that doctor just created is thus reported present,
+never missing-then-created; if creating or probing it was refused,
+the lines report whatever exists then, beside that nonzero verdict.
+The storage probe itself creates nothing — no `state_dir`, bundles,
+attempts, or `storage_root` — so those tiers stay missing where they
+were missing, and running before the profile reports keeps a runtime
+probe from changing a `storage_root` before it is named.
+
+- One line per tier the config names: `state_dir`, bundles (quota, or
+  off), attempts, and each distinct profile `storage_root`; a
+  container profile without one says its image store is the runtime's
+  resolved store (already in that profile's doctor report), shared
+  and unbounded by farmd. No kache line: farmd has no store in v1, and
+  inventing a probe here duplicates #3067 kache-store-identity.
+- Per line: path as configured, present or missing (missing is named,
+  never created by the storage probe, and its filesystem read from
+  the nearest existing ancestor, said as such), filesystem identity
+  (`st_dev`) so same/different filesystem is read off the report, and `statvfs`
+  capacity and available bytes. Reuse `image_gc.rs`'s usage reading
+  rather than a second `statvfs` wrapper; its GC policy stays unwired.
+- The arithmetic, stated once: governed bounded worst case
+  `disk_bytes + bundle_cache_bytes` plus running checkout/setup/log
+  and the image store outside it; ungoverned, "no hard disk quota:
+  declarations are accounting, retention is 20 directories of any
+  size". Available bytes under the bounded worst case is a named
+  finding on the line, not a doctor failure — the filesystem may be
+  shared, the cache empty, or the operator's budget deliberately
+  larger than today's free space, and doctor cannot tell. Nothing
+  walks attempts or bundles: present-bytes accounting on an unbounded
+  tree is its own bounded-walk design, and `attempt_bytes` already
+  shows the apparent-vs-sparse trap.
+- No environment line. Doctor's own environment is not the unit's,
+  so naming `RUSTC_WRAPPER` here would certify the wrong process;
+  the host-profile leak above belongs in the worker or its unit
+  template, under the owner decision.
+- Tests, fixture-only: governed config with cache on (worst case is
+  the sum), cache off, ungoverned wording, shared vs distinct
+  `storage_root`, profile without one. A missing `state_dir` is
+  tested only where doctor creates nothing — ungoverned, and governed
+  with `disk_quota: "none"` — named missing in both and still absent
+  afterwards; the governed `ext4-image` case instead pins the
+  ordering above (an absent pinned `fuse2fs`, as the existing doctor
+  test uses, so the mount probe refuses by name): `state_dir` reported
+  present at mode 700 because the existing doctor created it, bundles
+  and attempts named missing and still absent. Default doctor without
+  `--config` byte-identical.
+
+Explicitly not slice 1, each gated: admission disk floor or
+`statvfs` refusal (an owner number and a shared-filesystem policy —
+whose free bytes may a worker claim?); scratch-byte measurement
+(final bytes are cheap, peak needs sampling or a quota filesystem,
+and either changes what a terminal reason carries; section 3's cold
+measurement should say which it needs before code guesses); bundle
+cache reserved in admission (changes shipped capacity semantics);
+image-GC wiring; any tier, `privileged`, or cache config field.
+
+### Decisions still needed
+
+The original list stands, minus the device code shape, plus: governed
+device cgroup proof versus an ungoverned device box; host-profile
+compiler-wrapper inheritance (scrub, refuse, or whole identity, with
+#3067 kache-store-identity); admission disk floor and shared-filesystem
+claim; peak versus final scratch measurement and the one cold consumer
+job that sizes it; normalisation-on if the kache measurement only pays
+that way; device cacheability before cache wiring. Slice 1 above needs
+none of these.
