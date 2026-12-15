@@ -91,9 +91,11 @@ desired:
 ./fetch_agent_logs.sh --min-free-bytes 10737418240
 ```
 
-The reserve is checked before every transfer against a refreshed, conservative
-full-source estimate, so it can intentionally block an incremental transfer
-that might in practice need less space. A blocked operation still gets a
+The reserve is checked before every transfer, and again against a refreshed
+estimate, by expected growth: the source estimate minus the regular bytes
+already archived for that root, floored at zero. A mostly archived root is
+not judged as if copied from scratch; a refusal names the source, archived,
+growth, headroom, and reserve bytes. A blocked operation still gets a
 complete result row. Required-source absence, reachability failures, source
 disappearance after a successful probe, rsync failures, and post-copy failures
 are distinct statuses.

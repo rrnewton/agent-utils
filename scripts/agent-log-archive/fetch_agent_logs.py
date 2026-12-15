@@ -2898,6 +2898,42 @@ def _manifest_after_transfer(
     return scan
 
 
+def _capacity_refusal(
+    estimated_bytes: int | None,
+    existing_bytes: int,
+    free_bytes: int,
+    reserve_bytes: int,
+    *,
+    refreshed: bool = False,
+) -> str | None:
+    """Why a transfer does not fit, judged by expected growth (#2079).
+
+    The archive already holds ``existing_bytes`` of regular files for this
+    root, so an incremental pull grows by the source estimate minus that,
+    floored at zero, not by the whole source tree.
+    """
+    if reserve_bytes <= 0:
+        return None
+    if free_bytes < reserve_bytes:
+        return (
+            f"capacity preflight blocked transfer: {free_bytes} free bytes is "
+            f"below the {reserve_bytes} byte reserve"
+        )
+    if estimated_bytes is None:
+        return None
+    headroom = free_bytes - reserve_bytes
+    growth = max(estimated_bytes - existing_bytes, 0)
+    if growth <= headroom:
+        return None
+    label = "refreshed source size" if refreshed else "estimated source size"
+    return (
+        f"capacity preflight blocked transfer: {label} {estimated_bytes} "
+        f"with {existing_bytes} bytes already archived expects {growth} "
+        f"bytes of growth, exceeding {headroom} free bytes after "
+        f"the {reserve_bytes} byte reserve"
+    )
+
+
 def execute_transfer_operation(
     archive_dir: Path,
     state_dir: Path,
@@ -2915,24 +2951,23 @@ def execute_transfer_operation(
         f"{operation.root.archive_name} <- {operation.machine.host}:{operation.source}"
     )
     current_disk = disk_snapshot(archive_dir)
-    headroom = max(current_disk.free - options.min_free_bytes, 0)
-    estimate_exceeds_headroom = (
-        options.min_free_bytes > 0
-        and initial_probe.estimated_bytes is not None
-        and initial_probe.estimated_bytes > headroom
+    # A reserve already breached refuses without scanning; otherwise the
+    # destination is scanned first so growth, not source size, is judged.
+    below_reserve = (
+        options.min_free_bytes > 0 and current_disk.free < options.min_free_bytes
     )
-    if current_disk.free < options.min_free_bytes or estimate_exceeds_headroom:
-        if current_disk.free < options.min_free_bytes:
-            detail = (
-                f"capacity preflight blocked transfer: {current_disk.free} free bytes is "
-                f"below the {options.min_free_bytes} byte reserve"
-            )
-        else:
-            detail = (
-                f"capacity preflight blocked transfer: estimated source size "
-                f"{initial_probe.estimated_bytes} exceeds {headroom} free bytes after "
-                f"the {options.min_free_bytes} byte reserve"
-            )
+    destination_before = (
+        ManifestScan(entries=(), notices=())
+        if below_reserve
+        else scan_destination_tree(operation.destination)
+    )
+    detail = _capacity_refusal(
+        initial_probe.estimated_bytes,
+        destination_before.regular_bytes,
+        current_disk.free,
+        options.min_free_bytes,
+    )
+    if detail is not None:
         emit_warning(_warning_for_notice(operation, "capacity_preflight_blocked", detail))
         return _base_result(
             operation,
@@ -2942,10 +2977,10 @@ def execute_transfer_operation(
             detail,
             finished_utc=utc_now(),
             duration_seconds=time.monotonic() - began,
+            destination_before_bytes=destination_before.regular_bytes,
             warning_count=1,
         )
 
-    destination_before = scan_destination_tree(operation.destination)
     immediate_probe = probe_source(
         operation, estimate_size=options.min_free_bytes > 0
     )
@@ -2984,17 +3019,14 @@ def execute_transfer_operation(
         )
     resolved_source = immediate_probe.resolved_source
     refreshed_disk = disk_snapshot(archive_dir)
-    refreshed_headroom = max(refreshed_disk.free - options.min_free_bytes, 0)
-    if (
-        options.min_free_bytes > 0
-        and immediate_probe.estimated_bytes is not None
-        and immediate_probe.estimated_bytes > refreshed_headroom
-    ):
-        detail = (
-            f"capacity preflight blocked transfer: refreshed source size "
-            f"{immediate_probe.estimated_bytes} exceeds {refreshed_headroom} free bytes "
-            f"after the {options.min_free_bytes} byte reserve"
-        )
+    detail = _capacity_refusal(
+        immediate_probe.estimated_bytes,
+        destination_before.regular_bytes,
+        refreshed_disk.free,
+        options.min_free_bytes,
+        refreshed=True,
+    )
+    if detail is not None:
         emit_warning(_warning_for_notice(operation, "capacity_preflight_blocked", detail))
         return _base_result(
             operation,

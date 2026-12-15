@@ -464,6 +464,33 @@ def test_capacity_estimate_counts_each_hard_link_path(tmp_path: Path) -> None:
     assert int(row["source_estimated_bytes"]) >= 2 * payload.stat().st_size
 
 
+def test_capacity_judges_growth_not_whole_source(tmp_path: Path) -> None:
+    """#2079: a mostly archived root fits; real growth over headroom refuses."""
+    fetcher = _fetcher_module()
+    destination = tmp_path / "logs"
+    destination.mkdir()
+    (destination / "held.bin").write_bytes(b"x" * 900)
+    existing = fetcher.scan_destination_tree(destination).regular_bytes  # type: ignore[attr-defined]
+    assert existing == 900
+    # Fake probe: 1000-byte source, 150 free, 100 reserve. Whole source
+    # exceeds the 50 headroom; growth is 100, so this still refuses.
+    refusal = fetcher._capacity_refusal(1000, existing, 150, 100)  # type: ignore[attr-defined]
+    assert refusal is not None
+    assert "1000" in refusal and "900 bytes already archived" in refusal
+    assert "100 bytes of growth" in refusal
+    # Same root with 200 free fits its 100 growth in 100 headroom.
+    assert fetcher._capacity_refusal(1000, existing, 200, 100) is None  # type: ignore[attr-defined]
+    # Already larger than the source floors at zero growth.
+    assert fetcher._capacity_refusal(500, existing, 100, 100) is None  # type: ignore[attr-defined]
+    # Refreshed check and breached reserve keep their named refusals.
+    refreshed = fetcher._capacity_refusal(2000, existing, 200, 100, refreshed=True)  # type: ignore[attr-defined]
+    assert refreshed is not None and "refreshed source size" in refreshed
+    below = fetcher._capacity_refusal(1000, existing, 99, 100)  # type: ignore[attr-defined]
+    assert below is not None and "below the 100 byte reserve" in below
+    assert fetcher._capacity_refusal(10**12, 0, 0, 0) is None  # type: ignore[attr-defined]
+    assert fetcher._capacity_refusal(None, 0, 100, 100) is None  # type: ignore[attr-defined]
+
+
 def test_dry_run_records_planned_metrics_without_copying_source(tmp_path: Path) -> None:
     home = tmp_path / "home"
     source = home / "logs"

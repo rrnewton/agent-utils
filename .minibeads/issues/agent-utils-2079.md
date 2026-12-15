@@ -1,12 +1,13 @@
 ---
 title: 'agent-log-archive-incremental-capacity: the fetcher refuses an incremental pull that would fit'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - agent-log-archive
 created_at: 2026-11-21T18:00:00-05:00
-updated_at: 2026-11-21T18:00:00-05:00
+updated_at: 2026-12-15T05:58:00-05:00
+closed_at: 2026-12-15T05:58:00-05:00
 ---
 
 # Description
@@ -25,3 +26,7 @@ Compare the headroom with the expected growth: the source estimate minus the des
 # Notes
 
 Filed by the coordinator from a consumer report; the owning lane refines this file as it works.
+
+## Resolution
+
+Both capacity checks judge expected growth, source estimate minus destination regular bytes floored at zero. The destination is scanned before the first estimate check, unless free space already breaches the reserve. Refusals name source, archived, growth, headroom, and reserve. Deterministic fake-probe and destination tests cover fitting, refusing, floor, refreshed, and breached-reserve cases.
