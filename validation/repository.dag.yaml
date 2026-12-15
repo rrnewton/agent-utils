@@ -150,7 +150,14 @@ steps:
       resources: {cargo-target: 1}
       est_duration_s: 60
       classification: cpu-bound
-      rss_baseline_bytes: 1073741824
+      # Measured 2026-12-14, the exact gate command at CARGO_BUILD_JOBS=1 on a cold
+      # rs/target, alone in its own cgroup: `cargo run --example` builds wrkslotsd in
+      # debug and memory.peak reached 1,731,702,784 bytes (1.61 GiB; largest child
+      # 1,404,144 KiB RSS). The old 1 GiB baseline x 1.25 capped it at 1.25 GiB, so a
+      # contended gate OOMed into NO_RESULT (#1763). Peak + max(25%, 512 MiB) (#818's
+      # rule) = 2,268,573,696 bytes (2.11 GiB); 2 GiB, the wrkviz-schemas baseline
+      # below, x 1.25 caps it at 2.5 GiB.
+      rss_baseline_bytes: 2147483648
 
   - group: hygiene
     job: wrkviz-schemas-self-test

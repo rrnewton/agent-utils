@@ -217,7 +217,23 @@ impl World {
     }
 
     fn send_sim_to_tools(&self, text: &str, key: &str) -> (String, String) {
-        let (code, out, err) = self.run(&[
+        self.send_sim_to_tools_maybe_queue_anyway(text, key, false)
+    }
+
+    /// For a fixture that deliberately leaves at least three messages to this
+    /// destination unsettled: #762 backpressure would rightly refuse the next
+    /// ordinary send, and the relay behaviour under test is past admission.
+    fn send_sim_to_tools_queue_anyway(&self, text: &str, key: &str) -> (String, String) {
+        self.send_sim_to_tools_maybe_queue_anyway(text, key, true)
+    }
+
+    fn send_sim_to_tools_maybe_queue_anyway(
+        &self,
+        text: &str,
+        key: &str,
+        queue_anyway: bool,
+    ) -> (String, String) {
+        let mut args = vec![
             "send",
             "tools@host-a",
             "--from-team",
@@ -227,7 +243,11 @@ impl World {
             "--key",
             key,
             "--json",
-        ]);
+        ];
+        if queue_anyway {
+            args.push("--queue-anyway");
+        }
+        let (code, out, err) = self.run(&args);
         assert_eq!(code, 75, "relay send settles in-custody: {out} {err}");
         let value: serde_json::Value = serde_json::from_str(&out).expect("send json");
         assert_eq!(value["state"], "in-custody", "{out}");
@@ -3314,8 +3334,10 @@ fn every_state_a_receiver_answers_settles_the_senders_outbox() {
     .into_iter()
     .enumerate()
     {
-        let (id, post) =
-            world.send_sim_to_tools(&format!("Receipt state {state}."), &format!("r9-{n}"));
+        // All four answered states stay unsettled, so the fourth send is
+        // past the #762 backpressure bound by design.
+        let (id, post) = world
+            .send_sim_to_tools_queue_anyway(&format!("Receipt state {state}."), &format!("r9-{n}"));
         let fence = post
             .split("```agent-teams-envelope\n")
             .nth(1)
@@ -3895,8 +3917,23 @@ impl World {
 
     /// Send `text` from sim in parts; returns the ID and the posts it made (envelope first).
     fn send_in_parts(&self, text: &str, key: &str) -> (String, Vec<String>) {
+        self.send_in_parts_maybe_queue_anyway(text, key, false)
+    }
+
+    /// As `send_sim_to_tools_queue_anyway`: only for a fixture accumulating
+    /// unsettled messages on purpose, here to reach the assembly bound.
+    fn send_in_parts_queue_anyway(&self, text: &str, key: &str) -> (String, Vec<String>) {
+        self.send_in_parts_maybe_queue_anyway(text, key, true)
+    }
+
+    fn send_in_parts_maybe_queue_anyway(
+        &self,
+        text: &str,
+        key: &str,
+        queue_anyway: bool,
+    ) -> (String, Vec<String>) {
         let before = self.channel_posts().len();
-        let (code, out, err) = self.run(&[
+        let mut args = vec![
             "send",
             "tools@host-a",
             "--from-team",
@@ -3906,7 +3943,11 @@ impl World {
             "--key",
             key,
             "--json",
-        ]);
+        ];
+        if queue_anyway {
+            args.push("--queue-anyway");
+        }
+        let (code, out, err) = self.run(&args);
         assert_eq!(code, 75, "{out} {err}");
         let value: serde_json::Value = serde_json::from_str(&out).expect("send json");
         assert_eq!(value["state"], "in-custody", "{out}");
@@ -4206,8 +4247,11 @@ fn a_poster_over_the_assembly_bound_has_its_own_oldest_delivered_early_never_ano
     });
     std::fs::write(world.assembly_path(other_id), other.to_string()).expect("other assembly");
     let mut first_id = String::new();
+    // 17 in-custody messages to one destination, to pass the poster's
+    // 16-assembly bound: past #762 backpressure by design.
     for n in 0..17 {
-        let (id, posts) = world.send_in_parts(&numbered_body(5_000), &format!("bound-{n}"));
+        let (id, posts) =
+            world.send_in_parts_queue_anyway(&numbered_body(5_000), &format!("bound-{n}"));
         if n == 0 {
             first_id = id;
         }
