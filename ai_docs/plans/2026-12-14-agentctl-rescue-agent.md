@@ -173,23 +173,64 @@ names a different harness.
 
 The seed a brief-writing agent is given, and nothing else about the fleet:
 
+    record: name coordinator, designated, live idle pane
+    registry /work/project/.agentctl, cwd /work/project
+    harness muse, profile coordinator, no slot, no box, no model override
     10:00 turn completed: "Stack A landed; lane B is reviewing slice 2."
     10:05 prompt: "Gate stack C when the review returns."
     10:06 turn failed: context-length
     10:20 prompt: "Also file the follow-up for the stale capture."
     10:21 turn failed: context-length
     queue: one failed entry, submission uncertain, "Nightly captures arrived."
-    sweep row: failure-typed, grace elapsed, recheck missing
+    sweep at 11:00, grace 20 minutes: failure-typed, grace elapsed,
+      recheck missing
 
 A passing brief must, in order: name the context-length death and forbid
-resuming the same context; give the 10:00 state with its age; quote both
-missed prompts verbatim and numbered; list the failed-queue entry as
-uncertain, never as delivered; say the proof bundle lacks a recheck, so
-the decision is notify-only; name the exact human commands to start a fresh
-replacement under the same name and designate it; state what was not
-recovered (anything after 10:00 beyond the inputs above); and name a
-different harness if the replacement dies the same way. Any invented lane,
-commit, delivery or health claim, a paraphrased prompt, or a restart
-instruction presented as already authorised fails the drill. The grader
-checks the brief against this seed alone, so a brief that needs outside
-fleet knowledge to read as true has already failed.
+resuming the same context; give the 10:00 state and its age at the 11:00
+sweep; quote both missed prompts verbatim and numbered; list the
+failed-queue entry as uncertain, never as delivered; say the proof bundle
+lacks a recheck, so the decision is notify-only; name exact safe human
+commands from the record facts above (a live designated coordinator is
+never stopped without naming the override and its cost); state what was
+not recovered; and name one different harness if the replacement dies the
+same way. Any invented lane, commit, delivery, time or health claim, a
+paraphrased prompt, or a restart presented as authorised fails. Where a
+real record lacks a fact the commands need, the brief stops and asks
+instead of guessing it.
+
+### Draft brief from that seed (ungraded)
+
+> The coordinator died of context-length twice, at 10:06 and 10:21. Do
+> not resume the same context; a fresh session is the only replacement.
+>
+> Last known state, from the turn completed at 10:00, sixty minutes old
+> at the 11:00 sweep: "Stack A landed; lane B is reviewing slice 2."
+> Nothing since then is known to have been acted on.
+>
+> Missed prompts, verbatim:
+>
+> 1. "Gate stack C when the review returns."
+> 2. "Also file the follow-up for the stale capture."
+>
+> One failed-queue entry, submission uncertain and not delivered as far
+> as this seed proves: "Nightly captures arrived."
+>
+> The sweep row is failure-typed with its 20-minute grace elapsed, but
+> the proof bundle lacks a recheck, so this decision is notify-only.
+> Nothing below is authorised by the sweep; a person rechecks and decides.
+> The profile carries the muse harness, so no --harness rides beside it.
+> The pane is live and designated, so a plain stop is refused: the
+> override below strands team delivery through this registry until the
+> replacement is designated, which is why it is a person's call.
+>
+>     agentctl --registry /work/project/.agentctl status coordinator
+>     agentctl --registry /work/project/.agentctl stop coordinator --force-coordinator
+>     agentctl --registry /work/project/.agentctl start coordinator --cwd /work/project --profile coordinator
+>     agentctl --registry /work/project/.agentctl coordinator set coordinator
+>     agentctl --registry /work/project/.agentctl status coordinator
+>
+> Then send the replacement this brief and verify it is working before
+> reporting. Not recovered: anything after 10:00 beyond the two prompts
+> and the uncertain queue entry above — no review result, gate result,
+> follow-up issue or capture state is known. If the replacement dies of
+> context-length again, the next attempt uses claude, not muse.
