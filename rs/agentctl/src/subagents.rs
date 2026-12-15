@@ -24240,6 +24240,7 @@ its drain would also type, so it was not queued",
         recovery: &mut RecoveryAction,
     ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
+        self.abandon_dead_revive_for_stop(agent_name)?;
         let mut record = self.load_with_stop_advice(agent_name, Some(&mut *recovery))?;
         if options.recover_legacy_adoption && options.retire_dead_adoption {
             return Err(fail(

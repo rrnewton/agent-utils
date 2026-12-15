@@ -3349,6 +3349,31 @@ fn a_dead_candidate_is_abandoned_with_its_evidence_and_the_agent_launches_again(
 }
 
 #[test]
+fn stop_retires_a_dead_revive_candidate_without_relaunching() {
+    let (fixture, old, candidate) = interrupted_after_launch("claude");
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(candidate.pane_id.clone().unwrap());
+    fixture
+        .manager()
+        .stop_with_options(
+            "worker",
+            crate::subagents::StopOptions {
+                expected_token: Some(old.token.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!journal_path(&fixture, &old).exists());
+    let (_, kept) = abandoned_attempt(&fixture, &old);
+    assert_eq!(kept["new_token"], json!(candidate.token));
+    assert_eq!(fixture.client.environments.lock().unwrap().len(), 2);
+}
+
+#[test]
 fn a_candidate_with_a_live_harness_is_never_abandoned() {
     let (fixture, old, candidate) = interrupted_after_launch("claude");
     let before = files(&fixture.root.join("registry"));

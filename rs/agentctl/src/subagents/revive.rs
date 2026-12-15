@@ -2745,6 +2745,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(())
     }
 
+    /// Abandon a provably dead launching candidate so stop can retire
+    /// the old generation (#3092). Live and unproven candidates remain.
+    pub(super) fn abandon_dead_revive_for_stop(&self, agent_name: &str) -> Result<()> {
+        let Some(journal) = journals(&self.registry)?
+            .into_iter()
+            .find(|journal| journal.name == agent_name)
+        else {
+            return Ok(());
+        };
+        if let Some(CandidateCheck::Dead(evidence)) = self.abandonable(&journal)? {
+            self.abandon_revive(&journal, &evidence, true)?;
+        }
+        Ok(())
+    }
+
     /// The environment a relaunch applies for `record` from its launch `profile`: the
     /// profile's entries, plus the Muse ultra gate agentctl synthesizes at start for an
     /// ultra effort (#1216), which the recorded names may carry without the profile's env.
