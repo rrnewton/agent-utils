@@ -502,6 +502,7 @@
         "py/tests/test_wrkslots_soak.py",
         "py/tests/test_wrkslots_state_schema.py",
         "py/tests/test_wrkslotsd_source_contract.py",
+        "py/wrkslots/tests/test_abort_empty_mount.py",
         "py/wrkslots/tests/test_absent_refusal_class.py",
         "py/wrkslots/tests/test_absent_registration_prune.py",
         "py/wrkslots/tests/test_absent_registration_prune_rust.py",

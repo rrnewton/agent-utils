@@ -7991,6 +7991,14 @@ def _slot_storage_mismatch(
 ) -> str | None:
     """None when the mount ``top`` at ``path`` is provably this slot's own storage."""
 
+    return _slot_storage_mismatch_for_slot(config, record.slot, path, top)
+
+
+def _slot_storage_mismatch_for_slot(
+    config: Config, slot: str, path: Path, top: slotimage.MountEntry
+) -> str | None:
+    """``_slot_storage_mismatch`` for a create with no ACTIVE row yet (#3082)."""
+
     image = _slot_image_at(config, path)
     if image is not None:
         if posixpath.normpath(top.root) != "/":
@@ -8004,7 +8012,7 @@ def _slot_storage_mismatch(
         if image_entry is None:
             return f"a mount covers {path}, but {not_mounted}, so it cannot be identified as the slot's bind"
         bind = _worktrees_bind_slot(config, path)
-        subvolume = record.slot
+        subvolume = slot
         if bind is not None:
             try:
                 subvolume = worktreesimage.load_bind_records(config.control)[bind].subvolume
@@ -95327,6 +95335,198 @@ def _abort_dirt_forgiven(
     return _never_checked_out_submodule_dirt(vcs, destination, status)
 
 
+def _empty_directory_on_mount_refusal(
+    path: Path, layer: slotimage.MountEntry
+) -> str | None:
+    """None when ``path`` is empty through exactly ``layer`` (#3082).
+
+    Emptiness is read through the descriptor whose mount id was
+    checked, so a mount covering the path between a table read and
+    a separate listing cannot supply the empty directory.
+    """
+
+    if layer.mount_id is None:
+        return f"the mount expected at {path} has no mount id to compare"
+    try:
+        fd = os.open(
+            path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        )
+    except OSError as exc:
+        return f"{path} cannot be opened to check its storage ({exc})"
+    try:
+        try:
+            reached = _fd_mount_id(fd, str(path))
+        except Refusal as exc:
+            return str(exc)
+        if reached != layer.mount_id:
+            return (
+                f"{path} reaches mount {reached}, not the expected mount "
+                f"{layer.mount_id}: another mount covers it or one of its parents"
+            )
+        entries = sorted(os.listdir(fd))
+    except OSError as exc:
+        return f"{path} cannot be listed to check its storage ({exc})"
+    finally:
+        os.close(fd)
+    if entries:
+        return f"{path} holds {', '.join(entries[:5])}"
+    return None
+
+
+def _empty_worktrees_image_storage_refusal(
+    config: Config, slot: str, slot_type: str, slot_path: Path
+) -> str | None:
+    """None when ``slot_path`` is this create's empty image storage (#3082).
+
+    A flat create writes its journal, makes the slot's btrfs
+    subvolume, and only then runs ``git worktree add``.  Stopped in
+    that window it leaves ``created: []`` and an empty mount where
+    the checkout would be, which no Git probe can judge.  The bind
+    layout must show exactly one mount at the slot: the configured
+    project's image, at this slot's subvolume, recorded or in the
+    mount-then-record crash window.  The direct layout must show a
+    subvolume root reached through that image, or through its
+    validate bind.  A foreign or stacked mount, another project's
+    image, a per-slot image, and any content all refuse.
+    """
+
+    settings = config.worktrees_image
+    if settings is None:
+        return "no worktrees image is configured for this slot"
+    try:
+        if _slot_image_at(config, slot_path) is not None:
+            return "a per-slot image is recorded for this slot"
+        table = slotimage.mount_table()
+    except (Refusal, slotimage.ImageError) as exc:
+        return f"its storage cannot be read ({exc})"
+    if not settings.direct:
+        layers = [
+            entry
+            for entry in table
+            if entry.mount_point == Path(os.path.abspath(slot_path))
+        ]
+        if len(layers) != 1:
+            return f"{len(layers)} mounts stand at {slot_path}, not exactly one"
+        top = layers[0]
+        if top.fstype != "btrfs":
+            return f"the mount at {slot_path} is {top.fstype}, not btrfs"
+        try:
+            records = worktreesimage.load_bind_records(config.control)
+        except worktreesimage.WorktreesImageError as exc:
+            return f"the bind records cannot be read ({exc})"
+        record = records.get(slot)
+        if (
+            record is not None
+            and record.target is not None
+            and Path(record.target) != slot_path
+        ):
+            return f"the bind record for {slot} targets {record.target}"
+        others = sorted(
+            key
+            for key, value in records.items()
+            if key != slot
+            and value.target is not None
+            and Path(value.target) == slot_path
+        )
+        if others:
+            return f"bind record(s) {', '.join(others)} also target {slot_path}"
+        mismatch = _slot_storage_mismatch_for_slot(config, slot, slot_path, top)
+        if mismatch is not None:
+            return mismatch
+        return _empty_directory_on_mount_refusal(slot_path, top)
+    image_entry, not_mounted = _configured_image_mount(config, settings)
+    if image_entry is None:
+        return not_mounted
+    layer = image_entry
+    external = worktreesimage.validate_external_dir(config.worktrees)
+    if slot_type == "validate" and external != worktreesimage.validate_image_dir(
+        config.worktrees
+    ):
+        bound, stacked = _topmost_mount_at(table, external)
+        if bound is None:
+            return (
+                f"the image's validate directory is not bound at {external}"
+                if stacked.startswith("nothing is mounted")
+                else stacked
+            )
+        wanted = posixpath.join(image_entry.root, worktreesimage.VALIDATE_SUBDIR)
+        if bound.device != image_entry.device or posixpath.normpath(bound.root) != wanted:
+            return (
+                f"the mount at {external} is not a bind of the image's validate "
+                f"directory (device {bound.device}, root {bound.root}; "
+                f"expected {image_entry.device}, {wanted})"
+            )
+        hidden = _mount_visible_at(bound, external)
+        if hidden is not None:
+            return hidden
+        layer = bound
+    if not _is_owned_direct_subvolume_root(slot_path):
+        return f"{slot_path} is not a slot subvolume root in the direct image"
+    return _empty_directory_on_mount_refusal(slot_path, layer)
+
+
+def _assert_empty_create_image_storage(
+    config: Config,
+    vcs: _GitVcs,
+    slot: str,
+    slot_type: str,
+    slot_path: Path,
+    repository: Path,
+) -> None:
+    """Prove an unrecorded flat checkout is only empty image storage (#3082)."""
+
+    if slot_path.absolute() in vcs.listed_worktrees(repository):
+        raise Refusal(
+            f"cannot abort empty slot storage at {slot_path}: Git still "
+            "registers a worktree there; preserve its registration and "
+            "the journal for inspection"
+        )
+    why = _empty_worktrees_image_storage_refusal(config, slot, slot_type, slot_path)
+    if why is not None:
+        raise Refusal(
+            f"cannot abort empty slot storage at {slot_path}: it is not "
+            f"proven to be this create's empty worktrees-image storage: {why}",
+            remedy=(
+                "inspect the mount and the create journal; restore this "
+                "project's worktrees image and this slot's own empty "
+                f"subvolume, then rerun 'wrkslots recover --slot {slot} "
+                "--abort-create --coordinator-pid PID', or preserve both "
+                "for manual repair"
+            ),
+        )
+
+
+def _record_proven_empty_bind(config: Config, slot: str, slot_path: Path) -> None:
+    """Record a proven bind from the mount-then-record window (#3082).
+
+    Recording it before the use census makes the slot's own mount
+    owned there, and lets ordinary slot removal unmount it, check
+    underneath, drop the record and delete the subvolume.  A later
+    refusal keeps the correct record beside the journal for a retry.
+    """
+
+    settings = config.worktrees_image
+    if settings is None or settings.direct:
+        return
+    try:
+        if slot in worktreesimage.load_bind_records(config.control):
+            return
+        worktreesimage.record_bind_if_absent(
+            config.control,
+            slot,
+            worktreesimage.BindRecord(
+                subvolume=slot,
+                mount_id=worktreesimage.mount_id_at(slot_path),
+                target=str(slot_path),
+            ),
+        )
+    except worktreesimage.WorktreesImageError as exc:
+        raise Refusal(
+            f"cannot record the proven empty bind for slot {slot}: {exc}"
+        ) from exc
+    _refresh_owned_mounts(config)
+
+
 def _abort_create(
     config: Config,
     journal_path: Path,
@@ -95373,6 +95573,31 @@ def _abort_create(
                 f"cannot abort slot with unexpected root contents: expected "
                 f"{sorted(expected_entries)}, found {sorted(actual_entries)}"
             )
+    # #3082: the one checkout of a flat create, nothing recorded
+    # created, standing as an empty directory at the slot itself.
+    # Ordinary preflight would ask Git to judge a mount no checkout
+    # ever reached; prove the storage instead, and judge it absent.
+    # Every other shape keeps the ordinary path below.
+    empty_image_repository: Path | None = None
+    if not recorded_created and len(plan) == 1:
+        _relative, candidate_repository = _stored_repository_path(
+            config, plan[0].repository
+        )
+        candidate = _stored_path(config, plan[0].destination, "checkout destination")
+        try:
+            empty = (
+                candidate == slot_path
+                and candidate.is_dir()
+                and not candidate.is_symlink()
+                and next(candidate.iterdir(), None) is None
+            )
+        except OSError:
+            empty = False
+        if empty:
+            _assert_empty_create_image_storage(
+                config, vcs, slot, slot_type, slot_path, candidate_repository
+            )
+            empty_image_repository = candidate_repository
     preflight: list[
         tuple[
             PlannedCheckout,
@@ -95392,7 +95617,14 @@ def _abort_create(
         destination = _stored_path(config, item.destination, "checkout destination")
         recorded = recorded_by_name.get(item.name)
         expected_head = item.start_point if recorded is None else recorded.head
-        if destination.exists() or destination.is_symlink():
+        if empty_image_repository is not None:
+            present = False
+            checkout = None
+            caches: tuple[CacheDirectory, ...] = ()
+            submodule_administration = None
+            verified_initialized = False
+            forgiven_partial = False
+        elif destination.exists() or destination.is_symlink():
             if destination.is_symlink() or not destination.is_dir():
                 raise Refusal(f"cannot abort unsafe checkout path: {destination}")
             head = vcs.verify_existing_worktree(repository, destination)
@@ -95489,8 +95721,19 @@ def _abort_create(
                 forgiven_partial,
             )
         )
+    if empty_image_repository is not None:
+        _record_proven_empty_bind(config, slot, slot_path)
+        _assert_empty_create_image_storage(
+            config, vcs, slot, slot_type, slot_path, empty_image_repository
+        )
     if slot_path.exists():
         _assert_slot_unused(slot_path)
+    if empty_image_repository is not None:
+        # The census can take a while: nothing may have arrived in
+        # the storage, or registered it, while it ran (#3082).
+        _assert_empty_create_image_storage(
+            config, vcs, slot, slot_type, slot_path, empty_image_repository
+        )
     for (
         item,
         repository,
@@ -95580,6 +95823,10 @@ def _abort_create(
         _forgiven_partial,
     ) in preflight:
         vcs.delete_branch_at(repository, item.branch, expected_head)
+    if empty_image_repository is not None:
+        _assert_empty_create_image_storage(
+            config, vcs, slot, slot_type, slot_path, empty_image_repository
+        )
     if slot_path.exists():
         try:
             _remove_slot_directory(config, slot_path)

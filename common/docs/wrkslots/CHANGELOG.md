@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.13.1] - 2026-12-15
+
+### Fixed
+
+- `recover --abort-create` cleans a flat create stopped at its empty
+  worktrees-image storage (#3082 abort-empty-mount). A journal
+  recording `created: []` beside an empty btrfs bind or direct
+  subvolume no longer meets a Git probe for a checkout that never
+  existed. The storage must be this project's image at this slot's
+  own empty subvolume, with no registration and no moved branch;
+  anything else refuses by name with the journal preserved. Create
+  recovery stays Python-only; the Rust edition still refuses
+  resuming a journal.
+
 ## [0.13.0] - 2026-12-15
 
 ### Added

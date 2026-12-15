@@ -552,6 +552,17 @@ the failed slot; a mutation of the failed slot itself, and any registry-wide rew
 and names the same cleanup command. A create still running its hook keeps the busy behaviour
 above.
 
+A flat create stopped after its worktrees-image subvolume was made and before
+`git worktree add` leaves a create journal recording `created: []` and an empty btrfs mount or
+subvolume where the checkout would be (#3082 abort-empty-mount). The same
+`recover --slot SLOT --abort-create --coordinator-pid PID` command cleans that state: it
+proves the storage is this project's image at this slot's own empty subvolume, in the bind or
+direct layout and whether or not the bind record was written, with no Git registration and the
+branch absent or still at its start. It then runs the ordinary use census, proves the storage
+again, and removes the branch, mount, subvolume and journal. A foreign or stacked mount,
+content, a registration or a moved branch refuses with the journal and storage preserved; do
+not delete the journal or unmount the slot by hand.
+
 A removal's `finish` journal names the removing process as its owner (#1121), and a `recover`
 that resumes the journal names itself instead. So while `remove` deletes the fenced slot with the
 registry lock released, the journal reads as busy; if the remover dies, it reads as interrupted. A
