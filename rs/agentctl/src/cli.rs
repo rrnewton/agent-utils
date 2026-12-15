@@ -2887,16 +2887,16 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat alarm\n  agentctl chat alarm ack\n  agentctl chat alarm snooze 2h --bridge-state ~/.local/state/agentctl/chat\n  agentctl chat alarm clear\n\nWhile messages wait undelivered for --owner-alarm-after (default 5m), chat run posts an\n[agentctl chat bridge] WARNING: notice in italics (#830 chat-bridge-warning-backoff). The first warning of an episode is a\ntop-level post; each repeat rewrites that one message in place (#981\nchat-bridge-alarm-coalesce), after 1, 3, 6 and 12 times --owner-alarm-after, then every 36\ntimes it (5, 15, 30, 60 min, then every 3 h by default), and delivery resuming rewrites it to a\nshort resolved line. A helper that cannot edit deletes and reposts; one that can do neither\nkeeps the repeats as replies in the warning's thread. The backoff starts again when the held\nmessages or the kind of reason change; after delivery resumes and fails again, a new top-level\nwarning starts a new episode.\n\nstatus (the default) shows the episode: how many messages are held and since when, the warnings\nposted, and when the next is due; --json prints one document (schema agentctl-chat-alarm/v1).\nack silences the warning until the held messages or the reason change. ack --bridge-down acknowledges the watcher's bridge-down episode (#3059), with no in-bridge episode needed; plain ack and snooze silence no watcher notice, clear removes that stamp too, and the bridge row still says down. snooze DURATION silences it\nfor that long (units s, m or h, from 1m to 168h). clear takes both off. None of them touches a\nrequest: the held messages stay queued and are delivered when they can be, and a running chat run\nreads the change at its next scan. ack, snooze and clear print one JSON object with the outcome.\nWithout --bridge-state or --bridge it finds the bridge as chat reply does. Exit status: 0 on\nsuccess; 1 when the state cannot be read or written, or for ack when no messages are held; 2 for a\nusage error."
     )]
     Alarm(ChatAlarm),
-    /// Publish one explicit operator message through the configured helper: a new root message,
+    /// Publish one explicit message through the configured helper: a new root message,
     /// or with --thread-id a reply in an existing thread
     #[command(
-        after_help = "Examples:\n  agentctl chat publish --bridge-state ~/.local/state/agentctl/chat \\\n    --channel-id spaces/example --request-id \"$(uuidgen | tr A-F a-f)\" --file status.md\n  agentctl chat publish --bridge-state ~/.local/state/agentctl/chat \\\n    --channel-id spaces/example --thread-id spaces/example/threads/one \\\n    --request-id \"$(uuidgen | tr A-F a-f)\" --file check.md\n\nWithout --thread-id the message starts a new thread. With it, the message is a reply in that\nthread, which must be named under the channel (<channel>/threads/<id>); it may be a thread\nthe operator started with an earlier publish. Use the provider's thread name for the root\nmessage: in Slack the thread of <channel>/messages/<ts> is <channel>/threads/<ts>.\n\nOn success it prints one JSON object: version, id (the request UUID), action (send), ok, and\nreceipt.message_id, the provider's name for the posted message; a threaded publish adds\nthread_id. Retry an uncertain outcome only with the identical UUID, channel, thread and text.\nEach accepted post is recorded in the state's publishes.json: the same UUID answers from that record and posts nothing again, and a new UUID matching a post in the same channel and thread from the last 30 minutes is refused unless --allow-duplicates is given. With --file the file is removed once the post is accepted (--keep-file keeps it; --file - reads standard input). It creates no reply route."
+        after_help = "Examples:\n  agentctl chat publish --bridge-state ~/.local/state/agentctl/chat \\\n    --channel-id spaces/example --request-id \"$(uuidgen | tr A-F a-f)\" --file status.md\n  agentctl chat publish --bridge-state ~/.local/state/agentctl/chat \\\n    --channel-id spaces/example --thread-id spaces/example/threads/one \\\n    --request-id \"$(uuidgen | tr A-F a-f)\" --file check.md\n\nWithout --thread-id the message starts a new thread. With it, the message is a reply in that\nthread, which must be named under the channel (<channel>/threads/<id>); it may be a thread\nthe operator started with an earlier publish. Use the provider's thread name for the root\nmessage: in Slack the thread of <channel>/messages/<ts> is <channel>/threads/<ts>.\n\nOn success it prints one JSON object: version, id (the request UUID), action (send), ok, and\nreceipt.message_id, the provider's name for the posted message; a threaded publish adds\nthread_id. Retry an uncertain outcome only with the identical UUID, channel, thread and text.\nEach accepted post is recorded in the state's publishes.json: the same UUID answers from that record and posts nothing again, and a new UUID matching a post in the same channel and thread from the last 30 minutes is refused unless --allow-duplicates is given. With --file the file is removed once the post is accepted (--keep-file keeps it; --file - reads standard input). It creates no reply route.\n\nAuthorship (#3060 chat-authorship-events): an event sink stamps the caller proved in the registry this command resolved: a registered agent by ancestry, the relay proof, or a cloud session record, with its generation marker where that record holds a token; a proved owner terminal as operator; anything else, or any failure to gather proof, unknown. Gathering proof contacts no Herdr, helper, or provider and never refuses the command. --registry must be the bridge's registry for a proved name, because a bridge state alone does not prove it. The cloud session word is not a cryptographic claim. --reply-to stays provider metadata only, and a same-UUID ledger retry posts nothing, so the first caller stands."
     )]
     Publish(ChatPublish),
     /// Open a new thread bound to a sub-agent (#1334 chat-thread-bind): the
     /// coordinator-side equivalent of the owner's `!@NAME <message>`
     #[command(
-        after_help = "Examples:\n  agentctl chat open-thread --bridge-state ~/.local/state/agentctl/chat --agent museli-lt --text \"please check the gate\"\n  agentctl chat open-thread --bridge-state DIR --agent NAME --file ask.md\n\nPosts the text as a root message in the bridge's first configured channel (or --channel-id), binds the thread it opens to the agent exactly as the owner's !@NAME does, and admits the text as that agent's first request, in the owner's own words. Later owner messages in the thread go to the agent only, its replies post into the thread, and the bridge tells the agent's parent exactly once, as for a !@ thread. Prints one JSON object (schema agentctl-chat-open-thread/v1): agent, channel_id, thread_id, root_message_id, request, replaced_threads and service_woken.\n\nBind guard (#2839 agentctl-bind-guard): unless the caller is positively proved to be the owner at a terminal (both standard streams terminals in the foreground of the controlling terminal, AGENTCTL_AGENT unset, no harness ancestor, no proved agent caller), the command refuses when the agent already has an active binding. The refusal lists each binding and its exact `agentctl chat unbind` command, and posts and writes nothing. End a binding only if the user has asked you to end it, then run open-thread again. Check first with `agentctl chat bindings NAME`. The owner's own paths (!@NAME and a proved owner terminal) are unrestricted and replace the agent's other direct threads, one live thread per agent.\n\nExit status: 0 on success; 1 when the agent is unknown or not running (the error prints the exact !@NAME line the owner can paste), the bind guard refuses, the channel is outside the bridge's authority, or the state cannot be read or written; 2 for a usage error."
+        after_help = "Examples:\n  agentctl chat open-thread --bridge-state ~/.local/state/agentctl/chat --agent museli-lt --text \"please check the gate\"\n  agentctl chat open-thread --bridge-state DIR --agent NAME --file ask.md\n\nPosts the text as a root message in the bridge's first configured channel (or --channel-id), binds the thread it opens to the agent exactly as the owner's !@NAME does, and admits the text as that agent's first request, in the owner's own words. Later owner messages in the thread go to the agent only, its replies post into the thread, and the bridge tells the agent's parent exactly once, as for a !@ thread. Prints one JSON object (schema agentctl-chat-open-thread/v1): agent, channel_id, thread_id, root_message_id, request, replaced_threads and service_woken.\n\nBind guard (#2839 agentctl-bind-guard): unless the caller is positively proved to be the owner at a terminal (both standard streams terminals in the foreground of the controlling terminal, AGENTCTL_AGENT unset, no harness ancestor, no proved agent caller), the command refuses when the agent already has an active binding. The refusal lists each binding and its exact `agentctl chat unbind` command, and posts and writes nothing. End a binding only if the user has asked you to end it, then run open-thread again. Check first with `agentctl chat bindings NAME`. The owner's own paths (!@NAME and a proved owner terminal) are unrestricted and replace the agent's other direct threads, one live thread per agent.\n\nExit status: 0 on success; 1 when the agent is unknown or not running (the error prints the exact !@NAME line the owner can paste), the bind guard refuses, the channel is outside the bridge's authority, or the state cannot be read or written; 2 for a usage error.\n\nAuthorship (#3060 chat-authorship-events): an event sink stamps the root with that same caller proof in the registry this command resolved, never the agent it binds: a registered agent by ancestry, the relay proof, or a cloud session record, with its generation marker where that record holds a token; a proved owner terminal as operator; anything else unknown. A failure to gather proof never refuses the command by itself, though the bind guard above may. --registry must be the bridge's registry for a proved name, because a bridge state alone does not prove it. The cloud session word is not a cryptographic claim."
     )]
     OpenThread(ChatOpenThread),
     /// List one agent's chat thread bindings, read-only (#2839 agentctl-bind-guard)
@@ -2935,7 +2935,7 @@ enum ChatCommand {
     /// Store one reply for an open request from a file, and wake a running service to send it.
     /// Normally an agent replies between the prompt's two marker lines instead
     #[command(
-        after_help = "Examples:\n  agentctl chat reply 001 --file reply.md\n  agentctl chat reply --bridge-state ~/.local/state/agentctl/chat \\\n    --request <KEY> --reply-id 001 --file reply.md\n\nFinding the bridge (#707 chat-prompt-anatomy): --bridge-state DIR, or --bridge NAME for\nREGISTRY/bridges/NAME, when given; else $AGENTCTL_CHAT_BRIDGE; else every bridge registered for\ndiscovery (REGISTRY/bridges/ and the per-user index $XDG_STATE_HOME/agentctl/chat-bridges/, which\n`chat run` writes at start and reads back). Damaged, crowded or conflicting discovery evidence\nthat could target you refuses rather than prove a partial pool (#3049); repair it or pass\n--bridge-state. Of the proved bridges it keeps those whose target agent is you (the registered\nagent whose harness runs this command, over every record asked, else $AGENTCTL_AGENT in the\nworking registry), and asks the reply ID first, so a stopped bridge that gave it outranks a\nrunning one and a corrupt alias record is its own error; the ID also names the request, so\n--request is needed only with an explicit state. REGISTRY is --registry, or when that is the\nbare default .agentctl and absent here, the nearest .agentctl above the working directory\n(./.agentctl is this directory's own). None or several fitting is an error naming the bridges\nconsidered.\n\nUse this command only when the two marker lines cannot do the job, or when a\nbound-thread or operator-forced command-only prompt gives it as the only way to reply. A reply printed between\nthe request's two marker lines is the normal way: it reaches the user in the chat and also stays\nin the agent's terminal, where the owner may be reading. Use the command to send a reply before\nthe agent's turn ends, such as a progress update during long work, or to send again a reply that\nwas written between the lines but did not reach the chat: one reported as not sent, or one that\n`agentctl chat sent` does not list, as when the screen was redrawn before the service read it.\nSend each reply one way only. A copy printed in the terminal without the marker lines sends\nnothing, so it is a safe way to show a reply sent by the command.\n\nA marker prompt never names this command. When `chat run` has --offer-reply-command, a reply\nreminder and a mid-turn notice print the exact command, only as a fallback for a reply the\nbridge did not capture or one that must land before the turn ends; `agentctl chat help ID`\nalways gives it too, with the explicit form last, and `agentctl chat help ID --bridge-state\nDIR` prints that form when caller lookup cannot find the bridge.\n\nThe command stores the file's text as a reply of that request, as if the service had read it\nbetween the reply ID's two marker lines on the agent's screen, and the service sends it like\nany reply it reads. Line breaks at the end of the file are dropped. A text the request already\nholds is not stored again, so running the command twice sends it once, and neither is a text\nthat reads the same as a held reply once drawn on the screen, so a reply sent this way and also\nread from the screen is sent once. A text matching a post in the same channel and thread from the\nlast 30 minutes at 99% or more is refused with the earlier post's ET time and id, unless\n--allow-duplicates is given; a text the request already holds is never refused. Once stored,\nthe file is removed and its removal printed (--keep-file keeps it; --file - reads standard\ninput; a symlink or another uid's file is refused before anything is stored). It then asks a service\nrunning on the same state directory to send the reply at once; a service that cannot listen\nsends it at its next reconciliation, when the agent goes idle, or when it starts.\n\nOn success it prints one JSON object: request, reply_id, outcome (stored or already_stored),\nordinal, phase, and service_woken, which says whether the wake was sent to a socket of the\ncurrent user in the state directory; nothing confirms that a service received it. Exit\nstatus: 0 when the request holds the reply; 1 when the reply is refused, with the reason on\nstandard error and nothing stored, as for an empty or blank text or one over 30,000 bytes;\n1 also when the state cannot be read or written, or when the result cannot be printed after\nthe reply was stored; 75 when nothing was stored but the same command can succeed later; 2\nfor a usage error, which includes a file that cannot be read or is not UTF-8. It never\ncontacts Herdr, a helper, or a provider."
+        after_help = "Examples:\n  agentctl chat reply 001 --file reply.md\n  agentctl chat reply --bridge-state ~/.local/state/agentctl/chat \\\n    --request <KEY> --reply-id 001 --file reply.md\n\nFinding the bridge (#707 chat-prompt-anatomy): --bridge-state DIR, or --bridge NAME for\nREGISTRY/bridges/NAME, when given; else $AGENTCTL_CHAT_BRIDGE; else every bridge registered for\ndiscovery (REGISTRY/bridges/ and the per-user index $XDG_STATE_HOME/agentctl/chat-bridges/, which\n`chat run` writes at start and reads back). Damaged, crowded or conflicting discovery evidence\nthat could target you refuses rather than prove a partial pool (#3049); repair it or pass\n--bridge-state. Of the proved bridges it keeps those whose target agent is you (the registered\nagent whose harness runs this command, over every record asked, else $AGENTCTL_AGENT in the\nworking registry), and asks the reply ID first, so a stopped bridge that gave it outranks a\nrunning one and a corrupt alias record is its own error; the ID also names the request, so\n--request is needed only with an explicit state. REGISTRY is --registry, or when that is the\nbare default .agentctl and absent here, the nearest .agentctl above the working directory\n(./.agentctl is this directory's own). None or several fitting is an error naming the bridges\nconsidered.\n\nUse this command only when the two marker lines cannot do the job, or when a\nbound-thread or operator-forced command-only prompt gives it as the only way to reply. A reply printed between\nthe request's two marker lines is the normal way: it reaches the user in the chat and also stays\nin the agent's terminal, where the owner may be reading. Use the command to send a reply before\nthe agent's turn ends, such as a progress update during long work, or to send again a reply that\nwas written between the lines but did not reach the chat: one reported as not sent, or one that\n`agentctl chat sent` does not list, as when the screen was redrawn before the service read it.\nSend each reply one way only. A copy printed in the terminal without the marker lines sends\nnothing, so it is a safe way to show a reply sent by the command.\n\nA marker prompt never names this command. When `chat run` has --offer-reply-command, a reply\nreminder and a mid-turn notice print the exact command, only as a fallback for a reply the\nbridge did not capture or one that must land before the turn ends; `agentctl chat help ID`\nalways gives it too, with the explicit form last, and `agentctl chat help ID --bridge-state\nDIR` prints that form when caller lookup cannot find the bridge.\n\nThe command stores the file's text as a reply of that request, as if the service had read it\nbetween the reply ID's two marker lines on the agent's screen, and the service sends it like\nany reply it reads. Line breaks at the end of the file are dropped. A text the request already\nholds is not stored again, so running the command twice sends it once, and neither is a text\nthat reads the same as a held reply once drawn on the screen, so a reply sent this way and also\nread from the screen is sent once. A text matching a post in the same channel and thread from the\nlast 30 minutes at 99% or more is refused with the earlier post's ET time and id, unless\n--allow-duplicates is given; a text the request already holds is never refused. Once stored,\nthe file is removed and its removal printed (--keep-file keeps it; --file - reads standard\ninput; a symlink or another uid's file is refused before anything is stored). It then asks a service\nrunning on the same state directory to send the reply at once; a service that cannot listen\nsends it at its next reconciliation, when the agent goes idle, or when it starts.\n\nOn success it prints one JSON object: request, reply_id, outcome (stored or already_stored),\nordinal, phase, and service_woken, which says whether the wake was sent to a socket of the\ncurrent user in the state directory; nothing confirms that a service received it. Exit\nstatus: 0 when the request holds the reply; 1 when the reply is refused, with the reason on\nstandard error and nothing stored, as for an empty or blank text or one over 30,000 bytes;\n1 also when the state cannot be read or written, or when the result cannot be printed after\nthe reply was stored; 75 when nothing was stored but the same command can succeed later; 2\nfor a usage error, which includes a file that cannot be read or is not UTF-8. It never\ncontacts Herdr, a helper, or a provider.\n\nAuthorship (#3060 chat-authorship-events): an event sink stamps the caller proved in the\nregistry this command resolved, never the routed target: a registered agent by ancestry, the\nrelay proof, or a cloud session record, with its generation marker where that record holds a\ntoken; a proved owner terminal as operator; anything else, or any failure to gather proof,\nunknown. Gathering proof contacts no Herdr, helper, or provider and never refuses the reply.\n--registry must be the bridge's registry for a proved name, because a bridge state alone does\nnot prove it. The cloud session word is not a cryptographic claim. A text the request already\nholds restamps nothing."
     )]
     Reply(ChatReply),
     /// Stop accepting fenced replies for one exact retained request
@@ -9549,15 +9549,26 @@ fn chat_target(
 }
 
 /// The bind-guard caller proof for this process (#2839
-/// agentctl-bind-guard): the ancestry-proved agent caller (or the
-/// agentcloud session's agent, which names the caller where no local
-/// harness exists), else the approve-style owner terminal proof.
-/// That proof refuses any `AGENTCLOUD_SESSION_ID`, so a cloud session
-/// no record matches is restricted, never the owner. Anything that
-/// cannot be gathered proves nothing: the proof fails closed.
+/// agentctl-bind-guard), also the chat command authorship proof
+/// (#3060 chat-authorship-events): the ancestry- or relay-proved
+/// agent caller (or the agentcloud session's agent, which names the
+/// caller where no local harness exists), each with the token marker
+/// of the same record or relay proof that proved the name, else the
+/// approve-style owner terminal proof. The name is scoped to
+/// `registry`, the registry the command resolved; a bridge state
+/// alone does not prove its registry. That terminal proof refuses
+/// any `AGENTCLOUD_SESSION_ID`, so a cloud session no record matches
+/// is restricted, never the owner. Anything that cannot be gathered
+/// proves nothing: the proof fails closed, gathering contacts no
+/// Herdr, helper, or provider, and it never refuses the command
+/// itself.
 fn bind_caller_proof(registry: &Path, herdr_bin: &Path) -> crate::chat_service::BindCallerProof {
     // A registry that cannot be opened proves no absence of a
     // registered ancestor, so it never reaches the terminal proof.
+    // `with_executable` only records the path a client would run and
+    // `ManagedAgents::new` only resolves the registry path, so this
+    // construction contacts no Herdr; the reads below are local
+    // records, ancestry, and the relay proof already in hand.
     let Ok(client) = HerdrClient::with_executable("direct", herdr_bin) else {
         return crate::chat_service::BindCallerProof::Unproved;
     };
@@ -9567,8 +9578,14 @@ fn bind_caller_proof(registry: &Path, herdr_bin: &Path) -> crate::chat_service::
     let caller_agent = std::env::var("AGENTCLOUD_SESSION_ID")
         .ok()
         .filter(|session| !session.is_empty())
-        .and_then(|session| manager.agent_for_cloud_session(&session))
-        .or_else(|| manager.caller_edge().map(|edge| edge.agent));
+        .and_then(|session| manager.cloud_session_caller(&session))
+        .or_else(|| {
+            manager.caller_edge().map(|edge| {
+                let generation =
+                    (!edge.token.is_empty()).then(|| crate::subagents::token_marker(&edge.token));
+                (edge.agent, generation)
+            })
+        });
     crate::chat_service::BindCallerProof::decide(
         caller_agent,
         crate::console::owner_terminal_proof(&crate::console::owner_terminal_facts()),
@@ -10174,6 +10191,10 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 ),
                 None => None,
             };
+            // #3060: caller proof only; a gathering failure is
+            // unknown and never refuses the publish. `--reply-to`
+            // above stays provider metadata.
+            let proof = bind_caller_proof(&registry, &herdr_bin);
             let result = crate::chat_service::publish_checked(
                 &value.state.dir(&registry),
                 &value.channel_id,
@@ -10183,6 +10204,7 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 value.slack_format,
                 metadata,
                 value.allow_duplicates,
+                &proof.post_context(crate::chat_runtime::AuthorOrigin::CliPublish),
             )
             .map_err(Failure::Chat)?;
             write_json(&result).map_err(Failure::Output)?;
@@ -10302,12 +10324,17 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                     eprintln!("agentctl: warning: {notice}");
                 }
             }
+            // #3060: the proved caller in the registry this command
+            // resolved, who may differ from the routed target; a
+            // gathering failure is unknown and never refuses the reply.
+            let proof = bind_caller_proof(&registry, &herdr_bin);
             match crate::chat_service::reply_checked(
                 &state,
                 &key,
                 reply_id,
                 &body,
                 value.allow_duplicates,
+                &proof.post_context(crate::chat_runtime::AuthorOrigin::CommandReply),
             )
             .map_err(Failure::Chat)?
             {
@@ -12563,8 +12590,11 @@ mod tests {
             "--request-id",
             "--file",
             "receipt.message_id",
+            "Authorship (#3060",
+            "cryptographic",
+            "unknown",
         ] {
-            assert!(help.contains(required));
+            assert!(help.contains(required), "{required}: {help}");
         }
         let retry = Cli::try_parse_from([
             "agentctl",

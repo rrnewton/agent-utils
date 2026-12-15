@@ -4284,6 +4284,19 @@ def _rename_binding_operation_id(
     return f"{shown[:8]}-{shown[8:12]}-{shown[12:16]}-{shown[16:20]}-{shown[20:]}"
 
 
+def _chat_binding_id(
+    channel_id: str, thread_id: str, root_message_id: str, opened_at_millis: int,
+) -> str:
+    """One binding row's id (#3056), as the Rust bridge computes it:
+    length-prefixed channel, thread, and root, then the opened time."""
+    raw = b"agentctl-chat-binding-health/binding/v1\0"
+    for field in (channel_id, thread_id, root_message_id):
+        encoded = field.encode("utf-8")
+        raw += len(encoded).to_bytes(8, "big") + encoded
+    raw += opened_at_millis.to_bytes(8, "big")
+    return f"sha256:{hashlib.sha256(raw).hexdigest()}"
+
+
 def _identity_and_rename(harness: Harness, report: Report) -> None:
     """Anchors, per-effect identity checks, rename, doctor, and cross-edition rename recovery."""
     common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry")
@@ -4366,7 +4379,13 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
     # Rust-bridge binding document in each root refuses a plain rename
     # with exit 1 in both editions, then --move-bindings carries it and
     # queues one notice in one wording, each under the identity its
-    # own journal gives it.
+    # own journal gives it. The stamps differ on purpose (#3060
+    # chat-authorship-events, rule 7): authorship is Rust-only, so a
+    # standing notice file a Python rename queued carries no author
+    # block and reads unknown, while the Rust rename stamps its own
+    # notice bridge/binding_notice with the exact row's binding id.
+    # Both files are asserted whole below, never normalised to their
+    # common keys.
     for root in (case.python_root, case.rust_root):
         record = json.loads(
             (root / "registry/agents/lead/agent.json").read_text(encoding="utf-8"))
@@ -4439,13 +4458,27 @@ def _identity_and_rename(harness: Harness, report: Report) -> None:
             and queued[0]["operation_id"] == _rename_binding_operation_id(
                 rows[0]["channel_id"], rows[0]["thread_id"],
                 rows[0]["root_message_id"], journal, queued[0]["body"]))
+    shared_notice = {
+        "channel_id": "spaces/example",
+        "thread_id": "spaces/example/threads/one",
+        "body": ("[agentctl] lead was renamed to chief. This thread is now "
+                 "bound to chief; messages here go to chief."),
+    }
+    shown = [[{key: value for key, value in notice.items() if key != "operation_id"}
+              for notice in edition] for edition in notices]
     report.require("identity/rename-binding-moved",
-                   len(notices[0]) == 1 and all(identified)
-                   and [{key: value for key, value in notice.items()
-                         if key != "operation_id"} for notice in notices[0]]
-                   == [{key: value for key, value in notice.items()
-                        if key != "operation_id"} for notice in notices[1]]
-                   and notices[0][0]["body"].startswith("[agentctl] lead was renamed to chief."),
+                   all(identified) and shown == [
+                       # Python: no producer, so no author block and no
+                       # binding id; the standing file reads unknown.
+                       [shared_notice],
+                       # Rust: the same notice, stamped for its row.
+                       [{**shared_notice,
+                         "author": {"kind": "bridge", "origin": "binding_notice",
+                                    "agent": None, "generation": None},
+                         "binding_id": _chat_binding_id(
+                             "spaces/example", "spaces/example/threads/one",
+                             "spaces/example/messages/root-one", 1_700_000_000_123)}],
+                   ],
                    f"notices={notices!r} identified={identified!r}")
     _retire_fixture_processes(case, report)
 

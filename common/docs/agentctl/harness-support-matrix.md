@@ -86,6 +86,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
 | Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | none (skipped) |
 | Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
+| Chat authorship stamp (#3060 chat-authorship-events) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | partial (capture, proved registered command; no trace) | supported (log capture, proved command, trace; approval is bridge) |
 | Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | none (skipped) |
 | Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
@@ -1301,6 +1302,64 @@ so no reminder or recovery withdraws it, while a pane or headless
 notice is withdrawn under the exact queue id it was sent with.
 Rust only.
 
+### Chat authorship stamp (#3060 chat-authorship-events)
+
+A sink's `message.posted` record carries the proof in hand at writing
+time (#3060 chat-authorship-events; closed kinds and origins in
+`rs/agentctl/src/chat_runtime/authorship.rs`, additive wire keys in
+`rs/agentctl/src/chat_event_sink.rs`). The stamp is never the current
+binding, a body header, an environment name, or a request target. The
+publisher wake beside it is bridge state, not a harness surface. It
+changes no cell, and it proves no pane liveness.
+
+- **Claude Code, Codex, Muse**: supported. Capture names the bridge
+  target named in configuration. The source is the pane screen or the
+  harness transcript the scan chose
+  (`rs/agentctl/src/chat_transcript.rs`, `rs/agentctl/src/chat_service.rs`).
+  Capture carries no generation in each case, because the source and the
+  record token are not one snapshot. A command names a proved pane caller
+  only. That proof is the bind guard's: a registered record whose pinned
+  acting process is the nearest ancestor, or the relay proof
+  (`BindCallerProof` in `rs/agentctl/src/chat_service.rs`,
+  `rs/agentctl/src/cli.rs`, `rs/agentctl/src/subagents/control.rs`).
+  A generation marker rides where that same record or relay proof holds a
+  token. Trace follows the transcript where one stands, with the driver
+  name and no generation (`spawn_trace_driver` in
+  `rs/agentctl/src/chat_service.rs`). Where no transcript stands, trace
+  is absent. No TUI approval is posted to chat, as the approvals row says.
+- **Unknown TUI**: partial. Capture names the configured target from a
+  screen the bridge can read, with no generation. A pane that shows a
+  cloud session is the one exception the code stands on. Its replies come
+  from that session's history (`rs/agentctl/src/chat_transcript.rs`), and
+  the stamp is the same. There is still no transcript a trace can follow,
+  so trace is absent. A registered caller is named where its pinned
+  acting process is the nearest ancestor, with a generation where its
+  record holds a token. An unregistered unknown harness at a foreground
+  terminal keeps the standing bind guard limit above. The terminal proof
+  recognises Claude Code, Codex, Muse, and agy ancestors by program name
+  (`rs/agentctl/src/console.rs`, `rs/agentctl/src/sender_header.rs`). So
+  with neither agent variable set and the other terminal facts in place,
+  that caller can read as the owner terminal, and a command stamps it
+  `operator`. That is a limit of the proof, not a harness branch.
+- **Headless (Claude Code and Muse)**: supported. Capture names the
+  configured target from the typed event log, with no generation. The
+  wrapper records each harness process it starts as the record's pinned
+  identity, so a command under that pin names the proved headless caller
+  (`rs/agentctl/src/subagents/headless.rs`). A generation rides where the
+  same record holds a token. A pin a failed observation left cleared
+  proves no agent. Headless approval is `bridge`, with origin
+  `approval_notice`, for a request, a refusal, and a decision alike
+  (`ApprovalRelay` in `rs/agentctl/src/chat_service.rs`). Agentctl wrote
+  that notice, so the agent label in its text is not an author name.
+  Trace follows the event log where one stands, and it is absent where
+  none does.
+
+A proved owner terminal is `operator` on every column. Anything that
+reaches neither an agent proof nor that terminal proof is `unknown`, with
+its proved origin kept. Cloud capture and command proof are in the
+agentcloud section below, because cloud is not a column. Python has no
+producer or sink. A notice a Python rename queued is unknown.
+
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
 `agentctl watch-agents` classifies every watched agent each pass and
@@ -1893,7 +1952,12 @@ differential lockstep for the interactive core, but it is not identical:
   chat-binding-health) are Rust-only with the bridge, and
   `chat rebind-thread` with its `rebind.json` journal (#3058
   chat-rebind-thread) is Rust-only the same way; a Python rename
-  ending a binding stamps the same advisory `ended_at_millis`.
+  ending a binding stamps the same advisory `ended_at_millis`. Chat
+  authorship and the binding wake (#3060 chat-authorship-events) are
+  Rust-only too. Python has no producer, sink, schema, or fixture. A
+  notice a Python rename queued is unknown, and an earlier pending
+  notice it queued with no author is unknown too. A lost file Rust
+  regenerates from the pending source reads as a binding notice.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form
   adapters are likewise Claude and Codex only
@@ -1969,6 +2033,19 @@ anything is queued (#2838); slash-shaped `send` text, `/goal` included,
 arrives attributed under the sender header and is not interpreted. It is deliberately not a matrix column — its
 support is defined by that list, not by the screen-driven rows — but any
 change to it still updates this section under the same rule.
+
+Chat authorship (#3060 chat-authorship-events) stands here too. Capture
+names the bridge target named in configuration, with no generation. The
+bridge reads a cloud target's replies from the session's own history, not
+a screen (`rs/agentctl/src/chat_transcript.rs`). A command names a proved
+cloud caller where the session word matches a cloud record in the registry
+the command resolved (`rs/agentctl/src/cli.rs`,
+`rs/agentctl/src/subagents/cloud.rs`). A generation marker rides where
+that same record holds a token. The session word is not a cryptographic
+claim. It is proof in the bind guard's sense, and no stronger. A session
+no record matches names no cloud agent, and it is never the owner terminal.
+Trace is absent, because no transcript or event log stands for the driver
+to follow. A stamp proves no session or pane liveness.
 
 ## Claims the code does not back
 

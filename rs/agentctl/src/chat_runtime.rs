@@ -46,6 +46,7 @@ fn log_reply_metadata(message_id: &str, set: bool) {
     REPLY_LOG.with(|l| l.borrow_mut().push(line));
 }
 
+mod authorship;
 pub(crate) mod bang;
 pub(crate) mod binding_health;
 pub(crate) mod gap_reconcile;
@@ -64,6 +65,7 @@ mod repoint;
 mod retire;
 pub(crate) mod screen_layout;
 
+pub use authorship::{AuthorKind, AuthorOrigin, PostContext};
 pub use held_replies::{parse_held_handle, HeldReply, HoldReason, DEFAULT_HOLD_REPLIES_OLDER_THAN};
 
 pub use grants::{parse_grant_duration, SenderGrant, DEFAULT_MAX_GRANT_SECONDS};
@@ -4233,6 +4235,17 @@ struct ReplyRecord {
     /// before the field wrote, which is recognised by its old text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<ReplyOrigin>,
+    /// The proved author at writing (#3060), set only when a new
+    /// agent-origin record is built and covered by its byte
+    /// reservation. A typed bridge origin needs no block. Decode
+    /// is total: a malformed, oversized, future, or wrong-typed
+    /// block reads absent, never unreadable.
+    #[serde(
+        default,
+        deserialize_with = "authorship::lenient_author",
+        skip_serializing_if = "Option::is_none"
+    )]
+    author: Option<Value>,
     /// Keys a newer agentctl added, kept when this record is written back (#809
     /// chat-bridge-json-forward-compat).
     #[serde(flatten)]
@@ -4242,7 +4255,13 @@ struct ReplyRecord {
 impl ReplyRecord {
     #[cfg(test)]
     fn new(request_key: &str, ordinal: u32, body: String) -> Result<Self> {
-        Self::new_with_origin(request_key, ordinal, body, ReplyOrigin::Agent)
+        Self::new_with_origin(
+            request_key,
+            ordinal,
+            body,
+            ReplyOrigin::Agent,
+            Some(&PostContext::unknown()),
+        )
     }
 
     fn new_with_origin(
@@ -4250,6 +4269,7 @@ impl ReplyRecord {
         ordinal: u32,
         body: String,
         origin: ReplyOrigin,
+        author: Option<&PostContext>,
     ) -> Result<Self> {
         validate_reply_body(&body)?;
         if !valid_key(request_key) || ordinal == 0 || ordinal > MAX_REPLY_ORDINAL {
@@ -4278,6 +4298,11 @@ impl ReplyRecord {
             send_fallback_request_id: None,
             send_plain_request_id: None,
             origin: Some(origin),
+            // Only a new agent-origin record carries a block, set
+            // before the reservation below is measured (#3060).
+            author: (origin == ReplyOrigin::Agent)
+                .then(|| author.and_then(PostContext::durable_author))
+                .flatten(),
         };
         let initial = encoded_document_bytes(&record)?;
         let receipt_reservation = chat_subscription::MAX_RESOURCE_ID_BYTES
@@ -4403,6 +4428,9 @@ pub struct ReplySubmission<'a> {
     /// Slack message metadata for this post alone (#2629), taking precedence
     /// over the transport's standing post metadata; `None` for none.
     pub metadata: Option<&'a serde_json::Value>,
+    /// The proved author and facts of this post (#3060). Required,
+    /// with no default: a caller that proves nothing says unknown.
+    pub context: PostContext,
 }
 
 /// Request/response transport kept separate from the inbound subscription trait.
@@ -4499,7 +4527,10 @@ fn send_with_legacy_reconciliation(
     }
     let last = bodies.len() - 1;
     for (index, body) in bodies.into_iter().enumerate() {
-        let attempt = ReplySubmission { body, ..submission };
+        let attempt = ReplySubmission {
+            body,
+            ..submission.clone()
+        };
         let sent = if top_level {
             transport.send_top_level(attempt)
         } else {
@@ -4517,7 +4548,8 @@ fn send_with_legacy_reconciliation(
     unreachable!("the current body is always one of the attempts")
 }
 
-/// One explicit operator-authored root message, independent of inbound request threads.
+/// One root message, independent of inbound request threads. Its
+/// author is the proved context, never presumed from the route.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RootMessageSubmission<'a> {
     /// Exact provider channel or space resource.
@@ -4526,6 +4558,8 @@ pub struct RootMessageSubmission<'a> {
     pub body: &'a str,
     /// Caller-selected stable idempotency key.
     pub request_id: &'a str,
+    /// The proved author and facts of this post (#3060), required.
+    pub context: PostContext,
 }
 
 /// One in-place rewrite of a message the bridge posted earlier (#981
@@ -4876,9 +4910,10 @@ impl CommandOutboundTransport {
         thread_id: Option<&str>,
         body: &str,
         request_id: &str,
+        context: &PostContext,
     ) {
         if let Some(sink) = &self.event_sink {
-            sink.record_posted(channel_id, message_id, thread_id, body, request_id);
+            sink.record_posted(channel_id, message_id, thread_id, body, request_id, context);
         }
     }
 
@@ -5177,6 +5212,7 @@ impl ReplyTransport for CommandOutboundTransport {
             Some(submission.thread_id),
             submission.body,
             submission.request_id,
+            &submission.context,
         );
         Ok(message_id)
     }
@@ -5190,6 +5226,7 @@ impl ReplyTransport for CommandOutboundTransport {
             channel_id: submission.channel_id,
             body: submission.body,
             request_id: submission.request_id,
+            context: submission.context.clone(),
         };
         let request = encode_root_message_request_with_metadata(
             &root,
@@ -5205,6 +5242,7 @@ impl ReplyTransport for CommandOutboundTransport {
             None,
             submission.body,
             submission.request_id,
+            &submission.context,
         );
         Ok(message_id)
     }
@@ -5230,6 +5268,7 @@ impl RootMessageTransport for CommandOutboundTransport {
             None,
             submission.body,
             submission.request_id,
+            &submission.context,
         );
         Ok(message_id)
     }
@@ -5247,6 +5286,7 @@ impl RootMessageTransport for CommandOutboundTransport {
                 body: submission.body,
                 request_id: submission.request_id,
                 metadata: None,
+                context: submission.context,
             },
         )
     }
@@ -6499,6 +6539,10 @@ pub struct OpenBindPolicy {
     pub allow_existing: bool,
     /// The `opened_by` label recorded on the new binding.
     pub opened_by: Option<String>,
+    /// The root post's proved caller context (#3060), never the
+    /// routed target. It carries no binding id, because the root
+    /// posts before the row stands.
+    pub context: PostContext,
 }
 
 /// What a rename does with the agent's active bindings (#2818
@@ -6730,6 +6774,97 @@ pub struct BangPost {
     pub thread_id: String,
     /// Exact answer text.
     pub body: String,
+    /// The proved author at construction (#3060). Absent in a
+    /// older or unstamped file, and then unknown in plain
+    /// terms. Decode is total, as for a reply block.
+    #[serde(
+        default,
+        deserialize_with = "authorship::lenient_author",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub author: Option<Value>,
+    /// The #3056 id of the exact row a binding notice was built
+    /// from, where that row was in hand.
+    #[serde(
+        default,
+        deserialize_with = "authorship::lenient_binding_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub binding_id: Option<String>,
+}
+
+impl BangPost {
+    /// One post with its whole proved context, stored at
+    /// construction so a create-only queue file keeps it.
+    #[must_use]
+    pub fn new(
+        operation_id: String,
+        channel_id: String,
+        thread_id: String,
+        body: String,
+        context: &PostContext,
+    ) -> Self {
+        Self {
+            operation_id,
+            channel_id,
+            thread_id,
+            body,
+            author: context.durable_author(),
+            binding_id: context.binding_id().map(str::to_owned),
+        }
+    }
+
+    /// The context this file proves. An older, unstamped, or
+    /// damaged author is unknown, never guessed from the body; a
+    /// binding id rides only on a binding notice.
+    #[must_use]
+    pub fn context(&self) -> PostContext {
+        let context = self
+            .author
+            .as_ref()
+            .map(PostContext::from_author_value)
+            .filter(|context| {
+                matches!(
+                    context.origin(),
+                    AuthorOrigin::BangAnswer | AuthorOrigin::BindingNotice
+                )
+            })
+            .unwrap_or_else(PostContext::unknown);
+        context.with_binding_id(self.binding_id.clone())
+    }
+}
+
+/// A binding notice for the exact `row` in hand, or with no id
+/// where the final row is not (#3060).
+fn binding_notice_context(row: Option<&bang::ThreadBinding>) -> PostContext {
+    PostContext::bridge(AuthorOrigin::BindingNotice)
+        .with_binding_id(row.map(binding_health::binding_id))
+}
+
+/// What a stored reply proves (#3060), judged before any older
+/// origin backfill: a typed bridge origin beats any block, an
+/// agent record takes only a reply-origin block, and a record
+/// with no origin is unknown even where old fixed text tags it
+/// as a bridge notice for display. Text never stamps.
+fn stored_reply_context(reply: &ReplyRecord, request: &RequestRecord) -> PostContext {
+    let context = match reply.origin {
+        Some(ReplyOrigin::Agent) => reply
+            .author
+            .as_ref()
+            .map(PostContext::from_author_value)
+            .filter(|context| {
+                matches!(
+                    context.origin(),
+                    AuthorOrigin::CapturedReply
+                        | AuthorOrigin::CaptureMissReply
+                        | AuthorOrigin::CommandReply
+                )
+            })
+            .unwrap_or_else(PostContext::unknown),
+        Some(_) => PostContext::bridge(AuthorOrigin::StoredBridgeNotice),
+        None => PostContext::unknown(),
+    };
+    context.with_stored_reply(reply.ordinal, &request.message.message_id)
 }
 
 /// A replaced notice needs no persisted kind: its body is the one
@@ -6821,34 +6956,36 @@ fn replaced_thread_notice(ended: &bang::ThreadBinding, new_thread_link: &str) ->
         "This direct session with {} ended because a new thread was started: {}",
         ended.agent_name, new_thread_link
     );
-    BangPost {
-        operation_id: relay_receipt_operation_id(
+    BangPost::new(
+        relay_receipt_operation_id(
             &ended.channel_id,
             &ended.thread_id,
             &ended.root_message_id,
             &body,
         ),
-        channel_id: ended.channel_id.clone(),
-        thread_id: ended.thread_id.clone(),
+        ended.channel_id.clone(),
+        ended.thread_id.clone(),
         body,
-    }
+        &binding_notice_context(Some(ended)),
+    )
 }
 
 /// The notice for `binding` from its stored body when it has one, so a
 /// regeneration reproduces the original post byte-for-byte.
 fn stored_replaced_notice(binding: &bang::ThreadBinding, fallback_link: &str) -> BangPost {
     match &binding.replaced_notice_body {
-        Some(body) => BangPost {
-            operation_id: relay_receipt_operation_id(
+        Some(body) => BangPost::new(
+            relay_receipt_operation_id(
                 &binding.channel_id,
                 &binding.thread_id,
                 &binding.root_message_id,
                 body,
             ),
-            channel_id: binding.channel_id.clone(),
-            thread_id: binding.thread_id.clone(),
-            body: body.clone(),
-        },
+            binding.channel_id.clone(),
+            binding.thread_id.clone(),
+            body.clone(),
+            &binding_notice_context(Some(binding)),
+        ),
         None => replaced_thread_notice(binding, fallback_link),
     }
 }
@@ -9729,6 +9866,8 @@ impl BridgeState {
             body: &body,
             request_id: &operation_id,
             metadata: None,
+            context: PostContext::bridge(AuthorOrigin::RelayReceipt)
+                .with_replied_to(&message.message_id),
         };
         send_with_legacy_reconciliation(transport, submission, &[text.to_owned()], false)
             .map(|(message_id, _)| message_id)
@@ -10603,19 +10742,20 @@ impl BridgeState {
                                             command = bang::Bang::At(name, mention.message.clone());
                                         }
                                         bang::MentionDecision::Collision { reason } => {
-                                            bang_candidates.push(BangPost {
-                                                operation_id: bang::mention_collision_operation_id(
+                                            bang_candidates.push(BangPost::new(
+                                                bang::mention_collision_operation_id(
                                                     &source.channel_id,
                                                     &source.message_id,
                                                 ),
-                                                channel_id: source.channel_id.clone(),
-                                                thread_id: source.thread_id.clone(),
-                                                body: bang::render_mention_collision(
+                                                source.channel_id.clone(),
+                                                source.thread_id.clone(),
+                                                bang::render_mention_collision(
                                                     &mention,
                                                     &candidates,
                                                     &reason,
                                                 ),
-                                            });
+                                                &PostContext::bridge(AuthorOrigin::BangAnswer),
+                                            ));
                                             continue;
                                         }
                                     }
@@ -10623,18 +10763,16 @@ impl BridgeState {
                                 }
                             }
                             if !permanent_owner {
-                                bang_candidates.push(BangPost {
-                                    operation_id: bang::bang_operation_id(
-                                        &source.channel_id,
-                                        &source.message_id,
-                                    ),
-                                    channel_id: source.channel_id.clone(),
-                                    thread_id: source.thread_id.clone(),
-                                    body: "That command is owner-only: `!` commands are \
+                                bang_candidates.push(BangPost::new(
+                                    bang::bang_operation_id(&source.channel_id, &source.message_id),
+                                    source.channel_id.clone(),
+                                    source.thread_id.clone(),
+                                    "That command is owner-only: `!` commands are \
                                            handled by the bridge for the bridge's owners, \
                                            and this message was not delivered to an agent."
                                         .to_owned(),
-                                });
+                                    &PostContext::bridge(AuthorOrigin::BangAnswer),
+                                ));
                                 continue;
                             }
                             // #2841: capture chart scope before this
@@ -10677,39 +10815,47 @@ impl BridgeState {
                                                  Open one with !@NAME <message>."
                                             .to_owned(),
                                     };
-                                    bang_candidates.push(BangPost {
-                                        operation_id: bang::bang_operation_id(
+                                    bang_candidates.push(BangPost::new(
+                                        bang::bang_operation_id(
                                             &source.channel_id,
                                             &source.message_id,
                                         ),
-                                        channel_id: source.channel_id.clone(),
-                                        thread_id: source.thread_id.clone(),
+                                        source.channel_id.clone(),
+                                        source.thread_id.clone(),
                                         body,
-                                    });
+                                        // A no-row end is a bang answer;
+                                        // an ended row is a binding
+                                        // notice for that exact row.
+                                        &thread_binding.as_ref().map_or_else(
+                                            || PostContext::bridge(AuthorOrigin::BangAnswer),
+                                            |row| binding_notice_context(Some(row)),
+                                        ),
+                                    ));
                                     continue;
                                 }
                                 bang::Bang::Help => {
-                                    bang_candidates.push(BangPost {
-                                        operation_id: bang::bang_operation_id(
+                                    bang_candidates.push(BangPost::new(
+                                        bang::bang_operation_id(
                                             &source.channel_id,
                                             &source.message_id,
                                         ),
-                                        channel_id: source.channel_id.clone(),
-                                        thread_id: source.thread_id.clone(),
-                                        body: bang::HELP_TEXT.to_owned(),
-                                    });
+                                        source.channel_id.clone(),
+                                        source.thread_id.clone(),
+                                        bang::HELP_TEXT.to_owned(),
+                                        &PostContext::bridge(AuthorOrigin::BangAnswer),
+                                    ));
                                     continue;
                                 }
                                 bang::Bang::Who(name) => {
                                     let snapshot = snapshot();
-                                    bang_candidates.push(BangPost {
-                                        operation_id: bang::bang_operation_id(
+                                    bang_candidates.push(BangPost::new(
+                                        bang::bang_operation_id(
                                             &source.channel_id,
                                             &source.message_id,
                                         ),
-                                        channel_id: source.channel_id.clone(),
-                                        thread_id: source.thread_id.clone(),
-                                        body: match name {
+                                        source.channel_id.clone(),
+                                        source.thread_id.clone(),
+                                        match name {
                                             Some(name) => who::render_who_one(
                                                 &snapshot,
                                                 name,
@@ -10722,7 +10868,8 @@ impl BridgeState {
                                                 who_probe,
                                             ),
                                         },
-                                    });
+                                        &PostContext::bridge(AuthorOrigin::BangAnswer),
+                                    ));
                                     continue;
                                 }
                                 bang::Bang::At(name, first) => {
@@ -10734,36 +10881,38 @@ impl BridgeState {
                                     let agent =
                                         snapshot.agents.iter().find(|agent| &agent.name == name);
                                     let Some(agent) = agent else {
-                                        bang_candidates.push(BangPost {
-                                            operation_id: bang::bang_operation_id(
+                                        bang_candidates.push(BangPost::new(
+                                            bang::bang_operation_id(
                                                 &source.channel_id,
                                                 &source.message_id,
                                             ),
-                                            channel_id: source.channel_id.clone(),
-                                            thread_id: source.thread_id.clone(),
-                                            body: who::render_who_one(
+                                            source.channel_id.clone(),
+                                            source.thread_id.clone(),
+                                            who::render_who_one(
                                                 &snapshot,
                                                 name,
                                                 who_scope.as_ref(),
                                                 who_probe,
                                             ),
-                                        });
+                                            &PostContext::bridge(AuthorOrigin::BangAnswer),
+                                        ));
                                         continue;
                                     };
                                     if !matches!(agent.lifecycle.as_str(), "running" | "starting") {
-                                        bang_candidates.push(BangPost {
-                                            operation_id: bang::bang_operation_id(
+                                        bang_candidates.push(BangPost::new(
+                                            bang::bang_operation_id(
                                                 &source.channel_id,
                                                 &source.message_id,
                                             ),
-                                            channel_id: source.channel_id.clone(),
-                                            thread_id: source.thread_id.clone(),
-                                            body: format!(
+                                            source.channel_id.clone(),
+                                            source.thread_id.clone(),
+                                            format!(
                                                 "{name} is {} and cannot be bound; start or revive it, then try again.\n{}",
                                                 agent.lifecycle,
                                                 who::render_who(&snapshot, who_scope.as_ref(), who_probe)
                                             ),
-                                        });
+                                            &PostContext::bridge(AuthorOrigin::BangAnswer),
+                                        ));
                                         continue;
                                     }
                                     // A mention bind in an already-bound
@@ -10819,17 +10968,18 @@ impl BridgeState {
                                                 &mention.user_id,
                                                 bound_name,
                                             );
-                                            bang_candidates.push(BangPost {
-                                                operation_id: relay_receipt_operation_id(
+                                            bang_candidates.push(BangPost::new(
+                                                relay_receipt_operation_id(
                                                     &source.channel_id,
                                                     &source.thread_id,
                                                     &source.message_id,
                                                     &notice,
                                                 ),
-                                                channel_id: source.channel_id.clone(),
-                                                thread_id: source.thread_id.clone(),
-                                                body: notice,
-                                            });
+                                                source.channel_id.clone(),
+                                                source.thread_id.clone(),
+                                                notice,
+                                                &binding_notice_context(thread_binding.as_ref()),
+                                            ));
                                             if bound_name != name {
                                                 continue;
                                             }
@@ -10881,6 +11031,7 @@ impl BridgeState {
                                             ended_at_millis: None,
                                             superseded_by_thread_id: None,
                                         };
+                                        let ack_context = binding_notice_context(Some(&binding));
                                         binding_candidates.push(binding);
                                         // #2713: one active direct thread per
                                         // agent. This opener ends the agent's
@@ -10967,17 +11118,18 @@ impl BridgeState {
                                                 replaced_names.join(", ")
                                             ));
                                         }
-                                        bang_candidates.push(BangPost {
-                                            operation_id: relay_receipt_operation_id(
+                                        bang_candidates.push(BangPost::new(
+                                            relay_receipt_operation_id(
                                                 &source.channel_id,
                                                 &source.thread_id,
                                                 &source.message_id,
                                                 &ack,
                                             ),
-                                            channel_id: source.channel_id.clone(),
-                                            thread_id: source.thread_id.clone(),
-                                            body: ack,
-                                        });
+                                            source.channel_id.clone(),
+                                            source.thread_id.clone(),
+                                            ack,
+                                            &ack_context,
+                                        ));
                                     }
                                     bound_target = Some((agent.name.clone(), agent.token.clone()));
                                     if first.is_none() {
@@ -14316,6 +14468,14 @@ and the replies captured for them. The provider's own thread is the complete rec
                 &withheld,
                 &text,
                 ReplyOrigin::Agent,
+                // The agent whose source this scan chose, stored
+                // with the reply; no generation, because source
+                // and record token are not one snapshot (#3060).
+                Some(&PostContext::agent(
+                    AuthorOrigin::CapturedReply,
+                    &self.config.agent_name,
+                    None,
+                )),
             )?;
             // A refusal may be temporary (a limit reached), so its blocks are weighed again.
             if capture.refused.is_empty() {
@@ -15929,24 +16089,54 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// stores nothing, because every bound is checked before the reply is written. An I/O error
     /// after that can leave the reply written but uncounted by its request; the same call with
     /// the same text counts it, and so does the service's next start.
+    /// A test fixture that proves no author (#3060). Production
+    /// callers use [`Self::submit_reply_authored`]; there is no
+    /// command default an internal caller can fall through.
+    #[cfg(test)]
     pub fn submit_reply(
         &self,
         key: &str,
         identifier: &str,
         body: &str,
     ) -> Result<ReplyStoreOutcome> {
-        self.submit_reply_with_origin(key, identifier, body, ReplyOrigin::Agent)
+        self.submit_reply_authored(key, identifier, body, &PostContext::unknown())
     }
 
-    /// [`Self::submit_reply`] for words of `origin` (#2817): the bridge's
-    /// own reports and notices, stored in the same outbox under the same
-    /// rules and told from the agent's by the durable field alone.
+    /// Store one reply with the author proved at writing (#3060):
+    /// caller proof for `chat reply`, the capture stamp for a
+    /// missed block. The first stored text wins, so a duplicate
+    /// restamps nothing.
+    pub fn submit_reply_authored(
+        &self,
+        key: &str,
+        identifier: &str,
+        body: &str,
+        author: &PostContext,
+    ) -> Result<ReplyStoreOutcome> {
+        self.submit_reply_stored(key, identifier, body, ReplyOrigin::Agent, Some(author))
+    }
+
+    /// The bridge's own reports and notices (#2817), stored in the
+    /// same outbox under the same rules and told from the agent's
+    /// by the durable field alone. A typed bridge origin needs no
+    /// author block (#3060).
     fn submit_reply_with_origin(
         &self,
         key: &str,
         identifier: &str,
         body: &str,
         origin: ReplyOrigin,
+    ) -> Result<ReplyStoreOutcome> {
+        self.submit_reply_stored(key, identifier, body, origin, None)
+    }
+
+    fn submit_reply_stored(
+        &self,
+        key: &str,
+        identifier: &str,
+        body: &str,
+        origin: ReplyOrigin,
+        author: Option<&PostContext>,
     ) -> Result<ReplyStoreOutcome> {
         if !self.config.outbound_enabled {
             return Err(ChatRuntimeError::invalid(
@@ -16015,6 +16205,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             &withheld,
             &TranscriptText::default(),
             origin,
+            author,
         )?;
         if let Some(refusal) = capture.refused.first() {
             return Err(ChatRuntimeError::invalid(refusal.reason.clone()));
@@ -16988,6 +17179,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     &withheld,
                     &text,
                     ReplyOrigin::Agent,
+                    Some(&PostContext::agent(
+                        AuthorOrigin::CapturedReply,
+                        &self.config.agent_name,
+                        None,
+                    )),
                 )?;
                 if capture.refused.is_empty() {
                     self.settle_transcript_bodies(key, &text.consumed);
@@ -17024,6 +17220,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         withheld: &[ReplyIdentity],
         transcript: &TranscriptText,
         origin: ReplyOrigin,
+        author: Option<&PostContext>,
     ) -> Result<ReplyCapture> {
         let mut latency_first_reply: Option<RequestRecord> = None;
         let mut request = self.read_request(key)?;
@@ -17197,14 +17394,19 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 } else {
                     part.clone()
                 };
-                let mut reply =
-                    match ReplyRecord::new_with_origin(key, expected, stored_body, origin) {
-                        Ok(reply) => reply,
-                        Err(error) => {
-                            refused.push(refusal(&error));
-                            continue 'blocks;
-                        }
-                    };
+                let mut reply = match ReplyRecord::new_with_origin(
+                    key,
+                    expected,
+                    stored_body,
+                    origin,
+                    author,
+                ) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        refused.push(refusal(&error));
+                        continue 'blocks;
+                    }
+                };
                 // A late block keeps its written time as its capture time, so the
                 // send path ages it from when it was written (#2205, liaison 1531).
                 if from_transcript {
@@ -17602,7 +17804,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         key: &str,
         transport: &mut dyn ReplyTransport,
     ) -> Result<Option<String>> {
-        let (request_snapshot, mut reply) = {
+        let (request_snapshot, mut reply, post_context) = {
             let state_lock =
                 agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
             state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
@@ -17621,6 +17823,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             };
             let original_send_ordinal = request.next_send_ordinal;
             let mut held = false;
+            let mut post_context = None;
             while request.next_send_ordinal < request.next_reply_ordinal {
                 let mut reply = self.read_reply(key, request.next_send_ordinal)?;
                 if reply.phase != ReplyPhase::Sent && reply.phase != ReplyPhase::Failed {
@@ -17637,6 +17840,10 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         &reply.send_request_id,
                         &reply_body_hash(&reply.body),
                     )?;
+                    // #3060: judged as stored, before the legacy
+                    // display backfill below can turn fixed text
+                    // into a typed origin.
+                    post_context = Some(stored_reply_context(&reply, &request));
                     // #2817: a `pending` reply was never attempted, since
                     // this phase is recorded before any transport call and
                     // no failure puts it back, so no ledger entry can hold
@@ -17678,7 +17885,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             // descriptor: a child process that another thread forked meanwhile holds a copy of
             // the descriptor until it executes, and that copy would keep the lock held.
             FileExt::unlock(&*state_lock).map_err(ChatRuntimeError::Io)?;
-            (request, reply)
+            let post_context =
+                post_context.unwrap_or_else(|| stored_reply_context(&reply, &request));
+            (request, reply, post_context)
         };
 
         // Send the reply in its thread, or, once that has failed permanently, at the top
@@ -17795,6 +18004,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 } else {
                     reply_metadata.as_ref()
                 },
+                context: post_context.clone(),
             };
             let had_metadata = submission.metadata.is_some();
             // A conflict on a legacy bridge reply is the helper ledger
@@ -18730,6 +18940,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 body: &body,
                 request_id: &post.operation_id,
                 metadata: None,
+                context: post.context(),
             };
             send_with_legacy_reconciliation(
                 transport,
@@ -19017,11 +19228,18 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
 
     /// The post a binding's durable pending notice regenerates.
     fn pending_post(binding: &bang::ThreadBinding) -> Option<BangPost> {
-        binding.pending_notice.as_ref().map(|notice| BangPost {
-            operation_id: notice.operation_id.clone(),
-            channel_id: binding.channel_id.clone(),
-            thread_id: binding.thread_id.clone(),
-            body: notice.body.clone(),
+        // A pending source is a typed binding notice, so a lost
+        // file regenerates with that origin and row id (#3060).
+        // A queue file already standing wins, because the queue
+        // is create-only, and may read unknown.
+        binding.pending_notice.as_ref().map(|notice| {
+            BangPost::new(
+                notice.operation_id.clone(),
+                binding.channel_id.clone(),
+                binding.thread_id.clone(),
+                notice.body.clone(),
+                &binding_notice_context(Some(binding)),
+            )
         })
     }
 
@@ -19220,18 +19438,19 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     )
                 }
             };
-            let notice = BangPost {
-                operation_id: rename_binding_operation_id(
+            let notice = BangPost::new(
+                rename_binding_operation_id(
                     &binding.channel_id,
                     &binding.thread_id,
                     &binding.root_message_id,
                     journal_id,
                     &body,
                 ),
-                channel_id: binding.channel_id.clone(),
-                thread_id: binding.thread_id.clone(),
+                binding.channel_id.clone(),
+                binding.thread_id.clone(),
                 body,
-            };
+                &binding_notice_context(Some(binding)),
+            );
             changed |= Self::set_pending_notice(binding, &key, &notice);
             affected.push(binding.thread_id.clone());
             notices.push(notice);
@@ -19323,17 +19542,18 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     binding.agent_name
                 ),
             );
-            let notice = BangPost {
-                operation_id: relay_receipt_operation_id(
+            let notice = BangPost::new(
+                relay_receipt_operation_id(
                     &binding.channel_id,
                     &binding.thread_id,
                     &binding.root_message_id,
                     &body,
                 ),
-                channel_id: binding.channel_id.clone(),
-                thread_id: binding.thread_id.clone(),
+                binding.channel_id.clone(),
+                binding.thread_id.clone(),
                 body,
-            };
+                &binding_notice_context(Some(binding)),
+            );
             binding.mark_ended("agent-stopped", unix_millis());
             Self::set_pending_notice(binding, &format!("end:{}", notice.operation_id), &notice);
             ended.push(binding.clone());
@@ -19398,6 +19618,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 channel_id,
                 body: text,
                 request_id,
+                context: policy.context.clone(),
             })
             .map_err(|error| ChatRuntimeError::invalid(error.to_string()))?;
         let thread_id = thread_id_for_root(channel_id, &root_message_id).ok_or_else(|| {
@@ -22154,7 +22375,7 @@ fn split_reply_body(body: &str) -> Vec<String> {
         .collect()
 }
 
-/// The checks [`BridgeState::submit_reply`] makes of a reply's text before it takes any lock: the
+/// The checks [`BridgeState::submit_reply_authored`] makes of a reply's text before it takes any lock: the
 /// text without its trailing line ends, nonempty, bounded, free of terminal control characters,
 /// and with no line that is a reply marker. Gives the text as it would be stored.
 fn check_submitted_reply_text(body: &str) -> Result<&str> {
@@ -22349,7 +22570,7 @@ impl fmt::Display for ReplyRefusal {
     }
 }
 
-/// What [`BridgeState::submit_reply`] did with one reply. A refusal is an error instead.
+/// What [`BridgeState::submit_reply_authored`] did with one reply. A refusal is an error instead.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReplyStoreOutcome {
     /// The request holds the reply, stored now or before.
@@ -22359,7 +22580,7 @@ pub enum ReplyStoreOutcome {
     TryAgain(String),
 }
 
-/// A reply that a request holds, as [`BridgeState::submit_reply`] reports it.
+/// A reply that a request holds, as [`BridgeState::submit_reply_authored`] reports it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StoredReply {
     /// The request's internal ordinal of the reply, which orders sending.
@@ -25454,7 +25675,7 @@ pub(crate) fn random_operation_uuid() -> Result<String> {
     ))
 }
 
-fn valid_operation_uuid(value: &str) -> bool {
+pub(crate) fn valid_operation_uuid(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(index, byte)| match index {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -26867,6 +27088,11 @@ pub(crate) mod tests {
     struct FakeReplyTransport {
         submissions: Vec<(String, String, String, String)>,
         metadatas: Vec<Option<String>>,
+        /// The proved context of each submission, in the same order
+        /// (#3060). A fixture that pads `submissions` by hand to name
+        /// later roots leaves this shorter, so a context assertion
+        /// must use a transport it did not pad.
+        contexts: Vec<PostContext>,
         fail_once: bool,
     }
 
@@ -26883,6 +27109,7 @@ pub(crate) mod tests {
             ));
             self.metadatas
                 .push(submission.metadata.map(ToString::to_string));
+            self.contexts.push(submission.context);
             if std::mem::take(&mut self.fail_once) {
                 return Err(OutboundFailure {
                     code: "fixture_unknown".to_owned(),
@@ -26913,6 +27140,7 @@ pub(crate) mod tests {
                 submission.body.to_owned(),
                 submission.request_id.to_owned(),
             ));
+            self.contexts.push(submission.context);
             Ok(message_id)
         }
     }
@@ -27081,15 +27309,15 @@ pub(crate) mod tests {
     }
 
     /// Rewrite a stored reply as a build before the durable origin field
-    /// wrote it (#2817): the same record with no `origin` key.
+    /// wrote it (#2817): the same record with no `origin` key, and so
+    /// with no #3060 `author` block either.
     fn strip_reply_origin(state: &BridgeState, key: &str, ordinal: u32) {
         let path = state.reply_path(key, ordinal);
         let mut document: Value =
             serde_json::from_slice(&fs::read(&path).expect("reply record")).expect("JSON");
-        document
-            .as_object_mut()
-            .expect("record object")
-            .remove("origin");
+        let record = document.as_object_mut().expect("record object");
+        record.remove("origin");
+        record.remove("author");
         write_document(&path, &document).expect("legacy reply record");
     }
 
@@ -31210,12 +31438,13 @@ fi"#
         fs::set_permissions(&posts_dir, fs::Permissions::from_mode(0o700)).unwrap();
         write_document(
             &state.bang_post_path(&help_id),
-            &BangPost {
-                operation_id: help_id.clone(),
-                channel_id: "spaces/example".to_owned(),
-                thread_id: "spaces/example/threads/bang1".to_owned(),
-                body: bang::HELP_TEXT.to_owned(),
-            },
+            &BangPost::new(
+                help_id.clone(),
+                "spaces/example".to_owned(),
+                "spaces/example/threads/bang1".to_owned(),
+                bang::HELP_TEXT.to_owned(),
+                &PostContext::bridge(AuthorOrigin::BangAnswer),
+            ),
         )
         .unwrap();
         let batch = bang_batch("!<@U0ORBIT001>-example-lane hello orbit", "users/owner");
@@ -31290,12 +31519,13 @@ fi"#
                 bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1");
             write_document(
                 &state.bang_post_path(&help_id),
-                &BangPost {
-                    operation_id: help_id,
-                    channel_id: "spaces/example".to_owned(),
-                    thread_id: "spaces/example/threads/bang1".to_owned(),
-                    body: bang::HELP_TEXT.to_owned(),
-                },
+                &BangPost::new(
+                    help_id,
+                    "spaces/example".to_owned(),
+                    "spaces/example/threads/bang1".to_owned(),
+                    bang::HELP_TEXT.to_owned(),
+                    &PostContext::unknown(),
+                ),
             )
             .unwrap();
             let replay = state
@@ -31394,12 +31624,13 @@ fi"#
         let help_id = bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1");
         write_document(
             &state.bang_post_path(&help_id),
-            &BangPost {
-                operation_id: help_id.clone(),
-                channel_id: "spaces/example".to_owned(),
-                thread_id: "spaces/example/threads/bang1".to_owned(),
-                body: bang::HELP_TEXT.to_owned(),
-            },
+            &BangPost::new(
+                help_id.clone(),
+                "spaces/example".to_owned(),
+                "spaces/example/threads/bang1".to_owned(),
+                bang::HELP_TEXT.to_owned(),
+                &PostContext::unknown(),
+            ),
         )
         .unwrap();
         let replay = state
@@ -32162,6 +32393,7 @@ fi"#
                 &OpenBindPolicy {
                     allow_existing: false,
                     opened_by: Some("agent:coordinator".to_owned()),
+                    context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
                 },
                 &mut transport,
             )
@@ -32516,6 +32748,7 @@ fi"#
                 &OpenBindPolicy {
                     allow_existing: true,
                     opened_by: Some("owner-terminal".to_owned()),
+                    context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
                 },
                 &mut transport,
             )
@@ -32532,6 +32765,7 @@ fi"#
                 &OpenBindPolicy {
                     allow_existing: true,
                     opened_by: Some("owner-terminal".to_owned()),
+                    context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
                 },
                 &mut transport,
             )
@@ -32697,12 +32931,13 @@ fi"#
         bindings[0].replaced_by = Some("spaces/example/threads/bang2".to_owned());
         state.save_thread_bindings(&bindings).unwrap();
         state
-            .queue_bang_post(&BangPost {
-                operation_id: "zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz".to_owned(),
-                channel_id: "spaces/example".to_owned(),
-                thread_id: ended.thread_id.clone(),
-                body: "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once.".to_owned(),
-            })
+            .queue_bang_post(&BangPost::new(
+                "zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz".to_owned(),
+                "spaces/example".to_owned(),
+                ended.thread_id.clone(),
+                "Bound to worker. Messages in this thread go to it; it replies here. Its parent has been told once.".to_owned(),
+                &binding_notice_context(Some(&ended)),
+            ))
             .unwrap();
         state
             .queue_bang_post(&replaced_thread_notice(
@@ -32973,6 +33208,7 @@ fi"#
                 &OpenBindPolicy {
                     allow_existing: true,
                     opened_by: Some("owner-terminal".to_owned()),
+                    context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
                 },
                 &mut transport,
             )
@@ -33383,6 +33619,7 @@ fi"#
                 &OpenBindPolicy {
                     allow_existing: true,
                     opened_by: Some("owner-terminal".to_owned()),
+                    context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
                 },
                 &mut transport,
             )
@@ -33764,20 +34001,22 @@ fi"#
             .unwrap()
             .with_latency_profile(Some(registry.clone()), false);
         state
-            .queue_bang_post(&BangPost {
-                operation_id: bang::bang_operation_id("spaces/example", "held-notice"),
-                channel_id: "spaces/example".to_owned(),
-                thread_id: "spaces/example/threads/bang1".to_owned(),
-                body: "This direct session with worker ended because a new thread was started: spaces/example/threads/bang2".to_owned(),
-            })
+            .queue_bang_post(&BangPost::new(
+                bang::bang_operation_id("spaces/example", "held-notice"),
+                "spaces/example".to_owned(),
+                "spaces/example/threads/bang1".to_owned(),
+                "This direct session with worker ended because a new thread was started: spaces/example/threads/bang2".to_owned(),
+                &PostContext::unknown(),
+            ))
             .unwrap();
         state
-            .queue_bang_post(&BangPost {
-                operation_id: bang::bang_operation_id("spaces/example", "held-help"),
-                channel_id: "spaces/example".to_owned(),
-                thread_id: "spaces/example/threads/bang1".to_owned(),
-                body: bang::HELP_TEXT.to_owned(),
-            })
+            .queue_bang_post(&BangPost::new(
+                bang::bang_operation_id("spaces/example", "held-help"),
+                "spaces/example".to_owned(),
+                "spaces/example/threads/bang1".to_owned(),
+                bang::HELP_TEXT.to_owned(),
+                &PostContext::bridge(AuthorOrigin::BangAnswer),
+            ))
             .unwrap();
         fs::write(root.join("thread-bindings.json"), b"not json").unwrap();
         let mut transport = FakeReplyTransport::default();
@@ -34181,13 +34420,14 @@ fi"#
             .iter()
             .all(|s| s.1 == "spaces/example/threads/bang1"));
         // Auto-unbind ends it once, with one notice in the thread.
-        let notice = BangPost {
-            operation_id: bang::bang_operation_id("spaces/example", "auto-unbind"),
-            channel_id: "spaces/example".to_owned(),
-            thread_id: "spaces/example/threads/bang1".to_owned(),
-            body: "Binding to worker ended: the agent stopped.".to_owned(),
-        };
         let bound = state.thread_bindings().unwrap()[0].clone();
+        let notice = BangPost::new(
+            bang::bang_operation_id("spaces/example", "auto-unbind"),
+            "spaces/example".to_owned(),
+            "spaces/example/threads/bang1".to_owned(),
+            "Binding to worker ended: the agent stopped.".to_owned(),
+            &binding_notice_context(Some(&bound)),
+        );
         assert!(state
             .end_binding(&bound, "agent-stopped", notice.clone())
             .unwrap());
@@ -34330,12 +34570,13 @@ fi"#
         );
         // An auto-unbind notice queued with an untagged body (a retire reply's
         // shape, or a file a pre-upgrade build queued) still posts tagged.
-        let notice = BangPost {
-            operation_id: bang::bang_operation_id("spaces/example", "tag-auto-unbind"),
-            channel_id: "spaces/example".to_owned(),
-            thread_id: "spaces/example/threads/tag6".to_owned(),
-            body: "Binding to worker ended: the agent stopped.".to_owned(),
-        };
+        let notice = BangPost::new(
+            bang::bang_operation_id("spaces/example", "tag-auto-unbind"),
+            "spaces/example".to_owned(),
+            "spaces/example/threads/tag6".to_owned(),
+            "Binding to worker ended: the agent stopped.".to_owned(),
+            &PostContext::unknown(),
+        );
         state.queue_bang_post(&notice).unwrap();
         let queued = root
             .join("bang-posts")
@@ -34526,15 +34767,16 @@ fi"#
         // A body its caller already tagged keeps its level at the send:
         // the auto-unbind warning's shape.
         state
-            .queue_bang_post(&BangPost {
-                operation_id: bang::bang_operation_id("spaces/example", "tag-warning"),
-                channel_id: "spaces/example".to_owned(),
-                thread_id: "spaces/example/threads/repl2".to_owned(),
-                body: bridge_post_text(
+            .queue_bang_post(&BangPost::new(
+                bang::bang_operation_id("spaces/example", "tag-warning"),
+                "spaces/example".to_owned(),
+                "spaces/example/threads/repl2".to_owned(),
+                bridge_post_text(
                     BridgeLevel::Warning,
                     "Binding to worker ended: the agent stopped.",
                 ),
-            })
+                &binding_notice_context(None),
+            ))
             .unwrap();
         let mut transport = FakeReplyTransport::default();
         assert_eq!(state.send_pending_bang_posts(&mut transport).unwrap(), 1);
@@ -34684,6 +34926,7 @@ fi"#
         let restricted = OpenBindPolicy {
             allow_existing: false,
             opened_by: Some("agent:other".to_owned()),
+            context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
         };
         let mut transport = FakeReplyTransport::default();
         let refusal = state
@@ -34715,13 +34958,14 @@ fi"#
         assert!(transport.submissions.is_empty());
         assert_eq!(state.thread_bindings().unwrap().len(), 1);
         // End the binding; the same restricted open now succeeds.
-        let notice = BangPost {
-            operation_id: bang::bang_operation_id("spaces/example", "unbind-fixture"),
-            channel_id: "spaces/example".to_owned(),
-            thread_id: "spaces/example/threads/bang1".to_owned(),
-            body: "[agentctl] Binding to worker ended by agentctl chat unbind.".to_owned(),
-        };
         let bound = state.thread_bindings().unwrap()[0].clone();
+        let notice = BangPost::new(
+            bang::bang_operation_id("spaces/example", "unbind-fixture"),
+            "spaces/example".to_owned(),
+            "spaces/example/threads/bang1".to_owned(),
+            "[agentctl] Binding to worker ended by agentctl chat unbind.".to_owned(),
+            &binding_notice_context(Some(&bound)),
+        );
         assert!(state
             .end_binding(&bound, "cli-end:agent:other", notice)
             .unwrap());
@@ -34767,6 +35011,7 @@ fi"#
         let restricted = OpenBindPolicy {
             allow_existing: false,
             opened_by: Some("unproved-caller".to_owned()),
+            context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
         };
         let mut transport = FakeReplyTransport::default();
         let refusal = state
@@ -34803,6 +35048,7 @@ fi"#
         let owner = OpenBindPolicy {
             allow_existing: true,
             opened_by: Some("owner-terminal".to_owned()),
+            context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
         };
         let mut transport = FakeReplyTransport::default();
         let opened = state
@@ -35096,6 +35342,7 @@ fi"#
         let restricted = OpenBindPolicy {
             allow_existing: false,
             opened_by: Some("agent:other".to_owned()),
+            context: PostContext::unproved(AuthorOrigin::OpenThreadRoot),
         };
         let mut transport = FakeReplyTransport::default();
         let refusal = state
@@ -35255,12 +35502,13 @@ fi"#
         fs::remove_dir_all(root.join("bang-posts")).unwrap();
         fs::write(root.join("bang-posts"), "obstructed").unwrap();
         let bound = state.thread_bindings().unwrap()[0].clone();
-        let notice = BangPost {
-            operation_id: bang::bang_operation_id("spaces/example", "unbind-crash"),
-            channel_id: bound.channel_id.clone(),
-            thread_id: bound.thread_id.clone(),
-            body: "[agentctl] Binding to reviewer ended by agentctl chat unbind.".to_owned(),
-        };
+        let notice = BangPost::new(
+            bang::bang_operation_id("spaces/example", "unbind-crash"),
+            bound.channel_id.clone(),
+            bound.thread_id.clone(),
+            "[agentctl] Binding to reviewer ended by agentctl chat unbind.".to_owned(),
+            &binding_notice_context(Some(&bound)),
+        );
         assert!(state
             .end_binding(&bound, "cli-end:owner-terminal", notice)
             .is_err());
@@ -53924,11 +54172,13 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
             metadata: None,
+            context: PostContext::unknown(),
         };
         let root = RootMessageSubmission {
             channel_id: "spaces/example",
             body: "coordinator main session trace, 2026-11-03 ET",
             request_id: "123e4567-e89b-42d3-a456-426614174001",
+            context: PostContext::unknown(),
         };
         let metadata = crate::chat_trace::trace_metadata(
             "entry",
@@ -53975,6 +54225,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
             metadata: None,
+            context: PostContext::unknown(),
         };
         // The default keeps the v1 wire shape exactly; converted names itself.
         let plain: Value =
@@ -54024,6 +54275,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
             metadata: None,
+            context: PostContext::unknown(),
         };
         let encoded = encode_send_request(&send).expect("encode send");
         assert!(encoded.ends_with(b"\n"));
@@ -54059,6 +54311,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
             metadata: None,
+            context: PostContext::unknown(),
         };
         let in_thread = br#"{"version":1,"id":"123e4567-e89b-42d3-a456-426614174000","action":"send","ok":true,"receipt":{"message_id":"1581805555037638708/messages/1581807588520099933"}}"#;
         assert_eq!(
@@ -54079,6 +54332,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             channel_id: "spaces/example",
             body: "new root",
             request_id: "123e4567-e89b-42d3-a456-426614174009",
+            context: PostContext::unknown(),
         };
         let encoded = encode_root_message_request(&root).expect("encode root message");
         let document: Value = serde_json::from_slice(&encoded).expect("root request JSON");
@@ -54197,6 +54451,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
             body: "hello",
             request_id: "123e4567-e89b-42d3-a456-426614174000",
             metadata: None,
+            context: PostContext::unknown(),
         };
         let failure = br#"{"version":1,"id":"123e4567-e89b-42d3-a456-426614174000","action":"send","ok":false,"error":{"code":"quota","detail":"try later","outcome":"not_applied","retryable":true}}"#;
         assert_eq!(
@@ -54246,6 +54501,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                     body: "hello",
                     request_id: "123e4567-e89b-42d3-a456-426614174000",
                     metadata: None,
+                    context: PostContext::unknown(),
                 })
                 .expect("send through helper"),
             "spaces/example/messages/reply"
@@ -54316,6 +54572,15 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                 body: "hello",
                 request_id: "123e4567-e89b-42d3-a456-426614174000",
                 metadata: None,
+                // A proved caller other than the routed target this
+                // sink is labelled for (#3060): the label is never
+                // identity, so the queued bytes name the caller.
+                context: PostContext::agent(
+                    AuthorOrigin::CommandReply,
+                    "other-lane",
+                    Some("sha256:0123456789ab"),
+                )
+                .with_stored_reply(2, "spaces/example/messages/source"),
             })
             .expect("send");
         let sent = records();
@@ -54325,6 +54590,22 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
         assert_eq!(sent[0]["thread_id"], "spaces/example/threads/one");
         assert_eq!(sent[0]["text"], "hello");
         assert_eq!(sent[0]["sender"]["id"], "U0BRIDGE01");
+        // #3060: all four additive keys, read back from the queue.
+        assert_eq!(
+            sent[0]["author"],
+            json!({
+                "kind": "agent",
+                "origin": "command_reply",
+                "agent": "other-lane",
+                "generation": "sha256:0123456789ab",
+            })
+        );
+        assert_eq!(sent[0]["binding_id"], Value::Null);
+        assert_eq!(sent[0]["reply_ordinal"], json!(2));
+        assert_eq!(
+            sent[0]["replied_to_message_id"],
+            "spaces/example/messages/source"
+        );
         let reaction = |present: bool| {
             format!(
                 r#"{{"version":1,"id":"123e4567-e89b-42d3-a456-426614174001","action":"ensure_reaction","ok":true,"receipt":{{"reaction_id":"spaces/example/messages/source/reactions/robot","already_present":{present}}}}}"#
@@ -54382,6 +54663,7 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                         body: "hello",
                         request_id: "123e4567-e89b-42d3-a456-426614174000",
                         metadata: None,
+                        context: PostContext::unknown(),
                     })
                     .expect("execute sealed generation image"),
                 "spaces/example/messages/pinned"
@@ -59091,6 +59373,7 @@ them.\n❯\u{a0}\n"
         fs::remove_dir_all(root).expect("cleanup");
     }
 
+    mod authorship_tests;
     mod bridge_tag_replay_tests;
     mod gap_reconcile_tests;
     mod reply_window_tests;

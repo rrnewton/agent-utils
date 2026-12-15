@@ -35,6 +35,11 @@ pub struct TracePost {
     /// `None` when none have been claimed yet (#1907). `Some` (even empty)
     /// means the claim already happened, so a retry carries the same refs.
     pub sent: Option<Vec<SentRef>>,
+    /// This post is a stand-alone omission note and nothing else
+    /// (#3060 chat-authorship-events). An entry an omission line was
+    /// prepended to keeps `false`: it is an entry, told by this typed
+    /// fact and never by its text or trigger word.
+    pub omission_only: bool,
 }
 
 /// One chat message the agent sent, named by a v2 trace entry's `sent`
@@ -665,6 +670,7 @@ impl Collector {
                 text: part,
                 trigger: trigger.clone(),
                 sent: None,
+                omission_only: false,
             });
         }
         posts
@@ -937,6 +943,7 @@ mod tests {
                 text: format!("p{i}"),
                 trigger: "prompt".to_owned(),
                 sent: None,
+                omission_only: false,
             })
             .collect();
         assert_eq!(cap_held(&mut held, 3), 2);

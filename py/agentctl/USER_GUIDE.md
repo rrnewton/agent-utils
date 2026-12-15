@@ -4813,7 +4813,15 @@ either 256-entry cap, every `bridges/` entry is evidence, index temporary
 names are noise, and bind-mount and link spellings of one bridge are one
 bridge. Bridges not registered for discovery and not named with
 `--bridge-state` were not checked. wrkslots slots
-and scheduled prompts that name OLD are not changed.
+and scheduled prompts that name OLD are not changed. Chat authorship
+(#3060 chat-authorship-events) is the Rust bridge's work. The Python
+edition has no event producer or sink. So a notice a Python rename
+queued carries unknown authorship in a sink record. An earlier pending
+notice it queued with no author is unknown too. A lost file the Rust
+bridge makes again from the pending source reads as a binding notice,
+because the source proves that much. A name stamped at writing time
+stands after a rename, so rename rewrites no authorship. The chat
+userguide gives the closed kinds, the wake, and the upgrade order.
 
 `agentctl doctor` compares every record with Herdr and prints one JSON report:
 per record `workspace-missing`, `tab-missing` and `pane-missing` (Herdr has

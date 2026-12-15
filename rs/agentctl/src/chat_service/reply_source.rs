@@ -33,8 +33,8 @@ use serde_json::{json, Value};
 
 use crate::agent::DrainOptions;
 use crate::chat_runtime::{
-    self, BridgeState, HeldReply, PendingReminder, ReminderCandidate, ReminderOutcome,
-    RootMessageTransport, TranscriptBlock,
+    self, AuthorOrigin, BridgeState, HeldReply, PendingReminder, PostContext, ReminderCandidate,
+    ReminderOutcome, RootMessageTransport, TranscriptBlock,
 };
 use crate::chat_transcript::ReplySource;
 use crate::subagents::{ManagedAgents, ManagedApi};
@@ -149,7 +149,7 @@ fn post_missed_block(
         return false;
     }
     // The block is found by the ID it was printed under; it is posted under the
-    // request's assigned ID (`miss.reply_id`), which `submit_reply` recognizes.
+    // request's assigned ID (`miss.reply_id`), which `submit_reply_authored` recognizes.
     let Some(block) = blocks.iter().find(|block| {
         block.identifier == miss.block_id
             && block.at_millis == Some(miss.block_at_millis)
@@ -163,7 +163,15 @@ fn post_missed_block(
          later\n{}",
         block.body
     );
-    match state.submit_reply(&miss.key, &miss.reply_id, &body) {
+    // #3060: the agent whose transcript this scan read, stored with
+    // the words, with no generation; the warning line the body
+    // starts with is why this is not a plain captured reply.
+    let context = PostContext::agent(
+        AuthorOrigin::CaptureMissReply,
+        &state.config().agent_name,
+        None,
+    );
+    match state.submit_reply_authored(&miss.key, &miss.reply_id, &body, &context) {
         Ok(chat_runtime::ReplyStoreOutcome::Stored(_)) => {
             service_log(format_args!(
                 "agentctl: CAPTURE MISS POSTED: the coordinator's transcript held a reply block for \
@@ -786,12 +794,16 @@ impl ReplySourceWatch {
                 }
             }
         }
+        // #3060: every warning above is one reply-warning family:
+        // capture miss, late continuations, never printed, screen
+        // table, identical-send hold, and runaway.
         post_owner_notices(
             owner,
             state,
             transport,
             "capture-miss warning",
             chat_runtime::BridgeLevel::Warning,
+            AuthorOrigin::ReplyWarning,
         );
         self.tell_coordinator(state, manager, stop, delivery, now);
         self.announce_held(state, manager, stop, delivery, now);

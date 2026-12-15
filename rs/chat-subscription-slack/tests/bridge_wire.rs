@@ -12,8 +12,9 @@ use agentctl::chat_runtime::{
     decode_reaction_response, decode_rejection_response, decode_root_message_response,
     decode_send_response, encode_reaction_request, encode_rejection_request,
     encode_root_message_request, encode_send_request, BackendConfigurationDocument,
-    BridgeConfiguration, BridgeState, OutboundOutcome, ReactionReceipt, ReactionSetting,
-    ReactionSubmission, RejectionSubmission, ReplySubmission, RootMessageSubmission,
+    BridgeConfiguration, BridgeState, OutboundOutcome, PostContext, ReactionReceipt,
+    ReactionSetting, ReactionSubmission, RejectionSubmission, ReplySubmission,
+    RootMessageSubmission,
 };
 use chat_subscription::{
     ChannelId, CommittableEvent, DeliveryBatch, DeliveryId, EventSequence, MessageId,
@@ -59,6 +60,7 @@ fn bridge_requests_round_trip_through_the_slack_helper() {
         body: "[coordinator] done",
         request_id: "0b7e4f6a-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
         metadata: None,
+        context: PostContext::unknown(),
     };
     let response = exchange(&config, &fake, &encode_send_request(&reply).unwrap());
     let message_id = decode_send_response(&response, &reply).expect("bridge accepts the receipt");
@@ -72,6 +74,7 @@ fn bridge_requests_round_trip_through_the_slack_helper() {
         channel_id: CHANNEL,
         body: "status: green",
         request_id: "2b7e4f6a-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
+        context: PostContext::unknown(),
     };
     let response = exchange(&config, &fake, &encode_root_message_request(&root).unwrap());
     decode_root_message_response(&response, &root).expect("bridge accepts the root receipt");
@@ -117,6 +120,7 @@ fn a_refusal_without_an_app_decodes_as_not_applied() {
         body: "hello",
         request_id: "0b7e4f6a-1c2d-4e5f-8a9b-0c1d2e3f4a5b",
         metadata: None,
+        context: PostContext::unknown(),
     };
     let response = exchange(&config, &fake, &encode_send_request(&reply).unwrap());
     let failure = decode_send_response(&response, &reply).expect_err("refused");

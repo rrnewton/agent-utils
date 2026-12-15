@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::agent::AgentRuntime;
-use crate::chat_runtime::{OutboundOutcome, RootMessageSubmission, RootMessageTransport};
+use crate::chat_runtime::{
+    AuthorOrigin, OutboundOutcome, PostContext, RootMessageSubmission, RootMessageTransport,
+};
 use crate::client::HerdrClient;
 use crate::submission::{self, PromptTerminal};
 
@@ -504,11 +506,15 @@ impl StaleComposer {
                 return None;
             }
         };
+        // #3060: the bridge wrote the notice; a person's draft
+        // inside it proves no operator author for the message.
+        let context = PostContext::bridge(AuthorOrigin::StaleComposer);
         for attempt in 1..=NOTICE_ATTEMPTS {
             match transport.publish_root(RootMessageSubmission {
                 channel_id: &self.channel_id,
                 body: &body,
                 request_id: &request_id,
+                context: context.clone(),
             }) {
                 Ok(message_id) => {
                     log(format!(
@@ -822,6 +828,7 @@ mod tests {
     #[derive(Default)]
     struct FakeTransport {
         posted: Vec<(String, String, String)>,
+        contexts: Vec<PostContext>,
         failures: Vec<OutboundFailure>,
     }
 
@@ -835,6 +842,7 @@ mod tests {
                 submission.body.to_owned(),
                 submission.request_id.to_owned(),
             ));
+            self.contexts.push(submission.context);
             if self.failures.is_empty() {
                 Ok(format!("spaces/example/messages/{}", self.posted.len()))
             } else {
@@ -967,6 +975,11 @@ mod tests {
         assert!(body.starts_with(NOTICE_PREFIX));
         assert_eq!(body, &expected_notice(DRAFT));
         assert!(crate::chat_runtime::validate_operation_uuid(request_id).is_ok());
+        // #3060: bridge words, draft included, never an operator stamp.
+        assert_eq!(
+            harness.transport.contexts,
+            [PostContext::bridge(AuthorOrigin::StaleComposer)]
+        );
 
         // Later steps find an empty composer and post nothing more.
         assert_eq!(harness.step(&pane, 31), Step::Idle);

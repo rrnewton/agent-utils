@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-15T02:23:03-08:00
+updated_at: 2026-12-15T03:08:26-08:00
 ---
 
 # Description
@@ -107,3 +107,66 @@ wire, retry and edit, wake source, sink opt-in, trust, stamp store, and
 older-writer loss first. The audit gives recommendations, not approval,
 and a slice order after #3057 `vibe-talk-binding-health`. No cargo,
 build, test, gate, live bridge, or live registry was run or read.
+
+## Slice zero, D1, and D2, 2026-12-15
+
+[spacecraft-preview] The defaults are accepted, and slice zero is the
+words below. Authorship is proof, not routing. Filed words that change:
+
+1. `unknown` is a fifth kind. The four filed kinds cannot say an
+   unproved caller, a legacy record, or a lost stamp.
+2. A command reply does not name its routed target. It names a proved
+   caller, who may differ from the target, else unknown.
+3. No CLI write queues a wake-up. The running publisher does, once per
+   changed revision. Dedupe is that compare plus the consumer.
+4. `binding.changed` means the health document changed. Time, registry,
+   and request facts can change it, not only a binding.
+5. A bad author block refuses the stamp, not the message. A future
+   origin must not stop live posts from an older consumer.
+6. No request gains a binding tuple. A binding id rides only on a notice
+   whose exact row is in hand. Capture and trace carry no generation in
+   this issue, because no one snapshot proves it.
+7. A notice a Python rename queued is unknown. Python gains no producer,
+   sink, mirror, or parity fixture.
+8. Only the wake consumer and display wait for #3057
+   `vibe-talk-binding-health`. Proof, wire, wake producer, and stamp
+   store need no binding truth, and the wake stays off by config.
+
+Delivered in this commit, agentctl 0.18.0, with no vibe-talk code. D1
+is proof and wire. A typed context with no default threads through the
+transport, the bind-guard caller gains its generation marker, and reply
+and notice blocks store the stamp with the words. Every production
+caller says a closed kind and origin, or unknown. `message.posted`
+always sends `author`, `binding_id`, `reply_ordinal`, and
+`replied_to_message_id`, additive in `agentctl.chat-event.v1`. D2 is the
+wake producer. `binding.changed` is a sink kind a sink names to opt in,
+the queue proof branches on it, and the running publisher queues it
+once per changed revision it wrote. The chat guide, the
+quickstart, the shared rename guide, the harness matrix, and the
+changelog state the taxonomy, the latency sum, and the upgrade order.
+Latency is the 10 second check plus a round that may block, the worker
+poll, and one post. That sum is never a promise. A down or stuck bridge
+wakes nobody, and poll stays the truth.
+
+What remains keeps this issue open. V1 is checked ingest and the stamp
+store, with no display. It needs no binding truth. #3057
+`vibe-talk-binding-health` has not landed, so V2 and V3 wait for it. V2
+is the wake consumer: reread, fold, dirty flag, poll unchanged. V3 is
+display: an open-thread chip and a server mismatch, with no cards,
+timelines, or dividers. No slice combines agentctl and vibe-talk code.
+So this commit claims no consumer cache, stamp store, wake reread, or
+display. The wake stays off until a sink names it, which should wait
+for a consumer that knows it.
+
+One seam breaks a default and is not filled by drift. The bridge-tag
+replay rule backfills a typed origin into a legacy fixed-text reply before
+its send. A failed first send, judged unknown, therefore retries as a
+typed bridge notice. The approved durable fields cannot tell that backfill
+from a typed origin, and an author block is never backfilled. The guide
+states the limit. A coordinator decision is needed if that retry must stay
+unknown.
+
+Unverified: no cargo, build, test, gate, live bridge, registry, sink,
+or page was run or read for this slice. The proved-caller rate for real
+agent shells stays unmeasured. Tests were written but not run, and the
+full acceptance matrix is not covered in this slice.

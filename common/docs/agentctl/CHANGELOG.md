@@ -5,6 +5,44 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.0] - 2026-12-15
+
+### Added
+
+- Chat event sinks name who was proved to have written a post, and a
+  sink may ask for a binding-health wake (#3060
+  chat-authorship-events, the agentctl proof, wire, and publisher
+  slices). `message.posted` gains four additive keys in
+  `agentctl.chat-event.v1`: `author`, `binding_id`, `reply_ordinal`,
+  and `replied_to_message_id`. A new producer always sends all four,
+  and absent keys read unknown. Kinds are `agent`, `bridge`,
+  `operator`, `trace`, and `unknown`, under a closed origin table.
+  Capture names the configured bridge target whose source was read,
+  with no generation. `chat reply`, `chat publish`, and
+  `chat open-thread` name only a caller proved as the bind guard
+  proves one, never a routed target. A proved owner terminal is
+  `operator`, and any other command caller is unknown with its
+  proved origin kept. A generation marker rides only on a proved agent caller,
+  from the same record or relay proof. A binding id rides only on a
+  notice whose exact row is in hand. No raw token, request key,
+  path, or free-form word rides in the stamp. A notice a Python
+  rename queued is unknown, because Python gains no producer or
+  sink. An edit emits no event, so a stamp never claims the current
+  edited text.
+- `binding.changed` is a publisher-only wake, opt-in per sink. The
+  running bridge queues one after it writes a changed
+  binding-health revision. No command queues one. The record holds
+  only a fresh event id, time, bridge label, configured channels,
+  and revision, so poll stays the truth. Latency is the 10 second
+  check plus a round that may block, the worker poll, and one post.
+  That sum is never a promise. A down or stuck bridge wakes nobody.
+  Upgrade the consumer first, then each bridge, then add the kind
+  to a sink and restart that bridge. The guides state the other
+  orders, the cloud session word limit, and no pane liveness. This
+  change has no consumer stamp store, cache, wake consumer, or
+  display. Rust chat only. Unverified at commit time: no cargo,
+  build, or test ran for this slice.
+
 ## [0.17.0] - 2026-12-15
 
 ### Added

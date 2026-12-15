@@ -1,5 +1,6 @@
-//! A bridge's event sinks: a small JSON record of every message it posts and every reaction it
-//! adds, delivered to configured HTTP endpoints. `#708 vt-live-push`.
+//! A bridge's event sinks: a small JSON record of every message it posts, every reaction it
+//! adds, and, where a sink asks for it, a wake when its published binding health changes,
+//! delivered to configured HTTP endpoints. `#708 vt-live-push`, `#3060 chat-authorship-events`.
 //!
 //! # Why
 //!
@@ -35,7 +36,10 @@
 //! `kinds` chooses the records: `message.posted` (every post: replies, top-level fallbacks, root
 //! messages) and `reaction.added` (every reaction the bridge ensured, its ✅ and ❌ as much as its
 //! 👀, also when the provider found it already there, since an earlier attempt may have added it
-//! and lost the answer; a sink takes it as present, not as one more). Optional per sink:
+//! and lost the answer; a sink takes it as present, not as one more), and `binding.changed` (one
+//! wake per changed binding-health revision the running bridge publishes). The wake is explicit
+//! opt-in with no default change: a sink takes one only where its `kinds` list names it, so an
+//! older configuration simply takes none. Optional per sink:
 //! `max_queued` (records kept while the sink cannot be reached; default 1000, oldest dropped and
 //! counted), `max_age_seconds` (older records are dropped and counted; default 900, which is as
 //! long as a reader applying pushes usually takes one as news), and `curl` (`executable` and extra
@@ -48,13 +52,42 @@
 //!  "kind": "message.posted", "at": "2026-10-30T16:25:17.953Z", "bridge": "coordinator",
 //!  "channel_id": "C0CHANNEL1", "message_id": "C0CHANNEL1/messages/1793377517.953000",
 //!  "thread_id": "C0CHANNEL1/threads/1793377304.077519", "text": "…", "text_format": "markdown",
-//!  "sender": {"id": "U0BRIDGE01", "name": "bridge", "bot": true}
+//!  "sender": {"id": "U0BRIDGE01", "name": "bridge", "bot": true},
+//!  "author": {"kind": "agent", "origin": "command_reply", "agent": "lane-a",
+//!             "generation": "sha256:0123456789ab"},
+//!  "binding_id": null, "reply_ordinal": 2,
+//!  "replied_to_message_id": "C0CHANNEL1/messages/1793377304.077519"
 //! }
 //! ```
 //!
-//! A reaction record carries `emoji` (the configured reaction) in place of `text` and
-//! `thread_id`. `event_id` is stable across the bridge's own retries of the operation, so a sink
-//! deduplicates by it.
+//! The four authorship keys are additive in this schema (#3060): a new producer always sends
+//! `author`, `binding_id`, `reply_ordinal`, and `replied_to_message_id`, null where nothing was
+//! proved, and their absence means an older producer and reads unknown. The stamp is the proof
+//! in hand where the words were written, never the current binding or the bridge label, which
+//! stays a current target name and no identity. Queue proof for a message does not judge the
+//! stamp, so author keys, and a future key beside them, ride through in the proved bytes; the
+//! consumer checks the stamp and refuses at most the stamp. A reaction record carries `emoji`
+//! (the configured reaction) in place of `text` and `thread_id`, and no author. `event_id` is
+//! stable across the bridge's own retries of the operation, so a sink deduplicates by it.
+//!
+//! A wake is the whole of its shape, and only the running bridge's binding-health publisher
+//! queues one, after it writes a revision that differs from the one this process last wrote:
+//!
+//! ```json
+//! {"schema": "agentctl.chat-event.v1", "event_id": "binding.changed:<fresh uuid>",
+//!  "kind": "binding.changed", "at": "2026-12-15T10:00:00.000Z", "bridge": "lane-a",
+//!  "channel_ids": ["C0CHANNEL1"], "revision": "sha256:<64 lowercase hex>"}
+//! ```
+//!
+//! No rows, paths, tokens, text, or sender ride in it. The channels, revision, and label come
+//! from the document just written, never a config reread; outside 1 to 256 channels of 1 to
+//! 2048 bytes each, or the label and revision bounds, the sink logs and queues no wake, and it
+//! never truncates a list. The wake is only a knock to reread `binding-health.json`: poll stays
+//! truth, one queue and its count and age bounds serve every kind, and no wake blocks a health
+//! write or the loop. Upgrade the consumer first, then each bridge (author keys need no
+//! config), then add `binding.changed` to a sink and restart that bridge: the delivery worker
+//! loads config at start, so an edit alone wakes nobody, and the new kind in an older bridge's
+//! config fails the whole sinks file, with a log line and every sink off.
 //!
 //! # Delivery
 //!
@@ -84,6 +117,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::chat_runtime::PostContext;
+
 /// The configuration file, in the bridge's state directory.
 pub const SINKS_FILE: &str = "event-sinks.json";
 /// The directory of every sink's queue and counts, in the bridge's state directory.
@@ -105,6 +140,9 @@ const CURL_OUTPUT_BYTES: usize = 64 * 1024;
 /// How often the worker looks for records another process queued.
 const POLL: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// A `binding.changed` wake's channel bound (#3060): the configured list whole, or no wake.
+const MAX_WAKE_CHANNELS: usize = 256;
+const MAX_WAKE_CHANNEL_BYTES: usize = 2048;
 
 /// Which records a sink takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -115,6 +153,11 @@ pub enum Kind {
     /// Every reaction the bridge ensured.
     #[serde(rename = "reaction.added")]
     ReactionAdded,
+    /// One wake per changed binding-health revision the running
+    /// bridge publishes. Explicit opt-in only (#3060): no default
+    /// names it, so an older configuration takes none.
+    #[serde(rename = "binding.changed")]
+    BindingChanged,
 }
 
 impl Kind {
@@ -122,8 +165,36 @@ impl Kind {
         match self {
             Self::MessagePosted => "message.posted",
             Self::ReactionAdded => "reaction.added",
+            Self::BindingChanged => "binding.changed",
         }
     }
+}
+
+/// One nonempty bounded word holding no control, as a wake's `at`
+/// and `bridge` must stand, at the producer and in the queue alike.
+fn bounded_no_control(value: &str, maximum: usize) -> bool {
+    (1..=maximum).contains(&value.len()) && !value.chars().any(char::is_control)
+}
+
+/// A wake's channel list whole: 1 to [`MAX_WAKE_CHANNELS`] ids of 1
+/// to [`MAX_WAKE_CHANNEL_BYTES`] bytes each. Nothing is truncated
+/// to fit, because a shortened list would wake the wrong readers.
+fn wake_channels_in_bound(channels: &[&str]) -> bool {
+    (1..=MAX_WAKE_CHANNELS).contains(&channels.len())
+        && channels
+            .iter()
+            .all(|channel| (1..=MAX_WAKE_CHANNEL_BYTES).contains(&channel.len()))
+}
+
+/// A binding-health revision in its published form: `sha256:` and
+/// 64 lowercase hex digits, never a free-form word.
+fn revision_in_form(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
 }
 
 /// The bridge's own identity at the provider, as the configuration names it.
@@ -300,11 +371,17 @@ pub struct EventSink {
     root: PathBuf,
     bridge: String,
     config: SinksFile,
-    counter: AtomicU64,
     /// Each sink's standing queue problems, as last reported, so a damaged entry the worker
     /// looks at every second is logged once and again only when it goes and returns (#3047).
     reported: Mutex<BTreeMap<String, BTreeSet<String>>>,
 }
+
+/// The one name counter of this process, however many times it
+/// loads its sinks. A per-load counter would start again at zero,
+/// so a wake the publisher queued through a fresh load could name
+/// the file a post queued in the same millisecond and rename over
+/// it (#3060).
+static WRITER_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The pid and a per-process counter keep two writers' file names apart.
 fn unique_suffix(counter: &AtomicU64) -> String {
@@ -339,7 +416,6 @@ impl EventSink {
             root: root.to_path_buf(),
             bridge: bridge.to_owned(),
             config,
-            counter: AtomicU64::new(0),
             reported: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -360,7 +436,10 @@ impl EventSink {
     }
 
     /// Record that the bridge posted `message_id` in `channel_id` (in `thread_id`, when it
-    /// answered in a thread) with `text`, under the operation's stable `request_id`.
+    /// answered in a thread) with `text`, under the operation's stable `request_id`. The
+    /// four authorship keys always stand (#3060), null where `context` proved nothing, so
+    /// their absence means an older producer alone. One shape for every provider: no
+    /// provider is guessed from an id, and the bridge label and sender stay as they were.
     pub fn record_posted(
         &self,
         channel_id: &str,
@@ -368,13 +447,71 @@ impl EventSink {
         thread_id: Option<&str>,
         text: &str,
         request_id: &str,
+        context: &PostContext,
     ) {
         let mut record = self.record(Kind::MessagePosted, request_id, channel_id, message_id);
         record["thread_id"] = json!(thread_id);
         record["text"] = json!(text);
         record["text_format"] = json!("markdown");
         record["sender"] = self.sender_json();
+        record["author"] = context.author_value();
+        record["binding_id"] = json!(context.binding_id());
+        record["reply_ordinal"] = json!(context.reply_ordinal());
+        record["replied_to_message_id"] = json!(context.replied_to_message_id());
         self.enqueue(Kind::MessagePosted, &record);
+    }
+
+    /// Queue one `binding.changed` wake for each sink that asked for it, naming the
+    /// `channel_ids` and `revision` of the binding-health document just written (#3060).
+    /// This sink's bridge label is that document's target name, as its caller loaded it.
+    /// Only the running bridge's publisher calls this, once per changed revision it
+    /// wrote; no CLI write does. A label outside 1 to 128 bytes or holding a control, a
+    /// channel list outside its bound, a revision outside its form, or no fresh UUID to
+    /// mint logs and queues nothing: the list is never truncated, a revision alone is
+    /// never the id, because facts can leave and return to an earlier revision, and
+    /// health never fails for a sink. No sink opted in is quiet, and mints nothing.
+    /// An enqueue failure logs and loses that wake; poll catches it.
+    pub fn record_binding_changed(&self, channel_ids: &[String], revision: &str) {
+        if !self
+            .config
+            .sinks
+            .iter()
+            .any(|sink| sink.kinds.contains(&Kind::BindingChanged))
+        {
+            return;
+        }
+        let channels: Vec<&str> = channel_ids.iter().map(String::as_str).collect();
+        if !bounded_no_control(&self.bridge, 128)
+            || !wake_channels_in_bound(&channels)
+            || !revision_in_form(revision)
+        {
+            eprintln!(
+                "agentctl: chat event sinks queued no binding.changed wake: the bridge \
+                 label, the channel list ({} ids), or the revision is outside its bound",
+                channel_ids.len()
+            );
+            return;
+        }
+        let operation = match crate::chat_runtime::random_operation_uuid() {
+            Ok(operation) => operation,
+            Err(error) => {
+                eprintln!(
+                    "agentctl: chat event sinks queued no binding.changed wake: no fresh \
+                     operation id could be minted: {error}"
+                );
+                return;
+            }
+        };
+        let record = json!({
+            "schema": SCHEMA,
+            "event_id": format!("{}:{operation}", Kind::BindingChanged.as_str()),
+            "kind": Kind::BindingChanged.as_str(),
+            "at": rfc3339_millis(crate::chat_runtime::unix_millis()),
+            "bridge": self.bridge,
+            "channel_ids": channel_ids,
+            "revision": revision,
+        });
+        self.enqueue(Kind::BindingChanged, &record);
     }
 
     /// Record that the bridge added `emoji` to `message_id` in `channel_id`.
@@ -425,7 +562,7 @@ impl EventSink {
         let name = format!(
             "{:020}-{}.json",
             crate::chat_runtime::unix_millis(),
-            unique_suffix(&self.counter)
+            unique_suffix(&WRITER_COUNTER)
         );
         let temporary = queue.join(format!(".{name}.tmp"));
         {
@@ -674,7 +811,7 @@ impl EventSink {
         let path = directory.join(format!(
             ".{:020}-{}.json.tmp",
             crate::chat_runtime::unix_millis(),
-            unique_suffix(&self.counter)
+            unique_suffix(&WRITER_COUNTER)
         ));
         let written = (|| -> io::Result<()> {
             let mut file = fs::OpenOptions::new()
@@ -1114,13 +1251,57 @@ fn record_age(path: &Path) -> Option<Duration> {
     ))
 }
 
+/// Prove one queued `binding.changed` wake (#3060), whose schema
+/// and taken kind stand already: a `binding.changed:` operation
+/// UUID, `at` of 1 to 64 bytes and `bridge` of 1 to 128, neither
+/// holding a control, the channel bound whole, and the revision
+/// form. The label is bounded, never judged as identity, so a
+/// renamed bridge still owes its queued wake. Unknown keys are
+/// not read here and ride through in the proved bytes.
+fn prove_binding_changed(object: &serde_json::Map<String, Value>) -> Result<(), String> {
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    if !text("event_id")
+        .and_then(|event| event.strip_prefix("binding.changed:"))
+        .is_some_and(crate::chat_runtime::valid_operation_uuid)
+    {
+        return Err("its event_id does not name one binding.changed operation".to_owned());
+    }
+    if !text("at").is_some_and(|at| bounded_no_control(at, 64))
+        || !text("bridge").is_some_and(|bridge| bounded_no_control(bridge, 128))
+    {
+        return Err("its at or bridge is outside its bound".to_owned());
+    }
+    let channels = object
+        .get("channel_ids")
+        .and_then(Value::as_array)
+        .and_then(|channels| {
+            (channels.len() <= MAX_WAKE_CHANNELS)
+                .then(|| {
+                    channels
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                })
+                .flatten()
+        });
+    if !channels.as_deref().is_some_and(wake_channels_in_bound) {
+        return Err("its channel_ids is outside its bound".to_owned());
+    }
+    if !text("revision").is_some_and(revision_in_form) {
+        return Err("its revision is not a binding-health revision".to_owned());
+    }
+    Ok(())
+}
+
 /// The proved bytes of the queued record at `path`, or `None` when it vanished (#3047). No
 /// link is followed and no size cap is invented, because the message text has no bounded
 /// writer here; what is proved is one regular file of this account holding one strict JSON
-/// object of this schema, of a kind `sink` takes, with the fields this module writes. Keys a
-/// newer agentctl added ride through in the bytes, so a record it queued is still posted by
-/// an older running bridge. The bridge name is not judged: a renamed bridge still owes its
-/// queued records.
+/// object of this schema, of a kind `sink` takes, with the fields this module writes. Proof
+/// branches on kind before the message fields (#3060), because a wake carries none of them;
+/// a message's author keys are not judged at all, so a stamp this build does not know rides
+/// through to the consumer that checks it. Keys a newer agentctl added ride through in the
+/// bytes, so a record it queued is still posted by an older running bridge. The bridge name
+/// is not judged as identity: a renamed bridge still owes its queued records.
 fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String> {
     let Some(bytes) = read_regular(path, None, false, None)? else {
         return Ok(None);
@@ -1134,14 +1315,23 @@ fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String
     if text("schema") != Some(SCHEMA) {
         return Err(format!("its schema is not {SCHEMA}"));
     }
-    let Some(kind) = [Kind::MessagePosted, Kind::ReactionAdded]
-        .into_iter()
-        .find(|kind| text("kind") == Some(kind.as_str()))
-    else {
+    let Some(kind) = [
+        Kind::MessagePosted,
+        Kind::ReactionAdded,
+        Kind::BindingChanged,
+    ]
+    .into_iter()
+    .find(|kind| text("kind") == Some(kind.as_str())) else {
         return Err("its kind is not one this module writes".to_owned());
     };
     if !sink.kinds.contains(&kind) {
         return Err(format!("this sink does not take {} records", kind.as_str()));
+    }
+    // A wake has no channel, message, or sender to prove, so it
+    // branches here, before any of them is needed (#3060).
+    if kind == Kind::BindingChanged {
+        prove_binding_changed(object)?;
+        return Ok(Some(bytes));
     }
     let event = text("event_id").unwrap_or_default();
     if event
@@ -1182,6 +1372,8 @@ fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String
                 return Err("it is not a whole reaction.added record".to_owned());
             }
         }
+        // Returned above, before the message fields.
+        Kind::BindingChanged => return Err("a wake carries no message fields".to_owned()),
     }
     Ok(Some(bytes))
 }
@@ -1582,17 +1774,31 @@ mod tests {
     }
 
     fn configure(dir: &Path, curl: &Path, extra: &str) {
+        configure_kinds(dir, curl, r#"["message.posted", "reaction.added"]"#, extra);
+    }
+
+    fn configure_kinds(dir: &Path, curl: &Path, kinds: &str, extra: &str) {
         write_private(&dir.join("sink.token"), "secret-token-1\n");
         write_private(
             &dir.join(SINKS_FILE),
             &format!(
                 r#"{{"version": 1, "sender": {{"id": "U0BRIDGE01", "name": "bridge"}},
                     "sinks": [{{"name": "reader", "url": "https://reader.example/api/v1/live/tail",
-                    "token_file": "sink.token", "kinds": ["message.posted", "reaction.added"],
+                    "token_file": "sink.token", "kinds": {kinds},
                     "curl": {}{extra}}}]}}"#,
                 fake_curl_config(curl)
             ),
         );
+    }
+
+    /// The queued records of `dir`'s reader, oldest first, read
+    /// back from the bytes a worker would post.
+    fn queued_records(dir: &Path) -> Vec<Value> {
+        queued(&queue_dir(dir))
+            .expect("listed")
+            .iter()
+            .map(|path| serde_json::from_slice(&fs::read(path).expect("a record")).expect("JSON"))
+            .collect()
     }
 
     #[test]
@@ -1608,6 +1814,7 @@ mod tests {
             Some("C0CHANNEL1/threads/1793377304.077519"),
             "a reply",
             "req-1",
+            &PostContext::unknown(),
         );
         sink.record_reaction(
             "C0CHANNEL1",
@@ -1659,6 +1866,16 @@ mod tests {
         assert_eq!(records[0]["text"], "a reply");
         assert_eq!(records[0]["sender"]["id"], "U0BRIDGE01");
         assert_eq!(records[0]["bridge"], "coordinator");
+        // #3060: all four keys stand even unproved; a reaction gains none.
+        assert_eq!(
+            records[0]["author"],
+            json!({"kind": "unknown", "origin": "unknown", "agent": null, "generation": null})
+        );
+        for key in ["binding_id", "reply_ordinal", "replied_to_message_id"] {
+            assert_eq!(records[0][key], Value::Null, "{key} stands, null");
+            assert!(records[0].get(key).is_some(), "{key} is a key, not absent");
+        }
+        assert!(records[1].get("author").is_none());
         assert_eq!(records[1]["kind"], "reaction.added");
         assert_eq!(records[1]["emoji"], "✅");
         let _ = fs::remove_dir_all(&dir);
@@ -1678,6 +1895,7 @@ mod tests {
                 None,
                 "x",
                 &format!("r{n}"),
+                &PostContext::unknown(),
             );
         }
         let queue = dir.join(SINKS_DIRECTORY).join("reader").join("queue");
@@ -1712,6 +1930,7 @@ mod tests {
             None,
             "x",
             "r1",
+            &PostContext::unknown(),
         );
         sink.record_posted(
             "C0CHANNEL1",
@@ -1719,6 +1938,7 @@ mod tests {
             None,
             "y",
             "r2",
+            &PostContext::unknown(),
         );
         let mut backoff = vec![Retry::default()];
         sink.deliver(&mut backoff, &|_| {});
@@ -1741,6 +1961,7 @@ mod tests {
             None,
             "x",
             "r1",
+            &PostContext::unknown(),
         );
         let mut backoff = vec![Retry::default()];
         sink.deliver(&mut backoff, &|_| {});
@@ -1820,6 +2041,7 @@ mod tests {
             None,
             "x",
             "r1",
+            &PostContext::unknown(),
         );
         sink.deliver(&mut retry, &|_| {});
         sink.record_posted(
@@ -1828,6 +2050,7 @@ mod tests {
             None,
             "y",
             "r2",
+            &PostContext::unknown(),
         );
         // The first sink is not due yet; the second takes the new record at once.
         sink.deliver(&mut retry, &|_| {});
@@ -1910,7 +2133,14 @@ mod tests {
     #[test]
     fn damaged_queue_entries_post_nothing_and_never_stop_the_good_record() {
         let (dir, sink) = configured("damaged-queue", 202);
-        sink.record_posted("C1", "C1/messages/2", None, "good", "good-1");
+        sink.record_posted(
+            "C1",
+            "C1/messages/2",
+            None,
+            "good",
+            "good-1",
+            &PostContext::unknown(),
+        );
         let queue = queue_dir(&dir);
         let then = crate::chat_runtime::unix_millis() - 60_000;
         let outside = dir.join("outside.json");
@@ -2057,8 +2287,22 @@ mod tests {
         let curl = script_curl(&dir.join("fake-curl"), &script);
         configure(&dir, &curl, "");
         let sink = EventSink::load(&dir, "coordinator").expect("configured");
-        sink.record_posted("C1", "C1/messages/1", None, "first", "r1");
-        sink.record_posted("C1", "C1/messages/2", None, "second", "r2");
+        sink.record_posted(
+            "C1",
+            "C1/messages/1",
+            None,
+            "first",
+            "r1",
+            &PostContext::unknown(),
+        );
+        sink.record_posted(
+            "C1",
+            "C1/messages/2",
+            None,
+            "second",
+            "r2",
+            &PostContext::unknown(),
+        );
         let mut retry = vec![Retry::default()];
         assert!(deliver_logged(&sink, &mut retry).is_empty());
         let posted = fs::read_to_string(&log).expect("curl ran");
@@ -2074,7 +2318,14 @@ mod tests {
     #[test]
     fn an_unreadable_queue_is_logged_once_and_is_not_an_empty_one() {
         let (dir, sink) = configured("unreadable-queue", 202);
-        sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+        sink.record_posted(
+            "C1",
+            "C1/messages/1",
+            None,
+            "x",
+            "r1",
+            &PostContext::unknown(),
+        );
         let queue = queue_dir(&dir);
         fs::set_permissions(&queue, fs::Permissions::from_mode(0o000)).expect("sealed");
         let mut retry = vec![Retry::default()];
@@ -2101,7 +2352,14 @@ mod tests {
             );
             configure(&dir, &curl, "");
             let sink = EventSink::load(&dir, "coordinator").expect("configured");
-            sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+            sink.record_posted(
+                "C1",
+                "C1/messages/1",
+                None,
+                "x",
+                "r1",
+                &PostContext::unknown(),
+            );
             let mut retry = vec![Retry::default()];
             let logs = deliver_logged(&sink, &mut retry);
             assert!(
@@ -2184,7 +2442,14 @@ mod tests {
             private_dirs(&root).expect("a state");
             configure(&root, &curl, "");
             let sink = EventSink::load(&root, "coordinator").expect("configured");
-            sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+            sink.record_posted(
+                "C1",
+                "C1/messages/1",
+                None,
+                "x",
+                "r1",
+                &PostContext::unknown(),
+            );
             let mut retry = vec![Retry::default()];
             let logs = deliver_logged(&sink, &mut retry);
             assert!(logs.iter().any(|line| line.contains(why)), "{logs:?}");
@@ -2221,7 +2486,14 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         for (status, why) in [(400, "refused"), (200, "delivered")] {
             let (dir, sink) = configured(&format!("unremovable-{why}"), status);
-            sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+            sink.record_posted(
+                "C1",
+                "C1/messages/1",
+                None,
+                "x",
+                "r1",
+                &PostContext::unknown(),
+            );
             let queue = queue_dir(&dir);
             fs::set_permissions(&queue, fs::Permissions::from_mode(0o555)).expect("read-only");
             let mut retry = vec![Retry::default()];
@@ -2320,11 +2592,19 @@ mod tests {
                 None,
                 "x",
                 &format!("r{n}"),
+                &PostContext::unknown(),
             );
         }
         assert_eq!(queued(&queue).expect("listed").len(), 2);
         assert!(dropped_count(&dir).is_none(), "a temporary costs no record");
-        sink.record_posted("C1", "C1/messages/3", None, "x", "r3");
+        sink.record_posted(
+            "C1",
+            "C1/messages/3",
+            None,
+            "x",
+            "r3",
+            &PostContext::unknown(),
+        );
         assert_eq!(queued(&queue).expect("listed").len(), 2);
         assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 1);
         let _ = fs::remove_dir_all(&dir);
@@ -2390,7 +2670,14 @@ mod tests {
         let (dir, sink) = configured("token-pipe", 202);
         fs::remove_file(dir.join("sink.token")).expect("removed");
         fifo(&dir.join("sink.token"));
-        sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+        sink.record_posted(
+            "C1",
+            "C1/messages/1",
+            None,
+            "x",
+            "r1",
+            &PostContext::unknown(),
+        );
         let worker = Arc::clone(&sink);
         let logs = promptly(move || deliver_logged(&worker, &mut [Retry::default()]));
         assert!(
@@ -2544,7 +2831,14 @@ mod tests {
             logs[0].contains("not a directory of this account"),
             "{logs:?}"
         );
-        sink.record_posted("C1", "C1/messages/1", None, "x", "r1");
+        sink.record_posted(
+            "C1",
+            "C1/messages/1",
+            None,
+            "x",
+            "r1",
+            &PostContext::unknown(),
+        );
         assert_eq!(
             fs::read_dir(&outside).expect("outside").count(),
             1,
@@ -2564,6 +2858,343 @@ mod tests {
         );
         assert!(matches!(posted, Posted::Retry(_)), "{posted:?}");
         assert!(started.elapsed() < Duration::from_secs(5), "bounded");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3060: a proved context rides whole, and only where proved.
+    #[test]
+    fn a_posted_record_always_carries_the_four_authorship_keys() {
+        use crate::chat_runtime::AuthorOrigin;
+        let (dir, sink) = configured("authorship-wire", 202);
+        let reply = PostContext::agent(
+            AuthorOrigin::CommandReply,
+            "lane-a",
+            Some("sha256:0123456789ab"),
+        )
+        .with_stored_reply(2, "C1/messages/1");
+        sink.record_posted(
+            "C1",
+            "C1/messages/2",
+            Some("C1/threads/1"),
+            "an answer",
+            "r1",
+            &reply,
+        );
+        let binding = format!("sha256:{}", "a".repeat(64));
+        let notice =
+            PostContext::bridge(AuthorOrigin::BindingNotice).with_binding_id(Some(binding.clone()));
+        sink.record_posted("C1", "C1/messages/3", None, "bound", "r2", &notice);
+        let records = queued_records(&dir);
+        assert_eq!(records.len(), 2);
+        assert_eq!(
+            records[0]["author"],
+            json!({"kind": "agent", "origin": "command_reply", "agent": "lane-a",
+                   "generation": "sha256:0123456789ab"})
+        );
+        assert_eq!(records[0]["binding_id"], Value::Null);
+        assert_eq!(records[0]["reply_ordinal"], 2);
+        assert_eq!(records[0]["replied_to_message_id"], "C1/messages/1");
+        // The label is the current target, never the stamped agent.
+        assert_eq!(records[0]["bridge"], "coordinator");
+        assert_eq!(
+            records[1]["author"],
+            json!({"kind": "bridge", "origin": "binding_notice", "agent": null,
+                   "generation": null})
+        );
+        assert_eq!(records[1]["binding_id"], binding);
+        assert_eq!(records[1]["reply_ordinal"], Value::Null);
+        assert_eq!(records[1]["replied_to_message_id"], Value::Null);
+        for record in &records {
+            for key in [
+                "author",
+                "binding_id",
+                "reply_ordinal",
+                "replied_to_message_id",
+            ] {
+                assert!(record.get(key).is_some(), "{key} always stands: {record}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3060: opt-in, the exact wake shape, its producer bounds,
+    /// and one queue whose count and age bounds serve every kind.
+    #[test]
+    fn a_wake_is_opt_in_bounded_whole_and_shares_the_queue_bounds() {
+        let revision = format!("sha256:{}", "a".repeat(64));
+        let channels = vec!["C1".to_owned()];
+        // An older configuration takes no wake, however valid.
+        let (dir, sink) = configured("wake-not-opted", 202);
+        sink.record_binding_changed(&channels, &revision);
+        assert!(queued_records(&dir).is_empty(), "no opt-in, no wake");
+        // Kinds stay closed, which is why the new kind in an older
+        // bridge's config fails its whole sinks file, every sink
+        // off with a log line, rather than being read around.
+        let curl = fake_curl(&dir, 202);
+        configure_kinds(&dir, &curl, r#"["message.posted", "future.kind"]"#, "");
+        assert!(EventSink::load(&dir, "lane-a").is_none());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("wake-opted");
+        let curl = fake_curl(&dir, 202);
+        configure_kinds(
+            &dir,
+            &curl,
+            r#"["message.posted", "binding.changed"]"#,
+            r#", "max_queued": 2"#,
+        );
+        let sink = EventSink::load(&dir, "lane-a").expect("configured");
+        // Outside a bound the whole wake is refused, never cut.
+        sink.record_binding_changed(&[], &revision);
+        sink.record_binding_changed(&vec!["C1".to_owned(); 257], &revision);
+        sink.record_binding_changed(&[String::new()], &revision);
+        sink.record_binding_changed(&["c".repeat(2049)], &revision);
+        sink.record_binding_changed(&channels, &format!("sha256:{}", "A".repeat(64)));
+        sink.record_binding_changed(&channels, &format!("sha256:{}", "a".repeat(63)));
+        sink.record_binding_changed(&channels, &"a".repeat(64));
+        let long = "x".repeat(129);
+        for label in ["", "a\nb", long.as_str()] {
+            EventSink::load(&dir, label)
+                .expect("configured")
+                .record_binding_changed(&channels, &revision);
+        }
+        assert!(queued_records(&dir).is_empty(), "a bad bound queues none");
+
+        sink.record_binding_changed(&channels, &revision);
+        // The bounds themselves stand whole, and the same revision
+        // again is a fresh id: a revision alone is never the id.
+        let mut whole: Vec<String> = (0..256).map(|n| format!("C{n}")).collect();
+        whole[0] = "c".repeat(2048);
+        sink.record_binding_changed(&whole, &revision);
+        let records = queued_records(&dir);
+        assert_eq!(records.len(), 2);
+        let mut keys: Vec<&str> = records[0]
+            .as_object()
+            .expect("an object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "at",
+                "bridge",
+                "channel_ids",
+                "event_id",
+                "kind",
+                "revision",
+                "schema"
+            ],
+            "the record is the whole shape: no rows, sender, or text"
+        );
+        assert_eq!(records[0]["schema"], SCHEMA);
+        assert_eq!(records[0]["kind"], "binding.changed");
+        assert_eq!(records[0]["bridge"], "lane-a");
+        assert_eq!(records[0]["channel_ids"], json!(["C1"]));
+        assert_eq!(records[0]["revision"], revision);
+        assert!(records[0]["at"]
+            .as_str()
+            .is_some_and(|at| bounded_no_control(at, 64)));
+        for record in &records {
+            assert!(
+                record["event_id"]
+                    .as_str()
+                    .and_then(|event| event.strip_prefix("binding.changed:"))
+                    .is_some_and(crate::chat_runtime::valid_operation_uuid),
+                "a fresh operation uuid: {record}"
+            );
+        }
+        assert_ne!(records[0]["event_id"], records[1]["event_id"]);
+        assert_eq!(
+            records[1]["channel_ids"]
+                .as_array()
+                .expect("channels")
+                .len(),
+            256,
+            "never truncated"
+        );
+        assert_eq!(
+            records[1]["channel_ids"][0]
+                .as_str()
+                .expect("a channel")
+                .len(),
+            2048
+        );
+        let wake = records[0].clone();
+        // One queue for every kind: a post past the cap drops the
+        // oldest wake, counted.
+        sink.record_posted(
+            "C1",
+            "C1/messages/1",
+            None,
+            "x",
+            "r1",
+            &PostContext::unknown(),
+        );
+        let records = queued_records(&dir);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["kind"], "binding.changed");
+        assert_eq!(records[1]["kind"], "message.posted");
+        assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 1);
+        // The worker proves and posts a wake as it stands.
+        let mut retry = vec![Retry::default()];
+        assert!(deliver_logged(&sink, &mut retry).is_empty());
+        assert!(queued_records(&dir).is_empty());
+        assert!(fs::read_to_string(dir.join("curl.log"))
+            .expect("curl ran")
+            .contains(r#""kind":"binding.changed""#));
+        // Age drops a wake too, counted, never posted as news.
+        let then = crate::chat_runtime::unix_millis() - 1_000_000;
+        write_private(&queue_dir(&dir).join(canonical(then, 0)), &wake.to_string());
+        let mut retry = vec![Retry::default()];
+        assert!(deliver_logged(&sink, &mut retry).is_empty());
+        assert!(queued_records(&dir).is_empty());
+        assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3060: queue proof branches on kind. An older message, a
+    /// stamp this build does not know, and an unknown wake key
+    /// ride through in their exact bytes; a wake outside its
+    /// bounds, or one this sink never asked for, is damaged.
+    #[test]
+    fn queue_proof_branches_on_kind_and_never_judges_a_stamp() {
+        let (dir, sink) = configured("wake-proof", 202);
+        let queue = queue_dir(&dir);
+        private_dirs(&queue).expect("a queue");
+        let mut config = sink.config.sinks[0].clone();
+        config.kinds = vec![
+            Kind::MessagePosted,
+            Kind::ReactionAdded,
+            Kind::BindingChanged,
+        ];
+        let at = |count: u64, text: &str| {
+            let path = queue.join(canonical(crate::chat_runtime::unix_millis(), count));
+            write_private(&path, text);
+            path
+        };
+        // Absent authorship is an older producer, still posted.
+        let older = record_text("x", "r1");
+        assert_eq!(
+            read_record(&at(0, &older), &config)
+                .expect("proved")
+                .expect("present"),
+            older.as_bytes()
+        );
+        // A future or bad stamp is the consumer's to refuse, at
+        // most as a stamp: the queue reads none of it.
+        let mut future: Value = serde_json::from_str(&older).expect("a record");
+        future["author"] =
+            json!({"kind": "later", "origin": "future_path", "agent": 7, "newer": true});
+        future["binding_id"] = json!(7);
+        future["reply_ordinal"] = json!("two");
+        future["replied_to_message_id"] = json!(["x"]);
+        future["future"] = json!({"kept": true});
+        let future = future.to_string();
+        assert_eq!(
+            read_record(&at(1, &future), &config)
+                .expect("proved")
+                .expect("present"),
+            future.as_bytes()
+        );
+
+        let uuid = "01234567-89ab-4cde-8f01-23456789abcd";
+        assert!(
+            crate::chat_runtime::valid_operation_uuid(uuid),
+            "the fixture"
+        );
+        let wake = json!({
+            "schema": SCHEMA, "event_id": format!("binding.changed:{uuid}"),
+            "kind": "binding.changed", "at": "2026-12-15T10:00:00.000Z",
+            "bridge": "lane-a", "channel_ids": ["C1"],
+            "revision": format!("sha256:{}", "a".repeat(64)),
+        });
+        let mut newer = wake.clone();
+        newer["future"] = json!({"kept": true});
+        let newer = newer.to_string();
+        assert_eq!(
+            read_record(&at(2, &newer), &config)
+                .expect("proved")
+                .expect("present"),
+            newer.as_bytes(),
+            "no channel, message, or sender is needed, and unknown keys ride"
+        );
+        // The bounds themselves stand.
+        let mut whole = wake.clone();
+        whole["at"] = json!("x".repeat(64));
+        whole["bridge"] = json!("x".repeat(128));
+        whole["channel_ids"] = json!(vec!["c".repeat(2048); 256]);
+        assert!(read_record(&at(3, &whole.to_string()), &config)
+            .expect("proved")
+            .is_some());
+        let mut messages_only = config.clone();
+        messages_only.kinds = vec![Kind::MessagePosted];
+        assert!(
+            read_record(&at(4, &wake.to_string()), &messages_only).is_err(),
+            "a sink that never asked takes no wake"
+        );
+
+        let revision = format!("sha256:{}", "a".repeat(64));
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        for (why, key, value) in [
+            ("schema", "schema", json!("agentctl.chat-event.v2")),
+            (
+                "a word, not a uuid",
+                "event_id",
+                json!("binding.changed:r1"),
+            ),
+            (
+                "another kind's id",
+                "event_id",
+                json!(format!("message.posted:{uuid}")),
+            ),
+            (
+                "the revision as id",
+                "event_id",
+                json!(format!("binding.changed:{revision}")),
+            ),
+            ("empty at", "at", json!("")),
+            ("long at", "at", json!("x".repeat(65))),
+            ("a control in at", "at", json!("a\nb")),
+            ("empty bridge", "bridge", json!("")),
+            ("long bridge", "bridge", json!("x".repeat(129))),
+            ("a control in bridge", "bridge", json!("a\u{7f}b")),
+            ("no channels", "channel_ids", json!([])),
+            ("too many channels", "channel_ids", json!(vec!["C1"; 257])),
+            ("an empty channel", "channel_ids", json!([""])),
+            ("a long channel", "channel_ids", json!([("c".repeat(2049))])),
+            ("a channel not a string", "channel_ids", json!([7])),
+            ("channels not a list", "channel_ids", json!("C1")),
+            (
+                "a short revision",
+                "revision",
+                json!(format!("sha256:{}", "a".repeat(63))),
+            ),
+            (
+                "an upper revision",
+                "revision",
+                json!(format!("sha256:{}", "A".repeat(64))),
+            ),
+            ("a revision word", "revision", json!("changed")),
+        ] {
+            let mut broken = wake.clone();
+            broken[key] = value;
+            cases.push((why, broken));
+        }
+        let mut missing = wake.clone();
+        missing
+            .as_object_mut()
+            .expect("an object")
+            .remove("revision");
+        cases.push(("no revision", missing));
+        for (index, (why, case)) in cases.iter().enumerate() {
+            let count = 10 + u64::try_from(index).expect("a count");
+            assert!(
+                read_record(&at(count, &case.to_string()), &config).is_err(),
+                "refused, {why}: {case}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

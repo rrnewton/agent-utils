@@ -10,6 +10,14 @@
 //! its pane is dead, and nothing here contacts Herdr or the
 //! provider.
 //!
+//! The running publisher is also the one producer of a sink's
+//! `binding.changed` wake (#3060 chat-authorship-events): after
+//! it writes a revision that differs from the one this process
+//! last wrote, it loads the bridge's sinks and queues the
+//! document's channels and revision for each sink that asked.
+//! No CLI write queues one, a heartbeat with the same revision
+//! queues none, and poll stays truth where a wake is lost.
+//!
 //! Privacy is by construction, not redaction. The document is built
 //! field by field, so no raw token (even under `--show-tokens`),
 //! path, request key, message text, error, actor, pane, or
@@ -132,7 +140,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// opened time, each length-prefixed so no separator inside an id
 /// can forge another tuple. The exact tuple rename targets use,
 /// hashed so a consumer can diff rows without a persisted id.
-fn binding_id(binding: &bang::ThreadBinding) -> String {
+/// Shared, never copied: a binding notice stamps the id of its
+/// exact row through this one hash (#3060).
+pub(crate) fn binding_id(binding: &bang::ThreadBinding) -> String {
     let mut bytes = b"agentctl-chat-binding-health/binding/v1\0".to_vec();
     for field in [
         &binding.channel_id,
@@ -634,7 +644,13 @@ impl BridgeState {
 /// progress, write atomically when the revision changed or the
 /// heartbeat is due, and keep the old file on any failure. Only
 /// the owner loop's current state publishes; clones serving the
-/// provider or replies can hold a pre-repoint config.
+/// provider or replies can hold a pre-repoint config. It is the
+/// one `binding.changed` producer (#3060): admission, a CLI bind
+/// or unbind, a rename, a repoint, a sweep, a rebind, and a
+/// rename queued by another writer queue no wake of their
+/// own, and a running bridge notices each at its next check.
+/// A down or stuck loop wakes nobody, which is the stall
+/// signal standing.
 #[derive(Default)]
 pub(crate) struct BindingHealthPublisher {
     checked: Option<Instant>,
@@ -652,6 +668,22 @@ impl BindingHealthPublisher {
     /// at the next interval instead of on every loop beat; a busy
     /// state lock defers without counting, so the next beat tries
     /// the lock again. `as_of_millis` is fixed only by tests.
+    ///
+    /// A successful write of a revision that differs from the one
+    /// this process last wrote queues one `binding.changed` wake
+    /// per sink that asked (#3060). The first write of a process
+    /// counts, because work may have changed while the bridge was
+    /// down; a heartbeat with the same revision queues nothing,
+    /// and a returned earlier revision counts again, under a
+    /// fresh id. A failed snapshot or write queues nothing and
+    /// advances no revision. The final check follows the same
+    /// rule, with no delivery promised at stop: the queue stands
+    /// for the next run, under its age and count bounds. Sinks
+    /// load only on a changed tick, never on every beat, from the
+    /// channels, revision, and label of the document just
+    /// written, never a config reread. A sink load or enqueue
+    /// failure logs and loses that wake; the revision still
+    /// advances, and poll catches it.
     pub(crate) fn tick(
         &mut self,
         state: &BridgeState,
@@ -677,7 +709,11 @@ impl BindingHealthPublisher {
         };
         self.checked = Some(now);
         let revision = document["revision"].as_str().unwrap_or_default().to_owned();
-        if self.revision.as_deref() == Some(&revision)
+        // Against the revision this process last wrote, so the
+        // first write counts and a returned revision counts again
+        // (#3060). `self.revision` moves only after a write below.
+        let changed = self.revision.as_deref() != Some(&revision);
+        if !changed
             && (final_check
                 || self.written.is_some_and(|written| {
                     now.saturating_duration_since(written) < BINDING_HEALTH_HEARTBEAT
@@ -685,11 +721,46 @@ impl BindingHealthPublisher {
         {
             return Ok(true);
         }
+        // A failed write returns here: no revision advances and
+        // no wake queues, so the next check tries the same change.
         write_document(&state.root.join(BINDING_HEALTH_FILE), &document)?;
         self.written = Some(now);
-        self.revision = Some(revision);
+        self.revision = Some(revision.clone());
+        if changed {
+            // Advanced first, on purpose: a sink load or enqueue
+            // failure loses this wake and poll catches it, rather
+            // than every later beat trying the broken sink again.
+            queue_binding_changed(&state.root, &document, &revision);
+        }
         Ok(true)
     }
+}
+
+/// Queue the wake for the document just written (#3060), loading
+/// the bridge's sinks only now. The label, channels, and revision
+/// are that document's own, never a config reread: the configured
+/// channel list, not row channels outside it. An absent or empty
+/// sinks file is quiet and a malformed one logs in the load, as a
+/// post's sink does; the sink itself bounds, mints, and logs an
+/// enqueue failure. A channel list this build did not write as
+/// strings reads empty, which the sink refuses by bound rather
+/// than a shortened list waking the wrong readers.
+fn queue_binding_changed(root: &Path, document: &Value, revision: &str) {
+    let label = document["bridge"]["target"]["agent_name"]
+        .as_str()
+        .unwrap_or_default();
+    let Some(sink) = crate::chat_event_sink::EventSink::load(root, label) else {
+        return;
+    };
+    let channels: Vec<String> = document["bridge"]["channel_ids"]
+        .as_array()
+        .and_then(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    sink.record_binding_changed(&channels, revision);
 }
 
 /// One retained request for the bridge-down watcher (#3059),

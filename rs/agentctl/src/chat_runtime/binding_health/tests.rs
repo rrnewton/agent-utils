@@ -1105,12 +1105,13 @@ fn endings_stamp_advisory_history_once_in_the_same_write() {
         ])
         .expect("bindings");
     let rows = state.thread_bindings().expect("rows");
-    let notice = BangPost {
-        operation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
-        channel_id: rows[0].channel_id.clone(),
-        thread_id: rows[0].thread_id.clone(),
-        body: "[agentctl] ended".to_owned(),
-    };
+    let notice = BangPost::new(
+        "00000000-0000-4000-8000-000000000001".to_owned(),
+        rows[0].channel_id.clone(),
+        rows[0].thread_id.clone(),
+        "[agentctl] ended".to_owned(),
+        &binding_notice_context(Some(&rows[0])),
+    );
     assert!(state
         .end_binding(&rows[0], "cli-end:owner-terminal", notice.clone())
         .expect("end"));
@@ -1550,4 +1551,221 @@ fn the_bridge_down_reader_ignores_bad_bindings_and_names_a_bad_ack() {
             .as_deref(),
         Some("renamed-coord")
     );
+}
+
+/// #3060: one sink in `root` taking `kinds`, as its state
+/// configures it. Delivery is not run here; the queue is read.
+fn write_sink(root: &Path, kinds: Value) {
+    let token = root.join("sink.token");
+    fs::write(&token, "secret-token-1\n").expect("token");
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).expect("private token");
+    let path = root.join(crate::chat_event_sink::SINKS_FILE);
+    fs::write(
+        &path,
+        json!({"version": 1, "sinks": [
+            {"name": "reader", "url": "https://reader.example/",
+             "token_file": "sink.token", "kinds": kinds}]})
+        .to_string(),
+    )
+    .expect("sinks");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private sinks");
+}
+
+/// The records queued for `root`'s reader, oldest first.
+fn queued_wakes(root: &Path) -> Vec<Value> {
+    let queue = root
+        .join(crate::chat_event_sink::SINKS_DIRECTORY)
+        .join("reader")
+        .join("queue");
+    let Ok(entries) = fs::read_dir(queue) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
+        .collect();
+    paths.sort();
+    paths
+        .iter()
+        .map(|path| serde_json::from_slice(&fs::read(path).expect("a wake")).expect("JSON"))
+        .collect()
+}
+
+fn published_health(root: &Path) -> Value {
+    serde_json::from_slice(&fs::read(root.join(BINDING_HEALTH_FILE)).expect("published"))
+        .expect("JSON")
+}
+
+/// One tick `secs` of loop progress after `start`, its document
+/// time moved with it.
+fn tick_at(
+    publisher: &mut BindingHealthPublisher,
+    state: &BridgeState,
+    registry: &Path,
+    start: Instant,
+    secs: u64,
+    final_check: bool,
+) -> Result<bool> {
+    publisher.tick(
+        state,
+        registry,
+        start + Duration::from_secs(secs),
+        Some(AS_OF + secs * 1_000),
+        final_check,
+    )
+}
+
+/// #3060: the publisher alone queues a wake, once per revision
+/// this process wrote that differs from its last.
+#[test]
+fn the_publisher_wakes_on_a_changed_revision_and_no_heartbeat() {
+    let (root, state, registry) = bridge("binding-health-wake");
+    // A row outside the configured channels proves the wake names
+    // the document's configured list, not its rows.
+    let mut outside = binding("outside", "worker", "t-worker");
+    outside.channel_id = "spaces/outside".to_owned();
+    state
+        .save_thread_bindings(&[binding("a", "worker", "t-worker"), outside])
+        .expect("bindings");
+    let start = Instant::now();
+    let mut publisher = BindingHealthPublisher::default();
+    // No sink: health still publishes, and nothing queues.
+    assert!(tick_at(&mut publisher, &state, &registry, start, 0, false).expect("first"));
+    let running = published_health(&root)["revision"].clone();
+    assert!(queued_wakes(&root).is_empty());
+    write_sink(&root, json!(["binding.changed"]));
+    // A heartbeat writes freshness with the same revision. Sinks
+    // standing only now change nothing: no wake is owed for a
+    // revision this process already wrote.
+    assert!(tick_at(&mut publisher, &state, &registry, start, 30, false).expect("heartbeat"));
+    assert_eq!(published_health(&root)["as_of_millis"], AS_OF + 30_000);
+    assert_eq!(published_health(&root)["revision"], running);
+    assert!(queued_wakes(&root).is_empty(), "a heartbeat wakes nobody");
+    // Another process's registry edit, noticed at the next check.
+    write_agent(&registry, "worker", "t-worker", "stopped");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 40, false).expect("change"));
+    let stopped = published_health(&root)["revision"].clone();
+    assert_ne!(stopped, running);
+    let wakes = queued_wakes(&root);
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["schema"], crate::chat_event_sink::SCHEMA);
+    assert_eq!(wakes[0]["kind"], "binding.changed");
+    assert_eq!(wakes[0]["bridge"], "coordinator");
+    assert_eq!(wakes[0]["channel_ids"], json!(["spaces/example"]));
+    assert_eq!(wakes[0]["revision"], stopped);
+    assert!(
+        wakes[0]["event_id"]
+            .as_str()
+            .and_then(|event| event.strip_prefix("binding.changed:"))
+            .is_some_and(valid_operation_uuid),
+        "a fresh operation uuid: {}",
+        wakes[0]
+    );
+    // The next heartbeat is freshness again, not a second knock.
+    assert!(tick_at(&mut publisher, &state, &registry, start, 70, false).expect("heartbeat"));
+    assert_eq!(published_health(&root)["as_of_millis"], AS_OF + 70_000);
+    assert_eq!(queued_wakes(&root).len(), 1);
+    // Facts return to the earlier revision: a change again, under
+    // a fresh id, because a revision alone is never the id.
+    write_agent(&registry, "worker", "t-worker", "running");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 80, false).expect("returned"));
+    let wakes = queued_wakes(&root);
+    assert_eq!(wakes.len(), 2);
+    assert_eq!(wakes[1]["revision"], running);
+    // A final check follows the same rule, unchanged and changed.
+    assert!(tick_at(&mut publisher, &state, &registry, start, 300, true).expect("final same"));
+    assert_eq!(published_health(&root)["as_of_millis"], AS_OF + 80_000);
+    assert_eq!(queued_wakes(&root).len(), 2);
+    write_agent(&registry, "worker", "t-worker", "stopped");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 301, true).expect("final changed"));
+    let wakes = queued_wakes(&root);
+    assert_eq!(wakes.len(), 3);
+    assert_eq!(wakes[2]["revision"], stopped);
+    // The first write of a new process counts, though the file
+    // standing already holds this revision: work may have changed
+    // while the bridge was down, and only its own last write is
+    // the compare.
+    let mut restarted = BindingHealthPublisher::default();
+    assert!(tick_at(&mut restarted, &state, &registry, start, 400, false).expect("restarted"));
+    let wakes = queued_wakes(&root);
+    assert_eq!(wakes.len(), 4);
+    assert_eq!(wakes[3]["revision"], stopped);
+    let ids: BTreeSet<&str> = wakes
+        .iter()
+        .map(|wake| wake["event_id"].as_str().expect("an id"))
+        .collect();
+    assert_eq!(ids.len(), 4, "one fresh id per changed write: {wakes:?}");
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
+}
+
+/// #3060: a failed snapshot or write advances nothing, and a
+/// sink failure loses one wake and no more.
+#[test]
+fn a_failed_write_wakes_later_and_a_broken_sink_loses_one_wake() {
+    let (root, state, registry) = bridge("binding-health-wake-failures");
+    state
+        .save_thread_bindings(&[binding("a", "worker", "t-worker")])
+        .expect("bindings");
+    write_sink(&root, json!(["binding.changed"]));
+    let start = Instant::now();
+    let mut publisher = BindingHealthPublisher::default();
+    // A failed snapshot queues nothing and advances nothing.
+    fs::write(root.join("thread-bindings.json"), "{").expect("corrupt bindings");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 0, false).is_err());
+    assert!(!root.join(BINDING_HEALTH_FILE).exists());
+    assert!(queued_wakes(&root).is_empty());
+    state
+        .save_thread_bindings(&[binding("a", "worker", "t-worker")])
+        .expect("bindings again");
+    // A directory where the document belongs is a failed write,
+    // not a false empty file: the same change is tried again at
+    // the next check, and its wake queues then.
+    fs::create_dir(root.join(BINDING_HEALTH_FILE)).expect("a directory in the way");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 10, false).is_err());
+    assert!(queued_wakes(&root).is_empty());
+    fs::remove_dir(root.join(BINDING_HEALTH_FILE)).expect("cleared");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 20, false).expect("written"));
+    let running = published_health(&root)["revision"].clone();
+    assert_eq!(queued_wakes(&root).len(), 1, "no revision had advanced");
+    // A malformed sinks file logs in the load and loses the wake.
+    // Health publishes all the same, and the revision advances:
+    // repaired, a final check of that revision queues no late
+    // knock, because poll is what catches a lost wake.
+    fs::write(root.join(crate::chat_event_sink::SINKS_FILE), "{").expect("bad sinks");
+    write_agent(&registry, "worker", "t-worker", "stopped");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 30, false).expect("health stands"));
+    let stopped = published_health(&root)["revision"].clone();
+    assert_ne!(stopped, running);
+    assert_eq!(queued_wakes(&root).len(), 1);
+    write_sink(&root, json!(["binding.changed"]));
+    assert!(tick_at(&mut publisher, &state, &registry, start, 31, true).expect("final same"));
+    assert_eq!(queued_wakes(&root).len(), 1, "the revision still advanced");
+    // An enqueue failure is the same one lost wake. A file where
+    // the queue belongs is refused by the sink's own directory
+    // proof, logged, and never a health failure.
+    let queue = root
+        .join(crate::chat_event_sink::SINKS_DIRECTORY)
+        .join("reader")
+        .join("queue");
+    fs::remove_dir_all(&queue).expect("the queue");
+    fs::write(&queue, "not a queue").expect("a file in the way");
+    write_agent(&registry, "worker", "t-worker", "running");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 41, false).expect("health stands"));
+    assert_eq!(published_health(&root)["revision"], running);
+    assert!(queued_wakes(&root).is_empty());
+    fs::remove_file(&queue).expect("cleared");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 42, true).expect("final same"));
+    assert!(
+        queued_wakes(&root).is_empty(),
+        "the revision still advanced"
+    );
+    // The next change wakes through the repaired sink.
+    write_agent(&registry, "worker", "t-worker", "stopped");
+    assert!(tick_at(&mut publisher, &state, &registry, start, 52, false).expect("changed"));
+    let wakes = queued_wakes(&root);
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0]["revision"], stopped);
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
 }

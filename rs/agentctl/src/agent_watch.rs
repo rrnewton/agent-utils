@@ -10718,12 +10718,23 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         let request_id = crate::chat_runtime::random_operation_uuid()
             .map_err(|error| fail(error.to_string()))?;
         // #2817: the watcher alarm posts through the bridge in the
-        // bridge's voice: tagged, ERROR level, italic.
+        // bridge's voice: tagged, ERROR level, italic. #3060: bridge
+        // words of the watcher-alarm family, with no agent name, for
+        // the bridge-down and held-queue alarms alike.
         let text =
             crate::chat_runtime::bridge_post_text(crate::chat_runtime::BridgeLevel::Error, text);
-        let receipt =
-            crate::chat_service::publish(bridge, &channel, None, &request_id, &text, None)
-                .map_err(|error| fail(format!("owner alarm {alarm_id} not posted: {error}")))?;
+        let receipt = crate::chat_service::publish(
+            bridge,
+            &channel,
+            None,
+            &request_id,
+            &text,
+            None,
+            &crate::chat_runtime::PostContext::bridge(
+                crate::chat_runtime::AuthorOrigin::WatcherAlarm,
+            ),
+        )
+        .map_err(|error| fail(format!("owner alarm {alarm_id} not posted: {error}")))?;
         Ok(format!(
             "posted to {channel} as {}",
             receipt["receipt"]["message_id"].as_str().unwrap_or("?")
@@ -14631,13 +14642,29 @@ mod tests {
             },
         )
         .expect("initialize bridge state");
+        // #3060: one private event sink, so the queued bytes can be
+        // read back through this real caller.
+        for (name, text) in [
+            ("sink.token", "token-1\n"),
+            (
+                crate::chat_event_sink::SINKS_FILE,
+                r#"{"version": 1, "sender": {"id": "U0BRIDGE01"}, "sinks": [{"name": "reader",
+                    "url": "https://reader.example/tail", "token_file": "sink.token",
+                    "kinds": ["message.posted"]}]}"#,
+            ),
+        ] {
+            let path = root.join(name);
+            std::fs::write(&path, text).expect("sink file");
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+                .expect("private sink file");
+        }
         let client = crate::client::HerdrClient::with_executable(
             "direct",
             std::path::Path::new("/missing/herdr"),
         )
         .expect("construct client");
         let mut notifier = ManagedNotifier::new(&client, &fixture.join("registry"))
-            .with_owner_alarm_bridge(Some(root));
+            .with_owner_alarm_bridge(Some(root.clone()));
         let outcome = notifier
             .owner_alarm("[agentctl watch-agents] jammed", "alarm-1")
             .expect("owner alarm posts");
@@ -14651,6 +14678,26 @@ mod tests {
             frame["text"].as_str().expect("wire text"),
             "[agentctl chat bridge] ERROR: _watch-agents: jammed_"
         );
+        let queued: Vec<serde_json::Value> = std::fs::read_dir(
+            root.join(crate::chat_event_sink::SINKS_DIRECTORY)
+                .join("reader")
+                .join("queue"),
+        )
+        .expect("sink queue")
+        .map(|entry| {
+            serde_json::from_slice(
+                &std::fs::read(entry.expect("queued record").path()).expect("queued bytes"),
+            )
+            .expect("queued JSON")
+        })
+        .collect();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(
+            queued[0]["author"],
+            serde_json::json!({"kind": "bridge", "origin": "watcher_alarm",
+                               "agent": null, "generation": null})
+        );
+        assert_eq!(queued[0]["binding_id"], serde_json::Value::Null);
         let _ = std::fs::remove_dir_all(&fixture);
     }
 

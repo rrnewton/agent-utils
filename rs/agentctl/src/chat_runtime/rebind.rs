@@ -1162,21 +1162,6 @@ impl BridgeState {
              go to {}.",
             operation.agent_name, operation.agent_name
         );
-        let notice = BangPost {
-            operation_id: operation_id_from_parts(
-                b"agentctl-chat-rebind-notice\0",
-                &[
-                    &operation.channel_id,
-                    &operation.thread_id,
-                    &operation.root_message_id,
-                    &operation.operation_id,
-                    &body,
-                ],
-            ),
-            channel_id: operation.channel_id.clone(),
-            thread_id: operation.thread_id.clone(),
-            body,
-        };
         let parent_digest = Sha256::digest(operation.operation_id.as_bytes());
         let parent_hex: String = parent_digest
             .iter()
@@ -1201,6 +1186,24 @@ impl BridgeState {
             ended_at_millis: None,
             superseded_by_thread_id: None,
         };
+        // Built from the new row in hand (#3060); replies the
+        // rebind moves keep their stored stamps and gain no row id.
+        let notice = BangPost::new(
+            operation_id_from_parts(
+                b"agentctl-chat-rebind-notice\0",
+                &[
+                    &operation.channel_id,
+                    &operation.thread_id,
+                    &operation.root_message_id,
+                    &operation.operation_id,
+                    &body,
+                ],
+            ),
+            operation.channel_id.clone(),
+            operation.thread_id.clone(),
+            body,
+            &binding_notice_context(Some(&row)),
+        );
         Self::set_pending_notice(
             &mut row,
             &format!("rebind:{}", operation.operation_id),

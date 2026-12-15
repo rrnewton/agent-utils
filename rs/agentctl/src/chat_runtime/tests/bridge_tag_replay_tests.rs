@@ -235,12 +235,14 @@ fn legacy_bridge_replies_are_recognised_and_new_spoofs_stay_the_agents() {
 }
 
 fn bang_post(thread: &str, id: &str, body: &str) -> BangPost {
-    BangPost {
-        operation_id: bang::bang_operation_id("spaces/example", id),
-        channel_id: "spaces/example".to_owned(),
-        thread_id: format!("spaces/example/threads/{thread}"),
-        body: body.to_owned(),
-    }
+    // A post an old build queued proves no author (#3060).
+    BangPost::new(
+        bang::bang_operation_id("spaces/example", id),
+        "spaces/example".to_owned(),
+        format!("spaces/example/threads/{thread}"),
+        body.to_owned(),
+        &PostContext::unknown(),
+    )
 }
 
 /// A bang post the old build attempted under its deterministic ID meets
@@ -493,6 +495,7 @@ fn an_equal_length_legacy_body_goes_first() {
         body: "123456",
         request_id: "op",
         metadata: None,
+        context: PostContext::unknown(),
     };
     let (_, sent) =
         send_with_legacy_reconciliation(&mut transport, submission, &["abcdef".to_owned()], false)

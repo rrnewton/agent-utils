@@ -314,6 +314,7 @@ fn post_notice(state: &BridgeState, transport: &mut dyn RootMessageTransport, su
         channel_id: channel,
         body: &summary,
         request_id: &request_id,
+        context: chat_runtime::PostContext::bridge(chat_runtime::AuthorOrigin::RepointNotice),
     };
     if let Err(error) = chat_runtime::validate_root_message_submission(&submission) {
         service_log(format_args!("agentctl: repoint notice refused: {error}"));
@@ -474,6 +475,7 @@ mod tests {
     fn the_repoint_channel_notice_carries_the_agentctl_tag() {
         struct Recording {
             bodies: Vec<String>,
+            contexts: Vec<chat_runtime::PostContext>,
         }
         impl RootMessageTransport for Recording {
             fn publish_root(
@@ -481,6 +483,7 @@ mod tests {
                 submission: RootMessageSubmission<'_>,
             ) -> std::result::Result<String, chat_runtime::OutboundFailure> {
                 self.bodies.push(submission.body.to_owned());
+                self.contexts.push(submission.context);
                 Ok("spaces/example/messages/1".to_owned())
             }
         }
@@ -519,7 +522,10 @@ mod tests {
             },
         )
         .expect("initialize state");
-        let mut transport = Recording { bodies: Vec::new() };
+        let mut transport = Recording {
+            bodies: Vec::new(),
+            contexts: Vec::new(),
+        };
         post_notice(
             &state,
             &mut transport,
@@ -536,6 +542,12 @@ mod tests {
             !transport.bodies[0].contains("[chat-bridge"),
             "{}",
             transport.bodies[0]
+        );
+        assert_eq!(
+            transport.contexts,
+            [chat_runtime::PostContext::bridge(
+                chat_runtime::AuthorOrigin::RepointNotice
+            )]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

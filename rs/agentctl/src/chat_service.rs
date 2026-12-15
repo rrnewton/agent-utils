@@ -29,11 +29,12 @@ use signal_hook::iterator::{Handle as SignalHandle, Signals};
 use crate::agent::{AgentError, AgentRuntime, DrainOptions, QueueMessageState};
 use crate::chat_events::{self, PaneEvent, PaneEventStream, PaneEventWake};
 use crate::chat_runtime::{
-    self, AckResult, BridgeConfiguration, BridgeState, ChatRuntimeError, CommandOutboundTransport,
-    CoordinatorDeliveryResult, DeleteMessageSubmission, DeliveryAlarm, DeliveryEntry,
-    OutboundCancellation, OutboundFailure, PromptCommands, ReplyRoute, ReplyRouteEntry,
-    ReplyStoreOutcome, ReplySubmission, ReplyTransport, RequestPhase, RootMessageSubmission,
-    RootMessageTransport, SlackFormat, UpdateMessageSubmission, SNAPSHOT_LINES,
+    self, AckResult, AuthorOrigin, BridgeConfiguration, BridgeState, ChatRuntimeError,
+    CommandOutboundTransport, CoordinatorDeliveryResult, DeleteMessageSubmission, DeliveryAlarm,
+    DeliveryEntry, OutboundCancellation, OutboundFailure, PostContext, PromptCommands, ReplyRoute,
+    ReplyRouteEntry, ReplyStoreOutcome, ReplySubmission, ReplyTransport, RequestPhase,
+    RootMessageSubmission, RootMessageTransport, SlackFormat, UpdateMessageSubmission,
+    SNAPSHOT_LINES,
 };
 use crate::client::HerdrClient;
 use crate::error::AdapterErrorKind;
@@ -836,8 +837,11 @@ pub fn held(
     ))
 }
 
-/// Publish one explicit owner/operator message without mutating durable bridge state: a new root
+/// Publish one explicit message without mutating durable bridge state: a new root
 /// message, or, with `thread_id`, a reply in an existing thread of the same channel.
+/// `context` is the caller's proved authorship (#3060
+/// chat-authorship-events); no caller inherits one, so the CLI, the
+/// trace driver, and the watcher each say their own.
 ///
 /// The configured channel authority, the thread (named under the channel, as
 /// `<channel>/threads/<id>`), and the request are validated before the exact configured helper is
@@ -851,6 +855,7 @@ pub fn publish(
     request_id: &str,
     body: &str,
     slack_format: Option<SlackFormat>,
+    context: &PostContext,
 ) -> Result<Value, ChatServiceError> {
     publish_checked(
         state_root,
@@ -861,6 +866,7 @@ pub fn publish(
         slack_format,
         None,
         false,
+        context,
     )
 }
 
@@ -887,6 +893,7 @@ pub fn publish_checked(
     slack_format: Option<SlackFormat>,
     metadata: Option<Value>,
     allow_duplicates: bool,
+    context: &PostContext,
 ) -> Result<Value, ChatServiceError> {
     publish_tagged(
         state_root,
@@ -897,6 +904,7 @@ pub fn publish_checked(
         slack_format,
         metadata,
         allow_duplicates,
+        context,
     )
 }
 
@@ -911,6 +919,7 @@ pub fn publish_tagged(
     slack_format: Option<SlackFormat>,
     metadata: Option<Value>,
     allow_duplicates: bool,
+    context: &PostContext,
 ) -> Result<Value, ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
     let configuration = state.config();
@@ -943,10 +952,14 @@ pub fn publish_tagged(
             ));
         }
     }
+    // The whole proved context rides either form. A `--reply-to`
+    // word in `metadata` stays provider metadata only (#3060): the
+    // bridge cannot verify it locally, so it never enters the context.
     let root = RootMessageSubmission {
         channel_id,
         body,
         request_id,
+        context: context.clone(),
     };
     chat_runtime::validate_root_message_submission(&root)?;
     let reply = thread_id.map(|thread_id| ReplySubmission {
@@ -955,6 +968,7 @@ pub fn publish_tagged(
         body,
         request_id,
         metadata: None,
+        context: context.clone(),
     });
     if let Some(reply) = reply.as_ref() {
         chat_runtime::validate_reply_submission(reply)?;
@@ -1030,33 +1044,62 @@ pub fn publish_tagged(
 }
 
 /// Who is asking to bind or unbind, proved fail-closed (#2839
-/// agentctl-bind-guard). Only `OwnerTerminal` — the approve-style
-/// terminal proof plus no proved agent caller — is the owner's own
-/// path. A proved agent and an unproved caller are restricted
-/// identically. Identity claims (the sender header, `AGENTCTL_AGENT`)
-/// never produce `OwnerTerminal`.
+/// agentctl-bind-guard), and who a chat command post is stamped as
+/// (#3060 chat-authorship-events). Only `OwnerTerminal` — the
+/// approve-style terminal proof plus no proved agent caller — is the
+/// owner's own path. A proved agent and an unproved caller are
+/// restricted identically. Identity claims (the sender header,
+/// `AGENTCTL_AGENT`) never produce `OwnerTerminal`, and a routed
+/// target never fills a name.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BindCallerProof {
     /// The owner at a terminal, positively proved.
     OwnerTerminal,
     /// The registered agent whose harness runs this command, proved
-    /// by process ancestry.
-    ProvedAgent(String),
+    /// by process ancestry, the relay proof, or a cloud session
+    /// record.
+    ProvedAgent {
+        /// The agent's name in the registry the command resolved.
+        name: String,
+        /// The existing token marker of the same record or relay
+        /// proof that proved the name (#3060); `None` where that
+        /// token was empty. No caller rereads a record by name to
+        /// find one, and no raw token stands here.
+        generation: Option<String>,
+    },
     /// No positive proof either way: a plain shell, a pane runner, a
     /// detached or service process, a timer.
     Unproved,
 }
 
 impl BindCallerProof {
-    /// The proof from its gathered parts: a proved agent caller is
-    /// restricted even at a terminal, and the owner proof needs the
-    /// terminal facts with no agent caller behind them.
+    /// The proof from its gathered parts: a proved agent caller (its
+    /// name and, where the same proof held a token, that token's
+    /// marker) is restricted even at a terminal, and the owner proof
+    /// needs the terminal facts with no agent caller behind them.
     #[must_use]
-    pub fn decide(caller_agent: Option<String>, owner_terminal: bool) -> Self {
+    pub fn decide(caller_agent: Option<(String, Option<String>)>, owner_terminal: bool) -> Self {
         match caller_agent {
-            Some(agent) => Self::ProvedAgent(agent),
+            Some((name, generation)) => Self::ProvedAgent { name, generation },
             None if owner_terminal => Self::OwnerTerminal,
             None => Self::Unproved,
+        }
+    }
+
+    /// This caller as the proved author of one command post (#3060
+    /// chat-authorship-events): a proved agent with its generation
+    /// marker, a proved owner terminal as operator, and anything
+    /// else unproved on the path itself. A bad name or a caller
+    /// origin this proof cannot stand on reads unknown in
+    /// [`PostContext`], never the routed target.
+    #[must_use]
+    pub fn post_context(&self, origin: AuthorOrigin) -> PostContext {
+        match self {
+            Self::ProvedAgent { name, generation } => {
+                PostContext::agent(origin, name, generation.as_deref())
+            }
+            Self::OwnerTerminal => PostContext::operator(origin),
+            Self::Unproved => PostContext::unproved(origin),
         }
     }
 
@@ -1071,7 +1114,7 @@ impl BindCallerProof {
     pub fn opened_by_label(&self) -> String {
         match self {
             Self::OwnerTerminal => "owner-terminal".to_owned(),
-            Self::ProvedAgent(agent) => format!("agent:{agent}"),
+            Self::ProvedAgent { name, .. } => format!("agent:{name}"),
             Self::Unproved => "unproved-caller".to_owned(),
         }
     }
@@ -1189,6 +1232,9 @@ pub fn open_thread(
     let policy = chat_runtime::OpenBindPolicy {
         allow_existing: proof.unrestricted(),
         opened_by: Some(proof.opened_by_label()),
+        // #3060: the root names the proved caller, never the agent
+        // it binds, and carries no binding id.
+        context: proof.post_context(AuthorOrigin::OpenThreadRoot),
     };
     let opened = state.open_bound_thread(
         &channel_id,
@@ -1394,17 +1440,23 @@ pub fn unbind(
          now go to the coordinator.",
         binding.agent_name
     );
-    let notice = chat_runtime::BangPost {
-        operation_id: chat_runtime::relay_receipt_operation_id(
+    // #3060: bridge words, with the id of the exact row in hand.
+    // Ending it changes no field the id hashes (channel, thread,
+    // root, opened time), so this is the ended row's id.
+    let context = PostContext::bridge(AuthorOrigin::BindingNotice)
+        .with_binding_id(Some(chat_runtime::binding_health::binding_id(&binding)));
+    let notice = chat_runtime::BangPost::new(
+        chat_runtime::relay_receipt_operation_id(
             &binding.channel_id,
             &binding.thread_id,
             &binding.root_message_id,
             &body,
         ),
-        channel_id: binding.channel_id.clone(),
-        thread_id: binding.thread_id.clone(),
+        binding.channel_id.clone(),
+        binding.thread_id.clone(),
         body,
-    };
+        &context,
+    );
     let reason = match reason {
         Some(words) => format!("cli-end:{}: {words}", proof.actor_label()),
         None => format!("cli-end:{}", proof.actor_label()),
@@ -1534,6 +1586,7 @@ fn spawn_trace_driver(
                                     text: format!("[{dropped} trace posts omitted]"),
                                     trigger: "omission".to_owned(),
                                     sent: None,
+                                    omission_only: true,
                                 },
                                 None,
                             ),
@@ -1614,6 +1667,9 @@ fn spawn_trace_driver(
                     &uuid,
                     &crate::chat_trace::trace_root_text(&agent, &today),
                     metadata,
+                    // #3060: a daily or replacement root alike; the
+                    // driver name, with no generation reread per post.
+                    &PostContext::trace(AuthorOrigin::TraceRoot, &agent),
                     &mut metadata_ok,
                 ) {
                     Ok(receipt) => {
@@ -1655,8 +1711,10 @@ fn spawn_trace_driver(
                     }
                     // #1907: claim pending sent refs for this entry once,
                     // so a retry carries the same refs and a root (posted
-                    // above, never here) claims none.
-                    if post.sent.is_none() {
+                    // above, never here) claims none. A stand-alone
+                    // omission post claims none either (#3060): sent refs
+                    // ride an entry, so they wait for one.
+                    if post.sent.is_none() && !post.omission_only {
                         if let Some(state) = &link_state {
                             match state.take_pending_sent_refs() {
                                 Ok(claimed) => post.sent = Some(claimed),
@@ -1696,6 +1754,9 @@ fn spawn_trace_driver(
                         None => post.text.clone(),
                     };
                     let parts = crate::chat_trace::split_wire(&wire);
+                    // #3060: every part, retry, and metadata downgrade
+                    // of this post carries this one context.
+                    let context = trace_entry_context(&agent, &post);
                     for (index, part) in parts.iter().enumerate() {
                         let part_uuid = if index == 0 {
                             uuid.clone()
@@ -1726,6 +1787,7 @@ fn spawn_trace_driver(
                             &part_uuid,
                             part,
                             metadata,
+                            &context,
                             &mut metadata_ok,
                         ) {
                             Ok(_) => {
@@ -1807,10 +1869,27 @@ fn spawn_trace_driver(
     });
 }
 
+/// The proved author of one trace entry post (#3060
+/// chat-authorship-events): the driver name and no generation, a
+/// stand-alone omission only where the post is one, and an entry
+/// otherwise, sent refs or an omission line included.
+fn trace_entry_context(agent: &str, post: &crate::chat_trace::TracePost) -> PostContext {
+    PostContext::trace(
+        if post.omission_only {
+            AuthorOrigin::TraceOmission
+        } else {
+            AuthorOrigin::TraceEntry
+        },
+        agent,
+    )
+}
+
 /// Post one trace message with its `agentctl_trace` metadata (#832 chat-trace-format-tagging)
 /// while `metadata_ok` holds. A helper older than metadata refuses the request as
 /// `request_invalid` before it posts anything; then `metadata_ok` is cleared, so this and every
-/// later post of the run go without it, and the trace keeps flowing.
+/// later post of the run go without it, and the trace keeps flowing. A metadata
+/// downgrade keeps the request id and the whole `context` (#3060).
+#[allow(clippy::too_many_arguments)]
 fn publish_trace(
     state_root: &Path,
     channel: &str,
@@ -1818,6 +1897,7 @@ fn publish_trace(
     request_id: &str,
     body: &str,
     metadata: Value,
+    context: &PostContext,
     metadata_ok: &mut bool,
 ) -> Result<Value, ChatServiceError> {
     if *metadata_ok {
@@ -1830,6 +1910,7 @@ fn publish_trace(
             None,
             Some(metadata),
             true,
+            context,
         ) {
             Err(ChatServiceError::Outbound(failure))
                 if failure.code == "request_invalid"
@@ -1846,7 +1927,7 @@ fn publish_trace(
         }
     }
     publish_checked(
-        state_root, channel, thread, request_id, body, None, None, true,
+        state_root, channel, thread, request_id, body, None, None, true, context,
     )
 }
 
@@ -1878,8 +1959,10 @@ pub enum ReplyCommandOutcome {
     TryAgain(String),
 }
 
-/// Store one reply for an open request, as [`BridgeState::submit_reply`] describes, and then ask
-/// a `chat run` that serves the same state directory to send it at once. The state is opened
+/// Store one reply for an open request, as [`BridgeState::submit_reply_authored`] describes, and then ask
+/// a `chat run` that serves the same state directory to send it at once. `context` is the
+/// caller's proved authorship (#3060 chat-authorship-events), never the routed target;
+/// a reply the request already holds restamps nothing. The state is opened
 /// without the recovery that `chat run`, `chat tick` and `chat close` perform when they open it,
 /// so this is safe while the service runs. The result's
 /// `service_woken` says whether the wake was sent to a socket of the current user at the state
@@ -1890,8 +1973,9 @@ pub fn reply(
     key: &str,
     identifier: &str,
     body: &str,
+    context: &PostContext,
 ) -> Result<ReplyCommandOutcome, ChatServiceError> {
-    reply_checked(state_root, key, identifier, body, false)
+    reply_checked(state_root, key, identifier, body, false, context)
 }
 
 /// [`reply`] with the near-duplicate refusal of #1239 chat-duplicate-refusal in front of
@@ -1903,6 +1987,7 @@ pub fn reply_checked(
     identifier: &str,
     body: &str,
     allow_duplicates: bool,
+    context: &PostContext,
 ) -> Result<ReplyCommandOutcome, ChatServiceError> {
     let state = BridgeState::inspect(state_root)?;
     if !allow_duplicates {
@@ -1914,7 +1999,9 @@ pub fn reply_checked(
             }
         }
     }
-    let stored = match with_termination_deferred(|| state.submit_reply(key, identifier, body))? {
+    let stored = match with_termination_deferred(|| {
+        state.submit_reply_authored(key, identifier, body, context)
+    })? {
         ReplyStoreOutcome::Stored(stored) => stored,
         ReplyStoreOutcome::TryAgain(reason) => return Ok(ReplyCommandOutcome::TryAgain(reason)),
     };
@@ -8644,11 +8731,13 @@ impl ApprovalRelay {
             }
         };
         // #2817: an approval post is the bridge speaking, tagged and italic.
+        // #3060: request, refusal, and decision alike, with no agent name.
         let body = chat_runtime::bridge_post_text(level, body);
         let submission = RootMessageSubmission {
             channel_id: channel,
             body: &body,
             request_id: &request_id,
+            context: PostContext::bridge(AuthorOrigin::ApprovalNotice),
         };
         if let Err(error) = chat_runtime::validate_root_message_submission(&submission) {
             service_log(format_args!("agentctl: approval post refused: {error}"));
@@ -9174,6 +9263,10 @@ fn post_alarm_notices(
             text: chat_runtime::bridge_post_text(notice.level, &notice.text),
             ..notice
         };
+        // #3060: the typed family, carried whole through a replace,
+        // a repost, and a thread or top-level fallback. An in-place
+        // edit posts nothing, so it stamps nothing.
+        let context = PostContext::bridge(notice.kind.origin());
         if let owner_alarm::Place::Replace {
             message_id,
             thread_id,
@@ -9184,6 +9277,7 @@ fn post_alarm_notices(
                 transport,
                 channel,
                 &notice.text,
+                &context,
                 message_id,
                 thread_id.as_deref(),
             );
@@ -9203,6 +9297,7 @@ fn post_alarm_notices(
             channel_id: channel,
             body: &notice.text,
             request_id: &request_id,
+            context,
         };
         if let Err(error) = chat_runtime::validate_root_message_submission(&submission) {
             service_log(format_args!(
@@ -9265,12 +9360,15 @@ fn permanently_refused(failure: &OutboundFailure) -> bool {
 /// `chat.update`, through the helper's `update` action); deleted and reposted where it can
 /// only delete; posted in the warning's thread where it can do neither, which is the #830
 /// behaviour. An edit or delete whose outcome is unknown is left for the next repeat rather
-/// than risk a second visible warning.
+/// than risk a second visible warning. `context` is the notice's
+/// whole proved context (#3060); an edit stamps nothing, and a
+/// repost or fallback carries it unchanged.
 fn replace_alarm_notice(
     alarm: &mut owner_alarm::OwnerAlarm,
     transport: &mut dyn RootMessageTransport,
     channel: &str,
     text: &str,
+    context: &PostContext,
     message_id: &str,
     thread_id: Option<&str>,
 ) {
@@ -9300,7 +9398,9 @@ fn replace_alarm_notice(
             "agentctl: owner alarm updated in place in {channel} as {updated}: {text}"
         )),
         Err(failure) if permanently_refused(&failure) => {
-            replace_alarm_by_repost(alarm, transport, channel, text, message_id, thread_id);
+            replace_alarm_by_repost(
+                alarm, transport, channel, text, context, message_id, thread_id,
+            );
         }
         Err(failure) => service_log(format_args!(
             "agentctl: owner alarm not updated ({failure}); the next repeat tries again: {text}"
@@ -9317,6 +9417,7 @@ fn replace_alarm_by_repost(
     transport: &mut dyn RootMessageTransport,
     channel: &str,
     text: &str,
+    context: &PostContext,
     message_id: &str,
     thread_id: Option<&str>,
 ) {
@@ -9355,6 +9456,7 @@ fn replace_alarm_by_repost(
                 channel_id: channel,
                 body: text,
                 request_id: &request_id,
+                context: context.clone(),
             };
             match transport.publish_root(submission) {
                 Ok(message) => {
@@ -9395,6 +9497,7 @@ fn replace_alarm_by_repost(
                 channel_id: channel,
                 body: text,
                 request_id: &request_id,
+                context: context.clone(),
             };
             match transport.publish_in_thread(submission.clone(), thread) {
                 Ok(message) => service_log(format_args!(
@@ -9421,7 +9524,9 @@ fn replace_alarm_by_repost(
     }
 }
 
-/// Post `notices` to the bridge's first channel as top-level messages, each logged under `label`.
+/// Post `notices` to the bridge's first channel as top-level messages, each logged under `label`
+/// and stamped as bridge words of `origin` (#3060
+/// chat-authorship-events); a log label is not a closed code.
 /// A notice that cannot be posted, for want of an outbound helper, a channel or a working post,
 /// is logged instead.
 fn post_owner_notices(
@@ -9430,6 +9535,7 @@ fn post_owner_notices(
     transport: Option<&mut dyn RootMessageTransport>,
     label: &str,
     level: chat_runtime::BridgeLevel,
+    origin: AuthorOrigin,
 ) {
     if notices.is_empty() {
         return;
@@ -9462,6 +9568,7 @@ fn post_owner_notices(
             channel_id: channel,
             body: &notice,
             request_id: &request_id,
+            context: PostContext::bridge(origin),
         };
         if let Err(error) = chat_runtime::validate_root_message_submission(&submission) {
             service_log(format_args!("agentctl: {label} refused: {error}: {notice}"));
@@ -13583,6 +13690,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             "123e4567-e89b-42d3-a456-426614174000",
             "operator message",
             None,
+            &PostContext::unknown(),
         )
         .expect_err("channel outside configured authority");
         assert!(error
@@ -13664,6 +13772,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             request_id,
             "operator message",
             None,
+            &PostContext::unknown(),
         )
         .expect("publish root message");
         assert_eq!(
@@ -13749,6 +13858,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 "123e4567-e89b-42d3-a456-426614174000",
                 "operator message",
                 None,
+                &PostContext::unknown(),
             )
             .expect_err("thread outside the channel");
             assert!(
@@ -13765,6 +13875,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             "123e4567-e89b-42d3-a456-426614174000",
             "operator message",
             None,
+            &PostContext::unknown(),
         )
         .expect_err("multiline thread");
         assert!(
@@ -13848,6 +13959,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             request_id,
             "operator check",
             None,
+            &PostContext::unknown(),
         )
         .expect("publish thread reply");
         assert_eq!(
@@ -13937,10 +14049,33 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
         .expect("initialize state");
         let id = |suffix: &str| format!("123e4567-e89b-42d3-a456-426614174{suffix}");
         let text = "the quarterly report is ready for review";
-        publish(&root, "spaces/allowed", None, &id("000"), text, None).expect("first publish");
+        // #3060: a proved caller who is not the bridge target.
+        let first_caller = PostContext::agent(
+            AuthorOrigin::CliPublish,
+            "lane-a",
+            Some("sha256:0123456789ab"),
+        );
+        publish(
+            &root,
+            "spaces/allowed",
+            None,
+            &id("000"),
+            text,
+            None,
+            &first_caller,
+        )
+        .expect("first publish");
         // A new request id with the same text is refused before the helper.
-        let refused = publish(&root, "spaces/allowed", None, &id("001"), text, None)
-            .expect_err("duplicate publish");
+        let refused = publish(
+            &root,
+            "spaces/allowed",
+            None,
+            &id("001"),
+            text,
+            None,
+            &PostContext::unknown(),
+        )
+        .expect_err("duplicate publish");
         assert!(
             refused
                 .to_string()
@@ -13952,11 +14087,26 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             "{refused}"
         );
         // The same request id is an idempotent success with the same receipt.
-        let retry =
-            publish(&root, "spaces/allowed", None, &id("000"), text, None).expect("same-id retry");
+        // #3060: a ledger retry under another caller posts and records
+        // nothing, so the first caller stands; a repost would append.
+        let ledger_before = fs::read(root.join("publishes.json")).expect("ledger before retry");
+        let retry = publish(
+            &root,
+            "spaces/allowed",
+            None,
+            &id("000"),
+            text,
+            None,
+            &PostContext::operator(AuthorOrigin::CliPublish),
+        )
+        .expect("same-id retry");
         assert_eq!(
             retry["receipt"]["message_id"],
             "spaces/allowed/messages/post"
+        );
+        assert_eq!(
+            fs::read(root.join("publishes.json")).expect("ledger after retry"),
+            ledger_before
         );
         // The override posts, and another thread is not a duplicate.
         publish_checked(
@@ -13968,6 +14118,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             None,
             None,
             true,
+            &PostContext::unknown(),
         )
         .expect("override publish");
         publish(
@@ -13977,6 +14128,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &id("003"),
             text,
             None,
+            &PostContext::unknown(),
         )
         .expect("threaded publish");
         // Age every recorded post out of the window: the text goes through again.
@@ -13992,8 +14144,16 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             serde_json::to_vec(&ledger).expect("ledger bytes"),
         )
         .expect("age ledger");
-        publish(&root, "spaces/allowed", None, &id("004"), text, None)
-            .expect("publish outside the window");
+        publish(
+            &root,
+            "spaces/allowed",
+            None,
+            &id("004"),
+            text,
+            None,
+            &PostContext::unknown(),
+        )
+        .expect("publish outside the window");
         fs::remove_dir_all(fixture).expect("remove fixture");
     }
 
@@ -19780,8 +19940,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
     #[derive(Default)]
     struct RecordingRoots {
         posts: Vec<(String, String)>,
+        /// The proved context of each root post, in post order (#3060).
+        contexts: Vec<PostContext>,
         /// Replies posted in a thread, as (thread, body), when `threads` is set.
         threaded: Vec<(String, String)>,
+        /// The proved context of each threaded post, in post order (#3060).
+        threaded_contexts: Vec<PostContext>,
         threads: bool,
         /// In-place rewrites, as (message, body), when `updatable` is set (#981).
         updates: Vec<(String, String)>,
@@ -19798,6 +19962,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         ) -> std::result::Result<String, OutboundFailure> {
             self.posts
                 .push((submission.channel_id.to_owned(), submission.body.to_owned()));
+            self.contexts.push(submission.context);
             Ok(format!("spaces/example/messages/post-{}", self.posts.len()))
         }
 
@@ -19849,6 +20014,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             }
             self.threaded
                 .push((thread_id.to_owned(), submission.body.to_owned()));
+            self.threaded_contexts.push(submission.context);
             Ok(format!(
                 "spaces/example/messages/reply-{}",
                 self.threaded.len()
@@ -20061,6 +20227,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{}",
             roots.posts[0].1
         );
+        assert_eq!(
+            roots.contexts,
+            [PostContext::bridge(AuthorOrigin::ReplyWarning)]
+        );
         let record = state.reply_source_record().expect("recorded");
         assert_eq!(record["capture_misses"][0]["kind"], "screen-table-posted");
         watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
@@ -20143,6 +20313,18 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             roots.posts.is_empty(),
             "no owner warning: {:?}",
             roots.posts
+        );
+        // #3060: a missed block names the agent whose transcript was
+        // read, with no generation.
+        let record: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("replies").join(format!("{key}-000002.json")))
+                .expect("missed reply record"),
+        )
+        .expect("reply record JSON");
+        assert_eq!(
+            record["author"],
+            json!({"kind": "agent", "origin": "capture_miss_reply",
+                   "agent": "coordinator", "generation": null})
         );
         fs::remove_dir_all(root).ok();
     }
@@ -21455,6 +21637,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert_eq!(roots.threaded.len(), 1, "{:?}", roots.threaded);
         assert_eq!(roots.threaded[0].0, thread);
+        // #3060: the thread fallback carries the warning's context whole.
+        assert_eq!(roots.threaded_contexts, roots.contexts);
+        assert_eq!(
+            roots.contexts,
+            [PostContext::bridge(AuthorOrigin::OwnerAlarm)]
+        );
         // This transport can neither edit nor delete (#981), so the repeat keeps the #830
         // behaviour of a reply in the thread.
         assert!(
@@ -21773,7 +21961,11 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             Some(&mut roots),
             "capture-miss warning",
             chat_runtime::BridgeLevel::Warning,
+            AuthorOrigin::ReplyWarning,
         );
+        assert!(roots.contexts[roots.contexts.len() - 2..]
+            .iter()
+            .all(|context| *context == PostContext::bridge(AuthorOrigin::ReplyWarning)));
         let warnings = &roots.posts[roots.posts.len() - 2..];
         assert_eq!(
             warnings[0].1,
@@ -21837,6 +22029,55 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{}",
             approvals[0].1
         );
+        // #3060: request, refusal, and decision are one bridge family.
+        assert!(roots.contexts[roots.contexts.len() - 3..]
+            .iter()
+            .all(|context| *context == PostContext::bridge(AuthorOrigin::ApprovalNotice)));
+
+        // #3060: capacity hold and recovery, then a provider gap,
+        // through their real notice builders and the alarm poster.
+        // The durable records are spelled as their files hold them.
+        let hold: chat_runtime::RequestCapacityHold = serde_json::from_value(json!({
+            "schema": "agentctl-chat-request-capacity/v1",
+            "held_since_millis": 60_000,
+            "last_refused_at_millis": 120_000,
+            "refusals": 2,
+            "request_count": 10,
+            "request_bytes": 1_000,
+            "waiting_messages": 3,
+            "max_requests": 10,
+            "max_request_bytes": 2_000,
+        }))
+        .expect("capacity hold record");
+        let mut alarm = owner_alarm::OwnerAlarm::new(owner_alarm::DEFAULT_AFTER);
+        let notices = alarm.capacity_due(Some(&hold), "coordinator", 180_000);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        post_alarm_notices(&mut alarm, notices, &state, Some(&mut roots));
+        let notices = alarm.capacity_due(None, "coordinator", 240_000);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        post_alarm_notices(&mut alarm, notices, &state, Some(&mut roots));
+        let reconcile: chat_runtime::gap_reconcile::GapReconcile = serde_json::from_value(json!({
+            "schema": "agentctl-chat-gap-reconcile/v1",
+            "reasons": ["cursor expired"],
+            "prior_cursor": null,
+            "proposed_cursor": "far-side",
+            "provider_sequence": 7,
+            "delivery_id": "gap-7",
+            "observed_at_millis": 300_000,
+            "window_from_millis": 240_000,
+            "host_batch_sequence": 3,
+        }))
+        .expect("gap reconcile record");
+        post_alarm_notices(
+            &mut alarm,
+            vec![owner_alarm::gap_reconcile_notice(&reconcile, "coordinator")],
+            &state,
+            Some(&mut roots),
+        );
+        let typed = &roots.contexts[roots.contexts.len() - 3..];
+        assert_eq!(typed[0], PostContext::bridge(AuthorOrigin::CapacityNotice));
+        assert_eq!(typed[1], PostContext::bridge(AuthorOrigin::CapacityNotice));
+        assert_eq!(typed[2], PostContext::bridge(AuthorOrigin::GapNotice));
         fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -21907,6 +22148,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             roots.deletes
         );
         assert_eq!(roots.posts.len(), 3, "{:?}", roots.posts);
+        // #3060: each delete-and-repost is a new message with the
+        // notice's whole context.
+        assert!(roots
+            .contexts
+            .iter()
+            .all(|context| *context == PostContext::bridge(AuthorOrigin::OwnerAlarm)));
         fs::remove_dir_all(root).expect("cleanup");
     }
 
@@ -21978,6 +22225,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{}",
             roots.posts[1].1
         );
+        // #3060: this transport can neither edit, delete, nor thread,
+        // so the resolved top-level fallback still carries the context.
+        assert!(roots
+            .contexts
+            .iter()
+            .all(|context| *context == PostContext::bridge(AuthorOrigin::OwnerAlarm)));
         // With the alarm off, nothing is posted.
         owner_alarm_step(None, &watch.entries, &state, Some(&mut roots), false);
         assert_eq!(roots.posts.len(), 2);
@@ -22217,9 +22470,16 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         // #2839 agentctl-bind-guard: a proved agent is restricted
         // even at a terminal; the owner needs the terminal proof with
         // no agent caller behind it.
+        let worker = BindCallerProof::decide(
+            Some(("worker".to_owned(), Some("sha256:0123456789ab".to_owned()))),
+            true,
+        );
         assert_eq!(
-            BindCallerProof::decide(Some("worker".to_owned()), true),
-            BindCallerProof::ProvedAgent("worker".to_owned())
+            worker,
+            BindCallerProof::ProvedAgent {
+                name: "worker".to_owned(),
+                generation: Some("sha256:0123456789ab".to_owned()),
+            }
         );
         assert_eq!(
             BindCallerProof::decide(None, true),
@@ -22231,9 +22491,82 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         assert!(BindCallerProof::OwnerTerminal.unrestricted());
         assert!(!BindCallerProof::Unproved.unrestricted());
+        assert_eq!(worker.opened_by_label(), "agent:worker");
+
+        // #3060: the proved caller stands even where another agent
+        // is the routed target, with the marker from its own proof.
         assert_eq!(
-            BindCallerProof::ProvedAgent("worker".to_owned()).opened_by_label(),
-            "agent:worker"
+            worker
+                .post_context(AuthorOrigin::CommandReply)
+                .author_value(),
+            json!({"kind": "agent", "origin": "command_reply", "agent": "worker",
+                   "generation": "sha256:0123456789ab"})
+        );
+        assert_eq!(
+            worker
+                .post_context(AuthorOrigin::OpenThreadRoot)
+                .binding_id(),
+            None
+        );
+        // An empty token gathered as no marker, never a raw token.
+        let unmarked = BindCallerProof::decide(Some(("worker".to_owned(), None)), false);
+        assert_eq!(
+            unmarked
+                .post_context(AuthorOrigin::CliPublish)
+                .author_value()["generation"],
+            Value::Null
+        );
+        assert_eq!(
+            BindCallerProof::OwnerTerminal
+                .post_context(AuthorOrigin::CliPublish)
+                .author_value(),
+            json!({"kind": "operator", "origin": "cli_publish", "agent": null,
+                   "generation": null})
+        );
+        assert_eq!(
+            BindCallerProof::Unproved
+                .post_context(AuthorOrigin::CommandReply)
+                .author_value(),
+            json!({"kind": "unknown", "origin": "command_reply", "agent": null,
+                   "generation": null})
+        );
+    }
+
+    #[test]
+    fn trace_entry_context_tells_an_omission_line_from_a_stand_alone_omission() {
+        // #3060: typed fact, never text. An entry with an omission
+        // line and sent refs is an entry; only a stand-alone omission
+        // post is an omission. The driver name carries no generation.
+        let entry = crate::chat_trace::TracePost {
+            text: crate::chat_trace::note_omission("the agent's words", 3),
+            trigger: "omission".to_owned(),
+            sent: Some(vec![crate::chat_trace::SentRef {
+                thread: "1.5".to_owned(),
+                msg: "1.6".to_owned(),
+                ts: "1.6".to_owned(),
+                chars: 4,
+            }]),
+            omission_only: false,
+        };
+        assert_eq!(
+            trace_entry_context("lane-a", &entry).author_value(),
+            json!({"kind": "trace", "origin": "trace_entry", "agent": "lane-a",
+                   "generation": null})
+        );
+        let omission = crate::chat_trace::TracePost {
+            text: "[3 trace posts omitted]".to_owned(),
+            trigger: "prompt".to_owned(),
+            sent: None,
+            omission_only: true,
+        };
+        assert_eq!(
+            trace_entry_context("lane-a", &omission).author_value(),
+            json!({"kind": "trace", "origin": "trace_omission", "agent": "lane-a",
+                   "generation": null})
+        );
+        assert_eq!(
+            PostContext::trace(AuthorOrigin::TraceRoot, "lane-a").origin(),
+            AuthorOrigin::TraceRoot
         );
     }
 
@@ -22307,7 +22640,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             "{discovered}"
         );
         // Unbind ends one, records the actor, queues one notice.
-        let proof = BindCallerProof::ProvedAgent("other".to_owned());
+        let proof = BindCallerProof::ProvedAgent {
+            name: "other".to_owned(),
+            generation: None,
+        };
         let result = unbind(
             &state_root,
             "spaces/example/threads/t2",
@@ -22339,6 +22675,18 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             notices[0].contains("[agentctl] Binding to worker ended"),
             "{}",
             notices[0]
+        );
+        // #3060: bridge words in the queued file, with the ended
+        // row's exact id and no agent name, caller or target.
+        let queued: Value = serde_json::from_str(&notices[0]).expect("queued notice JSON");
+        assert_eq!(
+            queued["author"],
+            json!({"kind": "bridge", "origin": "binding_notice", "agent": null,
+                   "generation": null})
+        );
+        assert_eq!(
+            queued["binding_id"],
+            chat_runtime::binding_health::binding_id(ended)
         );
         // A second unbind of the same thread refuses.
         let again = unbind(&state_root, "spaces/example/threads/t2", None, &proof)
@@ -25666,7 +26014,7 @@ request. No open chat request has been sent to you."]
                         .push(blocked_among(&blocked_signals(), &termination));
                 }));
             });
-            let first = reply(&root, &key, &identifier, "answer");
+            let first = reply(&root, &key, &identifier, "answer", &PostContext::unknown());
             crate::chat_runtime::BETWEEN_REPLY_WRITES.with(|probe| probe.borrow_mut().take());
             // The command wrote the reply, and then its request, with all four signals held.
             assert_eq!(*held.borrow(), [termination.to_vec()]);
@@ -25686,7 +26034,13 @@ request. No open chat request has been sent to you."]
             // The request counts the reply: the same text is one it already stored, which a reply
             // written without its request's count would not be.
             assert_eq!(
-                outcome(reply(&root, &key, &identifier, "answer")),
+                outcome(reply(
+                    &root,
+                    &key,
+                    &identifier,
+                    "answer",
+                    &PostContext::unknown()
+                )),
                 (json!("already_stored"), json!(1))
             );
             let request = state.inspect_request(&key).expect("inspect request");
@@ -25735,7 +26089,15 @@ request. No open chat request has been sent to you."]
             .expect("reply route")
             .expect("open request")
             .identifier;
-        let stored = |body: &str| match reply(&root, &key, &identifier, body).expect("chat reply") {
+        // #3060: a proved caller who is not the bridge target.
+        let caller = BindCallerProof::ProvedAgent {
+            name: "lane-a".to_owned(),
+            generation: Some("sha256:0123456789ab".to_owned()),
+        }
+        .post_context(AuthorOrigin::CommandReply);
+        let stored = |body: &str| match reply(&root, &key, &identifier, body, &caller)
+            .expect("chat reply")
+        {
             ReplyCommandOutcome::Stored(result) => result,
             ReplyCommandOutcome::TryAgain(reason) => panic!("try again: {reason}"),
         };
@@ -25752,7 +26114,35 @@ request. No open chat request has been sent to you."]
         // No service listens on this state.
         assert_eq!(stored("answer\n"), expected("stored", 1));
         assert_eq!(stored("answer"), expected("already_stored", 1));
-        let refused = reply(&root, &key, "anything", "other").expect_err("an ID of no prompt");
+        // #3060: the first stored text wins. The same text under
+        // another caller restamps nothing, and the routed target
+        // never filled the name.
+        match reply(
+            &root,
+            &key,
+            &identifier,
+            "answer",
+            &PostContext::operator(AuthorOrigin::CommandReply),
+        )
+        .expect("duplicate chat reply")
+        {
+            ReplyCommandOutcome::Stored(result) => {
+                assert_eq!(result, expected("already_stored", 1));
+            }
+            ReplyCommandOutcome::TryAgain(reason) => panic!("try again: {reason}"),
+        }
+        let record: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("replies").join(format!("{key}-000001.json")))
+                .expect("stored reply record"),
+        )
+        .expect("reply record JSON");
+        assert_eq!(
+            record["author"],
+            json!({"kind": "agent", "origin": "command_reply", "agent": "lane-a",
+                   "generation": "sha256:0123456789ab"})
+        );
+        let refused = reply(&root, &key, "anything", "other", &PostContext::unknown())
+            .expect_err("an ID of no prompt");
         assert!(
             refused
                 .to_string()
@@ -25765,7 +26155,7 @@ request. No open chat request has been sent to you."]
         // Only a short reply ID depends on the reply alias record, so only it waits for the
         // record to be usable.
         fs::write(root.join("reply-aliases.json"), "{").expect("spoil the alias record");
-        match reply(&root, &key, "001", "third").expect("chat reply") {
+        match reply(&root, &key, "001", "third", &PostContext::unknown()).expect("chat reply") {
             ReplyCommandOutcome::TryAgain(reason) => {
                 assert!(reason.contains("is unusable"), "{reason}");
             }
@@ -25803,7 +26193,9 @@ request. No open chat request has been sent to you."]
             Arc::default(),
         )
         .expect("listen on the wake socket");
-        match reply(&root, &key, &identifier, "answer").expect("chat reply") {
+        match reply(&root, &key, &identifier, "answer", &PostContext::unknown())
+            .expect("chat reply")
+        {
             ReplyCommandOutcome::Stored(result) => {
                 assert_eq!(result["service_woken"], true, "{result}");
             }
@@ -25987,7 +26379,8 @@ request. No open chat request has been sent to you."]
         };
         thread::sleep(Duration::from_secs(1));
         let second_held = state.has_unsent_reply(key);
-        let command = |body: &str| match reply(root, key, identifier, body) {
+        let command = |body: &str| match reply(root, key, identifier, body, &PostContext::unknown())
+        {
             Ok(ReplyCommandOutcome::Stored(result)) => Ok(result),
             Ok(ReplyCommandOutcome::TryAgain(reason)) => Err(format!("try again: {reason}")),
             Err(error) => Err(error.to_string()),
@@ -26319,7 +26712,13 @@ printf '%s\n' "$request" >> "$1" || exit 4
                 "the pass never typed"
             );
             let started = Instant::now();
-            let stored = match reply(&root, &answered, &identifier, "an answer during typing") {
+            let stored = match reply(
+                &root,
+                &answered,
+                &identifier,
+                "an answer during typing",
+                &PostContext::unknown(),
+            ) {
                 Ok(ReplyCommandOutcome::Stored(result)) => result,
                 other => panic!("chat reply did not store: {other:?}"),
             };

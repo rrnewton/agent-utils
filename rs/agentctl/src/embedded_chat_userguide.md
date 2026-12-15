@@ -470,7 +470,10 @@ provider. If its reads are rate-limited, it sees them minutes late. A provider's
 event stream tailed as a person usually leaves other bots' posts out. An event
 sink fixes that: the bridge POSTs a small JSON record to an HTTP endpoint for
 every message it posts and every reaction it adds, the moment the provider
-confirms it.
+confirms it. A message record also says who was proved to have written the
+post (#3060 chat-authorship-events). A sink may also ask for a wake-up when
+the running bridge publishes a changed binding-health document. The wake is
+only a knock to reread that document. Poll stays the truth.
 
 Configure sinks in `event-sinks.json` in the bridge's state directory. Keep
 it mode 0600. It chooses the executable that delivers records, so a file that
@@ -493,7 +496,9 @@ Without it the new bridge silently pushes nothing, and `chat health` warns
 (degraded) while an older sibling state (`NAME.old-*`) configures sinks the
 live state lacks. The file is read when the bridge
 opens its outbound helper, so a change takes effect at the bridge's next start
-and at the next `chat` command run beside it.
+and at the next `chat` command run beside it. The delivery worker loads its
+configuration at start, so adding a kind alone delivers nothing new until
+that bridge restarts.
 
 ```json
 {
@@ -522,7 +527,11 @@ and at the next `chat` command run beside it.
   message. `reaction.added` covers every reaction the bridge ensured (its 👀,
   ✅ and ❌). It is sent even when the provider found the reaction already
   there, because an earlier attempt may have added it and lost the answer. A
-  sink should take it as "present", not as "one more".
+  sink should take it as "present", not as "one more". `binding.changed`
+  covers one wake per changed binding-health revision the running bridge
+  publishes. It is explicit opt-in, with no default change and no migration.
+  A sink takes a wake only where its `kinds` list names `binding.changed`, so
+  an older configuration simply takes none.
 - `max_queued`: optional, default 1000. The most records kept while the sink
   cannot be reached. Past it, the oldest are dropped.
 - `max_age_seconds`: optional, default 900. Older records are dropped.
@@ -532,18 +541,258 @@ and at the next `chat` command run beside it.
 Each record is one object:
 
 ```json
-{"schema": "agentctl.chat-event.v1", "event_id": "message.posted:<operation uuid>",
+{"schema": "agentctl.chat-event.v1", "event_id": "message.posted:<operation>",
  "kind": "message.posted", "at": "2026-10-30T16:25:17.953Z", "bridge": "coordinator",
  "channel_id": "C0CHANNEL1", "message_id": "C0CHANNEL1/messages/1793377517.953000",
  "thread_id": "C0CHANNEL1/threads/1793377304.077519", "text": "…", "text_format": "markdown",
- "sender": {"id": "U0BRIDGE01", "name": "bridge", "bot": true}}
+ "sender": {"id": "U0BRIDGE01", "name": "bridge", "bot": true},
+ "author": {"kind": "agent", "origin": "command_reply", "agent": "lane-a",
+            "generation": "sha256:0123456789ab"},
+ "binding_id": null, "reply_ordinal": 2,
+ "replied_to_message_id": "C0CHANNEL1/messages/1793377304.077519"}
 ```
 
 A `message.posted` record's `text_format` is `markdown`: the text the bridge
 was asked to post, before the provider converted it. A `reaction.added` record
-carries `emoji` instead of `thread_id`, `text` and `text_format`.
-`event_id` stays the same across the bridge's own retries of one operation, so
-a sink can deduplicate by it.
+carries `emoji` instead of `thread_id`, `text` and `text_format`, and it
+carries no author. Reactions, edits, and deletes gain no author.
+
+`event_id` stays `message.posted:<operation>`. Every command request id is
+already a UUID, and internal ids are UUIDs or hashes. No request key or
+secret may be put there. The id is not global, so it is not a message
+identity on its own. Two bridges can mint the same word, and a fresh id can
+name one message again. A same-operation retry can queue the same event
+again. A consumer that needs identity checks the channel and the message.
+
+#### Who wrote a post: proof, not routing
+
+Authorship is proof, not routing. The four keys `author`, `binding_id`,
+`reply_ordinal`, and `replied_to_message_id` are additive in
+`agentctl.chat-event.v1`. A new producer always sends all four on
+`message.posted`, with null where nothing was proved. Absent keys mean an
+older producer, and they read unknown. `author` always holds `kind`,
+`origin`, `agent`, and `generation`.
+
+One rule makes the stamp. A person or an agent is named only from the proof
+in hand at writing time, and that stamp is stored with the words where the
+words are durable. Current configuration, the current binding, a body
+header, an environment name, and a request target are never proof at send
+time. Nothing is guessed from text. A name that breaks the registered form,
+or a kind and origin pair outside the table below, reads unknown. A bad
+generation marker alone drops only the marker.
+
+- **Capture** names the agent whose source the scan chose. Today that is
+  the bridge target named in configuration, read from a pane screen, a
+  transcript, a headless event log, a cloud session history, or an
+  unrecognised TUI screen the bridge can read. That name is stored with the
+  reply, so a later repoint does not rename it. Capture carries no
+  generation, because the source and the record token are not one snapshot.
+  A late line or another bridge prefix at send does not change the origin.
+  A transcript block stored after a miss is `capture_miss_reply`, because
+  its body starts with a bridge warning.
+- **A command** names only a caller proved as the bind guard proves one.
+  `chat reply`, `chat publish`, and `chat open-thread` use that proof.
+  Process ancestry, the relay proof, or a cloud session record proves an
+  agent. A proved owner terminal is `operator`. Anything that reaches
+  neither proof is `unknown`, with the proved origin kept. That covers a
+  shell with no terminal proof, a timer, a service, a detached process,
+  and any failure to gather proof. An unregistered unknown harness at a
+  foreground terminal keeps the bind guard's standing limit. No harness
+  ancestor is recognised there, so the terminal proof can read it as the
+  owner. Gathering proof contacts no
+  Herdr, helper, or provider, and it never refuses the command. So an
+  unproved `chat reply` is unknown, even where the routed agent is obvious
+  to a person. A proved caller may also differ from the routed target, and
+  the caller is the name that stands. An open-thread root is stamped the
+  same way, even where its text carries the owner's words. The words do
+  not make it `operator`.
+- **The cloud word keeps the bind guard's standing limit.** A cloud session
+  word matched to a record is not a cryptographic claim. It is proof in
+  the bind guard's sense, and no stronger.
+- **Generation** rides only on a proved agent caller. It is the existing
+  token marker of the same record or relay proof that proved the name. An
+  empty token means no marker. No raw token is stored in a new place, and
+  no raw token, request key, path, actor word, or free-form reason rides in
+  the record.
+- **Name and scope** stand as written. The name at writing stands for
+  good, so a rename does not rewrite history. A name is scoped to the
+  registry the command resolved. A bridge state alone does not prove its
+  registry, so `--registry` must be the bridge's registry for a proved
+  name.
+- **`bridge`** means agentctl itself wrote the notice. It covers the
+  watcher alarm, a relay command's receipt text, and a stale-composer
+  notice holding a person's draft. None carries an agent name, even where
+  a label stands in the text.
+- **`trace`** carries the name of the one agent whose transcript or event
+  log the driver reads, and no generation. A long run across a rename
+  keeps the driver name. Where no transcript or event log stands, there is
+  no trace post to stamp.
+
+The `bridge` label and the configured `sender` stay as they are. The label
+is a current target name, not identity, and no reader may join on it. The
+sender is the provider account. A stamp also proves no pane liveness. It
+says what was proved at writing time, not that a pane is alive now.
+
+Kinds are `agent`, `bridge`, `operator`, `trace`, and `unknown`. Origins
+are path families a reader may act on, not every internal case. This table
+is the whole closed list. A new path adds a row first, or it posts unknown.
+`agent` and `trace` always carry a name. `bridge`, `operator`, and
+`unknown` never do. A generation rides only on `agent`.
+
+| Origin | Kinds | Paths |
+| --- | --- | --- |
+| `captured_reply` | agent | Screen, transcript, headless log, cloud history, late block |
+| `capture_miss_reply` | agent | Missed block posted from the transcript |
+| `command_reply` | agent, operator, unknown | `chat reply`, by caller proof |
+| `stored_bridge_notice` | bridge | Uncertain, goal, goal failure, retire |
+| `bang_answer` | bridge | Help, who, refusal, mention collision, no-row end |
+| `binding_notice` | bridge | Ack, already bound, end, replaced, rename, sweep, unbind, rebind |
+| `relay_receipt` | bridge | Relay dispatch receipt |
+| `approval_notice` | bridge | Headless approval request, refusal, decision |
+| `owner_alarm` | bridge | Held-work warning, repeat, resolved repost |
+| `capacity_notice` | bridge | Admission capacity hold and recovery |
+| `gap_notice` | bridge | Provider gap reconcile |
+| `reply_warning` | bridge | Capture miss, never printed, screen table, runaway |
+| `repoint_notice` | bridge | Bridge target moved |
+| `stale_composer` | bridge | Stale draft notice, draft included |
+| `watcher_alarm` | bridge | Bridge-down watcher alarm, through publish |
+| `open_thread_root` | agent, operator, unknown | Root, by caller proof, never the target |
+| `cli_publish` | agent, operator, unknown | `chat publish`, by caller proof |
+| `trace_root` | trace | Daily and replacement roots |
+| `trace_entry` | trace | Entry, sent refs or an omission line included |
+| `trace_omission` | trace | A stand-alone omission post only |
+| `unknown` | unknown | Legacy, lost, or unproved durable fact |
+
+The wire forms are closed. Kind and origin are one pair from the table, in
+exact words. `agent` is the registered form, a lowercase letter and then up
+to 31 lowercase letters, digits, or hyphens, else null. `generation` is
+`sha256:` and 12 lowercase hex digits, else null. `binding_id` is `sha256:`
+and 64 lowercase hex digits, else null. `reply_ordinal` is an integer from
+1 to 999999, else null. `replied_to_message_id` is one nonempty line of at
+most 2048 bytes, else null. The producer emits one shape for every provider.
+It guesses no provider from an id, so a consumer still checks its own
+provider form.
+
+Facts ride only where proved. A stored reply carries its record ordinal and
+the request message id. A relay receipt carries the message it answers. No
+other path carries either. `chat publish --reply-to` is a caller word the
+bridge cannot verify locally, so it stays provider metadata. A binding
+notice carries the binding-health `binding_id` of its exact row, where that
+row is in hand when the notice is built. That is the new row for an ack or a
+rebind, the ended row for an end, a replaced row, a sweep, or an unbind, and
+the row itself for a rename or an already-bound notice. If the final row is
+not in hand, the id is absent. No flush-time lookup guesses one. An
+open-thread root has none, because it posts before the row stands. Replies
+carry no binding id, and no request gains a binding tuple.
+
+Unknown is a real answer, never a gap to fill. A legacy record with no
+origin is unknown, even where old fixed text tags it as a bridge notice. An
+agent-origin record with no author block is unknown. A typed bridge reply
+origin needs no block, because it already proves `stored_bridge_notice`.
+A malformed, oversized, unknown-code, or wrong-typed author block reads
+unknown. It never makes a reply or a notice unreadable or unsendable. An
+older Rust bridge that sends a stored reply sends no author keys. Nothing
+dropped is guessed back. One standing limit: the bridge-tag replay rule
+backfills a typed origin into a legacy fixed-text reply before its send, so
+a failed first send, judged unknown, retries as a typed bridge notice. No
+durable field in this change tells that backfill from a typed origin.
+
+The Python edition has no producer, sink, schema, or fixture here. A notice
+a Python rename queued is unknown. That covers its own rename notice and
+any earlier pending notice it queued with no author. A lost Python file
+that Rust regenerates from the pending source reads as a binding notice,
+because the source proves that much. A queued file already standing wins,
+because the queue is create-only.
+
+One event stands per helper receipt, under that receipt message id. Parts a
+helper may post past its receipt get no stamp. This change does not change
+the helper protocol. A plain retry and a top-level fallback keep the same
+stored context. A publish retry answered from the ledger posts and queues
+nothing, so the first caller stands. A duplicate refusal queues nothing.
+An in-place edit and a delete emit no event. A stamp says who posted the
+message, never that the current edited text is theirs. A delete and a
+repost is a new message with a new stamp. An alarm resolved line by edit
+keeps the first warning stamp.
+
+Author keys ride through an older running bridge in the proved queue bytes.
+A future author key rides through this one. A sink record is still never a
+reason to fail a post, and an enqueue failure logs, as before. The record
+carries no bridge signature and no channel claim. The sink credential is
+deployment trust for the channels a consumer configures, so a credential
+holder can already push a fake bridge message. A stamp makes that fake more
+specific. It does not prove the holder.
+
+This is the producer only. No consumer in this change stores a stamp in a
+message cache, shows authorship, marks a mismatch, or rereads binding
+health on a wake. Do not read the keys above as a display. A reader that
+does not know them ignores them, and binding truth still comes from polling
+`binding-health.json`.
+
+#### `binding.changed`: a publisher wake, not binding truth
+
+`binding.changed` is publisher-only. The running bridge's binding-health
+publisher queues one wake per sink that named the kind. It does so after it
+writes a revision that differs from the one this process last wrote. The
+first write of a process counts, because work may have changed while the
+bridge was down. A heartbeat with the same revision queues nothing. A failed
+snapshot or write queues nothing and advances no revision. A final check at
+stop follows the same rule, before the sink worker is told to stop. Delivery
+at stop is not promised. The queue stands for the next run, under its age
+and count bounds.
+
+The name is wider than a binding. `binding.changed` means the health
+document changed. Time passing, registry facts, and request facts can
+change it, not only a binding. A request crossing the stalled bound is one
+such change, with no durable write in between.
+
+No command queues a wake. No admission, rename, repoint, sweep, rebind, or
+Python path does either. A running bridge notices each within its 10 second
+check plus a round that may block, the worker poll, and one post. That sum
+is the latency, never a promise. A refused, delayed, or dropped record can
+take longer or never arrive. A down bridge queues nothing, and a bridge
+refused before its loop queues nothing. Its next first publish wakes with
+the then-current revision. A stuck loop wakes nobody. That is the stall
+signal standing, so poll and the down-bridge alarm carry those cases. A
+wake proves no pane liveness either. Health is durable record state.
+
+```json
+{"schema": "agentctl.chat-event.v1", "event_id": "binding.changed:<fresh uuid>",
+ "kind": "binding.changed", "at": "2026-12-15T10:00:00.000Z", "bridge": "lane-a",
+ "channel_ids": ["C0CHANNEL1"], "revision": "sha256:<64 lowercase hex>"}
+```
+
+That record is the whole shape. No rows, paths, tokens, request keys,
+sender, text, or free-form words ride in it. Channels and revision come
+from the document just written, never a configuration reread. Channels are
+the configured list, from 1 to 256 ids of 1 to 2048 bytes each. Outside that
+bound the sink logs and queues no wake. It never truncates a list, and
+health never fails for a sink. The id is a fresh operation UUID per changed
+revision. If no UUID can be minted, no wake is queued. A revision alone is
+never the id, because facts can leave and return to an earlier revision.
+There is no queue coalescing. A sink load or enqueue failure logs and loses
+that wake. The revision still advances, and poll catches it.
+
+One queue serves every kind, so count and age drops stay in force. A flood
+of posts can drop a wake, and a flood of wakes can drop a post. The default
+bound stays 1000 records and 900 seconds. A refused record is dropped and
+counted, as before. No wake ever blocks a binding write, a health write, or
+the loop. A dropped, delayed, duplicated, or out-of-order wake changes no
+truth, because the file is truth and the wake is only a knock.
+
+Upgrade in this order:
+
+1. Upgrade the consumer. It then knows stamps and wakes.
+2. Upgrade and restart each bridge. Author keys need no config.
+3. Add `binding.changed` to a sink, then restart that bridge.
+   The worker loads config at start, so an edit alone wakes nobody.
+
+The other orders are stated, not repaired. New author keys reach an older
+consumer and are ignored. A wake to an older consumer is refused, and its
+drop is counted. New config on an older bridge fails the whole sinks file,
+so every sink is off with a log line. A wake queued before a downgrade is
+damaged to the older worker. Good records behind it still go, and age or
+count drops it. An older config simply takes no wake. Nothing here repairs
+config.
 
 Recording never fails or delays a post or a reaction. The record goes to
 `event-sinks/<name>/queue/` under the state directory, one file each. The
@@ -3931,7 +4180,11 @@ in delivery, so the bounds are loop progress, not wall time: a stalled
 loop lets `as_of_millis` go stale, and that staleness is itself the
 signal. No separate thread freshens the file. The file route serves a
 reader that can configure local bridge files; a reader on another host
-needs its own authenticated push, which this is not.
+needs its own authenticated push, which this is not. A sink that names
+`binding.changed` gets a publisher wake after a changed revision is
+written (see "Event sinks" above). The wake carries no rows. A reader
+that knows it rereads this file, and poll stays the truth where a wake is lost, the
+bridge is down, or the loop is stuck.
 
 The document (schema `agentctl-chat-binding-health/v1`, times in Unix
 milliseconds) carries `as_of_millis`, a `revision` hash of every other

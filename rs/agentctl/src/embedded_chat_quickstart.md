@@ -107,7 +107,7 @@ directory.
 Use `agentctl chat status --bridge-state DIR` for a read-only durable status
 snapshot. Stop `run` before `agentctl chat tick --bridge-state DIR`, which runs
 one bounded recovery pass. `agentctl chat publish --bridge-state DIR
---channel-id CHANNEL --request-id UUID TEXT` is the explicit operator-only way
+--channel-id CHANNEL --request-id UUID TEXT` is the explicit way
 to send a root message, and with `--thread-id THREAD` a reply in an existing
 thread; it prints the posted message's ID and does not mutate bridge state or
 act as an event-loop reply. `agentctl chat thread --bridge-state DIR --thread THREAD` prints one
@@ -183,3 +183,14 @@ when the bridge target or every unbound request must move.
 on a down bridge (#3059): missing target, old bridge work, or
 unreadable state, notify only; `chat alarm ack --bridge-down`
 acknowledges it.
+
+An event sink's `message.posted` record names who was proved to have
+written the post (#3060 chat-authorship-events), or `unknown` where
+nothing was proved. A command names a proved caller, never its routed
+target. The userguide's "Event sinks" gives the closed kinds and origins.
+A sink may also name `binding.changed` in its `kinds` list. Then the
+running bridge's publisher wakes it after a changed binding-health
+revision, with no rows. Poll stays the truth, and a down or stuck bridge
+wakes nobody. Upgrade the consumer first, then each bridge, then add the
+kind and restart that bridge. No consumer store or display stands in
+this change.

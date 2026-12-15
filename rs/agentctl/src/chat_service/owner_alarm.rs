@@ -56,7 +56,9 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::chat_runtime::{BridgeLevel, DeliveryEntry, RequestCapacityHold, RequestPhase};
+use crate::chat_runtime::{
+    AuthorOrigin, BridgeLevel, DeliveryEntry, RequestCapacityHold, RequestPhase,
+};
 use crate::forward_compat::KeptKeys;
 
 /// The default `--owner-alarm-after`.
@@ -98,6 +100,31 @@ pub(crate) enum Place {
     },
 }
 
+/// Which alarm family wrote one notice (#3060
+/// chat-authorship-events), so the poster never tells them apart by
+/// text or a log label.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NoticeKind {
+    /// A held-work warning, its repeat, a quarantine warning, or
+    /// the resolved repost.
+    OwnerAlarm,
+    /// An admission capacity hold or its recovery.
+    CapacityNotice,
+    /// A provider gap reconcile notice.
+    GapNotice,
+}
+
+impl NoticeKind {
+    /// The closed post origin this family stamps.
+    pub(crate) fn origin(self) -> AuthorOrigin {
+        match self {
+            Self::OwnerAlarm => AuthorOrigin::OwnerAlarm,
+            Self::CapacityNotice => AuthorOrigin::CapacityNotice,
+            Self::GapNotice => AuthorOrigin::GapNotice,
+        }
+    }
+}
+
 /// One notice and where to post it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Notice {
@@ -106,6 +133,8 @@ pub(crate) struct Notice {
     /// The level the poster stamps after the bridge tag (#2817); a text
     /// that already carries a tag and level keeps those.
     pub(crate) level: BridgeLevel,
+    /// The alarm family that wrote it (#3060).
+    pub(crate) kind: NoticeKind,
 }
 
 /// One episode of held requests, from the first warning until delivery resumes, as
@@ -333,6 +362,7 @@ pub(crate) fn gap_reconcile_notice(
         text: format!("{WARNING}{}", reconcile.owner_notice(agent)),
         place: Place::TopLevel,
         level: BridgeLevel::Warning,
+        kind: NoticeKind::GapNotice,
     }
 }
 
@@ -402,6 +432,7 @@ impl OwnerAlarm {
                 ),
                 place: Place::TopLevel,
                 level: BridgeLevel::Notice,
+                kind: NoticeKind::CapacityNotice,
             }];
         };
         let due = match &self.capacity {
@@ -443,6 +474,7 @@ impl OwnerAlarm {
             ),
             place: Place::TopLevel,
             level: BridgeLevel::Warning,
+            kind: NoticeKind::CapacityNotice,
         }]
     }
 
@@ -516,6 +548,7 @@ impl OwnerAlarm {
                 text,
                 place: Place::TopLevel,
                 level: BridgeLevel::Warning,
+                kind: NoticeKind::OwnerAlarm,
             });
         }
         self.quarantines_known
@@ -586,6 +619,7 @@ impl OwnerAlarm {
                         text,
                         place,
                         level: BridgeLevel::Notice,
+                        kind: NoticeKind::OwnerAlarm,
                     });
                 }
             }
@@ -689,6 +723,7 @@ impl OwnerAlarm {
             text: warning,
             place,
             level: BridgeLevel::Warning,
+            kind: NoticeKind::OwnerAlarm,
         });
         notices
     }
