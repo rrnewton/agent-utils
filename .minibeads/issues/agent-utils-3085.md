@@ -8,7 +8,7 @@ labels:
 - chat
 - watch
 created_at: 2026-12-15T03:28:36-08:00
-updated_at: 2026-12-15T04:05:00-08:00
+updated_at: 2026-12-15T04:14:07-08:00
 ---
 
 # Description
@@ -194,6 +194,21 @@ and the plan: with the index off, or for a state registered only in
 another registry or nowhere, a same-key owner is not seen and its queue
 ID can be tombstoned.
 
+`requires_write_off` is true exactly when any other open class is
+non-empty or any open request is not successor-covered. Protection
+alone is not coverage: an uncovered request still needs the flag where
+a settled, closed-unanswered, or merely present successor record, or
+any other same-key state, protects its queue ID, and that ID is
+untouched whether apply refuses for want of the flag or archives with
+it. A successor-covered request needs none, because its successor's
+same-key record protects its queue ID and it holds no queue rows, so a
+bridge whose only open work is successor-covered requests archives
+without the flag. Apply refuses before a journal stands where the
+flag is required and absent. The flag is accepted where it is not
+required, waives no other refusal, and is journaled as given, so a resume
+must repeat it exactly as it must match the rest of the journal; the
+report's `requires_write_off` stays the plan's answer, not the flag's.
+
 Queue evidence is extracted from `retire_request` in
 `chat_runtime/retire.rs` into one shared derivation, not derived again
 and not taken from the `read_live`, `tombstone_live`, and
@@ -211,13 +226,14 @@ keeps its own home-registry rule. Closed state and verdict codes come
 from the extraction, and retire's words stay as they are.
 
 Outcomes are decided before the journal, with no second force flag.
-Protected keys are untouched. For the rest, `typed` refuses an
+Protected keys are untouched. For the rest, none of them
+successor-covered, `typed` refuses an
 undelivered request and is the expected copy of a delivered one, whose
 other live copies still get tombstones. `not_typed` (absent, pending,
 or cancelled live; absent or cancelled archived) and
 `may_have_been_typed` (a failed live copy, an in-flight or failed
-archived copy) proceed only under the write-off flag an open request
-already needs, the plan naming for every tombstone that a drain race
+archived copy) proceed only under the write-off flag that uncovered
+open request needs, the plan naming for every tombstone that a drain race
 may still type the prompt, that a failed copy may already have reached
 the agent, and that a later reply is fenced. `tombstone_only` (a live in-flight
 copy, an archived pending copy a revive may carry), `unknown` (an
@@ -436,11 +452,20 @@ per-harness cell changes only where support changes.
   plan changed since the dry run, a conflict, corrupt consulted state,
   damaged discovery beside a tombstone, a present or cross-filesystem
   destination, a linked or non-private archive parent, a destination
-  in the source or under `bridges/`, and open work with no flag refuse
-  before a journal stands.
-- Every open class needs the write-off flag, active bindings, grants,
-  reactions, journals, gaps, notices, and sending replies included,
-  and a successor record that is settled or closed covers nothing.
+  in the source or under `bridges/`, and open work that requires the
+  write-off flag with no flag given refuse before a journal stands.
+- Every other open class needs the write-off flag, active bindings,
+  grants, reactions, journals, gaps, notices, and sending replies
+  included, and so does every open request a successor does not cover.
+  A bridge whose only open work is successor-covered, by a record open
+  there and by a sent reply there, archives without the flag with its
+  queue IDs untouched, and a covered request beside another open class
+  still needs it. A request protected only by a settled successor
+  record, one protected only by a closed-unanswered record, and one
+  protected with no successor named each refuse without the flag and
+  archive with it, the queue ID untouched in both attempts. The flag
+  where it is not required is accepted, waives no other refusal, and a resume
+  must match it in the journal.
 - A named successor, an unnamed running bridge, and an unnamed stopped
   bridge holding the same key each keep that queue ID untouched, and a
   key that gains an owner before the first tombstone becomes protected.
