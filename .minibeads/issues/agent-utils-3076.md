@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-12-15T03:13:03+00:00
-updated_at: 2026-12-15T05:46:16+00:00
+updated_at: 2026-12-15T07:44:52+00:00
 closed_at: 2026-12-15T03:13:03+00:00
 ---
 
@@ -116,3 +116,47 @@ work. Eden removal stays Python-only (#2824), so Rust gains no
 unmount code and its by-name refusal is the other edition's check.
 Wrkslots 0.12.5 in every copy. No live slot was touched for this
 follow-up, so the retry of that real removal is still its proof.
+
+[spacecraft-preview] Second follow-up. The retry took the checkout,
+then refused `Eden removal incomplete: redirection target still
+present` for its derived buck-out path. Later retries found the
+row and slot directory standing, the external mount absent, and no
+journal, and refused only that no Eden checkout stood at the mount.
+Three defects made that state. The caller evaluated the existing
+redirection paths as an argument before the removal sequence ran,
+so verification judged the state before `eden remove`; nobody
+removed the slot's own derived symlink either, and every removal
+stub had returned no redirections. A refusal then cleared the
+finish journal while the slot directory stood, no fence stood and
+nothing was yet `removed`, which is a Git-shaped proof that nothing
+happened and exactly a half-retired Eden slot. Reclaim had no state
+for a validate checkout Eden had already removed.
+
+Removal now journals `removing` before Eden takes a checkout, as a
+Git removal does, and that intent keeps the journal. Slot entries
+and live redirections are judged while the checkout stands.
+Storage the slot or build-cache teardown owns defers to it;
+outside it, only a redirection recorded at create against that
+storage or a legacy symlink resolving into it may clean, and any
+other target refuses by name with nothing removed. After the daemon
+stop, a symlink goes only while it still resolves to its proven
+target and a bind only as the empty mount point its unbind leaves;
+verification then reads the paths again. A checkout is gone only
+when its mount is absent by lstat and its own instance lists it in
+neither plain nor `(not mounted)` form, so an unmounted mount, a
+down daemon, a missing parent filesystem and an unanswerable
+instance keep the ordinary refusal. A validate slot in that state
+finishes on an ordinary retry, journal or none, because authored
+work is excluded and no working copy remains; an agent checkout
+finishes only under the journaled intent, with its salvage receipt
+re-derived and verified as before. Eden removal stays Python-only,
+so Rust still refuses it by name. Wrkslots 0.12.6 in every copy. Five new tests
+failed first as reported, then test_eden.py 159 passed and
+test_eden_salvage.py 33 passed; touched Python mypy strict and the
+client-name, confidential-name, issue and diff checks pass. No
+Cargo gate or broad validation ran, and no live slot, registry,
+daemon or mount was touched, so the real retry is still its proof.
+Residuals stay named rather than guessed: a gone checkout whose
+redirection record is missing or unreadable cannot name a legacy
+derived symlink, and an unexpected slot entry still refuses for
+inspection.

@@ -41863,6 +41863,35 @@ def _eden_not_mounted(config: Config, record: ActiveRecord, checkout: Checkout) 
     return rc == 0 and str(mount) in eden.not_mounted_mounts(stdout)
 
 
+def _eden_checkout_gone(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
+    """Whether Eden itself already removed this checkout (#3076).
+
+    Both halves are required. The mount path is absent by lstat, and
+    the slot's own instance answers ``eden list`` without naming it
+    in either form. An unmounted mount or a down daemon stays listed
+    (plain or ``(not mounted)``), a missing parent filesystem leaves
+    the listing in the slot state, and an unanswerable instance
+    proves nothing, so each of those keeps the ordinary refusal. A
+    slot with no ``.eden-state`` is not queried at all: there is no
+    instance whose listing could prove the checkout gone.
+    """
+
+    mount = _stored_path(config, checkout.path, "checkout path")
+    if not _path_is_absent(mount):
+        return False
+    config_dir = _record_slot_directory(config, record) / ".eden-state"
+    if config_dir.is_symlink() or not config_dir.is_dir():
+        return False
+    rc, stdout, _stderr = _eden_runner(
+        ["eden", "--config-dir", str(config_dir), "list"]
+    )
+    return (
+        rc == 0
+        and str(mount) not in eden.parse_mount_list(stdout)
+        and str(mount) not in eden.not_mounted_mounts(stdout)
+    )
+
+
 def _assert_checkout_safe(
     config: Config,
     checkout: Checkout,
@@ -52997,6 +53026,19 @@ def _reclaim_preconditions(
                 final.append(
                     dataclasses.replace(checkout, head=manifest.source_revision)
                 )
+            elif record.slot_type == "validate" and _eden_checkout_gone(
+                config, record, checkout
+            ):
+                # Eden already removed the checkout (#3076): the mount
+                # is absent and unlisted by its own instance, as a
+                # removal that refused after ``eden remove`` leaves
+                # it, journal or none. A validate slot excludes
+                # authored work by construction and no working copy
+                # remains to judge, so the finish stops the daemon,
+                # cleans the recorded redirections and archives the
+                # recorded head. An agent checkout in this state is
+                # judged only under a journaled ``removing`` intent.
+                final.append(checkout)
             else:
                 final.append(
                     _assert_eden_checkout_safe(
@@ -59038,7 +59080,9 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
         if entry.get("form") != "bind":
             continue
         derived = entry.get("derived", "")
-        if not derived:
+        if not derived or _path_is_absent(Path(derived)):
+            # Absent is a resume whose earlier attempt already
+            # unbound and removed the mount point (#3076).
             continue
         try:
             worktreesimage._run(["umount", derived], sudo=True)
@@ -59057,6 +59101,134 @@ def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
                 f"redirection {repo_path} still mounted at {derived}"
             )
     return tuple(problems)
+
+
+@dataclasses.dataclass(frozen=True)
+class _EdenDerivedRedirection:
+    """One derived redirection path removal may clean (#3076)."""
+
+    derived: Path
+    form: str
+    target: Path
+
+
+def _eden_derived_redirections(
+    config: Config,
+    slot_path: Path,
+    live_targets: Sequence[str] | None = None,
+) -> tuple[_EdenDerivedRedirection, ...]:
+    """The derived redirections this slot owns, or a refusal (#3076).
+
+    Storage the slot or build-cache teardown owns needs no entry
+    here. Outside it, only a redirection recorded at create against
+    that storage, or a legacy symlink resolving into it, is this
+    slot's to clean. Any other live target refuses before ``eden
+    remove``, so removal never orphans a directory nobody can prove
+    it owns or destroys the checkout first and asks afterwards.
+    With no live list (the checkout is gone or not mounted) the
+    recorded forms are the whole evidence.
+    """
+
+    buck_out = _slot_buck_out_root(config, slot_path.name)
+    roots = (slot_path,) if buck_out is None else (slot_path, buck_out)
+    spellings = roots + tuple(Path(os.path.realpath(root)) for root in roots)
+
+    def owned(path: Path) -> bool:
+        return any(_path_is_within(path, root) for root in spellings)
+
+    recorded: dict[Path, _EdenDerivedRedirection] = {}
+    forms = _load_eden_redirection_forms(slot_path / ".eden-state")
+    for repo_path, entry in sorted(forms.items()):
+        derived = Path(entry.get("derived", ""))
+        target = Path(entry.get("target", ""))
+        form = entry.get("form", "")
+        if (
+            form not in {"symlink", "bind"}
+            or not derived.is_absolute()
+            or not target.is_absolute()
+            or not owned(target)
+        ):
+            raise Refusal(
+                f"recorded Eden redirection {repo_path} at {derived} is not "
+                f"this slot's proven redirection into its own storage; "
+                "the slot is unchanged. remedy: inspect "
+                f"{slot_path / '.eden-state' / 'wrkslots-redirections.json'} "
+                "and the named path, then rerun remove"
+            )
+        if not owned(derived):
+            recorded[derived] = _EdenDerivedRedirection(derived, form, target)
+    planned = dict(recorded)
+    for raw in live_targets or ():
+        path = Path(raw)
+        if _path_is_absent(path) or owned(path) or path in planned:
+            continue
+        resolved = Path(os.path.realpath(path))
+        if path.is_symlink() and owned(resolved):
+            planned[path] = _EdenDerivedRedirection(path, "symlink", resolved)
+            continue
+        raise Refusal(
+            f"Eden redirection target {path} is not this slot's recorded "
+            "redirection into its own storage; the slot is unchanged and "
+            "nothing was removed. remedy: inspect the redirection, move "
+            "or remove it through Eden, then rerun remove"
+        )
+    return tuple(planned[path] for path in sorted(planned, key=str))
+
+
+def _clean_eden_derived_redirections(
+    slot_path: Path, redirections: Sequence[_EdenDerivedRedirection]
+) -> tuple[str, ...]:
+    """Remove only the proven derived paths, after the daemon stops.
+
+    A symlink goes only while it still resolves to the target it was
+    proven against, and a bind only as the empty mount point its
+    unbind leaves. Anything else stays and is named, so the finish
+    journal keeps a half-retired slot for inspection (#3076).
+    """
+
+    problems = list(_unbind_eden_redirections(slot_path / ".eden-state"))
+    if problems:
+        return tuple(problems)
+    for item in redirections:
+        if _path_is_absent(item.derived):
+            continue
+        try:
+            if item.form == "symlink":
+                if not item.derived.is_symlink() or os.path.realpath(
+                    item.derived
+                ) != os.path.realpath(item.target):
+                    problems.append(
+                        f"redirection target still present: {item.derived} "
+                        f"(no longer this slot's symlink to {item.target})"
+                    )
+                    continue
+                item.derived.unlink()
+            else:
+                item.derived.rmdir()
+        except OSError as exc:
+            problems.append(
+                f"redirection target still present: {item.derived} ({exc})"
+            )
+    return tuple(problems)
+
+
+def _assert_eden_slot_entries(record: ActiveRecord, slot_path: Path) -> None:
+    """Refuse an Eden slot entry teardown cannot take, before it starts."""
+
+    if slot_path.is_dir() and not slot_path.is_symlink():
+        for entry in sorted(slot_path.iterdir()):
+            if not (
+                (
+                    entry.name in {".eden-state", "checkout"}
+                    or entry.name.endswith("-target")
+                )
+                and entry.is_dir()
+                and not entry.is_symlink()
+            ):
+                raise Refusal(
+                    f"Eden slot {record.slot} holds unexpected entry "
+                    f"{entry}; preserve it for inspection"
+                )
 
 
 def _provision_eden_slot(
@@ -83584,6 +83756,9 @@ def _finish_remove_paths_in_policy(
         # orphan checks, then slot storage teardown. The git path fence
         # must never rename a live FUSE mount, so this runs first.
         slot_path = _record_slot_directory(config, record)
+        # An entry teardown cannot take refuses while the checkout
+        # still stands, never after Eden has taken it (#3076).
+        _assert_eden_slot_entries(record, slot_path)
         for checkout in record.checkouts:
             if checkout.name in removed:
                 continue
@@ -83592,13 +83767,19 @@ def _finish_remove_paths_in_policy(
             # <slot>/<name> form) for rows created before it.
             mount = _stored_path(config, checkout.path, "checkout path")
             config_dir = str(slot_path / ".eden-state")
-            # A resumed remove whose earlier attempt already removed the
-            # checkout finds it listed "(not mounted)" (#1805): there is
-            # no working copy to probe, so the salvage precheck (and the
+            # A checkout Eden already removed is absent and unlisted
+            # (#3076): a validate slot, or an agent checkout a journal
+            # already names ``removing``, finishes from that state.
+            # A resumed remove may instead find it listed
+            # "(not mounted)" (#1805). Either way there is no working
+            # copy to probe, so the salvage precheck (and the
             # redirect/du probes below) can only fail; go straight to
             # the removal sequence, which verifies the mount is gone.
+            gone = (
+                record.slot_type == "validate" or checkout.name in removing
+            ) and _eden_checkout_gone(config, record, checkout)
             not_mounted = False
-            if record.slot_type == "agent":
+            if record.slot_type == "agent" and not gone:
                 rc_l, list_out, _e = _eden_runner(
                     ["eden", "--config-dir", config_dir, "list"]
                 )
@@ -83606,7 +83787,7 @@ def _finish_remove_paths_in_policy(
                     rc_l == 0
                     and str(mount) in eden.not_mounted_mounts(list_out)
                 )
-            if record.slot_type == "agent" and not not_mounted:
+            if record.slot_type == "agent" and not not_mounted and not gone:
                 # The clean re-check immediately before eden remove
                 # (#2824): a salvaged checkout must still match its
                 # archive exactly, with the archive read back in
@@ -83682,7 +83863,7 @@ def _finish_remove_paths_in_policy(
                             "the dead-owner path so Eden salvage "
                             "preserves it, then rerun remove"
                         )
-            elif record.slot_type == "agent" and not_mounted:
+            elif record.slot_type == "agent" and (not_mounted or gone):
                 # A resume after eden remove verifies the salvage
                 # receipt standalone before teardown proceeds
                 # (#2824); a clean removal has no archive and
@@ -83722,9 +83903,8 @@ def _finish_remove_paths_in_policy(
                             "receipt recording the failed check; the "
                             "slot and journal are unchanged"
                         )
-            targets: tuple[str, ...]
-            if not_mounted:
-                targets = ()
+            if gone or not_mounted:
+                redirections = _eden_derived_redirections(config, slot_path)
                 orphaned_before = 0
             else:
                 rc, out, stderr = _eden_runner(
@@ -83733,7 +83913,11 @@ def _finish_remove_paths_in_policy(
                 )
                 if rc != 0:
                     raise Refusal(f"Eden redirect list failed: {stderr.strip()}")
-                targets = tuple(item.target for item in eden.parse_redirections(out))
+                redirections = _eden_derived_redirections(
+                    config,
+                    slot_path,
+                    tuple(item.target for item in eden.parse_redirections(out)),
+                )
                 rc, out, _e = _eden_runner(
                     ["eden", "--config-dir", config_dir, "du", "--json", str(mount)]
                 )
@@ -83741,38 +83925,42 @@ def _finish_remove_paths_in_policy(
             _unmount_eden_peer_group(
                 str(mount), _eden_peer_managed_roots(config, record)
             )
+            # Record the intent before Eden takes the checkout, as a
+            # Git removal does (#995): no fence stands for Eden, so
+            # ``removing`` is the only durable proof that a refusal or
+            # a death from here on is a half-retired slot (#3076).
+            removing.add(checkout.name)
+            journal["removing"] = sorted(removing)
+            _write_journal(config, journal, journal_path=journal_path)
             problems = eden.remove_sequence(
-                _eden_runner, config_dir, str(mount), targets,
-                tuple(t for t in targets if Path(t).exists() or Path(t).is_symlink()),
+                _eden_runner,
+                config_dir,
+                str(mount),
+                tuple(str(item.derived) for item in redirections),
                 orphaned_before,
+                already_removed=gone,
+                cleanup=functools.partial(
+                    _clean_eden_derived_redirections, slot_path, redirections
+                ),
             )
             if problems:
                 raise Refusal("Eden removal incomplete: " + "; ".join(problems))
-            unbind_problems = _unbind_eden_redirections(Path(config_dir))
-            if unbind_problems:
-                raise Refusal(
-                    "Eden redirection unbind incomplete: "
-                    + "; ".join(unbind_problems)
-                )
             removed.add(checkout.name)
+            removing.discard(checkout.name)
+            journal["removed"] = sorted(removed)
+            journal["removing"] = sorted(removing)
+            _write_journal(config, journal, journal_path=journal_path)
         journal["removed"] = sorted(removed)
+        journal["removing"] = sorted(removing)
         _write_journal(config, journal, journal_path=journal_path)
         # The daemon is stopped and verified gone; clear the slot-local
         # state the create made (.eden-state, the mount point, and the
         # in-slot redirection targets) so the slot directory can go.
         # Anything else refuses and stays for inspection (#1554).
+        _assert_eden_slot_entries(record, slot_path)
         if slot_path.is_dir() and not slot_path.is_symlink():
             for entry in sorted(slot_path.iterdir()):
-                if (
-                    entry.name in {".eden-state", "checkout"}
-                    or entry.name.endswith("-target")
-                ) and entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)
-                else:
-                    raise Refusal(
-                        f"Eden slot {record.slot} holds unexpected entry "
-                        f"{entry}; preserve it for inspection"
-                    )
+                shutil.rmtree(entry)
         for checkout in record.checkouts:
             mount = _stored_path(config, checkout.path, "checkout path")
             if mount != slot_path / "checkout" and mount.is_dir() and not mount.is_symlink():
@@ -85251,12 +85439,17 @@ def _begin_finish(
     except Refusal:
         canonical = _record_slot_directory(config, final_record)
         fenced = _finish_fenced_slot(config, final_record, journal)
+        # ``removing`` keeps the journal too (#3076): Eden stands no
+        # fence, so a standing slot directory with nothing yet
+        # ``removed`` is exactly a checkout Eden may already have
+        # taken, not proof that nothing happened.
         if (
             canonical.is_dir()
             and not canonical.is_symlink()
             and not fenced.exists()
             and not fenced.is_symlink()
             and not _as_list(journal["removed"], "journal.removed")
+            and not _as_list(journal.get("removing", []), "journal.removing")
         ):
             _clear_journal(config, journal, journal_path=journal_path)
         raise
@@ -95962,14 +96155,24 @@ def _recover_eden_salvage_before_locks(
             {item for item in removed_values if isinstance(item, str)}
             if isinstance(removed_values, list) else set()
         )
+        removing_values = raw.get("removing")
+        removing_names = (
+            {item for item in removing_values if isinstance(item, str)}
+            if isinstance(removing_values, list) else set()
+        )
         gate, roots = _recorded_eden_salvage_basis(
             config, record, coordinator
         )
         if gate is None:
             continue
         for checkout in eden_checkouts:
-            if checkout.name in removed_names or _eden_not_mounted(
-                config, record, checkout
+            if (
+                checkout.name in removed_names
+                or _eden_not_mounted(config, record, checkout)
+                or (
+                    checkout.name in removing_names
+                    and _eden_checkout_gone(config, record, checkout)
+                )
             ):
                 continue
             manifest = _enumerate_eden_manifest(config, record, checkout)
@@ -95991,6 +96194,7 @@ def _recover_eden_salvage_proofs(
     *,
     coordinator: ProcessIdentity,
     removed_names: set[str],
+    removing_names: set[str],
     owner_waived: bool,
 ) -> tuple[_EdenSalvageProof, ...]:
     """Re-derive Eden salvage proofs for a resumed removal (#2824).
@@ -96018,8 +96222,13 @@ def _recover_eden_salvage_proofs(
     )
     proofs: list[_EdenSalvageProof] = []
     for checkout in eden_checkouts:
-        if checkout.name in removed_names or _eden_not_mounted(
-            config, record, checkout
+        if (
+            checkout.name in removed_names
+            or _eden_not_mounted(config, record, checkout)
+            or (
+                checkout.name in removing_names
+                and _eden_checkout_gone(config, record, checkout)
+            )
         ):
             proof = _find_eden_salvage_proof(
                 config, record, checkout, roots
@@ -96574,6 +96783,7 @@ def _recover_finish_resume(
                 record,
                 coordinator=coordinator,
                 removed_names=set(removed_names),
+                removing_names=set(removing_names),
                 owner_waived=owner_waived,
             ),
             validate_complete=validate_complete,

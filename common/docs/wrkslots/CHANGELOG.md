@@ -5,6 +5,21 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.6] - 2026-12-14
+
+### Fixed
+
+- A half-retired Eden slot can finish (#3076 eden-validate-remove).
+  Removal journals `removing` before `eden remove`, cleans only the
+  slot's proven derived redirections after its daemon stops, and
+  verifies the state after the sequence instead of a snapshot from
+  before it. An unproven outside redirection or slot entry refuses
+  while the checkout stands, a refusal after Eden takes it keeps
+  the journal, and a validate checkout already absent and unlisted
+  finishes on an ordinary retry with no journal. An agent checkout
+  in that state needs the journaled intent. Eden removal stays
+  Python-only; Rust still refuses it by name.
+
 ## [0.12.5] - 2026-12-14
 
 ### Fixed

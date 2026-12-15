@@ -3876,7 +3876,15 @@ checkout that changes after salvage, refuses removal and keeps
 everything; rerun remove so the new state is salvaged. An
 interrupted removal re-derives its proof from the archive and
 the recorded basis events on `wrkslots recover`, and a resume
-after `eden remove` verifies the receipt standalone.
+after `eden remove` verifies the receipt standalone. Removal
+journals a checkout as `removing` before Eden takes it, cleans
+only the slot's proven derived redirections after its daemon
+stops, and judges what is present then. A validate checkout that
+Eden already removed — mount absent and unlisted by the slot's
+own instance — finishes on an ordinary retry even with no
+journal; an agent checkout in that state finishes only under the
+journaled intent. A listed, not-mounted or unanswerable checkout
+keeps its ordinary refusal.
 
 Every other removal gets no Eden salvage: a live owner
 (including an owner-consented one), a validate slot and the

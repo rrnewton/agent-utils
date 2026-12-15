@@ -1586,20 +1586,32 @@ def remove_sequence(
     config_dir: str,
     mount: str,
     targets: Sequence[str],
-    existing_paths: Sequence[str],
     orphaned_before: int,
+    *,
+    already_removed: bool = False,
+    cleanup: Callable[[], tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Run Eden removal and return orphan problems (empty is clean).
 
-    Stops the per-slot daemon after the mount is gone; the caller
-    owns subvolume deletion and must refuse while problems remain.
+    Stops the per-slot daemon after the mount is gone, runs the
+    caller's own redirection cleanup, and only then judges what is
+    still present (#3076): a snapshot taken before the sequence
+    reports every target that existed then, whatever Eden or the
+    cleanup did. ``targets`` are the derived paths that must be
+    gone; storage the slot or cache teardown owns is not passed.
+    ``already_removed`` is a mount the caller proved absent and
+    unlisted, so there is no checkout for ``eden remove`` to take
+    and the daemon stop and verification are the whole sequence.
+    The caller owns subvolume deletion and must refuse while
+    problems remain.
     """
 
-    rc, _out, stderr = runner(
-        ["eden", "--config-dir", config_dir, "remove", "-y", mount]
-    )
-    if rc != 0:
-        return (f"eden remove failed: {stderr.strip()}",)
+    if not already_removed:
+        rc, _out, stderr = runner(
+            ["eden", "--config-dir", config_dir, "remove", "-y", mount]
+        )
+        if rc != 0:
+            return (f"eden remove failed: {stderr.strip()}",)
     runner(["eden", "--config-dir", config_dir, "stop"])
     # Stop and disable this slot's OWN daemon unit and prove it gone
     # (#1702): `eden stop` alone leaves the systemd unit able to
@@ -1627,6 +1639,10 @@ def remove_sequence(
             f"daemon unit {unit} is still active after stop; "
             f"run {shlex.join(['systemctl', '--user', 'stop', unit])}",
         )
+    if cleanup is not None:
+        problems = cleanup()
+        if problems:
+            return problems
     rc, stdout, stderr = runner(["eden", "--config-dir", config_dir, "list"])
     if rc != 0:
         return (f"eden list failed after remove: {stderr.strip()}",)
@@ -1643,8 +1659,16 @@ def remove_sequence(
         except EdenError:
             orphaned_after = orphaned_before
     return verify_removed(
-        mounts_after, mount, targets, existing_paths,
-        orphaned_before, orphaned_after,
+        mounts_after,
+        mount,
+        targets,
+        tuple(
+            target
+            for target in targets
+            if Path(target).exists() or Path(target).is_symlink()
+        ),
+        orphaned_before,
+        orphaned_after,
     )
 
 

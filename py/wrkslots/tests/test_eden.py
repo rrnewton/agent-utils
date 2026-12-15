@@ -436,8 +436,10 @@ def test_trial_record_shape_replays(tmp_path: Path) -> None:
     wrkslots_cli._assert_record_paths(config, parsed)
 
 
-def test_remove_sequence_cleans_and_stops() -> None:
+def test_remove_sequence_cleans_and_stops(tmp_path: Path) -> None:
     calls: list[tuple[str, ...]] = []
+    target = tmp_path / "buck"
+    target.mkdir()
 
     def runner(argv: Sequence[str]) -> tuple[int, str, str]:
         calls.append(tuple(argv))
@@ -449,8 +451,15 @@ def test_remove_sequence_cleans_and_stops() -> None:
             return (0, '{"orphaned_redirections": 10}', "")
         return (0, "", "")
 
+    def cleanup() -> tuple[str, ...]:
+        target.rmdir()
+        return ()
+
+    # The target exists before the sequence and cleanup takes it:
+    # only the state after the sequence is judged (#3076).
     problems = eden.remove_sequence(
-        _guarded(runner), "/slot/.eden-state", "/slot/checkout", ("/slot/buck",), (), 10
+        _guarded(runner), "/slot/.eden-state", "/slot/checkout",
+        (str(target),), 10, cleanup=cleanup,
     )
     assert problems == ()
     assert any("stop" in call for call in calls)
@@ -489,7 +498,7 @@ def test_remove_sequence_cleans_and_stops() -> None:
         return runner(argv)
 
     assert eden.remove_sequence(
-        failing, "/slot/.eden-state", "/slot/checkout", (), (), 0
+        failing, "/slot/.eden-state", "/slot/checkout", (), 0
     ) == ("eden remove failed: busy",)
 
 
@@ -504,7 +513,7 @@ def test_remove_sequence_disable_failure_names_no_reload_argv() -> None:
         return (0, "", "")
 
     problems = eden.remove_sequence(
-        _guarded(runner), "/slot/.eden-state", "/slot/checkout", (), (), 0
+        _guarded(runner), "/slot/.eden-state", "/slot/checkout", (), 0
     )
     # The hint is shell-quoted (shlex.join): the unit name carries a
     # literal \x2d escape that an unquoted paste would mangle (#2694).
@@ -2288,6 +2297,424 @@ def test_remove_resumes_when_eden_lists_the_checkout_not_mounted(
     # #3076: removal passes the exact slot mount, not the mount root.
     assert str(mount) in unmounted[0][1]
     assert str(config.eden_mount_root) not in unmounted[0][1]
+
+
+# ------------------------------- half-retired Eden removal (#3076)
+
+
+class _StubEdenRedirectedRemoval(_StubEdenRemoval):
+    """A live mount whose redirect list names the given targets."""
+
+    def __init__(
+        self,
+        mount: Path,
+        targets: Sequence[Path] = (),
+        journal_path: Path | None = None,
+    ) -> None:
+        super().__init__(mount)
+        self.targets = tuple(targets)
+        self.journal_path = journal_path
+        self.journal_at_remove: dict[str, object] | None = None
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
+        if rest[:2] == ["redirect", "list"]:
+            self.calls.append(tuple(argv))
+            return (
+                0,
+                json.dumps(
+                    [
+                        {"repo_path": "buck-out", "type": "bind", "target": str(t)}
+                        for t in self.targets
+                    ]
+                ),
+                "",
+            )
+        if rest[:1] == ["remove"] and self.journal_path is not None:
+            if self.journal_path.is_file():
+                self.journal_at_remove = json.loads(
+                    self.journal_path.read_text(encoding="utf-8")
+                )
+        return super().__call__(argv)
+
+
+class _StubEdenGone(_StubEdenRemoval):
+    """Eden already removed the checkout: no path, no listing, no Sapling."""
+
+    def __init__(self, mount: Path) -> None:
+        super().__init__(mount)
+        self.live = False
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        if argv[0] == "sl":
+            self.calls.append(tuple(argv))
+            return (1, "", "abort: No such file or directory")
+        rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
+        if rest[:1] == ["info"] or rest[:2] == ["redirect", "list"]:
+            self.calls.append(tuple(argv))
+            return (1, "", f"error: no EdenFS checkout found at {self.mount}")
+        return super().__call__(argv)
+
+
+def _derived_buck_out_symlink(slot_path: Path, derived: Path) -> Path:
+    target = slot_path / "buck-out-target"
+    target.mkdir(parents=True, exist_ok=True)
+    (target / "artifact").write_text("built\n", encoding="utf-8")
+    derived.parent.mkdir(parents=True, exist_ok=True)
+    derived.symlink_to(target, target_is_directory=True)
+    wrkslots_cli._record_eden_redirections(
+        slot_path / ".eden-state",
+        {
+            "buck-out": {
+                "form": "symlink",
+                "target": str(target),
+                "derived": str(derived),
+            }
+        },
+    )
+    return target
+
+
+def test_live_eden_remove_cleans_its_derived_redirection_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: the real buck-out target refused after ``eden remove``.
+
+    The caller snapshotted what existed before the sequence, so a
+    target that existed then was reported still present whatever
+    Eden did, and nobody removed the slot's own derived symlink.
+    Removal journals its intent first, cleans that symlink, and
+    verifies the state after the sequence.
+    """
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    _write_row(config, record)
+    derived = tmp_path / "scratch" / "derived" / "buck-out"
+    _derived_buck_out_symlink(slot_path, derived)
+    journal_path = tmp_path / "finish.journal"
+    daemon = _StubEdenRedirectedRemoval(mount, (derived,), journal_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    result = wrkslots_cli._finish_remove_paths(
+        config,
+        record,
+        {"removed": [], "removing": []},
+        wrkslots_cli._GitVcs(),
+        wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+        journal_path=journal_path,
+    )
+
+    assert daemon.journal_at_remove is not None
+    assert daemon.journal_at_remove["removing"] == ["main"]
+    assert result["removed"] == ["main"] and result["removing"] == []
+    assert not derived.is_symlink() and not derived.exists()
+    assert not slot_path.exists() and not mount.exists()
+
+
+def test_unproven_eden_redirection_refuses_before_eden_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: an outside target nobody can prove is never orphaned."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    _write_row(config, record)
+    outside = tmp_path / "elsewhere" / "buck-out"
+    outside.mkdir(parents=True)
+    (outside / "keep").write_text("keep\n", encoding="utf-8")
+    daemon = _StubEdenRedirectedRemoval(mount, (outside,))
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    with pytest.raises(wrkslots_cli.Refusal, match="not this slot"):
+        wrkslots_cli._finish_remove_paths(
+            config,
+            record,
+            {"removed": [], "removing": []},
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    assert mount.is_dir() and slot_path.is_dir()
+    assert (outside / "keep").is_file()
+    assert not any(call[3:4] == ("remove",) for call in daemon.calls)
+
+
+def _external_eden_validate_row(
+    tmp_path: Path,
+) -> tuple[Path, wrkslots_cli.Config, wrkslots_cli.ActiveRecord, Path, Path]:
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record = _eden_validate_record(config, "/backing/repo")
+    slot_path = wrkslots_cli._slot_directory(config, "edenstuck", "validate")
+    mount = wrkslots_cli._eden_mount_path(config, "edenstuck", "validate")
+    dead_owner = dataclasses.replace(
+        wrkslots_cli._read_process_identity(os.getpid()), pid=2_147_483_647
+    )
+    record = dataclasses.replace(
+        record,
+        owner=dead_owner,
+        checkouts=(dataclasses.replace(record.checkouts[0], path=str(mount)),),
+    )
+    _write_row(config, record)
+    (slot_path / ".eden-state").mkdir(parents=True)
+    return root, config, record, slot_path, mount
+
+
+def test_validate_remove_finishes_a_checkout_eden_already_removed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3076: the real retry, with a row but no checkout or journal.
+
+    The first removal took the checkout, then refused for its
+    buck-out redirection and cleared its journal, so the retry met
+    only ``no EdenFS checkout found``. A validate mount that is
+    absent and unlisted by its own instance has no working copy to
+    judge: removal stops its daemon, cleans its recorded derived
+    symlink and archives the row.
+    """
+
+    root, config, _record, slot_path, mount = _external_eden_validate_row(tmp_path)
+    derived = tmp_path / "scratch" / "derived" / "buck-out"
+    _derived_buck_out_symlink(slot_path, derived)
+    daemon = _StubEdenGone(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+    assert not mount.exists() and wrkslots_cli._outstanding_journals(config) == []
+
+    assert (
+        wrkslots_cli.main(
+            [
+                "--project-root", str(root),
+                "remove", "edenstuck", "--validate-complete",
+                "--coordinator-pid", str(os.getpid()),
+                "--expected-generation", "1",
+            ]
+        )
+        == 0
+    )
+
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert [row["slot"] for row in wrkslots_cli._load_archive(config).records] == [
+        "edenstuck"
+    ]
+    assert not slot_path.exists() and not derived.is_symlink()
+    assert not any(call[3:4] == ("remove",) for call in daemon.calls)
+    assert not any(call[0] == "sl" for call in daemon.calls)
+    config_dir = str(slot_path / ".eden-state")
+    assert ("eden", "--config-dir", config_dir, "stop") in daemon.calls
+    assert any(
+        call[:3] == ("systemctl", "--user", "disable") for call in daemon.calls
+    )
+
+
+def test_refusal_after_eden_remove_keeps_the_finish_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
+) -> None:
+    """#3076: no fence stands for Eden, so ``removing`` is the proof.
+
+    A refusal cleared the journal while the slot directory stood
+    and nothing was yet ``removed``. That is exactly a half-retired
+    Eden slot, so a journaled ``removing`` checkout keeps it.
+    """
+
+    class _ActiveUnit(_StubEdenRemoval):
+        def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+            if "is-active" in argv:
+                self.calls.append(tuple(argv))
+                return (0, "active\n", "")
+            return super().__call__(argv)
+
+    root, config, _record, slot_path, mount = _external_eden_validate_row(tmp_path)
+    mount.mkdir(parents=True)
+    daemon = _ActiveUnit(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    assert (
+        wrkslots_cli.main(
+            [
+                "--project-root", str(root),
+                "remove", "edenstuck",
+                "--coordinator-pid", str(os.getpid()),
+                "--expected-generation", "1",
+            ]
+        )
+        != 0
+    )
+
+    assert not mount.exists() and slot_path.is_dir()
+    journals = wrkslots_cli._outstanding_journals(config)
+    assert len(journals) == 1
+    _path, journal = wrkslots_cli._load_journal(config, selected_path=journals[0])
+    assert journal["removing"] == ["main"] and journal["removed"] == []
+
+
+def _gone_eden_agent(
+    tmp_path: Path,
+) -> tuple[wrkslots_cli.Config, wrkslots_cli.ActiveRecord, Path, Path]:
+    config = _direct_config(tmp_path)
+    record = _eden_validate_record(config, "/backing/repo", slot="eden-a")
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    record = dataclasses.replace(
+        record,
+        slot_type="agent",
+        checkouts=(dataclasses.replace(record.checkouts[0], path=str(mount)),),
+    )
+    slot_path = wrkslots_cli._record_slot_directory(config, record)
+    (slot_path / ".eden-state").mkdir(parents=True)
+    _write_row(config, record)
+    return config, record, slot_path, mount
+
+
+def test_journaled_agent_remove_finishes_a_gone_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: ``removing`` proves an agent checkout was judged first."""
+
+    config, record, slot_path, mount = _gone_eden_agent(tmp_path)
+    daemon = _StubEdenGone(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    result = wrkslots_cli._finish_remove_paths(
+        config,
+        record,
+        {"removed": [], "removing": ["main"]},
+        wrkslots_cli._GitVcs(),
+        wrkslots_cli._FinishContext(
+            mode="remove", actor="coordinator", journaled_resume=True
+        ),
+        journal_path=tmp_path / "finish.journal",
+    )
+
+    assert result["removed"] == ["main"] and result["removing"] == []
+    assert not slot_path.exists()
+    assert not any(call[0] == "sl" for call in daemon.calls)
+
+
+def test_unjournaled_agent_gone_checkout_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: authored work gone with no intent on record is not judged."""
+
+    config, record, slot_path, mount = _gone_eden_agent(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", _StubEdenGone(mount))
+    monkeypatch.setattr(wrkslots_cli, "_unmount_eden_peer_group", lambda *_a: None)
+
+    with pytest.raises(wrkslots_cli.Refusal):
+        wrkslots_cli._finish_remove_paths(
+            config,
+            record,
+            {"removed": [], "removing": []},
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    assert slot_path.is_dir()
+
+
+def test_eden_checkout_gone_requires_absent_and_unlisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: an unmounted, listed or unanswerable checkout is not gone."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    checkout = record.checkouts[0]
+    listing = [(0, "")]
+
+    def runner(argv: Sequence[str]) -> tuple[int, str, str]:
+        assert list(argv[3:]) == ["list"]
+        return (*listing[0], "boom")
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    assert not wrkslots_cli._eden_checkout_gone(config, record, checkout)
+    mount.rmdir()
+    assert wrkslots_cli._eden_checkout_gone(config, record, checkout)
+    for text, rc in (
+        (f"{mount}\n", 0),
+        (f"{mount} (not mounted)\n", 0),
+        ("", 1),
+    ):
+        listing[0] = (rc, text)
+        assert not wrkslots_cli._eden_checkout_gone(config, record, checkout)
+    listing[0] = (0, "")
+    shutil.rmtree(slot_path / ".eden-state")
+    assert not wrkslots_cli._eden_checkout_gone(config, record, checkout)
+
+
+def test_eden_redirection_plan_and_bind_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: owned storage defers, a legacy symlink and a bind clean."""
+
+    config, _record, slot_path, _mount = _current_eden_validate(tmp_path)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "targets"))
+    buck_out = wrkslots_cli._slot_buck_out_root(config, slot_path.name)
+    assert buck_out is not None
+    buck_out.mkdir(parents=True)
+    in_slot = slot_path / "buck-out-target"
+    in_slot.mkdir()
+    legacy = tmp_path / "scratch" / "legacy"
+    legacy.parent.mkdir(parents=True)
+    legacy.symlink_to(in_slot, target_is_directory=True)
+    planned = wrkslots_cli._eden_derived_redirections(
+        config, slot_path, (str(in_slot), str(buck_out), str(legacy))
+    )
+    assert [item.derived for item in planned] == [legacy]
+
+    derived = tmp_path / "scratch" / "bound"
+    derived.mkdir()
+    wrkslots_cli._record_eden_redirections(
+        slot_path / ".eden-state",
+        {
+            "buck-out": {
+                "form": "bind",
+                "target": str(buck_out),
+                "derived": str(derived),
+            }
+        },
+    )
+    monkeypatch.setattr(
+        wrkslots_cli, "_unbind_eden_redirections", lambda _path: ()
+    )
+    bound = wrkslots_cli._eden_derived_redirections(config, slot_path)
+    (derived / "keep").write_text("keep\n", encoding="utf-8")
+    assert wrkslots_cli._clean_eden_derived_redirections(slot_path, bound)
+    assert (derived / "keep").is_file()
+    (derived / "keep").unlink()
+    assert wrkslots_cli._clean_eden_derived_redirections(slot_path, bound) == ()
+    assert not derived.exists()
+
+
+def test_unexpected_eden_slot_entry_refuses_before_eden_remove(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3076: teardown limits are judged while the checkout stands."""
+
+    config, record, slot_path, mount = _current_eden_validate(tmp_path)
+    _write_row(config, record)
+    (slot_path / "cargo-home").mkdir()
+    daemon = _StubEdenRemoval(mount)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    with pytest.raises(wrkslots_cli.Refusal, match="unexpected entry"):
+        wrkslots_cli._finish_remove_paths(
+            config,
+            record,
+            {"removed": [], "removing": []},
+            wrkslots_cli._GitVcs(),
+            wrkslots_cli._FinishContext(mode="remove", actor="coordinator"),
+            journal_path=tmp_path / "finish.journal",
+        )
+
+    assert mount.is_dir() and daemon.calls == []
 
 
 # ------------------------------------------- discovery guard (#1555)
