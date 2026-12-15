@@ -28,7 +28,8 @@ from agentctl.profiles import (
     configuration_root,
     effective_environment,
     hooks_trust_policy,
-    load_configuration, load_profiles, permission_bypass_flag, reasoning_arguments,
+    load_configuration, load_profiles, permission_bypass_flag, probe_muse_model,
+    reasoning_arguments,
     require_permission_bypass, required_env_for_launch,
     validate_muse_headless_arguments,
     validate_raw_harness_arguments, validate_structured_harness_argument_conflicts,
@@ -2280,3 +2281,32 @@ def test_command_guard_legacy_record_without_a_launch_spec_is_refused(tmp_path: 
     manager = ManagedAgents(cast(HerdrClient, FakeManagedClient()), tmp_path / "registry")
     with pytest.raises(AgentDeliveryError, match="command_guard"):
         revive._policy(manager, record)
+
+
+def test_shared_profiles_merge_local_fields_and_dead_models_refuse(tmp_path: Path) -> None:
+    subprocess.run(["/usr/bin/git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / ".gitignore").write_text(".agentctl/\n", encoding="utf-8")
+    (tmp_path / "agentctl-profiles.json").write_text(json.dumps({
+        "schema": "agentctl-profiles/v1", "profiles": {"lane": {
+            "harness": "codex", "mode": "interactive",
+            "model": "shared-model", "argv": ["--yolo"]}}}), encoding="utf-8")
+    with pytest.raises(AgentDeliveryError, match="not tracked"):
+        load_profiles(tmp_path)
+    subprocess.run(["/usr/bin/git", "-C", str(tmp_path), "add",
+                    "agentctl-profiles.json"], check=True)
+    assert load_profiles(tmp_path)[1]["lane"].model == "shared-model"
+    directory = tmp_path / ".agentctl"
+    directory.mkdir(mode=0o700)
+    path = directory / "profiles.json"
+    path.write_text(json.dumps({"schema": "agentctl-profiles/v1", "profiles": {
+        "lane": {"env": {"HOST_ONLY": "1"}}}}), encoding="utf-8")
+    path.chmod(0o600)
+    profile = load_profiles(tmp_path)[1]["lane"]
+    assert profile.model == "shared-model"
+    assert profile.environment == ("HOST_ONLY=1",)
+    fake = tmp_path / "muse"
+    fake.write_text("#!/bin/sh\nprintf 'live-model\\n'\n", encoding="utf-8")
+    fake.chmod(0o755)
+    probe_muse_model("live-model", binary=str(fake))
+    with pytest.raises(AgentDeliveryError, match="not in the live catalogue"):
+        probe_muse_model("dead-model", binary=str(fake))

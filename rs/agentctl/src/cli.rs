@@ -1910,6 +1910,9 @@ struct WatchAgents {
     /// Agent woken with hourly health-sweep findings (#3100); default off. Notify only: the sweep never stops, restarts or designates anyone, and one wake per finding fingerprint per six hours
     #[arg(long = "health-monitor", value_name = "NAME")]
     health_monitor: Option<String>,
+    /// Profile for automatic turnover of a rechecked-dead coordinator (#3100); default off. The watcher smoke-picks a working Muse model, stops the dead coordinator, starts a fresh same-name replacement with a handoff brief, designates it, and allows one turnover per agent per six hours
+    #[arg(long = "health-turnover", value_name = "PROFILE")]
+    health_turnover: Option<String>,
     /// Chat bridge state directory whose outbound helper posts the watcher's owner alarm, one per episode, to the bridge's first channel when no agent can be told (default: none; the alarm is then only logged)
     #[arg(long, value_name = "DIR")]
     owner_alarm_bridge: Option<PathBuf>,
@@ -6794,6 +6797,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 bridge_undelivered: Duration::from_secs(value.bridge_undelivered_minutes * 60),
                 bridge_check_budget: Duration::from_secs(value.bridge_check_budget_seconds),
                 owner_alarm_bridge: value.owner_alarm_bridge.clone(),
+                health_turnover_profile: value.health_turnover,
             };
             let mut probe = crate::agent_watch::ManagedProbe::new(
                 &observer,
@@ -7689,6 +7693,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 if let Some(warning) = crate::profiles::permission_bypass_warning(&harness) {
                     eprintln!("agentctl: warning: {label}: {warning}");
                 }
+            }
+            if harness == "muse" {
+                crate::profiles::probe_muse_model(model.as_deref())?;
             }
             // #2996: an explicit manager is validated before anything
             // starts, and wins over a profile's record_edges: false.

@@ -202,6 +202,8 @@ pub struct WatchAgentsOptions {
     pub bridge_check_budget: Duration,
     /// The configured owner-alarm bridge, when one is named.
     pub owner_alarm_bridge: Option<PathBuf>,
+    /// Profile for automatic rechecked-coordinator turnover; None is off.
+    pub health_turnover_profile: Option<String>,
 }
 
 /// The auto-interrupt policy (#574 harness-adapters): the watcher interrupts an agent's turn
@@ -1357,6 +1359,14 @@ struct WatchState {
     /// (#3100): a wake retry must never re-send the notice beside it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     health_notices: BTreeMap<String, f64>,
+    /// First coordinator finding awaiting its five-minute recheck (#3100).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    health_pending: BTreeMap<String, (String, f64)>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    health_turnovers: BTreeMap<String, f64>,
+    /// Turnover owed after a stop whose replacement failed (#3100).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    health_turnover_owed: BTreeMap<String, Value>,
 }
 
 /// One agent's recovery-ladder episode: when blockage was first seen,
@@ -1755,6 +1765,10 @@ pub trait Probe {
     /// Observe every agent that should be watched this pass. An error means the team
     /// could not be listed at all; the pass reports it and starts no episodes.
     fn observe(&mut self) -> Result<Vec<Observation>>;
+    /// Cloud health rows from the pass's one bounded listing; reporting only.
+    fn cloud_health(&mut self) -> Vec<Value> {
+        Vec::new()
+    }
     /// Every agent name currently registered, when the probe can list its registry.
     /// `None` when that is unknown: persisted watcher state must never be pruned on
     /// a guess. The production probe lists the registry (live records only; the
@@ -2118,6 +2132,15 @@ pub trait Notifier {
     /// is told once (#721). The default does nothing.
     fn acknowledge_team_notice(&mut self, _path: &Path) -> std::result::Result<(), String> {
         Ok(())
+    }
+    /// Turn over a rechecked-dead coordinator (#3100). The default cannot.
+    fn turnover_coordinator(
+        &mut self,
+        _agent: &str,
+        _profile: &str,
+        _row: &Value,
+    ) -> Result<Value> {
+        Err(fail("this watcher cannot turn over a coordinator"))
     }
     /// Start `agent-teams pump --deferred` for this host's outbox without waiting for it, and
     /// say what was started (#721). The default cannot.
@@ -5263,6 +5286,32 @@ fn coordinator_health_status(row: &Value, live: bool) -> String {
     }
 }
 
+/// One cloud lane from the bounded listing: partial is named, a failed
+/// listing is unproven, and nothing here starts an episode or effect.
+fn cloud_health_row(row: &Value) -> Value {
+    let cloud = &row["cloud"];
+    let verdict = if !row["probe_error"].is_null() || cloud.is_null() {
+        "unproven"
+    } else if row["agent_status"] == "working" {
+        "working"
+    } else {
+        "healthy"
+    };
+    json!({
+        "agent": row["name"], "coordinator": false, "status": row["agent_status"],
+        "verdict": verdict, "cause": Value::Null, "transcript_status": "unproven",
+        "turn_error": Value::Null, "queue_waiting": row["queue_waiting"],
+        "cloud": cloud, "lifecycle": row["lifecycle"], "profile": row["profile"],
+        "model": row["effective_model"], "node": row["agentcloud"]["launch"]["node_id"],
+        "harness": cloud["harness"], "last_activity_unix_ms": cloud["last_activity_unix_ms"],
+        "probe_error": row["probe_error"],
+        "cloud_reporting": if cloud["last_activity_unix_ms"].is_null() { "partial" } else { "listing" },
+        "proof": {"typed_error": false, "delivered_after_completed": false,
+                  "no_completed_since": false, "grace_elapsed": false, "recheck": false},
+        "decision": "cloud reporting only; no episode or effect",
+    })
+}
+
 fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
     let cause = row.screen.as_deref().and_then(crate::stuck::classify);
     let transcript = row.transcript.as_ref();
@@ -5346,7 +5395,8 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
         "verdict": verdict,
         "status": row.status,
         "cause": cause.map(|c| c.as_str()),
-        "turn_error": turn_error.map(|e| json!({"at": e.at, "status": e.status, "kind": e.kind})),
+        "transcript_status": if turn_error.is_some() { "turn-error" } else if transcript.is_some() { "readable" } else { "unproven" },
+        "turn_error": turn_error.map(|e| json!({"at": e.at, "status": e.status, "kind": e.kind, "detail": crate::harness::transcript::TurnError::short(&e.detail)})),
         "last_completed_turn_at": completed,
         "prompt_at": prompt_at,
         "queue_waiting": row.backlog.waiting,
@@ -5384,6 +5434,40 @@ fn health_sweep(
         rows.push(health_row(row, true, now));
     }
     rows.extend(observations.iter().map(|row| health_row(row, false, now)));
+    rows.extend(probe.cloud_health());
+    // Recheck proof: the same coordinator finding five minutes later.
+    // A first finding schedules that recheck instead of consuming the hour.
+    let mut recheck_due = false;
+    if let Some(row) = rows.first_mut().filter(|row| row["coordinator"] == true) {
+        let name = row["agent"].as_str().unwrap_or_default().to_owned();
+        let verdict = row["verdict"].as_str().unwrap_or_default().to_owned();
+        if matches!(
+            verdict.as_str(),
+            "failure-typed" | "delivered-no-turn" | "unreachable"
+        ) {
+            if state
+                .health_pending
+                .get(&name)
+                .is_some_and(|(was, at)| was == &verdict && now - at >= 300.0)
+            {
+                row["proof"]["recheck"] = json!(true);
+                row["decision"] = json!("rechecked: turnover candidate; emergency recovery may act under its own guards");
+            } else {
+                recheck_due = true;
+                if !options.check_only
+                    && state
+                        .health_pending
+                        .get(&name)
+                        .is_none_or(|(was, _)| was != &verdict)
+                {
+                    state.health_pending.insert(name, (verdict, now));
+                }
+            }
+        } else if !options.check_only {
+            state.health_pending.remove(&name);
+            state.health_turnover_owed.remove(&name);
+        }
+    }
     let findings: Vec<&Value> = rows
         .iter()
         .filter(|row| {
@@ -5495,13 +5579,48 @@ fn health_sweep(
             }
         }
     }
+    let mut turnover = Value::Null;
+    if let Some(profile) = &options.health_turnover_profile {
+        let owed = state.health_turnover_owed.values().next().cloned();
+        if let Some(row) = rows
+            .first()
+            .filter(|r| r["coordinator"] == true && r["proof"]["recheck"] == true)
+            .cloned()
+            .or(owed)
+        {
+            let name = row["agent"].as_str().unwrap_or_default().to_owned();
+            if !options.check_only
+                && state
+                    .health_turnovers
+                    .get(&name)
+                    .is_none_or(|at| now - at >= 21600.0)
+            {
+                turnover = match notifier.turnover_coordinator(&name, profile, &row) {
+                    Ok(value) => {
+                        state.health_turnovers.insert(name.clone(), now);
+                        state.health_pending.remove(&name);
+                        state.health_turnover_owed.remove(&name);
+                        value
+                    }
+                    Err(error) => {
+                        state.health_turnover_owed.insert(name.clone(), row.clone());
+                        json!({"error": error.to_string(), "owed": true})
+                    }
+                };
+            }
+        }
+    }
     if !options.check_only {
         // A failed channel retries in five minutes, not next pass and not
         // in an hour; successful channels are stamped above and suppressed.
         state.health_sweep_at = Some(
             // A budget-cut coordinator (no row) retries too, rather than
             // consuming the hour; per-channel stamps prevent duplicates.
-            if notice.get("error").is_some() || wake.get("error").is_some() || coordinator.is_none()
+            if notice.get("error").is_some()
+                || wake.get("error").is_some()
+                || coordinator.is_none()
+                || recheck_due
+                || turnover.get("error").is_some()
             {
                 now - HEALTH_SWEEP_SECONDS + 300.0
             } else {
@@ -5518,6 +5637,7 @@ fn health_sweep(
         "findings": findings.len(),
         "notice": notice,
         "monitor_wake": wake,
+        "turnover": turnover,
     })
 }
 
@@ -9270,6 +9390,7 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     /// This pass's narrow roster for bridge route proof (#3059),
     /// kept even when the pass ends in the all-gone error.
     bridge_roster: Vec<BridgeRosterFact>,
+    cloud_health_latest: Vec<Value>,
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
@@ -9295,6 +9416,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             coordinator_latest: None,
             coordinator_observation_latest: None,
             bridge_roster: Vec::new(),
+            cloud_health_latest: Vec::new(),
         }
     }
 
@@ -10093,6 +10215,9 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     fn coordinator_observation(&mut self) -> Option<Observation> {
         self.coordinator_observation_latest.clone()
     }
+    fn cloud_health(&mut self) -> Vec<Value> {
+        self.cloud_health_latest.clone()
+    }
 
     fn status_requests(
         &mut self,
@@ -10385,6 +10510,11 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
         for (index, row) in cloud_rows {
             rows[index] = row;
         }
+        self.cloud_health_latest = rows
+            .iter()
+            .filter(|r| r["adapter"] == "agentcloud")
+            .map(cloud_health_row)
+            .collect();
         let mut observations = Vec::new();
         let mut unchecked = Vec::new();
         let mut screens = BTreeMap::new();
@@ -10623,6 +10753,96 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         cause: crate::stuck::StuckCause,
     ) -> Result<String> {
         ManagedAgents::new(self.client, &self.registry)?.recover_transient(agent, cause)
+    }
+    fn turnover_coordinator(
+        &mut self,
+        agent: &str,
+        profile_name: &str,
+        row: &Value,
+    ) -> Result<Value> {
+        let manager = ManagedAgents::new(self.client, &self.registry)?;
+        let status = manager.status(agent).unwrap_or_else(|_| json!({}));
+        let cwd = status["cwd"]
+            .as_str()
+            .map(PathBuf::from)
+            .or_else(|| self.registry.parent().map(Path::to_path_buf))
+            .ok_or_else(|| fail("turnover has no cwd"))?;
+        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
+        let profile = profiles
+            .get(profile_name)
+            .ok_or_else(|| fail(format!("unknown turnover profile {profile_name:?}")))?;
+        let model = if profile.harness == "muse" {
+            Some(crate::profiles::working_muse_model(
+                profile.model.as_deref(),
+            )?)
+        } else {
+            profile.model.clone()
+        };
+        let brief = format!(
+            "Emergency coordinator turnover. The previous coordinator was rechecked dead: {row}.              Read agentctl list/tree, queues and transcript tails read-only first, replay missed              prompts verbatim from queues and transcripts, then coordinate. Report what was not recovered.");
+        let stopped = if status.as_object().is_some_and(|o| !o.is_empty()) {
+            Some(manager.stop(agent)?)
+        } else {
+            None
+        };
+        let options = crate::subagents::StartOptions {
+            workspace_id: None,
+            reuse_pane: None,
+            profile: Some(profile_name.to_owned()),
+            harness: profile.harness.clone(),
+            model: model.clone(),
+            resume: None,
+            harness_args: profile.argv.clone(),
+            environment: profile.environment.clone(),
+            brief: Some(brief),
+            purpose: None,
+            startup_timeout: Duration::from_secs(120),
+            delivery: crate::agent::DrainOptions::default(),
+            cloud: profile.cloud.clone(),
+            slot: status["slot"]
+                .as_str()
+                .map(|slot| crate::subagents::SlotLaunch {
+                    slot: slot.to_owned(),
+                    isolation: status["slot_isolation"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| profile.slot_isolation.clone()),
+                    project: status["slot_project"].as_str().map(PathBuf::from),
+                    write_sandbox: profile.write_sandbox,
+                    ..crate::subagents::SlotLaunch::default()
+                })
+                .or_else(|| {
+                    profile.write_sandbox.then(|| crate::subagents::SlotLaunch {
+                        slot: crate::subagents::slot_from_cwd(&cwd)
+                            .unwrap_or_else(|| agent.to_owned()),
+                        isolation: profile.slot_isolation.clone(),
+                        write_sandbox: true,
+                        ..crate::subagents::SlotLaunch::default()
+                    })
+                }),
+            record_edges: false,
+            pinned: profile.pinned,
+            masked_paths_override: status["masked_paths_override"].as_array().map(|v| {
+                v.iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect()
+            }),
+            no_mcp_servers: profile.no_mcp_servers,
+            skip_pretrust: true,
+        };
+        let started = match profile.reasoning_effort.as_deref() {
+            Some(effort) => manager.start_with_reasoning_effort(agent, &cwd, effort, options),
+            None => manager.start(agent, &cwd, options),
+        }
+        .map_err(|e| {
+            fail(format!(
+                "coordinator stopped but replacement failed to start: {e}; next recheck retries"
+            ))
+        })?;
+        let designated = manager.coordinator_set(agent)?;
+        Ok(json!({"agent": agent, "model": model, "stopped": stopped,
+                  "started": started, "designated": designated}))
     }
 
     fn notify(&mut self, coordinator: &str, text: &str, message_id: &str) -> Result<String> {
@@ -11391,6 +11611,7 @@ mod tests {
             bridge_undelivered: Duration::from_secs(300),
             bridge_check_budget: Duration::from_secs(20),
             owner_alarm_bridge: None,
+            health_turnover_profile: None,
         }
     }
 
@@ -13306,6 +13527,7 @@ mod tests {
         ladder_fails: bool,
         /// Message IDs proved still queued untyped (#3014).
         waiting: Vec<String>,
+        turnovers: Vec<String>,
     }
 
     impl RecordingNotifier {
@@ -13326,6 +13548,15 @@ mod tests {
     }
 
     impl Notifier for RecordingNotifier {
+        fn turnover_coordinator(
+            &mut self,
+            agent: &str,
+            profile: &str,
+            _row: &Value,
+        ) -> Result<Value> {
+            self.turnovers.push(format!("{agent}:{profile}"));
+            Ok(json!({"agent": agent, "model": "live-model"}))
+        }
         fn deny_permission_prompt(
             &mut self,
             agent: &str,
@@ -14362,6 +14593,15 @@ mod tests {
             ),
             "gone"
         );
+        let cloud = cloud_health_row(&json!({"name":"leaf","agent_status":"idle",
+            "lifecycle":"running","cloud":{"harness":"muse-code","running":false},
+            "probe_error":null,"agentcloud":{"launch":{"node_id":"node-a"}}}));
+        assert_eq!(cloud["verdict"], "healthy");
+        assert_eq!(cloud["cloud_reporting"], "partial");
+        assert_eq!(
+            cloud_health_row(&json!({"name":"x","probe_error":"list failed"}))["verdict"],
+            "unproven"
+        );
         for status in ["dead", "unreachable"] {
             assert_eq!(
                 coordinator_health_status(
@@ -14394,6 +14634,7 @@ mod tests {
         let mut options = options();
         options.notice_fallback = vec!["liaison".to_owned()];
         options.health_monitor = Some("monitor".to_owned());
+        options.health_turnover_profile = Some("coordinator".to_owned());
         let mut dead = observation("coordinator", "idle", Some("❯\n"));
         dead.transcript = Some(Activity {
             prompt_at: Some(1000.0),
@@ -14424,9 +14665,20 @@ mod tests {
             .1
             .contains("Do not stop, restart, designate"));
         let second = watch_agents_once(&mut probe, &mut notifier, &mut state, 3600.0, &options);
-        assert_eq!(second["health_sweep"]["due"], false);
-        assert_eq!(notifier.sent.len(), 2, "one sweep an hour");
-        let third = watch_agents_once(&mut probe, &mut notifier, &mut state, 6600.0, &options);
+        assert_eq!(second["health_sweep"]["due"], true, "five-minute recheck");
+        assert_eq!(second["health_sweep"]["rows"][0]["proof"]["recheck"], true);
+        assert_eq!(
+            second["health_sweep"]["rows"][0]["transcript_status"],
+            "turn-error"
+        );
+        assert_eq!(notifier.sent.len(), 2, "no duplicate notice or wake");
+        assert_eq!(
+            notifier.turnovers,
+            ["coordinator:coordinator"],
+            "disposable drill: one turnover, only after recheck"
+        );
+        assert_eq!(second["health_sweep"]["turnover"]["model"], "live-model");
+        let third = watch_agents_once(&mut probe, &mut notifier, &mut state, 7200.0, &options);
         assert_eq!(third["health_sweep"]["due"], true);
         assert_eq!(
             notifier

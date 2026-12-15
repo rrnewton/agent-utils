@@ -218,6 +218,9 @@ def direct_report_cap(registry: Path) -> tuple[int, str | None]:
 
 SCHEMA = "agentctl-profiles/v1"
 PROFILE_PATH = Path(".agentctl/profiles.json")
+SHARED_PROFILE_PATH = Path("agentctl-profiles.json")
+_SHARED_FORBIDDEN = frozenset(("env", "agentcloud", "masked_paths", "strict_mcp_config",
+                               "coordinator_lean", "command_guard", "unset_env"))
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
 _ENVIRONMENT_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _SECRET_NAME = re.compile(r"(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|PRIVATE_KEY)", re.I)
@@ -1249,40 +1252,7 @@ def unknown_keys_warning(path: Path, unknown: set[str]) -> str | None:
     )
 
 
-def load_configuration(
-    cwd: str | Path, *, absent_ok: bool = False,
-) -> tuple[Path, dict[str, LaunchProfile], str | None]:
-    """Load the ignored private project configuration for *cwd*."""
-    root = Path(cwd).expanduser().resolve()
-    path = profile_path(root)
-    try:
-        path.lstat()
-    except FileNotFoundError:
-        if absent_ok:
-            return path, {}, None
-        raise AgentDeliveryError(f"profile config does not exist: {path}") from None
-    except OSError as exc:
-        raise AgentDeliveryError(f"cannot inspect profile config {path}: {exc}") from exc
-    descriptor = _open_private_regular_file(path)
-    try:
-        _require_ignored(root, path)
-        chunks: list[bytes] = []
-        remaining = _MAX_CONFIG_BYTES + 1
-        while remaining:
-            chunk = os.read(descriptor, remaining)
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        data = b"".join(chunks)
-    except Exception:
-        os.close(descriptor)
-        raise
-    os.close(descriptor)
-    if len(data) > _MAX_CONFIG_BYTES:
-        raise AgentDeliveryError(
-            f"profile config exceeds {_MAX_CONFIG_BYTES} bytes: {path}"
-        )
+def _read_json(data: bytes, path: Path) -> dict[str, object]:
     try:
         raw: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
     except (UnicodeError, json.JSONDecodeError, RecursionError, _DuplicateKey) as exc:
@@ -1291,6 +1261,111 @@ def load_configuration(
         raise AgentDeliveryError("profile config must contain schema and profiles")
     if raw.get("schema") != SCHEMA or not isinstance(raw.get("profiles"), dict):
         raise AgentDeliveryError(f"profile config must use schema {SCHEMA!r} and an object of profiles")
+    return cast(dict[str, object], raw)
+
+
+def _shared_document(root: Path) -> dict[str, object] | None:
+    path = root / SHARED_PROFILE_PATH
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
+        raise AgentDeliveryError(f"shared profile config must be a regular file: {path}")
+    git = Path(os.path.realpath(_SYSTEM_GIT))
+    tracked = subprocess.run(
+        [str(git), "-C", str(root), "ls-files", "--error-unmatch", "--",
+         SHARED_PROFILE_PATH.as_posix()],
+        capture_output=True, timeout=5, check=False)
+    if tracked.returncode != 0:
+        raise AgentDeliveryError(f"shared profile config is not tracked by Git: {path}")
+    if metadata.st_size > _MAX_CONFIG_BYTES:
+        raise AgentDeliveryError(f"profile config exceeds {_MAX_CONFIG_BYTES} bytes: {path}")
+    raw = _read_json(path.read_bytes(), path)
+    extra = sorted(set(raw) - {"schema", "profiles"})
+    if extra:
+        raise AgentDeliveryError(
+            f"shared profile config may contain only schema and profiles, not {extra}")
+    for name, profile in cast(dict[str, object], raw["profiles"]).items():
+        if isinstance(profile, dict) and (bad := sorted(set(profile) & _SHARED_FORBIDDEN)):
+            raise AgentDeliveryError(
+                f"shared profile {name!r} carries host-local field(s) {bad}; "
+                "put them in .agentctl/profiles.json")
+    return raw
+
+
+def _merged(shared: dict[str, object] | None,
+            local: dict[str, object] | None) -> dict[str, object]:
+    if shared is None or local is None:
+        return cast(dict[str, object], shared or local)
+    result = dict(shared)
+    result.update({k: v for k, v in local.items() if k != "profiles"})
+    profiles = {n: dict(cast(dict[str, object], v))
+                for n, v in cast(dict[str, object], shared["profiles"]).items()
+                if isinstance(v, dict)}
+    for name, value in cast(dict[str, object], local["profiles"]).items():
+        if isinstance(value, dict) and name in profiles:
+            profiles[name].update(value)
+        else:
+            profiles[name] = cast(dict[str, object], value)
+    result["profiles"] = profiles
+    return result
+
+
+def probe_muse_model(model: str | None, *, binary: str | None = None) -> None:
+    """Refuse a Muse model absent from the live catalogue (#3104)."""
+    if not model:
+        return
+    executable = binary or os.environ.get("AGENTCTL_MUSE_BIN") or "muse"
+    if os.environ.get("AGENTCTL_MUSE_BIN") and not Path(executable).is_absolute():
+        raise AgentDeliveryError("AGENTCTL_MUSE_BIN must be an absolute path")
+    try:
+        done = subprocess.run([executable, "exec", "--list-models"],
+                              capture_output=True, text=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AgentDeliveryError(
+            f"cannot probe Muse model {model!r} with {executable} exec --list-models: {exc}") from exc
+    models = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if done.returncode != 0 or not models:
+        raise AgentDeliveryError(
+            f"cannot probe Muse model {model!r}: {executable} exec --list-models "
+            f"exited {done.returncode}")
+    if model not in models:
+        raise AgentDeliveryError(
+            f"Muse model {model!r} is not in the live catalogue {models}; "
+            "change the tracked profile or the explicit --model before starting")
+
+
+def load_configuration(
+    cwd: str | Path, *, absent_ok: bool = False,
+) -> tuple[Path, dict[str, LaunchProfile], str | None]:
+    """Load the ignored private project configuration for *cwd*."""
+    root = Path(cwd).expanduser().resolve()
+    path = profile_path(root)
+    shared = _shared_document(root)
+    local = None
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if shared is None:
+            if absent_ok:
+                return path, {}, None
+            raise AgentDeliveryError(f"profile config does not exist: {path}") from None
+    except OSError as exc:
+        raise AgentDeliveryError(f"cannot inspect profile config {path}: {exc}") from exc
+    else:
+        descriptor = _open_private_regular_file(path)
+        try:
+            _require_ignored(root, path)
+            data = os.read(descriptor, _MAX_CONFIG_BYTES + 1)
+        finally:
+            os.close(descriptor)
+        if len(data) > _MAX_CONFIG_BYTES:
+            raise AgentDeliveryError(f"profile config exceeds {_MAX_CONFIG_BYTES} bytes: {path}")
+        local = _read_json(data, path)
+    raw = _merged(shared, local)
+    if local is None:
+        path = root / SHARED_PROFILE_PATH
     profiles = {name: _profile(name, value) for name, value in cast(dict[str, object], raw["profiles"]).items()}
     registry_required_env(raw.get("required_env"))
     _wrkslots(raw.get("wrkslots"))
@@ -1332,6 +1407,8 @@ def configuration_root(
     if registry_root.name == ".agentctl" and registry_root.parent != root:
         candidates.append(registry_root.parent)
     for candidate in candidates:
+        if (candidate / SHARED_PROFILE_PATH).exists():
+            return candidate
         try:
             profile_path(candidate).lstat()
         except FileNotFoundError:

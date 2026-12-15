@@ -1099,7 +1099,9 @@ mid-turn agent is never interrupted for it without `--urgent`.
 
 - **Claude Code, Codex, Muse**: supported — structured launch passes
   the model through (`launch_arguments` per adapter); agentctl keeps no
-  model allowlist of its own, so the harness accepts or refuses the
+  model allowlist of its own; Muse starts first check the declared
+  model against `muse exec --list-models` and refuse an unlisted one
+  (#3104), other harnesses accept or refuse the
   name.
 - **Live pane change (#2988 agentctl-live-model-change)**: Muse only.
   `set-model NAME MODEL --live` needs a local interactive verified idle

@@ -511,6 +511,15 @@ creating worktrees.
 
 ## Private launch profiles and harness skills
 
+Shared launch profiles may live in tracked `agentctl-profiles.json` at the
+project root (#3104): only `schema` and `profiles`, never environment
+values, host paths, masked paths or registry policy. The ignored private
+file below overrides shared profiles field by field, so a fleet model
+change is one reviewed commit. A declared Muse model is checked against
+`muse exec --list-models` before a pane or record exists; an unlisted model
+or failed probe refuses. The `muse-next` alias moves, so pin an explicit
+model unless following its newest target is intended.
+
 Repeated harness policy can live in `.agentctl/profiles.json` under the working
 directory. When `--cwd` has no profile file, `start --profile` and `profiles`
 use the one beside the registry, when the registry directory is named
@@ -3642,7 +3651,7 @@ StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-ExecStart=/path/to/agentctl --registry /path/to/project/.agentctl --herdr-bin /path/to/herdr watch-agents --coordinator coordinator
+ExecStart=/path/to/agentctl --registry /path/to/project/.agentctl --herdr-bin /path/to/herdr watch-agents --coordinator coordinator --notice-fallback monitor --health-monitor monitor --health-turnover coordinator
 Restart=always
 RestartSec=30
 

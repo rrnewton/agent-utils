@@ -19,6 +19,7 @@ use crate::subagents::CloudLaunch;
 
 pub(crate) const SCHEMA: &str = "agentctl-profiles/v1";
 const PROFILE_PATH: &str = ".agentctl/profiles.json";
+const SHARED_PROFILE_PATH: &str = "agentctl-profiles.json";
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const SYSTEM_GIT: &str = "/usr/bin/git";
 
@@ -1398,6 +1399,287 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
 /// and the Herdr workspace the project pins, if any.
 pub(crate) type ProjectConfiguration = (PathBuf, BTreeMap<String, LaunchProfile>, Option<String>);
 
+fn json_document(text: &str, path: &Path) -> Result<Value, AgentError> {
+    serde_json::from_str::<IgnoredValue>(text).map_err(|error| {
+        fail(format!(
+            "cannot read profile config {}: {error}",
+            path.display()
+        ))
+    })?;
+    let value: Value = serde_json::from_str(text).map_err(|error| {
+        fail(format!(
+            "cannot read profile config {}: {error}",
+            path.display()
+        ))
+    })?;
+    if value.get("schema").and_then(Value::as_str) != Some(SCHEMA)
+        || !value.get("profiles").is_some_and(Value::is_object)
+    {
+        return Err(fail(format!(
+            "profile config must use schema {SCHEMA:?} and an object of profiles"
+        )));
+    }
+    Ok(value)
+}
+
+/// The tracked shared profiles (#3104): schema and profiles only, with
+/// host-local fields refused so they cannot ride a reviewed commit.
+fn shared_document(cwd: &Path) -> Result<Option<Value>, AgentError> {
+    let path = cwd.join(SHARED_PROFILE_PATH);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot inspect profile config {}: {error}",
+                path.display()
+            )))
+        }
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(fail(format!(
+            "shared profile config must be a regular file: {}",
+            path.display()
+        )));
+    }
+    let tracked = Command::new(verified_system_git()?)
+        .args(["-C"])
+        .arg(cwd)
+        .args(["ls-files", "--error-unmatch", "--", SHARED_PROFILE_PATH])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !tracked {
+        return Err(fail(format!(
+            "shared profile config is not tracked by Git: {}",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_CONFIG_BYTES {
+        return Err(fail(format!(
+            "profile config exceeds {MAX_CONFIG_BYTES} bytes: {}",
+            path.display()
+        )));
+    }
+    let text = fs::read_to_string(&path).map_err(|error| {
+        fail(format!(
+            "cannot read profile config {}: {error}",
+            path.display()
+        ))
+    })?;
+    let value = json_document(&text, &path)?;
+    let object = value.as_object().expect("checked object");
+    let extra: Vec<_> = object
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "schema" | "profiles"))
+        .collect();
+    if !extra.is_empty() {
+        return Err(fail(format!(
+            "shared profile config may contain only schema and profiles, not {extra:?}"
+        )));
+    }
+    for (name, profile) in object["profiles"].as_object().expect("checked") {
+        if let Some(profile) = profile.as_object() {
+            let bad: Vec<_> = profile
+                .keys()
+                .filter(|k| {
+                    matches!(
+                        k.as_str(),
+                        "env"
+                            | "agentcloud"
+                            | "masked_paths"
+                            | "strict_mcp_config"
+                            | "coordinator_lean"
+                            | "command_guard"
+                            | "unset_env"
+                    )
+                })
+                .collect();
+            if !bad.is_empty() {
+                return Err(fail(format!(
+                    "shared profile {name:?} carries host-local field(s) {bad:?}; put them in .agentctl/profiles.json")));
+            }
+        }
+    }
+    Ok(Some(value))
+}
+
+fn merged_document(shared: Option<Value>, local: Option<Value>) -> Value {
+    match (shared, local) {
+        (Some(value), None) | (None, Some(value)) => value,
+        (Some(mut shared), Some(local)) => {
+            let shared_object = shared.as_object_mut().expect("checked");
+            for (key, value) in local.as_object().expect("checked") {
+                if key != "profiles" {
+                    shared_object.insert(key.clone(), value.clone());
+                }
+            }
+            let profiles = shared_object["profiles"].as_object_mut().expect("checked");
+            for (name, value) in local["profiles"].as_object().expect("checked") {
+                match (profiles.get_mut(name), value.as_object()) {
+                    (Some(Value::Object(existing)), Some(overrides)) => {
+                        existing.extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    }
+                    _ => {
+                        profiles.insert(name.clone(), value.clone());
+                    }
+                }
+            }
+            shared
+        }
+        (None, None) => unreachable!("caller checked"),
+    }
+}
+
+/// Refuse a Muse model absent from the live catalogue (#3104), before
+/// any launch side effect. Catalogue presence is not servability.
+pub(crate) fn probe_muse_model(model: Option<&str>) -> Result<(), AgentError> {
+    let Some(model) = model.filter(|model| !model.is_empty()) else {
+        return Ok(());
+    };
+    let binary = std::env::var_os("AGENTCTL_MUSE_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("muse"));
+    if std::env::var_os("AGENTCTL_MUSE_BIN").is_some() && !binary.is_absolute() {
+        return Err(fail("AGENTCTL_MUSE_BIN must be an absolute path"));
+    }
+    probe_muse_model_with(&binary, model)
+}
+
+fn probe_muse_model_with(binary: &Path, model: &str) -> Result<(), AgentError> {
+    let mut child = Command::new(&binary)
+        .args(["exec", "--list-models"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| {
+            fail(format!(
+                "cannot probe Muse model {model:?} with {} exec --list-models: {error}",
+                binary.display()
+            ))
+        })?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(fail(format!(
+                    "cannot probe Muse model {model:?}: {} exec --list-models timed out",
+                    binary.display()
+                )));
+            }
+        }
+    };
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    let models: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if !status.success() || models.is_empty() {
+        return Err(fail(format!(
+            "cannot probe Muse model {model:?}: {} exec --list-models exited {status}",
+            binary.display()
+        )));
+    }
+    if !models.contains(&model) {
+        return Err(fail(format!(
+            "Muse model {model:?} is not in the live catalogue {models:?}; change the tracked profile or the explicit --model before starting")));
+    }
+    Ok(())
+}
+
+/// First catalogued Muse model that answers a tiny sum (#3100), the
+/// preferred model first. Catalogue presence is not servability.
+pub(crate) fn working_muse_model(preferred: Option<&str>) -> Result<String, AgentError> {
+    let binary = std::env::var_os("AGENTCTL_MUSE_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("muse"));
+    let mut listed_child = Command::new(&binary)
+        .args(["exec", "--list-models"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| fail(format!("cannot list Muse models: {e}")))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match listed_child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = listed_child.kill();
+                let _ = listed_child.wait();
+                return Err(fail("listing Muse models timed out"));
+            }
+        }
+    }
+    let mut listed_text = String::new();
+    if let Some(mut o) = listed_child.stdout.take() {
+        let _ = o.read_to_string(&mut listed_text);
+    }
+    let listed = listed_text;
+    let mut models: Vec<String> = listed
+        .lines()
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if let Some(preferred) = preferred {
+        models.retain(|m| m != preferred && m != "muse-next");
+        models.insert(0, preferred.to_owned());
+    }
+    models.retain(|m| m != "muse-next" || preferred == Some("muse-next"));
+    for model in &models {
+        let Ok(mut child) = Command::new(&binary)
+            .args([
+                "exec",
+                "--model",
+                model,
+                "--reasoning-effort",
+                "low",
+                "--no-session-log",
+                "Reply with only the sum: 17 + 25",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let mut output = String::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_string(&mut output);
+        }
+        if status.is_some_and(|s| s.success()) && output.split_whitespace().any(|w| w == "42") {
+            return Ok(model.clone());
+        }
+    }
+    Err(fail(format!(
+        "no catalogued Muse model answered the smoke sum: {models:?}"
+    )))
+}
+
 pub(crate) fn load_configuration(
     cwd: &Path,
     absent_ok: bool,
@@ -1408,9 +1690,11 @@ pub(crate) fn load_configuration(
             cwd.display()
         ))
     })?;
-    let path = cwd.join(PROFILE_PATH);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {}
+    let mut path = cwd.join(PROFILE_PATH);
+    let shared = shared_document(&cwd)?;
+    let local_exists = match fs::symlink_metadata(&path) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && shared.is_some() => false,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && absent_ok => {
             return Ok((path, BTreeMap::new(), None));
         }
@@ -1426,77 +1710,88 @@ pub(crate) fn load_configuration(
                 path.display()
             )));
         }
-    }
-    let parent = fs::symlink_metadata(path.parent().expect("profile parent")).map_err(|error| {
-        fail(format!(
-            "cannot inspect profile config {}: {error}",
-            path.display()
-        ))
-    })?;
-    if parent.file_type().is_symlink() || !parent.is_dir() {
-        return Err(fail(format!(
-            "profile config parent must be a real directory: {}",
-            path.parent().expect("profile parent").display()
-        )));
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)
-        .map_err(|error| {
+    };
+    let text = if local_exists {
+        let parent =
+            fs::symlink_metadata(path.parent().expect("profile parent")).map_err(|error| {
+                fail(format!(
+                    "cannot inspect profile config {}: {error}",
+                    path.display()
+                ))
+            })?;
+        if parent.file_type().is_symlink() || !parent.is_dir() {
+            return Err(fail(format!(
+                "profile config parent must be a real directory: {}",
+                path.parent().expect("profile parent").display()
+            )));
+        }
+        let mut file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|error| {
+                fail(format!(
+                    "cannot open profile config {}: {error}",
+                    path.display()
+                ))
+            })?;
+        let metadata = file.metadata().map_err(|error| {
             fail(format!(
-                "cannot open profile config {}: {error}",
+                "cannot inspect profile config {}: {error}",
                 path.display()
             ))
         })?;
-    let metadata = file.metadata().map_err(|error| {
-        fail(format!(
-            "cannot inspect profile config {}: {error}",
-            path.display()
-        ))
-    })?;
-    let uid = unsafe { libc::geteuid() };
-    if parent.uid() != uid
-        || parent.mode() & 0o077 != 0
-        || !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.uid() != uid
-        || metadata.mode() & 0o077 != 0
-    {
-        return Err(fail(format!(
-            "profile config must be a same-user private single-link regular file: {}",
-            path.display()
-        )));
-    }
-    require_ignored(&cwd, &path)?;
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_CONFIG_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| {
+        let uid = unsafe { libc::geteuid() };
+        if parent.uid() != uid
+            || parent.mode() & 0o077 != 0
+            || !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != uid
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(fail(format!(
+                "profile config must be a same-user private single-link regular file: {}",
+                path.display()
+            )));
+        }
+        require_ignored(&cwd, &path)?;
+        let mut bytes = Vec::new();
+        file.by_ref()
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                fail(format!(
+                    "cannot read profile config {}: {error}",
+                    path.display()
+                ))
+            })?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(fail(format!(
+                "profile config exceeds {MAX_CONFIG_BYTES} bytes: {}",
+                path.display()
+            )));
+        }
+        let text = String::from_utf8(bytes).map_err(|error| {
             fail(format!(
                 "cannot read profile config {}: {error}",
                 path.display()
             ))
         })?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(fail(format!(
-            "profile config exceeds {MAX_CONFIG_BYTES} bytes: {}",
-            path.display()
-        )));
-    }
-    let text = String::from_utf8(bytes).map_err(|error| {
-        fail(format!(
-            "cannot read profile config {}: {error}",
-            path.display()
-        ))
-    })?;
-    let document: Document = serde_json::from_str(&text).map_err(|error| {
-        fail(format!(
-            "cannot read profile config {}: {error}",
-            path.display()
-        ))
-    })?;
+        text
+    } else {
+        path = cwd.join(SHARED_PROFILE_PATH);
+        String::new()
+    };
+    let local = local_exists
+        .then(|| json_document(&text, &path))
+        .transpose()?;
+    let document: Document =
+        serde_json::from_value(merged_document(shared, local)).map_err(|error| {
+            fail(format!(
+                "cannot read profile config {}: {error}",
+                path.display()
+            ))
+        })?;
     if document.schema != SCHEMA {
         return Err(fail(format!(
             "profile config must use schema {SCHEMA:?} and an object of profiles"
@@ -1804,6 +2099,9 @@ pub(crate) fn configuration_root(
         }
     }
     for candidate in &candidates {
+        if candidate.join(SHARED_PROFILE_PATH).exists() {
+            return Ok(candidate.clone());
+        }
         let path = candidate.join(PROFILE_PATH);
         match fs::symlink_metadata(&path) {
             Ok(_) => return Ok(candidate.clone()),
@@ -3781,6 +4079,65 @@ mod tests {
         .expect_err("ad-hoc launch refused");
         require_permission_bypass("agent \"lane\" launch", "codex", &["--yolo".to_owned()])
             .expect("ad-hoc launch with flag");
+    }
+    #[test]
+    fn shared_profiles_merge_local_fields_and_dead_models_refuse() {
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-shared-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let git = |args: &[&str]| {
+            assert!(Command::new(SYSTEM_GIT)
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success())
+        };
+        assert!(Command::new(SYSTEM_GIT)
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(root.join(".gitignore"), ".agentctl/\n").unwrap();
+        fs::write(root.join(SHARED_PROFILE_PATH),
+            r#"{"schema":"agentctl-profiles/v1","profiles":{"lane":{"harness":"codex","mode":"interactive","model":"shared-model","argv":["--yolo"]}}}"#).unwrap();
+        assert!(load_profiles(&root, false)
+            .unwrap_err()
+            .to_string()
+            .contains("not tracked"));
+        git(&["add", SHARED_PROFILE_PATH]);
+        assert_eq!(
+            load_profiles(&root, false).unwrap().1["lane"]
+                .model
+                .as_deref(),
+            Some("shared-model")
+        );
+        let directory = root.join(".agentctl");
+        fs::create_dir(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(
+            root.join(PROFILE_PATH),
+            r#"{"schema":"agentctl-profiles/v1","profiles":{"lane":{"env":{"HOST_ONLY":"1"}}}}"#,
+        )
+        .unwrap();
+        fs::set_permissions(root.join(PROFILE_PATH), fs::Permissions::from_mode(0o600)).unwrap();
+        let profile = &load_profiles(&root, false).unwrap().1["lane"];
+        assert_eq!(profile.model.as_deref(), Some("shared-model"));
+        assert_eq!(profile.environment, ["HOST_ONLY=1"]);
+        let fake = root.join("muse");
+        fs::write(&fake, "#!/bin/sh\nprintf 'live-model\\n'\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        probe_muse_model_with(&fake, "live-model").unwrap();
+        assert!(probe_muse_model_with(&fake, "dead-model")
+            .unwrap_err()
+            .to_string()
+            .contains("not in the live catalogue"));
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 

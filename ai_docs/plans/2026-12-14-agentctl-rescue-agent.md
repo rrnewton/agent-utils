@@ -250,3 +250,25 @@ named row field. A week with no findings proves cost only, not
 detection; the scripted drill remains the detection evidence. The
 report names sweep count, model turns woken, and each false wake, and
 the owner sees it before any restart discussion. Unattended stays off.
+
+### Why it did not heal, and the aggressive sequence
+
+Live audit 2026-12-15: the sweep was running hourly in the installed
+watcher, but no `--health-monitor` was configured, the notice fallback
+named an absent agent, recheck was always missing, and no restart code
+existed by design. Detection without a recipient or an effect cannot heal.
+
+The sequence now is: deterministic transcript status and typed error in
+every row; a first coordinator finding schedules a five-minute recheck,
+and the same finding then completes the proof bundle. An emergency
+recovery agent may act only on that rechecked row: smoke-probe candidate
+models with `scripts/model_smoke.py` (one tiny sum, words in and out,
+latency; catalogue presence alone is not servability), pick the first
+working model in the tracked profile's order, write the handoff from the
+transcript tail and queues, then turnover the coordinator under the same
+name and mailbox and verify a completed turn before reporting. Two or
+more failure-typed lanes with a healthy coordinator stay a coordinator
+decision; a rechecked coordinator plus dead lanes is a team turnover,
+coordinator first, lanes by turnover rather than en masse. Rate limits,
+audit log and kill switch from the safeguards above still bind, and the
+effect itself lands only with its disposable drill.

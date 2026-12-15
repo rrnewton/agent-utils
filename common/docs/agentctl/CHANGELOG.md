@@ -5,6 +5,42 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.19.0] - 2026-12-15
+
+### Changed
+
+- Tracked profiles, recovery turnover and cloud health (#3104, #3100).
+
+## [0.19.0] - 2026-12-15
+
+### Changed
+
+- Tracked profiles, recovery turnover and cloud health (#3104, #3100).
+
+## [0.19.0] - 2026-12-15
+
+### Changed
+
+- Tracked profiles, recovery turnover and cloud health (#3104, #3100).
+
+## [0.19.0] - 2026-12-15
+
+### Changed
+
+- Tracked profiles, recovery turnover and cloud health (#3104, #3100).
+
+## [0.19.0] - 2026-12-15
+
+### Changed
+
+- Tracked profiles, recovery turnover and cloud health (#3104, #3100).
+
+## [0.19.0] - 2026-12-15
+
+### Changed
+
+- Tracked profiles, recovery turnover and cloud health (#3104, #3100).
+
 ## [0.18.2] - 2026-12-15
 
 ### Fixed
