@@ -7,6 +7,9 @@ Older changes are in the git history. If your team went down, start with the
 
 ## Week of 2026-12-13 (Dec 13-19)
 
+**agentctl**
+- `watch` and `watch-agents` now drain a queue holding only `inflight/` items, which every pass used to skip because nothing was pending, so an item a dead drainer claimed is quarantined as possibly submitted and never retyped, a live claim stays with its owner, and an item whose stamps prove no input began returns to pending and is typed by the same pass; each `queue_drains` row gains `inflight`, `inflight_remaining`, and `quarantined`, `typed` counts only prompts the pass itself confirmed in `processed/` instead of everything that left pending, and `--check-only` reports the inflight items without changing anything on disk (#1434 inflight-only-queue-recovery).
+
 **agent-teams**
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).
 

@@ -6440,6 +6440,16 @@ pub(crate) fn pending_prompts(root: &Path) -> AgentResult<Vec<(String, Option<u6
     Ok(prompts)
 }
 
+/// The identifiers of the prompts a drain has claimed in `inflight/`, sorted by name: what a
+/// watcher needs to know that a queue holds work only a drain can settle, even when nothing
+/// is pending (#1434 inflight-only-queue-recovery). Empty when the queue does not exist yet.
+/// This only lists the directory; whether a claim is live is recovery's judgement, made
+/// under the delivery lock.
+pub(crate) fn inflight_prompts(root: &Path) -> AgentResult<Vec<String>> {
+    let directories = agent_queue::queue::QueueDirectories::new(root);
+    Ok(identifiers_if_directory(&directories.inflight)?)
+}
+
 /// Take the prompt `message_id` back out of the queue's inbox, untyped, and say whether it was
 /// there to take. It holds the queue's delivery lock, which a drain holds to claim and commit
 /// each item (#1480), so a prompt still in the inbox is either taken out or claimed, never

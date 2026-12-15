@@ -8225,15 +8225,42 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                 let remaining = row["remaining"].as_u64().unwrap_or(0);
                 let stale = row["stale"] == true;
                 let held_by = held_by_words(&row, remaining);
+                // #1434: a queue with nothing pending can still hold claimed
+                // work, so say what the pass found in flight and what it did
+                // with it instead of reporting a silent zero.
+                let ids = |key: &str| -> Vec<&str> {
+                    row[key]
+                        .as_array()
+                        .map(|items| items.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default()
+                };
+                let inflight = ids("inflight");
+                let mut recovered = String::new();
+                if !inflight.is_empty() {
+                    recovered = format!("; {} in flight ({})", inflight.len(), inflight.join(", "));
+                    for (key, words) in [
+                        ("quarantined", "quarantined as possibly submitted"),
+                        ("inflight_remaining", "still in flight"),
+                    ] {
+                        let named = ids(key);
+                        if !named.is_empty() {
+                            recovered.push_str(&format!(
+                                ", {} {words} ({})",
+                                named.len(),
+                                named.join(", ")
+                            ));
+                        }
+                    }
+                }
                 findings.push(finding(
                     "queue",
                     &name,
                     remaining == 0 || !stale,
                     if options.check_only {
-                        format!("{} prompt(s) queued{age}", row["queued"])
+                        format!("{} prompt(s) queued{age}{recovered}", row["queued"])
                     } else {
                         format!(
-                            "{} prompt(s) queued{age}; typed {} this pass, {remaining} still pending{}{held_by}",
+                            "{} prompt(s) queued{age}; typed {} this pass, {remaining} still pending{}{held_by}{recovered}",
                             row["queued"],
                             row["typed"],
                             if stale { " (past the stale threshold)" } else { "" }

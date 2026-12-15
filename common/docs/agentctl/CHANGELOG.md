@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.1] - 2026-12-15
+
+### Fixed
+
+- `watch` and `watch-agents` drain a queue holding only `inflight/` items
+  (#1434 inflight-only-queue-recovery). Every pass used to skip an agent
+  with nothing pending, and recovery runs inside the drain, so an item a
+  dead drainer claimed waited in flight until an unrelated send touched
+  the same queue. The selection now lists `inflight/` too and lets the
+  existing drain judge the claims under the delivery lock: a dead
+  claimant's item is quarantined as possibly submitted and never retyped,
+  a live claim stays with its owner, and an item whose stamps prove no
+  input began returns to pending and is typed by the same pass. Each
+  `queue_drains` row gains `inflight`, `inflight_remaining`, and
+  `quarantined`, the queue finding names them, and `typed` counts only
+  prompts the pass itself confirmed in `processed/` rather than everything
+  that left pending. `--check-only` reports the inflight items without
+  changing anything on disk. Rust edition; the Python edition refuses
+  `watch` and `watch-agents` whole, as before. No harness cell moves.
+
 ## [0.17.0] - 2026-12-15
 
 ### Added

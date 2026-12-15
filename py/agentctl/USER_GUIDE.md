@@ -3982,6 +3982,13 @@ send does. The watcher that
 types them is `watch-agents` (the unit teams actually run): every pass drains
 each interactive agent's queue and reports `queue_drains`, with a prompt past
 `--queue-stale-minutes` keeping the pass not ok; `watch` runs the same drain.
+A queue holding only `inflight/` items gets that drain too (#1434
+inflight-only-queue-recovery), because recovery runs inside it. An item whose
+claimant died is quarantined as possibly submitted and never retyped, a live
+claim stays with its owner, and an item whose stamps prove no input began
+returns to pending and is typed by the same pass. Each `queue_drains` row
+names the inflight items the pass found, quarantined, and left in flight, and
+`--check-only` reports them without changing anything on disk.
 A stale queue held by a refusal that types nothing (an unreadable composer, a
 refused recipient check, a draft in the editor; not a busy agent) is also
 escalated by `watch-agents`, once per hold, at watcher lock rank.

@@ -17844,14 +17844,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent::pending_prompts(&queue)
     }
 
-    /// Drain every interactive agent's pending queue once, bounded per agent
+    /// Drain every interactive agent's queue once, bounded per agent
     /// (#804 agentctl-queue-only-drain): a queued prompt is typed at once when its
     /// agent is idle, and at the next tool boundary when a Muse or Claude Code
-    /// agent is working (deliver-while-working). With `check_only`, nothing is
-    /// typed and the rows only report. Each row names the agent, how many were
-    /// queued and typed, how many remain, and the oldest prompt's age in seconds;
-    /// `stale` marks a remainder older than `stale`. Headless agents are left to
-    /// their own wake path. This is the one drain both watchers run.
+    /// agent is working (deliver-while-working). A queue holding only `inflight/`
+    /// items is drained too (#1434 inflight-only-queue-recovery), because recovery
+    /// runs inside the drain: a dead claimant's item is quarantined as possibly
+    /// submitted and never retyped, a live claim is left to its owner, and an item
+    /// whose stamps prove it was never typed goes back to pending and is typed by
+    /// this same pass. With `check_only`, nothing is typed, nothing on disk
+    /// changes, and the rows only report. Each row names the agent, how many were
+    /// queued and typed, how many remain, the oldest pending prompt's age in
+    /// seconds, and the inflight items the pass found, quarantined, and left in
+    /// flight; `stale` marks a remainder older than `stale`. Headless agents are
+    /// left to their own wake path. This is the one drain both watchers run.
     pub fn drain_pending(
         &self,
         stale: std::time::Duration,
@@ -17942,7 +17948,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let Ok(pending) = self.pending_prompts(name) else {
                 continue;
             };
-            if pending.is_empty() {
+            // Nothing pending is not nothing to do (#1434): an item a drainer
+            // claimed and then died holding sits in `inflight/` until some drain
+            // recovers it, and recovery is inside the drain this pass would
+            // otherwise skip. Listing the directory is all the selection does.
+            // Whether a claim is live, and what its stamps prove, stays
+            // recovery's judgement under the delivery lock.
+            let Ok(queue) = self.queue(name) else {
+                continue;
+            };
+            let Ok(inflight) = agent::inflight_prompts(&queue) else {
+                continue;
+            };
+            if pending.is_empty() && inflight.is_empty() {
                 if !expired.is_empty() {
                     rows.push(json!({
                         "name": name,
@@ -17954,17 +17972,42 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         "drain_error": null,
                         "blocked": null,
                         "expired": expired,
+                        "inflight": inflight,
+                        "inflight_remaining": [],
+                        "quarantined": [],
                     }));
                 }
                 continue;
+            }
+            // Every prompt this pass is answerable for. What the row calls typed
+            // and quarantined is read back from where these ended up, so a
+            // recovered item the pass then typed counts as typed, a quarantined
+            // one never does, and a filing the transcript reclassified as
+            // delivered — typed by an earlier drain, not this one — counts as
+            // neither.
+            let mut selected: Vec<String> = pending.iter().map(|(id, _)| id.clone()).collect();
+            for id in &inflight {
+                if !selected.contains(id) {
+                    selected.push(id.clone());
+                }
             }
             let oldest_seconds = pending
                 .iter()
                 .filter_map(|(_, at)| *at)
                 .min()
                 .map(|at| now_millis.saturating_sub(at) / 1000);
-            let (typed, remaining, drain_error, blocked, blocked_id) = if check_only {
-                (0, pending.len(), None, None, None)
+            let outcome = if check_only {
+                // Reporting only: the inflight items are named as found, and
+                // the queue on disk is exactly as the pass found it.
+                (
+                    0,
+                    pending.len(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    inflight.clone(),
+                )
             } else {
                 let drained = self.drain(
                     name,
@@ -18033,14 +18076,25 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             .unwrap_or(remaining);
                     }
                 }
+                let settled_in = |phase: &str| -> Vec<String> {
+                    selected
+                        .iter()
+                        .filter(|id| queue.join(phase).join(format!("{id}.json")).is_file())
+                        .cloned()
+                        .collect()
+                };
                 (
-                    pending.len().saturating_sub(remaining),
+                    settled_in("processed").len(),
                     remaining,
                     drain_error,
                     blocked,
                     blocked_id,
+                    settled_in("failed"),
+                    agent::inflight_prompts(&queue).unwrap_or_else(|_| inflight.clone()),
                 )
             };
+            let (typed, remaining, drain_error, blocked, blocked_id, quarantined, inflight_left) =
+                outcome;
             // The prompt the drain stopped at, and how long it has waited (#2804): watch names
             // it with the reason. A prompt delivered or filed since has no age here.
             let blocked_age_seconds = blocked_id.as_ref().and_then(|id| {
@@ -18063,6 +18117,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "drain_error": drain_error,
                 "blocked": blocked,
                 "expired": expired,
+                "inflight": inflight,
+                "inflight_remaining": inflight_left,
+                "quarantined": quarantined,
             }));
         }
         rows
@@ -35815,6 +35872,8 @@ fi
     mod identity;
     /// Row idle clocks, headless ends and the bounded timeline (#2990).
     mod idle_rows;
+    /// Watch-pass recovery of a queue holding only inflight items (#1434).
+    mod inflight_recovery;
     /// Supported launch-argument changes on a registered agent (#2558).
     mod launch_args;
     /// Launch specs written at start, read at adopt and anchor, and replayed by revive.
