@@ -734,6 +734,42 @@ PINS: tuple[Pin, ...] = (
         ),
     ),
     Pin(
+        "chat-binding-health-check-seconds",
+        "how often a turning chat owner loop recomputes binding health (#3056)",
+        code=(
+            Site(
+                "rs/agentctl/src/chat_runtime/binding_health.rs",
+                r"(?m)^pub\(crate\) const BINDING_HEALTH_CHECK_INTERVAL: Duration = Duration::from_secs\((?P<value>[\d_]+)\);$",
+                "the Rust check interval",
+            ),
+        ),
+        docs=(
+            Site(
+                "rs/agentctl/src/embedded_chat_userguide.md",
+                r"recomputes\s+every\s+(?P<value>[A-Za-z\d,]+)\s+seconds\s+of\s+loop\s+progress",
+                "the check interval the chat guide states",
+            ),
+        ),
+    ),
+    Pin(
+        "chat-binding-health-heartbeat-seconds",
+        "how long a turning chat owner loop may leave binding health unwritten (#3056)",
+        code=(
+            Site(
+                "rs/agentctl/src/chat_runtime/binding_health.rs",
+                r"(?m)^pub\(crate\) const BINDING_HEALTH_HEARTBEAT: Duration = Duration::from_secs\((?P<value>[\d_]+)\);$",
+                "the Rust heartbeat",
+            ),
+        ),
+        docs=(
+            Site(
+                "rs/agentctl/src/embedded_chat_userguide.md",
+                r"rewrites\s+at\s+the\s+first\s+check\s+(?P<value>[A-Za-z\d,]+)\s+seconds\s+or\s+more\s+after\s+its\s+last\s+write",
+                "the heartbeat the chat guide states",
+            ),
+        ),
+    ),
+    Pin(
         "chat-feedback-ids-per-scan",
         "the unavailable reply IDs one chat capture keeps in each of its lists",
         code=(

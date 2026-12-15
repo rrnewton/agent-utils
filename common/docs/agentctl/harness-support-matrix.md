@@ -1243,7 +1243,12 @@ terminal and is restricted regardless), and any `AGENTCLOUD_SESSION_ID`
 restricts, matched to a record or not; an unregistered unknown harness
 at a foreground terminal with neither variable set is the console
 proof's existing limit. `rename`'s binding guard is mirrored in the Python
-edition; the chat commands themselves stay Rust-only (below).
+edition; the chat commands themselves stay Rust-only (below). Binding
+health (#3056 chat-binding-health) changes no cell: `chat binding-health`
+and the running bridge's `binding-health.json` report durable record
+state for every bound agent alike, with no pane probe, so no harness
+gains or loses support. Both editions stamp the advisory ended time
+when they end a binding.
 
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
@@ -1831,7 +1836,9 @@ differential lockstep for the interactive core, but it is not identical:
   refusal, `--move-bindings` / `--end-bindings` in the shared rename
   journal, bridge notices) is mirrored here, because rename is
   interactive core and a Python rename must not strand a Rust bridge's
-  bindings.
+  bindings. `chat binding-health` and its published file (#3056
+  chat-binding-health) are Rust-only with the bridge; a Python rename
+  ending a binding stamps the same advisory `ended_at_millis`.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form
   adapters are likewise Claude and Codex only

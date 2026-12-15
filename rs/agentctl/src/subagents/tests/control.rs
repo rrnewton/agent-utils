@@ -1376,6 +1376,8 @@ fn list_order_matches_tab_order_under_the_owner_policy() {
             replaced_notice_body: None,
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         }
     };
     state

@@ -1302,6 +1302,25 @@ impl AgentRecord {
             .unwrap_or_default()
     }
 
+    /// [`Self::former_tokens`] only when the stored shape is the
+    /// one writers produce: absent, or an array of strings. A
+    /// reader claiming an agent missing (#3056) must not turn
+    /// unreadable identity evidence into no former tokens.
+    fn former_tokens_checked(&self) -> Option<Vec<String>> {
+        let value = match &self.nested {
+            Some(nested) => nested.extensions().get(FORMER_TOKENS),
+            None => self.extra.get(FORMER_TOKENS),
+        };
+        match value {
+            None => Some(Vec::new()),
+            Some(Value::Array(tokens)) => tokens
+                .iter()
+                .map(|token| token.as_str().map(str::to_owned))
+                .collect(),
+            Some(_) => None,
+        }
+    }
+
     /// Record that this generation replaces one whose token was `previous`, when `referenced`
     /// says an edge or the designation names that token (or earlier ones were already kept), and
     /// carry the edges a nested row kept in its extensions into the flat record a revive writes.
@@ -1515,6 +1534,85 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
         registry: registry_path,
         parents,
     }
+}
+
+/// How completely one registry read saw the registered records
+/// (#3056 chat-binding-health). `Missing` may be claimed only from
+/// `Ok`: a corrupt record is not proof an agent was deleted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RegistryCompleteness {
+    /// Every registered record read and validated.
+    Ok,
+    /// The registry listed, but at least one record did not read
+    /// (corrupt, loose, or gone between the list and its read).
+    Partial,
+    /// No registry could be read at all: absent, not private, or
+    /// uninspectable. Absence is unavailable here, not an empty
+    /// fleet, so a reader pointed at the wrong place claims nobody
+    /// missing.
+    Unavailable,
+}
+
+/// One record as binding health needs it: identity and record state
+/// only, none of the tree's display, parent, or ordering facts.
+#[derive(Clone, Debug)]
+pub(crate) struct BindingRegistryAgent {
+    /// Registered name.
+    pub name: String,
+    /// Current generation token. Never published raw by the caller.
+    pub token: String,
+    /// Earlier tokens, from revives.
+    pub former_tokens: Vec<String>,
+    /// Recorded lifecycle, raw.
+    pub lifecycle: String,
+}
+
+/// The narrow binding-health registry read (#3056): the same strict
+/// per-record read as the tree, in registered-name order, with the
+/// completeness the tree view discards. Error text is dropped, so
+/// no path or record words can reach a published document.
+pub(crate) fn binding_registry(
+    registry: &Path,
+) -> (RegistryCompleteness, Vec<BindingRegistryAgent>) {
+    if matches!(
+        fs::symlink_metadata(registry),
+        Err(error) if error.kind() == io::ErrorKind::NotFound
+    ) {
+        return (RegistryCompleteness::Unavailable, Vec::new());
+    }
+    let Ok(names) = registered_names_at(registry) else {
+        return (RegistryCompleteness::Unavailable, Vec::new());
+    };
+    let mut agents = Vec::with_capacity(names.len());
+    let mut complete = true;
+    for name in &names {
+        match read_record_at(registry, name) {
+            Ok(record) => {
+                // A bad former-token shape keeps the readable
+                // current token, but the read is partial: no
+                // unmatched token may be called missing.
+                let former_tokens = record.former_tokens_checked().unwrap_or_else(|| {
+                    complete = false;
+                    record.former_tokens()
+                });
+                agents.push(BindingRegistryAgent {
+                    name: record.name.clone(),
+                    token: record.token.clone(),
+                    former_tokens,
+                    lifecycle: record.lifecycle.clone(),
+                });
+            }
+            Err(_) => complete = false,
+        }
+    }
+    (
+        if complete {
+            RegistryCompleteness::Ok
+        } else {
+            RegistryCompleteness::Partial
+        },
+        agents,
+    )
 }
 
 /// The node `edge` names among `nodes`, when the edge belongs to `registry`.

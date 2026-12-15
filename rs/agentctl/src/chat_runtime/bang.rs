@@ -141,6 +141,20 @@ pub struct ThreadBinding {
     /// exactly as for the replaced-notice source above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_notice: Option<PendingBindingNotice>,
+    /// When the ending was durably recorded, Unix milliseconds
+    /// (#3056 chat-binding-health). Advisory display history only:
+    /// legacy rows and rows an older writer rewrote lack it, so no
+    /// routing, guard, notice, or repair decision ever reads it.
+    /// A sweep time is when the bridge ended the row, not when the
+    /// agent stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_millis: Option<u64>,
+    /// The thread that superseded this one (#3056), kept after the
+    /// replaced notice is sent. Separate from `replaced_by`, which
+    /// is notice-owed state and is cleared once that notice no
+    /// longer needs regeneration. Advisory like `ended_at_millis`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by_thread_id: Option<String>,
 }
 
 /// Whether `body` is a #2713 replaced-thread notice (the one post a
@@ -155,6 +169,16 @@ impl ThreadBinding {
     /// Whether owner messages in this thread route to the bound agent.
     pub fn is_active(&self) -> bool {
         self.state == "active"
+    }
+
+    /// Record one ending and its advisory time together, so the
+    /// caller saves both in the same atomic bindings rewrite.
+    /// Callers end only active rows, so a rerun never restamps an
+    /// ending an earlier write recorded.
+    pub(crate) fn mark_ended(&mut self, reason: &str, at_millis: u64) {
+        self.state = "ended".to_owned();
+        self.ended_reason = Some(reason.to_owned());
+        self.ended_at_millis = Some(at_millis);
     }
 }
 
@@ -1788,6 +1812,8 @@ mod tests {
             replaced_notice_body: None,
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         state
             .save_thread_bindings(&[

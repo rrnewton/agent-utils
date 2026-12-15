@@ -40,6 +40,7 @@ use crate::error::AdapterErrorKind;
 use crate::stale_composer::{HerdrComposerPane, StaleComposer};
 use crate::subagents::{ManagedAgents, ManagedApi};
 
+mod binding_health;
 pub mod channel_lock;
 pub(crate) mod gap_reconcile;
 #[cfg(test)]
@@ -57,6 +58,7 @@ mod repoint;
 mod sender_grants;
 mod who_probe;
 
+pub use binding_health::{binding_health, BindingHealthReport};
 pub use repoint::{repoint, validate_target as validate_repoint_target};
 pub use sender_grants::{grant, grant_limit, grants, revoke};
 
@@ -6675,6 +6677,10 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
         let state = &mut state;
         let started = Instant::now();
         health.pass_started(started);
+        // After any repoint and before the pass (#3056): binding
+        // health names the target this pass serves, and a target
+        // that then fails before its first round still published.
+        health.beat(state);
         // A headless coordinator has no pane for the pane loop to read. Its reply mode is
         // decided per prompt from its followed event log (#1974), but the other per-target
         // settings are chosen at startup and at a repoint, so a coordinator restarted in the
@@ -6774,6 +6780,9 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
     if result.is_ok() {
         health.clear(&state);
     }
+    // One last changed-revision check (#3056); an unchanged file
+    // keeps its old clock and goes stale on schedule.
+    health.publish_binding_health(&state, true);
     state.flush_short_refs();
     result
 }
@@ -7046,6 +7055,11 @@ struct ServiceHealth {
     stall_after: Option<Duration>,
     /// When `owner-loop-alive` was last written.
     alive_written: Option<Instant>,
+    /// The binding-health writer (#3056), kept across passes so a
+    /// restarted pass neither rewrites at once nor forgets the
+    /// revision the file already carries.
+    binding_health: chat_runtime::binding_health::BindingHealthPublisher,
+    binding_health_failed: bool,
 }
 
 impl ServiceHealth {
@@ -7060,6 +7074,8 @@ impl ServiceHealth {
             heartbeat: Arc::new(LoopHeartbeat::new()),
             stall_after: None,
             alive_written: None,
+            binding_health: chat_runtime::binding_health::BindingHealthPublisher::default(),
+            binding_health_failed: false,
         }
     }
 
@@ -7074,8 +7090,11 @@ impl ServiceHealth {
         self
     }
 
-    /// The owner loop is turning: beat the heartbeat, and touch `owner-loop-alive` at most every
-    /// [`OWNER_LOOP_ALIVE_INTERVAL`].
+    /// The owner loop is turning: beat the heartbeat, touch `owner-loop-alive` at most every
+    /// [`OWNER_LOOP_ALIVE_INTERVAL`], and publish binding health when due (#3056). The
+    /// watchdog beats first, so a slow snapshot is loop time the watchdog can still see.
+    /// Rounds, backoff, and the point before each pass all beat, so a target that fails
+    /// before the first round still publishes; a bridge refused before the loop does not.
     fn beat(&mut self, state: &BridgeState) {
         self.heartbeat.beat();
         if self
@@ -7084,6 +7103,29 @@ impl ServiceHealth {
         {
             state.note_owner_loop_alive(self.stall_after);
             self.alive_written = Some(Instant::now());
+        }
+        self.publish_binding_health(state, false);
+    }
+
+    /// One binding-health publish attempt. A failure keeps the old
+    /// file, is logged once, and is tried again at the next check;
+    /// it never stops the loop.
+    fn publish_binding_health(&mut self, state: &BridgeState, final_check: bool) {
+        match self
+            .binding_health
+            .tick(state, &self.registry, Instant::now(), None, final_check)
+        {
+            Ok(true) => self.binding_health_failed = false,
+            Ok(false) => {}
+            Err(error) => {
+                if !self.binding_health_failed {
+                    service_log(format_args!(
+                        "agentctl: binding health could not be published: {error}; \
+                         the previous binding-health.json stands"
+                    ));
+                }
+                self.binding_health_failed = true;
+            }
         }
     }
 
@@ -12600,6 +12642,14 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             .expect("owner-loop-alive written");
         assert!(age < 60_000, "{age}");
         assert_eq!(bound, Some(Duration::from_secs(300)));
+        // #3056: the same beat publishes binding health, an absent
+        // registry as data rather than a loop failure.
+        let published: Value = serde_json::from_slice(
+            &fs::read(root.join("binding-health.json")).expect("binding health published"),
+        )
+        .expect("JSON");
+        assert_eq!(published["schema"], "agentctl-chat-binding-health/v1");
+        assert_eq!(published["bridge"]["registry_status"], "unavailable");
         let stop = Arc::new(StopState::default());
         let stalled = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
@@ -16219,6 +16269,8 @@ arrive after it; chat provider worker panicked"
             replaced_notice_body: (state_name == "ended").then(|| body.clone()),
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         fixture
             .state
@@ -16395,6 +16447,8 @@ arrive after it; chat provider worker panicked"
                 replaced_notice_body: None,
                 opened_by: None,
                 pending_notice: None,
+                ended_at_millis: None,
+                superseded_by_thread_id: None,
             }])
             .expect("save binding");
         crate::chat_runtime::tests::write_rename_journal_fixture(&fixture.registry);
@@ -22108,6 +22162,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
                 replaced_notice_body: None,
                 opened_by: by.map(str::to_owned),
                 pending_notice: None,
+                ended_at_millis: None,
+                superseded_by_thread_id: None,
             }
         };
         state

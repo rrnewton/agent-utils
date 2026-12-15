@@ -5,6 +5,33 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.12.0] - 2026-12-14
+
+### Added
+
+- One bridge publishes its binding truth without tokens
+  (#3056 chat-binding-health), in the Rust edition that owns the chat
+  bridge. `chat binding-health --bridge-state DIR [--json]` computes
+  schema `agentctl-chat-binding-health/v1` fresh and read-only, and a
+  running bridge publishes the same document atomically as
+  `binding-health.json`: checked every 10 seconds of owner-loop
+  progress, rewritten on a revision change and at the first check
+  30 seconds or more after its last write, so staleness shows a stall.
+  Rows are one current row per channel and thread, with token
+  resolution kept in agentctl, missing only from a complete registry
+  read, name-only rows unconfirmed, the route admission would choose,
+  closed ended-reason codes, and request counts that follow
+  `chat health`. Duplicate or unknown rows are anomalies, never a
+  guessed row. No raw token appears even with `--show-tokens`, and no
+  path, request key, text, error, actor, or free-form reason appears
+  at all. Health is durable record state, not proved liveness, and
+  thread-pinned under #2950 agentctl-tab-ordering-policy is not a
+  synonym for healthy; routing and tab order do not change. Endings
+  record advisory `ended_at_millis` in both editions that end a
+  binding, and a replacement keeps `superseded_by_thread_id` after its
+  notice; legacy and older-writer rows stay valid. No harness cell
+  moves.
+
 ## [0.11.1] - 2026-12-14
 
 ### Fixed

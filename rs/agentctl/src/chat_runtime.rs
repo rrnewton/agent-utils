@@ -47,6 +47,7 @@ fn log_reply_metadata(message_id: &str, set: bool) {
 }
 
 pub(crate) mod bang;
+pub(crate) mod binding_health;
 pub(crate) mod gap_reconcile;
 mod grants;
 mod held_replies;
@@ -6784,6 +6785,7 @@ fn end_replaced_bindings(
     replaced: &[(String, String, String, String, String)],
     protect_later_winner: bool,
 ) {
+    let ended_at = unix_millis();
     for (index, (thread_id, root_id, new_thread_id, _, notice_body)) in replaced.iter().enumerate()
     {
         for binding in bindings.iter_mut() {
@@ -6799,9 +6801,9 @@ fn end_replaced_bindings(
                 && binding.is_active()
                 && !later_winner
             {
-                binding.state = "ended".to_owned();
-                binding.ended_reason = Some("replaced".to_owned());
+                binding.mark_ended("replaced", ended_at);
                 binding.replaced_by = Some(new_thread_id.clone());
+                binding.superseded_by_thread_id = Some(new_thread_id.clone());
                 binding.replaced_notice_body = Some(notice_body.clone());
             }
         }
@@ -10874,6 +10876,8 @@ impl BridgeState {
                                             replaced_notice_body: None,
                                             opened_by: Some("owner-bang".to_owned()),
                                             pending_notice: None,
+                                            ended_at_millis: None,
+                                            superseded_by_thread_id: None,
                                         };
                                         binding_candidates.push(binding);
                                         // #2713: one active direct thread per
@@ -11258,11 +11262,11 @@ impl BridgeState {
                     merged.push(binding.clone());
                 }
             }
+            let ended_at = unix_millis();
             for thread_id in &binding_endings {
                 for binding in &mut merged {
                     if &binding.thread_id == thread_id && binding.is_active() {
-                        binding.state = "ended".to_owned();
-                        binding.ended_reason = Some("owner-end".to_owned());
+                        binding.mark_ended("owner-end", ended_at);
                     }
                 }
             }
@@ -19052,8 +19056,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             return Ok(false);
         };
         self.queue_pending_notice(binding)?;
-        binding.state = "ended".to_owned();
-        binding.ended_reason = Some(reason.to_owned());
+        binding.mark_ended(reason, unix_millis());
         Self::set_pending_notice(binding, &format!("end:{}", notice.operation_id), &notice);
         self.save_thread_bindings(&bindings)?;
         self.queue_bang_post(&notice)?;
@@ -19189,8 +19192,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 }
                 RenameBindingsAction::End => {
                     if binding.is_active() {
-                        binding.state = "ended".to_owned();
-                        binding.ended_reason = Some("renamed".to_owned());
+                        binding.mark_ended("renamed", unix_millis());
                         changed = true;
                     }
                     format!(
@@ -19314,8 +19316,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 thread_id: binding.thread_id.clone(),
                 body,
             };
-            binding.state = "ended".to_owned();
-            binding.ended_reason = Some("agent-stopped".to_owned());
+            binding.mark_ended("agent-stopped", unix_millis());
             Self::set_pending_notice(binding, &format!("end:{}", notice.operation_id), &notice);
             ended.push(binding.clone());
             notices.push(notice);
@@ -19402,6 +19403,8 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             replaced_notice_body: None,
             opened_by: policy.opened_by.clone(),
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         // #2713: one active direct thread per agent, as for `!@NAME`: this
         // opener ends the agent's other active bindings in the same locked
@@ -19421,9 +19424,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 && other.is_active()
             {
                 let notice = replaced_thread_notice(other, &new_link);
-                other.state = "ended".to_owned();
-                other.ended_reason = Some("replaced".to_owned());
+                other.mark_ended("replaced", now);
                 other.replaced_by = Some(thread_id.clone());
+                other.superseded_by_thread_id = Some(thread_id.clone());
                 other.replaced_notice_body = Some(notice.body.clone());
                 replaced_threads.push(other.thread_id.clone());
                 notices.push(notice);
@@ -32228,6 +32231,7 @@ fi"#
         let bindings = state.thread_bindings().unwrap();
         assert_eq!(bindings[0].state, "ended");
         assert_eq!(bindings[0].ended_reason.as_deref(), Some("owner-end"));
+        assert!(bindings[0].ended_at_millis.is_some(), "#3056 ended time");
         // A later message in the thread is an ordinary coordinator request again.
         let after = state
             .admit_batch(&bang_batch_at(
@@ -32633,6 +32637,8 @@ fi"#
             replaced_notice_body: None,
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         });
         state.save_thread_bindings(&bindings).unwrap();
         drop(state);
@@ -32815,6 +32821,8 @@ fi"#
             replaced_notice_body: None,
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         state
             .save_thread_bindings(&[
@@ -32924,6 +32932,8 @@ fi"#
             replaced_notice_body: None,
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         state.save_thread_bindings(&[old_binding]).unwrap();
         let snapshot = bang::snapshot(&registry);
@@ -32956,6 +32966,15 @@ fi"#
             .find(|b| b.thread_id.ends_with("old1"))
             .expect("old binding");
         assert_eq!(old.ended_reason.as_deref(), Some("replaced"));
+        assert_eq!(
+            old.ended_at_millis,
+            Some(opened.binding.opened_at_millis),
+            "#3056: the CLI opener's own time"
+        );
+        assert_eq!(
+            old.superseded_by_thread_id.as_deref(),
+            Some(opened.thread_id.as_str())
+        );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -33291,6 +33310,8 @@ fi"#
             replaced_notice_body: None,
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         state.save_thread_bindings(&[old_binding]).unwrap();
         let second = state
@@ -33679,6 +33700,8 @@ fi"#
             replaced_notice_body: Some(stored_body.clone()),
             opened_by: None,
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         };
         state.save_thread_bindings(&[binding]).unwrap();
         drop(state);
@@ -34621,6 +34644,8 @@ fi"#
             replaced_notice_body: None,
             opened_by: opened_by.map(str::to_owned),
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         }
     }
 
@@ -35465,6 +35490,12 @@ fi"#
         assert_eq!(sweep.ended.len(), 1, "the later round ends the dead row");
         assert!(sweep.deferred.is_none());
         assert!(!state.thread_bindings().unwrap()[0].is_active());
+        assert!(
+            state.thread_bindings().unwrap()[0]
+                .ended_at_millis
+                .is_some(),
+            "#3056 sweep time, not stop time"
+        );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -35505,6 +35536,8 @@ fi"#
         let bindings: Vec<bang::ThreadBinding> =
             serde_json::from_value(legacy["bindings"].clone()).unwrap();
         assert_eq!(bindings[0].opened_by, None);
+        assert_eq!(bindings[0].ended_at_millis, None);
+        assert_eq!(bindings[0].superseded_by_thread_id, None);
         #[derive(serde::Deserialize, serde::Serialize)]
         struct OlderThreadBinding {
             channel_id: String,
@@ -35526,13 +35559,26 @@ fi"#
             operation_id: "operation".to_owned(),
             body: "[agentctl] notice".to_owned(),
         });
+        // #3056 advisory history rides the same way: an older
+        // writer drops it, and the row this build reads back is
+        // the same binding with no ended time guessed.
+        current.state = "ended".to_owned();
+        current.ended_reason = Some("replaced".to_owned());
+        current.ended_at_millis = Some(2_000);
+        current.superseded_by_thread_id = Some("spaces/example/threads/t2".to_owned());
         let written = serde_json::to_value(&current).unwrap();
         let older: OlderThreadBinding = serde_json::from_value(written).unwrap();
         assert_eq!(older.agent_name, "worker");
         let rewritten = serde_json::to_value(&older).unwrap();
         assert!(rewritten.get("opened_by").is_none());
         assert!(rewritten.get("pending_notice").is_none());
+        assert!(rewritten.get("ended_at_millis").is_none());
+        assert!(rewritten.get("superseded_by_thread_id").is_none());
         assert_eq!(rewritten["agent_token"], "t-w");
+        let reread: bang::ThreadBinding = serde_json::from_value(rewritten).unwrap();
+        assert_eq!(reread.state, "ended");
+        assert_eq!(reread.ended_at_millis, None);
+        assert_eq!(reread.superseded_by_thread_id, None);
     }
 
     #[test]

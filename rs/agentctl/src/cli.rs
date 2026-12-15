@@ -2887,6 +2887,11 @@ enum ChatCommand {
         after_help = "Examples:\n  agentctl chat unbind --bridge-state ~/.local/state/agentctl/chat --thread spaces/example/threads/abc\n  agentctl chat unbind --bridge-state DIR --thread THREAD --reason \"the user asked to move this conversation\"\n\nEnds the one active binding naming --thread: the binding's state becomes ended durably, the reason records who ended it (cli-end:owner-terminal, cli-end:agent:NAME or cli-end:unproved-caller, plus --reason words when given), and one [agentctl chat bridge] notice posts in the thread saying later messages there go to the coordinator. Prints one JSON object (schema agentctl-chat-unbind/v1): thread_id, agent, ended, reason and notice_posted (whether the notice was posted at once rather than left for the running service).\n\nEnd a binding only if the user has asked you to end it. `agentctl chat open-thread` refuses while the agent has an active binding and prints this command for each one; run it when the user asked for the rebind, then open the new thread. Check bindings first with `agentctl chat bindings NAME`. Exit status: 0 when the binding ended; 1 when the thread has no active binding or the state cannot be read or written; 2 for a usage error."
     )]
     Unbind(ChatUnbind),
+    /// Show one bridge's binding health without tokens, read-only (#3056 chat-binding-health)
+    #[command(
+        after_help = "Examples:\n  agentctl chat binding-health --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat binding-health --bridge coord --json\n\nComputes one bridge's binding truth fresh and writes nothing. A running bridge publishes the same document atomically as binding-health.json in its state directory: its owner loop recomputes every 10 seconds of loop progress, writes when the revision changed, and rewrites at the first check 30 seconds or more after its last write, only trying the state lock, so a file that stops advancing is itself a stall signal. The registry read is --registry (or the nearest .agentctl above the working directory when that default is absent), as for `chat bindings`; pass it when reading another project's bridge. --json prints one document (schema agentctl-chat-binding-health/v1); without it, the same facts as text. Times are Unix milliseconds.\n\nThe document carries as_of_millis, a revision hash of every other published fact (it excludes as_of_millis itself, so a heartbeat with the same facts keeps it, and a request crossing the stalled bound changes it), channel ids, registry status (ok, partial or unavailable; an absent registry is unavailable, never an empty fleet), the bridge target's record health and lifecycle, pending and last actual repoint agents and time, and request counts with the oldest undelivered admission. Undelivered is not delivered and not settled; stalled follows `chat health` (undelivered, not uncertain, admitted 60 seconds ago or more); uncertain is unsettled delivery_uncertain at any age. Rows are one current row per channel and thread, active first, else the last ended row in file order. Duplicate active rows and unknown states are stable-coded anomalies with no row; a duplicate identity tuple suppresses only a duplicated current row. The route is the permanent-owner case: outbound off routes no binding, and an unconfigured or relay channel routes unknown. Row request counts need not sum to the bridge count, because unbound and anomalous threads hold requests too.\n\nA nonempty generation token resolves only by current or former token, never by a reused name. Missing needs a complete registry read; partial or unavailable state leaves a token row unknown. An empty-token row needs no registry: it is name-only and, while active, unconfirmed even when the registry is unavailable, with no holder or lifecycle claimed then, and routes by its stored name as admission does; an active token a complete empty registry cannot answer also keeps the stored name. Health is durable record state, not proved pane liveness: running means the record says running or starting. Thread-pinned under #2950 agentctl-tab-ordering-policy is not a synonym for healthy, and this command changes no routing or tab order. No raw token appears even with --show-tokens, and no path, request key, message text, error, actor or free-form ended reason appears at all; generation is the sha256 marker or null. Read-only; never contacts Herdr or the provider. Exit status: 0 whenever a document is produced, broken bindings included; 1 when the bridge, bindings file, repoint or a request record cannot be read; 2 for a usage error."
+    )]
+    BindingHealth(ChatBindingHealth),
     /// Run one bounded delivery, terminal-capture, and outbound recovery pass; its sends wait for
     /// the agent's lifecycle lock at urgent rank, ahead of watcher waiters and ordinary
     /// waiters in either edition once registered on every gate of its set, across a layout
@@ -3430,6 +3435,16 @@ struct ChatUnbind {
     /// Why the binding ends, recorded after the actor in the ended reason (default: none recorded)
     #[arg(long, value_name = "TEXT")]
     reason: Option<String>,
+}
+
+#[derive(Args)]
+struct ChatBindingHealth {
+    #[command(flatten)]
+    state: ChatState,
+    /// Print one JSON document (schema agentctl-chat-binding-health/v1) instead of the text form;
+    /// the same document the running bridge publishes as binding-health.json
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -10146,6 +10161,17 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             write_json(&result).map_err(Failure::Output)?;
             Ok(0)
         }
+        ChatCommand::BindingHealth(value) => {
+            let report =
+                crate::chat_service::binding_health(&registry, &value.state.dir(&registry))
+                    .map_err(Failure::Chat)?;
+            if value.json {
+                write_json(&report.document).map_err(Failure::Output)?;
+            } else {
+                write_text(&report.text).map_err(Failure::Output)?;
+            }
+            Ok(0)
+        }
         ChatCommand::Reply(value) => {
             let removal = removable_chat_file(&value.file, value.keep_file)?;
             let body = value.read_reply()?;
@@ -13366,6 +13392,82 @@ mod tests {
             "spaces/example/threads/abc",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn chat_binding_health_parses_and_its_help_states_the_contract() {
+        // #3056 chat-binding-health.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "binding-health",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--json",
+        ])
+        .expect("binding-health");
+        let Some(Commands::Chat(Chat {
+            command: ChatCommand::BindingHealth(health),
+        })) = parsed.command
+        else {
+            panic!("expected binding-health command");
+        };
+        assert!(health.json);
+        assert!(
+            Cli::try_parse_from(["agentctl", "chat", "binding-health", "--bridge", "coord",])
+                .is_ok()
+        );
+        // One bridge is required, and both spellings conflict.
+        assert!(Cli::try_parse_from(["agentctl", "chat", "binding-health"]).is_err());
+        assert!(Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "binding-health",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--bridge",
+            "coord",
+        ])
+        .is_err());
+        // The global flag parses; the document ignores it by
+        // construction, which the binary test proves.
+        assert!(Cli::try_parse_from([
+            "agentctl",
+            "--show-tokens",
+            "chat",
+            "binding-health",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--json",
+        ])
+        .is_ok());
+        let help = Cli::command()
+            .find_subcommand_mut("chat")
+            .expect("chat")
+            .find_subcommand_mut("binding-health")
+            .expect("chat binding-health")
+            .render_long_help()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for phrase in [
+            "agentctl-chat-binding-health/v1",
+            "binding-health.json",
+            "every 10 seconds of loop progress",
+            "first check 30 seconds or more after its last write",
+            "not proved pane liveness",
+            "not a synonym for healthy",
+            "No raw token appears even with --show-tokens",
+            "need not sum to the bridge count",
+            "a request crossing the stalled bound changes it",
+            "unconfirmed even when the registry is unavailable",
+            "never contacts Herdr or the provider",
+            "0 whenever a document is produced",
+            "--bridge-state",
+            "--bridge",
+            "--json",
+        ] {
+            assert!(flat.contains(phrase), "{phrase:?} missing from {flat}");
+        }
     }
 
     #[test]

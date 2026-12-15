@@ -300,6 +300,8 @@ fn a_registered_urgent_waiter_is_passed_by_no_ordinary_try_or_sweep() {
             replaced_notice_body: None,
             opened_by: Some("owner-bang".to_owned()),
             pending_notice: None,
+            ended_at_millis: None,
+            superseded_by_thread_id: None,
         }])
         .unwrap();
     let holder = fixture

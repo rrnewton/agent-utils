@@ -26,6 +26,10 @@ const MAX_REQUESTED_BY_BYTES: usize = 256;
 pub(crate) type ValidateTarget<'a> =
     dyn Fn(&str, Option<&str>) -> std::result::Result<Option<String>, String> + 'a;
 
+/// Binding health's repoint facts (#3056): whether a request is pending, and the last repoint
+/// that actually changed the target as `(from, to, applied_at_millis)`.
+pub(super) type BindingHealthRepoint = (bool, Option<(String, String, u64)>);
+
 /// One request to point the bridge at another agent, as `chat repoint` records it.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RepointRequest {
@@ -280,6 +284,32 @@ impl BridgeState {
             }),
             Err(error) => json!({ "unreadable": error.to_string() }),
         }
+    }
+
+    /// Binding health's repoint facts (#3056): whether a request is
+    /// pending, and the last repoint that actually changed the
+    /// target as `(from, to, applied_at_millis)`. A refused or
+    /// same-agent outcome repointed nothing, so it is never the
+    /// last repoint. Actors, panes, reasons, and request keys stay
+    /// in `target.json`. An unreadable document refuses, so health
+    /// never publishes a false absence. Caller holds the state lock.
+    pub(super) fn binding_health_repoint_locked(&self) -> Result<BindingHealthRepoint> {
+        let document = self.read_target_locked()?;
+        Ok((
+            document.pending().is_some(),
+            document
+                .applied
+                .iter()
+                .rev()
+                .find(|outcome| outcome.changed_target())
+                .map(|outcome| {
+                    (
+                        outcome.previous_agent.clone(),
+                        outcome.agent_name.clone(),
+                        outcome.applied_at_millis,
+                    )
+                }),
+        ))
     }
 
     /// The recent repoint outcomes, newest last.

@@ -647,6 +647,10 @@ def test_rename_chat_bindings_move_survives_a_crash_exactly_once(
     unrelated = _chat_binding("other", "other-generation",
                               thread="spaces/example/threads/two",
                               root="spaces/example/messages/root-two")
+    # #3056 advisory history this edition must keep through a rewrite.
+    unrelated.update({"state": "ended", "ended_reason": "replaced",
+                      "ended_at_millis": 2000,
+                      "superseded_by_thread_id": "spaces/example/threads/three"})
     state = _chat_bridge(tmp_path / "bridge-state", [bound, unrelated],
                          extra={"future_document": 7})
     real_remove = _crash_on_journal_remove(manager, monkeypatch)
@@ -719,6 +723,9 @@ def test_rename_chat_bindings_own_only_their_generation(
     real_remove = _crash_on_journal_remove(manager, monkeypatch)
     with pytest.raises(AgentDeliveryError, match="simulated crash"):
         manager.rename("old", "new", bindings="end")
+    # #3056 advisory history, in the same atomic rewrite as the ending.
+    ended_at = _chat_rows(state)[1]["ended_at_millis"]
+    assert isinstance(ended_at, int) and ended_at > 0
     monkeypatch.setattr(manager, "_remove_rename_journal", real_remove)
     # The journal row is affected again on the rerun, with its durable
     # notice source, and no other row is noticed.
@@ -729,6 +736,7 @@ def test_rename_chat_bindings_own_only_their_generation(
     rows = _chat_rows(state)
     assert rows[0]["state"] == "active" and "pending_notice" not in rows[0]
     assert rows[1]["state"] == "ended" and rows[1]["ended_reason"] == "renamed"
+    assert rows[1]["ended_at_millis"] == ended_at  # a rerun never restamps
     assert cast(dict[str, object], rows[1]["pending_notice"])["body"] == (
         "[agentctl] old was renamed to new and this thread's binding to old ended "
         "with the rename. Messages in this thread now go to the coordinator.")

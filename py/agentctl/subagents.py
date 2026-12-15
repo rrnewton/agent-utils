@@ -1457,7 +1457,8 @@ _CHAT_BINDING_STRINGS = (
     "channel_id", "thread_id", "agent_name", "agent_token",
     "root_message_id", "state", "parent_notice_id",
 )
-_CHAT_BINDING_OPTIONAL = ("ended_reason", "replaced_by", "replaced_notice_body", "opened_by")
+_CHAT_BINDING_OPTIONAL = ("ended_reason", "replaced_by", "replaced_notice_body", "opened_by",
+                          "superseded_by_thread_id")
 
 
 def _chat_bindings_document(bridge: Path) -> dict[str, object] | None:
@@ -1482,6 +1483,7 @@ def _chat_bindings_document(bridge: Path) -> dict[str, object] | None:
         raise AgentDeliveryError("thread bindings: bindings is not a list")
     for binding in bindings:
         opened = binding.get("opened_at_millis") if isinstance(binding, dict) else None
+        ended = binding.get("ended_at_millis") if isinstance(binding, dict) else None
         pending = binding.get("pending_notice") if isinstance(binding, dict) else None
         if (not isinstance(binding, dict)
                 or (pending is not None and not (
@@ -1492,6 +1494,9 @@ def _chat_bindings_document(bridge: Path) -> dict[str, object] | None:
                        for key in _CHAT_BINDING_STRINGS)
                 or isinstance(opened, bool) or not isinstance(opened, int)
                 or not 0 <= opened <= 2**64 - 1
+                or (ended is not None and (isinstance(ended, bool)
+                                           or not isinstance(ended, int)
+                                           or not 0 <= ended <= 2**64 - 1))
                 or not isinstance(binding.get("parent_notified"), bool)
                 or any(binding.get(key) is not None
                        and not isinstance(binding.get(key), str)
@@ -11672,6 +11677,10 @@ class ManagedAgents:
                     if binding["state"] == "active":
                         binding["state"] = "ended"
                         binding["ended_reason"] = "renamed"
+                        # Advisory display history (#3056), in the same
+                        # atomic rewrite; a rerun ends no active row, so
+                        # it never restamps an earlier ending.
+                        binding["ended_at_millis"] = int(time.time() * 1000)
                         changed = True
                     body = (f"[agentctl] {old} was renamed to {new} and this thread's "
                             f"binding to {old} ended with the rename. Messages in this "

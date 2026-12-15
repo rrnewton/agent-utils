@@ -314,7 +314,9 @@ read-only (`--all` adds ended ones, `--json` prints a document), across
 every bridge registered for discovery or one named with `--bridge-state`.
 `agentctl chat unbind --bridge-state DIR --thread THREAD` ends one
 binding, records who ended it, and posts an `[agentctl chat bridge]`
-notice in the thread.
+notice in the thread. `agentctl chat binding-health --bridge-state DIR`
+shows every current thread of one bridge and whether its agent still
+answers, without tokens; see "Binding health" below.
 
 Renaming a bound agent is guarded the same way, in both editions:
 `agentctl rename OLD NEW` refuses while OLD has an active binding,
@@ -3890,6 +3892,108 @@ takes a duration back from now (`30m`, `2h`, `7d`) or an RFC 3339 time, and
 `--json` prints every request with times in Unix milliseconds (schema
 `agentctl-chat-latency/v1`). Only requests the bridge retains are counted;
 `chat close` retires a request with its times.
+
+### Binding health
+
+`chat health` is the service verdict and `chat bindings NAME` is one
+agent's bind guard. `chat binding-health` is the bridge-centred read
+model a display or repair tool uses (#3056 chat-binding-health):
+
+```sh
+agentctl --registry ~/project/.agentctl chat binding-health \
+  --bridge-state ~/.local/state/agentctl/project-chat --json
+```
+
+The command computes the document fresh, writes nothing, and contacts
+neither Herdr nor the provider. A running bridge publishes the same
+document atomically as `binding-health.json` in its state directory,
+as it already publishes `short-refs.json`. Its owner loop recomputes
+every 10 seconds of loop progress, writes when the revision changed,
+and rewrites at the first check 30 seconds or more after its last write.
+A reader's stale bound must exceed that heartbeat plus a check and a
+round. The publisher only tries the state lock, so a bind or admission
+batch holding it defers a check and never delays the loop. Rounds,
+failure backoff, and the point before each pass all check, so a target
+that fails before its first round still publishes. A bridge refused before
+the loop, and a bounded `chat tick`, publish nothing. A round can block
+in delivery, so the bounds are loop progress, not wall time: a stalled
+loop lets `as_of_millis` go stale, and that staleness is itself the
+signal. No separate thread freshens the file. The file route serves a
+reader that can configure local bridge files; a reader on another host
+needs its own authenticated push, which this is not.
+
+The document (schema `agentctl-chat-binding-health/v1`, times in Unix
+milliseconds) carries `as_of_millis`, a `revision` hash of every other
+published fact, channel ids, registry status, the bridge target's
+record health and lifecycle, pending and last actual repoint agents
+and time, and request counts. The revision excludes `as_of_millis`
+itself, so a heartbeat with the same facts keeps it; it does not
+exclude the facts read at that time. Undelivered is not delivered and
+not settled. Stalled follows `chat health`: undelivered, not
+uncertain, and admitted 60 seconds ago or more, so a request crossing
+the stalled bound changes the revision with no durable write in
+between, and the next check publishes that fact. Uncertain is
+unsettled `delivery_uncertain` at any age. A
+refused or same-agent repoint outcome is never the last repoint.
+
+Rows are one current row per channel and thread: the active row, else
+the last ended row in file order. Duplicate active rows and a state this
+build does not know are stable-coded anomalies with no row. A duplicate
+identity tuple is always an anomaly, and suppresses the row only when
+the current row itself is duplicated. Each row names its hashed
+`binding_id`, channel, thread,
+and root, state, stored agent, the `sha256:` generation marker or null,
+opened and ended times, a closed ended-reason code, the superseding
+thread, a pending notice, resolution, health, the route admission
+would choose from durable state, and that thread's undelivered count
+and oldest admission. A row counts every retained request in its thread,
+whatever agent it was admitted for. Row counts need not sum to the bridge
+count, because unbound and anomalous threads hold requests too.
+
+Token resolution stays in agentctl. A nonempty token resolves only by
+current or former token, in the order admission picks, never by a reused
+name. Missing needs a complete registry read: a corrupt record makes
+the read `partial` and an unmatched token `unknown`, and an absent or
+unreadable registry is `unavailable`, never an empty fleet, leaving
+every token row unknown. An empty-token row needs no registry: it is
+name-only and, while active, `unconfirmed` even when the registry is
+unavailable, with no holder or lifecycle claimed then, and routes by
+its stored name as admission does. An active token a complete empty
+registry cannot answer also keeps the stored name, because admission
+with no snapshot agents does; a missing token beside other records,
+and every ended row,
+routes to the bridge target. The route is the permanent-owner case: a
+granted sender always goes to the target, outbound off routes no
+binding, and an unconfigured or relay channel routes unknown. It is
+what the rules would choose, not a promise that a down bridge delivers
+anything.
+
+Health is durable record state, not proved pane liveness. `running`
+means the record says `running` or `starting`; every other lifecycle,
+known or future, is `not_running` with the raw word beside it. Say
+"bound, record running", never "connected", without a probe.
+Thread-pinned under #2950 agentctl-tab-ordering-policy is not a synonym
+for healthy: tab order keeps reading active bindings directly, with no
+lifecycle filter, so a not-running or name-only agent can still pin a
+tab, and a stale display file never moves one. This command changes no
+routing, tab order, or alert policy.
+
+No raw token appears even with `--show-tokens`. No path, request key,
+message text, error, actor, pane, or free-form ended reason appears at
+all. Endings now also record an advisory `ended_at_millis` in the same
+atomic bindings write, in both editions that end a binding, and a
+replacement records `superseded_by_thread_id`. Legacy rows keep null, an
+older writer can drop the fields, and no routing or guard reads them.
+`replaced_by` stays
+notice-owed state and is still cleared after its notice. An unreadable
+bindings file, repoint, or request record fails the command and never
+replaces a good published snapshot with a false empty one. Registry
+trouble and broken bindings are data. Exit status: 0 whenever a
+document is produced, 1 when the bridge state cannot be read, 2 for a
+usage error. The registry is `--registry`, as for `chat bindings`; pass
+it when reading another project's bridge. The chat commands are the
+Rust edition's. The Python edition guards its rename against these
+bindings and stamps the same advisory ended time.
 
 ### Stranded requests
 

@@ -63,9 +63,10 @@ pub(crate) use cloud::{
 };
 pub use cloud::{CloudLaunch, CloudTools};
 pub(crate) use control::{
-    acknowledge_team_notice, agent_teams_state_dir, controller_of, declared_team_for_registry,
-    designated_coordinator_name, prune_host_index, registry_tree_view, restore_agent_names,
-    team_declaration_flags, team_undeliverable_notices, tree_order,
+    acknowledge_team_notice, agent_teams_state_dir, binding_registry, controller_of,
+    declared_team_for_registry, designated_coordinator_name, prune_host_index, registry_tree_view,
+    restore_agent_names, team_declaration_flags, team_undeliverable_notices, tree_order,
+    BindingRegistryAgent, RegistryCompleteness,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};

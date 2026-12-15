@@ -1,0 +1,1224 @@
+//! #3056 chat-binding-health fixtures: resolution, completeness,
+//! anomalies, request terms, revision, publishing, and bounds.
+
+use super::*;
+use crate::chat_runtime::tests::{config, indexed_delivery, temporary};
+
+const AS_OF: u64 = 1_000_000;
+
+fn agent(name: &str, token: &str, lifecycle: &str) -> BindingRegistryAgent {
+    BindingRegistryAgent {
+        name: name.to_owned(),
+        token: token.to_owned(),
+        former_tokens: Vec::new(),
+        lifecycle: lifecycle.to_owned(),
+    }
+}
+
+fn binding(thread: &str, name: &str, token: &str) -> bang::ThreadBinding {
+    bang::ThreadBinding {
+        channel_id: "spaces/example".to_owned(),
+        thread_id: format!("spaces/example/threads/{thread}"),
+        agent_name: name.to_owned(),
+        agent_token: token.to_owned(),
+        root_message_id: format!("spaces/example/messages/{thread}"),
+        opened_at_millis: 1_000,
+        state: "active".to_owned(),
+        ended_reason: None,
+        parent_notice_id: bang::parent_notice_id(thread),
+        parent_notified: true,
+        replaced_by: None,
+        replaced_notice_body: None,
+        opened_by: None,
+        pending_notice: None,
+        ended_at_millis: None,
+        superseded_by_thread_id: None,
+    }
+}
+
+fn ended(mut row: bang::ThreadBinding, reason: &str, at: Option<u64>) -> bang::ThreadBinding {
+    row.state = "ended".to_owned();
+    row.ended_reason = Some(reason.to_owned());
+    row.ended_at_millis = at;
+    row
+}
+
+fn bridge_config() -> BridgeConfiguration {
+    let mut config = config();
+    config.agent_name = "coord".to_owned();
+    config
+}
+
+fn doc(
+    bindings: &[bang::ThreadBinding],
+    status: RegistryCompleteness,
+    agents: &[BindingRegistryAgent],
+) -> Value {
+    document(
+        AS_OF,
+        &bridge_config(),
+        (false, None),
+        bindings,
+        &[],
+        status,
+        agents,
+    )
+}
+
+fn ok(bindings: &[bang::ThreadBinding], agents: &[BindingRegistryAgent]) -> Value {
+    doc(bindings, RegistryCompleteness::Ok, agents)
+}
+
+fn row_of<'a>(document: &'a Value, thread: &str) -> &'a Value {
+    let thread_id = format!("spaces/example/threads/{thread}");
+    document["bindings"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|row| row["thread_id"] == thread_id)
+        .unwrap_or_else(|| panic!("no row for {thread_id} in {document}"))
+}
+
+#[test]
+fn tokens_resolve_as_admission_does_and_a_reused_name_is_not_identity() {
+    let mut former = agent("revived", "t-new", "starting");
+    former.former_tokens = vec!["t-old".to_owned()];
+    let mut early = agent("aaa", "t-aaa", "running");
+    early.former_tokens = vec!["t-shared".to_owned()];
+    let document = ok(
+        &[
+            binding("a", "old-name", "t-1"),
+            binding("b", "revived", "t-old"),
+            binding("c", "worker", "t-gone"),
+            binding("d", "worker", ""),
+            binding("e", "whoever", "t-shared"),
+        ],
+        &[
+            early,
+            agent("coord", "t-coord", "running"),
+            agent("new-name", "t-1", "running"),
+            former,
+            agent("worker", "t-other", "running"),
+            agent("zzz", "t-shared", "running"),
+        ],
+    );
+    let renamed = row_of(&document, "a");
+    assert_eq!(renamed["stored_agent_name"], "old-name");
+    assert_eq!(renamed["resolution"]["status"], "resolved");
+    assert_eq!(renamed["resolution"]["via"], "current_token");
+    assert_eq!(renamed["resolution"]["current_agent_name"], "new-name");
+    assert_eq!(renamed["health"], "running");
+    assert_eq!(renamed["admission_route"]["kind"], "bound_agent");
+    assert_eq!(renamed["admission_route"]["agent_name"], "new-name");
+    assert_eq!(renamed["generation"], crate::subagents::token_marker("t-1"));
+    let revived = row_of(&document, "b");
+    assert_eq!(revived["resolution"]["via"], "former_token");
+    assert_eq!(revived["health"], "running", "starting is record-running");
+    // The stored name runs again under another token: still missing.
+    let reused = row_of(&document, "c");
+    assert_eq!(reused["resolution"]["status"], "missing");
+    assert_eq!(reused["health"], "missing");
+    assert_eq!(reused["admission_route"]["kind"], "bridge_target");
+    assert_eq!(reused["admission_route"]["agent_name"], "coord");
+    // An empty token is unconfirmed however healthy the name looks,
+    // and admission still routes by that stored name.
+    let legacy = row_of(&document, "d");
+    assert_eq!(legacy["resolution"]["status"], "name_only");
+    assert_eq!(legacy["resolution"]["via"], "stored_name");
+    assert_eq!(legacy["health"], "unconfirmed");
+    assert_eq!(legacy["generation"], Value::Null);
+    assert_eq!(legacy["admission_route"]["agent_name"], "worker");
+    // No current-before-former precedence: the first record in
+    // registered-name order answering to either is admission's pick.
+    let shared = row_of(&document, "e");
+    assert_eq!(shared["resolution"]["current_agent_name"], "aaa");
+    assert_eq!(shared["resolution"]["via"], "former_token");
+    assert_eq!(document["bridge"]["target"]["health"], "running");
+    let printed = document.to_string();
+    for token in ["t-1", "t-old", "t-gone", "t-shared", "t-coord"] {
+        assert!(!printed.contains(&format!("\"{token}\"")), "{token} leaked");
+    }
+    assert!(!printed.contains("agent_token"));
+}
+
+#[test]
+fn every_lifecycle_is_record_state_and_a_future_word_stays_visible() {
+    let lifecycles = [
+        ("running", "running"),
+        ("starting", "running"),
+        ("stopping", "not_running"),
+        ("stopped", "not_running"),
+        ("launch_failed", "not_running"),
+        ("adopt_failed", "not_running"),
+        ("hibernating", "not_running"),
+    ];
+    let bindings: Vec<_> = lifecycles
+        .iter()
+        .enumerate()
+        .map(|(index, _)| binding(&format!("t{index}"), "worker", &format!("t-{index}")))
+        .collect();
+    let agents: Vec<_> = lifecycles
+        .iter()
+        .enumerate()
+        .map(|(index, (lifecycle, _))| {
+            agent(&format!("agent-{index}"), &format!("t-{index}"), lifecycle)
+        })
+        .collect();
+    let document = ok(&bindings, &agents);
+    for (index, (lifecycle, health)) in lifecycles.iter().enumerate() {
+        let row = row_of(&document, &format!("t{index}"));
+        assert_eq!(row["health"], *health, "{lifecycle}");
+        assert_eq!(row["resolution"]["lifecycle"], *lifecycle);
+        assert_eq!(
+            row["admission_route"]["kind"], "bound_agent",
+            "a resolved binding routes to its agent even when not running"
+        );
+    }
+    // Free-form record words are not a lifecycle the file carries.
+    let document = ok(
+        &[binding("x", "worker", "t-x")],
+        &[agent("worker", "t-x", "gone since tuesday, ask sam")],
+    );
+    assert_eq!(row_of(&document, "x")["health"], "not_running");
+    assert_eq!(
+        row_of(&document, "x")["resolution"]["lifecycle"],
+        Value::Null
+    );
+    assert!(!document.to_string().contains("tuesday"));
+}
+
+#[test]
+fn missing_needs_a_complete_registry() {
+    let rows = [
+        binding("a", "worker", "t-gone"),
+        binding("b", "legacy", ""),
+        binding("c", "coord", "t-coord"),
+        ended(binding("d", "worker", "t-gone"), "owner-end", Some(2_000)),
+    ];
+    let partial = doc(
+        &rows,
+        RegistryCompleteness::Partial,
+        &[agent("coord", "t-coord", "stopped")],
+    );
+    assert_eq!(partial["bridge"]["registry_status"], "partial");
+    assert_eq!(row_of(&partial, "a")["resolution"]["status"], "unknown");
+    assert_eq!(row_of(&partial, "a")["health"], "unknown");
+    assert_eq!(row_of(&partial, "a")["admission_route"]["kind"], "unknown");
+    assert_eq!(
+        row_of(&partial, "a")["admission_route"]["agent_name"],
+        Value::Null
+    );
+    assert_eq!(row_of(&partial, "c")["resolution"]["status"], "resolved");
+    assert_eq!(partial["bridge"]["target"]["health"], "not_running");
+    // A corrupt record elsewhere is not proof the target was deleted.
+    let partial_target = doc(
+        &rows,
+        RegistryCompleteness::Partial,
+        &[agent("other", "t-other", "running")],
+    );
+    assert_eq!(partial_target["bridge"]["target"]["health"], "unknown");
+
+    let unavailable = doc(&rows, RegistryCompleteness::Unavailable, &[]);
+    assert_eq!(unavailable["bridge"]["registry_status"], "unavailable");
+    assert_eq!(unavailable["bridge"]["target"]["health"], "unknown");
+    for thread in ["a", "c"] {
+        assert_eq!(
+            row_of(&unavailable, thread)["resolution"]["status"],
+            "unknown"
+        );
+        assert_eq!(row_of(&unavailable, thread)["health"], "unknown");
+        assert_eq!(
+            row_of(&unavailable, thread)["admission_route"]["kind"],
+            "unknown"
+        );
+    }
+    // An empty token needs no registry, as admission needs none
+    // for it: name-only and unconfirmed even here, with no holder
+    // or lifecycle claimed, routing by the stored name.
+    let legacy = row_of(&unavailable, "b");
+    assert_eq!(legacy["resolution"]["status"], "name_only");
+    assert_eq!(legacy["resolution"]["via"], "stored_name");
+    assert_eq!(legacy["resolution"]["current_agent_name"], Value::Null);
+    assert_eq!(legacy["resolution"]["lifecycle"], Value::Null);
+    assert_eq!(legacy["health"], "unconfirmed");
+    assert_eq!(legacy["admission_route"]["kind"], "bound_agent");
+    assert_eq!(legacy["admission_route"]["agent_name"], "legacy");
+    // An ended row needs no registry to say ended, or where it routes.
+    assert_eq!(row_of(&unavailable, "d")["health"], "ended");
+    assert_eq!(
+        row_of(&unavailable, "d")["admission_route"]["kind"],
+        "bridge_target"
+    );
+
+    // A complete empty registry proves missing, but admission with
+    // no snapshot agents keeps the stored name, so the route does too.
+    let empty = ok(&rows, &[]);
+    assert_eq!(empty["bridge"]["target"]["health"], "missing");
+    assert_eq!(row_of(&empty, "a")["health"], "missing");
+    assert_eq!(
+        row_of(&empty, "a")["admission_route"]["kind"],
+        "bound_agent"
+    );
+    assert_eq!(
+        row_of(&empty, "a")["admission_route"]["agent_name"],
+        "worker"
+    );
+    // Name-only with nobody holding the name still routes by it.
+    assert_eq!(
+        row_of(&empty, "b")["admission_route"]["agent_name"],
+        "legacy"
+    );
+    assert_eq!(row_of(&empty, "b")["resolution"]["lifecycle"], Value::Null);
+}
+
+#[test]
+fn current_rows_anomalies_and_closed_reason_codes() {
+    let mut duplicate = binding("dup", "worker", "t-1");
+    duplicate.root_message_id = "spaces/example/messages/dup2".to_owned();
+    duplicate.opened_at_millis = 2_000;
+    let tuple = ended(binding("tuple", "worker", "t-1"), "owner-end", Some(2_000));
+    let mut strange = binding("strange", "worker", "t-1");
+    strange.state = "paused".to_owned();
+    let mut replaced = ended(binding("old", "worker", "t-1"), "replaced", Some(3_000));
+    replaced.replaced_by = Some("spaces/example/threads/new".to_owned());
+    replaced.superseded_by_thread_id = Some("spaces/example/threads/new".to_owned());
+    let mut second_a = binding("a", "second", "t-1");
+    second_a.opened_at_millis = 2_000;
+    let mut active_b = binding("b", "worker", "t-1");
+    active_b.opened_at_millis = 2_000;
+    let document = ok(
+        &[
+            ended(binding("a", "first", "t-0"), "owner-end", Some(1_500)),
+            ended(
+                second_a,
+                "cli-end:agent:secret-actor: operator words here",
+                None,
+            ),
+            ended(binding("b", "first", "t-0"), "renamed", Some(1_500)),
+            active_b,
+            binding("dup", "worker", "t-1"),
+            duplicate,
+            tuple.clone(),
+            tuple,
+            strange,
+            replaced,
+        ],
+        &[
+            agent("coord", "t-coord", "running"),
+            agent("worker", "t-1", "running"),
+        ],
+    );
+    // Last ended in file order; a legacy row keeps its null time,
+    // and the free-form reason closes to a code.
+    let latest = row_of(&document, "a");
+    assert_eq!(latest["stored_agent_name"], "second");
+    assert_eq!(latest["ended_reason_code"], "cli_end");
+    assert_eq!(latest["ended_at_millis"], Value::Null);
+    assert_eq!(latest["health"], "ended");
+    assert_eq!(latest["admission_route"]["kind"], "bridge_target");
+    assert_eq!(row_of(&document, "b")["state"], "active", "active wins");
+    assert_eq!(row_of(&document, "old")["ended_reason_code"], "replaced");
+    assert_eq!(row_of(&document, "old")["ended_at_millis"], 3_000);
+    assert_eq!(
+        row_of(&document, "old")["superseded_by_thread_id"],
+        "spaces/example/threads/new"
+    );
+    assert_eq!(row_of(&document, "old")["notice_pending"], true);
+    let rows: Vec<_> = document["bindings"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|row| row["thread_id"].as_str().expect("thread").to_owned())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "spaces/example/threads/a",
+            "spaces/example/threads/b",
+            "spaces/example/threads/old"
+        ],
+        "an anomalous thread gets no guessed row"
+    );
+    let codes: Vec<_> = document["anomalies"]
+        .as_array()
+        .expect("anomalies")
+        .iter()
+        .map(|anomaly| {
+            (
+                anomaly["code"].as_str().expect("code").to_owned(),
+                anomaly["thread_id"].as_str().expect("thread").to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        codes,
+        [
+            (
+                "duplicate_active_binding".to_owned(),
+                "spaces/example/threads/dup".to_owned()
+            ),
+            (
+                "duplicate_binding_tuple".to_owned(),
+                "spaces/example/threads/tuple".to_owned()
+            ),
+            (
+                "unknown_binding_state".to_owned(),
+                "spaces/example/threads/strange".to_owned()
+            ),
+        ]
+    );
+    let printed = document.to_string();
+    assert!(!printed.contains("secret-actor"), "actor leaked");
+    assert!(!printed.contains("operator words"), "reason leaked");
+    for (reason, code) in [
+        (Some("owner-end"), "owner_end"),
+        (Some("cli-end:owner-terminal"), "cli_end"),
+        (Some("replaced"), "replaced"),
+        (Some("renamed"), "renamed"),
+        (Some("agent-stopped"), "agent_stopped"),
+        (Some("rebound"), "rebound"),
+        (Some("anything else at all"), "other"),
+        (None, "other"),
+    ] {
+        assert_eq!(ended_reason_code(reason), code);
+    }
+}
+
+fn request(thread: &str, phase: RequestPhase, settled: bool, admitted: u64) -> RequestFact {
+    RequestFact {
+        channel_id: "spaces/example".to_owned(),
+        thread_id: format!("spaces/example/threads/{thread}"),
+        phase,
+        settled,
+        admitted_at_millis: admitted,
+    }
+}
+
+#[test]
+fn request_terms_follow_chat_health_and_rows_need_not_sum() {
+    let document = document(
+        AS_OF,
+        &bridge_config(),
+        (
+            true,
+            Some(("old-coord".to_owned(), "coord".to_owned(), 42_000)),
+        ),
+        &[binding("a", "worker", "t-1")],
+        &[
+            // Exactly the stall bound: health's boundary is inclusive.
+            request("a", RequestPhase::Pending, false, AS_OF - 60_000),
+            request("a", RequestPhase::Submitting, false, AS_OF - 1_000),
+            // Old and uncertain: undelivered and uncertain, not stalled.
+            request("a", RequestPhase::DeliveryUncertain, false, 5_000),
+            // Abandoned and delivered work counts in nothing.
+            request("a", RequestPhase::DeliveryUncertain, true, 1_000),
+            request("a", RequestPhase::Delivered, false, 2_000),
+            // An unbound thread holds the oldest work of all.
+            request("unbound", RequestPhase::Pending, false, 3_000),
+        ],
+        RegistryCompleteness::Ok,
+        &[
+            agent("coord", "t-coord", "running"),
+            agent("worker", "t-1", "running"),
+        ],
+    );
+    assert_eq!(document["bridge"]["requests"]["undelivered"], 4);
+    assert_eq!(document["bridge"]["requests"]["stalled"], 2);
+    assert_eq!(document["bridge"]["requests"]["uncertain"], 1);
+    assert_eq!(
+        document["bridge"]["requests"]["oldest_undelivered_at_millis"],
+        3_000
+    );
+    assert_eq!(row_of(&document, "a")["requests"]["undelivered"], 3);
+    assert_eq!(
+        row_of(&document, "a")["requests"]["oldest_undelivered_at_millis"],
+        5_000
+    );
+    assert_eq!(document["bridge"]["repoint"]["pending"], true);
+    assert_eq!(
+        document["bridge"]["repoint"]["last"]["from_agent"],
+        "old-coord"
+    );
+    assert_eq!(document["bridge"]["repoint"]["last"]["to_agent"], "coord");
+    assert_eq!(document["bridge"]["repoint"]["last"]["at_millis"], 42_000);
+    assert_eq!(document["schema"], BINDING_HEALTH_SCHEMA);
+    assert_eq!(document["as_of_millis"], AS_OF);
+}
+
+#[test]
+fn revision_excludes_as_of_changes_at_the_stalled_bound_and_ids_cannot_be_forged() {
+    let bindings = [binding("a", "worker", "t-1")];
+    let agents = [
+        agent("coord", "t-coord", "running"),
+        agent("worker", "t-1", "running"),
+    ];
+    let first = document(
+        AS_OF,
+        &bridge_config(),
+        (false, None),
+        &bindings,
+        &[],
+        RegistryCompleteness::Ok,
+        &agents,
+    );
+    let later = document(
+        AS_OF + 30_000,
+        &bridge_config(),
+        (false, None),
+        &bindings,
+        &[],
+        RegistryCompleteness::Ok,
+        &agents,
+    );
+    assert_eq!(first["revision"], later["revision"]);
+    assert!(first["revision"]
+        .as_str()
+        .expect("revision")
+        .strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64));
+    let stopped = ok(
+        &bindings,
+        &[
+            agent("coord", "t-coord", "running"),
+            agent("worker", "t-1", "stopped"),
+        ],
+    );
+    assert_ne!(first["revision"], stopped["revision"]);
+    // The revision excludes `as_of_millis` itself, not the facts
+    // read at that time: one waiting request keeps its revision
+    // until the inclusive stalled bound, and crossing that bound
+    // changes it with no durable write in between, so the next
+    // check publishes the stalled fact instead of waiting for a
+    // heartbeat a revision reader would skip.
+    let waiting = [request("a", RequestPhase::Pending, false, AS_OF - 30_000)];
+    let at = |as_of: u64| {
+        document(
+            as_of,
+            &bridge_config(),
+            (false, None),
+            &bindings,
+            &waiting,
+            RegistryCompleteness::Ok,
+            &agents,
+        )
+    };
+    let before = at(AS_OF);
+    let just_before = at(AS_OF + 29_999);
+    let at_bound = at(AS_OF + 30_000);
+    assert_eq!(before["bridge"]["requests"]["stalled"], 0);
+    assert_eq!(before["revision"], just_before["revision"]);
+    assert_eq!(at_bound["bridge"]["requests"]["stalled"], 1);
+    assert_eq!(at_bound["bridge"]["requests"]["undelivered"], 1);
+    assert_ne!(before["revision"], at_bound["revision"]);
+    // Length prefixes: moving a separator between ids changes the id.
+    let mut left = binding("a", "worker", "t-1");
+    left.channel_id = "a/b".to_owned();
+    left.thread_id = "c".to_owned();
+    let mut right = left.clone();
+    right.channel_id = "a".to_owned();
+    right.thread_id = "b/c".to_owned();
+    assert_ne!(binding_id(&left), binding_id(&right));
+    assert_eq!(binding_id(&left), binding_id(&left.clone()));
+}
+
+fn write_record(registry: &Path, name: &str, record: Value) {
+    let dir = registry.join("agents").join(name);
+    fs::create_dir_all(&dir).expect("agent dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("private dir");
+    let path = dir.join("agent.json");
+    fs::write(&path, record.to_string()).expect("record");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private record");
+}
+
+fn write_agent(registry: &Path, name: &str, token: &str, lifecycle: &str) {
+    write_record(
+        registry,
+        name,
+        json!({"schema": 1, "name": name, "token": token, "harness": "claude",
+               "cwd": "/tmp", "created_at": 0, "lifecycle": lifecycle, "arguments": []}),
+    );
+}
+
+/// One bridge and registry on disk. The config target is
+/// `coordinator` in `spaces/example`, as `tests::config` has it.
+fn bridge(name: &str) -> (PathBuf, BridgeState, PathBuf) {
+    let root = temporary(name);
+    let state = BridgeState::initialize(&root, config()).expect("initialize");
+    let registry = temporary(&format!("{name}-registry"));
+    fs::create_dir_all(registry.join("agents")).expect("agents");
+    write_agent(&registry, "coordinator", "t-coord", "running");
+    write_agent(&registry, "worker", "t-worker", "running");
+    (root, state, registry)
+}
+
+#[test]
+fn published_and_fresh_documents_agree_and_nothing_private_rides() {
+    let (root, state, registry) = bridge("binding-health-publish");
+    let keys: Vec<String> = [1, 2]
+        .iter()
+        .map(|&index| {
+            state
+                .admit_batch(&indexed_delivery(index, index))
+                .expect("admission")
+                .new_request_keys
+                .into_iter()
+                .next()
+                .expect("key")
+        })
+        .collect();
+    // Secrets in every store the snapshot reads: request text and
+    // error, binding token and reason, repoint actor and keys.
+    let mut first = state.read_request(&keys[0]).expect("request");
+    first.message.text = "secret message words".to_owned();
+    first.delivery_error = Some("secret delivery error".to_owned());
+    first.admitted_at_millis = 4_000;
+    write_document(&state.request_path(&keys[0]), &first).expect("rewrite request");
+    let mut second = state.read_request(&keys[1]).expect("request");
+    second.phase = RequestPhase::DeliveryUncertain;
+    second.admitted_at_millis = 5_000;
+    write_document(&state.request_path(&keys[1]), &second).expect("rewrite request");
+    state
+        .save_thread_bindings(&[
+            binding("1", "worker", "t-worker"),
+            ended(
+                binding("gone", "worker", "t-worker"),
+                "cli-end:agent:secret-actor: operator words",
+                Some(6_000),
+            ),
+        ])
+        .expect("bindings");
+    write_document(
+        &root.join("target.json"),
+        &json!({
+            "version": 1,
+            "request": {"generation": 3, "agent_name": "worker",
+                        "previous_agent": "coordinator",
+                        "requested_by": "secret-requester", "requested_at_millis": 9_000},
+            "applied": [
+                {"generation": 1, "agent_name": "coordinator", "previous_agent": "earlier-coord",
+                 "requested_by": "secret-requester", "requested_at_millis": 1_000,
+                 "applied_at_millis": 2_000, "applied_by": "service",
+                 "moved": [keys[0].clone()]},
+                {"generation": 2, "agent_name": "worker", "previous_agent": "coordinator",
+                 "requested_by": "secret-requester", "requested_at_millis": 3_000,
+                 "applied_at_millis": 4_000, "applied_by": "service",
+                 "refused": "secret refusal words"}
+            ]
+        }),
+    )
+    .expect("target");
+    let mut publisher = BindingHealthPublisher::default();
+    assert!(publisher
+        .tick(&state, &registry, Instant::now(), Some(AS_OF), false)
+        .expect("publish"));
+    let published: Value =
+        serde_json::from_slice(&fs::read(root.join(BINDING_HEALTH_FILE)).expect("published file"))
+            .expect("JSON");
+    let mut fresh = state
+        .binding_health_document(&registry, Some(AS_OF + 1_000))
+        .expect("fresh");
+    fresh["as_of_millis"] = json!(AS_OF);
+    assert_eq!(published, fresh, "one read model, apart from time");
+    assert_eq!(published["bridge"]["repoint"]["pending"], true);
+    assert_eq!(
+        published["bridge"]["repoint"]["last"]["from_agent"], "earlier-coord",
+        "a refused outcome repointed nothing"
+    );
+    assert_eq!(published["bridge"]["requests"]["undelivered"], 2);
+    assert_eq!(published["bridge"]["requests"]["stalled"], 1);
+    assert_eq!(published["bridge"]["requests"]["uncertain"], 1);
+    assert_eq!(row_of(&published, "1")["requests"]["undelivered"], 1);
+    let printed = fs::read_to_string(root.join(BINDING_HEALTH_FILE)).expect("file text");
+    for secret in [
+        "secret message words",
+        "secret delivery error",
+        "secret-actor",
+        "operator words",
+        "secret-requester",
+        "secret refusal words",
+        "t-worker",
+        "t-coord",
+        &keys[0],
+        &keys[1],
+        &root.display().to_string(),
+        &registry.display().to_string(),
+    ] {
+        assert!(!printed.contains(secret), "{secret:?} leaked into the file");
+    }
+    // A failed read keeps the good file byte for byte.
+    fs::write(root.join("thread-bindings.json"), "{").expect("corrupt bindings");
+    assert!(publisher
+        .tick(
+            &state,
+            &registry,
+            Instant::now(),
+            Some(AS_OF + 60_000),
+            true
+        )
+        .is_err());
+    assert_eq!(
+        fs::read_to_string(root.join(BINDING_HEALTH_FILE)).expect("file stands"),
+        printed
+    );
+    assert!(state
+        .binding_health_document(&registry, Some(AS_OF))
+        .is_err());
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
+}
+
+#[test]
+fn the_publisher_checks_changes_and_heartbeats_on_loop_progress() {
+    let (root, state, registry) = bridge("binding-health-heartbeat");
+    state
+        .save_thread_bindings(&[binding("a", "worker", "t-worker")])
+        .expect("bindings");
+    let start = Instant::now();
+    let mut publisher = BindingHealthPublisher::default();
+    let file = |root: &Path| -> Value {
+        serde_json::from_slice(&fs::read(root.join(BINDING_HEALTH_FILE)).expect("file"))
+            .expect("JSON")
+    };
+    assert!(publisher
+        .tick(&state, &registry, start, Some(AS_OF), false)
+        .expect("first"));
+    assert_eq!(file(&root)["as_of_millis"], AS_OF);
+    // Inside the check interval nothing recomputes, change or not.
+    write_agent(&registry, "worker", "t-worker", "stopped");
+    assert!(!publisher
+        .tick(
+            &state,
+            &registry,
+            start + Duration::from_secs(5),
+            Some(AS_OF + 5_000),
+            false
+        )
+        .expect("too soon"));
+    assert_eq!(row_of(&file(&root), "a")["health"], "running");
+    // The next check sees the other process's registry edit.
+    assert!(publisher
+        .tick(
+            &state,
+            &registry,
+            start + BINDING_HEALTH_CHECK_INTERVAL,
+            Some(AS_OF + 10_000),
+            false
+        )
+        .expect("change"));
+    assert_eq!(row_of(&file(&root), "a")["health"], "not_running");
+    // Unchanged inside the heartbeat: checked, not rewritten.
+    assert!(publisher
+        .tick(
+            &state,
+            &registry,
+            start + Duration::from_secs(20),
+            Some(AS_OF + 20_000),
+            false
+        )
+        .expect("unchanged"));
+    assert_eq!(file(&root)["as_of_millis"], AS_OF + 10_000);
+    // The heartbeat advances freshness without a revision change.
+    let revision = file(&root)["revision"].clone();
+    assert!(publisher
+        .tick(
+            &state,
+            &registry,
+            start + BINDING_HEALTH_CHECK_INTERVAL + BINDING_HEALTH_HEARTBEAT,
+            Some(AS_OF + 40_000),
+            false,
+        )
+        .expect("heartbeat"));
+    assert_eq!(file(&root)["as_of_millis"], AS_OF + 40_000);
+    assert_eq!(file(&root)["revision"], revision);
+    // A final check long past the heartbeat writes no fresh clock
+    // for an unchanged revision, and does write a changed one.
+    assert!(publisher
+        .tick(
+            &state,
+            &registry,
+            start + Duration::from_secs(300),
+            Some(AS_OF + 300_000),
+            true,
+        )
+        .expect("final unchanged"));
+    assert_eq!(file(&root)["as_of_millis"], AS_OF + 40_000);
+    write_agent(&registry, "worker", "t-worker", "running");
+    assert!(publisher
+        .tick(
+            &state,
+            &registry,
+            start + Duration::from_secs(301),
+            Some(AS_OF + 301_000),
+            true,
+        )
+        .expect("final changed"));
+    assert_eq!(file(&root)["as_of_millis"], AS_OF + 301_000);
+    // A busy state lock defers the loop publisher at once; it
+    // never waits behind a bind or an admission batch.
+    let held = state.lock_state().expect("hold state lock");
+    assert!(!publisher
+        .tick(
+            &state,
+            &registry,
+            start + Duration::from_secs(400),
+            Some(AS_OF + 400_000),
+            true,
+        )
+        .expect("deferred, not blocked"));
+    drop(held);
+    // A complete empty registry on disk proves missing, and
+    // admission's empty-snapshot route stands.
+    let empty = registry.join("empty");
+    fs::create_dir(&empty).expect("empty registry");
+    fs::set_permissions(&empty, fs::Permissions::from_mode(0o700)).expect("private");
+    let document = state
+        .binding_health_document(&empty, Some(AS_OF))
+        .expect("empty");
+    assert_eq!(document["bridge"]["registry_status"], "ok");
+    assert_eq!(row_of(&document, "a")["health"], "missing");
+    assert_eq!(
+        row_of(&document, "a")["admission_route"]["kind"],
+        "bound_agent"
+    );
+    // Unreadable former-token evidence is partial, never missing.
+    write_record(
+        &registry,
+        "worker",
+        json!({"schema": 1, "name": "worker", "token": "t-worker", "harness": "claude",
+               "cwd": "/tmp", "created_at": 0, "lifecycle": "running", "arguments": [],
+               "former_tokens": "not-a-list"}),
+    );
+    let partial = state
+        .binding_health_document(&registry, Some(AS_OF))
+        .expect("partial");
+    assert_eq!(partial["bridge"]["registry_status"], "partial");
+    assert_eq!(row_of(&partial, "a")["resolution"]["status"], "resolved");
+    // A corrupt record makes the read partial; an absent registry
+    // is unavailable, never an empty fleet.
+    write_record(&registry, "broken", json!({"schema": 1, "name": "broken"}));
+    let partial = state
+        .binding_health_document(&registry, Some(AS_OF))
+        .expect("partial");
+    assert_eq!(partial["bridge"]["registry_status"], "partial");
+    let absent = state
+        .binding_health_document(&registry.join("no-such-registry"), Some(AS_OF))
+        .expect("unavailable is data");
+    assert_eq!(absent["bridge"]["registry_status"], "unavailable");
+    assert_eq!(row_of(&absent, "a")["health"], "unknown");
+    // Corrupt repoint and request records refuse the document.
+    fs::write(root.join("target.json"), "{").expect("corrupt repoint");
+    fs::set_permissions(root.join("target.json"), fs::Permissions::from_mode(0o600))
+        .expect("private");
+    assert!(state
+        .binding_health_document(&registry, Some(AS_OF))
+        .is_err());
+    fs::remove_file(root.join("target.json")).expect("drop repoint");
+    let corrupt = root
+        .join("requests")
+        .join(format!("{}.json", "0".repeat(64)));
+    fs::write(&corrupt, "{").expect("corrupt request");
+    fs::set_permissions(&corrupt, fs::Permissions::from_mode(0o600)).expect("private");
+    assert!(state
+        .binding_health_document(&registry, Some(AS_OF))
+        .is_err());
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
+}
+
+#[test]
+fn endings_stamp_advisory_history_once_in_the_same_write() {
+    let (root, state, registry) = bridge("binding-health-endings");
+    state
+        .save_thread_bindings(&[
+            binding("a", "worker", "t-worker"),
+            binding("b", "worker", "t-worker"),
+        ])
+        .expect("bindings");
+    let rows = state.thread_bindings().expect("rows");
+    let notice = BangPost {
+        operation_id: "00000000-0000-4000-8000-000000000001".to_owned(),
+        channel_id: rows[0].channel_id.clone(),
+        thread_id: rows[0].thread_id.clone(),
+        body: "[agentctl] ended".to_owned(),
+    };
+    assert!(state
+        .end_binding(&rows[0], "cli-end:owner-terminal", notice.clone())
+        .expect("end"));
+    let ended_at = state.thread_bindings().expect("rows")[0]
+        .ended_at_millis
+        .expect("ended time stamped");
+    assert!(ended_at > 0);
+    assert!(!state
+        .end_binding(&rows[0], "cli-end:owner-terminal", notice)
+        .expect("rerun ends nothing"));
+    assert_eq!(
+        state.thread_bindings().expect("rows")[0].ended_at_millis,
+        Some(ended_at),
+        "a rerun never restamps"
+    );
+    // Rename end stamps too, and its deterministic rerun stands.
+    let targets = [RenameBindingTarget::of(&rows[1])];
+    state
+        .apply_rename_bindings(
+            &["t-worker".to_owned()],
+            "worker",
+            "renamed-worker",
+            RenameBindingsAction::End,
+            "0123456789abcdef0123456789abcdef",
+            Some(&targets),
+        )
+        .expect("rename end");
+    let renamed_at = state.thread_bindings().expect("rows")[1]
+        .ended_at_millis
+        .expect("rename time stamped");
+    state
+        .apply_rename_bindings(
+            &["t-worker".to_owned()],
+            "worker",
+            "renamed-worker",
+            RenameBindingsAction::End,
+            "0123456789abcdef0123456789abcdef",
+            Some(&targets),
+        )
+        .expect("rename rerun");
+    assert_eq!(
+        state.thread_bindings().expect("rows")[1].ended_at_millis,
+        Some(renamed_at)
+    );
+    // Replacement keeps the superseded thread beside the notice
+    // source, so clearing the source later loses no history.
+    let mut rows = vec![binding("old", "worker", "t-worker")];
+    end_replaced_bindings(
+        &mut rows,
+        &[(
+            "spaces/example/threads/old".to_owned(),
+            "spaces/example/messages/old".to_owned(),
+            "spaces/example/threads/new".to_owned(),
+            "spaces/example/messages/new".to_owned(),
+            "notice body".to_owned(),
+        )],
+        false,
+    );
+    assert!(rows[0].ended_at_millis.is_some());
+    assert_eq!(
+        rows[0].superseded_by_thread_id.as_deref(),
+        Some("spaces/example/threads/new")
+    );
+    rows[0].replaced_by = None;
+    rows[0].replaced_notice_body = None;
+    let document = ok(&rows, &[agent("worker", "t-worker", "running")]);
+    assert_eq!(
+        row_of(&document, "old")["superseded_by_thread_id"],
+        "spaces/example/threads/new",
+        "history stands after the notice"
+    );
+    assert_eq!(row_of(&document, "old")["notice_pending"], false);
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
+}
+
+#[test]
+fn a_full_request_population_fits_the_check_interval_and_a_small_file() {
+    // The heartbeat bound at the retained-request caps: every
+    // request a bridge may hold (`MAX_REQUESTS`), sized so their
+    // records also come near the 128 MiB retained-bytes cap, plus
+    // 300 registry records with 32 former tokens each, 1,000
+    // current bindings, and 4,000 ended history rows. The 160 KiB
+    // message-text cap cannot meet the count cap, because the
+    // bytes cap binds first; history and the registry have no cap
+    // of their own, so those two are a stated scale, not a worst
+    // case. The delivery scan already reads this same request
+    // population under the same shared state lock every 10
+    // seconds. One health compute, that locked scan included,
+    // must leave a real margin inside its check interval rather
+    // than merely fitting it, in the release gate: measured
+    // 0.21 seconds at this scale, bounded here at a fifth of the
+    // interval so a loaded host still passes and a compute that
+    // could dominate the loop or hold exclusive writers out
+    // repeatedly does not. That timing is the shipped release
+    // profile's; a debug build keeps the count, rows, and file
+    // size at small text, because unoptimised hashing and JSON
+    // prove nothing about the loop a bridge runs. The derived
+    // file stays a display file, not a state copy.
+    #[cfg(not(debug_assertions))]
+    let (text_bytes, bound) = (60 * 1_024, BINDING_HEALTH_CHECK_INTERVAL / 5);
+    #[cfg(debug_assertions)]
+    let (text_bytes, bound) = (4 * 1_024, BINDING_HEALTH_CHECK_INTERVAL);
+    let (root, state, registry) = bridge("binding-health-large");
+    for index in 0..300 {
+        let name = format!("agent-{index:03}");
+        write_record(
+            &registry,
+            &name,
+            json!({"schema": 1, "name": name, "token": format!("t-{index:03}"),
+                   "harness": "claude", "cwd": "/tmp", "created_at": 0,
+                   "lifecycle": "running", "arguments": [],
+                   "former_tokens": (0..32).map(|n| format!("t-{index:03}-{n}"))
+                       .collect::<Vec<_>>()}),
+        );
+    }
+    let mut bindings: Vec<_> = (0..4_000)
+        .map(|index| {
+            let mut old = binding(&format!("thread-{}", index % 1_000), "agent-000", "t-000");
+            old.root_message_id = format!("spaces/example/messages/history-{index}");
+            old.opened_at_millis = 100 + u64::try_from(index).expect("index");
+            ended(old, "owner-end", Some(2_000))
+        })
+        .collect();
+    bindings.extend((0..1_000).map(|index| {
+        binding(
+            &format!("thread-{index}"),
+            &format!("agent-{:03}", index % 300),
+            &format!("t-{:03}", index % 300),
+        )
+    }));
+    state.save_thread_bindings(&bindings).expect("bindings");
+    let key = state
+        .admit_batch(&indexed_delivery(1, 1))
+        .expect("one real admission")
+        .new_request_keys
+        .into_iter()
+        .next()
+        .expect("key");
+    let template = state.read_request(&key).expect("template request");
+    let text = "x".repeat(text_bytes);
+    let mut request_bytes = 0_u64;
+    for index in 0..MAX_REQUESTS {
+        let mut record = template.clone();
+        record.message.message_id = format!("spaces/example/messages/large-{index}");
+        record.message.thread_id = format!("spaces/example/threads/thread-{}", index % 1_000);
+        record.message.text.clone_from(&text);
+        record.admitted_at_millis = 4_000;
+        record.key = message_key(&record.message).expect("key");
+        record.delivery_message_id = format!("chat-{}", record.key);
+        let path = state.request_path(&record.key);
+        let encoded = serde_json::to_vec(&record).expect("record JSON");
+        request_bytes += u64::try_from(encoded.len()).expect("record bytes");
+        fs::write(&path, encoded).expect("request file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+    }
+    // The admitted template would be the 2,049th retained request.
+    fs::remove_file(state.request_path(&key)).expect("drop template");
+    if !cfg!(debug_assertions) {
+        assert!(
+            request_bytes > MAX_REQUEST_BYTES * 9 / 10 && request_bytes <= MAX_REQUEST_BYTES,
+            "fixture holds {request_bytes} of {MAX_REQUEST_BYTES} retained request bytes"
+        );
+    }
+    let started = Instant::now();
+    let document = state
+        .binding_health_document(&registry, Some(AS_OF))
+        .expect("large document");
+    let elapsed = started.elapsed();
+    assert_eq!(document["bridge"]["requests"]["undelivered"], 2_048);
+    assert_eq!(document["bindings"].as_array().expect("rows").len(), 1_000);
+    eprintln!(
+        "binding-health large fixture: {request_bytes} request bytes, one compute {elapsed:?}"
+    );
+    assert!(
+        elapsed < bound,
+        "one compute took {elapsed:?}, bound {bound:?} inside a 10 second check interval"
+    );
+    let encoded = serde_json::to_vec_pretty(&document).expect("encoded");
+    assert!(
+        encoded.len() < 2 * 1_024 * 1_024,
+        "published file would be {} bytes",
+        encoded.len()
+    );
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
+}
+
+#[test]
+fn the_route_is_admissions_own_answer_on_a_complete_registry() {
+    // No shared resolver was extracted, so tab order cannot move;
+    // this differential is what keeps the narrow read honest
+    // against `resolve_bound_target` itself.
+    let mut early = agent("aaa", "t-aaa", "stopped");
+    early.former_tokens = vec!["t-shared".to_owned()];
+    let agents = vec![
+        early,
+        agent("coord", "t-coord", "running"),
+        agent("worker", "t-1", "stopped"),
+        agent("zzz", "t-shared", "running"),
+    ];
+    let bang_agents: Vec<bang::BangAgent> = agents
+        .iter()
+        .map(|agent| bang::BangAgent {
+            name: agent.name.clone(),
+            token: agent.token.clone(),
+            lifecycle: agent.lifecycle.clone(),
+            harness: "claude".to_owned(),
+            model: "fixture".to_owned(),
+            model_override: None,
+            profile: None,
+            record_role: None,
+            cwd: None,
+            pane_id: None,
+            created_at: None,
+            managed_by: None,
+            created_by: None,
+            former_tokens: agent.former_tokens.clone(),
+            pinned: false,
+            pinned_source: "none".to_owned(),
+            pinned_explicit: None,
+            parent: None,
+            purpose: None,
+        })
+        .collect();
+    let bindings = [
+        binding("a", "old-name", "t-1"),
+        binding("b", "worker", "t-gone"),
+        binding("c", "legacy", ""),
+        binding("d", "whoever", "t-shared"),
+    ];
+    for (agents, bang_agents) in [(&agents, &bang_agents), (&Vec::new(), &Vec::new())] {
+        let document = ok(&bindings, agents);
+        for (index, binding) in bindings.iter().enumerate() {
+            let expected = resolve_bound_target(binding, bang_agents)
+                .map_or_else(|| "coord".to_owned(), |(name, _token)| name);
+            let thread = ["a", "b", "c", "d"][index];
+            assert_eq!(
+                row_of(&document, thread)["admission_route"]["agent_name"],
+                expected,
+                "{thread} with {} records",
+                agents.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn the_schema_keys_are_frozen_and_durable_gates_route() {
+    let agents = [
+        agent("coord", "t-coord", "running"),
+        agent("worker", "t-1", "running"),
+    ];
+    let document = ok(&[binding("a", "worker", "t-1")], &agents);
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<_> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+    assert_eq!(
+        keys(&document),
+        [
+            "anomalies",
+            "as_of_millis",
+            "bindings",
+            "bridge",
+            "revision",
+            "schema"
+        ]
+    );
+    assert_eq!(
+        keys(&document["bridge"]),
+        [
+            "channel_ids",
+            "registry_status",
+            "repoint",
+            "requests",
+            "target"
+        ]
+    );
+    assert_eq!(
+        keys(&document["bridge"]["target"]),
+        ["agent_name", "health", "lifecycle"]
+    );
+    assert_eq!(keys(&document["bridge"]["repoint"]), ["last", "pending"]);
+    assert_eq!(
+        keys(&document["bridge"]["requests"]),
+        [
+            "oldest_undelivered_at_millis",
+            "stalled",
+            "uncertain",
+            "undelivered"
+        ]
+    );
+    let row = row_of(&document, "a");
+    assert_eq!(
+        keys(row),
+        [
+            "admission_route",
+            "binding_id",
+            "channel_id",
+            "ended_at_millis",
+            "ended_reason_code",
+            "generation",
+            "health",
+            "notice_pending",
+            "opened_at_millis",
+            "requests",
+            "resolution",
+            "root_message_id",
+            "state",
+            "stored_agent_name",
+            "superseded_by_thread_id",
+            "thread_id",
+        ]
+    );
+    assert_eq!(
+        keys(&row["resolution"]),
+        ["current_agent_name", "lifecycle", "status", "via"]
+    );
+    assert_eq!(keys(&row["admission_route"]), ["agent_name", "kind"]);
+    assert_eq!(
+        keys(&row["requests"]),
+        ["oldest_undelivered_at_millis", "undelivered"]
+    );
+
+    let gated = |config: &BridgeConfiguration, binding: &bang::ThreadBinding| {
+        super::document(
+            AS_OF,
+            config,
+            (false, None),
+            std::slice::from_ref(binding),
+            &[],
+            RegistryCompleteness::Ok,
+            &agents,
+        )
+    };
+    let mut off = bridge_config();
+    off.outbound_enabled = false;
+    assert_eq!(
+        gated(&off, &binding("a", "worker", "t-1"))["bindings"][0]["admission_route"]["kind"],
+        "bridge_target",
+        "outbound off never routes a binding"
+    );
+    let mut elsewhere = binding("a", "worker", "t-1");
+    elsewhere.channel_id = "spaces/other".to_owned();
+    assert_eq!(
+        gated(&bridge_config(), &elsewhere)["bindings"][0]["admission_route"]["kind"],
+        "unknown",
+        "an unconfigured channel admits no owner message"
+    );
+    let mut relay = bridge_config();
+    relay.relay_channels = vec![RelayChannelConfig {
+        channel: "spaces/example".to_owned(),
+        peer_senders: BTreeMap::new(),
+        command: vec!["relay".to_owned()],
+        unknown: Default::default(),
+    }];
+    assert_eq!(
+        gated(&relay, &binding("a", "worker", "t-1"))["bindings"][0]["admission_route"]["kind"],
+        "unknown",
+        "a relay channel is not an owner channel"
+    );
+    // Old tuple damage beside a clear current row: anomaly and row.
+    let tuple = ended(binding("a", "worker", "t-1"), "owner-end", Some(2_000));
+    let mut current = binding("a", "worker", "t-1");
+    current.opened_at_millis = 3_000;
+    current.root_message_id = "spaces/example/messages/a2".to_owned();
+    let document = ok(&[tuple.clone(), tuple, current], &agents);
+    assert_eq!(document["bindings"].as_array().expect("rows").len(), 1);
+    assert_eq!(document["anomalies"][0]["code"], "duplicate_binding_tuple");
+    assert_eq!(
+        keys(&document["anomalies"][0]),
+        ["channel_id", "code", "thread_id"]
+    );
+}

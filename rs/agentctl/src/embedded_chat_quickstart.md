@@ -166,4 +166,7 @@ one are listed as uncertain rather than typed twice.
 `agentctl --registry REG chat health --bridge-state DIR` prints a one-line
 verdict (OK, DEGRADED or DOWN) and why, and `agentctl chat latency
 --bridge-state DIR` prints each request's time from posted to first reply, with
-percentiles, from the bridge's own records.
+percentiles, from the bridge's own records. `agentctl chat binding-health
+--bridge-state DIR` shows every bound thread's durable record state without
+tokens; a running bridge publishes the same document as
+`binding-health.json` for a local reader.
