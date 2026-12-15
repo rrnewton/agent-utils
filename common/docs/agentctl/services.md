@@ -431,19 +431,35 @@ pin lookup use the paths the manager runs. Every row names the pin
 files it looked for (`REGISTRY/turnover-pins/<unit>.pin`, then
 `REGISTRY/turnover.pin`) and the one it found, if any. `--report`
 changes nothing and exits 0 when all current,
-74 when some are behind, 75 on errors or unknown commits (a unit whose
-binary reports no commit is named with its remedy); `--dry-run` prints
-the ordered plan including pins and notify calls. A turnover run exits
-0, 1 or 4 with refresh's meanings, except that an unknown unit is
-skipped (never touched) and named with its remedy while every other
-eligible unit is refreshed as usual: such a run exits 75 so the alert
-stays visible (a rollback failure keeps 4). The `run-failed` notify
-goes to each affected registry and names each failing unit and why,
-as `exit-<code>: <unit>: <reason>`, never a blank unit. A
-needs-daemon-reload or inactive skip does not fail the run, and its
-`unit-done` verdict carries its reason. When every refresh is clean
-but the global binary move fails, the alert names that binary and its
-reason. Notify reasons never carry raw unit values, a `sh -c` script,
+74 when some are behind, 75 on errors or unknown commits that fail it
+(a unit whose binary reports no commit is named with its remedy);
+`--dry-run` prints the ordered plan including pins and notify calls.
+A turnover run exits 0, 1 or 4 with refresh's meanings, except that
+an unknown unit is skipped (never touched) and named with its remedy
+while every other eligible unit is refreshed as usual: such a run
+exits 75 so the alert stays visible (a rollback failure keeps 4).
+One unknown is report-only (#3074 turnover-inactive-unknown): a long-running unit systemd calls
+`inactive` at discovery whose binary reports no commit, or a commit
+the checkout cannot compare, is skipped untouched and named in the
+notes as a `skipped inactive unknown unit` that does not fail the
+run, with `active_state` on its JSON row. It changes no exit code in
+a report, a dry run or an apply run and joins no alert, even beside
+another failure, so legacy units left on a host do not make every
+daily turnover fail; a known unit in that state already skipped
+without failing. Only that proved state is quiet. An active,
+reloading, activating, deactivating or failed unknown still exits 75
+and alerts, as do a restore oneshot (inactive is its normal state
+between boots, and a known one would be updated for the next), a unit
+that cannot be read at all (its kind is unproved) and the global
+binary (no unit state). The state is discovery's, and inactive is not
+disabled: a unit that starts afterwards, at boot included, is judged
+by the next run, which is why the note names removing it first. The
+`run-failed` notify goes to each affected registry and names each
+failing unit and why, as `exit-<code>: <unit>: <reason>`, never a
+blank unit. A needs-daemon-reload or known inactive refresh skip does
+not fail the run, and its `unit-done` verdict carries its reason.
+When every refresh is clean but the global binary move fails, the
+alert names that binary and its reason. Notify reasons never carry raw unit values, a `sh -c` script,
 or `systemd-run` output that may echo them: a definition difference
 names the differing keys only, and the full detail stays in the local
 report and refresh `report.json`. The verdict is at most 8192 bytes
@@ -500,9 +516,9 @@ notify value below renders as written where a host script was once the
 only way to name it.
 
 For turnover, exits 0 and 74 are scheduled successes; 1 (rolled back),
-4 (rollback failed) and 75 (nothing could move, or errors or unknowns)
-are failures, and a failure sends a `run-failed` phase through the
-notify command. The installed entry uses
+4 (rollback failed) and 75 (nothing could move, or errors or unknowns
+that fail the run) are failures, and a failure sends a `run-failed`
+phase through the notify command. The installed entry uses
 `agentctl services turnover-notify` as that command: it formats the
 TURNOVER_* environment (phase, registry, unit, both commits, verdict)
 into a file and sends it under the timer identity to the coordinator

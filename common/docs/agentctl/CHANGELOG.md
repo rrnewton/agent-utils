@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.13.1] - 2026-12-14
+
+### Fixed
+
+- `services turnover` no longer fails at exit 75 for a legacy
+  long-running unit systemd calls `inactive` whose binary reports no
+  commit, or a commit the checkout cannot compare (#3074
+  turnover-inactive-unknown). It is skipped untouched and named in the
+  notes, with `active_state` on its JSON row, changes no exit code in a
+  report, a dry run or an apply run, and joins no alert. An active or
+  otherwise not proved inactive unknown, a restore oneshot, an
+  unreadable unit and the global binary still exit 75 and alert. Rust
+  edition; the Python edition refuses `services` whole, as before.
+
 ## [0.13.0] - 2026-12-14
 
 ### Added

@@ -4874,3 +4874,233 @@ fn turnover_many_causes_bound_the_notify_environment() {
     );
     assert!(failed[0]["TURNOVER_VERDICT"].starts_with("exit-75: unreadable-000.service:"));
 }
+
+/// One unit of this registry whose binary the fake knows no commit for,
+/// left in `state` (#3074).
+fn add_unknown_unit(world: &World, unit: &str, binary: &str, command: &str, state: &str) {
+    world.fake.add_unit_file(
+        unit,
+        &format!(
+            "[Service]\nExecStart={binary} --registry {} {command}\nWorkingDirectory=/tmp\n",
+            world.registry.display()
+        ),
+    );
+    let mut units = world.fake.units.borrow_mut();
+    let entry = units.get_mut(unit).unwrap();
+    entry.active = state.into();
+    if state != "active" {
+        entry.pid = None;
+    }
+}
+
+#[test]
+fn turnover_inactive_unknown_units_are_skipped_and_named_without_failing() {
+    // #3074: legacy long-running units that are not running -- one whose
+    // binary reports no commit, one whose commit cannot be compared in
+    // the checkout -- are skipped untouched and named, while the live
+    // unit refreshes and the run succeeds, in apply, report and dry-run
+    // alike. They are nobody's run-failed cause.
+    let (world, mut options) = turnover_watch_only();
+    fs::write(world.registry.join("tab-hygiene.pin"), "manual layout\n").unwrap();
+    add_unknown_unit(
+        &world,
+        "legacy-watch.service",
+        "/state/bin/agentctl-legacy",
+        "watch-agents",
+        "inactive",
+    );
+    add_unknown_unit(
+        &world,
+        "elsewhere-watch.service",
+        "/state/bin/agentctl-elsewhere",
+        "watch-agents",
+        "inactive",
+    );
+    world.fake.commits.borrow_mut().insert(
+        PathBuf::from("/state/bin/agentctl-elsewhere"),
+        "3333333333333333333333333333333333333333".to_owned(),
+    );
+    let legacy_before = world.fake.service_text("legacy-watch.service");
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(
+        turnover_refresh_entry(&report, "watch.service")["action"],
+        "refreshed",
+        "{}",
+        report.text
+    );
+    for unit in ["legacy-watch.service", "elsewhere-watch.service"] {
+        let row = report.document["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["unit"] == unit)
+            .unwrap_or_else(|| panic!("no row for {unit}: {}", report.text))
+            .clone();
+        assert_eq!(row["decision"], "unknown", "{}", report.text);
+        assert_eq!(row["active_state"], "inactive", "{}", report.text);
+        assert!(
+            report
+                .text
+                .contains(&format!("skipped inactive unknown unit {unit}:"))
+                && report.text.contains("does not fail the run"),
+            "{}",
+            report.text
+        );
+        assert!(
+            report.document["notes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|note| note.contains(unit) && note.contains("does not fail the run")),
+            "{}",
+            report.text
+        );
+        assert!(
+            !world.fake.calls().iter().any(|call| call.contains(unit)),
+            "{:?}",
+            world.fake.calls()
+        );
+    }
+    assert_eq!(
+        world.fake.service_text("legacy-watch.service"),
+        legacy_before
+    );
+    assert!(turnover_notifies(&world, "run-failed").is_empty());
+    // The live unit is current now and gardening is held, so a report
+    // where only the inactive unknowns remain is clean, not 75 or 74.
+    options.report_only = true;
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert!(
+        report
+            .text
+            .contains("skipped inactive unknown unit legacy-watch.service:"),
+        "{}",
+        report.text
+    );
+    options.report_only = false;
+    options.dry_run = true;
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert!(
+        report
+            .text
+            .contains("skipped inactive unknown unit elsewhere-watch.service:"),
+        "{}",
+        report.text
+    );
+    assert!(turnover_notifies(&world, "run-failed").is_empty());
+}
+
+#[test]
+fn turnover_unknown_units_that_are_not_proved_inactive_still_fail_and_alert() {
+    // #3074: only a long-running unit systemd calls inactive is quiet.
+    // An active, activating or failed unknown, an inactive restore
+    // oneshot (inactive is its normal state between boots), an inactive
+    // unit that cannot be read at all (its kind is unproved), and the
+    // global binary (no unit state) each still exit 75 and are named in
+    // the alert; the inactive legacy unit beside them is not blamed.
+    let world = world();
+    world
+        .fake
+        .units
+        .borrow_mut()
+        .retain(|name, _| name == "watch.service");
+    let mut options = turnover_current_options(&world);
+    fs::write(world.registry.join("tab-hygiene.pin"), "manual layout\n").unwrap();
+    for (unit, binary, command, state) in [
+        (
+            "active-watch.service",
+            "/state/bin/agentctl-active",
+            "watch-agents",
+            "active",
+        ),
+        (
+            "activating-watch.service",
+            "/state/bin/agentctl-activating",
+            "watch-agents",
+            "activating",
+        ),
+        (
+            "failed-watch.service",
+            "/state/bin/agentctl-failed",
+            "watch-agents",
+            "failed",
+        ),
+        (
+            "legacy-restore.service",
+            "/state/bin/agentctl-restore",
+            "restore",
+            "inactive",
+        ),
+        (
+            "legacy-watch.service",
+            "/state/bin/agentctl-legacy",
+            "watch-agents",
+            "inactive",
+        ),
+    ] {
+        add_unknown_unit(&world, unit, binary, command, state);
+    }
+    add_unreadable_script(
+        &world,
+        "unreadable-legacy.service",
+        "/state/bin/agentctl-old watch-agents; /bin/true",
+    );
+    {
+        let mut units = world.fake.units.borrow_mut();
+        let entry = units.get_mut("unreadable-legacy.service").unwrap();
+        entry.active = "inactive".into();
+        entry.pid = None;
+    }
+    options.global_binary = Some(PathBuf::from("/state/bin/agentctl-global-mystery"));
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 75, "{}", report.text);
+    assert!(
+        report
+            .text
+            .contains("skipped inactive unknown unit legacy-watch.service:"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report
+            .text
+            .contains("legacy-restore.service: the binary reports no commit")
+            && report.text.contains("inactive between boots"),
+        "{}",
+        report.text
+    );
+    let global = report.document["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["kind"] == "global")
+        .expect("global row")
+        .clone();
+    assert_eq!(global["decision"], "unknown", "{}", report.text);
+    assert_eq!(global["active_state"], Value::Null, "{}", report.text);
+    let failed = turnover_notifies(&world, "run-failed");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    for unit in [
+        "active-watch.service",
+        "activating-watch.service",
+        "failed-watch.service",
+        "legacy-restore.service",
+        "unreadable-legacy.service",
+        "/state/bin/agentctl-global-mystery",
+    ] {
+        assert!(
+            failed[0]["TURNOVER_UNIT"].contains(unit)
+                && failed[0]["TURNOVER_VERDICT"].contains(unit),
+            "{unit} not alerted: {failed:?}"
+        );
+    }
+    assert!(
+        !failed[0]["TURNOVER_UNIT"].contains("legacy-watch.service")
+            && !failed[0]["TURNOVER_VERDICT"].contains("legacy-watch.service"),
+        "the inactive legacy unit is not a cause: {failed:?}"
+    );
+}

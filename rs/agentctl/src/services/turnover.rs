@@ -94,7 +94,8 @@ pub enum ScheduledOutcome {
     Success,
     /// The run failed and the coordinator is alerted: 1 (a refresh failed
     /// and rolled back), 4 (a rollback failed), 75 (nothing could move,
-    /// or a report had errors or unknowns), and any other code.
+    /// or a report had errors or unknowns that fail it), and any other
+    /// code. An inactive unknown long-running unit is not one (#3074).
     Failure,
 }
 
@@ -371,7 +372,30 @@ struct Row {
     pin_checked: Vec<PathBuf>,
     /// The pin file found, when one was.
     pin_path: Option<PathBuf>,
+    /// systemd's `ActiveState` at discovery (#3074); `None` for the
+    /// global binary, which is not a unit.
+    active_state: Option<String>,
     service: Option<Service>,
+}
+
+/// #3074: an unknown long-running unit systemd calls `inactive` is
+/// skipped and named without failing the run. Nothing running depends
+/// on it, and a known one in that state already skips without failing,
+/// so legacy units left on a host must not make every daily turnover
+/// exit 75 and alert. Only that proved state is quiet: active,
+/// reloading, activating, deactivating, failed and an unread state all
+/// still fail, as does a restore oneshot, which is inactive between
+/// boots and would have been updated for the next one had its binary
+/// been known. An unreadable unit is not a row at all -- its kind is
+/// unproved -- and the global binary has no unit state, so both still
+/// fail where they are judged.
+fn quiet_inactive_unknown(row: &Row) -> bool {
+    row.decision == Decision::Unknown
+        && row.active_state.as_deref() == Some("inactive")
+        && row
+            .service
+            .as_ref()
+            .is_some_and(|service| service.kind != Kind::Restore)
 }
 
 fn sha8(commit: Option<&str>) -> String {
@@ -554,7 +578,7 @@ impl Pins {
 /// Units running other binaries of this codebase: discovered from their
 /// `ExecStart=` first word, reported with a remedy, never refreshed (the
 /// snapshot carries no binary for them).
-fn other_units(host: &dyn Host) -> Vec<(String, PathBuf)> {
+fn other_units(host: &dyn Host) -> Vec<(String, PathBuf, String)> {
     let Ok(units) = host.service_units() else {
         return Vec::new();
     };
@@ -573,7 +597,7 @@ fn other_units(host: &dyn Host) -> Vec<(String, PathBuf)> {
         };
         let name = program.rsplit('/').next().unwrap_or(program);
         if OTHER_BINARIES.contains(&name) {
-            found.push((state.id, PathBuf::from(program)));
+            found.push((state.id, PathBuf::from(program), state.active_state));
         }
     }
     found
@@ -932,11 +956,15 @@ fn write_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
 }
 
 /// The turnover report: (JSON document, text, exit code). Exit codes:
-/// report mode 0 all current, 74 some behind, 75 errors or unknowns;
-/// turnover 0 done, 1 a refresh failed and rolled back, 4 a rollback
-/// failed (the refresh codes), 75 when nothing could move (build or pin
-/// or discovery failure) or when an unknown unit was skipped (#1493:
-/// skipped and named, never touched, while the rest refresh as usual).
+/// report mode 0 all current, 74 some behind, 75 errors or unknowns
+/// that fail it; turnover 0 done, 1 a refresh failed and rolled back,
+/// 4 a rollback failed (the refresh codes), 75 when nothing could move
+/// (build or pin or discovery failure) or when such an unknown unit was
+/// skipped (#1493: skipped and named, never touched, while the rest
+/// refresh as usual). An unknown long-running unit systemd calls
+/// inactive is skipped and named in every mode without changing the
+/// exit code or joining an alert (#3074, see
+/// [`quiet_inactive_unknown`]).
 #[derive(Debug)]
 pub struct TurnoverReport {
     /// The JSON report (schema agentctl-services-turnover/v1).
@@ -1144,6 +1172,7 @@ fn global_only_turnover(
         detail,
         pin_checked: vec![pin_path.clone()],
         pin_path: pin.map(|_| pin_path),
+        active_state: None,
         service: None,
     };
     Ok(render(
@@ -1237,6 +1266,7 @@ pub fn turnover(
             detail,
             pin_checked,
             pin_path,
+            active_state: Some(service.state.active_state.clone()),
             service: Some(service.clone()),
         });
     }
@@ -1244,7 +1274,7 @@ pub fn turnover(
         .iter()
         .map(|service| service.unit.as_str())
         .collect();
-    for (unit, binary) in other_units(host) {
+    for (unit, binary, active_state) in other_units(host) {
         if agentctl_units.contains(&unit.as_str()) {
             continue;
         }
@@ -1276,6 +1306,7 @@ pub fn turnover(
             detail,
             pin_checked: Vec::new(),
             pin_path: None,
+            active_state: Some(active_state),
             service: None,
         });
     }
@@ -1307,6 +1338,7 @@ pub fn turnover(
             detail,
             pin_checked: vec![options.root.join("global.pin")],
             pin_path: global_pin.as_ref().map(|_| options.root.join("global.pin")),
+            active_state: None,
             service: None,
         });
     }
@@ -1317,14 +1349,19 @@ pub fn turnover(
         .collect();
     // #1493 (coordinator-amended): an unknown unit is skipped, never touched,
     // and named with its remedy; every other unit proceeds as usual.
-    // Owned, not row references: rows stay mutable so a pin found at a
-    // unit's turn can update its row (#2120).
+    // #3074: an inactive long-running one is named in the report alone
+    // (see quiet_inactive_unknown). Owned, not row references: rows stay
+    // mutable so a pin found at a unit's turn can update its row (#2120).
+    // The state is discovery's, as every decision here is: a unit that
+    // starts after it is judged by the next run.
     struct SkippedUnknown {
         unit: String,
         detail: String,
         pin_checked: Vec<PathBuf>,
         registry: Option<PathBuf>,
         running: Option<String>,
+        quiet: bool,
+        inactive_restore: bool,
     }
     let skipped_unknown: Vec<SkippedUnknown> = rows
         .iter()
@@ -1336,6 +1373,12 @@ pub fn turnover(
             pin_checked: row.pin_checked.clone(),
             registry: row.registry.clone(),
             running: row.running.clone(),
+            quiet: quiet_inactive_unknown(row),
+            inactive_restore: row.active_state.as_deref() == Some("inactive")
+                && row
+                    .service
+                    .as_ref()
+                    .is_some_and(|service| service.kind == Kind::Restore),
         })
         .collect();
     for row in &skipped_unknown {
@@ -1349,17 +1392,31 @@ pub fn turnover(
             .first()
             .map(|path| format!(" at {}", path.display()))
             .unwrap_or_default();
-        notes.push(format!(
-            "skipped unknown unit {}: {why}; it was not touched; remedy: pin it{pin_hint} or move it under services with a snapshot build and refresh",
-            row.unit
-        ));
+        notes.push(if row.quiet {
+            format!(
+                "skipped inactive unknown unit {}: {why}; it was not touched and does not fail the run; remedy: remove it, pin it{pin_hint}, or move it under services with a snapshot build and refresh",
+                row.unit
+            )
+        } else if row.inactive_restore {
+            format!(
+                "skipped unknown unit {}: {why}; it was not touched; a restore oneshot is inactive between boots, so this still fails the run; remedy: pin it{pin_hint} or move it under services with a snapshot build and refresh",
+                row.unit
+            )
+        } else {
+            format!(
+                "skipped unknown unit {}: {why}; it was not touched; remedy: pin it{pin_hint} or move it under services with a snapshot build and refresh",
+                row.unit
+            )
+        });
     }
     for (unit, error) in &unreadable {
         notes.push(format!(
             "skipped unknown unit {unit}: unreadable unit: {error}; it was not touched; remedy: pin it or move it under services with a snapshot build and refresh"
         ));
     }
-    let any_skipped = !skipped_unknown.is_empty() || !unreadable.is_empty();
+    // #3074: a quiet inactive unknown changes no exit code; an
+    // unreadable unit's kind is unproved, so it still does.
+    let any_skipped = skipped_unknown.iter().any(|row| !row.quiet) || !unreadable.is_empty();
     // #1289 turnover-downgrade-guard: a candidate that does not descend
     // from a running commit would move that unit backwards. Pinned rows
     // already had their decision replaced, so they are exempt.
@@ -1714,9 +1771,10 @@ pub fn turnover(
         exit_code = 75;
     }
 
-    // #1493: a skipped unknown unit does not stop the rest, but the run
-    // still exits 75 so the alert stays visible (a rollback failure, 4,
-    // is more urgent and keeps its code).
+    // #1493: a skipped unknown unit that fails the run does not stop
+    // the rest, but the run still exits 75 so the alert stays visible
+    // (a rollback failure, 4, is more urgent and keeps its code).
+    // #3074: an inactive long-running one is in neither set.
     if !options.report_only && !options.dry_run && any_skipped && exit_code != 4 {
         exit_code = 75;
     }
@@ -1724,7 +1782,9 @@ pub fn turnover(
     if options.report_only {
         let errors = !unreadable.is_empty()
             || downgrade_refused
-            || rows.iter().any(|row| row.decision == Decision::Unknown)
+            || rows
+                .iter()
+                .any(|row| row.decision == Decision::Unknown && !quiet_inactive_unknown(row))
             || global_row
                 .as_ref()
                 .is_some_and(|row| row.decision == Decision::Unknown)
@@ -1751,8 +1811,10 @@ pub fn turnover(
     // causes collected above are the refresh and global failures; the
     // rest are the decisions that fail a run without touching a unit.
     if !options.dry_run && scheduled_outcome(exit_code) == ScheduledOutcome::Failure {
-        // #1493: each skipped unknown unit and why.
-        for row in &skipped_unknown {
+        // #1493: each skipped unknown unit that fails the run and why.
+        // #3074: a quiet inactive one is not a cause, even beside a
+        // failure of another kind, so it joins no alert.
+        for row in skipped_unknown.iter().filter(|row| !row.quiet) {
             let why = if row.detail.is_empty() {
                 "the binary reports no commit"
             } else {
@@ -1916,6 +1978,7 @@ fn render(
             "detail": row.detail,
             "pin_checked": row.pin_checked,
             "pin_path": row.pin_path,
+            "active_state": row.active_state,
         })
     };
     let mut services: Vec<Value> = rows.iter().map(row_json).collect();
