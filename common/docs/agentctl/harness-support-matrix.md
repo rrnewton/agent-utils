@@ -1366,11 +1366,15 @@ whose verified status still says working.
   model-failed rows classify as `context-length`,
   `provider-failure-chain` or `incomplete-response` (#3100
   agentctl-rescue-agent), repeated rows are counted, and the dedicated
-  coordinator check notices them; notify-only, never auto-recovered; the hourly dry-run health
-  sweep and off-by-default monitor wake read the same rows. The
+  coordinator check notices them; notify-only, never auto-recovered; the hourly dry-run
+  health sweep and off-by-default monitor wake read the same rows. The
   Python edition has no watcher or turn-error surface.
 - **Unknown TUI**: none — no transcript adapter.
-- **Headless**: none — the watcher skips headless agents by record.
+- **Headless**: no turn-error surface — the watcher skips headless
+  lanes by record. The one exception is the designated coordinator in
+  the hourly health sweep (#3100): a `dead` or `unreachable` headless
+  coordinator with a probe error is an `unreachable` row, and a readable
+  transcript can still give it a verdict.
 
 ### Raw messages (no sender header)
 
