@@ -61,10 +61,14 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Loopback dashboard page and its typed snapshot (`farmd/dashboard/v1`).
+pub(crate) mod dashboard;
 /// Read-only storage lines for `doctor --config`.
 pub(crate) mod doctor_storage;
 /// Bounded read-only health snapshot (`farmd/health/v1`).
 pub(crate) mod health;
+/// The typed tray state an adapter will draw (`farmd/tray/v1`).
+pub(crate) mod tray;
 
 /// Wire schema name. v2 breaks v1 on purpose: millicores, network
 /// modes, governor advertisements, and admission-refusal reports are

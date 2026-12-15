@@ -444,3 +444,24 @@ steps:
     timeout: 600
     cpu_timeout: 1200
     hint: *rust_test_hint
+
+  - group: farmd
+    job: dashboard-js
+    desc: farmd dashboard shell tests (a dead or hung server can't leave a green page)
+    # Node rather than a browser: the shell's only logic is the token, the poll,
+    # and saying when the snapshot stopped being current, and a fake DOM with a
+    # manual clock drives a dead server and a hung fetch deterministically. The
+    # screenshots stay a separate script somebody opens. Provisioning runs in the
+    # step because the timeline fragment owns the shared node22 setup node and a
+    # farmd-only selection doesn't pull that fragment in.
+    cmd: >-
+      scripts/provision-node22 >/dev/null &&
+      scripts/with-node22 node --test --test-reporter=spec rs/farmd/src/dashboard.test.cjs
+    jobs_flag: ""
+    labels: [validation-workspace, validation-rust-workspace-tests, component-farmd]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      est_duration_s: 5
+      classification: latency-bound
+      rss_baseline_bytes: 536870912

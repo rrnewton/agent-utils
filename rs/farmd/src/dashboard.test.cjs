@@ -1,0 +1,216 @@
+// The dashboard shell's staleness story (#3105
+// farmd-tray-dashboard), driven in a fake DOM with a manual clock.
+// The Rust suite proves the snapshot and the guards, but it can't
+// see what a tab does after the server dies — which was exactly the
+// bug: one green snapshot, then silence, forever. Each case here
+// is a way the page can stop being current, and the assertion is
+// always that the page says so in words.
+
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+const vm = require("node:vm");
+
+const SOURCE = fs.readFileSync(path.join(__dirname, "dashboard.js"), "utf8");
+
+function page(generatedMs, source = "live") {
+  return {
+    ok: true,
+    status: 200,
+    text: async () =>
+      `<header data-generated-ms="${generatedMs}" data-source="${source}">` +
+      `<span class="dot green"></span><h1>farmd</h1>` +
+      `<span class="summary">3 running, 5 queued</span></header>`,
+  };
+}
+
+// A fetch that never settles until the script's own timeout aborts
+// it, the way a wedged server behaves.
+function hung(opts) {
+  return new Promise((_, reject) => {
+    opts.signal.addEventListener("abort", () => {
+      const e = new Error("The user aborted a request.");
+      e.name = "AbortError";
+      reject(e);
+    });
+  });
+}
+
+function load(handler, hash = "#token=sekret") {
+  const env = {
+    now: 1_797_000_000_000,
+    calls: [],
+    replaced: [],
+    main: {
+      innerHTML: "",
+      children: [],
+      replaceChildren(p) { this.children = [p]; this.innerHTML = ""; },
+      get text() {
+        return this.innerHTML || this.children.map((c) => c.textContent).join(" ");
+      },
+    },
+    stale: { hidden: true, textContent: "" },
+  };
+  let nextId = 1;
+  const timers = new Map();
+  const add = (fn, ms, interval) => {
+    const id = nextId++;
+    timers.set(id, { at: env.now + ms, fn, interval: interval ? ms : 0 });
+    return id;
+  };
+  env.advance = async (ms) => {
+    const target = env.now + ms;
+    for (;;) {
+      let due = null;
+      for (const [id, t] of timers) {
+        if (t.at <= target && (!due || t.at < due.t.at)) due = { id, t };
+      }
+      if (!due) break;
+      env.now = due.t.at;
+      if (due.t.interval) due.t.at += due.t.interval;
+      else timers.delete(due.id);
+      due.t.fn();
+      // Let the fetch promise chain settle before the next timer,
+      // as a browser would between tasks.
+      await new Promise((r) => setImmediate(r));
+    }
+    env.now = target;
+    await new Promise((r) => setImmediate(r));
+  };
+  const context = vm.createContext({
+    AbortController,
+    URLSearchParams,
+    Date: { now: () => env.now },
+    document: {
+      getElementById: (id) => (id === "stale" ? env.stale : env.main),
+      createElement: () => ({ className: "", textContent: "" }),
+    },
+    location: { hash, pathname: "/", search: "" },
+    history: { replaceState: (_s, _t, url) => env.replaced.push(url) },
+    setTimeout: (fn, ms) => add(fn, ms, false),
+    clearTimeout: (id) => timers.delete(id),
+    setInterval: (fn, ms) => add(fn, ms, true),
+    fetch: async (url, opts) => {
+      env.calls.push({ url, opts });
+      return handler(env, env.calls.length, opts);
+    },
+  });
+  vm.runInContext(SOURCE, context);
+  return env;
+}
+
+test("a dead dashboard doesn't leave a green page saying nothing", async () => {
+  const env = load((e, n) => {
+    if (n === 1) return page(e.now);
+    throw new TypeError("Failed to fetch");
+  });
+  await env.advance(0);
+  assert.match(env.main.text, /3 running, 5 queued/);
+  assert.equal(env.stale.hidden, true);
+
+  await env.advance(5000); // the next poll finds nothing listening
+  assert.equal(env.stale.hidden, false);
+  assert.match(env.stale.textContent, /Disconnected/);
+  assert.match(env.stale.textContent, /generated 5 seconds ago; it isn't current/);
+  assert.match(env.stale.textContent, /restarted on another port/);
+  // The last snapshot stays, labelled rather than blanked.
+  assert.match(env.main.text, /3 running, 5 queued/);
+
+  await env.advance(120000); // age in words keeps moving through backoff
+  assert.match(env.stale.textContent, /generated 2 minutes 5 seconds ago/);
+  assert.match(env.stale.textContent, /Retrying automatically/);
+});
+
+test("a hung fetch goes stale on the timer, then gives up and recovers", async () => {
+  const env = load((e, n, opts) => {
+    if (n === 2) return hung(opts);
+    return page(e.now);
+  });
+  await env.advance(0);
+  assert.equal(env.stale.hidden, true);
+
+  // The poll at five seconds hangs. Nothing about the fetch has
+  // settled by sixteen, so only the independent timer can say this.
+  await env.advance(16000);
+  assert.equal(env.stale.hidden, false);
+  assert.match(env.stale.textContent, /Stale — this snapshot is 16 seconds old/);
+  assert.match(env.stale.textContent, /hasn't answered the latest poll yet/);
+
+  await env.advance(30000); // the 40-second abort lands at 45
+  assert.match(env.stale.textContent, /Disconnected — farmd didn't answer within 40 seconds/);
+
+  await env.advance(10000); // the backed-off retry succeeds
+  assert.equal(env.stale.hidden, true, env.stale.textContent);
+  assert.equal(env.calls.length, 3);
+});
+
+test("the age is the snapshot's, not the fetch's", async () => {
+  // A busy backend's cache can hand back a snapshot generated a
+  // minute ago in a fetch that just landed. Calling that fresh
+  // would be the same lie with better timing.
+  const env = load((e) => page(e.now - 60000));
+  await env.advance(0);
+  assert.equal(env.stale.hidden, false);
+  assert.match(env.stale.textContent, /Stale — this snapshot is 1 minute old/);
+});
+
+test("a 500 names itself, and a 401 stops polling a refused token", async () => {
+  const sick = load((e, n) =>
+    n === 1 ? page(e.now) : { ok: false, status: 500, text: async () => "{}" });
+  await sick.advance(0);
+  await sick.advance(5000);
+  assert.match(sick.stale.textContent, /Disconnected — farmd answered 500/);
+
+  const env = load((e, n) =>
+    n === 1 ? page(e.now) : { ok: false, status: 401, text: async () => "{}" });
+  await env.advance(0);
+  await env.advance(5000);
+  assert.equal(env.stale.hidden, false);
+  assert.match(env.stale.textContent, /didn't accept this token/);
+  assert.doesNotMatch(env.stale.textContent, /Retrying/);
+  assert.match(env.main.text, /3 running/, "the last snapshot stays, disowned");
+  await env.advance(180000);
+  assert.equal(env.calls.length, 2, "a refused token can't start working");
+  assert.match(env.stale.textContent, /generated 3 minutes 5 seconds ago/);
+});
+
+test("the token leaves the address bar and rides the header", async () => {
+  const env = load((e) => page(e.now));
+  await env.advance(0);
+  assert.deepEqual(env.replaced, ["/"]);
+  assert.equal(env.calls[0].opts.headers.Authorization, "Bearer sekret");
+  assert.equal(env.calls[0].opts.cache, "no-store");
+  assert.ok(env.calls[0].opts.signal, "every fetch carries the timeout signal");
+
+  const bare = load(() => { throw new Error("must not fetch"); }, "");
+  await bare.advance(60000);
+  assert.equal(bare.calls.length, 0);
+  assert.match(bare.main.text, /needs the full URL farmd printed/);
+});
+
+test("a fixture is old by design, but losing its server still says so", async () => {
+  const env = load((e, n) => {
+    if (n === 1) return page(e.now - 3 * 3600000, "fixture");
+    throw new TypeError("Failed to fetch");
+  });
+  await env.advance(0);
+  assert.equal(env.stale.hidden, true, "the fixture banner already owns its age");
+  await env.advance(5000);
+  assert.equal(env.stale.hidden, false);
+  assert.match(env.stale.textContent, /Disconnected/);
+  assert.match(env.stale.textContent, /generated 3 hours ago/);
+});
+
+test("the first fetch hanging says it's waiting, then retries", async () => {
+  const env = load((e, n, opts) => (n === 1 ? hung(opts) : page(e.now)));
+  await env.advance(10000);
+  assert.match(env.main.text, /farmd hasn't answered yet/);
+  await env.advance(30000); // abort at forty seconds
+  assert.match(env.main.text, /didn't answer within 40 seconds/);
+  await env.advance(10000); // backed-off retry
+  assert.match(env.main.text, /3 running, 5 queued/);
+  assert.equal(env.stale.hidden, true);
+});

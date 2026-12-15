@@ -27,6 +27,11 @@ use std::os::unix::fs::MetadataExt;
 /// could be read.
 struct Probe {
     text: String,
+    /// The same finding as a closed code, for the dashboard: the
+    /// line's words carry paths, and a web surface may not.
+    status: &'static str,
+    /// `path`, `nearest-existing-ancestor`, or `none`.
+    filesystem_source: &'static str,
     dev: Option<u64>,
     usage: Option<FilesystemUsage>,
 }
@@ -35,19 +40,31 @@ struct Probe {
 /// bytes. `usage` is injected so fixture tests price the arithmetic
 /// without depending on the host filesystem's free space.
 fn probe(path: &Path, usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>) -> Probe {
-    let (status, read_from, meta) = match std::fs::metadata(path) {
+    let (status, code, source, read_from, meta) = match std::fs::metadata(path) {
         Ok(m) => (
             if m.is_dir() {
                 "present".to_string()
             } else {
                 "present (not a directory)".to_string()
             },
+            if m.is_dir() {
+                "present"
+            } else {
+                "present-not-a-directory"
+            },
+            "path",
             path.to_path_buf(),
             m,
         ),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let missing = if std::fs::symlink_metadata(path).is_ok() {
+            let dangling = std::fs::symlink_metadata(path).is_ok();
+            let missing = if dangling {
                 "missing (dangling symlink)"
+            } else {
+                "missing"
+            };
+            let code = if dangling {
+                "missing-dangling-symlink"
             } else {
                 "missing"
             };
@@ -67,12 +84,16 @@ fn probe(path: &Path, usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>) 
             match ancestor {
                 Some((a, m)) => (
                     format!("{missing} (filesystem of nearest existing ancestor {a:?})"),
+                    code,
+                    "nearest-existing-ancestor",
                     a,
                     m,
                 ),
                 None => {
                     return Probe {
                         text: format!("{missing}; no existing ancestor, filesystem not read"),
+                        status: code,
+                        filesystem_source: "none",
                         dev: None,
                         usage: None,
                     }
@@ -82,6 +103,8 @@ fn probe(path: &Path, usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>) 
         Err(e) => {
             return Probe {
                 text: format!("unreadable: {e}; filesystem not read"),
+                status: "unreadable",
+                filesystem_source: "none",
                 dev: None,
                 usage: None,
             }
@@ -95,6 +118,8 @@ fn probe(path: &Path, usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>) 
                 u.capacity_bytes(),
                 u.available_bytes()
             ),
+            status: code,
+            filesystem_source: source,
             dev: Some(dev),
             usage: Some(u),
         },
@@ -103,29 +128,136 @@ fn probe(path: &Path, usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>) 
                 "{status} st_dev={dev} capacity/available unreadable: {}",
                 clean_text(&e)
             ),
+            status: code,
+            filesystem_source: source,
             dev: Some(dev),
             usage: None,
         },
     }
 }
 
+/// One worst-case finding as a closed code and numbers, shared by
+/// doctor's lines and the dashboard (#3105 farmd-tray-dashboard):
+/// the dashboard must not show the bounded sum without the finding
+/// doctor would raise beside it, and two derivations would drift.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct StorageFinding {
+    /// `storage-available-under-worst-case|storage-available-unknown`.
+    pub(crate) code: String,
+    /// `attempts|bundles|attempts-and-bundles`: the filesystem the
+    /// need was priced against. A sum is priced only where one
+    /// device was proven.
+    pub(crate) filesystem: String,
+    /// `null` where the available bytes couldn't be read.
+    pub(crate) available_bytes: Option<u64>,
+    pub(crate) need_bytes: u64,
+}
+
 /// A named finding when `need` bounded bytes do not fit the
 /// available bytes read, or when those bytes could not be read.
 /// Nothing is owed for a zero need (the bundle cache off).
-fn finding(label: &str, probe: &Probe, need: u64) -> Option<String> {
+fn finding(filesystem: &str, probe: &Probe, need: u64) -> Option<StorageFinding> {
     if need == 0 {
         return None;
     }
+    let make = |code: &str, available_bytes| StorageFinding {
+        code: code.into(),
+        filesystem: filesystem.into(),
+        available_bytes,
+        need_bytes: need,
+    };
     match probe.usage {
-        Some(u) if u.available_bytes() < need => Some(format!(
-            "storage-available-under-worst-case: {label} has {} bytes available under the {need}-byte bounded worst case (a finding, not a failure: the filesystem may be shared, the cache empty, or the budget deliberately larger than today's free space)",
-            u.available_bytes()
+        Some(u) if u.available_bytes() < need => Some(make(
+            "storage-available-under-worst-case",
+            Some(u.available_bytes()),
         )),
         Some(_) => None,
-        None => Some(format!(
-            "storage-available-unknown: {label} available bytes could not be read against the {need}-byte bounded worst case (a finding, not a failure)"
-        )),
+        None => Some(make("storage-available-unknown", None)),
     }
+}
+
+/// Doctor's words for one finding. A finding, never a failure,
+/// because the filesystem may be shared, the cache empty, or the
+/// budget deliberately larger than today's free space.
+fn finding_line(f: &StorageFinding) -> String {
+    let label = match f.filesystem.as_str() {
+        "bundles" => "the bundles filesystem",
+        "attempts-and-bundles" => "the attempts and bundles filesystem",
+        _ => "the attempts filesystem",
+    };
+    match f.available_bytes {
+        Some(n) => format!(
+            "{}: {label} has {n} bytes available under the {}-byte bounded worst case (a finding, not a failure: the filesystem may be shared, the cache empty, or the budget deliberately larger than today's free space)",
+            f.code, f.need_bytes
+        ),
+        None => format!(
+            "{}: {label} available bytes could not be read against the {}-byte bounded worst case (a finding, not a failure)",
+            f.code, f.need_bytes
+        ),
+    }
+}
+
+/// What sits outside the bounded sum, as closed codes, and the
+/// findings priced against it. Ungoverned there is no sum to price:
+/// declarations are accounting and retention is 20 directories of
+/// any size, which the caller says beside these codes.
+fn worst_case_facts(
+    cfg: &WorkerConfig,
+    bundles: &Probe,
+    attempts: &Probe,
+) -> (Option<u64>, Vec<StorageFinding>, Vec<&'static str>) {
+    if cfg.governor.is_none() {
+        return (
+            None,
+            Vec::new(),
+            vec!["checkout", "setup", "log", "image-store"],
+        );
+    }
+    let bounded = cfg.disk_bytes.saturating_add(cfg.bundle_cache_bytes);
+    // Need-aware: a zero cache owes nothing, so attempts alone is
+    // priced even where bundles could not be read. Otherwise only
+    // a proven shared device earns the sum; a split mount and an
+    // unreadable identity alike price the two parts, so a readable
+    // part under its own need is still named and only the unreadable
+    // part reads unknown, never a known reading discarded.
+    let findings = if cfg.bundle_cache_bytes == 0 {
+        finding("attempts", attempts, cfg.disk_bytes)
+            .into_iter()
+            .collect()
+    } else {
+        match (attempts.dev, bundles.dev) {
+            (Some(a), Some(b)) if a == b => {
+                // One filesystem, one reading owed: the attempts read,
+                // falling back to the bundles read of the same device.
+                let probe = if attempts.usage.is_some() {
+                    attempts
+                } else {
+                    bundles
+                };
+                finding("attempts-and-bundles", probe, bounded)
+                    .into_iter()
+                    .collect()
+            }
+            _ => [
+                finding("attempts", attempts, cfg.disk_bytes),
+                finding("bundles", bundles, cfg.bundle_cache_bytes),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    };
+    (
+        Some(bounded),
+        findings,
+        vec![
+            "running-checkout",
+            "setup",
+            "log",
+            "image-store",
+            "attempt-custody-not-proven-removed",
+        ],
+    )
 }
 
 /// The arithmetic, stated once. Governed, the bounded bytes are the
@@ -154,42 +286,10 @@ fn worst_case_line(cfg: &WorkerConfig, bundles: &Probe, attempts: &Probe) -> Str
         "storage worst-case: governed bounded worst case {bounded} bytes (disk_bytes {} + bundle_cache_bytes {}); running checkout, setup, and log, the image store, and an attempt whose custody was never proven removed are outside it",
         cfg.disk_bytes, cfg.bundle_cache_bytes
     );
-    // Need-aware: a zero cache owes nothing, so attempts alone is
-    // priced even where bundles could not be read. Otherwise only
-    // a proven shared device earns the sum; a split mount and an
-    // unreadable identity alike price the two parts, so a readable
-    // part under its own need is still named and only the unreadable
-    // part reads unknown, never a known reading discarded.
-    let findings: Vec<String> = if cfg.bundle_cache_bytes == 0 {
-        finding("the attempts filesystem", attempts, cfg.disk_bytes)
-            .into_iter()
-            .collect()
-    } else {
-        match (attempts.dev, bundles.dev) {
-            (Some(a), Some(b)) if a == b => {
-                // One filesystem, one reading owed: the attempts read,
-                // falling back to the bundles read of the same device.
-                let probe = if attempts.usage.is_some() {
-                    attempts
-                } else {
-                    bundles
-                };
-                finding("the attempts and bundles filesystem", probe, bounded)
-                    .into_iter()
-                    .collect()
-            }
-            _ => [
-                finding("the attempts filesystem", attempts, cfg.disk_bytes),
-                finding("the bundles filesystem", bundles, cfg.bundle_cache_bytes),
-            ]
-            .into_iter()
-            .flatten()
-            .collect(),
-        }
-    };
-    for f in findings {
+    let (_bounded, findings, _outside) = worst_case_facts(cfg, bundles, attempts);
+    for f in &findings {
         line.push_str("; ");
-        line.push_str(&f);
+        line.push_str(&finding_line(f));
     }
     line
 }
@@ -240,17 +340,7 @@ fn storage_lines_with(
     // is podman only, so it never has one) has no store farmd
     // configures or resolves at all, and its profile report names
     // none either.
-    let mut roots: BTreeMap<&PathBuf, Vec<&str>> = BTreeMap::new();
-    let mut unrooted = Vec::new();
-    for (name, p) in &cfg.profiles {
-        match &p.executor.storage_root {
-            Some(root) => roots.entry(root).or_default().push(name),
-            None if matches!(p.executor.kind.as_str(), "podman" | "docker" | "oci-runner") => {
-                unrooted.push((name, &p.executor.kind))
-            }
-            None => {}
-        }
-    }
+    let (roots, unrooted) = image_stores(cfg);
     for (root, profiles) in roots {
         lines.push(format!(
             "storage image-store: storage_root {root:?} (profiles {}) {}; unbounded by farmd (it never pulls or prunes)",
@@ -271,6 +361,243 @@ fn storage_lines_with(
     }
     lines.push(worst_case_line(cfg, &bundles, &attempts));
     lines
+}
+
+/// Distinct configured image stores with the profiles sharing each,
+/// and the container profiles with no configured store. One grouping
+/// for the lines and the typed snapshot, so they cannot disagree
+/// about how many stores a config names.
+type ImageStores<'a> = (
+    BTreeMap<&'a PathBuf, Vec<&'a str>>,
+    Vec<(&'a String, &'a String)>,
+);
+
+fn image_stores(cfg: &WorkerConfig) -> ImageStores<'_> {
+    let mut roots: BTreeMap<&PathBuf, Vec<&str>> = BTreeMap::new();
+    let mut unrooted = Vec::new();
+    for (name, p) in &cfg.profiles {
+        match &p.executor.storage_root {
+            Some(root) => roots.entry(root).or_default().push(name),
+            None if matches!(p.executor.kind.as_str(), "podman" | "docker" | "oci-runner") => {
+                unrooted.push((name, &p.executor.kind))
+            }
+            None => {}
+        }
+    }
+    (roots, unrooted)
+}
+
+/// One storage tier as the dashboard may see it (#3105
+/// farmd-tray-dashboard): closed codes and numbers only, because
+/// the lines above carry paths and profile names and a web surface
+/// may not. `st_dev` is opaque when a disk fills; `doctor`, in a
+/// terminal the operator already owns, is where the path lives.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct StorageTier {
+    /// `state-dir|bundles|attempts|image-store`.
+    pub(crate) tier: String,
+    /// The probe's closed status, or `runtime-resolved` /
+    /// `not-configured` for a store farmd does not name.
+    pub(crate) status: String,
+    /// `path|nearest-existing-ancestor|none`: where the filesystem
+    /// reading came from, said rather than implied.
+    pub(crate) filesystem_source: String,
+    pub(crate) st_dev: Option<u64>,
+    pub(crate) capacity_bytes: Option<u64>,
+    pub(crate) used_bytes: Option<u64>,
+    pub(crate) available_bytes: Option<u64>,
+    /// What bounds this tier where anything does: the bundle
+    /// cache's quota, or governed attempts' declared `disk_bytes`.
+    /// `null` is unbounded by farmd or off, and `bound_reason`
+    /// says which.
+    pub(crate) bound_bytes: Option<u64>,
+    pub(crate) bound_reason: Option<String>,
+    /// Profiles sharing this tier; names stay in `doctor`.
+    pub(crate) profiles: u64,
+}
+
+fn tier(
+    tier: &str,
+    probe: &Probe,
+    bound: Option<u64>,
+    reason: Option<&str>,
+    profiles: u64,
+) -> StorageTier {
+    StorageTier {
+        tier: tier.into(),
+        status: probe.status.into(),
+        filesystem_source: probe.filesystem_source.into(),
+        st_dev: probe.dev,
+        capacity_bytes: probe.usage.map(|u| u.capacity_bytes()),
+        used_bytes: probe.usage.map(|u| u.used_bytes()),
+        available_bytes: probe.usage.map(|u| u.available_bytes()),
+        bound_bytes: bound,
+        bound_reason: reason.map(str::to_string),
+        profiles,
+    }
+}
+
+/// The tiers, the bounded worst case, and every caveat doctor
+/// would state beside it. The findings ride along because a donor
+/// reading "bounded worst case" beside plenty of available bytes
+/// shouldn't get more reassurance than doctor gives.
+pub(crate) struct StorageSnapshot {
+    pub(crate) tiers: Vec<StorageTier>,
+    pub(crate) worst_case_bytes: Option<u64>,
+    pub(crate) findings: Vec<StorageFinding>,
+    /// Closed codes for what the sum (or, ungoverned, every
+    /// declaration) leaves outside it.
+    pub(crate) worst_case_outside: Vec<String>,
+    /// `state-dir|veto-file|image-store`, for the paths this config
+    /// states relatively. The worker resolves them against its own
+    /// working directory, which needn't be the reader's, so a reader
+    /// that doesn't say so may quietly describe another directory.
+    pub(crate) relative_paths: Vec<String>,
+}
+
+fn relative_paths(cfg: &WorkerConfig) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut add = |code: &str, relative: bool| {
+        if relative && !out.iter().any(|c| c == code) {
+            out.push(code.into());
+        }
+    };
+    add("state-dir", !cfg.state_dir.is_absolute());
+    add(
+        "veto-file",
+        cfg.veto_file.as_ref().is_some_and(|p| !p.is_absolute()),
+    );
+    add(
+        "image-store",
+        cfg.profiles.values().any(|p| {
+            p.executor
+                .storage_root
+                .as_ref()
+                .is_some_and(|p| !p.is_absolute())
+        }),
+    );
+    out
+}
+
+/// The configured tiers with no filesystem read at all, for the
+/// dashboard's storage deadline: the config's arithmetic and bounds
+/// are still facts, while every probed tier says `timeout` rather
+/// than carrying a reading nobody took. Governed, the unknown
+/// available bytes are the same finding doctor raises for a probe
+/// it couldn't read.
+pub(crate) fn storage_timeout(cfg: &WorkerConfig) -> StorageSnapshot {
+    let blank = Probe {
+        text: String::new(),
+        status: "timeout",
+        filesystem_source: "none",
+        dev: None,
+        usage: None,
+    };
+    snapshot_from(cfg, &blank, &blank, &blank, &|_| Probe {
+        text: String::new(),
+        status: "timeout",
+        filesystem_source: "none",
+        dev: None,
+        usage: None,
+    })
+}
+
+/// Assemble one snapshot from probes already taken. Split from the
+/// probing so the timeout skeleton groups stores and prices needs
+/// exactly as a read snapshot does.
+fn snapshot_from(
+    cfg: &WorkerConfig,
+    state: &Probe,
+    bundles: &Probe,
+    attempts: &Probe,
+    store: &dyn Fn(&PathBuf) -> Probe,
+) -> StorageSnapshot {
+    let cache = cfg.bundle_cache_bytes;
+    let mut tiers = vec![
+        tier("state-dir", state, None, Some("unbounded"), 0),
+        tier(
+            "bundles",
+            bundles,
+            (cache > 0).then_some(cache),
+            (cache == 0).then_some("off"),
+            0,
+        ),
+        tier(
+            "attempts",
+            attempts,
+            cfg.governor.as_ref().map(|_| cfg.disk_bytes),
+            cfg.governor
+                .is_none()
+                .then_some("no-hard-disk-quota-ungoverned"),
+            0,
+        ),
+    ];
+    let (roots, unrooted) = image_stores(cfg);
+    for (root, profiles) in roots {
+        tiers.push(tier(
+            "image-store",
+            &store(root),
+            None,
+            Some("unbounded-farmd-never-pulls-or-prunes"),
+            profiles.len() as u64,
+        ));
+    }
+    for (_name, kind) in unrooted {
+        // No configured path, so no filesystem is read here, exactly
+        // as the lines have it.
+        tiers.push(StorageTier {
+            tier: "image-store".into(),
+            status: if kind == "oci-runner" {
+                "not-configured"
+            } else {
+                "runtime-resolved"
+            }
+            .into(),
+            filesystem_source: "none".into(),
+            st_dev: None,
+            capacity_bytes: None,
+            used_bytes: None,
+            available_bytes: None,
+            bound_bytes: None,
+            bound_reason: Some("unbounded-farmd-never-pulls-or-prunes".into()),
+            profiles: 1,
+        });
+    }
+    let (worst, findings, outside) = worst_case_facts(cfg, bundles, attempts);
+    StorageSnapshot {
+        tiers,
+        worst_case_bytes: worst,
+        findings,
+        worst_case_outside: outside.into_iter().map(str::to_string).collect(),
+        relative_paths: relative_paths(cfg),
+    }
+}
+
+/// The tiers and the bounded worst case for one loaded config, from
+/// the same probe the lines use. Nothing walks a tier to price
+/// present bytes, for the reason at the top of this file. The worst
+/// case is `Some` only where a governor bounds one; ungoverned,
+/// declarations are accounting and a number here would lie.
+///
+/// This reads filesystems with no deadline of its own, because a
+/// metadata read on a hung mount can't be cancelled in process.
+/// The dashboard runs it on a thread it can stop waiting for;
+/// doctor, in a terminal, is the caller that may wait.
+pub(crate) fn storage_snapshot(cfg: &WorkerConfig) -> StorageSnapshot {
+    storage_snapshot_with(cfg, &crate::image_gc::statvfs)
+}
+
+fn storage_snapshot_with(
+    cfg: &WorkerConfig,
+    usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>,
+) -> StorageSnapshot {
+    snapshot_from(
+        cfg,
+        &probe(&cfg.state_dir, usage),
+        &probe(&cfg.state_dir.join("bundles"), usage),
+        &probe(&cfg.state_dir.join("attempts"), usage),
+        &|root| probe(root, usage),
+    )
 }
 
 #[cfg(test)]
@@ -525,6 +852,8 @@ mod tests {
         let cfg = config(&dir, &state, 1000, 400, true, host());
         let probe = |dev: u64, available: u64| Probe {
             text: String::new(),
+            status: "present",
+            filesystem_source: "path",
             dev: Some(dev),
             usage: Some(FilesystemUsage::new(10_000, 10_000 - available, available).unwrap()),
         };
@@ -594,6 +923,147 @@ mod tests {
                 && worst.contains("storage-available-unknown: the bundles filesystem available bytes could not be read against the 400-byte"),
             "{worst}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_typed_snapshot_carries_codes_and_numbers_never_paths() {
+        let dir = scratch("typed");
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("attempts")).unwrap();
+        let profiles = json!({
+            "h": {"argv": ["/bin/true"], "classes": ["ci"]},
+            "a": boxed("podman", Some(&dir.join("store"))),
+            "b": boxed("podman", Some(&dir.join("store"))),
+            "c": boxed("podman", None),
+        });
+        let cfg = config(&dir, &state, 1000, 400, true, profiles);
+        let snap = storage_snapshot_with(&cfg, &|_| FilesystemUsage::new(10_000, 6_000, 3_500));
+        let (tiers, worst) = (&snap.tiers, snap.worst_case_bytes);
+        assert_eq!(worst, Some(1400));
+        assert!(snap.findings.is_empty(), "3,500 available fits 1,400");
+        assert_eq!(
+            snap.worst_case_outside,
+            [
+                "running-checkout",
+                "setup",
+                "log",
+                "image-store",
+                "attempt-custody-not-proven-removed"
+            ],
+            "the caveats doctor states beside the sum"
+        );
+        assert!(snap.relative_paths.is_empty());
+        let names: Vec<&str> = tiers.iter().map(|t| t.tier.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "state-dir",
+                "bundles",
+                "attempts",
+                "image-store",
+                "image-store"
+            ]
+        );
+        // Bundles doesn't exist yet, and its filesystem is said to be
+        // the ancestor's rather than implied to be its own.
+        assert_eq!(tiers[1].status, "missing");
+        assert_eq!(tiers[1].filesystem_source, "nearest-existing-ancestor");
+        assert_eq!(tiers[1].bound_bytes, Some(400));
+        assert_eq!(tiers[2].status, "present");
+        assert_eq!(tiers[2].available_bytes, Some(3_500));
+        assert_eq!(tiers[3].profiles, 2, "a shared store counts its profiles");
+        assert_eq!(tiers[4].status, "runtime-resolved");
+        assert_eq!(tiers[4].capacity_bytes, None);
+        let json = serde_json::to_string(tiers).unwrap();
+        assert!(
+            !json.contains(dir.to_str().unwrap()),
+            "a path crossed: {json}"
+        );
+
+        // Ungoverned, no worst case and no hard quota to name.
+        let cfg = config(&dir, &state, 1000, 0, false, host());
+        let snap = storage_snapshot_with(&cfg, &|_| FilesystemUsage::new(10_000, 6_000, 3_500));
+        let (tiers, worst) = (&snap.tiers, snap.worst_case_bytes);
+        assert_eq!(worst, None);
+        assert_eq!(
+            snap.worst_case_outside,
+            ["checkout", "setup", "log", "image-store"]
+        );
+        assert_eq!(tiers[1].bound_reason.as_deref(), Some("off"));
+        assert_eq!(
+            tiers[2].bound_reason.as_deref(),
+            Some("no-hard-disk-quota-ungoverned")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_typed_finding_is_doctors_and_relative_and_timeout_say_so() {
+        let dir = scratch("finding");
+        let state = dir.join("state");
+        std::fs::create_dir_all(state.join("attempts")).unwrap();
+        let cfg = config(&dir, &state, 1000, 400, true, host());
+        // One byte under the sum on the shared device: the typed
+        // finding and doctor's line name the same filesystem, the
+        // same available bytes, and the same need, because both come
+        // from the one derivation.
+        let snap = storage_snapshot_with(&cfg, &|_| FilesystemUsage::new(10_000, 8_601, 1_399));
+        assert_eq!(snap.findings.len(), 1);
+        let f = &snap.findings[0];
+        assert_eq!(f.code, "storage-available-under-worst-case");
+        assert_eq!(f.filesystem, "attempts-and-bundles");
+        assert_eq!(f.available_bytes, Some(1_399));
+        assert_eq!(f.need_bytes, 1_400);
+        assert!(
+            line(&lines(&cfg, 10_000, 1_399), "storage worst-case:").contains(
+                "the attempts and bundles filesystem has 1399 bytes available under the 1400-byte"
+            )
+        );
+        // An unreadable probe prices as unknown, never as roomy.
+        let snap = storage_snapshot_with(&cfg, &|_| Err("gone".to_string()));
+        assert!(
+            snap.findings
+                .iter()
+                .all(|f| f.code == "storage-available-unknown" && f.available_bytes.is_none()),
+            "{:?}",
+            snap.findings.iter().map(|f| &f.code).collect::<Vec<_>>()
+        );
+        assert!(!snap.findings.is_empty());
+
+        // The timeout skeleton reads no filesystem, keeps the
+        // config's arithmetic and store grouping, and raises the
+        // unknown finding rather than implying the sum fits.
+        let snap = storage_timeout(&cfg);
+        assert!(snap
+            .tiers
+            .iter()
+            .all(|t| t.status == "timeout" && t.capacity_bytes.is_none() && t.st_dev.is_none()));
+        assert_eq!(snap.worst_case_bytes, Some(1_400));
+        assert_eq!(snap.tiers[1].bound_bytes, Some(400));
+        assert!(snap
+            .findings
+            .iter()
+            .all(|f| f.code == "storage-available-unknown"));
+
+        // Paths the config states relatively are named by kind, with
+        // no path crossing: the worker resolves them elsewhere.
+        let mut cfg = cfg;
+        cfg.state_dir = PathBuf::from("relative-state");
+        cfg.veto_file = Some(PathBuf::from("veto"));
+        cfg.profiles
+            .values_mut()
+            .next()
+            .unwrap()
+            .executor
+            .storage_root = Some(PathBuf::from("store"));
+        let snap = storage_timeout(&cfg);
+        assert_eq!(
+            snap.relative_paths,
+            ["state-dir", "veto-file", "image-store"]
+        );
+        assert!(!serde_json::to_string(&snap.tiers)
+            .unwrap()
+            .contains("relative-state"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

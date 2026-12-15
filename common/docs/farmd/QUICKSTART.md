@@ -221,8 +221,15 @@ not wide-area proof.
 - `farmd health`, with the reference options or `--backend-config FILE`,
   prints one bounded, read-only `farmd/health/v1` JSON snapshot (exit 0
   ok, 2 degraded, 3 unavailable, 1 usage). Poll it no oftener than every
-  5 s and never overlap polls. No tray application ships, health is
-  test-proven rather than live-pool-proven, and it does not prove a job
-  can run.
+  5 s and never overlap polls. Health is test-proven rather than
+  live-pool-proven, and it does not prove a job can run.
+- `farmd dashboard`, with health's options, serves that snapshot as a
+  read-only loopback page in the binary: running and queued, caps,
+  workers, storage with doctor's findings beside the worst case, and the
+  panels farmd can't fill yet, named rather than zeroed. The printed URL
+  is a credential, since its fragment carries a per-process token, and a
+  tab that stops hearing from farmd says how old its last snapshot is
+  instead of staying green. `farmd tray --once` prints the tray state an
+  adapter would draw; no adapter exists yet, so a bare `tray` refuses.
 - `farmd userguide` has the detailed rules, defaults, limits, and
   non-claims. `farmd help <command>` has the exact options for one command.

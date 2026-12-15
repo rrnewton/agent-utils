@@ -174,6 +174,12 @@ Run `farmd help <command>` for each command's exact options.
 - `status`, `queue --explain`, `cancel`, `wait` (`--timeout-ms 600000`,
   exit 0 only on `succeeded`), `collect --out DIR` (writes `job.json`,
   `job.log`, and artifacts at their declared paths, hash-checked).
+- `dashboard [--listen 127.0.0.1:0] [--config FILE]` serves a read-only
+  loopback page from one health snapshot, behind a per-process token in the
+  printed URL; `--fixture FILE` replays a saved snapshot under a banner.
+  `tray --once` prints the typed tray state, red when the backend doesn't
+  answer, and a bare `tray` refuses because no adapter exists yet. See
+  Dashboard and tray.
 - Client commands take `--server` (default `127.0.0.1:7411`),
   `--server-key`, and `--token-file`. A submitter sees and cancels only its own jobs; admin sees
   all; a worker acts only on its current fenced attempt.
@@ -873,6 +879,137 @@ last-run `null` (no such timestamps exist), and worker-process liveness
 `unknown` (a fresh `governor.json` proves a recent governor publish
 only). HTCondor jobs are as last reconciled, degraded by name while any
 is non-terminal, with no daemon version or uptime invented.
+
+## Dashboard and tray
+
+`farmd dashboard` serves a read-only page from the binary itself, on
+numeric loopback, for the person donating the machine. It takes the options
+`health` takes — `--config WORKER.json` for this machine's own facts, plus
+either `--backend-config FILE` or the reference
+`--server/--server-key/--token-file` — along with `--listen` (default
+`127.0.0.1:0`, a free port; `[::1]:0` works too) and `--timeout-ms`
+(default 2000, 100..=10000), which bounds the backend health fetch.
+
+```
+farmd dashboard --config worker.json --server unix:/run/farmd.sock \
+  --server-key HEX --token-file admin.token
+```
+
+It prints one JSON line and then serves until you stop it. That line holds
+the URL, and the URL is a credential, so run it in a terminal you own rather
+than under a unit that logs stdout. A browser needs TCP where the queue would
+rather have a Unix socket, which means another user on a shared machine can
+reach the port, and so can a website in your browser. The snapshot therefore
+wants a 256-bit token minted per process. The token rides the URL fragment,
+which browsers don't send, and the page's script turns it into an
+`Authorization` header and strips it from the address bar and the current
+history entry; there's no cookie, no CORS, and no way to write anything. The
+server also checks the Host header against the bound address exactly, since a
+name rebound to loopback arrives wearing its own name, refuses a doubled
+header among the five it reads, and authenticates before touching the
+snapshot, so nobody without the token can make farmd poll its backend.
+Another user on the machine can still deny you the page, though: holding its
+sixteen connection slots with trickled request heads keeps your tab out until
+those heads time out, and renewing them keeps it out longer. They get no data
+and they can't stall the server or grow its threads, but no loopback server
+can tell you from a neighbour before a head arrives.
+
+A restart mints a new token. On a fixed port an old tab gets a 401 and says
+the token wasn't accepted; on the default port 0 the new process listens
+somewhere else, so the old tab simply stops hearing from farmd and shows the
+disconnected banner below. Config edits need a restart too, though the token
+file is re-read on every poll.
+
+The page shows what's running and queued by class, the health probe, this
+machine's configured capacity and governor caps, the workers and their fresh
+capacity, the backend's storage buckets beside this machine's tiers and
+filesystems, the terminal job counts, and the virtual machine panel. Rust
+renders all of it from `farmd/dashboard/v1`, a typed snapshot that wraps one
+`farmd/health/v1` whole and adds only what health lacks: the configured
+capacity, doctor's storage tiers as codes and numbers rather than lines with
+paths, and three panels farmd can't fill yet. Those three say so instead of
+showing a zero. GPU caps are `no-gpu-model`, because nothing in farmd models
+a GPU. VM installs are `no-vm-records`, because a profile may get `/dev/kvm`
+and the guest after that is the profile program's business, so the real fact
+on that panel is how many local profiles hold a KVM grant. CPU time is
+`no-cpu-time-ledger`, and the terminal counts are labelled
+`retained-terminal-only`, because they sit inside a retention window and
+aren't a lifetime total however much they look like one.
+
+The storage panel carries doctor's caveats beside doctor's numbers, from the
+one derivation both use. The bounded worst case never appears without what
+sits outside it — running checkout, setup and log, the image store, and an
+attempt whose custody was never proven removed — or without the finding
+doctor raises when available bytes fall under the need. Ungoverned, the panel
+says declarations are accounting and retention is 20 directories of any size.
+A config that states `state_dir`, the veto file, or a storage root relatively
+gets a warning at the top of the page, because the dashboard read those paths
+against its own working directory and the worker resolves them against its
+own. The probes themselves get a two-second deadline after the backend fetch,
+on a thread the snapshot can stop waiting for: a metadata read on a hung mount
+can't be cancelled, so the tiers say `timeout`, one probe runs at a time
+however often the page polls, and a probe that answers late is discarded
+rather than served as current.
+
+Scope follows health exactly, since it's the same snapshot. A submitter sees
+their own jobs and an admin-only storage panel that says so, while an
+HTCondor dashboard shows jobs as last reconciled. There are no job rows,
+deliberately: health carries no job id or label, and `farmd queue` remains
+the job view. The local panels are read for each snapshot while the backend is
+down, which is most of the point.
+
+Health's poll contract belongs to the server rather than the page, so any
+number of tabs still fetch the backend at most once every five seconds,
+single-flighted, backing off to a minute while the backend answers busy or
+times out. The floor spaces fetch starts, timed after the cache lock is held
+rather than when a request arrived, so a tab that queues behind a slow fetch
+can't make the next one early. A fetch that fails outright is cached the same
+way, as the closed `dashboard-snapshot-failed` code: five seconds first, then
+doubling on each repeat, until a healthy snapshot clears the backoff.
+
+The page says when it has stopped being current, in words rather than by
+leaving you a timestamp to do arithmetic on. A tab that loses farmd — the
+process stopped, restarted on another port, or answered 500 — keeps its last
+snapshot under a disconnected banner giving the age, and a live snapshot past
+fifteen seconds says it's stale, whether the cause is a busy backend's
+backoff or a fetch that hasn't answered. The banner runs on its own timer, so
+a hung fetch can't suppress it, and the fetch itself gives up after 40
+seconds and retries. The age comes from `generated_ms`, so a cached snapshot
+that's already a minute old on arrival doesn't get called fresh.
+
+`farmd dashboard --fixture SNAPSHOT.json` replays a saved
+`/api/dashboard.json` under a banner saying it isn't live, and it takes no
+config, backend, or `--timeout-ms` options beside it. That's how the tests and
+the screenshot script (`rs/farmd/dashboard-screenshots.py`) drive the real
+server against checked-in snapshots of a busy farm, a degraded one, and a
+backend that doesn't answer — plus a page whose server dies under it — and
+it's also how you look at a snapshot somebody sent you. The replay forces its
+source to `fixture` whatever the file claims, reads at most 4 MiB, and refuses
+collections or strings past what a snapshot can carry.
+
+`farmd tray --once` prints the typed `farmd/tray/v1` state one snapshot
+draws: the icon word, a colour, health's own summary as the tooltip, and a
+menu whose default entry is "Open dashboard", beside "Refresh" and "Quit
+tray". Red means the backend didn't answer. Degraded is amber, because
+degraded work is still work and a red that means everything soon means
+nothing; green is busy and grey is idle. The menu carries ids only, never a
+URL or a token, and nothing in it mutates the farm — quitting the tray stops
+no worker. It takes health's options, `--config` included for the local
+governor, and probes no storage tier, since a tray state shows none and a hung
+mount shouldn't delay a red tray. Exit is 0 whenever a state prints, red
+included; a script reads the colour from the JSON.
+
+Without `--once`, `farmd tray` refuses as `tray-platform-unimplemented`,
+because **neither tray adapter exists yet**. Linux wants
+`org.kde.StatusNotifierItem` over the session bus, which needs a dependency
+decision this workspace hasn't made, and vanilla GNOME wouldn't show it
+without an AppIndicator extension in any case. Windows is a port before it's
+a tray: this crate is Unix throughout and doesn't compile there at all.
+#3105 farmd-tray-dashboard holds the order of work, including the single-use
+handoff code "Open dashboard" needs so the bearer token never sits in another
+program's argv, where every user on the machine could read it.
+
+PROOF_NOTE
 
 ## HTCondor backend
 

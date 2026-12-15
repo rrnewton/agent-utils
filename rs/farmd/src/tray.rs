@@ -1,0 +1,247 @@
+//! The typed tray state an adapter will draw (#3105
+//! farmd-tray-dashboard): colour, tooltip, menu, and a generated
+//! icon, all derived in one place so a Linux tray, a Windows tray,
+//! and the dashboard header cannot disagree about the same poll.
+//!
+//! No adapter lives here yet, and that absence is named rather than
+//! stubbed over. Linux wants `org.kde.StatusNotifierItem` over the
+//! session bus, which needs a dependency decision this workspace
+//! hasn't made; Windows wants a port first, because the crate is
+//! Unix throughout and a `cfg(windows)` stub would be code nobody
+//! could build. See
+//! `ai_docs/plans/2026-12-15-farmd-tray-dashboard.md`.
+//! `farmd tray --once` prints this state as JSON, which is what an
+//! adapter will consume.
+
+use crate::health::Health;
+use crate::*;
+
+/// One menu entry. Ids only, never argv or a URL: the adapter maps
+/// an id to its own configured act, and "Open dashboard" in
+/// particular mints a single-use handoff code at click time, so no
+/// token ever sits in a menu or another program's argv.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct MenuItem {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) default: bool,
+    pub(crate) enabled: bool,
+}
+
+/// What a tray draws for one snapshot.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct TrayState {
+    pub(crate) schema: String,
+    /// `down|degraded|busy|idle`, health's own word.
+    pub(crate) icon: String,
+    /// `red|amber|green|grey`.
+    pub(crate) color: String,
+    pub(crate) tooltip: String,
+    pub(crate) menu: Vec<MenuItem>,
+    pub(crate) generated_ms: u64,
+}
+
+pub(crate) const TRAY_SCHEMA: &str = "farmd/tray/v1";
+
+/// Red means the backend didn't answer. Degraded work is still
+/// work, so it's amber; pinning degraded red would teach people to
+/// ignore red, and the tray's whole job is that red means broken.
+/// An icon word we don't know reads red too, because a snapshot we
+/// can't interpret isn't a healthy one.
+pub(crate) fn color(icon: &str) -> &'static str {
+    match icon {
+        "degraded" => "amber",
+        "busy" => "green",
+        "idle" => "grey",
+        _ => "red",
+    }
+}
+
+fn item(id: &str, label: &str, default: bool) -> MenuItem {
+    MenuItem {
+        id: id.into(),
+        label: label.into(),
+        default,
+        enabled: true,
+    }
+}
+
+/// The state for one snapshot. The tooltip is health's summary
+/// unchanged, and the menu holds no mutating entry: quitting the
+/// tray stops no worker, and veto, cancel, and drain need a
+/// confirmation story this surface doesn't have.
+pub(crate) fn state(health: &Health) -> TrayState {
+    TrayState {
+        schema: TRAY_SCHEMA.into(),
+        icon: health.tray.icon.clone(),
+        color: color(&health.tray.icon).into(),
+        tooltip: truncate_str(&health.tray.summary, 200),
+        menu: vec![
+            item("open-dashboard", "Open dashboard", true),
+            item("refresh", "Refresh", false),
+            item("quit-tray", "Quit tray", false),
+        ],
+        generated_ms: health.generated_ms,
+    }
+}
+
+/// The tray when no snapshot could be had at all — the tray process
+/// itself failed to poll, which is broken in the same way a down
+/// backend is. The reason is a closed code from the caller, never
+/// raw error text, because a tooltip is a public surface.
+pub(crate) fn unavailable(code: &str, generated_ms: u64) -> TrayState {
+    TrayState {
+        schema: TRAY_SCHEMA.into(),
+        icon: "down".into(),
+        color: "red".into(),
+        tooltip: format!("farmd: {}", truncate_str(code, 80)),
+        menu: vec![
+            item("open-dashboard", "Open dashboard", true),
+            item("refresh", "Refresh", false),
+            item("quit-tray", "Quit tray", false),
+        ],
+        generated_ms,
+    }
+}
+
+/// Where a platform adapter plugs in. One call per snapshot, and
+/// the adapter draws the whole state rather than a diff, because a
+/// tray that missed a transition should still be right.
+#[allow(dead_code)] // driven by the adapter slice's event loop
+pub(crate) trait Adapter {
+    fn apply(&mut self, state: &TrayState) -> Result<(), String>;
+}
+
+/// The headless adapter tests and emulation drive: it records what
+/// a real one would have drawn.
+#[derive(Default)]
+#[allow(dead_code)] // the adapter slice's emulation seam; tests drive it today
+pub(crate) struct Headless {
+    pub(crate) applied: Vec<TrayState>,
+}
+
+impl Adapter for Headless {
+    fn apply(&mut self, state: &TrayState) -> Result<(), String> {
+        self.applied.push(state.clone());
+        Ok(())
+    }
+}
+
+/// This platform's adapter, or the reason there isn't one. Callers
+/// name this to the operator; nothing starts and draws nothing.
+pub(crate) fn platform() -> Result<Box<dyn Adapter>, String> {
+    Err(
+        "tray-platform-unimplemented: no tray adapter exists yet (Linux wants a \
+         StatusNotifierItem dependency decision, Windows wants a client-core port \
+         first, since this crate is Unix throughout); `farmd tray --once` prints \
+         the state an adapter would draw, and `farmd dashboard` serves the page"
+            .into(),
+    )
+}
+
+/// A filled circle in the state's colour, `size` by `size` RGBA.
+/// StatusNotifierItem wants pixmaps and Windows will want an icon
+/// handle, and a generated circle avoids shipping binary assets
+/// for four colours. Transparent outside the circle, opaque
+/// inside; no anti-aliasing, because a tray icon at this size is a
+/// colour, not a picture.
+#[allow(dead_code)] // drawn by the adapter slice; tested today
+pub(crate) fn icon_rgba(state: &TrayState, size: u32) -> Vec<u8> {
+    let (r, g, b) = match state.color.as_str() {
+        "amber" => (0xd9, 0x8a, 0x00),
+        "green" => (0x1e, 0x8a, 0x3c),
+        "grey" => (0x77, 0x77, 0x77),
+        _ => (0xc0, 0x1e, 0x1e),
+    };
+    let size = size.clamp(8, 256);
+    let mut out = Vec::with_capacity((size * size * 4) as usize);
+    // Doubled coordinates keep the circle exact in integers.
+    let centre = i64::from(size);
+    let radius = centre - 2;
+    for y in 0..size {
+        for x in 0..size {
+            let dx = 2 * i64::from(x) + 1 - centre;
+            let dy = 2 * i64::from(y) + 1 - centre;
+            if dx * dx + dy * dy <= radius * radius {
+                out.extend_from_slice(&[r, g, b, 0xff]);
+            } else {
+                out.extend_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tray(icon: &str) -> TrayState {
+        let mut s = unavailable("backend-unreachable", 7);
+        s.icon = icon.into();
+        s.color = color(icon).into();
+        s
+    }
+
+    #[test]
+    fn red_means_broken_and_unknown_is_not_healthy() {
+        assert_eq!(color("down"), "red");
+        assert_eq!(color("degraded"), "amber");
+        assert_eq!(color("busy"), "green");
+        assert_eq!(color("idle"), "grey");
+        // A word this build doesn't know is a snapshot it can't
+        // interpret, so it doesn't get a reassuring colour.
+        assert_eq!(color("CANARYicon"), "red");
+        assert_eq!(color(""), "red");
+    }
+
+    #[test]
+    fn the_menu_opens_the_dashboard_by_default_and_mutates_nothing() {
+        let s = tray("busy");
+        let ids: Vec<&str> = s.menu.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["open-dashboard", "refresh", "quit-tray"]);
+        assert!(s.menu[0].default && s.menu[0].label == "Open dashboard");
+        assert_eq!(s.menu.iter().filter(|m| m.default).count(), 1);
+        let json = serde_json::to_string(&s).unwrap();
+        for forbidden in ["http", "token", "veto", "cancel"] {
+            assert!(!json.contains(forbidden), "{forbidden} in {json}");
+        }
+    }
+
+    #[test]
+    fn icons_are_circles_in_the_state_colour() {
+        for (icon, rgb) in [
+            ("down", [0xc0, 0x1e, 0x1e]),
+            ("degraded", [0xd9, 0x8a, 0x00]),
+            ("busy", [0x1e, 0x8a, 0x3c]),
+            ("idle", [0x77, 0x77, 0x77]),
+        ] {
+            let px = icon_rgba(&tray(icon), 32);
+            assert_eq!(px.len(), 32 * 32 * 4);
+            assert_eq!(&px[0..4], &[0, 0, 0, 0], "{icon} corner");
+            let centre = (16 * 32 + 16) * 4;
+            assert_eq!(&px[centre..centre + 3], &rgb, "{icon} centre");
+            assert_eq!(px[centre + 3], 0xff);
+        }
+        // Absurd sizes clamp rather than allocating without bound.
+        assert_eq!(icon_rgba(&tray("idle"), 0).len(), 8 * 8 * 4);
+        assert_eq!(icon_rgba(&tray("idle"), u32::MAX).len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn the_headless_adapter_records_and_the_platform_refuses_by_name() {
+        let mut a = Headless::default();
+        a.apply(&tray("idle")).unwrap();
+        a.apply(&tray("down")).unwrap();
+        assert_eq!(
+            a.applied
+                .iter()
+                .map(|s| s.color.as_str())
+                .collect::<Vec<_>>(),
+            ["grey", "red"]
+        );
+        let why = platform().err().unwrap();
+        assert!(why.starts_with("tray-platform-unimplemented:"), "{why}");
+        assert!(why.contains("--once"), "{why}");
+    }
+}

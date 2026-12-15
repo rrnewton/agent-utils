@@ -1,0 +1,80 @@
+/* farmd dashboard (#3105 farmd-tray-dashboard). No webfont, no remote
+   asset: the CSP allows this file and nothing else. Colour carries
+   the tray state and nothing more, and every coloured thing also
+   says its state in words, because red alone isn't a diagnosis. */
+:root {
+  color-scheme: light dark;
+  --bg: #f6f6f4; --card: #ffffff; --ink: #1c1c1a; --muted: #62625e;
+  --line: #dddcd6; --red: #c01e1e; --amber: #b56f00; --green: #1e8a3c;
+  --grey: #777777; --accent: #2456a6; --bar: #2456a6; --track: #e6e5e0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #171716; --card: #201f1e; --ink: #ececea; --muted: #a5a49e;
+    --line: #373633; --red: #ff6b5e; --amber: #e8a13a; --green: #4fbf72;
+    --grey: #9a9a96; --accent: #8ab4f0; --bar: #6f9ede; --track: #333230;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main { max-width: 1080px; margin: 0 auto; padding: 20px 16px 48px; }
+/* The disconnected/stale banner sits above the snapshot it
+   disowns, sticky so a reader deep in the panels still sees it. */
+#stale {
+  position: sticky; top: 0; z-index: 1; max-width: 1080px;
+  margin: 0 auto; border-color: var(--red); background: var(--card);
+  font-weight: 600;
+}
+#stale[hidden] { display: none; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 14px; }
+h1 { font-size: 20px; margin: 0; }
+h2 { font-size: 15px; margin: 0 0 10px; }
+.dot { width: 14px; height: 14px; border-radius: 50%; align-self: center; }
+.red { background: var(--red); } .amber { background: var(--amber); }
+.green { background: var(--green); } .grey { background: var(--grey); }
+.summary { font-size: 17px; font-weight: 600; }
+.muted { color: var(--muted); }
+.banner {
+  border: 1px solid var(--amber); border-radius: 8px; padding: 8px 12px;
+  margin: 14px 0;
+}
+.problems { margin: 14px 0; padding: 0; list-style: none; }
+.problems li {
+  border-left: 4px solid var(--amber); background: var(--card);
+  padding: 7px 12px; margin: 6px 0; border-radius: 0 8px 8px 0;
+}
+.problems li.unavailable { border-left-color: var(--red); }
+.problems li.info { border-left-color: var(--grey); }
+.grid {
+  display: grid; gap: 14px; margin-top: 16px;
+  grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+}
+section {
+  background: var(--card); border: 1px solid var(--line);
+  border-radius: 12px; padding: 14px 16px; min-width: 0;
+}
+.big { font-size: 30px; font-weight: 650; line-height: 1.1; }
+.row { display: flex; gap: 22px; flex-wrap: wrap; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 3px 8px 3px 0; vertical-align: top; }
+th { color: var(--muted); font-weight: 500; }
+td.n, th.n { text-align: right; }
+th:last-child, td:last-child { padding-right: 0; }
+/* Stacked entries for workers and tiers, whose facts don't fit
+   columns in a card this narrow; long reason codes wrap. */
+.entry { border-top: 1px solid var(--line); padding: 7px 0 2px; margin-top: 7px;
+  overflow-wrap: anywhere; }
+/* The bars are <progress>, which is inline by default, so they sat
+   on the same line as the label before them. */
+progress { display: block; width: 100%; height: 9px; margin: 5px 0 7px;
+  accent-color: var(--bar); }
+progress.hot { accent-color: var(--amber); }
+dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 14px; }
+dt { color: var(--muted); } dd { margin: 0; text-align: right;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+code { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 13px; }
+.gap { border-top: 1px solid var(--line); padding-top: 8px; margin-top: 10px; }
+footer { margin-top: 18px; font-size: 13px; }

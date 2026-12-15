@@ -1,0 +1,198 @@
+{
+  "schema": "farmd/dashboard/v1",
+  "source": "fixture",
+  "health": {
+    "schema": "farmd/health/v1",
+    "generated_ms": 1797364281000,
+    "status": "unavailable",
+    "problems": [
+      {
+        "code": "backend-unreachable",
+        "severity": "unavailable",
+        "detail": "backend snapshot unavailable: backend-unreachable"
+      }
+    ],
+    "client": {
+      "version": "0.14.0",
+      "commit": "0000000000000000000000000000000000000000"
+    },
+    "backend": {
+      "kind": "reference",
+      "reachable": false,
+      "version": null,
+      "wire": null,
+      "started_ms": null,
+      "uptime_ms": null,
+      "scope": null,
+      "snapshot": null,
+      "jobs_freshness": null
+    },
+    "jobs": null,
+    "workers": null,
+    "storage": null,
+    "limits": null,
+    "local": {
+      "status": "ok",
+      "vetoed": false,
+      "worker_process": "unknown",
+      "profiles": 3,
+      "executor_kinds": [
+        "host",
+        "podman"
+      ],
+      "images": {
+        "pinned_profiles": 2,
+        "presence": "not-probed",
+        "gc": "unwired"
+      },
+      "governor": {
+        "configured": true,
+        "status": "ok",
+        "age_ms": 800,
+        "stale": false,
+        "profile": "desktop",
+        "state": "ceiling",
+        "presence": "absent",
+        "cpu_percent": 90,
+        "memory_percent": 90,
+        "envelope_cpu_millicores": 14400,
+        "envelope_memory_bytes": 61203283968,
+        "frozen": false,
+        "memory_shedding": false,
+        "external_cpu_percent": 6,
+        "disk_quota": "ext4-image",
+        "reason": "idle",
+        "limits": {
+          "cpu_floor_percent": 0,
+          "cpu_ceiling_percent": 90,
+          "memory_floor_percent": 0,
+          "memory_ceiling_percent": 90,
+          "idle_after_secs": 300,
+          "poll_ms": 1000,
+          "pids_per_job": 8192
+        }
+      }
+    },
+    "tray": {
+      "icon": "down",
+      "summary": "farmd: backend-unreachable",
+      "actions": [
+        "refresh",
+        "view-queue",
+        "run-doctor"
+      ]
+    }
+  },
+  "local_capacity": {
+    "slots": 4,
+    "cpu_millicores": 16000,
+    "memory_bytes": 68719476736,
+    "disk_bytes": 214748364800,
+    "bundle_cache_bytes": 21474836480
+  },
+  "local_storage": {
+    "status": "degraded",
+    "tiers": [
+      {
+        "tier": "state-dir",
+        "status": "present",
+        "filesystem_source": "path",
+        "st_dev": 66306,
+        "capacity_bytes": 999653638144,
+        "used_bytes": 657129996288,
+        "available_bytes": 310311387136,
+        "bound_bytes": null,
+        "bound_reason": "unbounded",
+        "profiles": 0
+      },
+      {
+        "tier": "bundles",
+        "status": "present",
+        "filesystem_source": "path",
+        "st_dev": 66306,
+        "capacity_bytes": 999653638144,
+        "used_bytes": 657129996288,
+        "available_bytes": 310311387136,
+        "bound_bytes": 21474836480,
+        "bound_reason": null,
+        "profiles": 0
+      },
+      {
+        "tier": "attempts",
+        "status": "present",
+        "filesystem_source": "path",
+        "st_dev": 66307,
+        "capacity_bytes": 500363689984,
+        "used_bytes": 462782726144,
+        "available_bytes": 12884901888,
+        "bound_bytes": 214748364800,
+        "bound_reason": null,
+        "profiles": 0
+      },
+      {
+        "tier": "image-store",
+        "status": "present",
+        "filesystem_source": "path",
+        "st_dev": 66306,
+        "capacity_bytes": 999653638144,
+        "used_bytes": 657129996288,
+        "available_bytes": 310311387136,
+        "bound_bytes": null,
+        "bound_reason": "unbounded-farmd-never-pulls-or-prunes",
+        "profiles": 2
+      },
+      {
+        "tier": "image-store",
+        "status": "runtime-resolved",
+        "filesystem_source": "none",
+        "st_dev": null,
+        "capacity_bytes": null,
+        "used_bytes": null,
+        "available_bytes": null,
+        "bound_bytes": null,
+        "bound_reason": "unbounded-farmd-never-pulls-or-prunes",
+        "profiles": 1
+      }
+    ],
+    "worst_case_bytes": 236223201280,
+    "worst_case_reason": null,
+    "findings": [
+      {
+        "code": "storage-available-under-worst-case",
+        "filesystem": "attempts",
+        "available_bytes": 12884901888,
+        "need_bytes": 214748364800
+      }
+    ],
+    "worst_case_outside": [
+      "running-checkout",
+      "setup",
+      "log",
+      "image-store",
+      "attempt-custody-not-proven-removed"
+    ],
+    "relative_paths": []
+  },
+  "gpu": {
+    "status": "unavailable",
+    "reason": "no-gpu-model",
+    "device_count": null,
+    "memory_bytes": null,
+    "cap_percent": null
+  },
+  "donated": {
+    "scope": "unavailable",
+    "terminal_jobs": null,
+    "succeeded": null,
+    "failed": null,
+    "cpu_time_ms": null,
+    "cpu_time_reason": "backend-unavailable"
+  },
+  "virtual_machines": {
+    "status": "unavailable",
+    "reason": "no-vm-records",
+    "kvm_profiles": 1,
+    "installed": null,
+    "running": null
+  }
+}

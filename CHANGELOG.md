@@ -19,6 +19,9 @@ Older changes are in the git history. If your team went down, start with the
 **wrkslots**
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
+**farmd**
+- farmd 0.14.0: `farmd dashboard` serves a read-only loopback page rendered in Rust from `farmd/dashboard/v1`, one health snapshot wrapped whole plus the configured local capacity and doctor's storage tiers without paths, with GPU caps, VM installs, and CPU time named unavailable rather than zeroed and terminal counts labelled as the retention window's; a per-process token in the URL fragment guards the snapshot, since loopback isn't a boundary, and the server owns the five-second poll however many tabs are open. `farmd tray --once` prints the typed tray state, red when the backend doesn't answer and "Open dashboard" by default, while a bare `tray` refuses because neither adapter exists yet and Windows needs a port first; fixtures, tests, and a screenshot script ride along, and the dashboard library, integration, and shell suites have run focused against the folded tree, with the screenshots opened and read; a full validation gate, a live farm, HTCondor, and a tray adapter remain unproven (#3105 farmd-tray-dashboard, first slice).
+
 **docs**
 - A dreaming and wiki plan, [`ai_docs/plans/2026-12-14-dreaming-wiki.md`](ai_docs/plans/2026-12-14-dreaming-wiki.md), proposes four memory layers, markdown in git with owned FTS5 paragraph/section/article search, archived/ with the sliding window as an index, stable plus capped mutable AGENTS.md, and an eval before any claim it helps (#3101 dreaming-wiki).
 

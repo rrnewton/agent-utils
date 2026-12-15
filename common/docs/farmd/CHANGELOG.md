@@ -5,6 +5,49 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.0] - 2026-12-15
+
+### Added
+
+- A loopback dashboard in the binary, and the typed tray state an
+  adapter will draw (#3105 farmd-tray-dashboard, first slice).
+  `farmd dashboard` takes the options `health` takes and renders
+  `farmd/dashboard/v1` in Rust, one `farmd/health/v1` snapshot
+  wrapped whole plus this machine's configured capacity and
+  doctor's storage tiers as codes and numbers rather than lines
+  with paths. The panels farmd can't fill yet say so by name: GPU
+  caps are `no-gpu-model`, VM installs are `no-vm-records` beside
+  the real KVM profile count, CPU time is `no-cpu-time-ledger`,
+  and terminal counts are `retained-terminal-only` rather than a
+  lifetime total. Loopback isn't a boundary on a shared machine,
+  so the snapshot wants a per-process bearer token that rides the
+  URL fragment browsers don't send, the Host header must match the
+  bound address exactly, authentication comes before the poll, and
+  a strict CSP covers a page with no remote asset and no inline
+  style. The server owns health's poll contract, which means any
+  number of tabs fetch the backend at most once every five
+  seconds and less while it's busy or a fetch keeps failing, and
+  the whole request head spends one deadline so a trickled byte
+  can't hold a connection. `--fixture FILE` replays a saved
+  snapshot under a banner saying it isn't live, which is how
+  the tests and `rs/farmd/dashboard-screenshots.py` work without a
+  farm. A tab that loses farmd keeps its last snapshot under a
+  disconnected banner giving the age in words, and a live snapshot
+  past fifteen seconds says it's stale even while a fetch hangs,
+  because a green page nobody is feeding is the failure this
+  surface exists to prevent. Storage probes get their own deadline
+  on a thread the snapshot can stop waiting for, doctor's findings and caveats ride
+  beside the worst case, and relative config paths warn at the top
+  of the page. `farmd tray --once` prints `farmd/tray/v1` — red when the
+  backend doesn't answer, amber degraded, green busy, grey idle,
+  with "Open dashboard" the default menu entry — and a bare `tray`
+  refuses as `tray-platform-unimplemented`, because neither
+  adapter exists yet and Windows needs a port before it's a tray.
+  The focused tests, clippy, and all three fixtures plus the
+  disconnected page at desktop and narrow widths have run, and the
+  pictures were inspected and fixed where tables clipped. **Not yet
+  proven:** a full validation gate, a live farm, or a real tray adapter.
+
 ## [0.13.0] - 2026-12-15
 
 ### Changed

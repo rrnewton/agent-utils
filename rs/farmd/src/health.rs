@@ -24,7 +24,7 @@ pub(crate) const HTCONDOR_WORKER_STALE_MS: u64 = 300_000;
 const WORKER_ITEMS_CAP: usize = 64;
 const STORAGE_SCAN_CAP: u64 = 50_000;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Health {
     pub(crate) schema: String,
     pub(crate) generated_ms: u64,
@@ -40,7 +40,7 @@ pub(crate) struct Health {
     pub(crate) tray: Tray,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Problem {
     pub(crate) code: String,
     pub(crate) severity: String,
@@ -49,13 +49,13 @@ pub(crate) struct Problem {
     pub(crate) detail: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Client {
     pub(crate) version: String,
     pub(crate) commit: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Backend {
     pub(crate) kind: String,
     pub(crate) reachable: bool,
@@ -70,7 +70,7 @@ pub(crate) struct Backend {
 
 /// The backend's half of a snapshot: the reference wire reply, and
 /// what the HTCondor coordinator reads in-process. Counts only.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct BackendSections {
     pub(crate) backend: Backend,
     pub(crate) jobs: Jobs,
@@ -79,7 +79,7 @@ pub(crate) struct BackendSections {
     pub(crate) limits: Option<Limits>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ByState {
     pub(crate) queued: u64,
     pub(crate) running: u64,
@@ -90,13 +90,13 @@ pub(crate) struct ByState {
     pub(crate) aborted: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ClassCounts {
     pub(crate) queued: u64,
     pub(crate) running: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ByClass {
     pub(crate) ci: ClassCounts,
     pub(crate) benchmark: ClassCounts,
@@ -104,7 +104,7 @@ pub(crate) struct ByClass {
     pub(crate) backfill: ClassCounts,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Jobs {
     pub(crate) total: u64,
     pub(crate) by_state: ByState,
@@ -115,7 +115,7 @@ pub(crate) struct Jobs {
     pub(crate) unconfirmed: Option<u64>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Capacity {
     pub(crate) slots: u64,
     pub(crate) cpu_millicores: u64,
@@ -130,7 +130,7 @@ pub(crate) struct Capacity {
 /// `state`/`presence` whitelisted and `reason` a closed code: the
 /// advertised reason routinely embeds a probe path, argv, tool
 /// stderr, or cgroup path, none of which a tray surface may carry.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct GovernorLevel {
     pub(crate) profile: String,
     pub(crate) state: String,
@@ -148,7 +148,7 @@ pub(crate) struct GovernorLevel {
 
 /// One worker, derived from its record only: deliberately no
 /// profiles, labels, or allowed submitters.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct WorkerItem {
     pub(crate) id: String,
     pub(crate) age_ms: u64,
@@ -166,7 +166,7 @@ pub(crate) struct WorkerItem {
     pub(crate) governor: Option<GovernorLevel>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Workers {
     pub(crate) total: u64,
     pub(crate) fresh: u64,
@@ -186,7 +186,7 @@ pub(crate) struct Workers {
     pub(crate) items_omitted: u64,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Storage {
     pub(crate) status: String,
     pub(crate) kind: String,
@@ -201,7 +201,7 @@ pub(crate) struct Storage {
     pub(crate) reason: Option<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Limits {
     pub(crate) lease_ms: Option<u64>,
     pub(crate) worker_stale_ms: Option<u64>,
@@ -214,7 +214,7 @@ pub(crate) struct Limits {
     pub(crate) upload_quota_files: Option<u64>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Images {
     pub(crate) pinned_profiles: Option<u64>,
     /// `not-probed`: presence is `doctor`'s per-profile job, and a
@@ -224,7 +224,7 @@ pub(crate) struct Images {
     pub(crate) gc: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct GovernorLimits {
     pub(crate) cpu_floor_percent: u64,
     pub(crate) cpu_ceiling_percent: u64,
@@ -238,7 +238,7 @@ pub(crate) struct GovernorLimits {
 /// The configured local governor: config limits always, published
 /// fields only when `governor.json` was readable (else `null`, with
 /// `status` naming why). Cgroup paths never leave that file.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct LocalGovernor {
     pub(crate) configured: bool,
     pub(crate) status: String,
@@ -259,7 +259,7 @@ pub(crate) struct LocalGovernor {
     pub(crate) limits: GovernorLimits,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Local {
     pub(crate) status: String,
     pub(crate) vetoed: Option<bool>,
@@ -272,7 +272,7 @@ pub(crate) struct Local {
     pub(crate) governor: Option<LocalGovernor>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Tray {
     pub(crate) icon: String,
     pub(crate) summary: String,

@@ -77,13 +77,21 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         // Execute-box wrapper and startd attributes: provisioning.
         "htcondor",
     ];
+    // #3105 farmd-tray-dashboard: local read surfaces over one health
+    // snapshot. The dashboard serves a read-only loopback page and
+    // `tray --once` prints the state it would draw, so neither sends a
+    // job verb and neither provisions anything.
+    let local_read_surfaces = ["dashboard", "tray"];
     for verb in CLIENT_VERBS {
         assert!(commands.contains(&verb), "{verb} not in CLI {commands:?}");
     }
     for cmd in &commands {
         assert!(
-            CLIENT_VERBS.contains(cmd) || provisioning.contains(cmd),
-            "CLI command {cmd} is neither a Scheduler verb nor provisioning: {commands:?}"
+            CLIENT_VERBS.contains(cmd)
+                || provisioning.contains(cmd)
+                || local_read_surfaces.contains(cmd),
+            "CLI command {cmd} is neither a Scheduler verb, provisioning, \
+             nor a local read surface: {commands:?}"
         );
     }
 }

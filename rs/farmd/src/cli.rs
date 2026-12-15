@@ -34,12 +34,14 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   collect      write job.json, the log, and hashed artifacts to a directory
   ping         connectivity and identity for any role (claims nothing)
   health       bounded read-only health JSON for a tray poll (exit 0/2/3)
+  dashboard    loopback web page from one health snapshot (token in the URL)
+  tray         --once prints the tray state; no adapter exists yet
   governor     probe|status for a governed worker config
   htcondor     wrapper|attrs: execute-box provisioning (not a job verb)
   unit-templates  print-only systemd user units (server, tunnel, worker)
   --version    version, and the source commit when the build named one
 
-Client options on submit/status/queue/cancel/wait/collect/health: either
+Client options on submit/status/queue/cancel/wait/collect/health/dashboard/tray: either
   --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
 or the reference server's (ping and worker take these only):
   --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
@@ -79,6 +81,8 @@ fn help(cmd: &str) -> Option<&'static str> {
         "collect" => "farmd collect --job ID --out DIR --server ADDR --server-key HEX --token-file FILE\n  Writes DIR/job.json, DIR/job.log, and each artifact at its declared path,\n  verifying every artifact hash against the record.\n",
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
         "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
+        "dashboard" => "farmd dashboard [--listen 127.0.0.1:0] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd dashboard --fixture SNAPSHOT.json [--listen 127.0.0.1:0]\n  A read-only loopback page, embedded in the binary: running and queued, the\n  health probe, this machine's caps, workers, backend buckets and local\n  filesystem tiers, and the panels farmd can't fill yet, named (no GPU model,\n  no VM records, no CPU-time ledger; terminal counts are the retention\n  window's, never a lifetime total). Rust renders it from farmd/dashboard/v1,\n  which wraps one farmd/health/v1 snapshot whole; --config adds this machine's\n  configured capacity, governor caps, and doctor's storage tiers without paths,\n  with doctor's worst-case findings and caveats beside the sum and any relative\n  config path named, since the worker resolves it against its own directory.\n  --timeout-ms is the backend health bound in milliseconds, 100..=10000 (default\n  2000); the local storage probes then get their own two-second deadline on a\n  thread the snapshot can stop waiting for, and tiers a hung mount kept say\n  timeout rather than wedging the page. One probe runs at a time.\n  The server owns the poll contract, so any number of tabs fetch the backend\n  at most once every 5 s, backing off to 60 s while it's busy or failing; the\n  floor spaces fetch starts, timed after the cache lock rather than on a\n  request's arrival. A tab that stops hearing from farmd keeps its last\n  snapshot under a disconnected banner giving the age in words, and a live\n  snapshot past fifteen seconds says it's stale, hung fetch included.\n  --listen is numeric loopback only (127.0.0.1 or [::1]) and port 0 (the\n  default) picks a free one. It prints one JSON line,\n  {\"dashboard\":\"http://127.0.0.1:PORT/#token=...\",\"source\":\"live\"}, and that\n  URL is a credential: the token is minted per process, rides the fragment the\n  browser doesn't send (the page strips it from the address bar and the current\n  history entry once read), and the data endpoints refuse without it, because\n  loopback isn't a boundary on a shared machine. Don't run this under a unit\n  that logs stdout. A restart mints a new token and, on port 0, listens\n  elsewhere, so an old tab shows its disconnected banner; config edits need a\n  restart (the token file is re-read every poll). Another local user gets no\n  data, though they can deny the page by holding its connection slots with\n  trickled heads — the slots recycle on the head deadline.\n  --fixture replays a saved /api/dashboard.json (at most 4 MiB, and collections\n  and strings past what a snapshot can carry refuse) under a banner saying it\n  isn't live, and takes no config, backend, or --timeout-ms options beside it.\n  No job rows: counts only, and farmd queue is the job view. It serves until\n  stopped; exit 1 is usage or a refused listen. Example:\n    farmd dashboard --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Dashboard and tray.\n",
+        "tray" => "farmd tray --once [--timeout-ms 2000] [--config WORKER.json]\n           (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  farmd tray --once --fixture SNAPSHOT.json\n  Prints the typed farmd/tray/v1 state one snapshot draws: the icon word, a\n  colour (red when the backend doesn't answer, amber degraded, green busy,\n  grey idle), health's own summary as the tooltip, and a menu whose default\n  entry is Open dashboard, beside Refresh and Quit tray. Ids only, never a URL\n  or a token, and nothing in the menu mutates the farm.\n  --timeout-ms bounds the backend health fetch, 100..=10000 (default 2000);\n  --config adds this machine's local governor to that snapshot, as health has\n  it, and no storage tier is probed for a tray state that shows none. --fixture\n  replays a saved dashboard snapshot instead and takes no config, backend, or\n  --timeout-ms options beside it. Exit 0 whenever a state prints, red included\n  — the colour is the verdict, and a script reads it from the JSON; exit 1 is\n  usage, or the bare-tray refusal below. Example:\n    farmd tray --once --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  Without --once it refuses as tray-platform-unimplemented, because neither\n  adapter exists yet: Linux wants a StatusNotifierItem dependency decision,\n  and Windows wants a client-core port first, since this crate is Unix\n  throughout and doesn't compile there. See farmd userguide, Dashboard and tray.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json (sibling container\n  or host), and leaves one result, log, and upload bundle.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmProfiles/FarmLabels attributes.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty, required (the\n  execute nodes of record; queue names a node whose ads disagree\n  in ambiguous_nodes), and quota is explicit policy. See\n  common/docs/farmd/HTCONDOR.md.\n",
@@ -146,6 +150,7 @@ fn client(o: &Opts) -> Result<(String, String, String), String> {
     ))
 }
 
+#[derive(Clone)]
 enum BackendChoice {
     HtCondor(htcondor::CondorConfig),
     // The token file unread yet: health reports a bad one as an
@@ -330,6 +335,8 @@ fn run_rest(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "governor" => governor_cli(rest),
+        "dashboard" => dashboard_cli(rest),
+        "tray" => tray_cli(rest),
         "htcondor" => htcondor_cli(rest).map(|_| ()),
         "unit-templates" => unit_templates(rest),
         "serve" => {
@@ -644,21 +651,44 @@ fn health_cli(rest: &[String]) -> Result<i32, String> {
             o.get("format").unwrap()
         ));
     }
+    let timeout = health_timeout(&o)?;
+    let cfg = worker_config(&o)?;
+    let (snapshot, code) = fetch_health(&backend_choice(&o)?, cfg.as_ref(), timeout)?;
+    println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());
+    Ok(code)
+}
+
+fn health_timeout(o: &Opts) -> Result<u64, String> {
     let timeout = o.num("timeout-ms", 2000)?;
     if !(100..=10_000).contains(&timeout) {
         return Err(format!("bad-timeout-ms: {timeout} (100..=10000)"));
     }
-    let cfg = o
-        .get("config")
+    Ok(timeout)
+}
+
+fn worker_config(o: &Opts) -> Result<Option<worker::WorkerConfig>, String> {
+    o.get("config")
         .map(|f| worker::load_config(Path::new(f)))
-        .transpose()?;
-    let choice = backend_choice(&o)?;
+        .transpose()
+}
+
+/// One health snapshot, shared by `health`, the dashboard's poll,
+/// and `tray --once`, so the three surfaces can't disagree about
+/// backend selection, deadlines, or what a failed fetch means. The
+/// reference token file is read on every fetch, as `health` always
+/// did: a rotated credential doesn't need a dashboard restart, and
+/// an unreadable one is an unavailable snapshot rather than a crash.
+fn fetch_health(
+    choice: &BackendChoice,
+    cfg: Option<&worker::WorkerConfig>,
+    timeout: u64,
+) -> Result<(health::Health, i32), String> {
     let (now, deadline) = (now_ms(), Instant::now() + Duration::from_millis(timeout));
-    let local = health::local_snapshot(cfg.as_ref(), now)?;
+    let local = health::local_snapshot(cfg, now)?;
     let (kind, sections) = match choice {
         BackendChoice::HtCondor(cfg) => (
             "htcondor",
-            htcondor::HtCondorScheduler::new(cfg).health_snapshot(deadline, now),
+            htcondor::HtCondorScheduler::new(cfg.clone()).health_snapshot(deadline, now),
         ),
         BackendChoice::Reference {
             addr,
@@ -666,27 +696,153 @@ fn health_cli(rest: &[String]) -> Result<i32, String> {
             key,
         } => (
             "reference",
-            read_token_file(Path::new(&token_file)).and_then(|token| {
+            read_token_file(Path::new(token_file)).and_then(|token| {
                 let left = deadline
                     .checked_duration_since(Instant::now())
                     .filter(|d| !d.is_zero())
                     .ok_or("overall deadline before connect")?;
-                let (v, _) = request_with_deadline(
-                    &addr,
-                    &key,
-                    Some(&token),
-                    "health",
-                    json!({}),
-                    &[],
-                    left,
-                )?;
+                let (v, _) =
+                    request_with_deadline(addr, key, Some(&token), "health", json!({}), &[], left)?;
                 serde_json::from_value(v).map_err(|e| format!("malformed-health-response: {e}"))
             }),
         ),
     };
-    let (snapshot, code) = health::snapshot(now, kind, sections, local);
-    println!("{}", serde_json::to_string_pretty(&snapshot).unwrap());
-    Ok(code)
+    Ok(health::snapshot(now, kind, sections, local))
+}
+
+/// A replayed fixture, when one was named. A fixture beside a
+/// backend, a config, or a timeout refuses, because a page that's
+/// half replay and half live is the one thing the banner couldn't
+/// describe, and a timeout a replay silently ignores — an
+/// out-of-range one included — is an option that doesn't apply
+/// being accepted anyway.
+fn fixture_doc(o: &Opts) -> Result<Option<dashboard::Dashboard>, String> {
+    let Some(f) = o.get("fixture") else {
+        return Ok(None);
+    };
+    if o.get("config").is_some()
+        || o.get("backend-config").is_some()
+        || o.get("server").is_some()
+        || o.get("token-file").is_some()
+        || o.get("server-key").is_some()
+        || o.get("timeout-ms").is_some()
+    {
+        return Err(
+            "bad-fixture: --fixture replays a saved snapshot, so it takes no \
+             --config, no backend options, and no --timeout-ms beside it"
+                .into(),
+        );
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(f)
+        .and_then(|file| file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("bad-fixture: {f}: {e}"))?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err("bad-fixture: past 4 MiB, which no snapshot is".into());
+    }
+    Ok(Some(dashboard::fixture(&bytes)?))
+}
+
+/// The live options `health` takes, resolved once: a bad governor
+/// block is a usage error at startup rather than a page that fails
+/// every poll. Config edits need a restart, which the guide says.
+fn live_source(o: &Opts) -> Result<(u64, Option<worker::WorkerConfig>, BackendChoice), String> {
+    let timeout = health_timeout(o)?;
+    let cfg = worker_config(o)?;
+    if let Some(g) = cfg.as_ref().and_then(|c| c.governor.as_ref()) {
+        g.resolve()?;
+    }
+    Ok((timeout, cfg, backend_choice(o)?))
+}
+
+/// The dashboard's snapshot source. The storage prober lives as
+/// long as the server does, which is what lets it keep one stuck
+/// probe rather than starting another every poll.
+fn dashboard_provider(o: &Opts) -> Result<dashboard::Provider, String> {
+    if let Some(doc) = fixture_doc(o)? {
+        return Ok(dashboard::Provider::Fixture(Box::new(doc)));
+    }
+    let (timeout, cfg, choice) = live_source(o)?;
+    let storage = cfg.clone().map(dashboard::StorageProber::new);
+    Ok(dashboard::Provider::Live(Box::new(move || {
+        let (snapshot, _code) = fetch_health(&choice, cfg.as_ref(), timeout)?;
+        Ok(dashboard::build(
+            snapshot,
+            cfg.as_ref(),
+            storage
+                .as_ref()
+                .map_or_else(dashboard::storage_not_configured, |p| p.snapshot()),
+        ))
+    })))
+}
+
+/// One health snapshot for the tray, and nothing else. Building the
+/// whole dashboard here meant probing every storage tier and then
+/// throwing the result away, so a hung mount could hang a command
+/// whose job is to print red promptly.
+enum TraySource {
+    Fixture(Box<health::Health>),
+    Live(Box<(u64, Option<worker::WorkerConfig>, BackendChoice)>),
+}
+
+fn tray_source(o: &Opts) -> Result<TraySource, String> {
+    if let Some(doc) = fixture_doc(o)? {
+        return Ok(TraySource::Fixture(Box::new(doc.health)));
+    }
+    Ok(TraySource::Live(Box::new(live_source(o)?)))
+}
+
+fn dashboard_opts(rest: &[String], extra: &[&str], bools: &[&str]) -> Result<Opts, String> {
+    let mut allowed = vec![
+        CLIENT[0],
+        CLIENT[1],
+        CLIENT[2],
+        CLIENT[3],
+        "config",
+        "timeout-ms",
+        "fixture",
+    ];
+    allowed.extend_from_slice(extra);
+    parse_opts(rest, &allowed, bools)
+}
+
+/// `farmd dashboard`: the loopback page, served until it's stopped.
+fn dashboard_cli(rest: &[String]) -> Result<(), String> {
+    let o = dashboard_opts(rest, &["listen"], &[])?;
+    let listen = o.get("listen").unwrap_or("127.0.0.1:0").to_string();
+    dashboard::serve(dashboard_provider(&o)?, &listen)
+}
+
+/// `farmd tray`: the typed state with `--once`, and a named refusal
+/// without it. Neither adapter exists yet, and a command that
+/// started and drew nothing would be reported as done.
+fn tray_cli(rest: &[String]) -> Result<(), String> {
+    let o = dashboard_opts(rest, &[], &["once"])?;
+    if !o.flag("once") {
+        // The adapter slice replaces this refusal with the event
+        // loop; until then the reason is the whole behaviour.
+        let _adapter = tray::platform()?;
+        return Err(
+            "tray-platform-unimplemented: an adapter exists but no event loop drives it yet".into(),
+        );
+    }
+    // A poll that couldn't be had at all is still a red tray, with
+    // a closed code rather than the raw error in a tooltip.
+    // Usage refuses while the source is resolved; only the poll
+    // itself becomes red.
+    let fetched = match tray_source(&o)? {
+        TraySource::Fixture(health) => Ok(*health),
+        TraySource::Live(live) => {
+            let (timeout, cfg, choice) = *live;
+            fetch_health(&choice, cfg.as_ref(), timeout).map(|(health, _)| health)
+        }
+    };
+    let state = match fetched {
+        Ok(health) => tray::state(&health),
+        Err(_) => tray::unavailable(dashboard::SNAPSHOT_FAILED, now_ms()),
+    };
+    println!("{}", serde_json::to_string_pretty(&state).unwrap());
+    Ok(())
 }
 
 fn governor_cli(rest: &[String]) -> Result<(), String> {
