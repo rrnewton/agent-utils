@@ -5,6 +5,55 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.10.0] - 2026-12-14
+
+### Added
+
+- A pinned fuse2fs, by absolute path, and the recipe that builds it
+  (#3077 farmd-fuse-trunc-probe). Upstream fixed `O_TRUNC` in 1.47.3
+  (`b022aca269a5`) and `O_APPEND|O_TRUNC` in 1.47.4 (`6c6ce2d0c3cb`,
+  the latest tag when pinned), so the ranked first route exists: the
+  optional strict-JSON `governor.fuse2fs_path` names the binary that
+  mounts ext4 images — unset keeps `PATH` discovery, set must be
+  absolute and a regular executable at config load and again at
+  every mount, and a missing or unusable pin refuses by name with no
+  `PATH` fallback, since `PATH` order found the lying stack. Doctor
+  probes the pinned binary and prints the resolved path and a
+  bounded five-second `-V`, both streams; the version is not a gate
+  and the mount probe stays the sole authority, for `O_TRUNC` only.
+  `mkfs.ext4` and fusermount stay the system's, and stale-mount
+  recovery now needs fusermount alone rather than the whole tool
+  set. `build-fuse2fs.sh`, installed in `share/farmd/`, builds
+  exactly e2fsprogs 1.47.4 without root into
+  `~/.local/lib/farmd/fuse2fs-1.47.4/` by default: a mandatory
+  pinned tarball sha256 (re-verified against the release
+  directory's autosigner-signed `sha256sums.asc`), the developer
+  signature optional and operator-supplied because a script must
+  not fetch its own trust root, libfuse 3 headers from pkg-config,
+  `FUSE3_PREFIX`, or `FUSE3_CFLAGS`/`FUSE3_LIBS` with a named
+  refusal otherwise and no packages downloaded, `--enable-fuse2fs
+  --without-libarchive`, static ext2fs libraries, only the libraries
+  and `misc/fuse2fs` built, and a prefix it did not build never
+  overwritten. The governed suites take the same pin through
+  `FARMD_TEST_FUSE2FS_PATH`. Proved on the measured host (system
+  fuse2fs 1.47.1, libfuse 3.10.2): the recipe built 1.47.4 from the
+  hash-pinned tarball with the developer signature verified and
+  runtime-matching fuse3 headers extracted without root, doctor
+  passed with the pin where the system stack still refused by name,
+  the issue's semantics matrix passed (identity, both truncation
+  shapes, `ftruncate`, rename, links, shared and private mmap,
+  exec and strip, fsync and remount, ENOSPC, the container bind
+  and a nested user namespace), and both governed suites ran full
+  under `FARMD_GOVERNOR_REQUIRED=1` instead of skipping. Costs
+  measured there, not hidden: the daemon holds about 36 MiB RSS
+  inside the job's memory declaration (its 32 MB disk cache,
+  against about 2 MiB for the old stack), and uncached FUSE I/O
+  was far slower than the underlying btrfs (64 MiB random
+  write-plus-fsync 8.55 s against 0.036 s; repeat reads are
+  kernel-cached), so build time on a governed box is a per-box
+  trial. No farm leg was run, and no suspect earlier build is
+  cleared by any of this.
+
 ## [0.9.0] - 2026-12-14
 
 ### Changed

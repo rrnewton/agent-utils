@@ -2243,6 +2243,9 @@ fn execute(
                 bytes,
                 &cg.storage,
                 profile.executor.kind != "host",
+                ctx.governor
+                    .as_ref()
+                    .and_then(|g| g.r.fuse2fs_path.as_deref()),
             ) {
                 Ok(d) => Some(d),
                 Err(e) => return fail_setup(&mut log, e),

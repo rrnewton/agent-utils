@@ -108,7 +108,9 @@ Run `farmd help <command>` for each command's exact options.
   endpoint can neither erase live accounting nor spin refusals.
 - `doctor [--config FILE]` runs no job, pull, or container — a governed
   config's ext4-image quota is proved by mounting one minimum-size image
-  under `state_dir`, `O_TRUNC` probe included, then removing it: per
+  under `state_dir`, `O_TRUNC` probe included, then removing it, and
+  prints the resolved `fuse2fs` path with its bounded `-V` (a name
+  for the record, never a gate): per
   profile executor (or host plus Podman/Docker on `PATH`) it prints
   version, rootless, storage root and driver, architecture, cgroup,
   pinned-image presence, and missing capabilities by name; it exits
@@ -507,7 +509,8 @@ block 30% (desktop 15%), host memory reserve 10% of `MemTotal`,
 `memory_ceiling_percent`, `ramp_step_percent`, `ramp_interval_secs`,
 `poll_ms`, `external_cpu_block_percent`, `host_memory_reserve_percent`,
 `cpu_weight`, `pids_per_job`, `presence_uids`, `allow_no_session_idle`,
-`probe_max_age_secs`, `host_lock_file`). Startup is always the floor.
+`probe_max_age_secs`, `host_lock_file`, `fuse2fs_path`, below).
+Startup is always the floor.
 Presence, or a third consecutive unknown probe, sheds in the same tick
 with no debounce; proven idle past the threshold steps up unless external
 (non-farm) CPU — whole-host busy time over the online CPUs in
@@ -635,7 +638,40 @@ an unknown option having mounted nothing, so the mountpoint's device
 must change and `statfs` must say FUSE, or it refuses `not a fuse
 mount` rather than running unquota'd on the plain directory. Only `O_TRUNC` is proved, not POSIX in general, and governed
 builds made on an affected stack before the probe are suspect however
-green (#3077 farmd-fuse-trunc-probe). Btrfs qgroups and XFS project
+green (#3077 farmd-fuse-trunc-probe). Upstream fixed `O_TRUNC` in
+1.47.3 (`b022aca269a5`) and `O_APPEND|O_TRUNC` in 1.47.4
+(`6c6ce2d0c3cb`), and a box stuck with an older system stack can
+build that release beside it, without root, with the pinned
+`build-fuse2fs.sh` in `share/farmd/` (mandatory tarball sha256, an
+optional developer signature the operator supplies, libfuse 3
+headers from pkg-config or a named prefix; it downloads no
+packages and overwrites no prefix it did not build), then name it:
+
+```json
+{"governor": {"profile": "devserver", "disk_quota": "ext4-image",
+              "fuse2fs_path": "/home/you/.local/lib/farmd/fuse2fs-1.47.4/bin/fuse2fs"}}
+```
+
+`fuse2fs_path` is optional and absolute. Unset is `PATH` discovery,
+as before; set, it must be a regular executable file at config load
+and again at every mount, and a missing or unusable pin refuses by
+name with no `PATH` fallback, because `PATH` order is what found
+the lying stack. `doctor` probes the pinned binary, not a
+discovered one, and prints the resolved path and a bounded
+`fuse2fs -V`; the version decides nothing — no version is trusted
+or refused, and the mount probe is the sole authority, for
+`O_TRUNC` only (a 1.47.3 binary would pass it and still carry the
+`O_APPEND|O_TRUNC` fault, which is why the recipe pins 1.47.4).
+`mkfs.ext4` and fusermount stay the system's, stale-mount recovery
+included. Measured on the affected host, the pinned 1.47.4 daemon
+holds about 36 MiB RSS inside the job root (its 32 MB disk cache;
+the old stack held about 2 MiB), so a host job's memory
+declaration must carry it — a payload sized to the whole
+declaration OOMs — and uncached sequential I/O ran at about
+7.5 MiB/s against the underlying btrfs's cache speed (2000 small
+files created in 3.7 s against 0.08 s; repeat reads kernel-cached),
+which is the price of the hard cap on that box, not a tuning
+claim. Btrfs qgroups and XFS project
 quotas need an administrator to enable and to set limits, answer
 `EDQUOT` rather than ENOSPC, and are not claimed. Ungoverned
 container disk remains admission accounting only (governed `/work`

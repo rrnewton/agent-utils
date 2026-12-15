@@ -4,7 +4,7 @@
 # a linker; Cargo itself enforces the workspace Rust version.
 #   rs/farmd/install.sh [PREFIX]   (default ~/.local)
 # Installs bin/farmd and share/farmd/ (demo.sh, container-demo.sh,
-# bundle-demo.sh, htcondor-demo.py, HTCONDOR.md, OPERATIONS.md,
+# bundle-demo.sh, build-fuse2fs.sh, htcondor-demo.py, HTCONDOR.md, OPERATIONS.md,
 # OSS_HANDOFF.md, CHANGELOG.md, LICENSE); the quickstart and user
 # guide are embedded in the binary. The build is pinned to one target
 # directory (CARGO_TARGET_DIR when set, else rs/target) and to the
@@ -54,6 +54,7 @@ for file in LICENSE common/docs/farmd/OPERATIONS.md \
   common/docs/farmd/OSS_HANDOFF.md common/docs/farmd/CHANGELOG.md \
   common/docs/farmd/HTCONDOR.md rs/farmd/demo.sh \
   rs/farmd/container-demo.sh rs/farmd/bundle-demo.sh \
+  rs/farmd/build-fuse2fs.sh \
   rs/farmd/htcondor-demo.py rs/Cargo.toml; do
   if [ ! -f "$ROOT/$file" ]; then
     echo "farmd install: $ROOT/$file is missing; run from a full checkout" >&2
@@ -104,7 +105,7 @@ if [ -f "$PREFIX/bin/farmd" ]; then
   install -m 0755 "$PREFIX/bin/farmd" "$PREFIX/bin/farmd.prev"
 fi
 install -m 0755 "$BUILT" "$PREFIX/bin/farmd"
-for d in demo.sh container-demo.sh bundle-demo.sh htcondor-demo.py; do
+for d in demo.sh container-demo.sh bundle-demo.sh build-fuse2fs.sh htcondor-demo.py; do
   install -m 0755 "$ROOT/rs/farmd/$d" "$PREFIX/share/farmd/$d"
 done
 install -m 0644 "$ROOT/common/docs/farmd/HTCONDOR.md" \

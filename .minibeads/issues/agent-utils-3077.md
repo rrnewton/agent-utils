@@ -191,6 +191,186 @@ is, and seeks the explicit administrator decision that would open the
 btrfs helper; a vendored patch or another FUSE only if both come up
 empty. This issue stays open for that slice.
 
+## Upstream fix, and the pinned route
+
+[spacecraft-preview] The first ranked entry is no longer empty. The
+fault was fuse2fs's: upstream `b022aca269a5` fixed `O_TRUNC` in
+1.47.3, and `6c6ce2d0c3cb` fixed `O_APPEND|O_TRUNC` in 1.47.4, the
+latest tag when this was pinned. The second commit is why the pin is
+1.47.4 and not merely "a version that passes": farmd's probe proves
+`O_TRUNC` only, so a 1.47.3 binary would pass it carrying the
+append fault. The version is still not a gate in code — nothing is
+trusted or refused by `-V`, and the mount probe is the sole
+authority for what it proves — but the recipe chooses the release
+with both fixes, and the acceptance below tests append too.
+
+Route, first verified from small files, then built and proved
+below. The release directory,
+`https://mirrors.edge.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/`,
+holds `e2fsprogs-1.47.4.tar.xz` (7337236 bytes by its headers),
+`e2fsprogs-1.47.4.tar.sign` (310 bytes), and `sha256sums.asc`. That
+sums file was fetched and its signature verified locally against
+the kernel.org checksum autosigner key from the kernel pgpkeys tree
+(`keys/632D3A06589DA6B1.asc`): a good signature by
+`B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1`, and its `.tar.xz` line
+is exactly the pinned
+`fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b`,
+which had first come from a distribution derivation — two routes,
+one hash. The autosigner is mirror integrity, not the developer:
+`.tar.sign` is a signature over the uncompressed tar by subkey
+`2B69B954DBFE0879288137C9F2F95956950D81A3` of the developer's
+primary `3AB057B7E78D945C8C5591FBD36F769BC11804F0`
+(`keys/D36F769BC11804F0.asc` in the same pgpkeys tree, subkey read
+from the fetched key), and checking it needs the tarball; the
+heavy proof below did exactly that. Configure was read the same way
+(`configure.ac` and the `Makefile.in` files at the `v1.47.4` tag):
+`--enable-fuse2fs` makes missing headers a failure where the
+default quietly builds no fuse2fs, pkg-config `fuse3` selects
+`FUSE_USE_VERSION=35` with `fuse3_CFLAGS`/`fuse3_LIBS` honoured as
+overrides, the ext2fs libraries are static unless shared libraries
+are asked for, and `make libs` plus `make -C misc fuse2fs` are real
+targets. fuse2fs is GPL-2.0-only. On the measured host the runtime
+is libfuse 3.10.2 and no fuse3 headers are installed, so the
+header route there is an operator-supplied fuse3-devel prefix
+matching that runtime, or headers installed by an administrator.
+
+Written for this route:
+
+- `governor.fuse2fs_path`, optional and absolute, strict JSON as
+  the block already was. Unset keeps `PATH` discovery, now resolved
+  to the path that will run; set must be a regular executable file
+  at config load and again at every mount, refusing by name with no
+  `PATH` fallback. Threaded through the resolved config, the
+  attempt mount, and doctor's probe, so doctor probes the binary
+  attempts would run; doctor also prints the resolved path and a
+  bounded `-V`, both streams (the tool's line is on stderr,
+  libfuse's on stdout), as a name and never a gate. `mkfs.ext4` and
+  fusermount stay the system's, and stale-mount recovery now needs
+  fusermount alone, so a box whose fuse2fs has gone still detaches.
+- `rs/farmd/build-fuse2fs.sh`, installed in `share/farmd/`: pinned
+  version, URL, and mandatory sha256; an already-fetched tarball
+  accepted and hashed the same; the developer signature optional,
+  operator-supplied with its key (a script must not fetch its own
+  trust root), verified over the uncompressed tar and required to
+  be the pinned subkey, its absence stated rather than faked;
+  headers from pkg-config, `FUSE3_PREFIX` (a devel extraction
+  included, dangling `libfuse3.so` falling to the system soname),
+  or `FUSE3_CFLAGS`/`FUSE3_LIBS`, else a named refusal with the
+  remedy and no packages downloaded; `--enable-fuse2fs
+  --without-libarchive`, libfuse 3 proved in `config.h` before
+  building, only the libraries and `misc/fuse2fs` built, a versioned
+  prefix (`~/.local/lib/farmd/fuse2fs-1.47.4/` by default) with a
+  marker, an agreeing build left alone and a different one never
+  overwritten, no root, and the config snippet printed.
+- Unit tests for the pin (absolute, relative, missing, plain file,
+  directory, misspelled key, discovery, no fallback with a `PATH`
+  on offer, doctor's line and its failing `-V`), and
+  `FARMD_TEST_FUSE2FS_PATH` in both governed suites, so the heavy
+  proof exercises `fuse2fs_path` itself rather than a `PATH`
+  arrangement.
+
+**Heavy proof, measured on the affected host** (system fuse2fs
+1.47.1, libfuse and fusermount3 3.10.2, `mkfs.ext4` the system's,
+btrfs under the state directory, Podman 5.8.5; load average about
+33-38 through the runs, so performance below is indicative, and no
+farm leg, live service, or live config was touched):
+
+- **Supply chain.** The 7337236-byte tarball, its 310-byte
+  `.tar.sign`, and the developer key were fetched read-only from the
+  URLs in the script. The tarball sha256 is exactly the pin, and
+  the signature over the uncompressed tar is a good signature by
+  subkey `2B69B954DBFE0879288137C9F2F95956950D81A3` of primary
+  `3AB057B7E78D945C8C5591FBD36F769BC11804F0`, verified once
+  independently and again by the recipe. Headers needed no root
+  and no install: the runtime-matching fuse3-devel 3.10.2 package
+  was downloaded from the box's own configured repositories
+  (`rpm -K`: digests signatures OK) and extracted unprivileged; its
+  dangling `libfuse3.so` fell to the system `libfuse3.so.3`, as the
+  recipe intends. Configure prints three noisy
+  `fuse3_CFLAGS: command not found`-shaped lines when those
+  variables are preset and then finds fuse3 and `fuse.h`; the
+  build, link, and every mount below are the evidence. One recipe
+  bug was found by running it: upstream ships no top-level
+  `COPYING` and no GPL text, so the prefix now carries `NOTICE`
+  and `lib/uuid/COPYING` by name instead of a loop that silently
+  installed one file of two. The prefix is
+  `~/.local/lib/farmd/fuse2fs-1.47.4/`; `-V` says `fuse2fs 1.47.4`
+  on FUSE library 3.10.2, dynamic needs are `libfuse3.so.3` and
+  libc only, 1816648 bytes, built `-O2`. Its sha256 is a local
+  marker, not a reproducible-build claim: a rebuild in a different
+  scratch directory differed (debug paths), and the recipe leaves
+  an agreeing prefix alone.
+- **Doctor, both ways, on scratch configs.** With the pin: exit 0,
+  `minimum image mounted, O_TRUNC probe passed`, and the resolved
+  pinned path with its bounded `-V`. Without it: exit 1, PATH
+  discovery naming system 1.47.1 and the verbatim stale-tail
+  refusal (100000 written, 1000 after `O_TRUNC`, 100000 read
+  back). The version gated neither.
+- **Semantics matrix** on a 256 MiB image mounted exactly as farmd
+  mounts (`rw,fakeroot`, then `allow_other` added for the bind),
+  every row exact-content, not exit-code: identity (device
+  changed, `statfs` FUSE `0x65735546`, statvfs 259979264 inside
+  the declaration); the probe's `O_TRUNC` shape; `O_APPEND|O_TRUNC`
+  then a real append; truncation to empty; `ftruncate` shrink and
+  zero-filled grow; rename over; hardlink (one inode, write
+  through); symlink; shared mmap read through a fresh descriptor
+  and private mmap invisible; a tiny program compiled on the
+  mount, executed, stripped in place (17488 to 15032 bytes),
+  re-executed, and a `cat >` rewrite of a padded copy back to the
+  exact stripped bytes; file and directory fsync, unmount, remount,
+  contents exact. ENOSPC on a 32 MiB declaration: statvfs
+  32496640, 24117248 bytes written, then errno 28 on that file and
+  on a second, and truncating the big file freed space for a fresh
+  4 MiB write — ext4 overhead inside the declaration, as designed.
+  The container bind ran the pinned build image
+  (`sha256:2bc8a4126f502efb942186d8bf98ca6ed8597d18a7b9566070ee11ae852cd4c6`)
+  under governed-like flags (read-only root, all caps dropped, no
+  new privileges, network none, CPU, memory and pids caps, bounded
+  tmpfs, keep-id, `/work` read-write and `/checkout` read-only):
+  FUSE `/work`, `O_APPEND|O_TRUNC` exact inside, checkout write
+  errno 30, the mount-built binary executed, and a nested
+  `unshare --user --map-root-user --mount` mounted its own 1 MiB
+  tmpfs (by syscall; the image has no mount binary) and truncated
+  exactly on `/work`.
+- **Costs, measured and not tuned away.** The pinned daemon holds
+  about 36 MiB RSS from mount (its 32 MB disk cache) against about
+  2 MiB for 1.47.1, all inside the job root: the governor suite's
+  growth test, 300 MiB of payload in a 384 MiB declaration, OOMed,
+  and now grows 272 MiB — still past the 256 MiB floor, with the
+  measured overhead named in the test. No host runtime reserve was
+  invented here; declarations must carry the daemon, and that is
+  in the guide and operations text. Performance, two rounds in
+  reverse order at load average 36.9/32.8/38.2: 64 MiB random
+  write-plus-fsync 8.55 s on the mount against 0.036 s on btrfs,
+  first read 8.6 s against 0.075 s, 2000 4 KiB files created in
+  3.7 s against 0.08 s, read 0.39 s against 0.04 s, deleted
+  0.14 s against 0.037 s. A repeat sequential read is
+  kernel-cached (0.033 s in the diagnostic), and 16 MiB against
+  the system stack was 0.66 s write and 1.22 s first read against
+  0.040 s and 0.006 s — the correct stack is much slower uncached
+  than the lying one. `cache_size` was probed, not adopted: 256M
+  was worse, 8M faster, and the option does not exist on the older
+  stack farmd may still meet, so no mount option changed in this
+  slice. A real build's wall time under the cap remains a per-box
+  trial; correctness was this slice's acceptance.
+- **Suites.** Clean offline Cargo environment, one target: the
+  prep code compiled with no slips, formatting and clippy
+  (`--all-targets -D warnings`) clean, and with
+  `FARMD_TEST_FUSE2FS_PATH` at the pin and
+  `FARMD_GOVERNOR_REQUIRED=1` the governor suite passed 8 of 8
+  (real ENOSPC `24117248`, daemon in the storage leaf, successor
+  claim), the containers suite 13 of 13 (real governed split
+  Podman, payload OOM reported, ENOSPC in `/work`, frozen cancel),
+  and the full farmd suite 143 tests, none skipped by the probe.
+  Mounts, containers, targets, and probes were cleaned up; the
+  per-box prefix and small logs remain.
+
+What this does not claim: a farm leg or any live worker now uses
+the pin (enrollment is a config decision on each box, doctor
+first), POSIX beyond the matrix and the per-mount `O_TRUNC` probe,
+build performance anyone would choose, other boxes or libfuse
+versions, or clearance for suspect earlier builds.
+
 # Acceptance Criteria
 
 - Done here: every ext4-image mount proves it is a FUSE mount on a
@@ -203,14 +383,19 @@ empty. This issue stays open for that slice.
   identity verdicts (same device, non-FUSE, FUSE and changed);
   governed tests skip by name where the probe refuses and run full
   where it passes.
-- Next slice: a mechanism is chosen by the ranking above — none is
-  chosen yet — and, identity included (the quota demonstrably in
-  force where the job writes, never an exit 0), passes `O_TRUNC`, `ftruncate`,
-  rename over, hardlink, shared and private mmap with writeback read
-  through a fresh descriptor, exec, fsync, a hard refusal at the
-  declaration (ENOSPC, or an explicitly decided `EDQUOT`),
-  and the container bind, with build performance measured against the
-  underlying btrfs — then the full governed suite runs on the
-  measured host instead of skipping.
+- Done in the pinned slice: the mechanism is the pinned upstream
+  fuse2fs above, built by the recipe with the developer signature
+  verified, and, identity included (the quota demonstrably in
+  force where the job writes, never an exit 0), it passed
+  `O_TRUNC`, `O_APPEND|O_TRUNC`, `ftruncate`, rename over,
+  hardlink, shared and private mmap with writeback read through a
+  fresh descriptor, exec and strip, fsync and remount, ENOSPC at
+  the declaration with truncation freeing space, and the container
+  bind with a nested user namespace, with indicative performance
+  measured against the underlying btrfs and the daemon's memory
+  cost named — then both governed suites and the full farmd suite
+  ran on the measured host instead of skipping. Still open here:
+  enrolling a live box on the pin and a real farm leg's build time
+  under it, neither run in this slice.
 - Suspect governed builds are named by whoever relied on them and
   rebuilt or discarded; none is cleared by this probe.

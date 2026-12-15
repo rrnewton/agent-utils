@@ -114,6 +114,13 @@ pub struct GovernorConfig {
     /// `none` (default: disk-declaring jobs refuse) or `ext4-image`.
     #[serde(default)]
     pub disk_quota: Option<String>,
+    /// Absolute path of the `fuse2fs` binary that mounts ext4
+    /// images, for a pinned build beside a system one that must not
+    /// be used. Unset keeps `PATH` discovery; set, it must be a
+    /// regular executable file and there is no `PATH` fallback.
+    /// `mkfs.ext4` and fusermount stay the system's either way.
+    #[serde(default)]
+    pub fuse2fs_path: Option<PathBuf>,
 }
 
 /// A governor config with profile defaults applied and bounds checked.
@@ -157,6 +164,9 @@ pub struct Resolved {
     pub host_lock_file: Option<PathBuf>,
     /// Disk quota mechanism.
     pub disk_quota: String,
+    /// Pinned `fuse2fs` binary, when configured (see
+    /// [`GovernorConfig::fuse2fs_path`]).
+    pub fuse2fs_path: Option<PathBuf>,
 }
 
 impl GovernorConfig {
@@ -195,6 +205,7 @@ impl GovernorConfig {
             probe_max_age_secs: self.probe_max_age_secs.unwrap_or(10),
             host_lock_file: self.host_lock_file.clone(),
             disk_quota: self.disk_quota.clone().unwrap_or_else(|| "none".into()),
+            fuse2fs_path: self.fuse2fs_path.clone(),
         };
         let probe_ok = match r.probe.kind.as_str() {
             "login" => true,
@@ -224,6 +235,13 @@ impl GovernorConfig {
                 r.ramp_step, r.ramp_interval_secs, r.poll_ms, r.reserve_percent, r.disk_quota,
                 r.probe.kind
             ));
+        }
+        // A pinned binary that is not there is a config fault named
+        // at load, not a mount that quietly finds the system stack
+        // the pin exists to avoid. The mount checks again, because
+        // the file can go between load and attempt.
+        if let Some(p) = &r.fuse2fs_path {
+            check_fuse2fs_path(p).map_err(|e| format!("governor-config: {e}"))?;
         }
         Ok(r)
     }
@@ -307,6 +325,16 @@ fn run_capped_in(
     timeout: Duration,
     cgroup: Option<&Path>,
 ) -> Result<String, String> {
+    run_capped_streams(argv, timeout, cgroup).map(|(out, _)| out)
+}
+/// `run_capped_in`, keeping stderr on success too: `fuse2fs -V`
+/// prints its own version there and libfuse's on stdout, so a
+/// stdout-only doctor line would name every version but the tool's.
+fn run_capped_streams(
+    argv: &[String],
+    timeout: Duration,
+    cgroup: Option<&Path>,
+) -> Result<(String, String), String> {
     let mut cmd = Command::new(&argv[0]);
     cmd.args(&argv[1..])
         .stdin(Stdio::null())
@@ -366,7 +394,10 @@ fn run_capped_in(
     pump(&mut out, &mut ob);
     pump(&mut err, &mut eb);
     if status.success() {
-        Ok(String::from_utf8_lossy(&ob).into_owned())
+        Ok((
+            String::from_utf8_lossy(&ob).into_owned(),
+            String::from_utf8_lossy(&eb).into_owned(),
+        ))
     } else {
         Err(format!(
             "{}: {status}: {}",
@@ -1814,9 +1845,12 @@ fn detach_stale_mounts(state_dir: &Path) {
     // Mountinfo names the canonical path the worker mounted, however
     // the config spelled the state directory.
     let state_dir = std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
-    if let (Ok((_, _, fusermount)), Ok(entries)) =
-        (disk_tools(), std::fs::read_dir(state_dir.join("attempts")))
-    {
+    // Fusermount alone: recovery must still detach a stale mount
+    // on a box whose mkfs or fuse2fs has since gone, pinned or not.
+    if let (Some(fusermount), Ok(entries)) = (
+        find_tool(&["fusermount3", "fusermount"]),
+        std::fs::read_dir(state_dir.join("attempts")),
+    ) {
         // Only real mountpoints: a retained plain work directory is
         // not a stale mount and must not read as one.
         let mounted = mounted_paths();
@@ -1970,13 +2004,13 @@ pub fn doctor_lines(
     let quota = if r.disk_quota == "none" {
         Ok("no hard disk quota".to_string())
     } else {
-        probe_ext4_image(state_dir)
+        probe_ext4_image(state_dir, r.fuse2fs_path.as_deref())
             .map(|()| "minimum image mounted, O_TRUNC probe passed".to_string())
     };
     let quota_ok = quota.is_ok();
     let quota = quota.unwrap_or_else(|e| e);
     let o = probe(r);
-    (vec![
+    let mut lines = vec![
         format!("governor {}: cpu {}..{}% memory {}..{}% idle_after {}s step {} every {}s poll {}ms external_block {}% reserve {}%",
             r.profile, r.cpu_floor, r.cpu_ceiling, r.memory_floor, r.memory_ceiling,
             r.idle_after_secs, r.ramp_step, r.ramp_interval_secs, r.poll_ms, r.external_block, r.reserve_percent),
@@ -1984,26 +2018,137 @@ pub fn doctor_lines(
         format!("  scope: systemd-run slice-inherit={scope_ok} controllers={carried:?} cpuset={}", if cpuset { "opted in" } else { "off (quota+thread-cap env; nproc may report the host)" }),
         format!("  probe {}: {} idle_secs={:?} {}", r.probe.kind, o.state, o.idle_secs, o.reason),
         format!("  disk_quota {} ({quota}); host profiles, or podman --cgroups=split network none (docker/oci-runner and egress/host containers refuse), setup/checkout outside caps", r.disk_quota),
-    ], scope_ok && quota_ok
-        && controllers(cpuset).iter().all(|c| carried.split_whitespace().any(|x| x == *c)))
+    ];
+    if r.disk_quota != "none" {
+        lines.push(fuse2fs_doctor_line(r.fuse2fs_path.as_deref()));
+    }
+    (
+        lines,
+        scope_ok
+            && quota_ok
+            && controllers(cpuset)
+                .iter()
+                .all(|c| carried.split_whitespace().any(|x| x == *c)),
+    )
 }
 
-fn disk_tools() -> Result<(String, String, String), String> {
-    let find = |names: &[&str]| {
-        names
-            .iter()
-            .find(|n| {
-                Path::new(n).is_absolute() && Path::new(n).exists()
-                    || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                        .any(|d| d.join(n).exists())
-            })
-            .map(|s| s.to_string())
+/// The first of `names` that exists, as the path that will run: an
+/// absolute name itself, a bare one where `path` finds it (an empty
+/// entry is the current directory, as exec would have it). Bare
+/// names used to ride through to spawn, which left doctor unable to
+/// say which binary a mount would get.
+fn find_tool_on(names: &[&str], path: &std::ffi::OsStr) -> Option<String> {
+    names.iter().find_map(|n| {
+        let p = Path::new(n);
+        if p.is_absolute() {
+            return p.exists().then(|| n.to_string());
+        }
+        std::env::split_paths(path)
+            .map(|d| d.join(n))
+            .find(|c| c.exists())
+            .map(|c| c.display().to_string())
+    })
+}
+fn find_tool(names: &[&str]) -> Option<String> {
+    find_tool_on(names, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// A configured `fuse2fs_path`, checked the same way at config load
+/// and at every mount: absolute, a regular file, executable. The
+/// pin exists because `PATH` order once found a stack that ignored
+/// `O_TRUNC`, so a pin that cannot run refuses by name and never
+/// falls back to that order.
+fn check_fuse2fs_path(p: &Path) -> Result<(), String> {
+    if !p.is_absolute() {
+        return Err(format!(
+            "fuse2fs_path {} is not absolute; name the pinned binary by its full path, or unset it for PATH discovery",
+            p.display()
+        ));
+    }
+    let m = std::fs::metadata(p).map_err(|e| {
+        format!(
+            "fuse2fs_path {}: {e}; no PATH fallback when it is set",
+            p.display()
+        )
+    })?;
+    if !m.is_file() {
+        return Err(format!(
+            "fuse2fs_path {} is not a regular file; no PATH fallback when it is set",
+            p.display()
+        ));
+    }
+    if m.mode() & 0o111 == 0 {
+        return Err(format!(
+            "fuse2fs_path {} is not executable; no PATH fallback when it is set",
+            p.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Which `fuse2fs` a mount runs: the configured pin, rechecked, or
+/// `PATH` discovery when none is configured.
+fn fuse2fs_tool_on(configured: Option<&Path>, path: &std::ffi::OsStr) -> Result<String, String> {
+    match configured {
+        Some(p) => {
+            check_fuse2fs_path(p).map_err(|e| format!("disk-quota-unenforceable: {e}"))?;
+            Ok(p.display().to_string())
+        }
+        None => find_tool_on(&["fuse2fs"], path)
+            .ok_or_else(|| "disk-quota-unenforceable: no fuse2fs".to_string()),
+    }
+}
+fn fuse2fs_tool(configured: Option<&Path>) -> Result<String, String> {
+    fuse2fs_tool_on(configured, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// Doctor's fuse2fs line: the resolved path a mount would run and
+/// its bounded `-V`, both streams. The version is a name for the
+/// record, never a gate — no version is trusted or refused here,
+/// because the mount probe is the sole authority on whether this
+/// stack honours `O_TRUNC`, and a `-V` that fails or hangs changes
+/// no verdict.
+fn fuse2fs_doctor_line(configured: Option<&Path>) -> String {
+    let path = match fuse2fs_tool(configured) {
+        Ok(p) => p,
+        Err(e) => return format!("  fuse2fs: {e}"),
     };
+    let source = if configured.is_some() {
+        "configured fuse2fs_path, no PATH fallback"
+    } else {
+        "PATH discovery"
+    };
+    let version =
+        match run_capped_streams(&[path.clone(), "-V".into()], Duration::from_secs(5), None) {
+            Ok((out, err)) => {
+                // Stderr first: the tool's own line is there, libfuse's
+                // on stdout.
+                let text = [err, out].join("\n");
+                let lines: Vec<&str> = text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    "-V printed nothing".to_string()
+                } else {
+                    format!("-V {}", truncate_str(&clean_text(&lines.join("; ")), 300))
+                }
+            }
+            Err(e) => format!("-V unavailable ({})", truncate_str(&clean_text(&e), 300)),
+        };
+    format!(
+        "  fuse2fs {path} ({source}; {version}; the version is not a gate, the mount probe is the sole authority)"
+    )
+}
+
+fn disk_tools(fuse2fs_path: Option<&Path>) -> Result<(String, String, String), String> {
     Ok((
-        find(&["/usr/sbin/mkfs.ext4", "mkfs.ext4"])
+        find_tool(&["/usr/sbin/mkfs.ext4", "mkfs.ext4"])
             .ok_or("disk-quota-unenforceable: no mkfs.ext4")?,
-        find(&["fuse2fs"]).ok_or("disk-quota-unenforceable: no fuse2fs")?,
-        find(&["fusermount3", "fusermount"]).ok_or("disk-quota-unenforceable: no fusermount")?,
+        fuse2fs_tool(fuse2fs_path)?,
+        find_tool(&["fusermount3", "fusermount"])
+            .ok_or("disk-quota-unenforceable: no fusermount")?,
     ))
 }
 
@@ -2134,7 +2279,9 @@ fn probe_truncate(dir: &Path) -> Result<(), String> {
 /// job cgroup: this is supervisor work, bounded by the same tool
 /// and probe timeouts as an attempt mount. A mount that would not
 /// detach is left in place and named, never walked.
-pub fn probe_ext4_image(scratch: &Path) -> Result<(), String> {
+/// `fuse2fs_path` is the config's pin, so doctor probes the binary
+/// attempts would run, not whichever one `PATH` order finds.
+pub fn probe_ext4_image(scratch: &Path, fuse2fs_path: Option<&Path>) -> Result<(), String> {
     let dir = scratch.join(format!(".farmd-disk-probe-{}", unique_suffix()));
     let work = dir.join("work");
     std::fs::create_dir_all(&work).map_err(|e| {
@@ -2146,13 +2293,14 @@ pub fn probe_ext4_image(scratch: &Path) -> Result<(), String> {
     // Canonical before the mount: mountinfo names that path, and
     // asking a hung FUSE mount to canonicalize itself could block.
     let canon = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
-    let verdict = match DiskImage::mount_in(&dir, &work, DISK_QUOTA_MIN_BYTES, None, false) {
-        Ok(image) => {
-            drop(image);
-            Ok(())
-        }
-        Err(e) => Err(e),
-    };
+    let verdict =
+        match DiskImage::mount_in(&dir, &work, DISK_QUOTA_MIN_BYTES, None, false, fuse2fs_path) {
+            Ok(image) => {
+                drop(image);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
     if mounted_paths().iter().any(|m| Path::new(m) == canon) {
         return Err(format!(
             "disk-quota-unenforceable: probe mount {} would not detach; left for the operator",
@@ -2186,8 +2334,9 @@ impl DiskImage {
         bytes: u64,
         storage: &Path,
         container: bool,
+        fuse2fs_path: Option<&Path>,
     ) -> Result<DiskImage, String> {
-        Self::mount_in(attempt, work, bytes, Some(storage), container)
+        Self::mount_in(attempt, work, bytes, Some(storage), container, fuse2fs_path)
     }
     /// The mount itself; `storage` is absent only for the doctor and
     /// capability probe, which serves no job I/O.
@@ -2197,13 +2346,14 @@ impl DiskImage {
         bytes: u64,
         storage: Option<&Path>,
         container: bool,
+        fuse2fs_path: Option<&Path>,
     ) -> Result<DiskImage, String> {
         if bytes < DISK_QUOTA_MIN_BYTES {
             return Err(format!(
                 "disk-quota-unenforceable: {bytes} bytes under the {DISK_QUOTA_MIN_BYTES}-byte ext4-image minimum"
             ));
         }
-        let (mkfs, fuse2fs, fusermount) = disk_tools()?;
+        let (mkfs, fuse2fs, fusermount) = disk_tools(fuse2fs_path)?;
         let image = attempt.join("work.ext4");
         let f = std::fs::File::create(&image).map_err(|e| e.to_string())?;
         f.set_len(bytes)
@@ -2735,5 +2885,107 @@ mod tests {
         );
         // Only a changed device that is FUSE passes.
         assert!(verify_mount_identity(42, 43, FUSE_SUPER_MAGIC).is_ok());
+    }
+
+    #[test]
+    fn fuse2fs_path_pins_or_refuses_never_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("farmd-fuse2fs-{}", unique_suffix()));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        // The real -V shape: the tool's line on stderr, libfuse's on
+        // stdout.
+        let pinned = script(
+            "pinned-fuse2fs",
+            "#!/bin/sh\necho 'fuse2fs 9.9.9 (test)' >&2\necho 'FUSE library version 3.0'\n",
+        );
+        // What PATH discovery would find, present throughout, so a
+        // fallback has somewhere wrong to land.
+        std::fs::write(bin.join("fuse2fs"), b"system stack").unwrap();
+        let cfg = |v: serde_json::Value| {
+            serde_json::from_value::<GovernorConfig>(v)
+                .unwrap()
+                .resolve()
+        };
+        let r = cfg(serde_json::json!({"profile": "devserver",
+            "disk_quota": "ext4-image", "fuse2fs_path": pinned}))
+        .unwrap();
+        assert_eq!(r.fuse2fs_path.as_deref(), Some(pinned.as_path()));
+        assert_eq!(
+            cfg(serde_json::json!({"profile": "devserver"}))
+                .unwrap()
+                .fuse2fs_path,
+            None
+        );
+        // Strict JSON: a misspelled pin is refused, not ignored into
+        // PATH discovery.
+        assert!(serde_json::from_value::<GovernorConfig>(
+            serde_json::json!({"profile": "devserver", "fuse2fs_bin": pinned})
+        )
+        .is_err());
+        let plain = dir.join("plain");
+        std::fs::write(&plain, b"not a program").unwrap();
+        for (v, why) in [
+            (serde_json::json!("fuse2fs"), "is not absolute"),
+            (serde_json::json!(dir.join("absent")), "no PATH fallback"),
+            (serde_json::json!(plain), "is not executable"),
+            (serde_json::json!(bin), "is not a regular file"),
+        ] {
+            let e = cfg(serde_json::json!({"profile": "devserver",
+                "disk_quota": "ext4-image", "fuse2fs_path": v}))
+            .unwrap_err();
+            assert!(
+                e.starts_with("governor-config: fuse2fs_path") && e.contains(why),
+                "{why}: {e}"
+            );
+        }
+        // Unset is PATH discovery, as the resolved path; set wins
+        // over a PATH that holds another; set-but-gone refuses at
+        // mount time too, with that same PATH on offer.
+        assert_eq!(
+            fuse2fs_tool_on(None, bin.as_os_str()).unwrap(),
+            bin.join("fuse2fs").display().to_string()
+        );
+        assert_eq!(
+            fuse2fs_tool_on(Some(&pinned), bin.as_os_str()).unwrap(),
+            pinned.display().to_string()
+        );
+        let e = fuse2fs_tool_on(Some(&dir.join("absent")), bin.as_os_str()).unwrap_err();
+        assert!(
+            e.starts_with("disk-quota-unenforceable: fuse2fs_path")
+                && e.contains("no PATH fallback"),
+            "{e}"
+        );
+        assert!(fuse2fs_tool_on(None, dir.join("empty").as_os_str())
+            .unwrap_err()
+            .contains("no fuse2fs"));
+        // Doctor names the resolved pin and both -V streams, and a
+        // -V that fails is reported, never a verdict.
+        let line = fuse2fs_doctor_line(Some(&pinned));
+        assert!(
+            line.contains(&pinned.display().to_string())
+                && line.contains("configured fuse2fs_path, no PATH fallback")
+                && line.contains("fuse2fs 9.9.9 (test); FUSE library version 3.0")
+                && line.contains("the version is not a gate"),
+            "{line}"
+        );
+        let broken = script("broken-fuse2fs", "#!/bin/sh\nexit 3\n");
+        let line = fuse2fs_doctor_line(Some(&broken));
+        assert!(
+            line.contains("-V unavailable") && line.contains("the version is not a gate"),
+            "{line}"
+        );
+        let line = fuse2fs_doctor_line(Some(&dir.join("absent")));
+        assert!(
+            line.contains("disk-quota-unenforceable: fuse2fs_path"),
+            "{line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

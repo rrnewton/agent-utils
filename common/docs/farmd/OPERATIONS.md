@@ -138,7 +138,10 @@ Never install all three everywhere. Points the templates cannot decide:
   records them; a default nobody chose is still a decision.
 - Only the worker unit sets `PATH` (`/usr/local/bin:/usr/bin:/bin`).
   Git, the container runtime, and for a governed worker `systemd-run`,
-  `loginctl`, `fuse2fs`, and a fusermount must resolve on it, and the
+  `loginctl`, and a fusermount must resolve on it, as must `fuse2fs`
+  unless the config's absolute `fuse2fs_path` names a pinned binary
+  (a set pin has no `PATH` fallback; the unit's `PATH` still carries
+  `mkfs.ext4`'s discovery and fusermount), and the
   profile programs must exist where the config names them; a login
   shell's `PATH` proving them proves nothing about the unit.
 - The tunnel's `ssh` is `BatchMode` with strict host keys: it prompts
@@ -290,7 +293,32 @@ fixed — ungoverned is the interim workaround, and no mount option
 rescues that stack (`direct_io` is a libfuse 2 option it lacks, and
 exits 0 mounting nothing; the mount identity proof refuses that) —
 and its earlier governed builds are suspect (#3077
-farmd-fuse-trunc-probe).
+farmd-fuse-trunc-probe). The route back, where the system stack is
+the affected one, is a pinned upstream fuse2fs: 1.47.3 fixed
+`O_TRUNC` (`b022aca269a5`) and 1.47.4 `O_APPEND|O_TRUNC`
+(`6c6ce2d0c3cb`), and `share/farmd/build-fuse2fs.sh` builds exactly
+1.47.4 without root into a versioned prefix (pinned tarball sha256,
+optional operator-supplied developer signature, libfuse 3 headers
+from pkg-config or `FUSE3_PREFIX`; no packages downloaded, no
+system path written, a prefix it did not build never overwritten).
+Per box that is a supply chain to record at enrollment — tarball
+hash, whether the developer signature was checked, where the
+headers came from, and the prefix — and a config line,
+`governor.fuse2fs_path`, absolute, refused by name at load and at
+every mount if it is missing or unusable, with no `PATH` fallback.
+`doctor` then probes that binary and prints its resolved path and
+bounded `-V`; trust the probe, not the version, and re-run doctor
+after any prefix or libfuse change. That route is measured, not
+just written: on the affected host the recipe's 1.47.4 passed
+doctor where the system 1.47.1 still refused, the semantics
+matrix in the issue passed, and both governed suites ran full
+with the pin required. Enrollment also records its costs there —
+about 36 MiB of daemon RSS charged to every job's memory
+declaration and uncached FUSE I/O far under the underlying
+filesystem — so declarations and timeouts are sized from a trial
+on that box, never carried over from an ungoverned one. Upgrading
+the pin is a new prefix beside the old, doctor, then the config
+line, drained like any other worker change.
 
 ## Upgrade and rollback
 

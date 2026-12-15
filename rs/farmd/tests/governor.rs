@@ -15,6 +15,13 @@ const BIN: &str = env!("CARGO_BIN_EXE_farmd");
 static N: AtomicU64 = AtomicU64::new(0);
 /// Governed tests burn real cores; never against each other.
 static GOVERNED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A pinned fuse2fs for a box whose system stack the probe refuses:
+/// the gate probes it and every governed config names it, so the
+/// suite proves `fuse2fs_path`, not a `PATH` arrangement. Unset is
+/// the old discovery.
+fn test_fuse2fs() -> Option<PathBuf> {
+    std::env::var_os("FARMD_TEST_FUSE2FS_PATH").map(PathBuf::from)
+}
 fn serial() -> std::sync::MutexGuard<'static, ()> {
     GOVERNED.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -194,6 +201,9 @@ fn governed_cfg(f: &Farm, profile: &str, profiles: Value, extra: Value) -> Value
         "external_cpu_block_percent": 95, "host_memory_reserve_percent": 0,
         "disk_quota": "ext4-image",
         "host_lock_file": f.dir.join("gov.lock")});
+    if let Some(p) = test_fuse2fs() {
+        g["fuse2fs_path"] = json!(p);
+    }
     for (k, v) in extra.as_object().unwrap() {
         g[k] = v.clone();
     }
@@ -276,7 +286,7 @@ fn scope_available(cpuset: bool) -> bool {
             .any(|d| d.join(t).exists())
     };
     let tools = PathBuf::from("/dev/fuse").exists()
-        && on_path("fuse2fs")
+        && (test_fuse2fs().is_some() || on_path("fuse2fs"))
         && (on_path("fusermount3") || on_path("fusermount"))
         && (PathBuf::from("/usr/sbin/mkfs.ext4").exists()
             || std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -292,7 +302,7 @@ fn scope_available(cpuset: bool) -> bool {
         static PROBE: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
         let probe = PROBE.get_or_init(|| {
             let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-            farmd::governor::probe_ext4_image(&PathBuf::from(base))
+            farmd::governor::probe_ext4_image(&PathBuf::from(base), test_fuse2fs().as_deref())
         });
         if let Err(e) = probe {
             assert!(
@@ -759,7 +769,13 @@ fn memory_grows_inside_declaration_after_shed() {
         return;
     }
     let mut f = Farm::new("grow", false);
-    let s = script(&f, "grow.py", "import os,sys,time\nw=sys.argv[1]\na=bytearray(64*1024*1024)\nfor i in range(0,len(a),4096): a[i]=1\nopen(os.path.join(w,'ready'),'w').write('1')\nwhile not os.path.exists(os.path.join(w,'go')): time.sleep(0.05)\nb=bytearray(236*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\nprint(f'GREW {len(a)+len(b)}',flush=True)\n");
+    // 272 MiB of payload: past the 256 MiB floor of the 512 MiB
+    // config, so the shed aggregate must honour the declaration,
+    // with room for what else the declaration charges -- measured,
+    // the pinned fuse2fs daemon alone holds about 36 MiB RSS (its
+    // 32 MB disk cache) inside the job root, against about 2 MiB
+    // for the older system stack, and 300 MiB of payload OOMed.
+    let s = script(&f, "grow.py", "import os,sys,time\nw=sys.argv[1]\na=bytearray(64*1024*1024)\nfor i in range(0,len(a),4096): a[i]=1\nopen(os.path.join(w,'ready'),'w').write('1')\nwhile not os.path.exists(os.path.join(w,'go')): time.sleep(0.05)\nb=bytearray(208*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\nprint(f'GREW {len(a)+len(b)}',flush=True)\n");
     let profiles = json!({"grow": {"argv": ["python3", s, "{work}"], "classes": ["ci"]}});
     f.presence(r#"{"state":"idle","idle_secs":999}"#);
     f.start_worker(governed_cfg(

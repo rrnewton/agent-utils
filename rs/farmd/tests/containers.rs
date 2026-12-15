@@ -14,6 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_farmd");
+/// See the governor suite: a pinned fuse2fs the gate probes and the
+/// governed config names, unset for `PATH` discovery.
+fn test_fuse2fs() -> Option<PathBuf> {
+    std::env::var_os("FARMD_TEST_FUSE2FS_PATH").map(PathBuf::from)
+}
 static N: AtomicU64 = AtomicU64::new(0);
 
 struct Farm {
@@ -1922,7 +1927,7 @@ fn governed_container_scope() -> Option<Vec<String>> {
         .iter()
         .all(|c| controllers.iter().any(|x| x == c))
         && PathBuf::from("/dev/fuse").exists()
-        && on_path("fuse2fs")
+        && (test_fuse2fs().is_some() || on_path("fuse2fs"))
         && (on_path("fusermount3") || on_path("fusermount"))
         && (PathBuf::from("/usr/sbin/mkfs.ext4").exists() || on_path("mkfs.ext4"))
         && on_path("podman")
@@ -1935,7 +1940,9 @@ fn governed_container_scope() -> Option<Vec<String>> {
     // FARMD_GOVERNOR_REQUIRED still fails.
     if ok {
         let base = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".into());
-        if let Err(e) = farmd::governor::probe_ext4_image(&PathBuf::from(base)) {
+        if let Err(e) =
+            farmd::governor::probe_ext4_image(&PathBuf::from(base), test_fuse2fs().as_deref())
+        {
             assert!(
                 std::env::var("FARMD_GOVERNOR_REQUIRED").is_err(),
                 "governor required but the ext4-image probe refuses: {e}"
@@ -2017,7 +2024,7 @@ fn governed_podman_in_the_job_cgroup() {
     }
     let probe = farm.dir.join("probe.json");
     std::fs::write(&probe, r#"{"state":"idle","idle_secs":999}"#).unwrap();
-    let cfg = json!({"state_dir": farm.dir.join("w1-state"), "slots": 2, "cpus": 4,
+    let mut cfg = json!({"state_dir": farm.dir.join("w1-state"), "slots": 2, "cpus": 4,
         "memory_bytes": 512*1024*1024u64, "disk_bytes": 1024*1024*1024u64,
         "poll_ms": 50, "renew_ms": 200, "profiles": profiles,
         "governor": {"profile": "desktop",
@@ -2027,6 +2034,9 @@ fn governed_podman_in_the_job_cgroup() {
             "disk_quota": "ext4-image", "host_lock_file": farm.dir.join("gov.lock"),
             "cpu_ceiling_percent": 100, "memory_ceiling_percent": 100,
             "ramp_step_percent": 100}});
+    if let Some(p) = test_fuse2fs() {
+        cfg["governor"]["fuse2fs_path"] = json!(p);
+    }
     let f = farm.dir.join("w1.json");
     std::fs::write(&f, cfg.to_string()).unwrap();
     let worker = farm.spawn_worker(&f, None);
