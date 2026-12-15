@@ -75,11 +75,16 @@ MESSAGING
   send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
       [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
       [--kind info|request|hold|resume] [--private] [--from-service NAME]
-      [--from-team FLEET] [--json]
+      [--from-team FLEET] [--queue-anyway] [--json]
                                        The sender team's declaration may allow-list
                                        destinations (may_send_to: fleet or fleet@host);
                                        refused destinations name the allowed front door.
-  reply ID (--file FILE | --text TEXT) [--key KEY] [--json]
+                                       Backpressure exit 77 queues nothing when
+                                       the destination already has 3 unsettled
+                                       outbox messages or one over 15 minutes old;
+                                       --queue-anyway overrides it. A same-key
+                                       retry is answered before this check.
+  reply ID (--file FILE | --text TEXT) [--key KEY] [--queue-anyway] [--json]
   retract ID [--json]
   status ID [--json]                   One message, from the outbox and receipts;
                                        delivery_outcome is pending, delivered,
@@ -172,6 +177,7 @@ GLOBAL OPTIONS
 EXIT STATUS (send, pump, status)
   0 delivered · 75 not settled (accepted, deferred, in-custody) ·
   76 uncertain (ambiguous, possibly_submitted, lost) ·
+  77 send/reply backpressure (nothing queued; --queue-anyway overrides) ·
   65 terminal and undelivered (expired, superseded, retracted, refused) ·
   2 usage or configuration.
 
@@ -224,6 +230,7 @@ pub fn run(args: &[String]) -> i32 {
             match e.code {
                 "usage" => 2,
                 "refused-repeat" | "refused-conflict" => 65,
+                "backpressure" => 77,
                 _ => 2,
             }
         }
@@ -1878,6 +1885,148 @@ fn may_send_refusal(own: &Declaration, to_team: &str, to_host: &str) -> Option<S
     ))
 }
 
+const BACKPRESSURE_COUNT: usize = 3;
+const BACKPRESSURE_AGE_MS: i64 = 15 * 60 * 1_000;
+
+/// Sender backpressure (#762): refuse a new message when this host's
+/// outbox already holds at least three unsettled messages for the
+/// same team and host, or one older than 15 minutes. The envelope
+/// destination wins over `addressed_to`, so a bare local address and
+/// the same team with its host named cannot split the count.
+/// Terminal rows and `presented` rows do not count: the latter have
+/// reached the reader and only await a stronger receipt. A malformed
+/// or unreadable neighbour is skipped, as in `find_by_key`, so one
+/// damaged file cannot stop every send; it also cannot prove a
+/// destination or state. This is a fail-fast scan, not a lock, so
+/// simultaneous senders can still race past it.
+fn backpressure_refusal(
+    state: &Path,
+    to_team: &str,
+    to_host: &str,
+    local_host: &str,
+    now_ms: i64,
+) -> Option<DataError> {
+    let destination = format!("{to_team}@{to_host}");
+    let entries = std::fs::read_dir(crate::sender::outbox_dir(state)).ok()?;
+    let mut stuck: Vec<(Option<i64>, String, String, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !crate::ledger::is_entry_file_name(&name) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let row_destination = match (
+            value["envelope"]["to"].get("team").and_then(Value::as_str),
+            value["envelope"]["to"].get("host").and_then(Value::as_str),
+        ) {
+            (Some(team), Some(host)) if !team.is_empty() && !host.is_empty() => {
+                format!("{team}@{host}")
+            }
+            _ => match value.get("addressed_to").and_then(Value::as_str) {
+                Some(addressed) if addressed.contains('@') => addressed.to_string(),
+                Some(addressed) if !addressed.is_empty() => {
+                    format!("{addressed}@{local_host}")
+                }
+                _ => continue,
+            },
+        };
+        if row_destination != destination {
+            continue;
+        }
+        let Some(row_state) = value
+            .get("state")
+            .and_then(Value::as_str)
+            .filter(|state| !state.is_empty())
+        else {
+            continue;
+        };
+        if is_terminal(row_state) || row_state == "presented" {
+            continue;
+        }
+        let created_ms = value
+            .get("created_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_ms)
+            .or_else(|| {
+                value["envelope"]
+                    .get("created_at")
+                    .and_then(Value::as_str)
+                    .and_then(parse_rfc3339_ms)
+            });
+        let reason = value
+            .get("undeliverable")
+            .and_then(Value::as_str)
+            .filter(|reason| !reason.is_empty())
+            .or_else(|| {
+                value
+                    .get("attempts")
+                    .and_then(Value::as_array)
+                    .and_then(|attempts| {
+                        attempts
+                            .iter()
+                            .rev()
+                            .filter(|attempt| {
+                                attempt.get("verb").and_then(Value::as_str) != Some("mirror")
+                            })
+                            .find_map(|attempt| {
+                                attempt
+                                    .get("detail")
+                                    .and_then(Value::as_str)
+                                    .filter(|detail| !detail.is_empty())
+                                    .or_else(|| {
+                                        attempt
+                                            .get("classification")
+                                            .and_then(Value::as_str)
+                                            .filter(|class| !class.is_empty())
+                                    })
+                            })
+                    })
+            })
+            .unwrap_or("no reason recorded");
+        stuck.push((
+            created_ms,
+            name.trim_end_matches(".json").to_string(),
+            row_state.to_string(),
+            reason.to_string(),
+        ));
+    }
+    stuck.sort_by(|a, b| {
+        a.0.is_none()
+            .cmp(&b.0.is_none())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let oldest = stuck.first()?;
+    let too_old = oldest
+        .0
+        .is_some_and(|created| now_ms.saturating_sub(created) > BACKPRESSURE_AGE_MS);
+    if stuck.len() < BACKPRESSURE_COUNT && !too_old {
+        return None;
+    }
+    let label = if oldest.0.is_some() {
+        "oldest"
+    } else {
+        "first by id, with no readable creation time,"
+    };
+    Some(err(
+        "backpressure",
+        format!(
+            "destination {} has {} unsettled message(s); {label} {} is {} (reason: {}); \
+             nothing was queued; fix the destination or pass --queue-anyway",
+            crate::envelope::escape_field(&destination),
+            stuck.len(),
+            crate::envelope::escape_field(&oldest.1),
+            crate::envelope::escape_field(&oldest.2),
+            crate::envelope::escape_field(&oldest.3),
+        ),
+    ))
+}
+
 fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let target = positional(args)
         .into_iter()
@@ -1961,6 +2110,13 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         return Ok(exit_code_for(&state));
     }
     let now_ms = now_unix_ms();
+    if !has_flag(args, "--queue-anyway") {
+        if let Some(refusal) =
+            backpressure_refusal(&globals.state, &to_team, &to_host, &globals.host, now_ms)
+        {
+            return Err(refusal);
+        }
+    }
     let default_ttl = load_declarations(&globals.state)
         .ok()
         .and_then(|ds| ds.into_iter().find(|(t, _, _)| *t == sender))
@@ -2183,6 +2339,9 @@ fn cmd_reply(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     }
     if has_flag(args, "--json") {
         send_args.push("--json".into());
+    }
+    if has_flag(args, "--queue-anyway") {
+        send_args.push("--queue-anyway".into());
     }
     cmd_send(globals, &send_args)
 }
@@ -4727,6 +4886,120 @@ mod tests {
             service_team(&entry, &[], &["only-team".to_string()]).as_deref(),
             Some("only-team")
         );
+    }
+
+    #[test]
+    fn backpressure_counts_unsettled_and_uses_the_age_boundary() {
+        let root =
+            std::env::temp_dir().join(format!("agent-teams-backpressure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let outbox = crate::sender::outbox_dir(&root);
+        std::fs::create_dir_all(&outbox).expect("outbox");
+        let base = 1_800_000_000_000;
+        let write = |id: &str, addressed_to: &str, state: &str, created: i64, extra: Value| {
+            let mut value = json!({
+                "id": id,
+                "addressed_to": addressed_to,
+                "state": state,
+                "created_at": format_rfc3339_ms(created),
+                "envelope": {"id": id, "key": id},
+                "attempts": [],
+            });
+            if let (Some(fields), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+                fields.extend(extra.clone());
+            }
+            std::fs::write(
+                outbox.join(format!("{id}.json")),
+                serde_json::to_string(&value).expect("entry json"),
+            )
+            .expect("entry");
+        };
+        // The oldest id sorts last, so time rather than name must pick it.
+        write(
+            "tm-sim-ffffffffffffffff",
+            "tools",
+            "deferred",
+            base,
+            json!({"undeliverable": "route down\nfor now"}),
+        );
+        write(
+            "tm-sim-0000000000000001",
+            "tools@host-a",
+            "accepted",
+            base + 1_000,
+            json!({}),
+        );
+        write(
+            "tm-sim-0000000000000002",
+            "tools",
+            "delivered",
+            base - 100_000,
+            json!({}),
+        );
+        write(
+            "tm-sim-0000000000000003",
+            "tools",
+            "presented",
+            base - 100_000,
+            json!({}),
+        );
+        write(
+            "tm-sim-0000000000000004",
+            "other",
+            "deferred",
+            base - 100_000,
+            json!({}),
+        );
+        std::fs::write(outbox.join("tm-sim-0000000000000005.json"), "not json")
+            .expect("malformed neighbour");
+
+        assert!(backpressure_refusal(
+            &root,
+            "tools",
+            "host-a",
+            "host-a",
+            base + BACKPRESSURE_AGE_MS
+        )
+        .is_none());
+        let aged = backpressure_refusal(
+            &root,
+            "tools",
+            "host-a",
+            "host-a",
+            base + BACKPRESSURE_AGE_MS + 1,
+        )
+        .expect("one message over the age bound");
+        assert_eq!(aged.code, "backpressure");
+        assert!(aged.message.contains("2 unsettled"), "{}", aged.message);
+        assert!(
+            aged.message
+                .contains("oldest tm-sim-ffffffffffffffff is deferred"),
+            "{}",
+            aged.message
+        );
+        assert!(aged.message.contains("route down"), "{}", aged.message);
+        assert!(!aged.message.contains('\n'), "{}", aged.message);
+
+        write(
+            "tm-sim-0000000000000006",
+            "tools",
+            "ambiguous",
+            base + 2_000,
+            json!({}),
+        );
+        let counted = backpressure_refusal(&root, "tools", "host-a", "host-a", base + 2_000)
+            .expect("three unsettled");
+        assert!(
+            counted.message.contains("3 unsettled"),
+            "{}",
+            counted.message
+        );
+        assert!(
+            counted.message.contains("--queue-anyway"),
+            "{}",
+            counted.message
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]

@@ -136,7 +136,7 @@ explicit rule.
 - `send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
   [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
   [--kind info|request|hold|resume|reply] [--private]
-  [--from-service NAME] [--from-team FLEET] [--json]`
+  [--from-service NAME] [--from-team FLEET] [--queue-anyway] [--json]`
   - `--file -` reads the body from stdin. DUR is seconds or `s/m/h/d`;
     TIME is RFC 3339 UTC. Default TTL: the receiving team's
     `default_ttl_seconds`, else 2 hours; never beyond its `max_ttl_seconds`
@@ -204,6 +204,13 @@ explicit rule.
     retry. Same key with a different body is refused as a conflict; a repeat
     of a settled message under a derived key is refused (`refused: repeat`,
     exit 65) — pass `--key` or `--again`.
+  - Sender backpressure (#762) runs after that retry check. A new `send` or
+    `reply` queues nothing and exits 77 when this host's outbox already has
+    at least 3 unsettled messages for the same team and host, or
+    one more than 15 minutes old. The refusal names the count, oldest id,
+    its state and recorded reason. Terminal and `presented` rows do not
+    count. `--queue-anyway` overrides the check. It is a fail-fast scan, not
+    a lock, so simultaneous senders can race past it.
   - `--topic` makes the newest message from one sender supersede older
     untyped ones on that topic. `--supersedes KEY` supersedes one earlier
     message. Both act at the receiver, where delivery happens. A superseded
@@ -223,8 +230,8 @@ explicit rule.
     must have a declaration on this host, and its `may_send_to` applies.
   - Proof is taken once, at the outbox write, in the sender's process tree:
     the ancestry must contain the designated coordinator's harness process.
-- `reply ID ...` — replies to the sender's team; key defaults to
-  `reply:<ID>`, so answering twice sends one reply.
+- `reply ID ... [--queue-anyway]` — replies to the sender's team; key
+  defaults to `reply:<ID>`, so answering twice sends one reply.
 - `retract ID` — cancels a message not yet typed (this host's ledger).
 - `status ID [--json]`, `outbox [--json]` — sender-side views.
 - `body ID [--team FLEET] [--out FILE] [--force]` — the stored body of a message, byte-exact as sent (never the rendered form, whose header-like lines are indented and counted in an `[escaped: ...]` line under the message header). The body comes from the sender outbox, the receiving team's ledger envelope, or an oversize saved body file, and is verified against its stored `body_sha256` before it is printed or written; the command says (on stderr, or in its `--out` line) which copy it printed. If verified copies under different teams disagree, the ID is ambiguous: name `--team`, and nothing is printed. `--out` writes through a temp file plus rename at mode 0600, refuses a symlinked target, and refuses to overwrite without `--force`. Unknown flags, and `--out`/`--team` without a value, are usage errors. When no stored body remains (for example after its ledger entry was pruned), the command refuses by name and prints nothing.
@@ -763,7 +770,8 @@ States include `claimed`, `accepted`, `typing`/`presented`, `delivered`,
 ## Exit status
 
 `send`, `pump` and `status`: 0 delivered; 75 not settled; 76 uncertain; 65
-terminal and undelivered; 2 usage or configuration. `check`: 0 or 1.
+terminal and undelivered; 2 usage or configuration. `send` and `reply` also
+exit 77 for backpressure, when nothing was queued. `check`: 0 or 1.
 
 ## The team tag
 

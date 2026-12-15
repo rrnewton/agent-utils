@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.4.0] - 2026-12-14
+
+### Added
+
+- Sender backpressure (#762 agent-teams-backpressure): a new send or reply queues nothing and exits 77 when the destination already has 3 unsettled outbox messages or one over 15 minutes old, naming oldest id, state and reason. `--queue-anyway` overrides; same-key retries answer first.
+
 ## [0.3.1] - 2026-12-14
 
 ### Fixed

@@ -1121,3 +1121,82 @@ fn status_held_reason_clears_expires_and_ends_terminal() {
     let status: serde_json::Value = serde_json::from_str(&out).expect("status json");
     assert!(status["outbox"].get("held").is_none(), "{status}");
 }
+
+#[test]
+fn send_backpressure_queues_nothing_until_queue_anyway() {
+    let world = World::new();
+    world.init_both();
+    let outbox = world.state.join("outbox");
+    std::fs::create_dir_all(&outbox).expect("outbox");
+    // Future times isolate the count rule from the age rule. The
+    // oldest id sorts last, so the refusal must use creation time.
+    for (id, created, reason) in [
+        (
+            "tm-sim-ffffffffffffffff",
+            "2999-01-01T00:00:00.000Z",
+            "route down",
+        ),
+        ("tm-sim-0000000000000001", "2999-01-01T00:00:01.000Z", ""),
+        ("tm-sim-0000000000000002", "2999-01-01T00:00:02.000Z", ""),
+    ] {
+        let mut entry = serde_json::json!({
+            "id": id,
+            "addressed_to": "tools",
+            "state": "deferred",
+            "created_at": created,
+            "envelope": {"id": id, "key": id, "body": "earlier"},
+            "attempts": [],
+        });
+        if !reason.is_empty() {
+            entry["undeliverable"] = serde_json::json!(reason);
+        }
+        std::fs::write(
+            outbox.join(format!("{id}.json")),
+            serde_json::to_string(&entry).expect("entry json"),
+        )
+        .expect("entry");
+    }
+    let outbox_count = || {
+        std::fs::read_dir(&outbox)
+            .expect("read outbox")
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
+            .count()
+    };
+
+    let (code, out, err) = world.run(&[
+        "send",
+        "tools",
+        "--from-team",
+        "sim",
+        "--text",
+        "One more.",
+        "--key",
+        "backpressure-e2e",
+    ]);
+    assert_eq!(code, 77, "{out} {err}");
+    assert!(err.contains("backpressure"), "{err}");
+    assert!(err.contains("3 unsettled"), "{err}");
+    assert!(err.contains("oldest tm-sim-ffffffffffffffff"), "{err}");
+    assert!(err.contains("route down"), "{err}");
+    assert_eq!(outbox_count(), 3, "the refusal queued a message");
+    assert_eq!(world.hook_inbox_count("tools"), 0);
+
+    let (code, out, err) = world.run(&[
+        "send",
+        "tools",
+        "--from-team",
+        "sim",
+        "--text",
+        "One more.",
+        "--key",
+        "backpressure-e2e",
+        "--queue-anyway",
+        "--json",
+    ]);
+    assert_eq!(code, 75, "{out} {err}");
+    let value: serde_json::Value = serde_json::from_str(&out).expect("send json");
+    assert_eq!(value["state"], "accepted");
+    assert_eq!(outbox_count(), 4);
+    assert_eq!(world.hook_inbox_count("tools"), 1);
+}

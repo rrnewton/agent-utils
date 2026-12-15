@@ -127,7 +127,7 @@ explicit rule.
 - `send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
   [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
   [--kind info|request|hold|resume|reply] [--private]
-  [--from-service NAME] [--from-team FLEET] [--json]`
+  [--from-service NAME] [--from-team FLEET] [--queue-anyway] [--json]`
   - `--file -` reads the body from stdin. DUR is seconds or `s/m/h/d`;
     TIME is RFC 3339 UTC. Default TTL: the receiving team's
     `default_ttl_seconds`, else 2 hours; never beyond its `max_ttl_seconds`
@@ -168,6 +168,13 @@ explicit rule.
     retry. Same key with a different body is refused as a conflict; a repeat
     of a settled message under a derived key is refused (`refused: repeat`,
     exit 65) — pass `--key` or `--again`.
+  - Sender backpressure (#762) runs after that retry check. A new `send` or
+    `reply` queues nothing and exits 77 when this host's outbox already has
+    at least 3 unsettled messages for the same team and host, or
+    one more than 15 minutes old. The refusal names the count, oldest id,
+    its state and recorded reason. Terminal and `presented` rows do not
+    count. `--queue-anyway` overrides the check. It is a fail-fast scan, not
+    a lock, so simultaneous senders can race past it.
   - `--topic` makes the newest message from one sender supersede older
     untyped ones on that topic. `--supersedes KEY` cancels one earlier
     message. Both act at the receiver, where delivery happens.
@@ -177,8 +184,8 @@ explicit rule.
     harness is in the ancestry.
   - Proof is taken once, at the outbox write, in the sender's process tree:
     the ancestry must contain the designated coordinator's harness process.
-- `reply ID ...` — replies to the sender's team; key defaults to
-  `reply:<ID>`, so answering twice sends one reply.
+- `reply ID ... [--queue-anyway]` — replies to the sender's team; key
+  defaults to `reply:<ID>`, so answering twice sends one reply.
 - `retract ID` — cancels a message not yet typed (this host's ledger).
 - `status ID [--json]`, `outbox [--json]` — sender-side views. On a direct receipt route, status shows a receiver-held message's
 since and bounded, sanitized reason; JSON carries `outbox.held` and
@@ -518,7 +525,8 @@ States include `claimed`, `accepted`, `typing`/`presented`, `delivered`,
 ## Exit status
 
 `send`, `pump` and `status`: 0 delivered; 75 not settled; 76 uncertain; 65
-terminal and undelivered; 2 usage or configuration. `check`: 0 or 1.
+terminal and undelivered; 2 usage or configuration. `send` and `reply` also
+exit 77 for backpressure, when nothing was queued. `check`: 0 or 1.
 
 ## The team tag
 
