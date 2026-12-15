@@ -3970,6 +3970,25 @@ binding, and an unconfigured or relay channel routes unknown. It is
 what the rules would choose, not a promise that a down bridge delivers
 anything.
 
+The bridge target is a configured name, not a token. A registered name
+reads its own record and is never followed, readable or not, so a
+corrupt target record is `unknown`. A name that is not registered
+follows its live rename alias read-only. This is the kept old name
+`chat run` and `chat health` resolve, so a bridge they serve is not
+called missing here. The chain is judged at `as_of_millis`, under the
+same bound. It must be unexpired, keep one generation token, and end
+at a readable record whose current token that is. A former token is a
+replaced or revived generation and proves nothing. Target health and
+lifecycle then come from that record. `target.agent_name` and every
+route stay the configured name, and v1 carries no current target name,
+so a display shows the alias and does not call the bridge broken. The
+read prunes nothing, as the resolving walk prunes an expired alias,
+and takes no registry lock. An expired or broken alias keeps `missing`
+on a complete registry read and `unknown` on a partial or unavailable
+one. A partial read that can read the end record still proves it, and
+one that cannot stays `unknown`. An alias expiring changes the
+revision at the next check, with no durable write in between.
+
 Health is durable record state, not proved pane liveness. `running`
 means the record says `running` or `starting`; every other lifecycle,
 known or future, is `not_running` with the raw word beside it. Say

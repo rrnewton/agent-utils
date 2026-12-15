@@ -1567,21 +1567,104 @@ pub(crate) struct BindingRegistryAgent {
     pub lifecycle: String,
 }
 
+/// One narrow binding-health registry read: completeness, the
+/// readable records, and the record a live target alias reaches.
+#[derive(Clone, Debug)]
+pub(crate) struct BindingRegistry {
+    /// How completely the registered records read.
+    pub completeness: RegistryCompleteness,
+    /// The readable records, in registered-name order.
+    pub agents: Vec<BindingRegistryAgent>,
+    /// The record the configured target's live rename alias
+    /// reaches. `None` when the target is a registered name, the
+    /// registry is unavailable, or no live alias proves a record,
+    /// so the caller keeps missing or unknown by completeness.
+    pub alias_target: Option<BindingRegistryAgent>,
+}
+
+/// The record `requested`'s live rename alias reaches at
+/// `as_of_millis`, read-only (#3059 chat-bridge-down-alert, the
+/// #3057 vibe-talk-binding-health producer slice): the walk
+/// `resolve_alias` makes for `chat run` and `chat health`, under
+/// the shared chain bound, with every refusal there read as no
+/// live alias here. An expired alias (the expiry instant itself
+/// is expired), one that cannot be read, a chain that changes
+/// generation token, and a chain back to `requested` prove
+/// nothing. The chain must end at a readable record whose
+/// *current* token is the chain's one token: a former token is a
+/// replaced or revived generation, as the resolving walk refuses
+/// it. Nothing is pruned, as that walk prunes an expired alias,
+/// no lock is taken, and error text is dropped. Expiry is judged
+/// at the document's own time, so one document never mixes two
+/// clocks.
+fn live_alias_target(
+    registry: &Path,
+    requested: &str,
+    as_of_millis: u64,
+    agents: &[BindingRegistryAgent],
+) -> Option<BindingRegistryAgent> {
+    if name(requested).is_err() {
+        return None;
+    }
+    let now = as_of_millis as f64 / 1_000.0;
+    let mut current = requested.to_owned();
+    let mut token: Option<String> = None;
+    for _ in 0..ALIAS_CHAIN_LIMIT {
+        let alias = match read_alias_at(registry, &current) {
+            Ok(Some(alias)) => alias,
+            Ok(None) => break,
+            Err(_) => return None,
+        };
+        if alias.expired(now) {
+            return None;
+        }
+        match &token {
+            None => token = Some(alias.token.clone()),
+            Some(kept) if kept != &alias.token => return None,
+            Some(_) => {}
+        }
+        current = alias.new;
+    }
+    let token = token?;
+    if current == requested {
+        return None;
+    }
+    agents
+        .iter()
+        .find(|agent| agent.name == current && agent.token == token)
+        .cloned()
+}
+
 /// The narrow binding-health registry read (#3056): the same strict
 /// per-record read as the tree, in registered-name order, with the
-/// completeness the tree view discards. Error text is dropped, so
-/// no path or record words can reach a published document.
-pub(crate) fn binding_registry(
-    registry: &Path,
-) -> (RegistryCompleteness, Vec<BindingRegistryAgent>) {
+/// completeness the tree view discards. A configured `target` that
+/// is not a registered name then follows its live rename alias
+/// read-only, so a bridge `chat run` serves through a kept old name
+/// is not called missing; a registered name is never followed,
+/// readable or not, so a corrupt target record stays unknown
+/// rather than borrowing an alias beside it. Alias trouble changes
+/// no completeness, which is about the records: an expired or
+/// broken alias keeps missing on a complete read and unknown on a
+/// partial one, and a partial read that can read the alias's end
+/// record still proves it. An unavailable registry reads no alias
+/// at all. Error text is dropped, so no path or record words can
+/// reach a published document. `target` is the configured bridge
+/// target and the document time; `None` reads no alias, for a
+/// caller judging the registered records alone.
+pub(crate) fn binding_registry(registry: &Path, target: Option<(&str, u64)>) -> BindingRegistry {
+    let unavailable = || BindingRegistry {
+        completeness: RegistryCompleteness::Unavailable,
+        agents: Vec::new(),
+        alias_target: None,
+    };
     if matches!(
         fs::symlink_metadata(registry),
         Err(error) if error.kind() == io::ErrorKind::NotFound
     ) {
-        return (RegistryCompleteness::Unavailable, Vec::new());
+        return unavailable();
     }
     let Ok(names) = registered_names_at(registry) else {
-        return (RegistryCompleteness::Unavailable, Vec::new());
+        return unavailable();
     };
     let mut agents = Vec::with_capacity(names.len());
     let mut complete = true;
@@ -1605,14 +1688,23 @@ pub(crate) fn binding_registry(
             Err(_) => complete = false,
         }
     }
-    (
-        if complete {
+    // Registered names, not the readable records, decide the
+    // follow: a target whose own record did not read is registered
+    // still, and its health is unknown, never an alias's.
+    let alias_target = target
+        .filter(|(target, _)| !names.iter().any(|registered| registered == target))
+        .and_then(|(target, as_of_millis)| {
+            live_alias_target(registry, target, as_of_millis, &agents)
+        });
+    BindingRegistry {
+        completeness: if complete {
             RegistryCompleteness::Ok
         } else {
             RegistryCompleteness::Partial
         },
         agents,
-    )
+        alias_target,
+    }
 }
 
 /// The node `edge` names among `nodes`, when the edge belongs to `registry`.

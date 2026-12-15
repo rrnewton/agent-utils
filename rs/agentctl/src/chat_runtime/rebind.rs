@@ -787,12 +787,14 @@ impl BridgeState {
 
     /// A complete registry read, or why a rebind cannot be judged from it.
     fn complete_registry(registry: &Path) -> RebindChecked<Vec<BindingRegistryAgent>> {
-        match binding_registry(registry) {
-            (RegistryCompleteness::Ok, agents) => Ok(agents),
-            (RegistryCompleteness::Partial, _) => {
+        // The registered records alone: no configured target, so no alias.
+        let read = binding_registry(registry, None);
+        match read.completeness {
+            RegistryCompleteness::Ok => Ok(read.agents),
+            RegistryCompleteness::Partial => {
                 Err("the registry read is partial; a binding is never judged from it".to_owned())
             }
-            (RegistryCompleteness::Unavailable, _) => {
+            RegistryCompleteness::Unavailable => {
                 Err("the registry is unavailable; a binding is never judged from it".to_owned())
             }
         }

@@ -8,7 +8,7 @@ labels:
 - chat
 - watch
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-14T16:51:48-08:00
+updated_at: 2026-12-14T23:45:49-08:00
 ---
 
 # Description
@@ -92,3 +92,26 @@ target kind, identity and row, schema version, configuration and kill switch,
 route proof, episode and acknowledgement, and repair commands first. The audit
 recommends `watch-agents`, then read-only rows, then episodes. Its acceptance
 matrix gives one fixture per layer, from bridge start to Python none.
+
+## Alias target prerequisite, 2026-12-14
+
+[spacecraft-preview] Partial, and the issue stays open. This is the #3057
+vibe-talk-binding-health producer slice the joint audit calls D0. It is not
+alerting progress: no watcher row, episode, acknowledgement, or route.
+
+A configured bridge target that is not a registered name now follows its live
+rename alias read-only in binding health, at `as_of_millis` and under the
+resolving walk's chain bound. The chain must keep one generation token and end
+at a readable record whose current token that is. Health and lifecycle come
+from that record. The configured name stands in `target.agent_name` and every
+route, and v1 gains no current target name. A registered target is never
+followed, readable or not. An expired or broken alias is not pruned. It keeps
+`missing` on a complete registry and `unknown` on a partial or unavailable
+one. A partial read that can read the end record still proves it.
+
+Fixtures cover live running and not running, a chain and its bound, expiry at
+the document time, a replaced token, a token change, a corrupt alias, an
+absent end, a cycle, partial, unavailable, and no alias file removed by a
+read. Cargo was unrun in this lane while a broad gate ran, so those fixtures
+are authored, not yet proved here. Every decision above still stands before
+a read-only row.

@@ -49,6 +49,16 @@ fn bridge_config() -> BridgeConfiguration {
     config
 }
 
+/// One registry read with no alias proved: the alias cases read a
+/// registry on disk, as the bridge does.
+fn registry_read(status: RegistryCompleteness, agents: &[BindingRegistryAgent]) -> BindingRegistry {
+    BindingRegistry {
+        completeness: status,
+        agents: agents.to_vec(),
+        alias_target: None,
+    }
+}
+
 fn doc(
     bindings: &[bang::ThreadBinding],
     status: RegistryCompleteness,
@@ -60,8 +70,7 @@ fn doc(
         (false, None),
         bindings,
         &[],
-        status,
-        agents,
+        &registry_read(status, agents),
     )
 }
 
@@ -416,11 +425,13 @@ fn request_terms_follow_chat_health_and_rows_need_not_sum() {
             // An unbound thread holds the oldest work of all.
             request("unbound", RequestPhase::Pending, false, 3_000),
         ],
-        RegistryCompleteness::Ok,
-        &[
-            agent("coord", "t-coord", "running"),
-            agent("worker", "t-1", "running"),
-        ],
+        &registry_read(
+            RegistryCompleteness::Ok,
+            &[
+                agent("coord", "t-coord", "running"),
+                agent("worker", "t-1", "running"),
+            ],
+        ),
     );
     assert_eq!(document["bridge"]["requests"]["undelivered"], 4);
     assert_eq!(document["bridge"]["requests"]["stalled"], 2);
@@ -458,8 +469,7 @@ fn revision_excludes_as_of_changes_at_the_stalled_bound_and_ids_cannot_be_forged
         (false, None),
         &bindings,
         &[],
-        RegistryCompleteness::Ok,
-        &agents,
+        &registry_read(RegistryCompleteness::Ok, &agents),
     );
     let later = document(
         AS_OF + 30_000,
@@ -467,8 +477,7 @@ fn revision_excludes_as_of_changes_at_the_stalled_bound_and_ids_cannot_be_forged
         (false, None),
         &bindings,
         &[],
-        RegistryCompleteness::Ok,
-        &agents,
+        &registry_read(RegistryCompleteness::Ok, &agents),
     );
     assert_eq!(first["revision"], later["revision"]);
     assert!(first["revision"]
@@ -498,8 +507,7 @@ fn revision_excludes_as_of_changes_at_the_stalled_bound_and_ids_cannot_be_forged
             (false, None),
             &bindings,
             &waiting,
-            RegistryCompleteness::Ok,
-            &agents,
+            &registry_read(RegistryCompleteness::Ok, &agents),
         )
     };
     let before = at(AS_OF);
@@ -539,6 +547,29 @@ fn write_agent(registry: &Path, name: &str, token: &str, lifecycle: &str) {
     );
 }
 
+/// One rename alias on disk, in the shape a rename writes.
+/// `expires` is unix seconds, as the record carries it; `AS_OF`
+/// is 1,000 of them.
+fn write_alias(registry: &Path, old: &str, new: &str, token: &str, expires: f64) -> PathBuf {
+    let dir = registry.join("aliases");
+    fs::create_dir_all(&dir).expect("aliases");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("private dir");
+    let path = dir.join(format!("{old}.json"));
+    fs::write(
+        &path,
+        json!({"schema": "agentctl-alias/v1", "old": old, "new": new, "token": token,
+               "created": 0, "expires": expires})
+        .to_string(),
+    )
+    .expect("alias");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private alias");
+    path
+}
+
+fn target_of(document: &Value) -> &Value {
+    &document["bridge"]["target"]
+}
+
 /// One bridge and registry on disk. The config target is
 /// `coordinator` in `spaces/example`, as `tests::config` has it.
 fn bridge(name: &str) -> (PathBuf, BridgeState, PathBuf) {
@@ -549,6 +580,241 @@ fn bridge(name: &str) -> (PathBuf, BridgeState, PathBuf) {
     write_agent(&registry, "coordinator", "t-coord", "running");
     write_agent(&registry, "worker", "t-worker", "running");
     (root, state, registry)
+}
+
+#[test]
+fn a_live_alias_target_reads_its_record_and_a_read_prunes_nothing() {
+    // #3059 chat-bridge-down-alert prerequisite, the #3057
+    // vibe-talk-binding-health producer slice: `chat run` and
+    // `chat health` resolve a kept old name, so binding health
+    // must not call that live bridge missing.
+    let (root, state, registry) = bridge("binding-health-alias");
+    state
+        .save_thread_bindings(&[ended(
+            binding("a", "worker", "t-worker"),
+            "owner-end",
+            Some(2_000),
+        )])
+        .expect("bindings");
+    fs::remove_dir_all(registry.join("agents/coordinator")).expect("renamed away");
+    write_agent(&registry, "renamed-coord", "t-coord", "running");
+    let alias = write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        1_001.0,
+    );
+    let read = |as_of: u64| {
+        state
+            .binding_health_document(&registry, Some(as_of))
+            .expect("document")
+    };
+    let live = read(AS_OF);
+    assert_eq!(live["bridge"]["registry_status"], "ok");
+    assert_eq!(target_of(&live)["agent_name"], "coordinator");
+    assert_eq!(target_of(&live)["health"], "running");
+    assert_eq!(target_of(&live)["lifecycle"], "running");
+    assert_eq!(
+        row_of(&live, "a")["admission_route"]["kind"],
+        "bridge_target"
+    );
+    assert_eq!(
+        row_of(&live, "a")["admission_route"]["agent_name"],
+        "coordinator",
+        "the route stays the configured name too"
+    );
+    let printed = live.to_string();
+    assert!(
+        !printed.contains("renamed-coord"),
+        "no current target name rides in v1: {printed}"
+    );
+    assert!(!printed.contains("t-coord"), "alias token leaked");
+    // Expiry is judged at the document's own time, and the expiry
+    // instant itself is expired, as the resolving walk has it.
+    // That walk prunes the alias there; a health read writes
+    // nothing, so the file stands byte for byte.
+    let bytes = fs::read(&alias).expect("alias bytes");
+    let expired = read(AS_OF + 1_000);
+    assert_eq!(target_of(&expired)["health"], "missing");
+    assert_eq!(target_of(&expired)["lifecycle"], Value::Null);
+    assert_ne!(
+        live["revision"], expired["revision"],
+        "an alias expiring is a changed fact"
+    );
+    assert_eq!(fs::read(&alias).expect("alias stands"), bytes);
+    // Not running is the aliased record's state, not missing.
+    write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        2_000.0,
+    );
+    write_agent(&registry, "renamed-coord", "t-coord", "stopped");
+    let stopped = read(AS_OF);
+    assert_eq!(target_of(&stopped)["health"], "not_running");
+    assert_eq!(target_of(&stopped)["lifecycle"], "stopped");
+    // A chained alias keeping one token reaches the same record.
+    write_alias(&registry, "coordinator", "middle-coord", "t-coord", 2_000.0);
+    write_alias(
+        &registry,
+        "middle-coord",
+        "renamed-coord",
+        "t-coord",
+        2_000.0,
+    );
+    write_agent(&registry, "renamed-coord", "t-coord", "starting");
+    let chained = read(AS_OF);
+    assert_eq!(target_of(&chained)["health"], "running");
+    assert_eq!(target_of(&chained)["lifecycle"], "starting");
+    // A registered target is never followed: its own record
+    // stands, however live an alias beside it looks.
+    write_agent(&registry, "coordinator", "t-reused", "stopped");
+    let registered = read(AS_OF);
+    assert_eq!(target_of(&registered)["health"], "not_running");
+    assert_eq!(target_of(&registered)["lifecycle"], "stopped");
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
+}
+
+#[test]
+fn an_expired_or_broken_alias_keeps_missing_or_unknown() {
+    let (root, state, registry) = bridge("binding-health-alias-broken");
+    fs::remove_dir_all(registry.join("agents/coordinator")).expect("renamed away");
+    // The end record answers to `t-old` as a former token only.
+    write_record(
+        &registry,
+        "renamed-coord",
+        json!({"schema": 1, "name": "renamed-coord", "token": "t-coord",
+               "harness": "claude", "cwd": "/tmp", "created_at": 0,
+               "lifecycle": "running", "arguments": [],
+               "former_tokens": ["t-old"]}),
+    );
+    let read = || {
+        state
+            .binding_health_document(&registry, Some(AS_OF))
+            .expect("document")
+    };
+    let health = |document: &Value| target_of(document)["health"].clone();
+    // A replaced or revived generation: the alias token is not
+    // the end record's current token, former or not.
+    write_alias(&registry, "coordinator", "renamed-coord", "t-old", 2_000.0);
+    assert_eq!(health(&read()), "missing");
+    // A chain that changes generation token proves nothing.
+    write_alias(&registry, "coordinator", "middle-coord", "t-coord", 2_000.0);
+    write_alias(
+        &registry,
+        "middle-coord",
+        "renamed-coord",
+        "t-other",
+        2_000.0,
+    );
+    assert_eq!(health(&read()), "missing");
+    // An alias that cannot be read is broken, not a chain ending
+    // at its name: the chain below reaches the renamed record,
+    // and only its unreadable alias stands in the way. Alias
+    // trouble is no completeness either: the records all read,
+    // so the status stays ok.
+    fs::remove_file(registry.join("aliases/middle-coord.json")).expect("drop middle");
+    write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        2_000.0,
+    );
+    let unreadable = registry.join("aliases/renamed-coord.json");
+    fs::write(&unreadable, "{").expect("corrupt alias");
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).expect("private");
+    let corrupt = read();
+    assert_eq!(corrupt["bridge"]["registry_status"], "ok");
+    assert_eq!(health(&corrupt), "missing");
+    fs::remove_file(&unreadable).expect("drop corrupt alias");
+    // A chain ending at nobody, and one back to the target.
+    write_alias(&registry, "coordinator", "absent-coord", "t-coord", 2_000.0);
+    assert_eq!(health(&read()), "missing");
+    write_alias(&registry, "coordinator", "middle-coord", "t-coord", 2_000.0);
+    write_alias(&registry, "middle-coord", "coordinator", "t-coord", 2_000.0);
+    assert_eq!(health(&read()), "missing");
+    // The shared chain bound: eight alias records reach the
+    // record, as the resolving walk reaches it, and nine do not.
+    fs::remove_dir_all(registry.join("aliases")).expect("drop aliases");
+    let mut from = "coordinator".to_owned();
+    for hop in 1..=7 {
+        let to = format!("hop-{hop}");
+        write_alias(&registry, &from, &to, "t-coord", 2_000.0);
+        from = to;
+    }
+    write_alias(&registry, &from, "renamed-coord", "t-coord", 2_000.0);
+    assert_eq!(health(&read()), "running");
+    write_alias(&registry, &from, "hop-8", "t-coord", 2_000.0);
+    write_alias(&registry, "hop-8", "renamed-coord", "t-coord", 2_000.0);
+    assert_eq!(health(&read()), "missing");
+    // A partial read that can read the end record still proves
+    // it; a corrupt record elsewhere is not a dead bridge.
+    fs::remove_dir_all(registry.join("aliases")).expect("drop aliases");
+    write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        2_000.0,
+    );
+    write_record(&registry, "broken", json!({"schema": 1, "name": "broken"}));
+    let partial = read();
+    assert_eq!(partial["bridge"]["registry_status"], "partial");
+    assert_eq!(health(&partial), "running");
+    // Expired on that partial read is unknown, never missing,
+    // and the expired file still stands byte for byte.
+    let alias = write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        1_000.0,
+    );
+    let bytes = fs::read(&alias).expect("alias bytes");
+    assert_eq!(health(&read()), "unknown");
+    assert_eq!(fs::read(&alias).expect("alias stands"), bytes);
+    // A partial read that cannot read the end record stays
+    // unknown, however live the alias looks.
+    write_alias(
+        &registry,
+        "coordinator",
+        "renamed-coord",
+        "t-coord",
+        2_000.0,
+    );
+    write_record(
+        &registry,
+        "renamed-coord",
+        json!({"schema": 1, "name": "renamed-coord"}),
+    );
+    assert_eq!(health(&read()), "unknown");
+    // A registered target whose own record did not read is not
+    // followed either: unknown, never the alias record's state.
+    write_agent(&registry, "renamed-coord", "t-coord", "running");
+    write_record(
+        &registry,
+        "coordinator",
+        json!({"schema": 1, "name": "coordinator"}),
+    );
+    let corrupt_target = read();
+    assert_eq!(corrupt_target["bridge"]["registry_status"], "partial");
+    assert_eq!(health(&corrupt_target), "unknown");
+    // An unavailable registry reads no alias at all, with the
+    // live alias and its running record still on disk.
+    fs::remove_dir_all(registry.join("agents/coordinator")).expect("drop target");
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o755)).expect("loose registry");
+    let unavailable = read();
+    assert_eq!(unavailable["bridge"]["registry_status"], "unavailable");
+    assert_eq!(health(&unavailable), "unknown");
+    assert_eq!(target_of(&unavailable)["lifecycle"], Value::Null);
+    assert!(alias.exists(), "no read removed the alias file");
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).expect("private again");
+    fs::remove_dir_all(&root).expect("cleanup");
+    fs::remove_dir_all(&registry).expect("cleanup");
 }
 
 #[test]
@@ -1179,8 +1445,7 @@ fn the_schema_keys_are_frozen_and_durable_gates_route() {
             (false, None),
             std::slice::from_ref(binding),
             &[],
-            RegistryCompleteness::Ok,
-            &agents,
+            &registry_read(RegistryCompleteness::Ok, &agents),
         )
     };
     let mut off = bridge_config();

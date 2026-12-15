@@ -66,7 +66,7 @@ pub(crate) use control::{
     acknowledge_team_notice, agent_teams_state_dir, binding_registry, controller_of,
     declared_team_for_registry, designated_coordinator_name, prune_host_index, registry_tree_view,
     restore_agent_names, team_declaration_flags, team_undeliverable_notices, tree_order,
-    BindingRegistryAgent, RegistryCompleteness,
+    BindingRegistry, BindingRegistryAgent, RegistryCompleteness,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreation};
@@ -1312,6 +1312,10 @@ fn rename_bindings_refusal(old: &str, new: &str, scan: &BindingScan) -> String {
 
 /// Schema tag of an alias record in `REGISTRY/aliases/<old>.json` (#1777).
 const ALIAS_SCHEMA: &str = "agentctl-alias/v1";
+/// Alias records one chain walk follows. The resolving walk, the
+/// dry run's expiry refusal, and binding health's read-only walk
+/// share the bound, so none of them reaches a name another refuses.
+const ALIAS_CHAIN_LIMIT: usize = 8;
 
 /// One kept old name: `aliases/<old>.json` points at the agent now named `new`,
 /// but only while that agent is still the generation `token` names and
@@ -1384,6 +1388,26 @@ impl AliasRecord {
     fn expired(&self, now: f64) -> bool {
         now >= self.expires
     }
+}
+
+/// The alias record for `old` in `registry`, when one is on disk
+/// (live or expired). Absence alone is `None`: a record that cannot
+/// be inspected, read, or parsed is an error, so a walk never ends
+/// a chain at a name whose alias it could not read. Reads only.
+fn read_alias_at(registry: &Path, old: &str) -> Result<Option<AliasRecord>> {
+    let path = agent_queue::registry::alias_path(registry, old);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(fail(format!(
+                "cannot inspect alias {}: {error}",
+                agent_queue::error::display_path(&path)
+            )))
+        }
+    }
+    let document = agent::read_private_json(&path)?;
+    AliasRecord::parse(&document, &path).map(Some)
 }
 
 /// Parse a `--keep-alias` duration (`14d`, `48h`, `30m`, `90s`) into seconds.
@@ -9275,19 +9299,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// The alias record for `old`, when one is on disk (live or expired).
     fn read_alias(&self, old: &str) -> Result<Option<AliasRecord>> {
-        let path = agent_queue::registry::alias_path(&self.registry, old);
-        match fs::symlink_metadata(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(fail(format!(
-                    "cannot inspect alias {}: {error}",
-                    agent_queue::error::display_path(&path)
-                )))
-            }
-        }
-        let document = agent::read_private_json(&path)?;
-        AliasRecord::parse(&document, &path).map(Some)
+        read_alias_at(&self.registry, old)
     }
 
     /// Delete an alias record and publish the directory (lazy pruning).
@@ -9318,7 +9330,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let now = unix_seconds();
         let mut current = requested.to_owned();
         let mut first: Option<AliasRecord> = None;
-        for _ in 0..8 {
+        for _ in 0..ALIAS_CHAIN_LIMIT {
             let Some(alias) = self.read_alias(&current)? else {
                 break;
             };

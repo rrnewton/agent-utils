@@ -1267,7 +1267,10 @@ edition; the chat commands themselves stay Rust-only (below). Binding
 health (#3056 chat-binding-health) changes no cell: `chat binding-health`
 and the running bridge's `binding-health.json` report durable record
 state for every bound agent alike, with no pane probe, so no harness
-gains or loses support. Both editions stamp the advisory ended time
+gains or loses support. A bridge target reached through a live rename
+alias (#3059 chat-bridge-down-alert prerequisite) reads that record's
+state the same way for every harness, headless and cloud included, and
+still probes nothing. Both editions stamp the advisory ended time
 when they end a binding. Thread rebind (#3058 chat-rebind-thread,
 `rs/agentctl/src/chat_runtime/rebind.rs`) is bridge state the same
 way and changes no table cell: the journaled flip, the open-thread

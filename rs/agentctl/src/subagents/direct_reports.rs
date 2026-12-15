@@ -896,7 +896,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let now = unix_seconds();
         let mut current = requested.to_owned();
-        for _ in 0..8 {
+        for _ in 0..ALIAS_CHAIN_LIMIT {
             let Some(alias) = self.read_alias(&current)? else {
                 break;
             };

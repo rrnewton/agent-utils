@@ -18,7 +18,7 @@
 
 use super::*;
 
-use crate::subagents::{BindingRegistryAgent, RegistryCompleteness};
+use crate::subagents::{BindingRegistry, BindingRegistryAgent, RegistryCompleteness};
 
 /// The published file in the bridge state directory.
 pub(crate) const BINDING_HEALTH_FILE: &str = "binding-health.json";
@@ -378,16 +378,22 @@ fn count<I: Iterator>(items: I) -> u64 {
 /// except `as_of_millis` itself, so a heartbeat with the same
 /// facts advances freshness without looking like a change, while
 /// a request crossing the stalled bound is a changed fact and
-/// changes the revision with no durable write in between.
+/// changes the revision with no durable write in between, as an
+/// alias expiring is. The target's health and lifecycle are its
+/// registered record's, else the record its live rename alias
+/// reaches; `target.agent_name` and every route stay the
+/// configured name, because adding a current target name is a
+/// schema choice this slice does not make.
 fn document(
     as_of_millis: u64,
     config: &BridgeConfiguration,
     repoint: super::repoint::BindingHealthRepoint,
     bindings: &[bang::ThreadBinding],
     requests: &[RequestFact],
-    status: RegistryCompleteness,
-    agents: &[BindingRegistryAgent],
+    registry: &BindingRegistry,
 ) -> Value {
+    let status = registry.completeness;
+    let agents = &registry.agents;
     let mut by_thread: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
     let mut last_by_thread: BTreeMap<&str, usize> = BTreeMap::new();
     for (index, binding) in bindings.iter().enumerate() {
@@ -477,8 +483,16 @@ fn document(
         };
         key(left).cmp(&key(right))
     });
+    // The read proves an alias record only for an unregistered
+    // target, so the registered record standing first is the
+    // whole precedence.
     let target = (status != RegistryCompleteness::Unavailable)
-        .then(|| agents.iter().find(|agent| agent.name == config.agent_name))
+        .then(|| {
+            agents
+                .iter()
+                .find(|agent| agent.name == config.agent_name)
+                .or(registry.alias_target.as_ref())
+        })
         .flatten();
     let (target_health, target_lifecycle) = match (status, target) {
         (_, Some(agent)) => (
@@ -538,9 +552,11 @@ impl BridgeState {
     /// read-only. Bridge config, bindings, repoint, and retained
     /// requests are read under one shared state lock, so they are
     /// one snapshot and a repoint cannot split the target from its
-    /// record; the registry is read after that lock is released,
-    /// never under it, so the binding lock order stands and a
-    /// registry edit in between is the stated coherence limit.
+    /// record; the registry, a live alias chain for an
+    /// unregistered target included, is read after that lock is
+    /// released, never under it and under no registry lock, so the
+    /// binding lock order stands and a registry edit in between is
+    /// the stated coherence limit.
     /// An unreadable bindings, repoint, config, or request record
     /// refuses the whole document: counts from a partial request
     /// read would be false, and a good published file must never
@@ -600,15 +616,15 @@ impl BridgeState {
                 .collect::<Vec<_>>();
             (config, bindings, repoint, requests)
         };
-        let (status, agents) = crate::subagents::binding_registry(registry);
+        let read =
+            crate::subagents::binding_registry(registry, Some((&config.agent_name, as_of_millis)));
         Ok(Some(document(
             as_of_millis,
             &config,
             repoint,
             &bindings,
             &requests,
-            status,
-            &agents,
+            &read,
         )))
     }
 }

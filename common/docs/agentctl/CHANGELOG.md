@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.1] - 2026-12-14
+
+### Fixed
+
+- Binding health no longer calls a bridge missing when its
+  configured target is a live rename alias (#3059
+  chat-bridge-down-alert prerequisite, the #3057
+  vibe-talk-binding-health producer slice). `chat run` and
+  `chat health` resolve that kept old name, but the narrow
+  registry read listed registered names only. An unregistered
+  target now follows its alias chain read-only at `as_of_millis`,
+  under the same bound: one generation token, ending at a
+  readable record whose current token it is. Target health and
+  lifecycle come from that record, while `target.agent_name` and
+  every route stay the configured name and v1 gains no field. A
+  registered target is never followed, readable or not. An
+  expired or broken alias is not pruned and keeps `missing` on a
+  complete read and `unknown` on a partial or unavailable one.
+  This is target truth only, not an alert, a watcher row, or a
+  route. Rust chat, as before; the alias record is the shared
+  format either edition's rename writes.
+
 ## [0.15.0] - 2026-12-14
 
 ### Added

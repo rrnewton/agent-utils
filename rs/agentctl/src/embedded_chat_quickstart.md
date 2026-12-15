@@ -168,7 +168,8 @@ verdict (OK, DEGRADED or DOWN) and why, and `agentctl chat latency
 --bridge-state DIR` prints each request's time from posted to first reply, with
 percentiles, from the bridge's own records. `agentctl chat binding-health
 --bridge-state DIR` shows every bound thread's durable record state without
-tokens; a running bridge publishes the same document as
+tokens, and the bridge target's, through a live rename alias when its
+configured name is one; a running bridge publishes the same document as
 `binding-health.json` for a local reader. To repair one existing thread
 whose agent is missing, stopped, renamed, name-only, ended, or never
 bound, without moving the bridge, run binding health, then
