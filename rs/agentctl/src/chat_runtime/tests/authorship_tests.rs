@@ -211,7 +211,7 @@ fn a_command_reply_names_its_proved_caller_and_a_duplicate_restamps_nothing() {
 
 #[test]
 fn an_agent_reply_with_no_or_a_bad_author_block_still_sends_unknown() {
-    // Decode is total: a lost, future, wrong-typed, or wrong-path
+    // Inside the bound: a lost, future, wrong-typed, or wrong-path
     // block refuses the stamp, never the words beside it. The
     // durable ordinal and request message still stand.
     for (name, block) in [
@@ -398,8 +398,9 @@ fn bang_answers_carry_no_row_and_an_ack_and_end_carry_their_exact_row() {
 
 #[test]
 fn a_lost_pending_notice_regenerates_proved_and_a_python_file_standing_wins_unknown() {
-    // One real rename, two queue states. The pending source is a
-    // typed binding notice, so a lost file regenerates with that
+    // One real rename, two queue states. Rust, Python, and legacy
+    // pending sources hold the same three typed fields, so a lost
+    // file (the Python crash or corruption case) regenerates with that
     // origin and its row id. A file already standing wins, because
     // the queue is create-only: the four keys a Python rename
     // writes carry no author, and read unknown in plain terms.
@@ -565,4 +566,93 @@ fn an_open_thread_root_names_the_caller_never_the_target_or_a_row() {
     );
     fs::remove_dir_all(root).unwrap();
     fs::remove_dir_all(registry).unwrap();
+}
+
+#[test]
+fn a_durable_author_block_is_lenient_only_inside_the_record_bound() {
+    // Inside the 64 KiB record bound, an oversized author block
+    // refuses only the stamp and the words still send; a malformed
+    // generation marker drops only the marker. Past the bound the
+    // record itself is unreadable, as the guide now states: the
+    // lenient decode runs after the file bound and strict parse,
+    // so duplicate top-level fields and deep nesting are the
+    // parser's refusal too, never a stamp.
+    let (state, key, nonce, root) = open_request("authorship-durable-bound");
+    state
+        .submit_reply(&key, &format!("{nonce}_1"), "words inside the bound")
+        .expect("store the reply");
+    rewrite_reply_json(&state, &key, |record| {
+        record.insert(
+            "author".to_owned(),
+            json!({"kind": "agent", "origin": "command_reply", "agent": "Lane_A",
+                   "generation": null, "pad": "x".repeat(2000)}),
+        );
+    });
+    assert_eq!(
+        state.read_reply(&key, 1).expect("inside the bound").author,
+        None
+    );
+    rewrite_reply_json(&state, &key, |record| {
+        record.insert(
+            "author".to_owned(),
+            json!({"kind": "agent", "origin": "command_reply", "agent": "Lane_A",
+                   "generation": "not-a-marker"}),
+        );
+    });
+    assert_eq!(
+        state.read_reply(&key, 1).expect("bad marker only").author,
+        Some(proved_author(
+            "agent",
+            "command_reply",
+            Some("Lane_A"),
+            None
+        ))
+    );
+    let transport = publish_stored(&state, &key);
+    assert_sent_context(
+        &transport.contexts[0],
+        proved_author("agent", "command_reply", Some("Lane_A"), None),
+        None,
+        Some(1),
+        Some("spaces/example/messages/one"),
+    );
+    rewrite_reply_json(&state, &key, |record| {
+        record.insert(
+            "author".to_owned(),
+            json!({"kind": "agent", "origin": "command_reply", "agent": "Lane_A",
+                   "generation": null, "pad": "x".repeat(70_000)}),
+        );
+    });
+    assert!(state.read_reply(&key, 1).is_err(), "past the record bound");
+    fs::remove_dir_all(root).expect("cleanup");
+}
+
+#[test]
+fn a_legacy_backfill_retry_is_the_accepted_bridge_seam() {
+    // Accepted, not proof: unknown on the pass that backfills the
+    // typed origin, bridge on a later pass. No agent is claimed.
+    let (state, key, nonce, root) = open_request("authorship-legacy-retry");
+    state
+        .submit_reply(&key, &format!("{nonce}_1"), &uncertain_words())
+        .expect("store the old report");
+    strip_reply_origin(&state, &key, 1);
+    let mut transport = FakeReplyTransport {
+        fail_once: true,
+        ..FakeReplyTransport::default()
+    };
+    let _ = state.publish_one(&key, &mut transport);
+    assert_eq!(transport.contexts.len(), 1, "{:?}", transport.submissions);
+    assert_eq!(transport.contexts[0].author_value(), unknown_author());
+    assert!(
+        state
+            .publish_one(&key, &mut transport)
+            .expect("retry")
+            .is_some(),
+        "the retry sends"
+    );
+    assert_eq!(
+        transport.contexts.last().expect("a retry").author_value(),
+        proved_author("bridge", "stored_bridge_notice", None, None)
+    );
+    fs::remove_dir_all(root).expect("cleanup");
 }

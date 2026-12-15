@@ -7,6 +7,9 @@ Older changes are in the git history. If your team went down, start with the
 
 ## Week of 2026-12-13 (Dec 13-19)
 
+**agentctl**
+- agentctl 0.18.0: chat event sinks stamp proved post authorship (closed kinds and origins, unknown where unproved) and may opt into a publisher-only `binding.changed` wake, poll staying truth; consumer store and display remain, and the Rust API breaks as its changelog names (#3060 chat-authorship-events, D1 and D2).
+
 **agent-teams**
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).
 

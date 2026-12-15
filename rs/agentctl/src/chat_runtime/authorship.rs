@@ -178,11 +178,12 @@ impl AuthorOrigin {
 }
 
 fn valid_agent(name: &str) -> bool {
-    (1..=32).contains(&name.len())
-        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    // The one widest shared agent-name validator
+    // (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`). The chat registry and
+    // bridge config admit only a narrower subset, so no proved,
+    // captured, or trace name this build can hold loses its stamp
+    // here, and a durable block a wider build wrote still decodes.
+    crate::foreign::registry::require_valid_name(name).is_ok()
 }
 
 fn valid_hex(value: &str, digits: usize) -> bool {
@@ -389,10 +390,15 @@ impl PostContext {
         Some(self.author_value())
     }
 
-    /// Read a durable author block totally. A malformed, oversized,
-    /// unknown-code, or wrong-typed block is unknown; it never
-    /// makes the words beside it unreadable. Unknown keys inside a
-    /// small block are ignored, so an additive key keeps its stamp.
+    /// Read one parsed durable author block. A malformed,
+    /// oversized, unknown-code, or wrong-typed block is unknown,
+    /// and a malformed generation marker alone drops only the
+    /// marker, keeping the agent stamp. This lenience starts only
+    /// after the record file's own bounds and strict JSON parse:
+    /// a block pushing the file past its bound, duplicate
+    /// top-level `author` fields, or deep nesting can still make
+    /// the record unreadable. Unknown keys inside a small block
+    /// are ignored, so an additive key keeps its stamp.
     #[must_use]
     pub(crate) fn from_author_value(value: &Value) -> Self {
         if value.to_string().len() > 1024 {
@@ -439,7 +445,7 @@ where
 }
 
 /// Serde for a durable binding id: a wrong-typed or bad-form value
-/// reads absent, never unreadable.
+/// reads absent once the record has parsed.
 pub(crate) fn lenient_binding_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -478,6 +484,42 @@ mod tests {
         assert_eq!(
             PostContext::unknown().with_stored_reply(1_000_000, "x\ny"),
             PostContext::unknown()
+        );
+    }
+
+    #[test]
+    fn every_shared_grammar_name_keeps_its_stamp() {
+        // Boundary names of the shared grammar through capture,
+        // command, trace, and durable decode, not only a bad name.
+        let longest = format!("Z{}", "a_9-".repeat(15) + "abc");
+        assert_eq!(longest.len(), 64);
+        for name in ["Lane_A", "9lane", "a", longest.as_str()] {
+            for origin in [AuthorOrigin::CapturedReply, AuthorOrigin::CommandReply] {
+                let context = PostContext::agent(origin, name, None);
+                assert_eq!(context.author_value()["agent"], name, "{name} {origin:?}");
+                assert_eq!(
+                    PostContext::from_author_value(&context.author_value()),
+                    context
+                );
+            }
+            assert_eq!(
+                PostContext::trace(AuthorOrigin::TraceEntry, name).author_value()["agent"],
+                name
+            );
+        }
+        let too_long = "a".repeat(65);
+        for name in ["", "-lane", "_lane", "lane.a", too_long.as_str()] {
+            assert_eq!(
+                PostContext::agent(AuthorOrigin::CommandReply, name, None),
+                PostContext::unknown(),
+                "{name:?}"
+            );
+        }
+        // A malformed marker drops only the marker.
+        assert_eq!(
+            PostContext::from_author_value(&json!({"kind":"agent","origin":"command_reply",
+                "agent":"Lane_A","generation":"sha256:XYZ"})),
+            PostContext::agent(AuthorOrigin::CommandReply, "Lane_A", None)
         );
     }
 

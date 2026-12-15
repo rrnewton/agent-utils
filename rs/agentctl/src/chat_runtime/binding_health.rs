@@ -13,8 +13,8 @@
 //! The running publisher is also the one producer of a sink's
 //! `binding.changed` wake (#3060 chat-authorship-events): after
 //! it writes a revision that differs from the one this process
-//! last wrote, it loads the bridge's sinks and queues the
-//! document's channels and revision for each sink that asked.
+//! last wrote, it queues the document's channels and revision
+//! on the one startup sink it shares with the delivery worker.
 //! No CLI write queues one, a heartbeat with the same revision
 //! queues none, and poll stays truth where a wake is lost.
 //!
@@ -651,14 +651,26 @@ impl BridgeState {
 /// own, and a running bridge notices each at its next check.
 /// A down or stuck loop wakes nobody, which is the stall
 /// signal standing.
-#[derive(Default)]
 pub(crate) struct BindingHealthPublisher {
     checked: Option<Instant>,
     written: Option<Instant>,
     revision: Option<String>,
+    sink: Option<Arc<crate::chat_event_sink::EventSink>>,
 }
 
 impl BindingHealthPublisher {
+    /// The publisher on the startup sink the worker serves, so a
+    /// config edit alone wakes nobody (#3060): kinds, names, URL,
+    /// token path, and caps change only at restart.
+    pub(crate) fn new(sink: Option<Arc<crate::chat_event_sink::EventSink>>) -> Self {
+        Self {
+            checked: None,
+            written: None,
+            revision: None,
+            sink,
+        }
+    }
+
     /// Publish when due; whether a check ran and succeeded, so a
     /// skipped or lock-deferred check never clears a logged
     /// failure. With `final_check` the interval is waived, as at
@@ -678,12 +690,14 @@ impl BindingHealthPublisher {
     /// fresh id. A failed snapshot or write queues nothing and
     /// advances no revision. The final check follows the same
     /// rule, with no delivery promised at stop: the queue stands
-    /// for the next run, under its age and count bounds. Sinks
-    /// load only on a changed tick, never on every beat, from the
-    /// channels, revision, and label of the document just
-    /// written, never a config reread. A sink load or enqueue
-    /// failure logs and loses that wake; the revision still
-    /// advances, and poll catches it.
+    /// for the next run, under its age and count bounds. Queueing
+    /// is synchronous on the owner loop after the health write,
+    /// on the startup sink, from the channels, revision, and label
+    /// of the document just written, never a config reread. A wake
+    /// never waits for the dropped-count lock, but a stalled
+    /// filesystem can still delay the loop, so no wall-time bound
+    /// stands. An enqueue failure logs and loses that wake; the
+    /// revision still advances, and poll catches it.
     pub(crate) fn tick(
         &mut self,
         state: &BridgeState,
@@ -727,31 +741,33 @@ impl BindingHealthPublisher {
         self.written = Some(now);
         self.revision = Some(revision.clone());
         if changed {
-            // Advanced first, on purpose: a sink load or enqueue
-            // failure loses this wake and poll catches it, rather
-            // than every later beat trying the broken sink again.
-            queue_binding_changed(&state.root, &document, &revision);
+            // Advanced first, on purpose: an enqueue failure loses
+            // this wake and poll catches it, rather than every
+            // later beat trying the broken sink again.
+            if let Some(sink) = &self.sink {
+                queue_binding_changed(sink, &document, &revision);
+            }
         }
         Ok(true)
     }
 }
 
-/// Queue the wake for the document just written (#3060), loading
-/// the bridge's sinks only now. The label, channels, and revision
-/// are that document's own, never a config reread: the configured
-/// channel list, not row channels outside it. An absent or empty
-/// sinks file is quiet and a malformed one logs in the load, as a
-/// post's sink does; the sink itself bounds, mints, and logs an
-/// enqueue failure. A channel list this build did not write as
-/// strings reads empty, which the sink refuses by bound rather
-/// than a shortened list waking the wrong readers.
-fn queue_binding_changed(root: &Path, document: &Value, revision: &str) {
+/// Queue the wake for the document just written (#3060) on the
+/// startup sink. The label, channels, and revision are that
+/// document's own, never a config reread or the sink's startup
+/// target: the configured channel list, not row channels outside
+/// it. The sink bounds, mints, and logs an enqueue failure. A
+/// channel list this build did not write as strings reads empty,
+/// which the sink refuses by bound rather than a shortened list
+/// waking the wrong readers.
+fn queue_binding_changed(
+    sink: &crate::chat_event_sink::EventSink,
+    document: &Value,
+    revision: &str,
+) {
     let label = document["bridge"]["target"]["agent_name"]
         .as_str()
         .unwrap_or_default();
-    let Some(sink) = crate::chat_event_sink::EventSink::load(root, label) else {
-        return;
-    };
     let channels: Vec<String> = document["bridge"]["channel_ids"]
         .as_array()
         .and_then(|ids| {
@@ -760,7 +776,7 @@ fn queue_binding_changed(root: &Path, document: &Value, revision: &str) {
                 .collect::<Option<Vec<_>>>()
         })
         .unwrap_or_default();
-    sink.record_binding_changed(&channels, revision);
+    sink.record_binding_changed(label, &channels, revision);
 }
 
 /// One retained request for the bridge-down watcher (#3059),

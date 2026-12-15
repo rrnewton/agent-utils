@@ -14,7 +14,11 @@
 //! # Configuration
 //!
 //! `event-sinks.json` in the bridge's state directory, private to its owner. Absent means no
-//! sinks. Read when a transport is opened, so a running bridge takes a change at its next start.
+//! sinks. `chat run` loads it once at start for its transport, delivery worker, and
+//! binding-health publisher, so an edit alone wakes nobody; kinds, names, URL, token path,
+//! and caps change at restart. Token contents at the startup path are read per delivery. A
+//! later command, bang, relay, or trace transport opened beside it can still read an edited
+//! file for posts, which the startup worker may not serve until restart.
 //!
 //! ```json
 //! {
@@ -83,15 +87,20 @@
 //! from the document just written, never a config reread; outside 1 to 256 channels of 1 to
 //! 2048 bytes each, or the label and revision bounds, the sink logs and queues no wake, and it
 //! never truncates a list. The wake is only a knock to reread `binding-health.json`: poll stays
-//! truth, one queue and its count and age bounds serve every kind, and no wake blocks a health
-//! write or the loop. Upgrade the consumer first, then each bridge (author keys need no
-//! config), then add `binding.changed` to a sink and restart that bridge: the delivery worker
-//! loads config at start, so an edit alone wakes nobody, and the new kind in an older bridge's
+//! truth, and one queue and its count and age bounds serve every kind. Health is written
+//! before queueing. Queueing is synchronous on the owner loop: per opted-in sink, one synced
+//! file, one queue listing, any cap removals, and at most one dropped-count rewrite. A wake
+//! never waits for the dropped-count lock; if it is busy the wake stands and trimming waits
+//! for a later enqueue. A stalled filesystem, a huge queue, or many sinks can still delay
+//! the loop, so no wall-time bound stands. Upgrade the consumer first, then each bridge
+//! (author keys need no config), then add `binding.changed` to a sink and restart that
+//! bridge: an edit alone wakes nobody, and the new kind in an older bridge's
 //! config fails the whole sinks file, with a log line and every sink off.
 //!
 //! # Delivery
 //!
-//! Recording never fails or delays the operation it records: the record is written to
+//! Recording never fails the operation it records, but local queueing is synchronous and
+//! can delay it; HTTP delivery runs in the worker. The record is written to
 //! `event-sinks/<sink>/queue/` (one file each, oldest first) and the running bridge's delivery
 //! worker posts it with `curl`, one at a time per sink, in order. A 2xx answer delivers it; a
 //! 400, 413, 415 or 422 refuses it for good, and it is dropped and counted; anything else (no
@@ -181,9 +190,11 @@ fn bounded_no_control(value: &str, maximum: usize) -> bool {
 /// to fit, because a shortened list would wake the wrong readers.
 fn wake_channels_in_bound(channels: &[&str]) -> bool {
     (1..=MAX_WAKE_CHANNELS).contains(&channels.len())
-        && channels
-            .iter()
-            .all(|channel| (1..=MAX_WAKE_CHANNEL_BYTES).contains(&channel.len()))
+        && channels.iter().collect::<BTreeSet<_>>().len() == channels.len()
+        && channels.iter().all(|channel| {
+            (1..=MAX_WAKE_CHANNEL_BYTES).contains(&channel.len())
+                && !channel.chars().any(char::is_control)
+        })
 }
 
 /// A binding-health revision in its published form: `sha256:` and
@@ -462,8 +473,8 @@ impl EventSink {
     }
 
     /// Queue one `binding.changed` wake for each sink that asked for it, naming the
-    /// `channel_ids` and `revision` of the binding-health document just written (#3060).
-    /// This sink's bridge label is that document's target name, as its caller loaded it.
+    /// `label`, `channel_ids`, and `revision` of the document just written (#3060),
+    /// never this startup sink's target. Duplicate channels stand once.
     /// Only the running bridge's publisher calls this, once per changed revision it
     /// wrote; no CLI write does. A label outside 1 to 128 bytes or holding a control, a
     /// channel list outside its bound, a revision outside its form, or no fresh UUID to
@@ -471,7 +482,7 @@ impl EventSink {
     /// never the id, because facts can leave and return to an earlier revision, and
     /// health never fails for a sink. No sink opted in is quiet, and mints nothing.
     /// An enqueue failure logs and loses that wake; poll catches it.
-    pub fn record_binding_changed(&self, channel_ids: &[String], revision: &str) {
+    pub fn record_binding_changed(&self, label: &str, channel_ids: &[String], revision: &str) {
         if !self
             .config
             .sinks
@@ -480,8 +491,16 @@ impl EventSink {
         {
             return;
         }
-        let channels: Vec<&str> = channel_ids.iter().map(String::as_str).collect();
-        if !bounded_no_control(&self.bridge, 128)
+        // Bound the list as written first, then stand duplicates
+        // once, in configured order.
+        let mut seen = BTreeSet::new();
+        let channels: Vec<&str> = channel_ids
+            .iter()
+            .map(String::as_str)
+            .filter(|channel| seen.insert(*channel))
+            .collect();
+        if channel_ids.len() > MAX_WAKE_CHANNELS
+            || !bounded_no_control(label, 128)
             || !wake_channels_in_bound(&channels)
             || !revision_in_form(revision)
         {
@@ -507,8 +526,8 @@ impl EventSink {
             "event_id": format!("{}:{operation}", Kind::BindingChanged.as_str()),
             "kind": Kind::BindingChanged.as_str(),
             "at": rfc3339_millis(crate::chat_runtime::unix_millis()),
-            "bridge": self.bridge,
-            "channel_ids": channel_ids,
+            "bridge": label,
+            "channel_ids": channels,
             "revision": revision,
         });
         self.enqueue(Kind::BindingChanged, &record);
@@ -547,7 +566,7 @@ impl EventSink {
             .iter()
             .filter(|sink| sink.kinds.contains(&kind))
         {
-            if let Err(error) = self.enqueue_one(sink, record) {
+            if let Err(error) = self.enqueue_one(sink, record, kind) {
                 eprintln!(
                     "agentctl: chat event sink {:?} could not queue a {} record: {error}",
                     sink.name,
@@ -557,7 +576,7 @@ impl EventSink {
         }
     }
 
-    fn enqueue_one(&self, sink: &SinkConfig, record: &Value) -> io::Result<()> {
+    fn enqueue_one(&self, sink: &SinkConfig, record: &Value, kind: Kind) -> io::Result<()> {
         let queue = made_dirs(&self.root, &[SINKS_DIRECTORY, &sink.name, "queue"])?;
         let name = format!(
             "{:020}-{}.json",
@@ -577,18 +596,57 @@ impl EventSink {
         fs::rename(&temporary, queue.join(&name))?;
         let queued = queued(&queue)?;
         let excess = queued.len().saturating_sub(sink.max_queued);
+        if excess == 0 {
+            return Ok(());
+        }
+        // One lock and at most one count rewrite for the whole trim
+        // (#3060). A wake never waits for it: a busy or damaged lock
+        // leaves every record standing past the cap, so no removal
+        // goes uncounted; posts keep the blocking lock. A crash
+        // between removals and the count loses that batch count.
+        let directory = self.sink_dir(sink);
+        let _lock = match sink_lock(
+            &directory.join(".dropped.lock"),
+            kind != Kind::BindingChanged,
+        ) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                eprintln!(
+                    "agentctl: chat event sink {:?} left its queue past max_queued: \
+                     the dropped-count lock is busy and a wake never waits for it",
+                    sink.name
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                eprintln!(
+                    "agentctl: chat event sink {:?} left its queue past max_queued: {error}",
+                    sink.name
+                );
+                return Ok(());
+            }
+        };
+        let mut dropped = 0_u64;
         for oldest in queued.iter().take(excess) {
-            // Only a removal that happened is a drop (#3047). One that vanished was another
-            // writer's or the worker's; one that cannot be removed keeps the queue past its
-            // bound rather than costing a good record behind it, and is named.
+            // Only a removal that happened is a drop (#3047).
             match fs::remove_file(oldest) {
-                Ok(()) => self.count_dropped(sink, "the queue was full"),
+                Ok(()) => dropped = dropped.saturating_add(1),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => eprintln!(
                     "agentctl: chat event sink {:?} could not drop {} past max_queued: {error}",
                     sink.name,
                     oldest.display()
                 ),
+            }
+        }
+        if dropped > 0 {
+            if let Err(error) =
+                Self::count_dropped_under_lock(&directory, "the queue was full", dropped)
+            {
+                eprintln!(
+                    "agentctl: chat event sink {:?} could not count a dropped record: {error}",
+                    sink.name
+                );
             }
         }
         Ok(())
@@ -613,7 +671,13 @@ impl EventSink {
     fn count_dropped_locked(&self, sink: &SinkConfig, why: &str) -> Result<(), String> {
         let directory =
             made_dirs(&self.root, &[SINKS_DIRECTORY, &sink.name]).map_err(|e| e.to_string())?;
-        let _lock = sink_lock(&directory.join(".dropped.lock"))?;
+        let Some(_lock) = sink_lock(&directory.join(".dropped.lock"), true)? else {
+            return Err("the dropped-count lock is busy".to_owned());
+        };
+        Self::count_dropped_under_lock(&directory, why, 1)
+    }
+
+    fn count_dropped_under_lock(directory: &Path, why: &str, added: u64) -> Result<(), String> {
         let path = directory.join("dropped.json");
         let mut value = match read_regular(&path, Some(MAX_DROPPED_BYTES), false, None)? {
             None => json!({"dropped": 0}),
@@ -631,7 +695,7 @@ impl EventSink {
                 held
             }
         };
-        let count = value["dropped"].as_u64().unwrap_or(0).saturating_add(1);
+        let count = value["dropped"].as_u64().unwrap_or(0).saturating_add(added);
         value["dropped"] = json!(count);
         value["last_dropped_at"] = json!(rfc3339_millis(crate::chat_runtime::unix_millis()));
         value["last_reason"] = json!(why);
@@ -1072,7 +1136,7 @@ fn kill_group(child: &mut std::process::Child) {
 /// The sink's count lock, held exclusive until dropped: one regular private file of this
 /// account, no link followed, so a pipe or a link where it belongs refuses instead of
 /// locking something else (#3047).
-fn sink_lock(path: &Path) -> Result<fs::File, String> {
+fn sink_lock(path: &Path, blocking: bool) -> Result<Option<fs::File>, String> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let file = fs::OpenOptions::new()
@@ -1094,12 +1158,20 @@ fn sink_lock(path: &Path) -> Result<fs::File, String> {
             path.display()
         ));
     }
+    let operation = if blocking {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
     loop {
         // SAFETY: flock takes the descriptor of the open lock file.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(Some(file));
         }
         let error = io::Error::last_os_error();
+        if !blocking && error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
         if error.kind() != io::ErrorKind::Interrupted {
             return Err(format!("{}: {error}", path.display()));
         }
@@ -1253,7 +1325,7 @@ fn record_age(path: &Path) -> Option<Duration> {
 
 /// Prove one queued `binding.changed` wake (#3060), whose schema
 /// and taken kind stand already: a `binding.changed:` operation
-/// UUID, `at` of 1 to 64 bytes and `bridge` of 1 to 128, neither
+/// UUID, an RFC 3339 `at` of 1 to 64 bytes and `bridge` of 1 to 128, neither
 /// holding a control, the channel bound whole, and the revision
 /// form. The label is bounded, never judged as identity, so a
 /// renamed bridge still owes its queued wake. Unknown keys are
@@ -1266,8 +1338,9 @@ fn prove_binding_changed(object: &serde_json::Map<String, Value>) -> Result<(), 
     {
         return Err("its event_id does not name one binding.changed operation".to_owned());
     }
-    if !text("at").is_some_and(|at| bounded_no_control(at, 64))
-        || !text("bridge").is_some_and(|bridge| bounded_no_control(bridge, 128))
+    if !text("at").is_some_and(|at| {
+        bounded_no_control(at, 64) && crate::chat_runtime::parse_rfc3339_millis(at).is_some()
+    }) || !text("bridge").is_some_and(|bridge| bounded_no_control(bridge, 128))
     {
         return Err("its at or bridge is outside its bound".to_owned());
     }
@@ -2925,7 +2998,7 @@ mod tests {
         let channels = vec!["C1".to_owned()];
         // An older configuration takes no wake, however valid.
         let (dir, sink) = configured("wake-not-opted", 202);
-        sink.record_binding_changed(&channels, &revision);
+        sink.record_binding_changed("lane-a", &channels, &revision);
         assert!(queued_records(&dir).is_empty(), "no opt-in, no wake");
         // Kinds stay closed, which is why the new kind in an older
         // bridge's config fails its whole sinks file, every sink
@@ -2945,27 +3018,25 @@ mod tests {
         );
         let sink = EventSink::load(&dir, "lane-a").expect("configured");
         // Outside a bound the whole wake is refused, never cut.
-        sink.record_binding_changed(&[], &revision);
-        sink.record_binding_changed(&vec!["C1".to_owned(); 257], &revision);
-        sink.record_binding_changed(&[String::new()], &revision);
-        sink.record_binding_changed(&["c".repeat(2049)], &revision);
-        sink.record_binding_changed(&channels, &format!("sha256:{}", "A".repeat(64)));
-        sink.record_binding_changed(&channels, &format!("sha256:{}", "a".repeat(63)));
-        sink.record_binding_changed(&channels, &"a".repeat(64));
+        sink.record_binding_changed("lane-a", &[], &revision);
+        sink.record_binding_changed("lane-a", &vec!["C1".to_owned(); 257], &revision);
+        sink.record_binding_changed("lane-a", &[String::new()], &revision);
+        sink.record_binding_changed("lane-a", &["c".repeat(2049)], &revision);
+        sink.record_binding_changed("lane-a", &channels, &format!("sha256:{}", "A".repeat(64)));
+        sink.record_binding_changed("lane-a", &channels, &format!("sha256:{}", "a".repeat(63)));
+        sink.record_binding_changed("lane-a", &channels, &"a".repeat(64));
         let long = "x".repeat(129);
         for label in ["", "a\nb", long.as_str()] {
-            EventSink::load(&dir, label)
-                .expect("configured")
-                .record_binding_changed(&channels, &revision);
+            sink.record_binding_changed(label, &channels, &revision);
         }
         assert!(queued_records(&dir).is_empty(), "a bad bound queues none");
 
-        sink.record_binding_changed(&channels, &revision);
+        sink.record_binding_changed("lane-a", &channels, &revision);
         // The bounds themselves stand whole, and the same revision
         // again is a fresh id: a revision alone is never the id.
         let mut whole: Vec<String> = (0..256).map(|n| format!("C{n}")).collect();
         whole[0] = "c".repeat(2048);
-        sink.record_binding_changed(&whole, &revision);
+        sink.record_binding_changed("lane-a", &whole, &revision);
         let records = queued_records(&dir);
         assert_eq!(records.len(), 2);
         let mut keys: Vec<&str> = records[0]
@@ -3122,9 +3193,10 @@ mod tests {
         );
         // The bounds themselves stand.
         let mut whole = wake.clone();
-        whole["at"] = json!("x".repeat(64));
         whole["bridge"] = json!("x".repeat(128));
-        whole["channel_ids"] = json!(vec!["c".repeat(2048); 256]);
+        whole["channel_ids"] = json!((0..256)
+            .map(|n| format!("{}{n:03}", "c".repeat(2045)))
+            .collect::<Vec<_>>());
         assert!(read_record(&at(3, &whole.to_string()), &config)
             .expect("proved")
             .is_some());
@@ -3155,6 +3227,8 @@ mod tests {
                 json!(format!("binding.changed:{revision}")),
             ),
             ("empty at", "at", json!("")),
+            ("a word at", "at", json!("today")),
+            ("duplicate channels", "channel_ids", json!(["C1", "C1"])),
             ("long at", "at", json!("x".repeat(65))),
             ("a control in at", "at", json!("a\nb")),
             ("empty bridge", "bridge", json!("")),
@@ -3195,6 +3269,50 @@ mod tests {
                 "refused, {why}: {case}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+    /// #3060: a wake never waits for a wedged count lock, and the
+    /// deferred trim drops and counts the whole batch at once.
+    #[test]
+    fn a_wake_never_waits_for_the_dropped_lock_and_trims_in_one_batch() {
+        let dir = temp_dir("wake-lock");
+        let curl = fake_curl(&dir, 202);
+        configure_kinds(
+            &dir,
+            &curl,
+            r#"["binding.changed"]"#,
+            r#", "max_queued": 1"#,
+        );
+        let sink = EventSink::load(&dir, "lane-a").expect("configured");
+        let revision = format!("sha256:{}", "a".repeat(64));
+        // The written document's label, not the startup target, and
+        // duplicate channels once.
+        sink.record_binding_changed("repointed", &["C1".to_owned(), "C1".to_owned()], &revision);
+        assert_eq!(queued_records(&dir)[0]["bridge"], "repointed");
+        assert_eq!(queued_records(&dir)[0]["channel_ids"], json!(["C1"]));
+        let lock = sink_lock(
+            &dir.join(SINKS_DIRECTORY)
+                .join("reader")
+                .join(".dropped.lock"),
+            true,
+        )
+        .expect("a lock")
+        .expect("held");
+        let queued_sink = Arc::clone(&sink);
+        let queued_revision = revision.clone();
+        promptly(move || {
+            queued_sink.record_binding_changed("repointed", &["C1".to_owned()], &queued_revision);
+        });
+        assert_eq!(
+            queued_records(&dir).len(),
+            2,
+            "past the cap, nothing waited"
+        );
+        assert!(dropped_count(&dir).is_none());
+        drop(lock);
+        sink.record_binding_changed("repointed", &["C1".to_owned()], &revision);
+        assert_eq!(queued_records(&dir).len(), 1);
+        assert_eq!(dropped_count(&dir).expect("counted")["dropped"], 2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

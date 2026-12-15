@@ -186,11 +186,14 @@ acknowledges it.
 
 An event sink's `message.posted` record names who was proved to have
 written the post (#3060 chat-authorship-events), or `unknown` where
-nothing was proved. A command names a proved caller, never its routed
-target. The userguide's "Event sinks" gives the closed kinds and origins.
+nothing was proved. A command names a checked proved caller (ancestry
+first, no relay proof), never its routed target; nothing verifies the
+resolved registry is the bridge's. The userguide's "Event sinks"
+gives the closed kinds and origins.
 A sink may also name `binding.changed` in its `kinds` list. Then the
 running bridge's publisher wakes it after a changed binding-health
 revision, with no rows. Poll stays the truth, and a down or stuck bridge
 wakes nobody. Upgrade the consumer first, then each bridge, then add the
-kind and restart that bridge. No consumer store or display stands in
+kind and restart that bridge, because publisher and worker share
+startup config. No consumer store or display stands in
 this change.

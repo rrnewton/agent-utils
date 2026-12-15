@@ -1056,13 +1056,13 @@ pub enum BindCallerProof {
     /// The owner at a terminal, positively proved.
     OwnerTerminal,
     /// The registered agent whose harness runs this command, proved
-    /// by process ancestry, the relay proof, or a cloud session
-    /// record.
+    /// by checked process ancestry, else exactly one matching cloud
+    /// session record. No relay proof names a chat caller.
     ProvedAgent {
         /// The agent's name in the registry the command resolved.
         name: String,
-        /// The existing token marker of the same record or relay
-        /// proof that proved the name (#3060); `None` where that
+        /// The existing token marker of the same record that proved
+        /// the name (#3060); `None` where that
         /// token was empty. No caller rereads a record by name to
         /// find one, and no raw token stands here.
         generation: Option<String>,
@@ -2782,12 +2782,15 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
         None => None,
     };
     let outbound_cancellation = OutboundCancellation::new()?;
-    let mut outbound = state.outbound_transport()?;
+    // One startup sink for transport, worker, and publisher
+    // (#3060): a config edit alone wakes nobody.
+    let event_sink = state.event_sink();
+    let mut outbound = state.outbound_transport_with_event_sink(event_sink.clone())?;
     // `#708 vt-live-push`: deliver what this bridge, and any `chat` command run beside it, queued
     // for the event sinks its state directory configures. Not joined at shutdown: a delivery
     // runs at most curl's own time limit, and what is undelivered waits in the queue.
     let event_sink_stop = Arc::new(AtomicBool::new(false));
-    if let Some(sink) = state.event_sink() {
+    if let Some(sink) = event_sink.clone() {
         let names: Vec<String> = sink.config().sinks.iter().map(|s| s.name.clone()).collect();
         match crate::chat_event_sink::spawn_worker(sink, Arc::clone(&event_sink_stop), |line| {
             service_log(line)
@@ -3088,7 +3091,7 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
         &mut outbound,
         stale_composer,
         reminders,
-        ServiceHealth::new(manager.registry())
+        ServiceHealth::new(manager.registry(), event_sink)
             .with_heartbeat(heartbeat, settings.stall_restart_after),
     );
     loop_finished.store(true, Ordering::SeqCst);
@@ -6723,7 +6726,7 @@ fn run_owner_loop<A: ManagedApi + ?Sized>(
         transport,
         stale_composer,
         reminders,
-        ServiceHealth::new(manager.registry()),
+        ServiceHealth::new(manager.registry(), state.event_sink()),
     )
 }
 
@@ -7258,7 +7261,7 @@ struct ServiceHealth {
 }
 
 impl ServiceHealth {
-    fn new(registry: &Path) -> Self {
+    fn new(registry: &Path, event_sink: Option<Arc<crate::chat_event_sink::EventSink>>) -> Self {
         Self {
             registry: registry.to_path_buf(),
             profile_policy: None,
@@ -7269,7 +7272,7 @@ impl ServiceHealth {
             heartbeat: Arc::new(LoopHeartbeat::new()),
             stall_after: None,
             alive_written: None,
-            binding_health: chat_runtime::binding_health::BindingHealthPublisher::default(),
+            binding_health: chat_runtime::binding_health::BindingHealthPublisher::new(event_sink),
             binding_health_failed: false,
         }
     }
@@ -7440,7 +7443,7 @@ fn owner_loop<A: ManagedApi + ?Sized>(
         .map(|after| owner_alarm::OwnerAlarm::with_stale(after, options.stale_prompt_cap));
     let mut reply_watch = reply_source::ReplySourceWatch::new(state);
     let mut reminders = reminders;
-    let mut health = ServiceHealth::new(manager.registry());
+    let mut health = ServiceHealth::new(manager.registry(), state.event_sink());
     let mut windows = reply_windows::ReplyWindowWatch::default();
     let mut sweep_deferral = SweepDeferralLog::default();
     owner_loop_pass(
@@ -12847,10 +12850,11 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
     #[test]
     fn a_turning_loop_is_left_alone_and_writes_its_alive_record() {
         let (state, _, root) = state_with_request();
-        let mut health = ServiceHealth::new(Path::new("/nonexistent-registry")).with_heartbeat(
-            Arc::new(LoopHeartbeat::new()),
-            Some(Duration::from_secs(300)),
-        );
+        let mut health = ServiceHealth::new(Path::new("/nonexistent-registry"), None)
+            .with_heartbeat(
+                Arc::new(LoopHeartbeat::new()),
+                Some(Duration::from_secs(300)),
+            );
         health.beat(&state);
         let (age, bound) = state
             .owner_loop_alive(chat_runtime::unix_millis())
@@ -14047,6 +14051,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             },
         )
         .expect("initialize state");
+        crate::chat_runtime::tests::install_observed_sink(&root);
         let id = |suffix: &str| format!("123e4567-e89b-42d3-a456-426614174{suffix}");
         let text = "the quarterly report is ready for review";
         // #3060: a proved caller who is not the bridge target.
@@ -14065,6 +14070,24 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &first_caller,
         )
         .expect("first publish");
+        // #3060 observed sink bytes, not the authorless ledger.
+        let records = crate::chat_runtime::tests::observed_sink_records(&root);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(
+            records[0]["event_id"],
+            format!("message.posted:{}", id("000"))
+        );
+        assert_eq!(records[0]["channel_id"], "spaces/allowed");
+        assert_eq!(records[0]["thread_id"], Value::Null);
+        assert_eq!(records[0]["text"], text);
+        crate::chat_runtime::tests::assert_sink_authorship(
+            &records[0],
+            json!({"kind": "agent", "origin": "cli_publish",
+                   "agent": "lane-a", "generation": "sha256:0123456789ab"}),
+            None,
+            None,
+            None,
+        );
         // A new request id with the same text is refused before the helper.
         let refused = publish(
             &root,
@@ -14087,8 +14110,8 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             "{refused}"
         );
         // The same request id is an idempotent success with the same receipt.
-        // #3060: a ledger retry under another caller posts and records
-        // nothing, so the first caller stands; a repost would append.
+        // #3060: a recorded ledger retry under another caller posts
+        // and records nothing, so the first caller stands only here.
         let ledger_before = fs::read(root.join("publishes.json")).expect("ledger before retry");
         let retry = publish(
             &root,
@@ -14107,6 +14130,11 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
         assert_eq!(
             fs::read(root.join("publishes.json")).expect("ledger after retry"),
             ledger_before
+        );
+        assert_eq!(
+            crate::chat_runtime::tests::observed_sink_records(&root).len(),
+            1,
+            "a refusal and a recorded retry queue no stamp"
         );
         // The override posts, and another thread is not a duplicate.
         publish_checked(
@@ -14128,9 +14156,24 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
             &id("003"),
             text,
             None,
-            &PostContext::unknown(),
+            &PostContext::unproved(AuthorOrigin::CliPublish),
         )
         .expect("threaded publish");
+        let records = crate::chat_runtime::tests::observed_sink_records(&root);
+        let threaded_id = format!("message.posted:{}", id("003"));
+        let threaded = records
+            .iter()
+            .find(|record| record["event_id"].as_str() == Some(threaded_id.as_str()))
+            .expect("the threaded sink record");
+        assert_eq!(threaded["thread_id"], "spaces/allowed/threads/one");
+        crate::chat_runtime::tests::assert_sink_authorship(
+            threaded,
+            json!({"kind": "unknown", "origin": "cli_publish",
+                   "agent": null, "generation": null}),
+            None,
+            None,
+            None,
+        );
         // Age every recorded post out of the window: the text goes through again.
         let ledger_path = root.join("publishes.json");
         let mut ledger: Value =
@@ -22568,6 +22611,105 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             PostContext::trace(AuthorOrigin::TraceRoot, "lane-a").origin(),
             AuthorOrigin::TraceRoot
         );
+    }
+
+    #[test]
+    fn the_trace_driver_stamps_its_root_and_entry_parts_in_a_sink() {
+        // #3060 observed sink bytes from the real driver: a headless
+        // worker's new text, its daily root, and collector parts.
+        // Driver retry and stand-alone omission creation stay owed.
+        let fixture = bang_flush_fixture("trace-authorship");
+        crate::chat_runtime::tests::install_observed_sink(&fixture.root);
+        let record_path = fixture.registry.join("agents/worker/agent.json");
+        let mut record: Value =
+            serde_json::from_slice(&fs::read(&record_path).expect("worker record"))
+                .expect("record JSON");
+        record["adapter"] = json!("harness-wrapper");
+        record["mode"] = json!("headless");
+        fs::write(&record_path, record.to_string()).expect("headless worker");
+        let events = crate::headless::events::directory(&fixture.registry.join("agents/worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        writer
+            .append("assistant.text", None, json!({"text": "old text"}))
+            .expect("old text");
+        let stop = Arc::new(StopState::default());
+        spawn_trace_driver(
+            &fixture.root,
+            fixture.registry.clone(),
+            "worker".to_owned(),
+            "spaces/example".to_owned(),
+            Duration::ZERO,
+            Arc::clone(&stop),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut records = Vec::new();
+        let mut round = 0_u64;
+        while Instant::now() < deadline {
+            round += 1;
+            let long = format!("worker trace words {round} for the observed sink\n\n").repeat(180);
+            writer
+                .append("assistant.text", None, json!({"text": long}))
+                .expect("new text");
+            thread::sleep(Duration::from_millis(200));
+            records = crate::chat_runtime::tests::observed_sink_records(&fixture.root);
+            if records.len() >= 3 {
+                break;
+            }
+        }
+        stop.stop();
+        assert!(
+            records.len() >= 3,
+            "root and parts: {} records",
+            records.len()
+        );
+        let mut stable = 0;
+        while stable < 13 {
+            thread::sleep(Duration::from_millis(200));
+            let now = crate::chat_runtime::tests::observed_sink_records(&fixture.root);
+            if now.len() == records.len() {
+                stable += 1;
+            } else {
+                stable = 0;
+                records = now;
+            }
+        }
+        assert_eq!(records[0]["thread_id"], Value::Null, "{}", records[0]);
+        assert!(
+            records[0]["text"]
+                .as_str()
+                .expect("root text")
+                .contains("worker main session trace"),
+            "{}",
+            records[0]
+        );
+        crate::chat_runtime::tests::assert_sink_authorship(
+            &records[0],
+            json!({"kind": "trace", "origin": "trace_root",
+                   "agent": "worker", "generation": null}),
+            None,
+            None,
+            None,
+        );
+        for entry in &records[1..] {
+            assert_eq!(entry["thread_id"], "spaces/example/threads/post");
+            crate::chat_runtime::tests::assert_sink_authorship(
+                entry,
+                json!({"kind": "trace", "origin": "trace_entry",
+                       "agent": "worker", "generation": null}),
+                None,
+                None,
+                None,
+            );
+        }
+        let mut ids: Vec<&str> = records
+            .iter()
+            .filter_map(|record| record["event_id"].as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), records.len(), "one event per post");
+        fs::remove_dir_all(&fixture.fixture).expect("cleanup");
     }
 
     #[test]

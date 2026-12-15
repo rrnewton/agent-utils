@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.1] - 2026-12-15
+
+### Fixed
+
+- Chat caller proof is checked over every record, ancestry before the cloud word, with errors unknown and restricted, and publisher, worker, and startup transport share one sink config, so a config edit alone wakes nobody; cap trims batch in one count rewrite and a wake never waits for the count lock (#3060 chat-authorship-events).
+
 ## [0.18.0] - 2026-12-15
 
 ### Added
@@ -22,13 +28,15 @@ the change that earns it, with every version copy (manifests, runtime constants,
   `chat open-thread` name only a caller proved as the bind guard
   proves one, never a routed target. A proved owner terminal is
   `operator`, and any other command caller is unknown with its
-  proved origin kept. A generation marker rides only on a proved agent caller,
-  from the same record or relay proof. A binding id rides only on a
-  notice whose exact row is in hand. No raw token, request key,
-  path, or free-form word rides in the stamp. A notice a Python
-  rename queued is unknown, because Python gains no producer or
-  sink. An edit emits no event, so a stamp never claims the current
-  edited text.
+  proved origin kept. Proof is checked over every record, ancestry
+  before the cloud word, no relay proof, and errors are unknown;
+  nothing verifies the resolved registry is the bridge's. A
+  generation marker rides only on a proved agent caller, from the
+  same record. A binding id rides only on a notice whose exact row
+  is in hand. No raw token, request key, path, or free-form word
+  rides in the stamp. A standing Python notice file is unknown; a
+  lost one regenerates as a binding notice. An edit emits no
+  event, so a stamp never claims the current edited text.
 - `binding.changed` is a publisher-only wake, opt-in per sink. The
   running bridge queues one after it writes a changed
   binding-health revision. No command queues one. The record holds
@@ -36,12 +44,28 @@ the change that earns it, with every version copy (manifests, runtime constants,
   and revision, so poll stays the truth. Latency is the 10 second
   check plus a round that may block, the worker poll, and one post.
   That sum is never a promise. A down or stuck bridge wakes nobody.
-  Upgrade the consumer first, then each bridge, then add the kind
-  to a sink and restart that bridge. The guides state the other
-  orders, the cloud session word limit, and no pane liveness. This
+  Publisher and worker share startup config, so an edit alone
+  wakes nobody. Upgrade the consumer first, then each bridge, then
+  add the kind to a sink and restart that bridge. The guides
+  state the other orders, the cloud session word limit, and no pane liveness. This
   change has no consumer stamp store, cache, wake consumer, or
   display. Rust chat only. Unverified at commit time: no cargo,
   build, or test ran for this slice.
+
+### Changed
+
+- **Breaking Rust API** (#3060 chat-authorship-events; minor below
+  1.0). `ReplySubmission`, `RootMessageSubmission`, and
+  `OpenBindPolicy` gain required `context`; `BangPost` gains
+  `author` and `binding_id`; `TracePost` gains `omission_only`;
+  `BindCallerProof::ProvedAgent` is now `{ name, generation }` and
+  `decide` takes that pair; `chat_service` publish and reply entry
+  points and `EventSink::record_posted` gain a `PostContext`, and
+  `record_binding_changed` gains the written document's label;
+  `BridgeState::submit_reply` is test-only, with
+  `submit_reply_authored` in production. Chat lookup also takes
+  ancestry before the cloud session word, and the bind guard now
+  restricts a caller whose checked proof errors.
 
 ## [0.17.0] - 2026-12-15
 

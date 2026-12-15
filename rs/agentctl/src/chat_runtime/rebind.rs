@@ -1537,7 +1537,10 @@ mod tests {
     use chat_subscription::{EventSequence, InboundMessage, MessageId, ThreadId};
 
     use super::*;
-    use crate::chat_runtime::tests::{config, temporary};
+    use crate::chat_runtime::tests::{
+        assert_sink_authorship, config, install_observed_sink, observed_sink_records,
+        observed_transport, temporary,
+    };
 
     #[derive(Default)]
     struct Queues {
@@ -2270,5 +2273,71 @@ mod tests {
             "the same durable notice, not a second one"
         );
         assert!(!fixture.state.rebind_pass_blocked().expect("clear"));
+    }
+    #[test]
+    fn a_rebind_and_its_replaced_notice_carry_their_exact_rows_to_a_sink() {
+        // #3060 observed sink bytes: the new row and the replaced row.
+        let fixture = fixture("authorship");
+        install_observed_sink(&fixture.root);
+        let old = row("one", "gone", "t-gone");
+        let replaced = row("two", "worker", "t-worker");
+        let old_id = crate::chat_runtime::binding_health::binding_id(&old);
+        let replaced_id = crate::chat_runtime::binding_health::binding_id(&replaced);
+        fixture
+            .state
+            .save_thread_bindings(&[old, replaced])
+            .expect("bindings");
+        let outcome = fixture.run(&args("one", "worker"), true, &Queues::default());
+        assert_eq!(outcome.replaced_threads, ["spaces/example/threads/two"]);
+        let bindings = fixture.state.thread_bindings().expect("bindings");
+        let new = bindings.last().expect("the new row");
+        assert_eq!(new.agent_name, "worker");
+        assert_eq!(new.thread_id, "spaces/example/threads/one");
+        let new_id = crate::chat_runtime::binding_health::binding_id(new);
+        assert_ne!(new_id, old_id, "the new row, never the ended row");
+        let helper_root = temporary("rebind-authorship-helper");
+        let mut transport = observed_transport(
+            &fixture.root,
+            &helper_root,
+            "spaces/example/messages/notice",
+        );
+        assert_eq!(
+            fixture
+                .state
+                .send_pending_bang_posts(&mut transport)
+                .expect("flush"),
+            2
+        );
+        let records = observed_sink_records(&fixture.root);
+        assert_eq!(records.len(), 2, "{records:?}");
+        let author = json!({"kind": "bridge", "origin": "binding_notice",
+                            "agent": null, "generation": null});
+        let by_thread = |thread: &str| {
+            records
+                .iter()
+                .find(|record| record["thread_id"].as_str() == Some(thread))
+                .unwrap_or_else(|| panic!("no sink record for {thread}"))
+        };
+        let rebound = by_thread("spaces/example/threads/one");
+        assert!(
+            rebound["text"]
+                .as_str()
+                .expect("text")
+                .contains("was rebound to worker"),
+            "{rebound}"
+        );
+        assert_sink_authorship(rebound, author.clone(), Some(&new_id), None, None);
+        let ended = by_thread("spaces/example/threads/two");
+        assert!(
+            ended["text"]
+                .as_str()
+                .expect("text")
+                .contains("ended because a new thread was started"),
+            "{ended}"
+        );
+        assert_sink_authorship(ended, author, Some(&replaced_id), None, None);
+        fs::remove_dir_all(&fixture.root).expect("cleanup");
+        fs::remove_dir_all(&fixture.registry).expect("cleanup");
+        fs::remove_dir_all(helper_root).expect("cleanup");
     }
 }

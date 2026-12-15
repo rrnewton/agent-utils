@@ -1319,12 +1319,12 @@ changes no cell, and it proves no pane liveness.
   Capture carries no generation in each case, because the source and the
   record token are not one snapshot. A command names a proved pane caller
   only. That proof is the bind guard's: a registered record whose pinned
-  acting process is the nearest ancestor, or the relay proof
+  acting process is the nearest ancestor, checked over every record; no
+  relay proof names a chat caller
   (`BindCallerProof` in `rs/agentctl/src/chat_service.rs`,
   `rs/agentctl/src/cli.rs`, `rs/agentctl/src/subagents/control.rs`).
-  A generation marker rides where that same record or relay proof holds a
-  token. Trace follows the transcript where one stands, with the driver
-  name and no generation (`spawn_trace_driver` in
+  A generation marker rides where that same record holds a token.
+  Trace follows the transcript where one stands, with the driver name and no generation (`spawn_trace_driver` in
   `rs/agentctl/src/chat_service.rs`). Where no transcript stands, trace
   is absent. No TUI approval is posted to chat, as the approvals row says.
 - **Unknown TUI**: partial. Capture names the configured target from a
@@ -1354,11 +1354,18 @@ changes no cell, and it proves no pane liveness.
   Trace follows the event log where one stands, and it is absent where
   none does.
 
-A proved owner terminal is `operator` on every column. Anything that
-reaches neither an agent proof nor that terminal proof is `unknown`, with
-its proved origin kept. Cloud capture and command proof are in the
-agentcloud section below, because cloud is not a column. Python has no
-producer or sink. A notice a Python rename queued is unknown.
+A proved owner terminal is `operator` on every column. Checked proof is
+common to every column, unknown TUI and headless included: ancestry
+outranks the cloud session word, every record must read, and an unreadable
+record, ambiguous pin, or consulted duplicate session is `unknown`, never
+agent or operator. No relay proof names a chat caller, and nothing verifies
+the resolved `--registry` is the bridge's registry. Anything else that
+reaches neither proof is `unknown`, with its proved origin kept. The bind
+guard shares this checked proof, so such a caller is restricted. Cloud
+capture and command proof are below. Python has no producer or sink: a
+standing Python notice file is unknown, and a lost or corrupt one Rust
+regenerates as a binding notice. These cells are code inspection, with no
+per-harness authorship fixtures yet.
 
 ### Watcher notices (DONE / BLOCKED / idle / stalled)
 
@@ -1955,9 +1962,9 @@ differential lockstep for the interactive core, but it is not identical:
   ending a binding stamps the same advisory `ended_at_millis`. Chat
   authorship and the binding wake (#3060 chat-authorship-events) are
   Rust-only too. Python has no producer, sink, schema, or fixture. A
-  notice a Python rename queued is unknown, and an earlier pending
-  notice it queued with no author is unknown too. A lost file Rust
-  regenerates from the pending source reads as a binding notice.
+  standing notice file a Python rename queued is unknown. A lost or
+  corrupt file, or a crash before queueing, regenerates in Rust from the
+  pending source as a binding notice with that row's id.
 - Verified submission covers **Claude Code and Codex only**
   (`VERIFIED_HARNESSES` in `py/agentctl/submission.py`); its form
   adapters are likewise Claude and Codex only
@@ -2038,12 +2045,13 @@ Chat authorship (#3060 chat-authorship-events) stands here too. Capture
 names the bridge target named in configuration, with no generation. The
 bridge reads a cloud target's replies from the session's own history, not
 a screen (`rs/agentctl/src/chat_transcript.rs`). A command names a proved
-cloud caller where the session word matches a cloud record in the registry
-the command resolved (`rs/agentctl/src/cli.rs`,
-`rs/agentctl/src/subagents/cloud.rs`). A generation marker rides where
-that same record holds a token. The session word is not a cryptographic
-claim. It is proof in the bind guard's sense, and no stronger. A session
-no record matches names no cloud agent, and it is never the owner terminal.
+cloud caller only where no record pins the process and exactly one cloud
+record matches the session word, over every record (`rs/agentctl/src/cli.rs`,
+`rs/agentctl/src/subagents/control.rs`). Ancestry outranks the word; an
+unreadable record or consulted duplicate is unknown. A generation marker
+rides where that same record holds a token. The session word is not a
+cryptographic claim. Nothing verifies the resolved registry is the
+bridge's. A session no record matches names no cloud agent, never the owner.
 Trace is absent, because no transcript or event log stands for the driver
 to follow. A stamp proves no session or pane liveness.
 

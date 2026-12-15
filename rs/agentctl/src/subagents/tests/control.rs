@@ -62,6 +62,41 @@ fn called_from(pids: &[u64]) -> Option<Option<Ancestry>> {
     }))
 }
 
+/// A registered cloud agent answering to `session`; returns its token.
+fn register_cloud(
+    fixture: &Fixture,
+    manager: &ManagedAgents<'_, Fake>,
+    name: &str,
+    pid: u64,
+    session: &str,
+) -> String {
+    let token = register(fixture, name, pid);
+    let mut record = manager.load(name).unwrap();
+    record.adapter = "agentcloud".to_owned();
+    record.harness = "agentcloud".to_owned();
+    record.foreign_shell_identity = None;
+    record.harness_identity = None;
+    record.anchor_rule = None;
+    record.launch_spec = None;
+    record.session_agent = Some("agentcloud".to_owned());
+    record.session_value = Some(session.to_owned());
+    record.native_session = Some(NativeSession::new("agentcloud", session, "observed"));
+    record.agentcloud = Some(cloud::CloudRecord {
+        unknown: Default::default(),
+        launch: cloud::CloudLaunch::default(),
+        agentterm: "/agentterm".to_owned(),
+        endpoint: Some("wss://example.invalid/ws".to_owned()),
+        create_exit: Some(0),
+        verified: Some(true),
+        create_note: None,
+        terminal_identity: None,
+        halted: false,
+        attached_self: false,
+    });
+    manager.save(&record).unwrap();
+    token
+}
+
 fn canonical_registry(fixture: &Fixture) -> String {
     fs::canonicalize(registry(fixture))
         .unwrap()
@@ -2202,33 +2237,16 @@ fn a_checked_caller_proves_the_registry_or_names_why_not() {
     );
 
     let session = "11111111-2222-3333-4444-555555555555";
-    let cloud = |name: &str, pid: u64| {
-        register(&fixture, name, pid);
-        let mut record = manager.load(name).unwrap();
-        record.adapter = "agentcloud".to_owned();
-        record.harness = "agentcloud".to_owned();
-        record.foreign_shell_identity = None;
-        record.harness_identity = None;
-        record.anchor_rule = None;
-        record.launch_spec = None;
-        record.session_agent = Some("agentcloud".to_owned());
-        record.session_value = Some(session.to_owned());
-        record.native_session = Some(NativeSession::new("agentcloud", session, "observed"));
-        record.agentcloud = Some(cloud::CloudRecord {
-            unknown: Default::default(),
-            launch: cloud::CloudLaunch::default(),
-            agentterm: "/agentterm".to_owned(),
-            endpoint: Some("wss://example.invalid/ws".to_owned()),
-            create_exit: Some(0),
-            verified: Some(true),
-            create_note: None,
-            terminal_identity: None,
-            halted: false,
-            attached_self: false,
-        });
-        manager.save(&record).unwrap();
-    };
-    cloud("cloud-one", 91);
+    register_cloud(&fixture, &manager, "cloud-one", 91, session);
+    // Ancestry outranks the session word (#3060).
+    assert_eq!(
+        manager
+            .caller_agent_checked(Some(session))
+            .unwrap()
+            .as_deref(),
+        Some("worker")
+    );
+    manager.caller_ancestry = called_from(&[]);
     assert_eq!(
         manager
             .caller_agent_checked(Some(session))
@@ -2236,7 +2254,60 @@ fn a_checked_caller_proves_the_registry_or_names_why_not() {
             .as_deref(),
         Some("cloud-one")
     );
-    cloud("cloud-two", 92);
+    register_cloud(&fixture, &manager, "cloud-two", 92, session);
     let error = manager.caller_agent_checked(Some(session)).unwrap_err();
     assert!(error.contains("more than one"), "{error}");
+}
+
+#[test]
+fn bind_caller_proof_gathers_checked_ancestry_before_the_cloud_word() {
+    // #3060 gathering integration: ancestry wins over a duplicate
+    // session word, and a consulted duplicate, an ambiguous pin, or
+    // one unreadable pinning record is unproved, never the injected
+    // owner terminal. The generation is the proving record's marker.
+    use crate::chat_service::BindCallerProof;
+    use crate::cli::bind_caller_proof_from as gather;
+
+    let fixture = Fixture::new();
+    let session = "11111111-2222-3333-4444-555555555555";
+    let worker = register(&fixture, "worker", 77);
+    let mut manager = fixture.manager();
+    let cloud = register_cloud(&fixture, &manager, "cloud-one", 91, session);
+    register_cloud(&fixture, &manager, "cloud-two", 92, session);
+    let proved = |name: &str, token: &str| BindCallerProof::ProvedAgent {
+        name: name.to_owned(),
+        generation: Some(crate::subagents::token_marker(token)),
+    };
+    manager.caller_ancestry = called_from(&[77]);
+    assert_eq!(
+        gather(&manager, Some(session), true),
+        proved("worker", &worker)
+    );
+    manager.caller_ancestry = called_from(&[]);
+    assert_eq!(
+        gather(&manager, Some(session), true),
+        BindCallerProof::Unproved
+    );
+    fs::remove_dir_all(agent_directory(&fixture, "cloud-two")).unwrap();
+    assert_eq!(
+        gather(&manager, Some(session), true),
+        proved("cloud-one", &cloud)
+    );
+    register(&fixture, "rival", 77);
+    manager.caller_ancestry = called_from(&[77]);
+    assert_eq!(
+        gather(&manager, Some(session), true),
+        BindCallerProof::Unproved
+    );
+    fs::remove_dir_all(agent_directory(&fixture, "rival")).unwrap();
+    register(&fixture, "broken", 77);
+    fs::write(agent_directory(&fixture, "broken").join("agent.json"), b"{").unwrap();
+    assert_eq!(
+        gather(&manager, Some(session), true),
+        BindCallerProof::Unproved
+    );
+    fs::remove_dir_all(agent_directory(&fixture, "broken")).unwrap();
+    manager.caller_ancestry = called_from(&[]);
+    assert_eq!(gather(&manager, None, true), BindCallerProof::OwnerTerminal);
+    assert_eq!(gather(&manager, None, false), BindCallerProof::Unproved);
 }

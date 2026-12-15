@@ -126,8 +126,11 @@ words below. Authorship is proof, not routing. Filed words that change:
 6. No request gains a binding tuple. A binding id rides only on a notice
    whose exact row is in hand. Capture and trace carry no generation in
    this issue, because no one snapshot proves it.
-7. A notice a Python rename queued is unknown. Python gains no producer,
-   sink, mirror, or parity fixture.
+7. Python gains no producer, sink, mirror, or parity fixture. A standing
+   notice file a Python rename queued is unknown. A lost or corrupt file,
+   or a crash before queueing, regenerates in Rust from the row's pending
+   source as a binding notice with that row's id, because Rust, Python,
+   and legacy sources prove the notice and row, not the writer.
 8. Only the wake consumer and display wait for #3057
    `vibe-talk-binding-health`. Proof, wire, wake producer, and stamp
    store need no binding truth, and the wake stays off by config.
@@ -170,3 +173,36 @@ Unverified: no cargo, build, test, gate, live bridge, registry, sink,
 or page was run or read for this slice. The proved-caller rate for real
 agent shells stays unmeasured. Tests were written but not run, and the
 full acceptance matrix is not covered in this slice.
+
+## Cold review fixes, 2026-12-15
+
+[spacecraft-preview] The slice above is not D1 and D2 done, and no
+vibe-talk acceptance is claimed. Stamps take the shared
+`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` grammar. Caller proof is the checked
+path over every record, ancestry before the cloud word, no relay proof
+for chat, and errors unknown and restricted; nothing verifies the
+resolved registry is the bridge's, in help, guide, and matrix alike.
+Publisher, worker, and startup transport share one sink config, the
+wake label comes from the written document, cap trims batch under one
+count rewrite, and a wake never waits for the count lock. No wall-time
+loop bound is claimed. A publish first caller stands only for a
+standing ledger entry. Rule 7 above states the Python regeneration.
+The legacy fixed-text backfill seam is explicitly accepted for this
+issue, not called proof, as the guide states. Lenient author decode
+starts after the 64 KiB file bound and strict parse. The generation
+marker is a local CAS-equivalent, form checking is not proof, wakes are
+idempotent hints, and an extreme wake can exceed a consumer limit.
+Breaking Rust API is named in the 0.18.0 changelog.
+
+Observed-sink tests now cover publish and threaded publish, relay
+receipt, rebind and replaced rows, trace driver root and collector
+parts, and caller-proof gathering, plus config edit without restart,
+the busy lock, boundary names, and the durable bound. Still owed for
+the filed matrix: sweep and already-bound ids; goal, goal-failure, and
+retire notices; bang who, refusal, and collision; trace retry,
+stand-alone omission creation, and wire parts (a later part's derived
+id is not a UUID today); capture across rename or repoint; edits and
+deletes emitting no event; no-token and request-key negatives on the
+whole record; multi-sink subsets; a multi-channel document; CLI and
+Python writes queueing no wake; a wake flood dropping a post; and
+per-harness fixtures. Unrun: no cargo or gate ran.

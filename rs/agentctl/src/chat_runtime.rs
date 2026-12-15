@@ -4237,9 +4237,9 @@ struct ReplyRecord {
     origin: Option<ReplyOrigin>,
     /// The proved author at writing (#3060), set only when a new
     /// agent-origin record is built and covered by its byte
-    /// reservation. A typed bridge origin needs no block. Decode
-    /// is total: a malformed, oversized, future, or wrong-typed
-    /// block reads absent, never unreadable.
+    /// reservation. A typed bridge origin needs no block. Inside
+    /// the record bound and strict parse, a malformed block reads
+    /// absent; past them the record can be unreadable.
     #[serde(
         default,
         deserialize_with = "authorship::lenient_author",
@@ -5951,7 +5951,7 @@ pub fn validate_reply_submission(
     validate_outbound_send(submission)
 }
 
-/// Validate one explicit operator-authored root message before any helper launch.
+/// Validate one explicit root message, by any proved caller, before any helper launch.
 pub fn validate_root_message_submission(
     submission: &RootMessageSubmission<'_>,
 ) -> std::result::Result<(), OutboundFailure> {
@@ -6776,7 +6776,7 @@ pub struct BangPost {
     pub body: String,
     /// The proved author at construction (#3060). Absent in a
     /// older or unstamped file, and then unknown in plain
-    /// terms. Decode is total, as for a reply block.
+    /// terms. Lenient inside the file bound, as a reply block.
     #[serde(
         default,
         deserialize_with = "authorship::lenient_author",
@@ -8668,9 +8668,19 @@ impl BridgeState {
     /// sinks this state directory configures of every post and reaction it makes (`#708
     /// vt-live-push`).
     pub fn outbound_transport(&self) -> Result<Option<CommandOutboundTransport>> {
+        self.outbound_transport_with_event_sink(self.event_sink())
+    }
+
+    /// [`Self::outbound_transport`] on a sink already loaded, so
+    /// `chat run` shares one startup config across its transport,
+    /// delivery worker, and binding-health publisher (#3060).
+    pub(crate) fn outbound_transport_with_event_sink(
+        &self,
+        sink: Option<Arc<crate::chat_event_sink::EventSink>>,
+    ) -> Result<Option<CommandOutboundTransport>> {
         let mut transport = self.config.outbound_transport()?;
         if let Some(transport) = transport.as_mut() {
-            transport.set_event_sink(self.event_sink());
+            transport.set_event_sink(sink);
         }
         Ok(transport)
     }
@@ -17212,6 +17222,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// transcript's text. A block only the transcript holds is skipped if a stored reply reads the
     /// same once rendered (see `same_rendered_text`), as a reply stored from the screen before
     /// the transcript held it does.
+    #[allow(clippy::too_many_arguments)]
     fn capture_scanned_replies_locked(
         &self,
         key: &str,
@@ -29210,6 +29221,99 @@ pub(crate) mod tests {
         destination
     }
 
+    /// #3060: one observed sink in a bridge state, and its queued
+    /// records oldest first, so a test reads sink bytes, not a context.
+    pub(crate) fn install_observed_sink(root: &Path) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let private = |path: &Path, text: &str| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(path)
+                .expect("a private sink file");
+            file.write_all(text.as_bytes()).expect("written");
+        };
+        private(&root.join("sink.token"), "token-1\n");
+        private(
+            &root.join(crate::chat_event_sink::SINKS_FILE),
+            r#"{"version": 1, "sender": {"id": "U0BRIDGE01"}, "sinks": [{"name": "reader",
+                "url": "https://reader.example/tail", "token_file": "sink.token",
+                "kinds": ["message.posted", "reaction.added"]}]}"#,
+        );
+    }
+
+    pub(crate) fn observed_sink_records(root: &Path) -> Vec<Value> {
+        let queue = root
+            .join(crate::chat_event_sink::SINKS_DIRECTORY)
+            .join("reader")
+            .join("queue");
+        let mut paths: Vec<PathBuf> = fs::read_dir(&queue)
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|kind| kind == "json"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        paths.sort();
+        paths
+            .iter()
+            .map(|path| {
+                serde_json::from_slice(&fs::read(path).expect("sink record")).expect("sink JSON")
+            })
+            .collect()
+    }
+
+    pub(crate) fn assert_sink_authorship(
+        record: &Value,
+        author: Value,
+        binding_id: Option<&str>,
+        reply_ordinal: Option<u32>,
+        replied_to: Option<&str>,
+    ) {
+        assert_eq!(record["kind"], "message.posted", "{record}");
+        assert_eq!(record["author"], author, "{record}");
+        assert_eq!(record["binding_id"], json!(binding_id), "{record}");
+        assert_eq!(record["reply_ordinal"], json!(reply_ordinal), "{record}");
+        assert_eq!(
+            record["replied_to_message_id"],
+            json!(replied_to),
+            "{record}"
+        );
+        // No raw token or request key in the stamp.
+        assert!(!record["author"].to_string().contains("token"), "{record}");
+    }
+
+    /// A real command transport answering `message_id`, on `root`'s sink.
+    pub(crate) fn observed_transport(
+        root: &Path,
+        helper_root: &Path,
+        message_id: &str,
+    ) -> CommandOutboundTransport {
+        let script = format!(
+            concat!(
+                "IFS= read -r request || exit 2; ",
+                "id=$(printf %s \"$request\" | cut -d'\"' -f6); ",
+                "printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,",
+                "\"receipt\":{{\"message_id\":\"{}\"}}}}\n' \"$id\""
+            ),
+            message_id
+        );
+        let mut transport = CommandOutboundTransport::new(
+            copied_shell(helper_root),
+            vec![OsString::from("-c"), OsString::from(script)],
+            &[],
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+        )
+        .expect("pin helper");
+        transport.set_event_sink(crate::chat_event_sink::EventSink::load(root, "coordinator"));
+        transport
+    }
+
     /// #2792 test-fake-exe-etxtbsy: a written script is read by its interpreter,
     /// never executed, so a concurrent fork holding it open cannot make it busy.
     fn shell_script_command(script: &Path) -> Vec<String> {
@@ -34835,6 +34939,7 @@ fi"#
         });
         let root = temporary("relay-receipt-tag");
         let state = BridgeState::initialize(&root, configuration).expect("initialize state");
+        install_observed_sink(&root);
         let message = InboundMessage::new(
             ChannelId::new("relay/channel").expect("channel"),
             MessageId::new("relay/channel/messages/1").expect("message"),
@@ -34877,6 +34982,19 @@ fi"#
                 "relay/channel/messages/1",
                 "Relay receipt: delivered to the peer team.",
             )
+        );
+        // #3060 observed sink bytes: bridge receipt, answered message.
+        let records = observed_sink_records(&root);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0]["message_id"], "relay/channel/messages/receipt");
+        assert_eq!(records[0]["thread_id"], "relay/channel/threads/1");
+        assert_sink_authorship(
+            &records[0],
+            json!({"kind": "bridge", "origin": "relay_receipt",
+                   "agent": null, "generation": null}),
+            None,
+            None,
+            Some("relay/channel/messages/1"),
         );
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(script_root).unwrap();

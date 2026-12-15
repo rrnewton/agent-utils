@@ -2384,30 +2384,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// The registered agentcloud agent running session `session`, when one
-    /// is registered here: how a process inside that session (a chat reply,
-    /// say) names the agent it acts as, since no local harness process of
-    /// its exists in any ancestry on this host.
+    /// is registered here. A best-effort public lookup only: it skips
+    /// unreadable records and takes a first duplicate, so it is never
+    /// caller proof (#3060 uses the checked caller in `control`).
     pub fn agent_for_cloud_session(&self, session: &str) -> Option<String> {
-        self.cloud_session_caller(session).map(|(name, _)| name)
-    }
-
-    /// [`Self::agent_for_cloud_session`] with that same record's
-    /// generation marker (#3060 chat-authorship-events): the existing
-    /// `token_marker` of the one record read that proved the name, or
-    /// `None` where its token is empty. Looking the name up again
-    /// could hand the proof a same-name replacement's token, so no
-    /// caller rereads by name; no raw token returns. The session word
-    /// keeps the bind guard's standing limit: it is not a
-    /// cryptographic claim.
-    pub(crate) fn cloud_session_caller(&self, session: &str) -> Option<(String, Option<String>)> {
         if session.is_empty() {
             return None;
         }
-        self.registered_names().ok()?.into_iter().find_map(|name| {
-            let record = self.load(&name).ok()?;
-            (record.is_cloud() && record.session_value.as_deref() == Some(session)).then(|| {
-                let generation = (!record.token.is_empty()).then(|| token_marker(&record.token));
-                (name, generation)
+        self.registered_names().ok()?.into_iter().find(|name| {
+            self.load(name).is_ok_and(|record| {
+                record.is_cloud() && record.session_value.as_deref() == Some(session)
             })
         })
     }
@@ -3968,15 +3954,6 @@ exit 0
             Some("sub-worker")
         );
         assert_eq!(manager.agent_for_cloud_session("no-such-session"), None);
-        // #3060: the caller proof carries that same record's marker,
-        // never its raw token.
-        let token = manager.load("sub-worker").unwrap().token;
-        assert!(!token.is_empty());
-        assert_eq!(
-            manager.cloud_session_caller(SESSION),
-            Some(("sub-worker".to_owned(), Some(token_marker(&token))))
-        );
-        assert_eq!(manager.cloud_session_caller(""), None);
     }
 
     #[test]
