@@ -1,11 +1,10 @@
 ---
 title: 'merge-queue-early-red-receipt-cause: a donor receipt keeps the early-red failure lines, not only the log tail'
-status: closed
+status: open
 priority: 2
 issue_type: bug
 created_at: 2026-11-08T14:49:20.000000000+00:00
 updated_at: 2026-12-15T06:25:00-05:00
-closed_at: 2026-12-15T06:25:00-05:00
 ---
 
 # Description
@@ -35,3 +34,5 @@ Reported 2026-11-08 by a consumer's queue operator via the lead coordinator, and
 ## Resolution
 
 #1198 already added optional bounded `failure_lines` picked from the full log, with old receipts parsing empty and verdicts naming them before the tail. This slice adds `AssertionError` to the built-in patterns and makes the donor tail start on a line boundary, byte-safely. A chatty-teardown test pins FAILED, panic, and assert lines outside the tail. Whole-crate run is the integration gate's, not run in this light slice.
+
+Contract settled: `failure_lines` is a flat, deduplicated, first-40-unique-lines and 8 KiB bound, not per-node first panic or assert; forty unique earlier lines can crowd out a later node, and results rows remain the verdict. A final line longer than 16 KiB yields an empty tail and can lose a marker embedded in that line; separate marker lines survive. This issue stays open until the whole-crate integration gate is green.

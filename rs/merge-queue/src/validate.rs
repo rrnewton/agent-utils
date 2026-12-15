@@ -241,6 +241,9 @@ pub fn failure_lines(log_text: &str, extra: &[String]) -> Vec<String> {
         }
         if names_failure(line, extra) {
             let line = cut_line(line).to_owned();
+            if picked.contains(&line) {
+                continue;
+            }
             bytes += line.len() + 1;
             if bytes > MAX_FAILURE_BYTES && !picked.is_empty() {
                 break;

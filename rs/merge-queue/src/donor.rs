@@ -5477,6 +5477,11 @@ mod unit {
             red.verdict().failure_line,
             "run-script-tests: FAILED suite-9 (status 3)"
         );
+        let mut wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&red).unwrap()).unwrap();
+        wire.as_object_mut().unwrap().remove("failure_lines");
+        let old: Receipt = serde_json::from_value(wire).unwrap();
+        assert!(old.failure_lines.is_empty());
         red.failure_lines = Vec::new();
         red.log_tail = "FAILED node-1\n".to_owned();
         assert_eq!(red.verdict().failure_line, "FAILED node-1");

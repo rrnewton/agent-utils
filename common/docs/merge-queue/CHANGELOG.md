@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.4] - 2026-12-15
+
+### Fixed
+
+- Receipt failure lines are deduplicated inside their flat first-40-unique
+  and 8 KiB bound, so repeated teardown lines don't crowd out distinct
+  causes; receipts without the field still parse empty and fall back to the
+  tail (#1066 merge-queue-early-red-receipt-cause).
+
 ## [0.1.3] - 2026-12-15
 
 ### Fixed

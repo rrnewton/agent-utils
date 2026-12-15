@@ -8921,11 +8921,7 @@ impl<'a> Runner<'a> {
                 .filter(|v| v.failed().iter().any(|test| failed.contains(test)))
                 .map(|v| v.log.clone())
                 .collect();
-            let texts: Vec<String> = logs.iter().filter_map(|log| read_lossy(log)).collect();
-            crate::validate::failure_lines(
-                &texts.join("\n"),
-                &self.config.validator.failure_patterns,
-            )
+            ejection_failure_lines(&logs, &self.config.validator.failure_patterns)
         };
         if !failure_lines.is_empty() {
             text.push_str("\nFailure lines:\n");
@@ -10847,6 +10843,12 @@ fn local_verdict(ran: &Ran) -> crate::donor::Verdict {
     }
 }
 
+/// Failure lines an ejection report names, from deciding logs.
+fn ejection_failure_lines(logs: &[PathBuf], patterns: &[String]) -> Vec<String> {
+    let texts: Vec<String> = logs.iter().filter_map(|log| read_lossy(log)).collect();
+    crate::validate::failure_lines(&texts.join("\n"), patterns)
+}
+
 /// An accepted receipt read as a local validation's result; the log keeps its tail.
 fn receipt_ran(receipt: &crate::donor::Receipt, dir: &std::path::Path) -> Result<Ran, String> {
     let log = dir.join("run.log");
@@ -11362,6 +11364,47 @@ pub fn widen(state: &State) -> Result<RunReport, String> {
 #[cfg(test)]
 mod unit {
     use super::*;
+
+    #[test]
+    fn a_chatty_teardown_receipt_reaches_ejection_failure_lines() {
+        // #1066: full log -> receipt fields -> receipt_ran log -> the
+        // exact extraction the ejection report uses.
+        let mut log =
+            "FAILED node-1 test_a\nthread panicked at src/a.rs:9: boom\nAssertionError: nope\n"
+                .to_owned();
+        log.push_str(&"ABORT teardown line\n".repeat(1000));
+        let receipt = crate::donor::Receipt {
+            exit: Some(1),
+            failure_lines: crate::validate::failure_lines(&log, &[]),
+            log_tail: crate::validate::log_tail(&log, 16 * 1024).to_owned(),
+            ..crate::donor::Receipt::default()
+        };
+        assert!(!receipt.log_tail.contains("FAILED"));
+        let dir = std::env::temp_dir().join(format!("mq-receipt-1066-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ran = receipt_ran(&receipt, &dir).unwrap();
+        let lines = ejection_failure_lines(std::slice::from_ref(&ran.log), &[]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("FAILED node-1 test_a")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("panicked at src/a.rs:9")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("AssertionError: nope")),
+            "{lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn record(results: TestResults, exit: Option<i32>) -> ValidationRecord {
         ValidationRecord {
