@@ -10,6 +10,9 @@ Older changes are in the git history. If your team went down, start with the
 **agent-teams**
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).
 
+**wrkslots**
+- wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
+
 **docs**
 - A dreaming and wiki plan, [`ai_docs/plans/2026-12-14-dreaming-wiki.md`](ai_docs/plans/2026-12-14-dreaming-wiki.md), proposes four memory layers, markdown in git with owned FTS5 paragraph/section/article search, archived/ with the sliding window as an index, stable plus capped mutable AGENTS.md, and an eval before any claim it helps (#3101 dreaming-wiki).
 

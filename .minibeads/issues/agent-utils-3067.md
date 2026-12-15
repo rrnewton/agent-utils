@@ -48,3 +48,15 @@ precedes any cross-project or farm-container claim.
 - Wrapper-without-store and second-daemon cases covered by tests.
 - GC eviction observed or the budget corrected, trigger included.
 - No kache in farm v1.
+
+# Progress
+
+[spacecraft-preview] 2026-12-14, first slice (wrkslots 0.12.0): the Python
+full doctor kache section and identity/second-daemon/default-store/
+wrapper-without-store findings, fixture-tested; kache never invoked.
+Remaining, in order: P1 writer attribution and P2 GC trigger from source,
+budget/registered/GC in the section, the build-path refusal (owner
+decision on unverifiable identity), the Rust doctor half (Rust full-doctor
+parity is not exact today -- it also lacks proof-mirror, shared-submodule,
+worktree-config, and Eden findings -- so this was not silently diverged
+from), and ops retirement of the orphan after quiescence. Issue stays open.

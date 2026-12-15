@@ -55,7 +55,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, Protocol, TextIO, TypedDict, TypeVar, cast, overload
 
-from wrkslots import __version__, eden, imagecmd, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
+from wrkslots import __version__, eden, imagecmd, kachedoctor, privexec, sandbox, slotimage, sockdiag, supervise, unitproof, worktreesimage, yamlconfig
 
 VERSION = __version__
 
@@ -77262,6 +77262,38 @@ def _create_journal_hook_drift_findings(
     return findings
 
 
+def _kache_doctor(
+    config: Config,
+) -> tuple[dict[str, object], list[dict[str, object]]] | None:
+    """Kache store identity for the full doctor (#3067), opted-in only.
+
+    Off means no section and no /proc scan. The Rust doctor does not
+    carry this yet -- its full doctor already lacks the proof-mirror,
+    shared-submodule, worktree-config, and Eden findings the quick
+    list names -- so the Rust half is named on the issue, not silently
+    diverged from an exact parity that does not hold.
+    """
+
+    if config.kache != "opt-in":
+        return None
+
+    def runner(argv: list[str]) -> tuple[int, str] | None:
+        _count_subprocess()
+        return kachedoctor.run_systemctl(argv)
+
+    section, named = kachedoctor.inspect(
+        config.kache_store,
+        config.kache_daemon_unit,
+        config.sandbox_settings.env,
+        runner=runner,
+        scan_bound_seconds=_proc_scan_bound_seconds(config),
+    )
+    return section, [
+        _operational_finding(kind, None, config.machine, detail)
+        for kind, detail in named
+    ]
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     restore_memory_limit = _apply_scan_memory_limit(args)
     try:
@@ -77280,6 +77312,7 @@ _QUICK_SKIPPED = (
     "worktree-config findings",
     "harness-checkout findings",
     "Eden discovery and backing findings",
+    "kache store identity findings",
 )
 
 
@@ -77765,6 +77798,14 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                 "configuration.eden_host_cap",
             )
         )
+    kache = (
+        timed("kache", lambda: _kache_doctor(config))
+        if partial_detail is None and config.kache == "opt-in"
+        else None
+    )
+    kache_section = None if kache is None else kache[0]
+    if kache is not None:
+        findings.extend(kache[1])
     cap = config.max_active_slots
     wt_scope = (
         f"skipped: {config.worktrees_image_skipped}"
@@ -77789,6 +77830,7 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                     "layout": config.layout,
                     **({"worktrees_image": wt_scope} if wt_scope is not None else {}),
                     **({"eden": eden_section} if eden_section is not None else {}),
+                    **({"kache": kache_section} if kache_section is not None else {}),
                     **({"machine": machine_note} if machine_note is not None else {}),
                     **(
                         {"remote_ssh_commands": _remote_ssh_doctor_rows(config)}
@@ -77849,6 +77891,8 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                     f"in-image={eden_section['in_image']} "
                     f"total={eden_section['total']}"
                 )
+        if kache_section is not None:
+            print(kachedoctor.format_section(kache_section))
         if machine_note is not None:
             print(f"machine: {machine_note}")
         for ssh_row in _remote_ssh_doctor_rows(config):

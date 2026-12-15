@@ -1202,6 +1202,18 @@ per filesystem, so compiled artifacts deduplicate across slots while each slot k
 target root. Toggling kache on a populated root refuses by name, because cargo does not rebuild
 on a wrapper change: run `clean-caches --only <slot>` first.
 
+The Python full `doctor` checks that identity when kache is opted in: a `kache:` line (and JSON
+object) names the store, unit, daemon pid, and whether the daemon provably serves that store --
+`fd+env` when an open `index.db` and the daemon's `KACHE_*` environment agree, `env` when no
+index descriptor is open, `mismatch` or `unverifiable` otherwise; an inactive daemon is a field,
+not a finding. One bounded, same-uid `/proc` pass (only wrapper, `KACHE_*`, and slot keys are
+kept; counts are host-visible) also names a second daemon, an unheld default store, and
+wrappers without the configured store, grouped per session, plus this process and a
+`sandbox.env` wrapper. Kache itself is never invoked -- a bare probe can self-spawn a daemon --
+and diagnosis deletes and restarts nothing. `doctor --quick` skips the check by name, kache off
+pays no scan, and the Rust doctor does not carry it yet. Budget, registered bytes, and the GC
+trigger are not reported yet (#3067).
+
 ## Reclaim configured caches
 
 `clean-caches` operates only on directories selected by the configured global or per-repository

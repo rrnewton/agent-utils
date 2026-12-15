@@ -526,6 +526,7 @@ fn doctor_quick(
         "worktree-config findings",
         "harness-checkout findings",
         "Eden discovery and backing findings",
+        "kache store identity findings",
     ]);
     if !human {
         let quick_envelope = json!({
@@ -579,7 +580,7 @@ fn doctor_quick(
         ));
     }
     out.push_str(
-        "SKIPPED: storage census (filesystem and Git registration checks); identity drift; slot-image lock findings; owner liveness probes (rows report liveness unverifiable); proof-mirror findings; shared-submodule findings; worktree-config findings; harness-checkout findings; Eden discovery and backing findings\n",
+        "SKIPPED: storage census (filesystem and Git registration checks); identity drift; slot-image lock findings; owner liveness probes (rows report liveness unverifiable); proof-mirror findings; shared-submodule findings; worktree-config findings; harness-checkout findings; Eden discovery and backing findings; kache store identity findings\n",
     );
     out.push_str(&format!(
         "timing: total={total:.3}s slowest=total subprocesses=0\n"
