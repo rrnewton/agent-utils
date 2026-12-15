@@ -25,6 +25,16 @@
 //! 4. tells the coordinator, once, of the replies a restart held back as stale (#781
 //!    chat-no-stale-replies-on-restart; see `chat_runtime::HeldReply`), with the `chat held`
 //!    commands that send or drop each.
+//!
+//! The watch speaks only for a request this bridge admitted and still retains (#3093
+//! foreign-marker-miss). Every kind above starts from such a request: a candidate, a
+//! printed block attributed to one, or a screen block captured for one. Two bridges can read
+//! one agent's transcript, so a marker whose ID names no retained request is the other
+//! bridge's reply, a retired one, or a guessed number. It earns no log line here, no owner
+//! warning, no coordinator notice and no `reply-source.json` entry, so it cannot degrade
+//! this bridge's health either. Quiet is not acceptance: `chat reply` still refuses an ID
+//! no retained request was given, and the screen still reports an unavailable number in
+//! this bridge's range to the coordinator.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -66,14 +76,14 @@ struct Notice {
     tried_at_millis: Option<u64>,
 }
 
-/// A request whose reply block the coordinator's transcript holds while the bridge holds no
-/// reply to it.
+/// A request this bridge admitted and still retains, whose reply block the
+/// coordinator's transcript holds while the bridge holds no reply to it. There is no
+/// miss without such a request (#3093 foreign-marker-miss), so `key` is never empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Miss {
     pub(crate) key: String,
-    /// The assigned reply ID of the request (its printed ID when no request can be
-    /// named for it): the ID posting and resending use, never a continuation number
-    /// another request may own (#2205).
+    /// The assigned reply ID of the request: the ID posting and resending use, never a
+    /// continuation number another request may own (#2205).
     pub(crate) reply_id: String,
     /// The ID its marker lines carry, as printed; equal to `reply_id` except for a
     /// continuation block attributed to a request with a different assigned ID.
@@ -457,9 +467,10 @@ impl ReplySourceWatch {
             }
         };
         let mut misses = find_misses(&candidates, &state.transcript_blocks(), now, self.grace);
-        // Printed but never stored, for answered requests too and under IDs no request
-        // can be named for (#2205): `find_misses` only sees unanswered candidates, so a
-        // request whose first reply landed hid every later block from this watch.
+        // Printed but never stored, for answered requests too (#2205): `find_misses`
+        // only sees unanswered candidates, so a request whose first reply landed hid
+        // every later block from this watch. Every entry names a retained request, so
+        // another bridge's block in the same transcript never reaches here (#3093).
         match state.printed_unsent_blocks(now, self.grace) {
             Ok(unsent) => {
                 for entry in unsent {
@@ -469,7 +480,7 @@ impl ReplySourceWatch {
                     // A late continuation capture skipped (#2205, liaison 1532)
                     // is exempt: the watch, not capture, judges it, and it warns
                     // or posts - never silently.
-                    let continuation = !entry.key.is_empty() && entry.block_id != entry.reply_id;
+                    let continuation = entry.block_id != entry.reply_id;
                     let grace_millis = u64::try_from(self.grace.as_millis()).unwrap_or(u64::MAX);
                     if !continuation && entry.block_at_millis.saturating_add(grace_millis) < began {
                         continue;
@@ -640,50 +651,31 @@ impl ReplySourceWatch {
                 );
                 continue;
             }
-            // The block is the coordinator's own reply: it is posted from the transcript with a
-            // warning line, never left unsent until the coordinator resends it (#2420 C4,
-            // owner decision: warning at most, never hold). Only when it cannot be stored are
-            // the owner and the coordinator told, as before. A block no request can be named
-            // for (#2205) has no request to post to, so it is only told. Under forced
+            // The block is the coordinator's own reply to a request this bridge
+            // retains: it is posted from the transcript with a warning line, never
+            // left unsent until the coordinator resends it (#2420 C4, owner
+            // decision: warning at most, never hold). Only when it cannot be stored
+            // are the owner and the coordinator told, as before. Under forced
             // command-only replies (chat-fallback-dedup) `post_missed_block` stores
             // nothing, so every miss is only told: the coordinator is directed to the
             // `chat reply` command and the printed block is never posted.
-            if !miss.key.is_empty() && post_missed_block(state, miss, &blocks, now) {
+            if post_missed_block(state, miss, &blocks, now) {
                 continue;
             }
             let forced = state.forced_command_only();
-            let line = if miss.key.is_empty() {
-                format!(
-                    "the coordinator's transcript has held a reply block for reply ID {} \
-                     since {}, but no request can be named for that ID and the bridge \
-                     captured no reply to it",
-                    miss.reply_id,
-                    chat_runtime::utc_timestamp(miss.block_at_millis)
-                )
-            } else {
-                format!(
-                    "the coordinator's transcript has held a reply block for reply ID {} (request \
-                     {}) since {}, but the bridge captured no reply to it",
-                    miss.reply_id,
-                    miss.key.get(..12).unwrap_or(&miss.key),
-                    chat_runtime::utc_timestamp(miss.block_at_millis)
-                )
-            };
-            service_log(format_args!("agentctl: CAPTURE MISS: {line}"));
-            owner.push(if forced.is_some() && !miss.key.is_empty() {
+            service_log(format_args!(
+                "agentctl: CAPTURE MISS: the coordinator's transcript has held a reply block \
+                 for reply ID {} (request {}) since {}, but the bridge captured no reply to it",
+                miss.reply_id,
+                miss.key.get(..12).unwrap_or(&miss.key),
+                chat_runtime::utc_timestamp(miss.block_at_millis)
+            ));
+            owner.push(if forced.is_some() {
                 format!(
                     "[agentctl chat bridge] WARNING: {agent} printed a reply to your message (reply ID \
                      {}) {} min ago, but command-only replies are forced, so printed blocks \
                      are not captured and it was not posted. {agent} has been asked to send \
                      it with the chat reply command.",
-                    miss.reply_id,
-                    now.saturating_sub(miss.block_at_millis) / 60_000
-                )
-            } else if miss.key.is_empty() {
-                format!(
-                    "[agentctl chat bridge] WARNING: {agent} wrote a reply (reply ID {}) {} min ago, but \
-                     no request can be named for that ID and the bridge did not capture it, so \
-                     it was not posted.",
                     miss.reply_id,
                     now.saturating_sub(miss.block_at_millis) / 60_000
                 )
@@ -701,10 +693,7 @@ impl ReplySourceWatch {
                 Told {
                     miss: miss.clone(),
                     kind: Kind::Uncaptured,
-                    // No request can be named for an unattributed ID: the owner is
-                    // told above, and there is no request to prompt the coordinator
-                    // about (#2205).
-                    coordinator: miss.key.is_empty(),
+                    coordinator: false,
                     tried_at_millis: None,
                     attempts: 0,
                 },
@@ -1156,9 +1145,7 @@ impl ReplySourceWatch {
                     },
                     "reply_id": told.miss.reply_id,
                     "block_at_millis": told.miss.block_at_millis,
-                    // An unattributed block has no coordinator notice (nobody to
-                    // prompt), whatever the in-memory skip flag says (#2205).
-                    "coordinator_told": told.coordinator && !told.miss.key.is_empty(),
+                    "coordinator_told": told.coordinator,
                 })
             })
             .collect();

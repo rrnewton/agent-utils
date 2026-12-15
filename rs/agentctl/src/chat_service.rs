@@ -11098,6 +11098,19 @@ mod tests {
         (state, admission.new_request_keys.remove(0), root)
     }
 
+    /// One bridge of a pair that read one agent, with its own reply alias
+    /// range and one admitted request (#3093 foreign-marker-miss).
+    fn state_with_request_in_range(
+        first: u64,
+        last: u64,
+    ) -> (BridgeState, String, std::path::PathBuf) {
+        let (state, mut admission, root) = state_admitting_request_in_range(
+            Some("🤖"),
+            Some(chat_runtime::ReplyAliasRange { first, last }),
+        );
+        (state, admission.new_request_keys.remove(0), root)
+    }
+
     fn test_scratch_root() -> std::path::PathBuf {
         // Match the chat-runtime fixtures' optional scratch filesystem on slow hosts.
         std::env::var_os("AGENTCTL_CHAT_TEST_TMPDIR")
@@ -11110,6 +11123,17 @@ mod tests {
     /// commit is left unconfirmed.
     fn state_admitting_request(
         ack_reaction: Option<&str>,
+    ) -> (
+        BridgeState,
+        chat_runtime::BatchAdmission,
+        std::path::PathBuf,
+    ) {
+        state_admitting_request_in_range(ack_reaction, None)
+    }
+
+    fn state_admitting_request_in_range(
+        ack_reaction: Option<&str>,
+        reply_alias_range: Option<chat_runtime::ReplyAliasRange>,
     ) -> (
         BridgeState,
         chat_runtime::BatchAdmission,
@@ -11145,7 +11169,7 @@ mod tests {
                 reject_reaction: ReactionSetting::Inherit,
                 backend_configuration: None,
                 outbound_command: None,
-                reply_alias_range: None,
+                reply_alias_range,
                 slack_format: Some(SlackFormat::Markdown),
                 slack_format_by_channel: std::collections::BTreeMap::new(),
                 long_markdown_route: false,
@@ -20429,6 +20453,39 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fn settle(&mut self, _identifiers: &[String]) {}
     }
 
+    /// `state` following one transcript that holds `blocks`, for the
+    /// capture-miss watch (#3093 foreign-marker-miss). Two states given the
+    /// same blocks read the same agent transcript.
+    fn following_blocks(
+        state: BridgeState,
+        blocks: Vec<chat_runtime::TranscriptBlock>,
+    ) -> BridgeState {
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        state
+            .with_transcript_replies(Box::new(HeldBlocks(blocks)))
+            .with_reply_source(source)
+    }
+
+    fn transcript_block(
+        identifier: &str,
+        body: &str,
+        at_millis: u64,
+    ) -> chat_runtime::TranscriptBlock {
+        chat_runtime::TranscriptBlock {
+            identifier: identifier.into(),
+            body: body.into(),
+            at_millis: Some(at_millis),
+        }
+    }
+
     /// A followed transcript whose block appears at poll `from`, with any
     /// blocks put in `later` after it (#3055).
     #[derive(Debug)]
@@ -20862,6 +20919,219 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("second stored")
             .contains("second B"));
         assert!(roots.posts.is_empty(), "no warning: {:?}", roots.posts);
+        fs::remove_dir_all(root).ok();
+    }
+
+    // #3093 foreign-marker-miss: two bridges read the same agent transcript,
+    // and each transcript holds the other bridge's blocks beside its own. A
+    // bridge warned its owner that the other bridge's reply was not captured,
+    // because the printed-but-unsent check alarmed on every short ID it could
+    // name no request for. The watch now speaks only for a request this bridge
+    // admitted and still retains: each bridge posts its own assigned and
+    // continuation blocks, warns once about its own block it cannot store, and
+    // stays quiet about the other bridge's IDs, an unknown number in either
+    // range, and an unknown long ID. `chat reply` still refuses those IDs.
+    #[test]
+    fn two_bridges_on_one_transcript_warn_only_about_their_own_requests() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let mut bridges = Vec::new();
+        for (first, last, own, other, answer, continuation, other_answer) in [
+            (
+                1,
+                4_999,
+                "001",
+                "5001",
+                "answer for the first bridge",
+                "more for the first bridge",
+                "answer for the second bridge",
+            ),
+            (
+                5_001,
+                9_999,
+                "5001",
+                "001",
+                "answer for the second bridge",
+                "more for the second bridge",
+                "answer for the first bridge",
+            ),
+        ] {
+            let (state, key, root) = state_with_request_in_range(first, last);
+            state
+                .put_delivery_phase(&key, RequestPhase::Delivered, None)
+                .expect("delivered");
+            assert!(state
+                .prompt(&key, "")
+                .expect("prompt")
+                .contains(&format!("<CHAT_REPLY_{own}>")));
+            let delivered = state
+                .reply_reminder_candidates()
+                .expect("candidates")
+                .candidates
+                .remove(0)
+                .delivered_at_millis;
+            bridges.push((
+                state,
+                key,
+                root,
+                own,
+                other,
+                answer,
+                continuation,
+                other_answer,
+                delivered,
+            ));
+        }
+        let at = bridges
+            .iter()
+            .map(|bridge| bridge.8)
+            .max()
+            .expect("a delivery time");
+        // One transcript, read by both bridges. A marker line in a body is a
+        // block no store accepts, so each bridge keeps one genuine miss.
+        let blocks = vec![
+            transcript_block("001", "answer for the first bridge", at),
+            transcript_block("5001", "answer for the second bridge", at),
+            transcript_block("002", "more for the first bridge", at),
+            transcript_block("5002", "more for the second bridge", at),
+            transcript_block("001", "draft\n<CHAT_REPLY_009>\nfirst bridge", at),
+            transcript_block("5001", "draft\n<CHAT_REPLY_009>\nsecond bridge", at),
+            transcript_block("777", "a number no bridge assigned", at),
+            transcript_block("7777", "another number no bridge assigned", at),
+            transcript_block(
+                "1glbtIyB9sddh4NmJtZhiA_1",
+                "a long ID no bridge retains",
+                at,
+            ),
+        ];
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        for (state, key, root, own, other, answer, continuation, other_answer, _) in bridges {
+            let state = following_blocks(state, blocks.clone());
+            let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
+            let mut roots = RecordingRoots::default();
+            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            // Its own two blocks, and nothing the other bridge asked for.
+            let bodies = [1, 2].map(|ordinal| state.reply_body(&key, ordinal).expect("stored"));
+            assert!(bodies[0].contains(answer), "{bodies:?}");
+            assert!(bodies[1].contains(continuation), "{bodies:?}");
+            assert!(
+                bodies.iter().all(|body| !body.contains(other_answer)),
+                "{bodies:?}"
+            );
+            assert_eq!(
+                state.inspect_request(&key).expect("inspect")["replies"]
+                    .as_array()
+                    .expect("replies")
+                    .len(),
+                2
+            );
+            // One genuine warning, naming only its own request's reply ID.
+            assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+            let warning = &roots.posts[0].1;
+            assert!(warning.contains(&format!("reply ID {own}")), "{warning}");
+            for quiet in [other, "777", "7777", "1glbtIyB9sddh4NmJtZhiA_1"] {
+                assert!(!warning.contains(&format!("reply ID {quiet}")), "{warning}");
+            }
+            let record = state.reply_source_record().expect("recorded");
+            let misses = record["capture_misses"].as_array().expect("misses");
+            assert_eq!(misses.len(), 1, "{record}");
+            assert_eq!(misses[0]["key"], key.as_str(), "{record}");
+            assert_eq!(misses[0]["reply_id"], own, "{record}");
+            // A later scan of the same transcript warns nobody again.
+            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+            // Quiet in the watch is not acceptance: the reply command still
+            // refuses the other bridge's ID, by lookup and by request key.
+            let refused = reply(
+                &root,
+                &key,
+                other,
+                "not this bridge's",
+                &PostContext::unknown(),
+            )
+            .expect_err("another bridge's reply ID");
+            assert!(
+                refused
+                    .to_string()
+                    .contains("the reply ID is not one that this request's prompt gives"),
+                "{refused}"
+            );
+            let unknown = crate::chat_lookup::resolve(
+                &crate::chat_lookup::Query {
+                    state: Some(&root),
+                    name: None,
+                    reply_id: Some(other),
+                    registry: &root,
+                },
+                None,
+                None,
+                &|_| Ok(None),
+            )
+            .expect_err("another bridge's reply ID names no request here");
+            assert!(
+                unknown.contains("gave no request the reply ID"),
+                "{unknown}"
+            );
+            fs::remove_dir_all(root).ok();
+        }
+    }
+
+    // #3093 foreign-marker-miss: ownership is the retained request, not the
+    // alias range. A bridge with no range configured reads every number as
+    // one it could assign, so a range check alone would still leave it
+    // warning about another bridge's block and about a guessed number.
+    #[test]
+    fn a_bridge_with_no_alias_range_warns_only_about_requests_it_retains() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        assert!(state
+            .prompt(&key, "")
+            .expect("prompt")
+            .contains("<CHAT_REPLY_001>"));
+        let at = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0)
+            .delivered_at_millis;
+        let state = following_blocks(
+            state,
+            vec![
+                transcript_block("5001", "another bridge's answer", at),
+                transcript_block("777", "a guessed number", at),
+                transcript_block("1glbtIyB9sddh4NmJtZhiA_1", "a foreign long ID", at),
+                transcript_block("001", "draft\n<CHAT_REPLY_009>\nthis bridge", at),
+            ],
+        );
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace_and_began(Duration::ZERO, 0);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        // The one genuine miss is warned about; the rest earns no post and no
+        // record, so health is degraded by this bridge's reply alone.
+        assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
+        assert!(
+            roots.posts[0].1.contains("reply ID 001"),
+            "{:?}",
+            roots.posts
+        );
+        let record = state.reply_source_record().expect("recorded");
+        let misses = record["capture_misses"].as_array().expect("misses");
+        assert_eq!(misses.len(), 1, "{record}");
+        assert_eq!(misses[0]["key"], key.as_str(), "{record}");
+        assert_eq!(misses[0]["reply_id"], "001", "{record}");
         fs::remove_dir_all(root).ok();
     }
 
@@ -23680,7 +23950,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
 
     // #2205 guard: a sequential ID attaches only to the request whose run it continues
     // (the greatest assigned ID below it), never to an earlier request, and an ID below
-    // every assigned ID is captured for nobody: the watch alarms on it instead.
+    // every assigned ID is captured for nobody. The watch stays quiet about it too,
+    // because no retained request owns it (#3093 foreign-marker-miss).
     #[test]
     fn a_sequential_reply_id_attaches_only_to_the_run_it_continues() {
         let fixture = crate::subagents::tests::Fixture::new();
@@ -23900,8 +24171,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(capture.unknown_ids, ["002"], "{capture:?}");
     }
 
-    // #2205 alarm: an answered request's later printed-but-unsent block, and a block no
-    // request can be named for, are capture misses past the grace, so health degrades.
+    // #2205 alarm: an answered request's later printed-but-unsent block is a capture
+    // miss past the grace, so health degrades.
     #[test]
     fn a_printed_but_unsent_block_past_the_grace_alarms_even_after_a_first_reply() {
         let fixture = crate::subagents::tests::Fixture::new();

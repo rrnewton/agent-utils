@@ -852,6 +852,22 @@ A marker prompt never names the reply command, with or without
 prompt is only a bound-thread agent, which no reader follows yet (#3073
 bound-thread-reply-reader), or operator-forced command-only replies.
 
+Capture-miss ownership is the same on every transcript source above (#3093
+foreign-marker-miss; `printed_unsent_blocks` and `transcript_block_nonces`
+in `rs/agentctl/src/chat_runtime.rs`, the watch in
+`rs/agentctl/src/chat_service/reply_source.rs`). The Rust watch warns only
+about a request its own bridge admitted and still retains, whether the blocks
+came from a Claude Code, Codex or Muse transcript, a headless event log, or
+a session history. A marker naming no retained request, such as the other
+bridge's reply when two bridges read one agent, earns no warning and no
+health entry, with or without an alias range; an unassigned number outside
+the range continues no run here either. An unknown TUI has no transcript
+blocks for the watch to judge, and its screen still reports an unavailable
+number in the bridge's range. `chat reply` refuses an unretained ID on every
+harness.
+The Python edition has no chat transcript watch, so only its version copy
+moves.
+
 Idle measurement (#2990 agentctl-idle-measurement) reads turn ends from
 the same sources: Claude Code main-chain `turn_duration` and API-error
 ends, Codex `task_complete` and `turn_aborted`, Muse every run terminal,

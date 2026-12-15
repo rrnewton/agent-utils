@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.23.1] - 2026-12-15
+
+### Fixed
+
+- The chat capture-miss watch speaks only for a request its own bridge admitted and still retains, so a bridge no longer warns its owner that another bridge's reply was not sent when both read one agent's transcript (#3093 foreign-marker-miss). A marker naming no retained request, such as a foreign, retired, unknown or guessed ID, earns no warning, no coordinator notice and no health entry, with or without an alias range; an unassigned number outside the range also continues no transcript run here. A genuine miss for a retained request still posts from the transcript or warns once, including an answered request's continuation and a forced command-only block, and `chat reply` still refuses an ID no retained request was given. Rust chat only; the Python version copy moves with it.
+
 ## [0.23.0] - 2026-12-15
 
 ### Fixed

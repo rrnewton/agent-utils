@@ -1375,25 +1375,39 @@ bridge never waits for them. A transcript found only by its content is read but 
 bound. At each scan the bridge also looks for capture misses: a request
 delivered and not answered whose reply block the transcript has held for 2
 minutes or more; a printed block that was never stored, for an answered
-request too or under a number no request can be named for; and a request that
-was never printed at all, when its turn has ended with tool calls after its
-delivery and no reply block for it (a reply written only in thinking is never
-printed). A held block is posted from the transcript with a warning line;
-the rest are warned about, never held or dropped. A never-printed
-miss is rechecked against a fresh transcript poll before its warning is
-built, and again before the coordinator notice is typed, so a timed reply
-printed while a slow step ran, with capture still behind it, is not called
-not sent (#3055). A block with no time defers that warning by the 2-minute
-grace from when the watch first saw it. No transcript capture stores such a
-block, so the screen is given that grace first, and a request still
-unanswered after it is warned about. Each is logged as
-`CAPTURE MISS`, posted to the channel once
-as an `[agentctl chat bridge] WARNING:` notice in italics, and, when a request can be named for it, told once to the coordinator, as a reply
+request too; and a request that was never printed at all, when its turn has
+ended with tool calls after its delivery and no reply block for it (a reply
+written only in thinking is never printed). A held block is posted from the
+transcript with a warning line; the rest are warned about, never held or
+dropped. A never-printed miss is rechecked against a fresh transcript poll
+before its warning is built, and again before the coordinator notice is
+typed, so a timed reply printed while a slow step ran, with capture still
+behind it, is not called not sent (#3055). A block with no time defers that
+warning by the 2-minute grace from when the watch first saw it. No transcript
+capture stores such a block, so the screen is given that grace first, and a
+request still unanswered after it is warned about. Each is logged as
+`CAPTURE MISS`, posted to the channel once as an `[agentctl chat bridge]
+WARNING:` notice in italics, and, a historical late continuation of an
+answered thread aside, told once to the coordinator, as a reply
 reminder is typed (only while it is ready, never behind another prompt), with
 the `chat reply` command that sends the reply; a notice it was not given is
-tried again at most every minute while the miss lasts. The bridge records where
-reply text comes from, and the current misses, in `reply-source.json` in its
-state directory.
+tried again at most every minute while the miss lasts. The bridge records
+where reply text comes from, and the current misses, in `reply-source.json`
+in its state directory.
+
+Every capture miss names a request this bridge admitted and still retains
+(#3093 foreign-marker-miss), by its assigned short ID, a number continuing
+its run, or its long ID. Two bridges can read one agent's transcript, so a
+marker whose ID names no retained request is not a reply this bridge missed:
+it belongs to the other bridge, to a request that was retired or forgotten,
+or to a number the agent guessed. The watch leaves it alone entirely, with
+no warning, no coordinator notice and no entry in `reply-source.json`, so it
+cannot degrade this bridge's health. The retained request decides it, not
+the alias range, because a bridge with no range configured could have
+assigned any number. Quiet is not acceptance. `chat reply` still refuses an
+ID no retained request was given, and a capture of the screen still reports
+an unavailable number in this bridge's own range to the coordinator, as
+below.
 
 The transcript followed is always the current target's (#852
 unknown-tui-bridge). A `chat repoint` drops everything read of the previous
@@ -1882,11 +1896,15 @@ its own in its configuration, with no two ranges overlapping:
 numbers in its range, starting at `first` if its counter has not reached it, and
 once it has assigned `last`, its prompts give long reply IDs. A marker under a
 number outside the range is another bridge's: the bridge does not post, report,
-or skip it. A number it assigned before the range was set or changed still names
-its request. Absent, every number is the bridge's own, as before. Long reply IDs
-carry no bridge, so a long ID under another bridge's nonce is still reported.
-For a state directory that already exists, add the key to its `bridge.json`
-while no service runs on it.
+or skip it, on the screen or in the transcript. In the transcript it continues
+no run here either, however far a run's ceiling reaches, and the capture-miss
+watch says nothing about it (#3093 foreign-marker-miss). A number it assigned
+before the range was set or changed still names its request. Absent, every
+number is one the bridge could assign, as before, but the watch still speaks
+only for a retained request. Long reply IDs carry no bridge, so a long ID under
+another bridge's nonce is still reported from the screen; the watch leaves it
+alone, because no retained request owns it. For a state directory that already
+exists, add the key to its `bridge.json` while no service runs on it.
 
 Just before it writes a prompt that gives a request its number, the bridge reads
 the agent's pane, as described above, and skips every number that the read shows
@@ -2578,9 +2596,10 @@ key). While forced, prompts give only the `chat reply` command and no reply
 block is captured from the transcript or the screen, including the startup
 recovery scan; blocks printed anyway are not captured, and a reminder and a
 mid-turn notice give the command as the way to reply instead of asking for
-marker lines. The capture-miss watch warns
-about such a block and directs the coordinator to the `chat reply` command
-instead of posting the block from the transcript. A `chat repoint` keeps
+marker lines. The capture-miss watch warns about such a block for a request
+this bridge retains, and directs the coordinator to the `chat reply` command
+instead of posting the block from the transcript. A block for another bridge's
+request earns no warning here either. A `chat repoint` keeps
 the forced mode, whichever switch forced it. Replies sent with `chat
 reply` still store and post, once each. `chat status` records the mode with
 the reason `commanded only by run flag` or `commanded only by bridge

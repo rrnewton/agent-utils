@@ -1035,7 +1035,9 @@ impl BridgeConfiguration {
 /// type into the same coordinator pane each read every reply block in it, so each is given a
 /// range of its own that no other overlaps. A marker under a number outside the range is another
 /// bridge's: it is neither reported to the agent as matching no request nor skipped by the
-/// counter. A number the bridge assigned before its range changed still names its request.
+/// counter, it continues no transcript run here, and the capture-miss watch says nothing about
+/// it (#3093 foreign-marker-miss). A number the bridge assigned before its range changed still
+/// names its request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ReplyAliasRange {
     /// The lowest number assigned; at least 1.
@@ -6364,13 +6366,16 @@ pub(crate) struct TranscriptBlock {
 }
 
 /// One reply block the transcript holds while the bridge holds no reply with its text
-/// (#2205): printed but never captured. `key` is empty when no request can be named for
-/// its ID: such a block is alarmed, never guessed onto a request.
+/// (#2205): printed but never captured, for a request this bridge admitted and still
+/// retains. A block whose ID names no such request is never one of these (#3093
+/// foreign-marker-miss): two bridges can read one agent's transcript, so that block is
+/// another bridge's reply, or a guessed number, and this bridge neither posts it nor
+/// warns about it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PrintedUnsent {
     pub(crate) key: String,
-    /// The assigned reply ID of the request it was attributed to (its own ID when
-    /// no request can be named for it): the ID posting and resending must use.
+    /// The assigned reply ID of the request it was attributed to: the ID posting and
+    /// resending must use.
     pub(crate) reply_id: String,
     /// The ID its marker lines carry, as printed, when attribution named a request
     /// whose assigned ID differs (a continuation number); else its `reply_id`.
@@ -8426,11 +8431,16 @@ impl BridgeState {
 
     /// Every reply block the transcript holds, at least `grace` old at `now_millis`, that no
     /// capture stored (#2205 agentctl-chat-headless-midturn-replies-lost): a block addressed
-    /// to a delivered request (by its assigned ID, a sequential ID continuing its run, or
-    /// its nonce ID) whose text that request does not hold, and a block under a short ID no
-    /// request can be named for, whose text no delivered request holds. The second kind
-    /// names no request (`key` empty): it is alarmed, never guessed onto one. A block with
-    /// no time, or younger than the grace, is never judged.
+    /// to a delivered request this bridge admitted and still retains (by its assigned ID, a
+    /// sequential ID continuing its run, or its nonce ID) whose text that request does not
+    /// hold. A block whose ID names no such request is left alone (#3093
+    /// foreign-marker-miss). Two bridges can read one agent's transcript, so an ID this
+    /// bridge never gave out is the other bridge's request, a retired or forgotten one, or a
+    /// number the agent guessed; none of those is a reply this bridge missed, and warning
+    /// about one told an owner that a reply posted correctly elsewhere was not sent. The
+    /// alias range cannot decide it alone, because a bridge with no range configured could
+    /// have assigned any number, so the retained request is the proof. A block with no time,
+    /// or younger than the grace, is never judged.
     pub(crate) fn printed_unsent_blocks(
         &self,
         now_millis: u64,
@@ -8481,69 +8491,52 @@ impl BridgeState {
             &aliases,
         );
         let transcript = self.transcript_blocks();
-        let block_nonces = transcript_block_nonces(&transcript, &known_nonces, &aliases, &started);
+        let block_nonces = transcript_block_nonces(
+            &transcript,
+            &known_nonces,
+            &aliases,
+            &self.config.reply_alias_numbers(),
+            &started,
+        );
         let mut unsent: Vec<PrintedUnsent> = Vec::new();
         for (block, named) in transcript.iter().zip(&block_nonces) {
             let Some(at) = block.at_millis else { continue };
             if now_millis.saturating_sub(at) < grace {
                 continue;
             }
-            match *named {
-                Some(nonce) => {
-                    let Some(record) = by_nonce.get(nonce) else {
-                        continue;
-                    };
-                    if record.reply_closed
-                        || record.phase != RequestPhase::Delivered
-                        || record
-                            .delivered_at_millis
-                            .is_none_or(|delivered| at < delivered)
-                    {
-                        continue;
-                    }
-                    // The capture gate's view (chat-fallback-dedup): a block held joined,
-                    // split, in parts or under a warning is held, not unsent.
-                    if index_for(&mut indexes, self, record).matches(&block.body) {
-                        continue;
-                    }
-                    // Posting and resending use the request's assigned ID, never the
-                    // printed continuation number, which another request may own (#2205).
-                    let assigned = aliases
-                        .iter()
-                        .find(|(_, nonce)| nonce.as_str() == record.reply_nonce)
-                        .map(|(identifier, _)| identifier.clone());
-                    unsent.push(PrintedUnsent {
-                        key: record.key.clone(),
-                        reply_id: assigned.unwrap_or_else(|| block.identifier.clone()),
-                        block_id: block.identifier.clone(),
-                        body_digest: transcript_digest_hex(&record.key, &block.body),
-                        answered: record.next_reply_ordinal > 1,
-                        block_at_millis: at,
-                    });
-                }
-                None => {
-                    if parse_reply_alias(&block.identifier).is_none() {
-                        continue;
-                    }
-                    let held_anywhere = records
-                        .iter()
-                        .map(|(record, _)| record)
-                        .filter(|record| {
-                            !record.reply_closed && record.phase == RequestPhase::Delivered
-                        })
-                        .any(|record| index_for(&mut indexes, self, record).matches(&block.body));
-                    if !held_anywhere {
-                        unsent.push(PrintedUnsent {
-                            key: String::new(),
-                            reply_id: block.identifier.clone(),
-                            block_id: block.identifier.clone(),
-                            body_digest: transcript_digest_hex("", &block.body),
-                            answered: false,
-                            block_at_millis: at,
-                        });
-                    }
-                }
+            // No retained request, no miss (#3093 foreign-marker-miss): a
+            // retired route names a nonce `by_nonce` does not hold, and an ID
+            // this bridge never gave out names nobody at all.
+            let Some(record) = (*named).and_then(|nonce| by_nonce.get(nonce)) else {
+                continue;
+            };
+            if record.reply_closed
+                || record.phase != RequestPhase::Delivered
+                || record
+                    .delivered_at_millis
+                    .is_none_or(|delivered| at < delivered)
+            {
+                continue;
             }
+            // The capture gate's view (chat-fallback-dedup): a block held joined,
+            // split, in parts or under a warning is held, not unsent.
+            if index_for(&mut indexes, self, record).matches(&block.body) {
+                continue;
+            }
+            // Posting and resending use the request's assigned ID, never the
+            // printed continuation number, which another request may own (#2205).
+            let assigned = aliases
+                .iter()
+                .find(|(_, nonce)| nonce.as_str() == record.reply_nonce)
+                .map(|(identifier, _)| identifier.clone());
+            unsent.push(PrintedUnsent {
+                key: record.key.clone(),
+                reply_id: assigned.unwrap_or_else(|| block.identifier.clone()),
+                block_id: block.identifier.clone(),
+                body_digest: transcript_digest_hex(&record.key, &block.body),
+                answered: record.next_reply_ordinal > 1,
+                block_at_millis: at,
+            });
         }
         unsent.sort_by_key(|entry| entry.block_at_millis);
         // One entry per printed block: same ID at the same time is the same block
@@ -8582,7 +8575,13 @@ impl BridgeState {
             &aliases,
         );
         let transcript = self.transcript_blocks();
-        let block_nonces = transcript_block_nonces(&transcript, &known_nonces, &aliases, &started);
+        let block_nonces = transcript_block_nonces(
+            &transcript,
+            &known_nonces,
+            &aliases,
+            &self.config.reply_alias_numbers(),
+            &started,
+        );
         // One dedup index per record, as in `printed_unsent_blocks` (chat-fallback-dedup).
         let mut indexes: BTreeMap<String, StoredBodyIndex> = BTreeMap::new();
         let mut found = Vec::new();
@@ -14480,6 +14479,7 @@ and the replies captured for them. The provider's own thread is the complete rec
                 open_since: &open_since,
                 expected_nonces: &known_nonces,
                 aliases: &aliases,
+                alias_numbers: &self.config.reply_alias_numbers(),
                 settled: &settled,
                 started: &started,
                 began_at_millis: self.began_at_millis,
@@ -14490,6 +14490,7 @@ and the replies captured for them. The provider's own thread is the complete rec
             &transcript,
             &known_nonces,
             &aliases,
+            &self.config.reply_alias_numbers(),
             &started,
         ));
         let burned = alias_record
@@ -17197,6 +17198,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 open_since: &open_since,
                 expected_nonces: &expected,
                 aliases: &all_aliases,
+                alias_numbers: &self.config.reply_alias_numbers(),
                 settled: &settled,
                 started: &started,
                 began_at_millis: self.began_at_millis,
@@ -17211,6 +17213,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             &transcript,
             &expected,
             &all_aliases,
+            &self.config.reply_alias_numbers(),
             &started,
         ));
         let burned = aliases
@@ -24718,16 +24721,26 @@ fn started_runs(
 /// [`started_runs`]), and it is the
 /// next number in that run, with no gap. Anything else names no request: a
 /// guessed or quoted number is never attached by guessing, on the screen or
-/// in the transcript, and the capture-miss watch alarms on it instead. Only
-/// the transcript is read this way: a screen still reports such a number as
-/// matching no request, so a quoted or stale block there is never sent.
-/// `aliases` is the FULL assignment (every request's), never one request's:
-/// a number assigned to another request names that request, not this one's
-/// continuation, however the capture is scoped.
+/// in the transcript, and the capture-miss watch stays quiet about it too
+/// (#3093 foreign-marker-miss). Only the transcript is read this way: a
+/// screen still reports such a number as matching no request, so a quoted or
+/// stale block there is never sent. `aliases` is the FULL assignment (every
+/// request's), never one request's: a number assigned to another request
+/// names that request, not this one's continuation, however the capture is
+/// scoped.
+///
+/// A number assigned to no request and outside `alias_numbers`, this bridge's
+/// reply alias range, is another bridge's, so it continues no run here
+/// either: without that check a run whose stored parts inflated its ceiling
+/// past the end of its range could claim the other bridge's first number, and
+/// capture would post it and burn it. A number this bridge assigned before
+/// its range was set or changed still names its request, because `aliases`
+/// is read first.
 fn transcript_block_nonces<'a>(
     transcript: &[TranscriptBlock],
     expected_nonces: &'a BTreeSet<String>,
     aliases: &BTreeMap<String, String>,
+    alias_numbers: &RangeInclusive<u64>,
     started: &BTreeMap<String, u64>,
 ) -> Vec<Option<&'a str>> {
     let mut running: BTreeSet<&str> = started.keys().map(String::as_str).collect();
@@ -24762,6 +24775,11 @@ fn transcript_block_nonces<'a>(
                 return Some(nonce);
             }
             if let Some(number) = parse_reply_alias(identifier) {
+                // Another bridge's number, assigned to no request here: it
+                // continues nothing, however far a run's ceiling reaches.
+                if !alias_numbers.contains(&number) {
+                    return None;
+                }
                 let predecessor = aliases
                     .iter()
                     .filter_map(|(assigned_id, nonce)| {
@@ -24800,9 +24818,10 @@ fn continuation_numbers(
     transcript: &[TranscriptBlock],
     expected_nonces: &BTreeSet<String>,
     aliases: &BTreeMap<String, String>,
+    alias_numbers: &RangeInclusive<u64>,
     started: &BTreeMap<String, u64>,
 ) -> BTreeSet<u64> {
-    transcript_block_nonces(transcript, expected_nonces, aliases, started)
+    transcript_block_nonces(transcript, expected_nonces, aliases, alias_numbers, started)
         .iter()
         .zip(transcript)
         .filter_map(|(named, block)| {
@@ -24819,12 +24838,13 @@ fn continuation_numbers(
 
 /// Which transcript blocks count for one capture, and for which request: the open
 /// requests with the moment each became answerable, every known nonce, the assigned
-/// reply aliases, the blocks a capture settled already, and the requests whose run
-/// has started (#2205).
+/// reply aliases, this bridge's reply alias range, the blocks a capture settled
+/// already, and the requests whose run has started (#2205).
 struct TranscriptAttribution<'a> {
     open_since: &'a BTreeMap<String, (String, u64)>,
     expected_nonces: &'a BTreeSet<String>,
     aliases: &'a BTreeMap<String, String>,
+    alias_numbers: &'a RangeInclusive<u64>,
     settled: &'a BTreeSet<[u8; 32]>,
     started: &'a BTreeMap<String, u64>,
     /// When this process opened the state: blocks written before it are late.
@@ -24863,6 +24883,7 @@ fn merge_transcript_blocks(
         transcript,
         attribution.expected_nonces,
         attribution.aliases,
+        attribution.alias_numbers,
         attribution.started,
     );
     let candidates: Vec<(&str, &TranscriptBlock, bool)> = transcript
@@ -46940,13 +46961,13 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
             transcript_block("002", "the next reply", Some(20)),
         ];
         assert_eq!(
-            transcript_block_nonces(&blocks, &expected, &aliases, &started),
+            transcript_block_nonces(&blocks, &expected, &aliases, &(1..=u64::MAX), &started),
             [Some("nonce-a"), Some("nonce-a")]
         );
         // Past the ceiling names nobody, and an unstarted run names nobody.
         let blocks = vec![transcript_block("004", "too far", Some(30))];
         assert_eq!(
-            transcript_block_nonces(&blocks, &expected, &aliases, &started),
+            transcript_block_nonces(&blocks, &expected, &aliases, &(1..=u64::MAX), &started),
             [None]
         );
         assert_eq!(
@@ -46954,9 +46975,26 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
                 &[transcript_block("002", "no run", Some(20))],
                 &expected,
                 &aliases,
+                &(1..=u64::MAX),
                 &BTreeMap::new()
             ),
             [None]
+        );
+        // #3093 foreign-marker-miss: the same inflated ceiling never claims a
+        // number past this bridge's range, which is where another bridge's
+        // numbers start. A number assigned before the range was set still
+        // names its request, in that range and outside it.
+        let blocks = vec![
+            transcript_block("001", "a long first reply", Some(10)),
+            transcript_block("002", "the other bridge's first number", Some(20)),
+        ];
+        assert_eq!(
+            transcript_block_nonces(&blocks, &expected, &aliases, &(1..=1), &started),
+            [Some("nonce-a"), None]
+        );
+        assert_eq!(
+            transcript_block_nonces(&blocks, &expected, &aliases, &(5_001..=9_999), &started),
+            [Some("nonce-a"), None]
         );
     }
 
