@@ -1849,17 +1849,19 @@ pub fn turnover(
                 let defer_check: Option<super::refresh::DeferCheck> =
                     options.exclude_window.clone().map(|window| {
                         let held = std::sync::Arc::clone(&deferred_in_refresh);
-                        std::sync::Arc::new(move |host: &dyn Host, _service: &Service| {
-                            let checked = window.check(host.now())?;
-                            if checked.detail.is_some() {
-                                if let Ok(mut held) = held.lock() {
-                                    if held.is_none() {
-                                        *held = Some(checked.clone());
+                        let check: super::refresh::DeferCheck =
+                            std::sync::Arc::new(move |host: &dyn Host, _service: &Service| {
+                                let checked = window.check(host.now())?;
+                                if checked.detail.is_some() {
+                                    if let Ok(mut held) = held.lock() {
+                                        if held.is_none() {
+                                            *held = Some(checked.clone());
+                                        }
                                     }
                                 }
-                            }
-                            Ok(checked.detail)
-                        })
+                                Ok(checked.detail)
+                            });
+                        check
                     });
                 let refresh_options = RefreshOptions {
                     snapshot: snapshot.clone(),
