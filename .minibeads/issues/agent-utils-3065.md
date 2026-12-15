@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - farmd
 created_at: 2026-12-14T21:46:08+00:00
-updated_at: 2026-12-15T09:28:47+00:00
+updated_at: 2026-12-15T10:19:02+00:00
 ---
 
 # Description
@@ -475,3 +475,53 @@ claim; peak versus final scratch measurement and the one cold consumer
 job that sizes it; normalisation-on if the kache measurement only pays
 that way; device cacheability before cache wiring. Slice 1 above needs
 none of these.
+
+### Slice 1 built, 2026-12-15
+
+[spacecraft-preview] Implemented in farmd 0.11.0, with one ordering
+departure from the contract above recorded below. Authored light and
+unrun; integration then ran only the exact doctor tests (6 unit, 2
+binary) and clippy on the farmd lib, binary, and that test, all green
+— no gate or live doctor — and this issue stays open on the decisions
+above regardless. `doctor --config` prints read-only storage
+lines (`rs/farmd/src/doctor_storage.rs`) for `state_dir`, bundles
+(quota or off), attempts, and each distinct profile `storage_root`
+with the profiles sharing it, plus a podman or docker profile
+without one named as the runtime's resolved store (that profile's
+report names it when the runtime answers), shared and unbounded;
+the contract's "already in that profile's doctor report" premise is
+false for an oci-runner (no `storage_root` is possible and its report
+resolves no store), so its line says the store is not configured and
+farmd does not resolve it, unbounded, jobs refusing anyway. Present
+or missing with `st_dev` and `statvfs` capacity and available bytes through
+`image_gc.rs`'s one wrapper (its reading errors generalised to
+`filesystem-statvfs` / `filesystem-path`; the GC policy stays
+unwired), and the arithmetic once. The ordering departure: the
+contract above said after the governor lines, but the lines as built
+and cold-reviewed print before the governed quota probe, which since
+#3079 farmd-doctor-state-permissions may create an absent `state_dir`
+mode 700, so "missing, never created" holds for the lines and
+`missing` is the state as found, not a claim about doctor whole (the
+contract's governed `disk_quota: "none"` and absent pinned `fuse2fs`
+fixtures cannot load a config at all, so neither is tested). One
+reading the contract did leave to the builder: the bounded
+worst case is priced as `disk_bytes + bundle_cache_bytes` where
+attempts and bundles share a `st_dev` and as its two parts where a
+mount splits them or an identity is unreadable (need-aware: cache
+off prices attempts alone, and a readable part is never discarded
+for the other part's unknown), with an attempt whose custody was
+never proven removed named outside it beside checkout, setup, log, and the image
+store. `storage-available-under-worst-case` and
+`storage-available-unknown` are findings only — the function returns
+lines, no verdict — nothing walks a tree, and there is no
+compiler-cache or environment line. Fixture tests (governed
+cache on at and one byte under the sum, cache off, ungoverned wording,
+missing `state_dir` from its ancestor and not created, shared versus
+distinct roots, profiles without one including an oci-runner with an
+explicit binary, a split filesystem, unreadable `statvfs`, and
+cache-off unreadable bundles with ample and tight attempts), bare
+doctor pinned byte for byte through the binary, and a missing-tier
+config doctor that neither creates nor fails. Docs in the help, user
+guide, operations, quickstart, and changelog. Not slice 1 and not built: admission disk floor, scratch
+measurement, cache reserved in admission, image-GC wiring, any tier,
+`privileged`, or cache config field.

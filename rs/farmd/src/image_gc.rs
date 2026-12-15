@@ -91,10 +91,10 @@ impl ImageGcPolicy {
     }
 }
 
-/// One `statvfs` reading of the cache filesystem. `used` is capacity
-/// less free blocks, so reserved blocks count as used; `available` is
-/// what an unprivileged pull may actually write, which is the number
-/// admission prices.
+/// One `statvfs` reading of a filesystem. `used` is capacity less
+/// free blocks, so reserved blocks count as used; `available` is
+/// what an unprivileged writer may actually write, which is the
+/// number admission and doctor price.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FilesystemUsage {
     capacity_bytes: u64,
@@ -140,13 +140,15 @@ impl FilesystemUsage {
     }
 }
 
-fn statvfs(root: &Path) -> Result<FilesystemUsage, String> {
+/// One `statvfs` reading of `root`'s filesystem, shared with doctor's
+/// storage lines so the tree carries one wrapper, not two.
+pub(crate) fn statvfs(root: &Path) -> Result<FilesystemUsage, String> {
     let c = std::ffi::CString::new(root.as_os_str().as_bytes())
-        .map_err(|_| format!("image-cache-path: {} carries a NUL", root.display()))?;
+        .map_err(|_| format!("filesystem-path: {} carries a NUL", root.display()))?;
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
         return Err(format!(
-            "image-cache-statvfs: {}: {}",
+            "filesystem-statvfs: {}: {}",
             root.display(),
             std::io::Error::last_os_error()
         ));
@@ -160,7 +162,7 @@ fn statvfs(root: &Path) -> Result<FilesystemUsage, String> {
         capacity.saturating_sub(bytes(s.f_bfree)),
         bytes(s.f_bavail).min(bytes(s.f_bfree)),
     )
-    .map_err(|e| format!("image-cache-statvfs: {}: {e}", root.display()))
+    .map_err(|e| format!("filesystem-statvfs: {}: {e}", root.display()))
 }
 
 /// A dedicated cache filesystem, proved rather than configured: the
@@ -778,7 +780,7 @@ mod tests {
                 if readings == 1 {
                     FilesystemUsage::new(1000, 900, 100)
                 } else {
-                    Err("image-cache-statvfs: gone".into())
+                    Err("filesystem-statvfs: gone".into())
                 }
             },
             &mut f,

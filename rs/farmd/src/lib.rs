@@ -61,6 +61,8 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// Read-only storage lines for `doctor --config`.
+pub(crate) mod doctor_storage;
 /// Bounded read-only health snapshot (`farmd/health/v1`).
 pub(crate) mod health;
 

@@ -5,6 +5,40 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.11.0] - 2026-12-15
+
+### Added
+
+- Read-only storage lines in `doctor --config` (#3065
+  passive-worker-tiers, slice 1). One line per tier the config names
+  — `state_dir`, bundles (quota or off), attempts, and each distinct
+  profile `storage_root` with the profiles sharing it — present or
+  missing (the lines create nothing; a missing tier's filesystem is
+  its nearest existing ancestor's, said as such, and they print
+  before the governed probe may create an absent `state_dir`), with
+  `st_dev` and `statvfs` capacity and available bytes read through
+  the image-GC module's one `statvfs` wrapper, whose GC policy stays
+  unwired (its reading errors are now `filesystem-statvfs` /
+  `filesystem-path`, since the reader is no longer the cache's
+  alone). A podman or docker profile without a `storage_root` is
+  the runtime's resolved store (that profile's report names it when
+  the runtime answers), shared and unbounded by farmd; an
+  oci-runner's store is not configured and farmd does not resolve
+  it, unbounded, and its jobs refuse anyway. The arithmetic is
+  stated once: governed, a bounded worst case of
+  `disk_bytes + bundle_cache_bytes` with running checkout, setup,
+  and log, the image store, and unproven custody outside it, priced
+  as a sum on one filesystem and as its two parts where a mount
+  splits attempts from bundles or an identity is unreadable (cache
+  off, attempts alone); ungoverned, no hard disk quota,
+  declarations are accounting and retention is 20 directories of any
+  size. Available bytes under the bounded worst case are
+  `storage-available-under-worst-case`, a named finding and never a
+  doctor failure, and an unreadable reading is
+  `storage-available-unknown`. Nothing walks attempts or bundles,
+  no compiler-cache or environment line exists, no config, wire, or
+  admission change rides along, and bare `doctor` is byte-identical.
+
 ## [0.10.1] - 2026-12-15
 
 ### Fixed

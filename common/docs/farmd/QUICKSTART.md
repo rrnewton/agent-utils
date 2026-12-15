@@ -213,8 +213,11 @@ not wide-area proof.
   governed Docker/egress/`host` containers refuse by name.
 - `farmd doctor --config FILE` starts no job or container and pulls
   nothing. It inspects configured runtimes and images and names the gaps
-  it can see. It does not prove SSH, the server, Git, a profile program,
-  or a real job.
+  it can see, and prints read-only storage lines for the config's tiers
+  (present or missing, filesystem, capacity and available bytes, and
+  the worst-case arithmetic; available bytes under the bounded worst
+  case are a finding, not a failure). It does not prove SSH, the
+  server, Git, a profile program, or a real job.
 - `farmd health`, with the reference options or `--backend-config FILE`,
   prints one bounded, read-only `farmd/health/v1` JSON snapshot (exit 0
   ok, 2 degraded, 3 unavailable, 1 usage). Poll it no oftener than every

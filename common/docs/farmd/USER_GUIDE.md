@@ -130,7 +130,39 @@ Run `farmd help <command>` for each command's exact options.
   profile executor (or host plus Podman/Docker on `PATH`) it prints
   version, rootless, storage root and driver, architecture, cgroup,
   pinned-image presence, and missing capabilities by name; it exits
-  nonzero when any report cannot run jobs.
+  nonzero when any report cannot run jobs. With a config it first
+  prints read-only storage lines for the tiers that config names —
+  `state_dir`, bundles (quota or off), attempts, and each distinct
+  profile `storage_root` with the profiles sharing it — each present
+  or missing (these lines create nothing; a missing tier's filesystem
+  is its nearest existing ancestor's, said as such, and they print
+  before the governed probe above may create an absent `state_dir`,
+  so `missing` is the state as found), with `st_dev` so
+  same-or-different filesystem is read off the report and `statvfs`
+  capacity and available bytes. A podman or docker profile without
+  a `storage_root` is named as the runtime's resolved store (that
+  profile's report names it when the runtime answers), shared and
+  unbounded by farmd, with no filesystem read for a path nobody
+  configured; an oci-runner's store is not configured and farmd does
+  not resolve it, unbounded, and its jobs refuse anyway. The
+  arithmetic is stated once: governed, a bounded worst case of `disk_bytes +
+  bundle_cache_bytes` — admission does not reserve the cache — with
+  running checkout, setup, and log, the image store, and an attempt
+  whose custody was never proven removed outside it, priced as a sum
+  where attempts and bundles share a filesystem and as its two parts
+  where a mount splits them or an identity is unreadable (cache off,
+  attempts alone, since nothing is owed for a zero cache);
+  ungoverned, no hard disk quota,
+  declarations are accounting and retention is 20 directories of any
+  size. Available bytes under the bounded worst case are
+  `storage-available-under-worst-case`, a named finding and never a
+  doctor failure — the filesystem may be shared, the cache empty, or
+  the budget deliberately larger than today's free space — and an
+  unreadable reading is `storage-available-unknown`. Nothing walks
+  attempts or bundles, so no present-bytes number is claimed, and
+  there is no compiler-cache line (farmd has no store in version 1)
+  and no environment line (doctor's environment is not the unit's).
+  Bare `doctor` is unchanged.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
   `ci` (also `benchmark`, `batch`, `backfill`), `--cpus 1`,
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,

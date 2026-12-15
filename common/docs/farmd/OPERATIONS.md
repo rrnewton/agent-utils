@@ -560,6 +560,20 @@ and that cache quota; ungoverned, the bound is a count of directories
 of any size, and an attempt whose custody was never proven removed is
 never pruned away. One worker per `state_dir`: cache pins, retention,
 and custody reap are in-process and race a second worker.
+`doctor --config` now starts that budget from resolved facts: read-only
+lines for `state_dir`, bundles, attempts, and each distinct profile
+`storage_root` (a podman or docker profile without one named as the
+runtime's resolved store, which that profile's report names when the
+runtime answers, shared and unbounded; an oci-runner's store not
+configured and not resolved by farmd), present or missing and never
+created by the lines, `st_dev` and `statvfs` capacity and available bytes each, and
+the worst case once — governed `disk_bytes + bundle_cache_bytes` with
+running checkout, setup, and log, the image store, and unproven
+custody outside it; ungoverned no hard disk quota. Available bytes
+under the bounded sum are a named finding, not a refusal, and no
+admission disk floor exists: whose free bytes a worker on a shared
+filesystem may claim is still an owner decision, so read the finding
+against the box's written budget rather than treating green as room.
 
 **Images are the operator's GC.** The image-GC policy module — thresholds,
 hysteresis, pinned and in-use exclusions — is unwired: no runtime
