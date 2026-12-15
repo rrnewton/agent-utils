@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.2] - 2026-12-14
+
+### Fixed
+
+- The watch's daily-turnover guard reads the `restore.json` entry
+  fresh on every pass, instead of the configuration the watch loaded
+  at startup (#3072 daily-turnover-enablement). A reinstall while the
+  watch ran rewrote the entry and the timer pair together, and the
+  startup snapshot then reported the correct new pair as drift in
+  both files, where a fresh `install-units --scheduled --dry-run`
+  called both unchanged. A `restore.json` that cannot be read is
+  could-not-check by name, never the stale entry and never silence;
+  a removed entry is read fresh too, and everything else the watch
+  does still follows its startup configuration. Rust edition; the
+  Python edition refuses `watch` whole, as before.
+
 ## [0.14.1] - 2026-12-14
 
 ### Fixed

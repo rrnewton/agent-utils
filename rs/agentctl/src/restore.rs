@@ -7315,13 +7315,39 @@ fn daily_turnover_problems(
 /// no entry the probes are unretried: no answer proves no pair,
 /// and a host without systemd pays no retry sleep a pass for a job it
 /// never scheduled.
+///
+/// The entry is read fresh from `restore.json` on every pass, never
+/// taken from the configuration the watch loaded at startup: an
+/// `install-units --daily-turnover --force` while the watch runs
+/// rewrites the entry and the pair together, and the startup snapshot
+/// then called the correct new pair drift in both files, where a
+/// fresh `install-units --scheduled --dry-run` called both unchanged
+/// (the same render, host name and exact comparison; only the entry's
+/// age differed). `scheduled` lives in `restore.json` alone, so the
+/// plain quiet load answers: no `watch.json` key can move it, and no
+/// unknown-key warning repeats a pass. A `restore.json` that cannot
+/// be read is could-not-check, never the stale entry and never
+/// silence. A pass landing inside the install itself, between the
+/// entry and the pair, can still name that drift once; the next pass
+/// clears it. Everything else the watch does still follows its
+/// startup configuration.
 fn daily_turnover_finding(
     host: &dyn Host,
     registry: &Path,
-    config: &RestoreConfig,
     hostname: Option<&str>,
 ) -> Option<Value> {
     use crate::units::{DAILY_TURNOVER_NAME, DAILY_TURNOVER_SERVICE, DAILY_TURNOVER_TIMER};
+    let config = match RestoreConfig::load_quiet(registry) {
+        Ok(config) => config,
+        Err(error) => {
+            return Some(unchecked(
+                "daily-turnover",
+                DAILY_TURNOVER_TIMER,
+                format!("the scheduled turnover entry cannot be read: {error}"),
+                Value::Null,
+            ))
+        }
+    };
     let entry = config
         .scheduled
         .iter()
@@ -7829,7 +7855,6 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
         if let Some(row) = daily_turnover_finding(
             host,
             registry,
-            config,
             crate::subagents::local_hostname().as_deref(),
         ) {
             findings.push(row);
@@ -13549,8 +13574,31 @@ mod tests {
             success_exit_status: vec![0, 74],
             unknown: Default::default(),
         };
-        let mut config = RestoreConfig::empty();
-        config.scheduled = vec![entry(&registry)];
+        // The entry on disk, as a pass now reads it: `Some` writes
+        // `restore.json` whole, `None` removes it.
+        let write_config = |held: Option<&ScheduledUnit>| match held {
+            Some(entry) => fs::write(
+                registry.join(CONFIG_FILE),
+                json!({
+                    "schema": CONFIG_SCHEMA,
+                    "scheduled": [{
+                        "name": entry.name,
+                        "on_calendar": entry.on_calendar,
+                        "command": entry.command,
+                        "timeout_start_seconds": entry.timeout_start_seconds,
+                        "environment": entry.environment,
+                        "after": entry.after,
+                        "success_exit_status": entry.success_exit_status,
+                    }],
+                })
+                .to_string(),
+            )
+            .unwrap(),
+            None => {
+                let _ = fs::remove_file(registry.join(CONFIG_FILE));
+            }
+        };
+        write_config(Some(&entry(&registry)));
         let install = |named: &Path, host: &str| {
             for (name, contents) in crate::units::rendered_scheduled(&entry(named), host).unwrap() {
                 fs::write(units.join(name), contents).unwrap();
@@ -13601,9 +13649,7 @@ mod tests {
                 (DAILY_TURNOVER_SERVICE.to_owned(), service),
             ]);
         };
-        let row = |config: &RestoreConfig| {
-            daily_turnover_finding(&host, &registry, config, Some("host-one.example"))
-        };
+        let row = || daily_turnover_finding(&host, &registry, Some("host-one.example"));
         let detail = |row: &Value| row["detail"].as_str().unwrap().to_owned();
 
         install(&registry, "host-one.example");
@@ -13611,11 +13657,45 @@ mod tests {
             Some(healthy_timer("enabled", "active", "@2000003600")),
             Some(healthy_service("success", "0")),
         );
-        let healthy = row(&config).unwrap();
+        let healthy = row().unwrap();
         assert_eq!(healthy["ok"], true, "{healthy}");
         assert!(
             detail(&healthy).contains("05:30:00 America/New_York"),
             "{healthy}"
+        );
+
+        // A reinstall while the watch runs (#3072 follow-up): the entry
+        // and both files move together -- a new hour in the timer, an
+        // exclusion window in the service command -- and the next pass
+        // of the same watch judges the entry as written. The startup
+        // snapshot called this correct pair drift in both files, which
+        // the byte comparison here proves it would: neither file still
+        // equals the old entry's render.
+        let mut moved = entry(&registry);
+        moved.on_calendar = "*-*-* 03:30:00 America/New_York".to_owned();
+        moved.command.insert(5, "--exclude-window".to_owned());
+        moved
+            .command
+            .insert(6, "07:00-09:00 America/New_York".to_owned());
+        let before =
+            crate::units::rendered_scheduled(&entry(&registry), "host-one.example").unwrap();
+        let after = crate::units::rendered_scheduled(&moved, "host-one.example").unwrap();
+        assert!(
+            before
+                .iter()
+                .zip(&after)
+                .all(|((_, old), (_, new))| old != new),
+            "both files must differ, or the case proves nothing"
+        );
+        write_config(Some(&moved));
+        for (name, contents) in &after {
+            fs::write(units.join(name), contents).unwrap();
+        }
+        let reinstalled = row().unwrap();
+        assert_eq!(reinstalled["ok"], true, "{reinstalled}");
+        assert!(
+            detail(&reinstalled).contains("03:30:00 America/New_York"),
+            "{reinstalled}"
         );
 
         // Absent, disabled and inactive, no next elapse, a failed last
@@ -13643,7 +13723,7 @@ mod tests {
             Some(absent(&DAILY_TIMER_KEYS)),
             Some(absent(&DAILY_SERVICE_KEYS)),
         );
-        let missing = row(&config).unwrap();
+        let missing = row().unwrap();
         assert_eq!(missing["ok"], false, "{missing}");
         assert!(
             detail(&missing).contains("service is not loaded"),
@@ -13675,7 +13755,7 @@ mod tests {
             ),
         ] {
             set(Some(timer), Some(service));
-            let failing = row(&config).unwrap();
+            let failing = row().unwrap();
             assert_eq!(failing["ok"], false, "{failing}");
             assert!(detail(&failing).contains(needle), "{failing}");
         }
@@ -13692,7 +13772,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let drifted = row(&config).unwrap();
+        let drifted = row().unwrap();
         assert_eq!(drifted["ok"], false, "{drifted}");
         assert!(
             detail(&drifted).contains("differs from the scheduled"),
@@ -13700,19 +13780,31 @@ mod tests {
         );
         // No answer is could-not-check, never a failure or a repair.
         set(None, None);
-        let unchecked = row(&config).unwrap();
+        let unchecked = row().unwrap();
         assert_eq!(unchecked["ok"], Value::Null, "{unchecked}");
         assert_eq!(unchecked["warning"], "could-not-check", "{unchecked}");
+        // A `restore.json` broken after startup is could-not-check by
+        // name, never the entry it held before and never silence.
+        fs::write(registry.join(CONFIG_FILE), "{").unwrap();
+        let broken = row().unwrap();
+        assert_eq!(broken["ok"], Value::Null, "{broken}");
+        assert_eq!(broken["warning"], "could-not-check", "{broken}");
+        assert!(
+            detail(&broken).contains("scheduled turnover entry cannot be read")
+                && detail(&broken).contains(CONFIG_FILE),
+            "{broken}"
+        );
 
         // The incident: no entry, and this registry's pair bound to the
-        // old host, disabled and inactive.
-        let bare = RestoreConfig::empty();
+        // old host, disabled and inactive. Removing the entry is read
+        // fresh too, as the reinstall above was.
+        write_config(None);
         install(&registry, "host-old.example");
         set(
             Some(healthy_timer("disabled", "inactive", "")),
             Some(healthy_service("success", "0")),
         );
-        let inert = row(&bare).unwrap();
+        let inert = row().unwrap();
         assert_eq!(inert["ok"], false, "{inert}");
         for needle in [
             "names no scheduled \"turnover\" entry",
@@ -13727,14 +13819,14 @@ mod tests {
         // Another registry's pair, no pair, and no user manager are
         // all silence for a registry that scheduled nothing.
         install(&directory.join("other"), "host-old.example");
-        assert_eq!(row(&bare), None);
+        assert_eq!(row(), None);
         set(
             Some(absent(&DAILY_TIMER_KEYS)),
             Some(absent(&DAILY_SERVICE_KEYS)),
         );
-        assert_eq!(row(&bare), None);
+        assert_eq!(row(), None);
         set(None, None);
-        assert_eq!(row(&bare), None);
+        assert_eq!(row(), None);
         // Report-only: every command any case above ran was a show.
         assert!(
             host.calls

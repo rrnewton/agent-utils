@@ -1710,7 +1710,10 @@ absent, bound to another host, disabled, inactive, without a next elapse, failed
 or different on disk from the entry rendered here is a failing `daily-turnover` finding naming
 the remedy, and so is a loaded pair naming this registry with no entry behind it; nothing is
 repaired or started from a pass, no entry and no pair of this registry's is silence, and whether
-the source is itself current is not judged, since its feed is the host's. It refuses to replace a file that
+the source is itself current is not judged, since its feed is the host's. The entry is read
+fresh on every pass, never from the watch's startup configuration, so a reinstall while the
+watch runs is judged as written, and a `restore.json` that cannot be read is could-not-check.
+It refuses to replace a file that
 differs unless `--force`, supports `--dry-run`, and never enables, starts, or
 reloads anything; its output lists the `systemctl --user` commands to run after
 review. `--force` never overrides a unit whose one direct `ExecStart` names

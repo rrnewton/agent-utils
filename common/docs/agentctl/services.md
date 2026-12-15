@@ -568,7 +568,13 @@ takes that registry's designated coordinator (its restore.json
 `coordinator`) and resolves the send in that registry, so every team's
 phases reach its own coordinator with no file in its registry.
 
-The watch then guards it report-only, under the `unit_repair` duty. A
+The watch then guards it report-only, under the `unit_repair` duty,
+reading the `restore.json` entry fresh on every pass rather than the
+configuration it loaded at startup, so a reinstall while the watch
+runs is judged as written instead of calling the correct new pair
+drift in both files; a `restore.json` that cannot be read is
+could-not-check, and everything else the watch does still follows its
+startup configuration. A
 `turnover` entry whose pair is absent or not loaded, bound by
 `ConditionHost` to another host (named), disabled, inactive, without a
 next elapse, failed on its last run, or different on disk from the entry
