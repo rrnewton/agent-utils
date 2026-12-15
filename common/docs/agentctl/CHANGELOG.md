@@ -5,6 +5,27 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.0] - 2026-12-15
+
+### Added
+
+- `daily_turnover_source_max_age_seconds` in `watch.json` guards the
+  daily turnover's source age report-only (#3083
+  turnover-source-staleness, the residual #3072 named). Default absent,
+  with no row and no Git probe, because a mirror feed that froze and a
+  quiet repository look alike; the operator who knows the cadence names
+  positive seconds, as a timer's `max_age_seconds` is named per timer.
+  An entry then gets a `daily-turnover-source` row beside the pair's,
+  from one read-only `git log` in its one absolute `--from` at its
+  `--revision` (`HEAD` when none), failing strictly over the bound by
+  committer time and naming the commit, age and both remedies. A
+  command naming no one candidate, or Git that cannot answer, is
+  could-not-check; nothing is fetched, pulled, started or repaired, no
+  entry gets no row, and the bound is startup configuration while the
+  entry stays fresh each pass. Rust edition; the Python edition refuses
+  `watch` whole, as before, and its configuration reading knows the key
+  and rejects a bound that is not positive. No harness cell moves.
+
 ## [0.16.0] - 2026-12-15
 
 ### Added

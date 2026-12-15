@@ -5600,7 +5600,9 @@ fn script_fresh_observer(host: &ScriptedHost) {
 fn watch_guards_the_daily_turnover_report_only_under_unit_repair() {
     // #3072, through a whole pass: an entry with no pair is a failing
     // finding the coordinator alert carries, nothing is started or
-    // enabled for it, and the duty off does not probe it at all.
+    // enabled for it, and the duty off does not probe it at all. A
+    // named source-age bound (#3083) adds its own row beside the
+    // pair's; without one there is no row and no Git probe.
     let fixture = Fixture::new();
     let host = ScriptedHost::new();
     let registry = fixture.root.join("registry");
@@ -5651,11 +5653,88 @@ fn watch_guards_the_daily_turnover_report_only_under_unit_repair() {
         "shows only: {:?}",
         host.commands()
     );
+    assert!(
+        findings
+            .iter()
+            .all(|row| row["check"] != "daily-turnover-source"),
+        "no bound named, no source row: {findings:?}"
+    );
+    // A bound in the startup configuration and a fresh entry naming
+    // its mirror: the frozen candidate fails beside the absent pair,
+    // with its own remedy, and only shows and one Git log run.
+    config.daily_turnover_source_max_age_seconds = Some(86_400);
+    fs::write(
+        registry.join("restore.json"),
+        json!({
+            "schema": "agentctl-restore/v1",
+            "scheduled": [{
+                "name": "turnover",
+                "on_calendar": "*-*-* 05:30:00 America/New_York",
+                "command": ["/home/me/.local/bin/agentctl", "services", "turnover",
+                    "--from", "/home/me/mirror.git", "--revision", "main"],
+            }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    host.answer(
+        "show agentctl-scheduled-turnover.timer",
+        0,
+        "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\nFragmentPath=\nNextElapseUSecRealtime=\nLastTriggerUSec=\n",
+        "",
+    );
+    host.answer(
+        "show agentctl-scheduled-turnover.service",
+        0,
+        "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\nFragmentPath=\nResult=success\nExecMainStatus=0\n",
+        "",
+    );
+    host.answer(
+        "git -C /home/me/mirror.git log",
+        0,
+        "0123456789abcdef0123456789abcdef01234567 1999000000\n",
+        "",
+    );
+    let before = host.commands().len();
+    let findings = pin_pass(&fixture, &host, &config, &mut state, false);
+    assert_eq!(
+        finding_for(
+            &findings,
+            "daily-turnover",
+            "agentctl-scheduled-turnover.timer",
+        )["ok"],
+        false,
+        "{findings:?}"
+    );
+    let source = finding_for(
+        &findings,
+        "daily-turnover-source",
+        "agentctl-scheduled-turnover.timer",
+    );
+    assert_eq!(source["ok"], false, "{source}");
+    assert_eq!(source["repair"], Value::Null, "{source}");
+    assert!(
+        source["detail"]
+            .as_str()
+            .unwrap()
+            .contains("check the host feed or pull that keeps /home/me/mirror.git current"),
+        "{source}"
+    );
+    assert!(
+        host.commands()[before..].iter().all(|command| {
+            command.contains(" show ") || command.starts_with("git -C /home/me/mirror.git log ")
+        }),
+        "shows and one read-only log only: {:?}",
+        host.commands()
+    );
+    assert_eq!(command_count(&host, "git -C /home/me/mirror.git log "), 1);
     config.duties.unit_repair = false;
     let commands = host.commands().len();
     let findings = pin_pass(&fixture, &host, &config, &mut state, false);
     assert!(
-        findings.iter().all(|row| row["check"] != "daily-turnover"),
+        findings.iter().all(|row| {
+            row["check"] != "daily-turnover" && row["check"] != "daily-turnover-source"
+        }),
         "{findings:?}"
     );
     assert_eq!(host.commands().len(), commands, "{:?}", host.commands());

@@ -586,11 +586,45 @@ repaired, enabled, or started from a watch pass: enabling needs a source
 only the operator can name, and starting a turnover at whatever hour a
 pass ran would refresh bridges then. A turnover pin holds no reported
 fact here, as elsewhere. No entry and no pair of this registry's is
-silence, since one registry per host owns the timer; a pair systemctl
-cannot answer for is could-not-check only when an entry names it; and
-whether the source the timer builds from is itself current is not
-judged, because a feed that froze and a quiet repository look alike
-from here. That feed, and any alert on its age, remains the host's.
+silence, since one registry per host owns the timer; and a pair systemctl
+cannot answer for is could-not-check only when an entry names it.
+
+That feed is still the host's, but its age can be guarded report-only
+(#3083 turnover-source-staleness). A feed that froze leaves a healthy
+timer firing on a candidate that does not move, and a stale candidate
+refuses only to refresh a unit backwards. No default judges it, because
+a frozen feed and a quiet repository have the same committer time: the
+operator who knows the repository's cadence names
+`daily_turnover_source_max_age_seconds` in `REGISTRY/watch.json`, as a
+timer's `max_age_seconds` is named per timer. Two days, for a repository
+that ordinarily lands daily, is this key beside any settings already there:
+
+```json
+{"schema": "agentctl-watch/v1", "daily_turnover_source_max_age_seconds": 172800}
+```
+
+Absent, there is no source row and no Git probe; zero refuses the
+configuration. The bound is startup configuration, as every other watch
+setting is, so changing it takes a watch restart, while the entry it
+judges is read fresh each pass. An entry then gets a
+`daily-turnover-source` row beside the pair's, whatever systemd
+answered, from one read-only `git log` in the one absolute `--from` its
+`services turnover` command names, at its `--revision` (`HEAD` when it
+names none, never an assumed `main`). Strictly over the bound by
+committer time is a failing finding the coordinator alert carries at
+most hourly, naming the source, revision, commit, age and bound, and
+both remedies: check the feed or pull, or raise or remove the bound if
+that cadence is expected. Exactly at the bound passes, and a future
+committer time passes, since no clock-skew bound is invented. A wrapper,
+a default checkout, a relative or repeated source, or a Git probe that
+cannot answer is could-not-check and is never alerted; a source turnover
+itself cannot read still fails its own run that night. Nothing is
+fetched, pulled, started or repaired, a turnover pin holds no reported
+fact, no entry gets no source row, and the `unit_repair` duty off probes
+nothing. This is the candidate's committer time, not the feed's last
+fetch, so it says the candidate is old and never why. Set the key only
+once every agentctl that watches or restores the registry knows it: an
+older build refuses a `watch.json` key it does not know.
 
 Other-daemon rows are report-only even when their binary reports no
 commit, so a report where every agentctl service is current exits 0 or

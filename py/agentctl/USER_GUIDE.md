@@ -1625,7 +1625,8 @@ a newer `agentctl` does not stop an older one:
 ```
 
 The watch settings (`duties`, `herdr_unit`, `timers`,
-`bare_shell_grace_seconds`, `close_bare_shells`) live in
+`bare_shell_grace_seconds`, `close_bare_shells`,
+`daily_turnover_source_max_age_seconds`) live in
 `REGISTRY/watch.json`, below; restore reads both files, because it starts
 `herdr_unit` and follows the tab duty. Keys still in `restore.json` keep
 working with a warning, and `agentctl restore --migrate-watch-settings`
@@ -1709,10 +1710,17 @@ has the boundary and DST rules. The watch guards it report-only under `unit_repa
 absent, bound to another host, disabled, inactive, without a next elapse, failed on its last run,
 or different on disk from the entry rendered here is a failing `daily-turnover` finding naming
 the remedy, and so is a loaded pair naming this registry with no entry behind it; nothing is
-repaired or started from a pass, no entry and no pair of this registry's is silence, and whether
-the source is itself current is not judged, since its feed is the host's. The entry is read
+repaired or started from a pass, and no entry and no pair of this registry's is silence. The
+source age is judged only under `daily_turnover_source_max_age_seconds` (#3083
+turnover-source-staleness, positive seconds in `watch.json`, default absent: no row and no
+Git probe, because a frozen feed and a quiet repository look alike): an entry then also gets
+a `daily-turnover-source` row from one read-only `git log` in its `--from` at its `--revision`
+(`HEAD` when none), failing strictly over the bound by committer time with both remedies,
+could-not-check where the command names no one absolute candidate or Git cannot answer.
+Nothing is fetched or pulled, and the bound is startup configuration. The entry is read
 fresh on every pass, never from the watch's startup configuration, so a reinstall while the
 watch runs is judged as written, and a `restore.json` that cannot be read is could-not-check.
+The services guide has the example and the boundary rules.
 It refuses to replace a file that
 differs unless `--force`, supports `--dry-run`, and never enables, starts, or
 reloads anything; its output lists the `systemctl --user` commands to run after
@@ -2001,6 +2009,7 @@ checks and repairs:
 | each early or late unit is active, once each | `reset-failed`, then `start`, unless a turnover pin holds it |
 | each of `timers` is active, will fire again (a timer whose service is running, `SubState=running`, has no next elapse until it stops, and passes), and fired within `max_age_seconds` | `restart` the timer; if it still never fires, start the service it triggers once, which gives a timer that counts from its service's last run a base again. A timer an operator stopped (`ActiveState=inactive`) is never started: it is reported once per stop as stopped by the operator, unless its entry sets `"repair_stopped": true`. Turnover pins hold timers and the services they trigger, below |
 | the service each timer triggers did not fail on its last run (`Result=`, which honours `SuccessExitStatus=`) | none: restarting cannot fix a service that fails on every run, so this is only reported |
+| the daily turnover pair this registry schedules is loaded, enabled, active and as rendered, and, only under `daily_turnover_source_max_age_seconds`, its source candidate is within that age (`daily-turnover-source`, #3083) | none: report-only, never enabled, started, fetched or pulled |
 | slot images are mounted (first pass, then every tenth) | `wrkslots image status` |
 | this boot's restore completed (after 15 minutes of uptime) | none |
 | the coordinator's harness is alive | none; reviving is restore's job |
@@ -2059,10 +2068,12 @@ pass listing unrepaired findings it has not reported in the last hour.
 `--once` runs a single pass and exits 0 when every check passed, 1 otherwise;
 `--check-only` repairs, remounts, and sends nothing.
 
-Watch settings read on every pass live in `REGISTRY/watch.json` (schema
+Watch settings, loaded when the watch starts, live in `REGISTRY/watch.json` (schema
 `agentctl-watch/v1`): `duties`, `herdr_unit`, `timers`,
-`bare_shell_grace_seconds` (default 600), and `close_bare_shells` (default
-true). The same keys in `restore.json` still work as a fallback with a
+`bare_shell_grace_seconds` (default 600), `close_bare_shells` (default
+true), and `daily_turnover_source_max_age_seconds` (positive seconds,
+default absent, so no daily-turnover source age is judged; #3083). The
+same keys in `restore.json` still work as a fallback with a
 warning naming the command that moves them; a key set in both files is
 refused naming both paths. `restore` reads both files at boot (#3071),
 because it starts `herdr_unit` when Herdr is down and follows the tab duty,

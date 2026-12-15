@@ -50,17 +50,18 @@ pub const CONFIG_FILE: &str = "restore.json";
 pub const CONFIG_SCHEMA: &str = "agentctl-restore/v1";
 /// Schema of the per-boot report.
 pub const REPORT_SCHEMA: &str = "agentctl-restore-report/v1";
-/// Watch settings file inside the registry, read on every watch pass (#1145).
+/// Watch settings file inside the registry, loaded when the watch starts (#1145).
 pub const WATCH_CONFIG_FILE: &str = "watch.json";
 /// Schema of the watch configuration.
 pub const WATCH_CONFIG_SCHEMA: &str = "agentctl-watch/v1";
 /// Keys whose home is `watch.json`; still read from `restore.json` as fallback.
-pub const WATCH_KEYS: [&str; 5] = [
+pub const WATCH_KEYS: [&str; 6] = [
     "duties",
     "herdr_unit",
     "timers",
     "bare_shell_grace_seconds",
     "close_bare_shells",
+    "daily_turnover_source_max_age_seconds",
 ];
 /// File a watch daemon writes at pass start and heartbeats while it runs (#1900):
 /// a standalone `pass-progress.json` in its state directory. Older builds ignore it.
@@ -318,6 +319,8 @@ struct WatchFile {
     bare_shell_grace_seconds: Option<u64>,
     #[serde(default)]
     close_bare_shells: Option<bool>,
+    #[serde(default)]
+    daily_turnover_source_max_age_seconds: Option<u64>,
 }
 
 type Result<T> = std::result::Result<T, AgentError>;
@@ -494,6 +497,14 @@ pub struct RestoreConfig {
     /// hand-opened shells are included when true).
     #[serde(default = "default_true")]
     pub close_bare_shells: bool,
+    /// Longest age, in seconds, of the commit the daily turnover's source
+    /// names before the watch reports it (#3083). Absent (the default)
+    /// judges no age and runs no Git probe: a feed that froze and a quiet
+    /// repository look alike from a committer time, so only the operator
+    /// who knows the repository's cadence can name a bound, as a timer's
+    /// `max_age_seconds` is named per timer. Home is `watch.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_turnover_source_max_age_seconds: Option<u64>,
     /// Optional per-lane resume brief template (#1131): rendered once per
     /// revived or promoted lane and queued under a per-epoch message ID.
     /// Variables are double-curly-braced names drawn only from the facts
@@ -613,13 +624,18 @@ impl RestoreConfig {
                 self.close_bare_shells = close;
             }
         }
+        if keys.contains(&"daily_turnover_source_max_age_seconds") {
+            if let Some(seconds) = watch.daily_turnover_source_max_age_seconds {
+                self.daily_turnover_source_max_age_seconds = Some(seconds);
+            }
+        }
     }
 
     /// Effective configuration: `restore.json` plus `watch.json`
     /// (#1145). `watch.json` wins per key; a watch key set in both
     /// files is refused naming both paths; keys only in
     /// `restore.json` still work with one warning naming the command
-    /// that moves them. `watch` reads it on every pass and `restore`
+    /// that moves them. `watch` loads it when it starts and `restore`
     /// reads it too (#3071): restore starts `herdr_unit` and follows
     /// the tab duty, the bare-shell switch and the grace, so a
     /// setting that moved home must not change what a boot does. A
@@ -840,6 +856,7 @@ impl RestoreConfig {
             scheduled: Vec::new(),
             bare_shell_grace_seconds: default_bare_shell_grace(),
             close_bare_shells: default_true(),
+            daily_turnover_source_max_age_seconds: None,
             resume_brief: None,
             duties: WatchDuties::default(),
             unknown: UnknownKeys::default(),
@@ -896,6 +913,11 @@ impl RestoreConfig {
         {
             return Err(invalid(
                 "timers need a .timer unit and a positive max_age_seconds",
+            ));
+        }
+        if self.daily_turnover_source_max_age_seconds == Some(0) {
+            return Err(invalid(
+                "daily_turnover_source_max_age_seconds is positive, or absent for no age check",
             ));
         }
         let mut scheduled_names = std::collections::BTreeSet::new();
@@ -7271,10 +7293,11 @@ fn daily_turnover_problems(
     }
     // Drift is the pair on disk against the entry rendered for this
     // host, so a hand edit, an old template, and an entry changed
-    // without a reinstall all speak. What the source holds is not
-    // judged here: a feed that froze leaves a timer that runs and a
-    // candidate that does not move, which this check cannot tell from
-    // a quiet repository.
+    // without a reinstall all speak. What the source holds is a
+    // separate row, and only under a bound the operator named
+    // ([`daily_turnover_source_finding`], #3083): a feed that froze
+    // leaves a timer that runs and a candidate that does not move,
+    // which no default can tell from a quiet repository.
     if let Some(entry) = entry {
         match hostname {
             None => unjudged = Some("this host's name cannot be determined".to_owned()),
@@ -7296,6 +7319,180 @@ fn daily_turnover_problems(
         }
     }
     (problems, unjudged)
+}
+
+/// The source and revision a scheduled turnover entry names (#3083):
+/// one `services turnover` in its command, at most one `--from` and
+/// one `--revision` after it (either spelling), and no other reading
+/// guessed. That is the shape `install-units --daily-turnover`
+/// writes, whose `--notify` value is one argument, so a command
+/// inside it names no second source. A wrapper, a turnover left to
+/// its default checkout, and a unit ordering its services options
+/// before the subcommand name no candidate here; a relative source
+/// names none either, because systemd and the watch need not share a
+/// working directory. No `--revision` is turnover's own `HEAD`,
+/// never an assumed `main`: the installed entry names `main` itself.
+fn daily_turnover_candidate(command: &[String]) -> std::result::Result<(String, String), String> {
+    let starts: Vec<usize> = command
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| pair[0] == "services" && pair[1] == "turnover")
+        .map(|(index, _)| index)
+        .collect();
+    let [start] = starts.as_slice() else {
+        return Err(
+            "the scheduled turnover entry does not name one `services turnover` command".to_owned(),
+        );
+    };
+    let args = &command[*start + 2..];
+    let (mut source, mut revision) = (None, None);
+    let mut index = 0;
+    while index < args.len() {
+        let (name, value, consumed) = if matches!(args[index].as_str(), "--from" | "--revision") {
+            let Some(value) = args.get(index + 1) else {
+                return Err(format!(
+                    "the scheduled turnover entry's {} names no value",
+                    args[index]
+                ));
+            };
+            (args[index].as_str(), value.clone(), 2)
+        } else if let Some(value) = args[index].strip_prefix("--from=") {
+            ("--from", value.to_owned(), 1)
+        } else if let Some(value) = args[index].strip_prefix("--revision=") {
+            ("--revision", value.to_owned(), 1)
+        } else {
+            index += 1;
+            continue;
+        };
+        let slot = if name == "--from" {
+            &mut source
+        } else {
+            &mut revision
+        };
+        if slot.is_some() {
+            return Err(format!("the scheduled turnover entry names {name} twice"));
+        }
+        *slot = Some(value);
+        index += consumed;
+    }
+    let Some(source) = source else {
+        return Err(
+            "the scheduled turnover entry names no --from, so the checkout turnover \
+             would default to cannot be proved from the watch"
+                .to_owned(),
+        );
+    };
+    if !Path::new(&source).is_absolute() {
+        return Err(format!(
+            "the scheduled turnover entry's --from {source:?} is not an absolute path"
+        ));
+    }
+    let revision = revision.unwrap_or_else(|| "HEAD".to_owned());
+    if revision.is_empty() || revision.starts_with('-') {
+        return Err(format!(
+            "the scheduled turnover entry's --revision {revision:?} names no revision"
+        ));
+    }
+    Ok((source, revision))
+}
+
+/// The daily turnover's source age, report-only (#3083
+/// turnover-source-staleness, the residual #3072 named). A mirror
+/// feed that froze leaves a healthy timer firing on a candidate that
+/// does not move, and a stale candidate refuses only to refresh a
+/// unit backwards, so nothing said so. Only a bound the operator
+/// named judges it ([`RestoreConfig::daily_turnover_source_max_age_seconds`]),
+/// because a quiet repository has the same committer time: absent,
+/// this is never called and no Git probe runs.
+///
+/// One read-only `git log` in the source the fresh entry names, at
+/// its revision: nothing is fetched, pulled, started or repaired,
+/// and a turnover pin holds no reported fact. The time is the
+/// committer time (`%ct`, the snapshot's own `committed_at`), so a
+/// rebased old change counts from when it landed on the candidate.
+/// Older is strictly over the bound, as a timer's `max_age_seconds`
+/// is; a future committer time has a negative age and passes, since
+/// no clock-skew bound is invented here. A command naming no
+/// candidate, and a Git probe that cannot answer, are
+/// could-not-check: the age was not judged, and a source turnover
+/// itself cannot read still fails its own run that night.
+fn daily_turnover_source_finding(
+    host: &dyn Host,
+    entry: &ScheduledUnit,
+    max_age_seconds: u64,
+) -> Value {
+    use crate::units::DAILY_TURNOVER_TIMER;
+    let unjudged = |reason: String| {
+        unchecked(
+            "daily-turnover-source",
+            DAILY_TURNOVER_TIMER,
+            reason,
+            Value::Null,
+        )
+    };
+    let (source, revision) = match daily_turnover_candidate(&entry.command) {
+        Ok(candidate) => candidate,
+        Err(reason) => return unjudged(reason),
+    };
+    let argv = vec![
+        "git".to_owned(),
+        "-C".to_owned(),
+        source.clone(),
+        "log".to_owned(),
+        "-1".to_owned(),
+        "--no-show-signature".to_owned(),
+        "--format=%H %ct".to_owned(),
+        format!("{revision}^{{commit}}"),
+    ];
+    let outcome = host.run(&argv, None, Duration::from_secs(30));
+    if outcome.status != Some(0) {
+        return unjudged(no_answer(
+            &format!("git -C {source} log -1 {revision}"),
+            &outcome,
+        ));
+    }
+    let malformed = || {
+        unjudged(format!(
+            "git -C {source} log -1 {revision} named no one commit and committer time"
+        ))
+    };
+    let words: Vec<&str> = outcome.stdout.split_whitespace().collect();
+    let [commit, committed_at] = words.as_slice() else {
+        return malformed();
+    };
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return malformed();
+    }
+    let Ok(committed_at) = committed_at.parse::<i64>() else {
+        return malformed();
+    };
+    let age = host.now() - committed_at as f64;
+    let facts = format!(
+        "{source} at {revision} is {commit} (committer time {committed_at}, \
+         age {age:.0} seconds, max {max_age_seconds} seconds)"
+    );
+    if age > max_age_seconds as f64 {
+        finding(
+            "daily-turnover-source",
+            DAILY_TURNOVER_TIMER,
+            false,
+            format!(
+                "{facts}; remedy: check the host feed or pull that keeps {source} \
+                 current; a quiet repository looks the same, so raise or remove \
+                 daily_turnover_source_max_age_seconds in {WATCH_CONFIG_FILE} and \
+                 restart the watch if that cadence is expected"
+            ),
+            Value::Null,
+        )
+    } else {
+        finding(
+            "daily-turnover-source",
+            DAILY_TURNOVER_TIMER,
+            true,
+            facts,
+            Value::Null,
+        )
+    }
 }
 
 /// The daily turnover, guarded report-only (#3072
@@ -7330,22 +7527,29 @@ fn daily_turnover_problems(
 /// silence. A pass landing inside the install itself, between the
 /// entry and the pair, can still name that drift once; the next pass
 /// clears it. Everything else the watch does still follows its
-/// startup configuration.
-fn daily_turnover_finding(
+/// startup configuration, the source-age bound included: with one
+/// named, an entry also gets a `daily-turnover-source` row beside
+/// the pair's ([`daily_turnover_source_finding`], #3083), judged
+/// from that same fresh entry whatever systemd answered, so a
+/// drifted pair or a manager that cannot answer masks no frozen
+/// feed and each row names its own remedy. No entry gets no source
+/// row, bound or not: this registry schedules no candidate.
+fn daily_turnover_findings(
     host: &dyn Host,
     registry: &Path,
     hostname: Option<&str>,
-) -> Option<Value> {
+    source_max_age_seconds: Option<u64>,
+) -> Vec<Value> {
     use crate::units::{DAILY_TURNOVER_NAME, DAILY_TURNOVER_SERVICE, DAILY_TURNOVER_TIMER};
     let config = match RestoreConfig::load_quiet(registry) {
         Ok(config) => config,
         Err(error) => {
-            return Some(unchecked(
+            return vec![unchecked(
                 "daily-turnover",
                 DAILY_TURNOVER_TIMER,
                 format!("the scheduled turnover entry cannot be read: {error}"),
                 Value::Null,
-            ))
+            )]
         }
     };
     let entry = config
@@ -7353,16 +7557,20 @@ fn daily_turnover_finding(
         .iter()
         .find(|held| held.name == DAILY_TURNOVER_NAME);
     let Some(entry) = entry else {
-        let service = show_once(host, DAILY_TURNOVER_SERVICE, &DAILY_SERVICE_KEYS).ok()?;
+        let Ok(service) = show_once(host, DAILY_TURNOVER_SERVICE, &DAILY_SERVICE_KEYS) else {
+            return Vec::new();
+        };
         let text = match fragment_text(DAILY_TURNOVER_SERVICE, &service) {
             Some(Ok(text)) => text,
-            _ => return None,
+            _ => return Vec::new(),
         };
-        let named = crate::units::direct_registry(&text)?;
+        let Some(named) = crate::units::direct_registry(&text) else {
+            return Vec::new();
+        };
         if crate::services::discover::registry_identity(&named)
             != crate::services::discover::registry_identity(registry)
         {
-            return None;
+            return Vec::new();
         }
         let mut problems = vec![format!(
             "{DAILY_TURNOVER_SERVICE} names this registry and {CONFIG_FILE} names no \
@@ -7376,7 +7584,7 @@ fn daily_turnover_finding(
                 "{DAILY_TURNOVER_TIMER} could not be checked: {reason}"
             )),
         }
-        return Some(finding(
+        return vec![finding(
             "daily-turnover",
             DAILY_TURNOVER_TIMER,
             false,
@@ -7389,60 +7597,57 @@ fn daily_turnover_finding(
                 registry.display()
             ),
             Value::Null,
-        ));
+        )];
     };
-    let (timer, service) = match (
+    let pair = match (
         show(host, DAILY_TURNOVER_TIMER, &DAILY_TIMER_KEYS),
         show(host, DAILY_TURNOVER_SERVICE, &DAILY_SERVICE_KEYS),
     ) {
-        (Ok(timer), Ok(service)) => (timer, service),
         (Err(reason), _) | (_, Err(reason)) => {
-            return Some(unchecked(
-                "daily-turnover",
-                DAILY_TURNOVER_TIMER,
-                reason,
-                Value::Null,
-            ))
+            unchecked("daily-turnover", DAILY_TURNOVER_TIMER, reason, Value::Null)
+        }
+        (Ok(timer), Ok(service)) => {
+            let (problems, unjudged) =
+                daily_turnover_problems(Some(entry), hostname, &timer, &service);
+            if !problems.is_empty() {
+                finding(
+                    "daily-turnover",
+                    DAILY_TURNOVER_TIMER,
+                    false,
+                    format!(
+                        "{}; remedy: agentctl --registry {} install-units --dest \
+                         ~/.config/systemd/user --scheduled --force, then systemctl --user \
+                         daemon-reload and systemctl --user enable --now {DAILY_TURNOVER_TIMER}",
+                        problems.join("; "),
+                        registry.display()
+                    ),
+                    Value::Null,
+                )
+            } else if let Some(reason) = unjudged {
+                unchecked("daily-turnover", DAILY_TURNOVER_TIMER, reason, Value::Null)
+            } else {
+                finding(
+                    "daily-turnover",
+                    DAILY_TURNOVER_TIMER,
+                    true,
+                    format!(
+                        "enabled and active, on {} (next elapse {})",
+                        entry.on_calendar,
+                        timer
+                            .get("NextElapseUSecRealtime")
+                            .filter(|next| !next.is_empty())
+                            .map_or("while its service runs", String::as_str)
+                    ),
+                    Value::Null,
+                )
+            }
         }
     };
-    let (problems, unjudged) = daily_turnover_problems(Some(entry), hostname, &timer, &service);
-    if !problems.is_empty() {
-        return Some(finding(
-            "daily-turnover",
-            DAILY_TURNOVER_TIMER,
-            false,
-            format!(
-                "{}; remedy: agentctl --registry {} install-units --dest \
-                 ~/.config/systemd/user --scheduled --force, then systemctl --user \
-                 daemon-reload and systemctl --user enable --now {DAILY_TURNOVER_TIMER}",
-                problems.join("; "),
-                registry.display()
-            ),
-            Value::Null,
-        ));
+    let mut rows = vec![pair];
+    if let Some(max_age_seconds) = source_max_age_seconds {
+        rows.push(daily_turnover_source_finding(host, entry, max_age_seconds));
     }
-    if let Some(reason) = unjudged {
-        return Some(unchecked(
-            "daily-turnover",
-            DAILY_TURNOVER_TIMER,
-            reason,
-            Value::Null,
-        ));
-    }
-    Some(finding(
-        "daily-turnover",
-        DAILY_TURNOVER_TIMER,
-        true,
-        format!(
-            "enabled and active, on {} (next elapse {})",
-            entry.on_calendar,
-            timer
-                .get("NextElapseUSecRealtime")
-                .filter(|next| !next.is_empty())
-                .map_or("while its service runs", String::as_str)
-        ),
-        Value::Null,
-    ))
+    rows
 }
 
 /// One pass of checks, repairs, and findings.
@@ -7851,14 +8056,15 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                 ),
             });
         }
-        // Report-only (#3072): see `daily_turnover_finding`.
-        if let Some(row) = daily_turnover_finding(
+        // Report-only (#3072, #3083): see `daily_turnover_findings`.
+        // The entry is fresh; the source-age bound is this watch's
+        // startup configuration, as every other watch setting is.
+        findings.extend(daily_turnover_findings(
             host,
             registry,
             crate::subagents::local_hostname().as_deref(),
-        ) {
-            findings.push(row);
-        }
+            config.daily_turnover_source_max_age_seconds,
+        ));
     }
     let project = registry.parent().unwrap_or(registry);
     // Any wrkslots command remounts, so a check-only pass leaves slot images alone.
@@ -13649,7 +13855,13 @@ mod tests {
                 (DAILY_TURNOVER_SERVICE.to_owned(), service),
             ]);
         };
-        let row = || daily_turnover_finding(&host, &registry, Some("host-one.example"));
+        // No source-age bound (#3083): the pair's row alone, and the
+        // show-only assertion below proves no Git probe ran for it.
+        let row = || {
+            daily_turnover_findings(&host, &registry, Some("host-one.example"), None)
+                .into_iter()
+                .next()
+        };
         let detail = |row: &Value| row["detail"].as_str().unwrap().to_owned();
 
         install(&registry, "host-one.example");
@@ -13840,6 +14052,361 @@ mod tests {
     }
 
     #[test]
+    fn daily_turnover_source_age_judges_only_the_candidate_the_entry_names() {
+        // #3083: a scripted clock and one scripted Git answer, so the
+        // boundary is exact and no repository, feed or unit is touched.
+        struct SourceHost {
+            outcome: RefCell<CommandOutcome>,
+            calls: RefCell<Vec<Vec<String>>>,
+        }
+        impl Host for SourceHost {
+            fn boot_id(&self) -> Result<String> {
+                Ok("boot".to_owned())
+            }
+            fn boot_time(&self) -> Option<u64> {
+                Some(0)
+            }
+            fn now(&self) -> f64 {
+                2_000_000_000.0
+            }
+            fn sleep(&self, _duration: Duration) {}
+            fn run(&self, argv: &[String], _cwd: Option<&Path>, _t: Duration) -> CommandOutcome {
+                self.calls.borrow_mut().push(argv.to_vec());
+                self.outcome.borrow().clone()
+            }
+        }
+        let host = SourceHost {
+            outcome: RefCell::new(CommandOutcome::default()),
+            calls: RefCell::new(Vec::new()),
+        };
+        let entry = |command: &[&str]| ScheduledUnit {
+            name: "turnover".to_owned(),
+            on_calendar: "daily".to_owned(),
+            command: command.iter().map(|word| word.to_string()).collect(),
+            timeout_start_seconds: None,
+            environment: BTreeMap::new(),
+            after: Vec::new(),
+            success_exit_status: Vec::new(),
+            unknown: Default::default(),
+        };
+        let answer = |status: Option<i32>, stdout: &str, stderr: &str| {
+            *host.outcome.borrow_mut() = CommandOutcome {
+                status,
+                stdout: stdout.to_owned(),
+                stderr: stderr.to_owned(),
+            };
+        };
+        let row = |command: &[&str]| daily_turnover_source_finding(&host, &entry(command), 86_400);
+        let detail = |row: &Value| row["detail"].as_str().unwrap().to_owned();
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        // The installed shape, exclusion window and all: the notify
+        // value is one argument, so the --from inside it is no source.
+        let installed = [
+            "/home/me/.local/bin/agentctl",
+            "--registry",
+            "/home/me/.agentctl",
+            "services",
+            "turnover",
+            "--from",
+            "/home/me/mirror.git",
+            "--revision",
+            "main",
+            "--exclude-window",
+            "07:00-09:00 America/New_York",
+            "--notify",
+            "/home/me/.local/bin/agentctl services turnover-notify --from /wrong",
+        ];
+        // Exactly at the bound passes, as a timer's max_age does.
+        answer(Some(0), &format!("{commit} 1999913600\n"), "");
+        let boundary = row(&installed);
+        assert_eq!(boundary["check"], "daily-turnover-source", "{boundary}");
+        assert_eq!(
+            boundary["subject"], "agentctl-scheduled-turnover.timer",
+            "{boundary}"
+        );
+        assert_eq!(boundary["ok"], true, "{boundary}");
+        assert_eq!(boundary["repair"], Value::Null, "{boundary}");
+        assert_eq!(
+            detail(&boundary),
+            format!(
+                "/home/me/mirror.git at main is {commit} (committer time 1999913600, \
+                 age 86400 seconds, max 86400 seconds)"
+            )
+        );
+        assert_eq!(
+            *host.calls.borrow(),
+            vec![strings(&[
+                "git",
+                "-C",
+                "/home/me/mirror.git",
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--format=%H %ct",
+                "main^{commit}",
+            ])],
+            "one read-only probe, never a fetch or a pull"
+        );
+        // One second older is the frozen feed: failing, naming both
+        // remedies, because the watch cannot tell a quiet repository.
+        answer(Some(0), &format!("{commit} 1999913599\n"), "");
+        let stale = row(&installed);
+        assert_eq!(stale["ok"], false, "{stale}");
+        assert_eq!(stale["repair"], Value::Null, "{stale}");
+        for needle in [
+            "age 86401 seconds, max 86400 seconds",
+            "check the host feed or pull that keeps /home/me/mirror.git current",
+            "a quiet repository looks the same",
+            "daily_turnover_source_max_age_seconds",
+        ] {
+            assert!(detail(&stale).contains(needle), "{needle}: {stale}");
+        }
+        // A future committer time passes: no skew bound is invented.
+        answer(Some(0), &format!("{commit} 2000003600\n"), "");
+        let future = row(&installed);
+        assert_eq!(future["ok"], true, "{future}");
+        assert!(detail(&future).contains("age -3600 seconds"), "{future}");
+
+        // Either spelling, and turnover's own HEAD where no revision
+        // is named, never an assumed main.
+        for (command, revision) in [
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "turnover",
+                    "--from=/home/me/mirror.git",
+                ][..],
+                "HEAD^{commit}",
+            ),
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "turnover",
+                    "--from=/home/me/mirror.git",
+                    "--revision=release",
+                ][..],
+                "release^{commit}",
+            ),
+        ] {
+            host.calls.borrow_mut().clear();
+            assert_eq!(row(command)["ok"], true);
+            assert_eq!(
+                host.calls.borrow()[0].last().map(String::as_str),
+                Some(revision)
+            );
+        }
+        // A source Git cannot answer for is could-not-check, whatever
+        // the failure: no age was judged, and nothing is repaired.
+        for (status, stdout, stderr, needle) in [
+            (
+                Some(128),
+                String::new(),
+                "fatal: cannot change to '/home/me/mirror.git'",
+                "fatal: cannot change to",
+            ),
+            (
+                None,
+                String::new(),
+                "git did not finish within 30s",
+                "did not finish",
+            ),
+            (
+                Some(0),
+                "main 1999913600\n".to_owned(),
+                "",
+                "named no one commit",
+            ),
+            (
+                Some(0),
+                format!("{commit} not-a-time\n"),
+                "",
+                "named no one commit",
+            ),
+            (
+                Some(0),
+                format!("{commit} 1999913600 extra\n"),
+                "",
+                "named no one commit",
+            ),
+        ] {
+            answer(status, &stdout, stderr);
+            let unjudged = row(&installed);
+            assert_eq!(unjudged["ok"], Value::Null, "{unjudged}");
+            assert_eq!(unjudged["warning"], "could-not-check", "{unjudged}");
+            assert!(detail(&unjudged).contains(needle), "{needle}: {unjudged}");
+        }
+        // A command naming no one candidate runs no Git at all.
+        for (command, needle) in [
+            (
+                &["/home/me/bin/turnover", "--from", "/home/me/mirror.git"][..],
+                "does not name one `services turnover`",
+            ),
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "--root",
+                    "/home/me/root",
+                    "turnover",
+                    "--from",
+                    "/home/me/mirror.git",
+                ][..],
+                "does not name one `services turnover`",
+            ),
+            (
+                &["/bin/agentctl", "services", "turnover"][..],
+                "names no --from",
+            ),
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "turnover",
+                    "--from",
+                    "mirror.git",
+                ][..],
+                "is not an absolute path",
+            ),
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "turnover",
+                    "--from",
+                    "/home/me/mirror.git",
+                    "--from=/home/me/other.git",
+                ][..],
+                "names --from twice",
+            ),
+            (
+                &["/bin/agentctl", "services", "turnover", "--from"][..],
+                "--from names no value",
+            ),
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "turnover",
+                    "--from",
+                    "/home/me/mirror.git",
+                    "--revision",
+                    "--help",
+                ][..],
+                "names no revision",
+            ),
+            (
+                &[
+                    "/bin/agentctl",
+                    "services",
+                    "turnover",
+                    "--from",
+                    "/home/me/mirror.git",
+                    "--revision=",
+                ][..],
+                "names no revision",
+            ),
+        ] {
+            host.calls.borrow_mut().clear();
+            let unjudged = row(command);
+            assert_eq!(unjudged["ok"], Value::Null, "{command:?}: {unjudged}");
+            assert_eq!(unjudged["warning"], "could-not-check", "{unjudged}");
+            assert!(detail(&unjudged).contains(needle), "{needle}: {unjudged}");
+            assert!(host.calls.borrow().is_empty(), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn daily_turnover_source_max_age_is_an_opt_in_watch_setting() {
+        // #3083: absent judges nothing, because no default tells a
+        // frozen feed from a quiet repository. Named, it is a watch
+        // setting like the others: watch.json is its home, restore.json
+        // still works, both files refuse, and the migration moves it.
+        let dir = std::env::temp_dir().join(format!(
+            "turnover-source-age-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            RestoreConfig::load_for_watch(&dir)
+                .unwrap()
+                .daily_turnover_source_max_age_seconds,
+            None
+        );
+        let key = "daily_turnover_source_max_age_seconds";
+        fs::write(
+            dir.join(WATCH_CONFIG_FILE),
+            format!(r#"{{"schema":"agentctl-watch/v1","{key}":86400}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            RestoreConfig::load_for_watch(&dir)
+                .unwrap()
+                .daily_turnover_source_max_age_seconds,
+            Some(86_400)
+        );
+        for (file, document) in [
+            (
+                WATCH_CONFIG_FILE,
+                format!(r#"{{"schema":"agentctl-watch/v1","{key}":0}}"#),
+            ),
+            (
+                CONFIG_FILE,
+                format!(r#"{{"schema":"agentctl-restore/v1","{key}":0}}"#),
+            ),
+        ] {
+            let _ = fs::remove_file(dir.join(WATCH_CONFIG_FILE));
+            let _ = fs::remove_file(dir.join(CONFIG_FILE));
+            fs::write(dir.join(file), document).unwrap();
+            let error = RestoreConfig::load_for_watch(&dir).unwrap_err().to_string();
+            assert!(
+                error.contains(key) && error.contains("positive"),
+                "{file}: {error}"
+            );
+        }
+        let _ = fs::remove_file(dir.join(WATCH_CONFIG_FILE));
+        fs::write(
+            dir.join(CONFIG_FILE),
+            format!(r#"{{"schema":"agentctl-restore/v1","{key}":172800}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            RestoreConfig::load_for_watch(&dir)
+                .unwrap()
+                .daily_turnover_source_max_age_seconds,
+            Some(172_800)
+        );
+        fs::write(
+            dir.join(WATCH_CONFIG_FILE),
+            format!(r#"{{"schema":"agentctl-watch/v1","{key}":172800}}"#),
+        )
+        .unwrap();
+        let error = RestoreConfig::load_for_watch(&dir).unwrap_err().to_string();
+        assert!(error.contains("set in both"), "{error}");
+        fs::remove_file(dir.join(WATCH_CONFIG_FILE)).unwrap();
+        let moved = migrate_watch_settings(&dir, true).unwrap();
+        assert_eq!(moved["moved"], json!([key]), "{moved}");
+        assert!(fs::read_to_string(dir.join(WATCH_CONFIG_FILE))
+            .unwrap()
+            .contains(key));
+        assert!(!fs::read_to_string(dir.join(CONFIG_FILE))
+            .unwrap()
+            .contains(key));
+        assert_eq!(
+            RestoreConfig::load_for_watch(&dir)
+                .unwrap()
+                .daily_turnover_source_max_age_seconds,
+            Some(172_800)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn watch_json_loads_precedence_conflict_and_fallback() {
         let dir = std::env::temp_dir().join(format!("watch-json-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -13933,7 +14500,7 @@ mod tests {
     fn watch_settings_migration_previews_moves_backs_up_and_reruns() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = watch_migration_dir("move");
-        let restore = r#"{"schema":"agentctl-restore/v1","coordinator":"coordinator","early_units":["early.service"],"units":["late.service"],"startup_delay_seconds":3,"future_restore":{"keep":[1,2]},"duties":{"tab_hygiene":false,"notify":false},"herdr_unit":"herdr-server.service","timers":[{"unit":"health.timer","max_age_seconds":60,"repair_stopped":true,"future":{"keep":1}}],"bare_shell_grace_seconds":7,"close_bare_shells":false}"#;
+        let restore = r#"{"schema":"agentctl-restore/v1","coordinator":"coordinator","early_units":["early.service"],"units":["late.service"],"startup_delay_seconds":3,"future_restore":{"keep":[1,2]},"duties":{"tab_hygiene":false,"notify":false},"herdr_unit":"herdr-server.service","timers":[{"unit":"health.timer","max_age_seconds":60,"repair_stopped":true,"future":{"keep":1}}],"bare_shell_grace_seconds":7,"close_bare_shells":false,"daily_turnover_source_max_age_seconds":86400}"#;
         fs::write(dir.join("restore.json"), restore).unwrap();
 
         let preview = migrate_watch_settings(&dir, false).unwrap();
@@ -13994,6 +14561,7 @@ mod tests {
                             "repair_stopped": true, "future": {"keep": 1}}],
                 "bare_shell_grace_seconds": 7,
                 "close_bare_shells": false,
+                "daily_turnover_source_max_age_seconds": 86400,
             })
         );
         let trimmed: Value =
@@ -14019,6 +14587,10 @@ mod tests {
         assert_eq!(effective.timers.len(), 1);
         assert_eq!(effective.bare_shell_grace_seconds, 7);
         assert!(!effective.close_bare_shells);
+        assert_eq!(
+            effective.daily_turnover_source_max_age_seconds,
+            Some(86_400)
+        );
 
         let restore_bytes = fs::read(dir.join("restore.json")).unwrap();
         let watch_bytes = fs::read(dir.join("watch.json")).unwrap();

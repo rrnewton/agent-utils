@@ -277,6 +277,15 @@ def test_invalid_configs_the_rust_loader_rejects_are_unknown(
         ("restore.json", {"schema": "agentctl-restore/v1", "early_units": ["not a unit"]}),
         ("restore.json", {"schema": "agentctl-restore/v1", "coordinator": "Bad Name"}),
         ("restore.json", {"units": []}),
+        # #3083: a named source-age bound is positive seconds, in either file.
+        ("watch.json", {"schema": "agentctl-watch/v1",
+                        "daily_turnover_source_max_age_seconds": 0}),
+        ("watch.json", {"schema": "agentctl-watch/v1",
+                        "daily_turnover_source_max_age_seconds": True}),
+        ("restore.json", {"schema": "agentctl-restore/v1",
+                          "daily_turnover_source_max_age_seconds": 0}),
+        ("restore.json", {"schema": "agentctl-restore/v1",
+                          "daily_turnover_source_max_age_seconds": "86400"}),
     ]
     for name, document in invalid:
         for other in ("watch.json", "restore.json"):
@@ -295,6 +304,14 @@ def test_invalid_configs_the_rust_loader_rejects_are_unknown(
         "timers": [{"unit": "tick.timer", "max_age_seconds": 60}],
     }))
     assert tab_hygiene_status(registry)["state"] == "unknown"
+    # The bound itself is a known watch key (#3083), not a surprise:
+    # this edition refuses watch whole, but its duty reading stands.
+    (registry / "restore.json").unlink()
+    (registry / "watch.json").write_text(json.dumps({
+        "schema": "agentctl-watch/v1",
+        "daily_turnover_source_max_age_seconds": 86400,
+    }))
+    assert tab_hygiene_status(registry)["duty_tab_hygiene"] is True
 
 
 def test_status_reads_health_from_the_keepers_state_dir(

@@ -131,7 +131,10 @@ _DUTY_NAMES = {
     "notify", "status_requests", "tab_hygiene", "unit_repair",
     "herdr", "slot_images", "restore_check", "queue_drain",
 }
-_WATCH_KEYS = {"duties", "herdr_unit", "timers", "bare_shell_grace_seconds", "close_bare_shells"}
+_WATCH_KEYS = {
+    "duties", "herdr_unit", "timers", "bare_shell_grace_seconds", "close_bare_shells",
+    "daily_turnover_source_max_age_seconds",
+}
 _RESUME_BRIEF_VARIABLES = {
     "boot_id", "boot_time", "finished_at", "agent",
     "coordinator", "slot", "slot_outcome", "report",
@@ -318,6 +321,11 @@ def _valid_resume_brief(value: object) -> bool:
     return True
 
 
+def _valid_source_max_age(value: object) -> bool:
+    """#3083: absent or null for no age check, else positive seconds."""
+    return _is_opt_u64(value) and value != 0
+
+
 def _valid_restore(document: _ConfigObject) -> bool:
     """Mirror RestoreConfig::load plus validate, field by field."""
     known = {
@@ -326,7 +334,7 @@ def _valid_restore(document: _ConfigObject) -> bool:
         "certificate_wait_seconds", "herdr_version", "startup_delay_seconds",
         "herdr_wait_seconds", "report_dir", "herdr_unit", "timers",
         "scheduled", "bare_shell_grace_seconds", "close_bare_shells",
-        "resume_brief", "duties",
+        "daily_turnover_source_max_age_seconds", "resume_brief", "duties",
     }
     if not _no_duplicates(document, known):
         return False
@@ -402,6 +410,8 @@ def _valid_restore(document: _ConfigObject) -> bool:
         return False
     if type(document.get("close_bare_shells", True)) is not bool:
         return False
+    if not _valid_source_max_age(document.get("daily_turnover_source_max_age_seconds")):
+        return False
     if "duties" in document and not _valid_duties(document["duties"]):
         return False
     return True
@@ -428,6 +438,8 @@ def _valid_watch(document: _ConfigObject) -> bool:
         return False
     close = document.get("close_bare_shells")
     if close is not None and type(close) is not bool:
+        return False
+    if not _valid_source_max_age(document.get("daily_turnover_source_max_age_seconds")):
         return False
     return True
 
