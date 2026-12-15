@@ -28,6 +28,11 @@ _ALLOWED_ENV = (b"RUSTC_WRAPPER", b"RUSTC_WORKSPACE_WRAPPER", b"WRKSLOTS_SLOT")
 
 
 def run_systemctl(argv: list[str], timeout: float = 10.0) -> tuple[int, str] | None:
+    """Run one bounded ``systemctl`` call, returning (return code, stdout).
+
+    None when the timeout is not positive or the user manager cannot be
+    asked at all (spawn failure or timeout); stderr is discarded.
+    """
     if timeout <= 0:
         return None
     try:

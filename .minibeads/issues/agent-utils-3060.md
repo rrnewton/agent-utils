@@ -57,7 +57,9 @@ dividers are out of scope until bounded binding-change history exists.
 - Sink and client payloads have no raw token or unneeded request key. Sink
   drop and age bounds stay in force.
 
-# Evidence, 2026-12-14
+# Notes
+
+## Evidence, 2026-12-14
 
 [spacecraft-preview] Code inspection at #3056 `ecbfe0a7f`. Full audit:
 `ai_docs/reports/research/2026-12-14-chat-bridge-alert-authorship-audit.md`.

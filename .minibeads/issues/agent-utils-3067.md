@@ -49,7 +49,9 @@ precedes any cross-project or farm-container claim.
 - GC eviction observed or the budget corrected, trigger included.
 - No kache in farm v1.
 
-# Progress
+# Notes
+
+## Progress
 
 [spacecraft-preview] 2026-12-14, first slice (wrkslots 0.12.0): the Python
 full doctor kache section and identity/second-daemon/default-store/

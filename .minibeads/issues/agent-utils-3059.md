@@ -53,7 +53,9 @@ visibly and names that no route remains.
 - Help and guides state which watcher must run, its scope, and the no-route
   limit. #3056 chat-binding-health and chat health agree on target state.
 
-# Evidence, 2026-12-14
+# Notes
+
+## Evidence, 2026-12-14
 
 [spacecraft-preview] Code inspection at #3056 `ecbfe0a7f`, with no live state
 read. Full audit:
