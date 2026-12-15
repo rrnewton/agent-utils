@@ -96,6 +96,10 @@ class QueueResult:
     #: named them, or their pending bound passed, #2874). Serialized only
     #: when nonempty, as the Rust edition's ``QueueResult`` does.
     cancelled: tuple[str, ...] = ()
+    #: Prompts with no artifact in any queue state (#3091). This
+    #: edition runs no wrapper, so its own paths leave it empty; the
+    #: shared document still carries it when a result names one.
+    unknown: tuple[str, ...] = ()
 
     def document(self) -> dict[str, object]:
         """This result as its shared JSON document (#2874)."""
@@ -110,6 +114,8 @@ class QueueResult:
         }
         if self.cancelled:
             document["cancelled"] = list(self.cancelled)
+        if self.unknown:
+            document["unknown"] = list(self.unknown)
         return document
 
 

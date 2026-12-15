@@ -498,8 +498,36 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         };
         let release = || release_hold(held);
+        // An interrupt refusal is not the end of it (#3091 review):
+        // Muse serve needs a started turn, so a written input the
+        // harness holds can't be interrupted yet, and ignoring the
+        // answer waited for that queued turn to run in full. The
+        // loop below asks again, bounded, once a turn is running.
+        let mut interrupt_done = !options.interrupt;
+        let mut interrupt_refusal: Option<String> = None;
+        let mut last_interrupt: Option<Instant> = None;
+        let try_interrupt = |done: &mut bool, refusal: &mut Option<String>| {
+            match ask("interrupt") {
+                Ok(answer) if answer["ok"] == true => *done = true,
+                Ok(answer) => {
+                    *refusal = Some(
+                        answer["error"]
+                            .as_str()
+                            .unwrap_or("no reason given")
+                            .to_owned(),
+                    );
+                    // An outcome the harness may have applied is not
+                    // asked again; the wait judges what it did.
+                    if hcontrol::may_have_applied(&answer) {
+                        *done = true;
+                    }
+                }
+                Err(error) => *refusal = Some(error.to_string()),
+            }
+        };
         if options.interrupt {
-            let _ = ask("interrupt");
+            try_interrupt(&mut interrupt_done, &mut interrupt_refusal);
+            last_interrupt = Some(Instant::now());
         }
         let deadline = Instant::now() + options.wait;
         loop {
@@ -517,13 +545,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if status["busy"] != true && status["current"].is_null() {
                 break;
             }
+            if !interrupt_done
+                && status["busy"] == true
+                && last_interrupt.is_none_or(|at| at.elapsed() >= Duration::from_millis(500))
+            {
+                try_interrupt(&mut interrupt_done, &mut interrupt_refusal);
+                last_interrupt = Some(Instant::now());
+            }
             if Instant::now() >= deadline {
                 release();
                 return Err(stop_failure(
                     false,
                     format!(
-                        "a turn is still running after {} s; pass --interrupt, or a longer --wait",
-                        options.wait.as_secs()
+                        "a turn is still running after {} s{}; {}",
+                        options.wait.as_secs(),
+                        interrupt_refusal
+                            .as_ref()
+                            .map_or_else(String::new, |refusal| {
+                                format!(" (the interrupt was refused: {refusal})")
+                            }),
+                        if options.interrupt {
+                            "pass a longer --wait"
+                        } else {
+                            "pass --interrupt, or a longer --wait"
+                        }
                     ),
                 ));
             }
@@ -988,5 +1033,70 @@ mod tests {
             Ok(true)
         ));
         assert_eq!(*ops.lock().unwrap(), ["status", "hold", "status", "stop"]);
+    }
+    #[test]
+    fn a_takeover_interrupts_the_queued_input_once_it_starts() {
+        // #3091 review: Muse serve can't name a written-but-unstarted
+        // input, and ignoring that refusal waited for its turn in full.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let manager = fixture.manager();
+        let directory = fixture.root.join("queued");
+        fs::create_dir_all(&directory).unwrap();
+        let (sender, receiver) = hcontrol::channel();
+        hcontrol::serve(&hcontrol::socket_path(&directory), sender, |request| {
+            request
+        })
+        .unwrap();
+        let ops = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&ops);
+        std::thread::spawn(move || {
+            let (mut interrupts, mut statuses) = (0, 0);
+            for request in receiver {
+                let op = request.body["op"].as_str().unwrap_or("").to_owned();
+                recorded.lock().unwrap().push(op.clone());
+                let answer = match op.as_str() {
+                    "interrupt" => {
+                        interrupts += 1;
+                        if interrupts == 1 {
+                            json!({"ok": false, "class": "no_running_turn",
+                                   "error": "no turn is running yet"})
+                        } else {
+                            json!({"ok": true, "turn_id": "t1"})
+                        }
+                    }
+                    "status" => {
+                        statuses += 1;
+                        if interrupts >= 2 {
+                            json!({"ok": true, "busy": false, "current": null})
+                        } else if statuses <= 2 {
+                            json!({"ok": true, "busy": false, "current": "queued-1"})
+                        } else {
+                            json!({"ok": true, "busy": true, "current": null,
+                                   "running_turn": "t1"})
+                        }
+                    }
+                    "stop" => json!({"ok": true, "stopping": true}),
+                    _ => json!({"ok": true}),
+                };
+                let _ = request.reply.send(answer);
+            }
+        });
+        let options = TakeoverOptions {
+            workspace: None,
+            interrupt: true,
+            wait: Duration::from_secs(10),
+            claude_bin: None,
+        };
+        assert!(matches!(
+            manager.stop_wrapper_for_takeover(&directory, &options),
+            Ok(true)
+        ));
+        let ops = ops.lock().unwrap();
+        assert_eq!(
+            ops.iter().filter(|op| *op == "interrupt").count(),
+            2,
+            "{ops:?}"
+        );
+        assert_eq!(ops.last().map(String::as_str), Some("stop"));
     }
 }

@@ -218,6 +218,14 @@ fn error_with_text(error: AgentError, text: String) -> AgentError {
             message.message = text;
             AgentError::PossiblySubmitted(message)
         }
+        AgentError::Cancelled(mut message) => {
+            message.message = text;
+            AgentError::Cancelled(message)
+        }
+        AgentError::Unknown(mut message) => {
+            message.message = text;
+            AgentError::Unknown(message)
+        }
     }
 }
 

@@ -239,7 +239,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl progress lane-a --file status.md --matching 'crashes recorded' --hours 6\n  agentctl progress lane-a --command 'ls results/*.json | wc -l' --hours 4\n  agentctl progress lane-a\n  agentctl progress lane-a --clear\n\nThe declaration is REGISTRY/.progress/NAME.json (schema agentctl-progress/v1). A relative --file is read from the agent's\nworking directory; --command runs there with sh -c, for at most 30 s, once per watch-agents pass, and its standard output is\nthe metric (a failing command is no evidence of change). A dispatcher declares the metric right after `agentctl start`.\nPrints {name, progress} (null when none is declared) or, with --clear, {name, cleared} as JSON; --clear exits 1 when there\nwas nothing to clear. The Rust edition only."
     )]
     Progress(Progress),
-    /// Compare every registry record with live Herdr state and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source. Read-only unless --repair-labels, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0
+    /// Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch; also list under native_session_duplicates every native session id recorded under more than one name (live or archived), with each binding's recorded_at and source. Read-only unless --repair-labels, --repair-native-sessions, or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0
     #[command(
         after_help = "Examples:\n  agentctl doctor\n  agentctl doctor --archived-native-sessions"
     )]
@@ -303,12 +303,12 @@ enum Commands {
     Idle(IdleArgs),
     /// Persist and deliver a prompt when the agent is ready
     #[command(
-        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex, muse or agy\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
+        after_help = "Examples:\n  agentctl send reviewer 'Review the diff'\n  agentctl send reviewer --file task.txt --message-id review-1\n  agentctl send --to-manager 'The gate is green'\n  agentctl send --to-children --file brief.md\n\nRelationship addressing (#1904): --to-manager and --to-children name no recipient; the caller is\nproved by process ancestry as `agentctl manage` proves its caller, and an unproved caller is\nrefused. --to-manager delivers to the caller's recorded managed_by; with no manager it delivers to\nthe designated coordinator and the header says so (`to-manager: none recorded; designated\ncoordinator`); with neither it refuses. --to-children delivers one durable copy to each live agent\nwhose managed_by is the caller and prints who got it; an explicit --message-id is suffixed per child.\nA send to an ancestor that is not the direct manager, or a descendant that is not a direct child,\nis marked in the header `skip-level: SENDER -> TARGET via CHAIN`; direct, peer and unrelated sends\nstay plain. The mark is computed at send time; no record field is added.\n\nFor an agentcloud agent the prompt is journaled by `agentcloudctl send --end-of-turn`, up to\n102400 bytes: the sender header leads, so slash-shaped text such as /goal is ordinary text\nand is not interpreted (`agentctl goal` is separate and unchanged). When --from-session\n(default: $AGENTCLOUD_SESSION_ID) names a different agentcloud session, agentcloudctl refuses\nthat send, so the prompt goes as an attributed `agentcloudctl send-message` from that session\ninstead; it arrives as an ordinary input and a /goal is not interpreted. An explicit\nhuman send (--from-session '') from inside a different agentcloud session is refused, never\ndisguised. --message-id becomes the idempotency\nkey, so repeating it journals nothing new; without it agentctl generates and prints one. The\ndelivery timeouts and --max-attempts do not apply.\n\nA send to a headless agent persists the prompt first and prints one receipt JSON line to\nstandard error before any delivery wait (#2590): agent (the resolved recipient), message_id,\noutcome pending, queued true, and receipt, the `agentctl receipt NAME ID` command that says\nwhere the prompt ended. A caller that times out during the wait can read that line instead\nof re-sending; standard output stays one JSON document. A headless send exits by its outcome (#3091): 0 delivered, 75 pending, 76 possibly submitted, 65 cancelled, 1 unknown (the input vanished, or its queue could not be read), as `receipt` does; --queue-only pending stays 0, because a durable enqueue is what it asked for.\n\nEvery prompt opens with a sender header line naming who sent it and how, for example\n`[from cl-foo via agentctl · reply: agentctl send cl-foo]`. The sender is the registered agent\nwhose harness runs this command, else $AGENTCTL_AGENT, else the nearest claude, codex, muse or agy\nancestor (`claude:PID@HOST`), else `human@HOST` at a terminal or `unknown@HOST`. Without\n--raw-slash no option suppresses it: slash-shaped text such as `/compact` is attributed\nordinary text under the header, --file included. --raw-slash alone delivers one trimmed slash line bare, and only\nfor a positively proved coordinator or the owner console (see its help)."
     )]
     Send(Send),
     /// Deliver queued prompts that are known not to have been submitted
     #[command(
-        after_help = "Examples:\n  agentctl drain reviewer --ready-timeout 60\n  agentctl drain reviewer --deadline 40 --lock-timeout 10 --max-items 1\n\nThe drain types inbox/ and inbox.v2/ together, oldest first, one prompt at a time, except that\nthe owner's prompts (chat-bridge requests and console input) go ahead of the agent backlog. Just before typing each prompt it\nchecks for a tombstone (agentctl cancel) and for an expired --ttl, and sets such a prompt aside in\ncancelled/ instead. A prompt refused as composer_unreadable (a blank terminal grid while Herdr still\nproves the harness working in its pinned foreground process; nothing was typed) is probed again\ninside the same drain after 15 s, then 60 s, then 5 min, bounded by --max-attempts, --deadline and\ncancellation; each probe re-runs readiness and the inbox -> inflight -> processed flow, so a pane\nthat recovers delivers exactly once, and one that does not stays pending with the\ncomposer_unreadable reason recorded in its delivery_error (also shown by agentctl status).\nExit 0 when every examined prompt was confirmed, 75 when prompts remain pending\n(not ready, a bound reached, or a lock timeout), 76 when one was quarantined as possibly submitted."
+        after_help = "Examples:\n  agentctl drain reviewer --ready-timeout 60\n  agentctl drain reviewer --deadline 40 --lock-timeout 10 --max-items 1\n\nThe drain types inbox/ and inbox.v2/ together, oldest first, one prompt at a time, except that\nthe owner's prompts (chat-bridge requests and console input) go ahead of the agent backlog. Just before typing each prompt it\nchecks for a tombstone (agentctl cancel) and for an expired --ttl, and sets such a prompt aside in\ncancelled/ instead. A prompt refused as composer_unreadable (a blank terminal grid while Herdr still\nproves the harness working in its pinned foreground process; nothing was typed) is probed again\ninside the same drain after 15 s, then 60 s, then 5 min, bounded by --max-attempts, --deadline and\ncancellation; each probe re-runs readiness and the inbox -> inflight -> processed flow, so a pane\nthat recovers delivers exactly once, and one that does not stays pending with the\ncomposer_unreadable reason recorded in its delivery_error (also shown by agentctl status).\nExit 0 when every examined prompt was confirmed, 75 when prompts remain pending\n(not ready, a bound reached, or a lock timeout), 76 when one was quarantined as possibly submitted,\n65 when every examined prompt was set aside untyped, and 1 when one's queue state is unknown;\na quarantine outranks a remainder, and a headless drain exits by its settle's outcome as a send does (#3091)."
     )]
     Drain(Drain),
     /// Inspect or acknowledge failed queue entries
@@ -356,7 +356,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl set-model coordinator claude-sonnet-4-5\n  agentctl set-model worker model-second --live\n\nPlain form validates the model shape and records an override for relaunch (status effective_args then carries it, launch values redacted without --show-argv, and the relaunch clears the stale resolved model before capture, #2838); AgentCloud refuses, because recording and restart do not patch its cloud session. --live supports a local interactive Muse pane only. It needs a verified idle pane, empty editor, and empty agentctl and Muse queues; it pastes /model MODEL once, presses Enter once, and records the override and resolved model only after Muse's strict answer and footer prove the switch. Uncertain input updates no metadata and is never retried automatically. Muse may also save a catalogued model as the user's saved default. Claude Code and Codex have no proved direct form here, so --live refuses them and names restart. Prints {name, model, previous_model, applies}, plus {effective_model, live, evidence} with --live."
     )]
     SetModel(SetModel),
-    /// Interrupt a headless agent's running turn; queued inputs stay queued and run next
+    /// Interrupt a headless agent's exact running turn; no turn running is a refusal that holds nothing on every adapter, and a harness refusal reaches the caller whole (#3091). Queued inputs stay queued and run next
     #[command(after_help = "Example: agentctl interrupt coordinator")]
     Interrupt(Named),
     /// List the permission prompts a headless agent's wrapper holds for the owner's answer, each with its ID, tool, command summary, and seconds waited and left
@@ -4937,6 +4937,65 @@ fn headless_send_wait(queue_only: bool, ready_timeout: Duration) -> Duration {
     }
 }
 
+/// The exit status a headless send's outcome earns (#3091), the same
+/// codes `agentctl receipt` uses: 0 delivered, 75 pending, 76
+/// possibly submitted, 65 cancelled, 1 unknown. `--queue-only` asks
+/// only for a durable enqueue, so its pending is the success it
+/// asked for; a quarantine, a cancellation or a vanished item is
+/// not, queue-only or not.
+fn headless_send_exit(outcome: crate::agent::QueueOutcome, queue_only: bool) -> i32 {
+    use crate::agent::QueueOutcome;
+    match outcome {
+        QueueOutcome::Delivered => 0,
+        QueueOutcome::Pending if queue_only => 0,
+        QueueOutcome::Pending => 75,
+        QueueOutcome::PossiblySubmitted => 76,
+        QueueOutcome::Cancelled => 65,
+        QueueOutcome::Unknown => 1,
+    }
+}
+
+/// One exit status for a send that reached several agents: the worst
+/// outcome wins, where unknown outranks a quarantine, which outranks
+/// a cancellation, which outranks a wait.
+fn worst_send_exit(codes: &[i32]) -> i32 {
+    let rank = |code: i32| match code {
+        1 => 4,
+        76 => 3,
+        65 => 2,
+        75 => 1,
+        _ => 0,
+    };
+    codes
+        .iter()
+        .copied()
+        .max_by_key(|code| rank(*code))
+        .unwrap_or(0)
+}
+
+/// A drain's exit (#3091 review). A headless drain exits by the
+/// outcome its settle computed, as a send does: a cancelled-only
+/// drain used to exit 0, and one holding both a quarantine and a
+/// remainder exited 75, because `blocked` was read first. An
+/// interactive drain keeps its codes, with a quarantine outranking
+/// a remainder there too.
+fn drain_exit(headless: bool, result: &crate::agent::QueueResult) -> i32 {
+    if headless {
+        return headless_send_exit(result.outcome, false);
+    }
+    if !result.unknown.is_empty() {
+        1
+    } else if !result.quarantined.is_empty() {
+        76
+    } else if result.blocked.is_some() {
+        75
+    } else if !result.cancelled.is_empty() && result.delivered.is_empty() {
+        65
+    } else {
+        0
+    }
+}
+
 /// Largest hook input read from stdin, in bytes.
 const LEAN_HOOK_INPUT_LIMIT: u64 = 4 * 1024 * 1024;
 
@@ -7485,6 +7544,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
     // A printed refusal document (`repair` with no viewer, or an
     // unproven one, #2791) still exits nonzero.
     let mut refused = false;
+    // #3091: a headless send exits by its outcome, computed in the
+    // send branch and applied after the shared printing below.
+    let mut send_exit = 0;
     let mut result = match command {
         Commands::KillPid(value) => {
             match crate::kill_pid::run_kill_pid(
@@ -8594,6 +8656,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     manager.authorize_raw_slash(target, owner_console.clone())?;
                 }
             }
+            let headless_codes = std::cell::RefCell::new(Vec::new());
             // One delivery through the ordinary per-target path; `value`
             // supplies the delivery options shared by every copy.
             let deliver = |target: &str,
@@ -8667,7 +8730,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         let _ = out.write_all(b"\n");
                         let _ = out.flush();
                     };
-                    Ok(json!(manager.send_headless_with_receipt(
+                    let sent = manager.send_headless_with_receipt(
                         target,
                         text,
                         message_id,
@@ -8677,10 +8740,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         value.supersede_key.as_deref(),
                         headless_send_wait(
                             value.queue_only,
-                            value.delivery.options().ready_timeout
+                            value.delivery.options().ready_timeout,
                         ),
                         &receipt,
-                    )?))
+                    )?;
+                    headless_codes
+                        .borrow_mut()
+                        .push(headless_send_exit(sent.outcome, value.queue_only));
+                    Ok(json!(sent))
                 } else if manager.is_cloud(target)? {
                     if value.ttl.is_some() {
                         return Err(Failure::Usage(
@@ -8788,6 +8855,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         Failure::Usage("send --to-children delivered to nobody".to_owned())
                     }));
                 }
+                send_exit = worst_send_exit(&headless_codes.borrow());
                 json!({
                     "to_children": true,
                     "sender": sender.label(),
@@ -8823,6 +8891,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         Err(error) => return Err(error),
                     };
                 name_recipient(&manager, target, &mut document);
+                send_exit = worst_send_exit(&headless_codes.borrow());
                 if value.to_manager {
                     document["to_manager"] = json!(true);
                     document["recipient"] = json!(target);
@@ -8947,7 +9016,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     .map(|limit| usize::try_from(limit).unwrap_or(usize::MAX)),
                 ..value.delivery.options()
             };
-            let result = if manager.is_headless(&value.agent.name)? {
+            let headless = manager.is_headless(&value.agent.name)?;
+            let result = if headless {
                 manager.drain_headless(&value.agent.name, &options)?
             } else {
                 manager.drain(&value.agent.name, options)?
@@ -8957,13 +9027,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 document["alias"] = alias;
             }
             write_json(&document).map_err(Failure::Output)?;
-            return Ok(if result.blocked.is_some() {
-                75
-            } else if result.quarantined.is_empty() {
-                0
-            } else {
-                76
-            });
+            return Ok(drain_exit(headless, &result));
         }
         Commands::Queue(value) => match value.action {
             QueueAction::Retire(value) => {
@@ -9170,6 +9234,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         rows.iter()
             .any(|row| row.get("record_error").and_then(Value::as_bool) == Some(true))
     });
+    if send_exit != 0 {
+        return Ok(send_exit);
+    }
     Ok(i32::from(incomplete || refused))
 }
 
@@ -11402,6 +11469,49 @@ mod tests {
             headless_send_wait(false, Duration::from_secs(900)),
             Duration::from_secs(900)
         );
+    }
+
+    #[test]
+    fn a_headless_send_exits_by_its_outcome() {
+        // #3091: pending, quarantined and cancelled used to exit 0.
+        use crate::agent::QueueOutcome::*;
+        assert_eq!(headless_send_exit(Delivered, false), 0);
+        assert_eq!(headless_send_exit(Pending, false), 75);
+        assert_eq!(
+            headless_send_exit(Pending, true),
+            0,
+            "queue-only asked for this"
+        );
+        assert_eq!(headless_send_exit(PossiblySubmitted, true), 76);
+        assert_eq!(headless_send_exit(Cancelled, false), 65);
+        assert_eq!(headless_send_exit(Unknown, false), 1);
+        assert_eq!(worst_send_exit(&[0, 75, 65]), 65);
+        assert_eq!(worst_send_exit(&[76, 1]), 1);
+        assert_eq!(worst_send_exit(&[]), 0);
+        // #3091 review: a cancelled-only headless drain is 65, and a
+        // quarantine beside a remainder is 76, not the remainder's 75.
+        let drain = |outcome, quarantined: &[&str], cancelled: &[&str], blocked: bool| {
+            crate::agent::QueueResult {
+                message_id: String::new(),
+                delivered: Vec::new(),
+                quarantined: quarantined.iter().map(|id| (*id).to_owned()).collect(),
+                pending: Vec::new(),
+                cancelled: cancelled.iter().map(|id| (*id).to_owned()).collect(),
+                unknown: Vec::new(),
+                superseded: Vec::new(),
+                blocked: blocked.then(|| "still waiting".to_owned()),
+                blocked_id: None,
+                outcome,
+            }
+        };
+        assert_eq!(drain_exit(true, &drain(Cancelled, &[], &["a"], false)), 65);
+        assert_eq!(
+            drain_exit(true, &drain(PossiblySubmitted, &["a"], &[], true)),
+            76
+        );
+        assert_eq!(drain_exit(false, &drain(Pending, &["a"], &[], true)), 76);
+        assert_eq!(drain_exit(false, &drain(Cancelled, &[], &["a"], false)), 65);
+        assert_eq!(drain_exit(true, &drain(Delivered, &[], &[], false)), 0);
     }
 
     #[test]

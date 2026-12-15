@@ -2384,6 +2384,20 @@ impl<A: crate::subagents::ManagedApi + ?Sized> DriverEffects for ProductionEffec
                             escalation: None,
                             kill: None,
                         },
+                        crate::agent::QueueOutcome::Cancelled => ActionOutcome {
+                            status: "failed".to_owned(),
+                            detail: format!("drain set its input aside untyped ({BOUNDS})"),
+                            escalation: None,
+                            kill: None,
+                        },
+                        crate::agent::QueueOutcome::Unknown => ActionOutcome {
+                            status: "unknown".to_owned(),
+                            detail: format!(
+                                "drain input vanished from every queue state ({BOUNDS})"
+                            ),
+                            escalation: None,
+                            kill: None,
+                        },
                     }),
                     Err(_) => Ok(ActionOutcome {
                         status: "unknown".to_owned(),

@@ -1546,6 +1546,7 @@ fn bare_wrapper(fixture: &Fixture) -> Wrapper {
         busy: true,
         turn_causation: None,
         turn_started: None,
+        running_turn: None,
         current: None,
         started_inputs: HashMap::new(),
         tools: HashMap::new(),
@@ -4983,8 +4984,16 @@ fn the_harness_is_spawned_with_the_configured_launch_environment() {
 /// Muse 1.4.23 shapes `headless/muse.rs` translates: the `initialize`
 /// handshake, `session/start`, one `turn/start` per prompt, an
 /// `approval/request` for a prompt containing `ASK` that waits for the
-/// wrapper's `approval/decide`, and `turn/completed` to close. It records
-/// every decision it receives in `FAKE_MUSE_LOG`.
+/// wrapper's `approval/decide`, and `turn/completed` to close. `SLOW`
+/// stays busy in a tool call, queues a mid-turn `turn/start`, and ends
+/// only on an interrupt naming its exact turn (`REFUSE` refuses the
+/// first one with a JSON-RPC error); `FAIL429`, `FAILQUOTA` and
+/// `FAILCONTEXT` end on the typed `TurnError` the stable schema
+/// declares (#3091); `COMPACT` also completes a compaction item and
+/// another turn mid-`SLOW`, `DIE` exits on the interrupt, and
+/// `TWO` answers two interrupts only once both arrived. It records
+/// every decision in `FAKE_MUSE_LOG`
+/// and turns and interrupts on the wire.
 const FAKE_MUSE: &str = r#"
 import json, os, queue, sys, threading
 args = sys.argv[1:]
@@ -5010,8 +5019,9 @@ def out(value):
 def log(value):
     with open(os.environ["FAKE_MUSE_LOG"], "a") as handle:
         handle.write(json.dumps(value) + "\n")
+deferred = []
 while True:
-    message = inputs.get()
+    message = deferred.pop(0) if deferred else inputs.get()
     if message is None:
         break
     method = message.get("method")
@@ -5030,7 +5040,17 @@ while True:
              "status": "accepted"}})
         continue
     if method == "turn/interrupt":
-        out({"id": message["id"], "result": {}})
+        wire({"method": method, "params": message["params"], "idle": True})
+        out({"id": message["id"], "error": {"code": -32000,
+             "message": "no turn is running", "data": {"kind": "notFound"}}})
+        continue
+    if method == "session/compact":
+        wire({"method": method, "params": message["params"]})
+        out({"id": message["id"], "result": {"status": "accepted"}})
+        out({"method": "item/started", "params": {"item": {"itemId": "c1",
+             "kind": "compaction", "status": "inProgress"}, "sessionId": session}})
+        out({"method": "item/completed", "params": {"item": {"itemId": "c1",
+             "kind": "compaction", "status": "completed"}, "sessionId": session}})
         continue
     if method == "approval/decide":
         out({"id": message["id"], "result": {}})
@@ -5040,8 +5060,13 @@ while True:
     params = message["params"]
     turn = params["commandId"]
     text = params["input"][0]["text"]
+    wire({"method": method, "params": params})
     out({"id": message["id"], "result": {"commandId": turn, "disposition": "started",
          "startedNewTurn": True, "status": "accepted", "turnId": turn}})
+    if "NOSPAWN" in text:
+        out({"method": "turn/completed", "params": {"turnId": turn, "terminal": "failed",
+             "execReason": "the exec process could not start: No such file or directory"}})
+        continue
     out({"method": "turn/started", "params": {"turnId": turn, "sessionId": session}})
     if "ASK" in text:
         out({"method": "item/started", "params": {"item": {"itemId": "t1", "kind": "toolCall",
@@ -5070,11 +5095,107 @@ while True:
             out({"method": "item/completed", "params": {"item": {"itemId": "t1", "kind": "toolCall",
                  "tool": "shell", "status": "completed", "visibleOutput": "pushed",
                  "turnId": turn}, "sessionId": session}})
+    if "SLOW" in text:
+        out({"method": "item/started", "params": {"item": {"itemId": "t9", "kind": "toolCall",
+             "tool": "shell", "args": "{\"command\": \"sleep 30\"}", "status": "inProgress",
+             "turnId": turn}, "sessionId": session}})
+        if "COMPACT" in text:
+            out({"method": "item/completed", "params": {"item": {"itemId": "c9",
+                 "kind": "compaction", "status": "completed", "turnId": turn},
+                 "sessionId": session}})
+            out({"method": "turn/completed", "params": {"turnId": "another-turn",
+                 "terminal": "completed", "durationMs": 5, "usage": {}}})
+        refused = False
+        interrupts = []
+        while True:
+            incoming = inputs.get()
+            if incoming is None:
+                break
+            if incoming.get("method") == "turn/start":
+                queued = incoming["params"]["commandId"]
+                wire({"method": "turn/start", "params": incoming["params"], "queued": True})
+                out({"id": incoming["id"], "result": {"commandId": queued,
+                     "disposition": "queued", "startedNewTurn": False,
+                     "status": "accepted", "turnId": queued}})
+                if "STALE" in text:
+                    out({"method": "turn/completed", "params": {"turnId": queued,
+                         "terminal": "cancelled", "durationMs": 5, "usage": {}}})
+                deferred.append(incoming)
+                continue
+            if incoming.get("method") != "turn/interrupt":
+                deferred.append(incoming)
+                continue
+            wire({"method": "turn/interrupt", "params": incoming["params"]})
+            if "DIE" in text:
+                sys.exit(1)
+            if "TWO" in text:
+                interrupts.append(incoming)
+                if len(interrupts) < 2:
+                    continue
+                for each in interrupts:
+                    out({"id": each["id"], "result": {
+                         "commandId": each["params"]["commandId"],
+                         "status": "accepted", "turnId": turn}})
+                out({"method": "turn/completed", "params": {"turnId": turn,
+                     "terminal": "cancelled", "durationMs": 5, "usage": {}}})
+                break
+            if "HOLD" in text:
+                interrupts.append(incoming)
+                if len(interrupts) == 1:
+                    out({"id": incoming["id"], "result": {
+                         "commandId": incoming["params"]["commandId"],
+                         "status": "accepted", "turnId": turn}})
+                    continue
+                if len(interrupts) == 2:
+                    out({"id": incoming["id"], "error": {"code": -32000,
+                         "message": "interrupt refused by the host",
+                         "data": {"kind": "interrupted"}}})
+                    continue
+            if "REFUSE" in text and not refused:
+                refused = True
+                out({"id": incoming["id"], "error": {"code": -32000,
+                     "message": "interrupt refused by the host",
+                     "data": {"kind": "interrupted"}}})
+                continue
+            if incoming["params"].get("turnId") != turn:
+                out({"id": incoming["id"], "error": {"code": -32602,
+                     "message": "turnId does not name the running turn",
+                     "data": {"kind": "invalidParams"}}})
+                continue
+            out({"id": incoming["id"], "result": {
+                 "commandId": incoming["params"]["commandId"],
+                 "status": "accepted", "turnId": turn}})
+            out({"method": "turn/completed", "params": {"turnId": turn,
+                 "terminal": "cancelled", "durationMs": 5, "usage": {}}})
+            break
+        continue
+    failure = None
+    if "FAIL429" in text:
+        failure = {"kind": "modelError", "retryable": True,
+                   "message": "model failed after 2 attempts: API error 429 slow down"}
+    elif "FAILQUOTA" in text:
+        failure = {"kind": "modelError", "retryable": False, "message": "usage exhausted",
+                   "quota": {"limitKind": "tierLimit", "resetsAtMs": 1893456000000}}
+    elif "FAILCONTEXT" in text:
+        failure = {"kind": "contextOverflow", "retryable": False,
+                   "message": "the turn no longer fits"}
+    if failure is not None:
+        out({"method": "turn/completed", "params": {"turnId": turn, "terminal": "failed",
+             "durationMs": 5, "usage": {}, "error": failure}})
+        continue
     out({"method": "item/completed", "params": {"item": {"itemId": turn + "-msg",
          "kind": "agentMessage", "messagePhase": "finalAnswer", "status": "completed",
          "text": "fake: " + text, "turnId": turn}, "sessionId": session}})
     out({"method": "turn/completed", "params": {"turnId": turn, "terminal": "completed",
          "durationMs": 5, "usage": {"inputTokens": 1, "outputTokens": 2}}})
+    if "DUPE" in text:
+        out({"method": "turn/completed", "params": {"turnId": turn, "terminal": "failed",
+             "durationMs": 5, "usage": {}, "error": {"kind": "modelError",
+             "retryable": False, "message": "usage exhausted",
+             "quota": {"limitKind": "tierLimit"}}}})
+        out({"method": "turn/completed", "params": {"terminal": "failed",
+             "durationMs": 5, "usage": {}, "error": {"kind": "modelError",
+             "message": "unnamed failure"}}})
 "#;
 
 impl Fixture {
@@ -5135,6 +5256,489 @@ fn a_muse_serve_turn_flows_through_the_wrapper() {
         })
     });
     assert_eq!(fixture.state("m1"), Some(queue::MessageState::Processed));
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_muse_interrupt_names_the_running_turn_not_the_queued_input() {
+    // #3091: the wrapper used to pass `current`, the written but
+    // unstarted urgent input, as turnId. The fake refuses any
+    // interrupt that does not name the turn it is running.
+    let fixture = Fixture::muse("muse-interrupt-exact");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    fixture.enqueue(
+        "urgent",
+        "mid-turn note",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("urgent queued by the host", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "urgent")
+    });
+    let status = fixture.request("status");
+    assert_eq!(status["current"], "urgent", "{status}");
+    let running = status["running_turn"].as_str().unwrap().to_owned();
+    let answer = fixture.request("interrupt");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["turn_id"], running, "{answer}");
+    fixture.wait("interrupted", || {
+        fixture.has_event("turn.completed", |data| data["outcome"] == "interrupted")
+    });
+    let wire = fixture.muse_wire();
+    let starts: Vec<&str> = wire
+        .iter()
+        .filter(|row| row["method"] == "turn/start")
+        .filter_map(|row| row["params"]["commandId"].as_str())
+        .collect();
+    let interrupt = wire
+        .iter()
+        .find(|row| row["method"] == "turn/interrupt")
+        .unwrap();
+    assert_eq!(interrupt["params"]["turnId"], running, "{wire:?}");
+    assert_eq!(starts[0], running, "{wire:?}");
+    assert_ne!(starts[1], running, "the queued input is another turn");
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_refused_muse_interrupt_is_a_refusal_with_no_hold_or_follow_up() {
+    // #3091: a host JSON-RPC error used to return `ok: true` after
+    // the follow-up was already queued.
+    let fixture = Fixture::muse("muse-interrupt-refused");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW REFUSE work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    let answer = control::request(
+        &control::socket_path(&fixture.agent_directory),
+        &json!({"op": "interrupt", "text": "owner redirect",
+                "user": "alice", "tty": "/dev/pts/7"}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["class"], "interrupt_refused", "{answer}");
+    assert_eq!(answer["harness_error"]["data"]["kind"], "interrupted");
+    assert!(fixture.has_event("error", |data| data["class"] == "interrupt_refused"));
+    assert_eq!(
+        fixture.request("status")["busy"],
+        true,
+        "the turn still runs"
+    );
+    assert!(
+        queue::pending_identifiers(&fixture.queue())
+            .unwrap()
+            .is_empty(),
+        "the follow-up was queued for an interrupt that did not happen"
+    );
+    // It was set aside, not left inflight, and no hold stands: an
+    // urgent input reaches the host at once (#3091 review).
+    let refused = fixture
+        .events()
+        .into_iter()
+        .find(|event| event.data["class"] == "interrupt_refused")
+        .unwrap()
+        .data;
+    let cancelled = refused["follow_cancelled"].as_str().unwrap().to_owned();
+    assert_eq!(
+        fixture.state(&cancelled),
+        Some(queue::MessageState::Cancelled)
+    );
+    assert_eq!(refused["follow_cancel_outcome"], "set_aside");
+    fixture.enqueue(
+        "urgent",
+        "mid-turn note",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("urgent queued by the host, so nothing is held", || {
+        fixture.has_event("input.queued", |data| data["queue_id"] == "urgent")
+    });
+    // The second interrupt lands, and only it holds the queue.
+    let answer = fixture.request("interrupt");
+    assert_eq!(answer["ok"], true, "{answer}");
+    fixture.wait("interrupted", || {
+        fixture.has_event("turn.completed", |data| data["outcome"] == "interrupted")
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_muse_interrupt_with_no_turn_running_refuses_and_holds_nothing() {
+    let fixture = Fixture::muse("muse-interrupt-idle");
+    let handle = fixture.start();
+    let answer = fixture.request("interrupt");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["class"], "no_running_turn", "{answer}");
+    assert!(
+        !fixture
+            .muse_wire()
+            .iter()
+            .any(|row| row["method"] == "turn/interrupt"),
+        "nothing reached the host"
+    );
+    // And the queue was not held for 30 s.
+    fixture.enqueue("m1", "hello muse", json!({}));
+    fixture.wait("m1 processed", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn compaction_and_another_turns_completion_leave_the_running_turn_standing() {
+    // #3091 review: compaction fabricated a successful Result and a
+    // completion carried no identity, so a turn still running read
+    // idle and interrupts refused it.
+    let fixture = Fixture::muse("muse-compact-busy");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW COMPACT work", json!({}));
+    fixture.wait("the stale completion named", || {
+        fixture.has_event("error", |data| data["class"] == "stale_turn_completion")
+    });
+    assert!(fixture.has_event("compact.completed", |_| true));
+    assert!(
+        !fixture.has_event("turn.completed", |_| true),
+        "nothing ended the running turn: {:?}",
+        fixture.kinds()
+    );
+    let status = fixture.request("status");
+    assert_eq!(status["busy"], true, "{status}");
+    let running = status["running_turn"].as_str().unwrap().to_owned();
+    // The exact turn can still be interrupted.
+    let answer = fixture.request("interrupt");
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(answer["turn_id"], running);
+    fixture.wait("interrupted", || {
+        fixture.has_event("turn.completed", |data| {
+            data["outcome"] == "interrupted" && data["turn_id"] == running
+        })
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn duplicate_and_unnamed_completions_while_idle_end_nothing() {
+    // #3091 review: the guard covered only two named differing
+    // turns, so a duplicate while idle raised a fresh failure.
+    let fixture = Fixture::muse("muse-dupe");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "DUPE please", json!({}));
+    fixture.wait("both stale completions named", || {
+        fixture
+            .events()
+            .iter()
+            .filter(|event| event.kind == "error" && event.data["class"] == "stale_turn_completion")
+            .count()
+            == 2
+    });
+    let completed: Vec<_> = fixture
+        .events()
+        .into_iter()
+        .filter(|event| event.kind == "turn.completed")
+        .collect();
+    assert_eq!(completed.len(), 1, "{completed:?}");
+    assert_eq!(completed[0].data["outcome"], "completed");
+    let view = crate::headless::watch::read(&events::directory(&fixture.agent_directory)).unwrap();
+    assert!(view.last_error.is_none(), "{view:?}");
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_cancelled_completion_for_the_queued_input_clears_nothing() {
+    // #3091 review: its Input::Cancelled landed first and returned
+    // the written input to pending with a pause.
+    let fixture = Fixture::muse("muse-stale-cancel");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW STALE work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    fixture.enqueue(
+        "urgent",
+        "mid-turn note",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    fixture.wait("the stale completion named", || {
+        fixture.has_event("error", |data| data["class"] == "stale_turn_completion")
+    });
+    assert!(
+        !fixture.has_event("input.cancelled", |_| true),
+        "{:?}",
+        fixture.kinds()
+    );
+    let status = fixture.request("status");
+    assert_eq!(status["busy"], true, "{status}");
+    assert_eq!(status["current"], "urgent", "{status}");
+    assert_eq!(fixture.request("interrupt")["ok"], true);
+    fixture.wait("urgent ran after the interrupt", || {
+        fixture.state("urgent") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_turn_that_failed_before_it_started_files_its_input_at_once() {
+    // #3091 review: an exec spawn failure left current in flight
+    // until the acknowledgement deadline misnamed it.
+    let fixture = Fixture::muse("muse-nospawn");
+    let handle = fixture.start();
+    fixture.enqueue("m1", "NOSPAWN please", json!({}));
+    fixture.wait("m1 failed at once", || {
+        fixture.state("m1") == Some(queue::MessageState::Failed)
+    });
+    let completed = fixture.event_data("turn.completed");
+    assert_eq!(completed["before_start"], true, "{completed}");
+    assert!(
+        completed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("could not start"),
+        "{completed}"
+    );
+    assert!(fixture.request("status")["current"].is_null());
+    // The lane still works: the next input is not trapped behind it.
+    fixture.enqueue("m2", "hello muse", json!({}));
+    fixture.wait("m2 processed", || {
+        fixture.state("m2") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_refused_follow_up_gives_the_bare_interrupts_hold_back() {
+    // #3091 review: queuing the console line cleared the hold, and
+    // the refusal restored nothing.
+    let fixture = Fixture::muse("muse-hold-restore");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW HOLD work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    // Bare interrupt accepted, turn still running: the hold stands.
+    assert_eq!(fixture.request("interrupt")["ok"], true);
+    let answer = control::request(
+        &control::socket_path(&fixture.agent_directory),
+        &json!({"op": "interrupt", "text": "owner redirect",
+                "user": "alice", "tty": "/dev/pts/7"}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["class"], "interrupt_refused", "{answer}");
+    fixture.enqueue(
+        "urgent",
+        "mid-turn note",
+        json!({"priority": "urgent", "deliver": "now"}),
+    );
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        !fixture.has_event("input.queued", |data| data["queue_id"] == "urgent"),
+        "the restored hold still keeps the queue: {:?}",
+        fixture.kinds()
+    );
+    // A console line releases it, as it always did.
+    let answer = control::request(
+        &control::socket_path(&fixture.agent_directory),
+        &json!({"op": "console.input", "text": "go on",
+                "user": "alice", "tty": "/dev/pts/7"}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    fixture.wait("delivery resumed", || {
+        fixture.has_event("input.queued", |_| true)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_manual_compaction_settles_its_item_without_a_turn() {
+    let fixture = Fixture::muse("muse-compact-idle");
+    let handle = fixture.start();
+    fixture.enqueue("compact", "/compact", json!({}));
+    fixture.wait("compacted", || {
+        fixture.has_event("compact.completed", |_| true)
+    });
+    assert_eq!(
+        fixture.state("compact"),
+        Some(queue::MessageState::Processed)
+    );
+    assert!(
+        !fixture.has_event("turn.started", |_| true),
+        "{:?}",
+        fixture.kinds()
+    );
+    let status = fixture.request("status");
+    assert_eq!(status["busy"], false, "{status}");
+    assert!(status["running_turn"].is_null(), "{status}");
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_refused_console_follow_up_interrupts_nothing() {
+    // #3091 review: the interrupt used to go first, so an
+    // unauthorized `/interrupt MSG` ended the turn, lost MSG and
+    // answered ok.
+    let fixture = Fixture::muse("muse-follow-refused");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    for body in [
+        json!({"op": "interrupt", "text": "owner redirect", "user": "", "tty": "/dev/pts/7"}),
+        json!({"op": "interrupt", "text": "x".repeat(200_000),
+               "user": "alice", "tty": "/dev/pts/7"}),
+    ] {
+        let answer = control::request(
+            &control::socket_path(&fixture.agent_directory),
+            &body,
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        assert_eq!(answer["ok"], false, "{answer}");
+        assert_eq!(answer["interrupted"], false, "{answer}");
+    }
+    assert!(
+        !fixture
+            .muse_wire()
+            .iter()
+            .any(|row| row["method"] == "turn/interrupt"),
+        "no interrupt reached the host"
+    );
+    assert_eq!(fixture.request("status")["busy"], true);
+    assert!(queue::pending_identifiers(&fixture.queue())
+        .unwrap()
+        .is_empty());
+    let answer = fixture.request("interrupt");
+    assert_eq!(answer["ok"], true, "{answer}");
+    fixture.stop(handle);
+}
+
+#[test]
+fn an_idle_claude_interrupt_refuses_and_holds_nothing() {
+    // #3091 review: only Muse serve refused idle; the wrapper knows
+    // `busy` even where it cannot name a turn.
+    let fixture = Fixture::new("claude-interrupt-idle", "normal");
+    let handle = fixture.start();
+    let answer = fixture.request("interrupt");
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["class"], "no_running_turn", "{answer}");
+    fixture.enqueue("m1", "hello", json!({}));
+    fixture.wait("m1 processed, so nothing was held", || {
+        fixture.state("m1") == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_harness_exit_with_a_pending_follow_up_is_unknown_not_refused() {
+    // #3091 review: a bare "the harness exited" worded an unknown
+    // outcome as a refusal while the follow-up stayed queued.
+    let fixture = Fixture::muse("muse-interrupt-exit");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW DIE work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    let answer = control::request(
+        &control::socket_path(&fixture.agent_directory),
+        &json!({"op": "interrupt", "text": "after the crash",
+                "user": "alice", "tty": "/dev/pts/7"}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], false, "{answer}");
+    assert_eq!(answer["class"], "outcome_unknown", "{answer}");
+    assert_eq!(answer["retryable"], false, "{answer}");
+    assert!(control::may_have_applied(&answer), "{answer}");
+    let follow = answer["follow"]["queue_id"].as_str().unwrap().to_owned();
+    // The restarted harness runs it; it was never lost or cancelled.
+    fixture.wait("the follow-up ran after the restart", || {
+        fixture.state(&follow) == Some(queue::MessageState::Processed)
+    });
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_message_interrupt_is_not_trapped_by_a_bare_one_decided_first() {
+    // #3091 review: the bare interrupt set the 30 s hold after the
+    // follow-up was queued, and accepting the message only rescanned.
+    let fixture = Fixture::muse("muse-interrupt-two");
+    let handle = fixture.start();
+    fixture.enqueue("slow", "SLOW TWO work", json!({}));
+    fixture.wait("tool running", || {
+        fixture.has_event("tool.started", |_| true)
+    });
+    let socket = control::socket_path(&fixture.agent_directory);
+    let bare_socket = socket.clone();
+    let bare = std::thread::spawn(move || {
+        control::request(
+            &bare_socket,
+            &json!({"op": "interrupt"}),
+            Duration::from_secs(20),
+        )
+        .unwrap()
+    });
+    // The bare interrupt is pending first; the fake answers neither
+    // until both arrived, then answers them in that order.
+    fixture.wait("the bare interrupt pending", || {
+        fixture.has_event("interrupt.requested", |_| true)
+    });
+    let answer = control::request(
+        &socket,
+        &json!({"op": "interrupt", "text": "owner redirect",
+                "user": "alice", "tty": "/dev/pts/7"}),
+        Duration::from_secs(20),
+    )
+    .unwrap();
+    assert_eq!(answer["ok"], true, "{answer}");
+    assert_eq!(bare.join().unwrap()["ok"], true);
+    let follow = answer["follow"]["queue_id"].as_str().unwrap().to_owned();
+    // Well inside what a 30 s hold would have trapped it for.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while fixture.state(&follow) != Some(queue::MessageState::Processed) {
+        assert!(Instant::now() < deadline, "the follow-up stayed held");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fixture.stop(handle);
+}
+
+#[test]
+fn a_failed_muse_turn_records_why_typed() {
+    // #3091: rate limit, quota and context each keep their class and
+    // detail in turn.completed, where tail and the watcher read them.
+    let fixture = Fixture::muse("muse-typed-failures");
+    let handle = fixture.start();
+    for (id, text, class) in [
+        ("m1", "FAIL429 please", "rate_limit"),
+        ("m2", "FAILQUOTA please", "quota"),
+        ("m3", "FAILCONTEXT please", "context"),
+    ] {
+        fixture.enqueue(id, text, json!({}));
+        fixture.wait(class, || {
+            fixture.has_event("turn.completed", |data| data["error"]["class"] == class)
+        });
+    }
+    let errors: Vec<Value> = fixture
+        .events()
+        .iter()
+        .filter(|event| event.kind == "turn.completed")
+        .map(|event| event.data["error"].clone())
+        .collect();
+    assert_eq!(errors[0]["http_status"], 429, "{errors:?}");
+    assert_eq!(errors[0]["retryable"], true);
+    assert_eq!(errors[0]["kind"], "modelError");
+    assert_eq!(errors[1]["quota"]["limitKind"], "tierLimit", "{errors:?}");
+    assert_eq!(errors[1]["retryable"], false);
+    assert_eq!(errors[2]["kind"], "contextOverflow", "{errors:?}");
+    let view = crate::headless::watch::read(&events::directory(&fixture.agent_directory)).unwrap();
+    assert_eq!(view.last_outcome.as_deref(), Some("error"));
+    assert_eq!(view.last_error.unwrap()["class"], "context");
     fixture.stop(handle);
 }
 
@@ -5577,6 +6181,19 @@ fn a_claimed_interrupt_on_a_silent_harness_is_unknown_not_retryable() {
         queued_text(&fixture, "silent-redirect"),
         "the message applied"
     );
+    // #3091: delivery waited for an answer that never came, so the
+    // deadline releases it as unknown rather than losing it or
+    // wedging the queue behind a pending interrupt.
+    fixture.wait("the interrupt unknown", || {
+        fixture.has_event("error", |data| data["class"] == "interrupt_unknown")
+    });
+    fixture.wait("the redirect echoed", || {
+        fixture.has_event("assistant.text", |data| {
+            data["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("silent-redirect"))
+        })
+    });
     fixture.stop(handle);
 }
 

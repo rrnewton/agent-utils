@@ -4446,10 +4446,28 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         protected: bool,
     ) -> Result<(Option<String>, HeadlessViewerProof)> {
         let record = self.load(agent_name)?;
+        if record.viewer_tab().is_none() {
+            return Ok((None, HeadlessViewerProof::NoViewer));
+        }
+        let panes = self.client.panes()?;
+        self.headless_viewer_proof_in(&record, &panes, protected)
+    }
+
+    /// [`Self::headless_viewer_proof`] judged from a census the caller
+    /// already took (#3091 review): doctor used to run a fresh
+    /// `panes()` per viewer agent on top of its own, so a slow Herdr
+    /// paid the bound once per record and rows could disagree about
+    /// one tab. The per-pane foreground proofs still read live.
+    pub(super) fn headless_viewer_proof_in(
+        &self,
+        record: &AgentRecord,
+        panes: &[crate::client::Pane],
+        protected: bool,
+    ) -> Result<(Option<String>, HeadlessViewerProof)> {
+        let agent_name = &record.name;
         let Some(tab) = record.viewer_tab() else {
             return Ok((None, HeadlessViewerProof::NoViewer));
         };
-        let panes = self.client.panes()?;
         let tab_panes: Vec<&crate::client::Pane> =
             panes.iter().filter(|pane| pane.tab_id == tab).collect();
         if let Err(reason) = self.corroborate_protected_tail(

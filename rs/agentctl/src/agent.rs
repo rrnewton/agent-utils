@@ -73,6 +73,12 @@ pub enum QueueOutcome {
     Pending,
     /// At least one prompt may have been injected and was quarantined rather than retried.
     PossiblySubmitted,
+    /// Nothing was delivered and at least one prompt was set aside
+    /// untyped (#3091): a cancelled send is not a delivered one.
+    Cancelled,
+    /// At least one prompt has no durable artifact in any queue
+    /// state (#3091): it vanished, so nothing may claim it.
+    Unknown,
 }
 
 impl QueueOutcome {
@@ -83,6 +89,8 @@ impl QueueOutcome {
             Self::Delivered => "delivered",
             Self::Pending => "pending",
             Self::PossiblySubmitted => "possibly_submitted",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
         }
     }
 }
@@ -102,6 +110,9 @@ pub struct QueueResult {
     /// `not_after` passed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub cancelled: Vec<String>,
+    /// Prompt identifiers with no artifact in any state (#3091).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unknown: Vec<String>,
     /// Prompt identifiers this send's `supersede_key` set aside untyped at enqueue: older
     /// pending copies of the same notice, retained in `cancelled/` as superseded.
     pub superseded: Vec<String>,
@@ -204,11 +215,13 @@ pub struct UndeliveredMessage {
     pub message: String,
     /// Stable prompt identifier.
     pub message_id: String,
-    /// Durable artifact holding the prompt.
+    /// Durable artifact holding the prompt, or the queue root that
+    /// holds no artifact for it (`Unknown`, #3091).
     pub artifact: PathBuf,
     /// Whether the prompt is still queued, so a later drain may type it (#2874
     /// agentctl-send-pending-no-recipient): sending it again under a new id would then
-    /// deliver it twice. False only when this send provably queued nothing.
+    /// deliver it twice. False when this send provably queued nothing, and
+    /// for a prompt set aside or vanished, which no drain types.
     pub still_queued: bool,
 }
 
@@ -226,6 +239,12 @@ pub enum AgentError {
     Pending(UndeliveredMessage),
     /// Injection may have succeeded; an automatic retry could duplicate a turn.
     PossiblySubmitted(UndeliveredMessage),
+    /// The queue set the prompt aside untyped (#3091): not pending,
+    /// because no later drain types it.
+    Cancelled(UndeliveredMessage),
+    /// The prompt has no artifact in any queue state (#3091): it
+    /// vanished, so neither pending nor safe to retry may claim it.
+    Unknown(UndeliveredMessage),
 }
 
 impl AgentError {
@@ -241,6 +260,8 @@ impl AgentError {
             Self::Delivery(_) | Self::Pending(_) => EXIT_BUSY,
             Self::Refused(_) => 1,
             Self::PossiblySubmitted(_) => EXIT_TIMEOUT,
+            Self::Cancelled(_) => RECEIPT_SET_ASIDE,
+            Self::Unknown(_) => RECEIPT_UNKNOWN,
         }
     }
 
@@ -248,7 +269,10 @@ impl AgentError {
     #[must_use]
     pub const fn undelivered(&self) -> Option<&UndeliveredMessage> {
         match self {
-            Self::Pending(message) | Self::PossiblySubmitted(message) => Some(message),
+            Self::Pending(message)
+            | Self::PossiblySubmitted(message)
+            | Self::Cancelled(message)
+            | Self::Unknown(message) => Some(message),
             Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => None,
         }
     }
@@ -260,6 +284,8 @@ impl AgentError {
             Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => None,
             Self::Pending(_) => Some(QueueOutcome::Pending),
             Self::PossiblySubmitted(_) => Some(QueueOutcome::PossiblySubmitted),
+            Self::Cancelled(_) => Some(QueueOutcome::Cancelled),
+            Self::Unknown(_) => Some(QueueOutcome::Unknown),
         }
     }
 
@@ -277,10 +303,13 @@ impl AgentError {
     pub const fn still_queued(&self) -> bool {
         match self {
             Self::Pending(message) => message.still_queued,
-            // A possibly-submitted prompt is filed, never typed again.
-            Self::PossiblySubmitted(_) | Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => {
-                false
-            }
+            // Filed, set-aside and vanished prompts are never typed again.
+            Self::PossiblySubmitted(_)
+            | Self::Cancelled(_)
+            | Self::Unknown(_)
+            | Self::Client(_)
+            | Self::Delivery(_)
+            | Self::Refused(_) => false,
         }
     }
 
@@ -299,6 +328,14 @@ impl AgentError {
                 "do not resend blindly: it may have been typed; the receipt command says whether \
                  it reached the pane"
             }
+            Self::Cancelled(_) => {
+                "do not expect delivery: the queue set it aside untyped; the receipt \
+                 command says why, and a new send is a new decision"
+            }
+            Self::Unknown(_) => {
+                "do not resend blindly: the queue holds no artifact for it in any \
+                 state, so check the receipt command before sending anything again"
+            }
             Self::Client(_) | Self::Delivery(_) | Self::Refused(_) => "see the error",
         }
     }
@@ -309,9 +346,10 @@ impl fmt::Display for AgentError {
         match self {
             Self::Client(error) => fmt::Display::fmt(error, formatter),
             Self::Delivery(message) | Self::Refused(message) => formatter.write_str(message),
-            Self::Pending(message) | Self::PossiblySubmitted(message) => {
-                formatter.write_str(&message.message)
-            }
+            Self::Pending(message)
+            | Self::PossiblySubmitted(message)
+            | Self::Cancelled(message)
+            | Self::Unknown(message) => formatter.write_str(&message.message),
         }
     }
 }
@@ -4624,6 +4662,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         quarantined,
         pending,
         cancelled,
+        unknown: Vec::new(),
         superseded: Vec::new(),
         blocked,
         blocked_id,
@@ -4871,6 +4910,7 @@ pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
         quarantined: Vec::new(),
         pending: Vec::new(),
         cancelled: Vec::new(),
+        unknown: Vec::new(),
         superseded: Vec::new(),
         blocked: None,
         blocked_id: None,
@@ -5264,6 +5304,7 @@ pub(crate) fn queue_identified_managed(
         quarantined: Vec::new(),
         pending: vec![enqueued.id],
         cancelled: Vec::new(),
+        unknown: Vec::new(),
         superseded: enqueued.superseded,
         blocked: None,
         blocked_id: None,
@@ -5286,6 +5327,7 @@ fn answer_existing_queue_only(
             quarantined: Vec::new(),
             pending: vec![message_id.to_owned()],
             cancelled: Vec::new(),
+            unknown: Vec::new(),
             superseded: Vec::new(),
             blocked: None,
             blocked_id: None,
@@ -5666,6 +5708,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
                 quarantined: Vec::new(),
                 pending: Vec::new(),
                 cancelled: Vec::new(),
+                unknown: Vec::new(),
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
@@ -5926,6 +5969,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
         quarantined: result.quarantined,
         pending: result.pending,
         cancelled: result.cancelled,
+        unknown: Vec::new(),
         superseded: result.superseded,
         blocked: result.blocked,
         blocked_id: result.blocked_id,

@@ -509,7 +509,47 @@ pub fn render_lines(event: &Event, cx: &Context<'_>) -> Vec<Line> {
                     seconds(data["duration_ms"].as_u64()),
                 ),
             )];
-            vec![cx.rule(ts, "─", label, style)]
+            let mut lines = vec![cx.rule(ts, "─", label, style)];
+            // #3091: a failed turn says why where a person reads it,
+            // not only in the log's JSON.
+            let error = &data["error"];
+            if error.is_object() {
+                // Provider text is not ours (#3091 review): the class
+                // may be an open wire kind and the message is the
+                // harness's own, so both are bounded and made inert
+                // as every nearby surface does.
+                let class = events::excerpt(&render::sanitize(text_of(error, "class")), 64);
+                let kind = text_of(error, "kind");
+                let kind = if kind.is_empty() || kind == text_of(error, "class") {
+                    String::new()
+                } else {
+                    format!(" ({})", events::excerpt(&render::sanitize(kind), 64))
+                };
+                let status = error["http_status"]
+                    .as_u64()
+                    .map_or_else(String::new, |status| format!(" HTTP {status}"));
+                let retryable = match error["retryable"].as_bool() {
+                    Some(true) => " · retryable",
+                    Some(false) => " · not retryable",
+                    None => "",
+                };
+                let quota = error["quota"]["resetsAtMs"].as_u64().map_or_else(
+                    String::new,
+                    |resets| format!(" · quota resets at {} ms", resets),
+                );
+                lines.extend(cx.line(
+                    ts,
+                    &[],
+                    &[s(
+                        palette::ERROR,
+                        &format!(
+                            "!! {class}{kind}{status}{retryable}{quota}: {}",
+                            reason_text(text_of(error, "message"))
+                        ),
+                    )],
+                ));
+            }
+            lines
         }
         "assistant.text" => {
             let first = vec![cx.head(ts), s(palette::ASSISTANT, "● ")];
@@ -1571,6 +1611,27 @@ mod tests {
             lines[0].contains("hi \u{fffd}]52;c;cGF5bG9hZA==\u{fffd}there\u{fffd}x end"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_failed_turns_provider_text_is_bounded_and_inert() {
+        // #3091 review: an open wire kind rode unbounded into the
+        // terminal beside the provider's own message.
+        let failed = event(
+            3,
+            "turn.completed",
+            json!({"outcome": "error", "usage": {}, "duration_ms": 5,
+                   "error": {"class": format!("\u{1b}]52;c;x\u{7}{}", "k".repeat(500)),
+                             "kind": "k".repeat(500),
+                             "message": format!("bad \u{1b}[31m\n{}", "m ".repeat(2000))}}),
+        );
+        let lines = render(&failed, 100);
+        let printed = lines.join("\n");
+        assert!(
+            !printed.chars().any(|c| c.is_control() && c != '\n'),
+            "{lines:?}"
+        );
+        assert!(printed.len() < 1200, "unbounded: {} bytes", printed.len());
     }
 
     #[test]

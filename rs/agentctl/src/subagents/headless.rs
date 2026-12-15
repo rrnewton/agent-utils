@@ -280,10 +280,31 @@ fn wait_for_control_socket(
 /// a request not run, or taken up without answering, is never a refusal.
 fn control_error(agent_name: &str, subject: &str, answer: &Value) -> String {
     let error = answer["error"].as_str().unwrap_or("no reason given");
-    if hcontrol::may_have_applied(answer) || answer["retryable"] == true {
-        format!("{agent_name}: {subject}: {error}")
+    // The socket kept the class, the turn and the harness's own
+    // code and kind (#3091 review); the CLI used to drop all three
+    // and leave a caller branching on prose.
+    let mut kept = Vec::new();
+    if let Some(class) = answer["class"].as_str() {
+        kept.push(format!("class={class}"));
+    }
+    if let Some(turn) = answer["turn_id"].as_str() {
+        kept.push(format!("turn={turn}"));
+    }
+    if let Some(code) = answer["harness_error"]["code"].as_i64() {
+        kept.push(format!("harness_code={code}"));
+    }
+    if let Some(kind) = answer["harness_error"]["data"]["kind"].as_str() {
+        kept.push(format!("harness_kind={kind}"));
+    }
+    let kept = if kept.is_empty() {
+        String::new()
     } else {
-        format!("{agent_name}: the wrapper refused {subject}: {error}")
+        format!(" [{}]", kept.join(" "))
+    };
+    if hcontrol::may_have_applied(answer) || answer["retryable"] == true {
+        format!("{agent_name}: {subject}: {error}{kept}")
+    } else {
+        format!("{agent_name}: the wrapper refused {subject}: {error}{kept}")
     }
 }
 
@@ -597,6 +618,9 @@ struct Settled {
     pending: Vec<String>,
     quarantined: Vec<String>,
     cancelled: Vec<String>,
+    unknown: Vec<String>,
+    /// Why the queue itself could not be read, when it could not.
+    errors: Vec<String>,
 }
 
 fn settle(queue_root: &Path, ids: &[String], wait: Duration) -> Settled {
@@ -607,10 +631,15 @@ fn settle(queue_root: &Path, ids: &[String], wait: Duration) -> Settled {
             pending: Vec::new(),
             quarantined: Vec::new(),
             cancelled: Vec::new(),
+            unknown: Vec::new(),
+            errors: Vec::new(),
         };
         for id in ids {
-            // A rename in progress shows an item in two phases for an instant; it is unsettled.
-            match agent_queue::queue::message_state(queue_root, id) {
+            // `settled_message_state` looks again while a rename can
+            // explain two phases or none (#3091 review), even at a
+            // zero deadline, so a transient duplicate keeps the wait
+            // running below and only a persistent one reaches here.
+            match agent_queue::queue::settled_message_state(queue_root, id) {
                 Ok(Some(agent_queue::queue::MessageState::Processed)) => {
                     settled.delivered.push(id.clone())
                 }
@@ -620,11 +649,26 @@ fn settle(queue_root: &Path, ids: &[String], wait: Duration) -> Settled {
                 Ok(Some(agent_queue::queue::MessageState::Cancelled)) => {
                     settled.cancelled.push(id.clone())
                 }
-                Ok(None) => {}
-                Ok(Some(_)) | Err(_) => settled.pending.push(id.clone()),
+                // #3091: absent may be a rename caught mid-flight,
+                // so it keeps the wait running below; absent at the
+                // deadline is `unknown`, never delivered by default.
+                Ok(None) => settled.unknown.push(id.clone()),
+                Ok(Some(_)) => settled.pending.push(id.clone()),
+                // A queue that cannot be read is unknown, never
+                // pending (#3091 review): an item in two phases, a
+                // mismatched artifact or a sealed queue is not still
+                // queued, and `still_queued: true` would invite a
+                // caller to wait for a delivery nothing can make.
+                Err(error) => {
+                    settled.unknown.push(id.clone());
+                    settled.errors.push(format!("{id}: {error}"));
+                }
             }
         }
-        if settled.pending.is_empty() || Instant::now() >= deadline {
+        if settled.pending.is_empty() && settled.unknown.is_empty() {
+            return settled;
+        }
+        if Instant::now() >= deadline {
             return settled;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -637,14 +681,33 @@ fn queue_result(
     blocked: Option<String>,
     superseded: Vec<String>,
 ) -> QueueResult {
-    let outcome = if !settled.quarantined.is_empty() {
+    // #3091: delivered is earned by `processed/` alone. A vanished
+    // item outranks every other state, a quarantine outranks a wait,
+    // and a send whose only item was set aside is `cancelled`; an
+    // empty drain stays vacuously delivered, as a cloud drain does.
+    let outcome = if !settled.unknown.is_empty() {
+        agent::QueueOutcome::Unknown
+    } else if !settled.quarantined.is_empty() {
         agent::QueueOutcome::PossiblySubmitted
     } else if !settled.pending.is_empty() {
         agent::QueueOutcome::Pending
+    } else if !settled.cancelled.is_empty() && settled.delivered.is_empty() {
+        agent::QueueOutcome::Cancelled
     } else {
         agent::QueueOutcome::Delivered
     };
     let blocked = blocked.or_else(|| {
+        if !settled.errors.is_empty() {
+            return Some(format!(
+                "the queue could not be read for {}; check agentctl receipt before sending anything again",
+                settled.errors.join("; ")
+            ));
+        }
+        if !settled.unknown.is_empty() {
+            return Some(
+                "the input has no artifact in any queue state; check agentctl receipt for it before sending anything again".to_owned(),
+            );
+        }
         (!settled.pending.is_empty()).then(|| {
             "the headless agent has not started every input yet; it is between tool calls or running a long one (see agentctl tail)".to_owned()
         })
@@ -655,10 +718,61 @@ fn queue_result(
         quarantined: settled.quarantined,
         pending: settled.pending,
         cancelled: settled.cancelled,
+        unknown: settled.unknown,
         superseded,
         blocked,
         blocked_id: None,
         outcome,
+    }
+}
+
+/// Judge the chat bridge's one headless input (#601, #3091 review).
+/// Success means the model started it: its entry is in `processed/`.
+/// Only a prompt the queue still holds is `Pending` with
+/// `still_queued`; one set aside untyped is `Cancelled`, and one
+/// with no artifact in any state is `Unknown`, because no drain
+/// types either and a reminder must not count them typed. The
+/// bridge still reads the queue again after any error, so a state
+/// that changes under it loses no request.
+fn chat_send_outcome(
+    name: &str,
+    id: &str,
+    queue_root: &Path,
+    result: QueueResult,
+) -> Result<QueueResult> {
+    let undelivered = |state: &str, still_queued: bool| agent::UndeliveredMessage {
+        message: format!(
+            "queued for headless agent {name:?}, which has {state}: {}",
+            result.blocked.as_deref().unwrap_or("see agentctl tail")
+        ),
+        message_id: id.to_owned(),
+        artifact: queue_root.to_path_buf(),
+        still_queued,
+    };
+    match result.outcome {
+        agent::QueueOutcome::Delivered if result.delivered.iter().any(|done| done == id) => {
+            Ok(result)
+        }
+        agent::QueueOutcome::Cancelled => Err(AgentError::Cancelled(undelivered(
+            "set it aside untyped (cancelled or expired)",
+            false,
+        ))),
+        agent::QueueOutcome::Unknown => Err(AgentError::Unknown(undelivered(
+            "no readable artifact for it in any queue state",
+            false,
+        ))),
+        agent::QueueOutcome::PossiblySubmitted => Err(AgentError::PossiblySubmitted(undelivered(
+            "set it aside as possibly submitted",
+            false,
+        ))),
+        _ if result.pending.iter().any(|waiting| waiting == id) => {
+            Err(AgentError::Pending(undelivered("not started it yet", true)))
+        }
+        // An aggregate naming this id nowhere claims nothing.
+        _ => Err(AgentError::Unknown(undelivered(
+            "no artifact for it in any queue state",
+            false,
+        ))),
     }
 }
 
@@ -1976,7 +2090,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// until then it fails as `Pending`, so the bridge keeps the request pending, looks for the
     /// start every 250 milliseconds (#601 headless-second-reaction), and its stall alarm covers
     /// a wrapper that is down. Not waiting here keeps a busy model from holding up the bridge's
-    /// other requests and replies. An input set aside as possibly submitted fails as such.
+    /// other requests and replies. `Pending` covers only an input the queue still holds:
+    /// one set aside or vanished fails as `Cancelled`, `PossiblySubmitted` or `Unknown`
+    /// (#3091), and the bridge rereads the queue after any of them.
     pub(super) fn send_headless_for_chat(
         &self,
         lock: super::LifecycleLock,
@@ -2004,31 +2120,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             blocked,
             enqueued.superseded,
         );
-        let undelivered = |state: &str| agent::UndeliveredMessage {
-            message: format!(
-                "queued for headless agent {:?}, which has {state}: {}",
-                record.name,
-                result.blocked.as_deref().unwrap_or("see agentctl tail")
-            ),
-            message_id: id.clone(),
-            artifact: queue_root.clone(),
-            still_queued: true,
-        };
-        match result.outcome {
-            // Success means the model started the input: its entry is in `processed/`. An input
-            // set aside untyped (cancelled or expired) settles too, and one caught in the rename
-            // of a hand-back reads as absent for an instant; the model started neither, so the
-            // bridge reads them from the queue later and gives them no receipt yet (#601
-            // headless-second-reaction).
-            agent::QueueOutcome::Delivered if result.delivered.contains(&id) => Ok(result),
-            agent::QueueOutcome::Delivered if !result.cancelled.is_empty() => Err(
-                AgentError::Pending(undelivered("set it aside untyped (cancelled or expired)")),
-            ),
-            agent::QueueOutcome::PossiblySubmitted => Err(AgentError::PossiblySubmitted(
-                undelivered("set it aside as possibly submitted"),
-            )),
-            _ => Err(AgentError::Pending(undelivered("not started it yet"))),
-        }
+        chat_send_outcome(&record.name, &id, &queue_root, result)
     }
 
     /// The headless form of a drain by the chat bridge, called with the agent's lifecycle
@@ -2049,7 +2141,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail(format!("agent {:?} is paused", record.name)));
         }
         let queue_root = self.queue(&record.name)?;
-        let ids = agent_queue::queue::pending_identifiers(&queue_root)?;
+        // In-flight inputs settle too (#3091 review). The chat
+        // bridge reads one the harness holds as pending, so a
+        // snapshot of the inbox alone could never note it: an input
+        // the harness may already have taken vanished during the
+        // wake and the request read pending. The CLI drain already
+        // settles both lanes; a duplicate across them is one input
+        // the settle judges unreadable, not two.
+        let mut ids = agent_queue::queue::pending_identifiers(&queue_root)?;
+        for id in agent_queue::queue::identifiers_if_directory(
+            &queue_root.join(agent_queue::queue::INFLIGHT),
+        )? {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
         drop(lock);
         let blocked = self.wake_within(&record.name, CHAT_WAKE_TIMEOUT);
         Ok(queue_result(
@@ -2178,6 +2284,216 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             json!({"name": agent_name, "message_id": id, "blocked": blocked,
                   "next": format!("agentctl tail {agent_name} --types compact.")}),
         )
+    }
+
+    /// Doctor's diagnosis of one headless record (#3091), from the
+    /// things that actually run it: its wrapper over the control
+    /// socket, its queue, and its event log. A headless agent has no
+    /// harness pane, so a lane with no viewer is not `pane-missing`
+    /// and a console viewer is not a harness that exited; a recorded
+    /// viewer that is gone is `viewer-missing`, which `repair` can
+    /// recreate. Returns the findings and the evidence behind them.
+    pub(super) fn headless_doctor_findings(
+        &self,
+        record: &AgentRecord,
+        census: Option<&[crate::client::Pane]>,
+    ) -> (Vec<&'static str>, Value) {
+        let mut findings = Vec::new();
+        let mut evidence_errors: Vec<String> = Vec::new();
+        let session = record.headless_session().ok();
+        if session.is_none() {
+            findings.push("headless-session-missing");
+        }
+        // The viewer is a console tab, never `pane_id` (#3091
+        // review): headless start leaves that field empty, so the
+        // first version of this check could not fire on a record
+        // production creates. `headless_viewer_proof` already knows
+        // what a live console is; an unproven tab is named unproven,
+        // never clean, and no census at all proves nothing either.
+        let viewer = record.viewer_tab();
+        let mut viewer_state = Value::Null;
+        if let Some(tab) = &viewer {
+            match census {
+                None => {
+                    findings.push("viewer-unproven");
+                    viewer_state = json!({"state": "unproven",
+                        "reason": format!("no Herdr census could prove viewer tab {tab}")});
+                }
+                Some(census) => match self.headless_viewer_proof_in(record, census, false) {
+                    Ok((_, HeadlessViewerProof::Live)) => {
+                        viewer_state = json!({"state": "live"});
+                    }
+                    Ok((_, HeadlessViewerProof::NoViewer)) => {}
+                    Ok((_, HeadlessViewerProof::Dead(reason))) => {
+                        findings.push("viewer-missing");
+                        viewer_state = json!({"state": "dead", "reason": reason});
+                    }
+                    // Live, but not the paved console (#3091 review):
+                    // calling it missing sent an operator looking for
+                    // a tab that stands right there.
+                    Ok((_, HeadlessViewerProof::StaleTail(reason))) => {
+                        findings.push("viewer-stale-tail");
+                        viewer_state = json!({"state": "stale-tail", "reason": reason});
+                    }
+                    Ok((_, HeadlessViewerProof::Unproven(reason))) => {
+                        findings.push("viewer-unproven");
+                        viewer_state = json!({"state": "unproven", "reason": reason});
+                    }
+                    Err(error) => {
+                        findings.push("viewer-unproven");
+                        viewer_state = json!({"state": "unproven", "reason": error.to_string()});
+                    }
+                },
+            }
+        }
+        let mut detail = json!({
+            "session": session,
+            "harness": record.harness,
+            "lifecycle": record.lifecycle,
+            "paused": record.paused,
+            "viewer": viewer,
+            "viewer_state": viewer_state,
+            "wrapper": Value::Null,
+        });
+        let Ok(directory) = self.directory(&record.name) else {
+            findings.push("wrapper-unreachable");
+            return (findings, detail);
+        };
+        match hcontrol::stop_marker_present(&directory) {
+            Ok(true) => {
+                detail["stop_requested"] = json!(true);
+                if record.lifecycle == "running" {
+                    findings.push("stop-requested");
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                detail["stop_requested_error"] = json!(error.to_string());
+                findings.push("wrapper-unreachable");
+            }
+        }
+        // Unreadable evidence is a finding, never a zero (#3091
+        // review): a wrapper that answers status beside a sealed
+        // event log and unsafe queue phases is not clean.
+        match self.queue(&record.name) {
+            Ok(queue_root) => {
+                let mut count =
+                    |name: &str, read: std::result::Result<Vec<String>, agent_queue::Error>| {
+                        match read {
+                            Ok(ids)
+                                if ids.iter().any(|id| {
+                                    agent_queue::queue::validate_message_id(id).is_err()
+                                }) =>
+                            {
+                                evidence_errors.push(format!(
+                                    "queue {name}: an item name is not a message ID"
+                                ));
+                                Value::Null
+                            }
+                            Ok(ids) => json!(ids.len()),
+                            Err(error) => {
+                                evidence_errors.push(format!("queue {name}: {error}"));
+                                Value::Null
+                            }
+                        }
+                    };
+                let pending = count(
+                    "pending",
+                    agent_queue::queue::pending_identifiers(&queue_root),
+                );
+                let inflight = count(
+                    "inflight",
+                    agent_queue::queue::identifiers_if_directory(
+                        &queue_root.join(agent_queue::queue::INFLIGHT),
+                    ),
+                );
+                let failed = count(
+                    "failed",
+                    agent_queue::queue::identifiers_if_directory(
+                        &queue_root.join(agent_queue::queue::FAILED),
+                    ),
+                );
+                if record.lifecycle == "running" && failed.as_u64().is_some_and(|failed| failed > 0)
+                {
+                    findings.push("headless-input-quarantined");
+                }
+                detail["queue_state"] =
+                    json!({"pending": pending, "inflight": inflight, "failed": failed});
+            }
+            Err(error) => evidence_errors.push(format!("queue: {error}")),
+        }
+        let events_dir = events::directory(&directory);
+        match hl::watch::read(&events_dir) {
+            Ok(view) => {
+                detail["last_outcome"] = json!(view.last_outcome);
+                detail["last_error"] = json!(view.last_error);
+                detail["turn"] = json!(view.turn);
+                // A stopped lane's last failure is history in the
+                // evidence, not a finding it carries forever.
+                if record.lifecycle == "running"
+                    && view.last_error.is_some()
+                    && view.busy_since.is_none()
+                {
+                    findings.push("headless-turn-failed");
+                }
+            }
+            Err(error) => evidence_errors.push(format!("event log: {error}")),
+        }
+        if !evidence_errors.is_empty() {
+            findings.push("headless-evidence-unreadable");
+            detail["evidence_errors"] = json!(evidence_errors);
+        }
+        detail["last_harness_exit"] = last_harness_exit(&events_dir);
+        if let Some(marker) = takeover_marker(record) {
+            // No wrapper runs during a takeover or turnover, by
+            // design; only one that is over wants a handback.
+            detail["takeover"] = marker.clone();
+            if takeover_needs_handback(marker) {
+                findings.push("takeover-needs-handback");
+            }
+            return (findings, detail);
+        }
+        if record.lifecycle != "running" {
+            return (findings, detail);
+        }
+        let socket = hcontrol::socket_path(&directory);
+        match hcontrol::request(&socket, &json!({"op": "status"}), Duration::from_secs(2)) {
+            Ok(answer) if answer["ok"] == true => {
+                if session.as_deref().is_some_and(|session| {
+                    answer["session"]
+                        .as_str()
+                        .is_some_and(|live| live != session)
+                }) {
+                    findings.push("wrapper-session-mismatch");
+                }
+                // Ordinary restart backoff and startup have no harness
+                // yet, by design; the status and the last exit in the
+                // evidence say so.
+                if answer["harness_pid"].is_null()
+                    && !matches!(answer["status"].as_str(), Some("starting" | "unreachable"))
+                {
+                    findings.push("headless-harness-not-running");
+                }
+                detail["wrapper"] = answer;
+            }
+            Ok(answer) => {
+                detail["probe_error"] = json!(format!(
+                    "the wrapper refused status: {}",
+                    answer["error"].as_str().unwrap_or("no reason given")
+                ));
+                findings.push("wrapper-unreachable");
+            }
+            Err(hcontrol::ClientError::NotRunning(problem)) => {
+                detail["probe_error"] =
+                    json!(format!("the headless wrapper is not running ({problem})"));
+                findings.push("wrapper-not-running");
+            }
+            Err(error) => {
+                detail["probe_error"] = json!(error.to_string());
+                findings.push("wrapper-unreachable");
+            }
+        }
+        (findings, detail)
     }
 
     /// The status row of a headless agent: the record, the wrapper's answer, the queue, and
@@ -2481,6 +2797,129 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_vanished_or_cancelled_input_is_never_delivered() {
+        // #3091: `settle` dropped an absent item and `queue_result`
+        // called everything left delivered.
+        let dir = std::env::temp_dir().join(format!(
+            "agentctl-headless-receipts-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for state in ["processed", "cancelled", "failed", "inbox.v2"] {
+            std::fs::create_dir_all(dir.join(state)).unwrap();
+            std::fs::set_permissions(dir.join(state), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
+        let plant = |state: &str, id: &str| {
+            agent::atomic_json(
+                &dir.join(state).join(format!("{id}.json")),
+                &json!({"id": id, "text": "x"}),
+            )
+            .unwrap();
+        };
+        plant("processed", "done-1");
+        plant("cancelled", "gone-1");
+        plant("failed", "bad-1");
+        plant("inbox.v2", "wait-1");
+        let result = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            queue_result(
+                ids[0].clone(),
+                settle(&dir, &ids, Duration::ZERO),
+                None,
+                Vec::new(),
+            )
+        };
+        let vanished = result(&["never-1"]);
+        assert_eq!(vanished.outcome, agent::QueueOutcome::Unknown);
+        assert_eq!(vanished.unknown, ["never-1"]);
+        assert!(vanished.delivered.is_empty());
+        assert!(vanished.blocked.unwrap().contains("no artifact"));
+        assert_eq!(result(&["gone-1"]).outcome, agent::QueueOutcome::Cancelled);
+        assert_eq!(
+            result(&["bad-1"]).outcome,
+            agent::QueueOutcome::PossiblySubmitted
+        );
+        assert_eq!(result(&["wait-1"]).outcome, agent::QueueOutcome::Pending);
+        assert_eq!(result(&["done-1"]).outcome, agent::QueueOutcome::Delivered);
+        // Precedence: unknown beats a wait, and a drain that delivered
+        // something beside a cancellation still lists the cancellation.
+        assert_eq!(
+            result(&["wait-1", "never-1"]).outcome,
+            agent::QueueOutcome::Unknown
+        );
+        let mixed = result(&["done-1", "gone-1"]);
+        assert_eq!(mixed.outcome, agent::QueueOutcome::Delivered);
+        assert_eq!(mixed.cancelled, ["gone-1"]);
+
+        // #3091 review: the chat form fell through to Pending with
+        // still_queued for a vanished input, so a reminder counted
+        // it typed. Only a held input is pending now.
+        let chat = |id: &str| chat_send_outcome("lead", id, &dir, result(&[id]));
+        let unknown = chat("never-1").unwrap_err();
+        assert!(matches!(unknown, AgentError::Unknown(_)), "{unknown:?}");
+        assert_eq!(unknown.outcome(), Some(agent::QueueOutcome::Unknown));
+        assert!(!unknown.still_queued());
+        assert!(!unknown.safe_to_retry(), "vanished is not safely retryable");
+        assert_eq!(unknown.exit_code(), 1);
+        assert!(
+            unknown.to_string().contains("no readable artifact"),
+            "{unknown}"
+        );
+        let cancelled = chat("gone-1").unwrap_err();
+        assert!(
+            matches!(cancelled, AgentError::Cancelled(_)),
+            "{cancelled:?}"
+        );
+        assert!(!cancelled.still_queued() && !cancelled.safe_to_retry());
+        assert_eq!(cancelled.exit_code(), 65);
+        let pending = chat("wait-1").unwrap_err();
+        assert!(matches!(pending, AgentError::Pending(_)), "{pending:?}");
+        assert!(pending.still_queued());
+        assert!(matches!(
+            chat("bad-1").unwrap_err(),
+            AgentError::PossiblySubmitted(_)
+        ));
+        assert_eq!(chat("done-1").unwrap().delivered, ["done-1"]);
+        // #3091 review: a queue that cannot be read is unknown, not
+        // pending. The same ID in two phases past the settled looks,
+        // and an artifact naming another ID, both keep their error.
+        plant("processed", "twice-1");
+        plant("inbox.v2", "twice-1");
+        agent::atomic_json(
+            &dir.join("inbox.v2/torn-1.json"),
+            &json!({"id": "someone-else", "text": "x"}),
+        )
+        .unwrap();
+        for id in ["twice-1", "torn-1"] {
+            let damaged = result(&[id]);
+            assert_eq!(damaged.outcome, agent::QueueOutcome::Unknown, "{id}");
+            assert!(damaged.pending.is_empty(), "{id}");
+            assert!(
+                damaged
+                    .blocked
+                    .as_deref()
+                    .is_some_and(|why| why.contains("could not be read")),
+                "{id}: {:?}",
+                damaged.blocked
+            );
+            let unknown = chat(id).unwrap_err();
+            assert!(
+                matches!(unknown, AgentError::Unknown(_)),
+                "{id}: {unknown:?}"
+            );
+            assert!(!unknown.still_queued(), "{id} is not still queued");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn control_socket_wait_returns_when_a_late_socket_opens() {
         // #2742: the fake wrapper opens its socket only when this test
         // releases it, so the wait is driven by that event, never by a
@@ -2693,5 +3132,25 @@ mod tests {
         assert!(tail.contains("last line"), "{tail}");
         assert_eq!(text_tail("", "(no journal lines)"), "(no journal lines)");
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_control_refusal_keeps_its_class_turn_and_harness_code() {
+        // #3091 review: the socket preserved all of it and the CLI
+        // kept the prose alone.
+        let answer = json!({"ok": false, "class": "interrupt_refused",
+            "turn_id": "t-9", "error": "interrupt refused by the host",
+            "harness_error": {"code": -32000, "message": "refused",
+                              "data": {"kind": "interrupted"}}});
+        let shown = control_error("lead", "interrupt", &answer);
+        for kept in [
+            "class=interrupt_refused",
+            "turn=t-9",
+            "harness_code=-32000",
+            "harness_kind=interrupted",
+        ] {
+            assert!(shown.contains(kept), "{shown}");
+        }
+        let bare = control_error("lead", "status", &json!({"ok": false, "error": "nope"}));
+        assert_eq!(bare, "lead: the wrapper refused status: nope");
     }
 }

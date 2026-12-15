@@ -58,6 +58,60 @@ pub enum InputState {
     Completed,
     /// The input was dropped (before it started) or its turn interrupted (after).
     Cancelled,
+    /// The harness admitted a command that is not a turn (#3091: Muse
+    /// `session/compact`). Its queue item is processed, but no turn
+    /// began and the request ID names no running turn.
+    Admitted,
+}
+
+/// A typed turn failure (#3091 headless-muse-honesty): the class a
+/// caller may branch on, the harness's own open `kind`, and the detail
+/// its wire carried. Nothing here is parsed back out of `message`
+/// except an HTTP status Muse spells `API error NNN`, the same
+/// reading the TUI journal applies; a quota is present exactly when
+/// the harness said so, never because the text mentions one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnFailure {
+    /// Stable class: `quota`, `rate_limit`, `provider`, `context`,
+    /// `auth`, `model`, `host_death`, or the wire kind unchanged.
+    pub class: String,
+    /// The harness's open failure kind, when it gave one.
+    pub kind: Option<String>,
+    /// Bounded, masked failure text.
+    pub message: String,
+    /// Whether the harness judged the same input worth resubmitting.
+    pub retryable: Option<bool>,
+    /// HTTP status the message named, when it named one.
+    pub http_status: Option<u64>,
+    /// Typed quota detail (`limitKind`, `resetsAtMs`), verbatim.
+    pub quota: Option<Value>,
+    /// `Some(true)` when the provider refused the request; absence
+    /// proves nothing, so the wire's never-false flag stays optional.
+    pub request_denied: Option<bool>,
+}
+
+impl TurnFailure {
+    /// The event-log form: absent detail stays absent.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut value = json!({"class": self.class, "message": self.message});
+        if let Some(kind) = &self.kind {
+            value["kind"] = json!(kind);
+        }
+        if let Some(retryable) = self.retryable {
+            value["retryable"] = json!(retryable);
+        }
+        if let Some(status) = self.http_status {
+            value["http_status"] = json!(status);
+        }
+        if let Some(quota) = &self.quota {
+            value["quota"] = quota.clone();
+        }
+        if let Some(denied) = self.request_denied {
+            value["request_denied"] = json!(denied);
+        }
+        value
+    }
 }
 
 /// What one stream-json line means to the wrapper.
@@ -127,6 +181,11 @@ pub enum Signal {
     },
     /// The turn ended.
     Result {
+        /// The exact turn the harness named, when its wire names one
+        /// (#3091). A completion naming another turn must not end the
+        /// turn the wrapper is tracking; `None` is a harness that
+        /// names none (Claude stream-json), never an invented ID.
+        turn_id: Option<String>,
         /// `success`, `error_during_execution`, or another harness subtype.
         subtype: String,
         /// Wall time of the turn in milliseconds.
@@ -137,6 +196,8 @@ pub enum Signal {
         cost_usd: Option<f64>,
         /// Refused tool calls: `(tool, summary, tool_use_id)`.
         denials: Vec<(String, String, String)>,
+        /// Why the turn failed, typed, when the wire said (#3091).
+        failure: Option<TurnFailure>,
     },
     /// Compaction began.
     CompactStarted,
@@ -153,8 +214,11 @@ pub enum Signal {
     ControlResponse {
         /// The request identifier the wrapper chose.
         request_id: String,
-        /// The response body.
+        /// The response body, null when the harness refused.
         body: Value,
+        /// The harness's refusal, verbatim, when it refused (#3091):
+        /// a caller must never read a refusal as a success.
+        error: Option<Value>,
     },
     /// A permission prompt was decided somewhere else (the harness's
     /// own judge, a policy, another surface): settle it locally without
@@ -703,11 +767,16 @@ pub fn parse(line: &Value) -> Vec<Signal> {
                 })
                 .unwrap_or_default();
             vec![Signal::Result {
+                turn_id: None,
                 subtype: subtype.to_owned(),
                 duration_ms: line.get("duration_ms").and_then(Value::as_u64),
                 usage: line.get("usage").cloned().unwrap_or(Value::Null),
                 cost_usd,
                 denials,
+                // Stream-json names no typed turn failure this adapter
+                // has observed; inventing a class from prose would be
+                // the dishonesty #3091 removes elsewhere.
+                failure: None,
             }]
         }
         ("control_request", _) => {
@@ -763,13 +832,19 @@ pub fn parse(line: &Value) -> Vec<Signal> {
         }],
         ("control_response", _) => {
             let response = line.get("response").cloned().unwrap_or(Value::Null);
+            // Only the observed `success` subtype is a success; a
+            // missing subtype is a malformed answer, not an `ok`,
+            // and any other answer is a refusal kept verbatim
+            // (#3091).
+            let refused = response.get("subtype").and_then(Value::as_str) != Some("success");
             vec![Signal::ControlResponse {
                 request_id: response
                     .get("request_id")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned(),
-                body: response,
+                error: refused.then(|| response.clone()),
+                body: if refused { Value::Null } else { response },
             }]
         }
         _ => Vec::new(),
@@ -1463,6 +1538,19 @@ mod tests {
         assert!(
             matches!(&parse(&control)[0], Signal::ControlResponse { request_id, .. } if request_id == "int-1")
         );
+        // A missing subtype is malformed, never a success (#3091).
+        for malformed in [
+            json!({"type": "control_response", "response": {"request_id": "int-1"}}),
+            json!({"type": "control_response", "response": {"subtype": "error", "request_id": "int-1"}}),
+        ] {
+            assert!(
+                matches!(
+                    &parse(&malformed)[0],
+                    Signal::ControlResponse { error: Some(_), .. }
+                ),
+                "{malformed}"
+            );
+        }
     }
 
     #[test]

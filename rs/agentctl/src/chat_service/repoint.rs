@@ -184,6 +184,10 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for PreviousQueue
         self.inner.prompt_started(message_id);
     }
 
+    fn take_uncertain_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.inner.take_uncertain_submission(agent_name, message_id)
+    }
+
     fn withdraw(&self, agent_name: &str, message_id: &str) -> Result<bool, String> {
         self.inner.withdraw(agent_name, message_id)
     }

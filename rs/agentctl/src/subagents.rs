@@ -9030,6 +9030,12 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     idle_transcripts: crate::harness::transcript::Cache,
     /// An explicit start manager and the warning creation produced (#2996).
     start_edges: Mutex<control::StartEdges>,
+    /// Chat deliveries whose typed outcome was uncertain (#3091:
+    /// unknown, possibly submitted or set aside), by agent and queue
+    /// ID, until the bridge takes the note. The delivery trait
+    /// answers in strings, so without this a vanished input read as
+    /// absent and the bridge submitted it again.
+    uncertain_deliveries: Mutex<BTreeSet<(String, String)>>,
     #[cfg(test)]
     revive_wrkslots_executable: Option<PathBuf>,
     /// The registry launch environment as a test pretends it, instead of `profiles.json`.
@@ -9134,6 +9140,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             alias_used: Mutex::new(None),
             idle_transcripts: crate::harness::transcript::Cache::default(),
             start_edges: Mutex::new(control::StartEdges::default()),
+            uncertain_deliveries: Mutex::new(BTreeSet::new()),
             #[cfg(test)]
             revive_wrkslots_executable: None,
             #[cfg(test)]
@@ -9141,6 +9148,40 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             #[cfg(test)]
             caller_ancestry: Some(None),
         })
+    }
+
+    /// Note a chat delivery whose outcome must not be retried as
+    /// absent (#3091), for [`Self::take_uncertain_delivery`].
+    pub(crate) fn note_uncertain_delivery(&self, agent_name: &str, message_id: &str) {
+        if let Ok(mut notes) = self.uncertain_deliveries.lock() {
+            notes.insert((agent_name.to_owned(), message_id.to_owned()));
+        }
+    }
+
+    /// Note `error` when its typed outcome is uncertain: the input
+    /// vanished or its queue could not be read, it may have been
+    /// typed, or it was set aside untyped. Pending is the one outcome
+    /// a later drain still owns.
+    pub(crate) fn note_uncertain_delivery_error(
+        &self,
+        agent_name: &str,
+        message_id: &str,
+        error: &AgentError,
+    ) {
+        if matches!(
+            error,
+            AgentError::Unknown(_) | AgentError::PossiblySubmitted(_) | AgentError::Cancelled(_)
+        ) {
+            self.note_uncertain_delivery(agent_name, message_id);
+        }
+    }
+
+    /// Whether a delivery of `message_id` to `agent_name` ended
+    /// uncertain since the note was last taken (#3091).
+    pub(crate) fn take_uncertain_delivery(&self, agent_name: &str, message_id: &str) -> bool {
+        self.uncertain_deliveries
+            .lock()
+            .is_ok_and(|mut notes| notes.remove(&(agent_name.to_owned(), message_id.to_owned())))
     }
 
     /// The agent registry directory this manager works in.
@@ -12997,18 +13038,47 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 records.len()
             );
         }
-        let panes: BTreeMap<String, Pane> = self
-            .client
-            .panes()?
-            .into_iter()
-            .map(|pane| (pane.pane_id.clone(), pane))
-            .collect();
-        let agent_names = self.client.agent_names()?;
-        let workspaces: BTreeSet<&str> = records
+        // #3091: a registry with nothing for Herdr to prove — no
+        // records at all, or headless records with no viewer tab —
+        // does not call Herdr, so a hung terminal server cannot stall
+        // it for the client's bound. A recorded viewer does need the
+        // census, and a headless-only registry whose census fails
+        // still diagnoses its wrappers, with the viewer unproven.
+        let headless_only = records.iter().all(|r| r.is_headless());
+        let needs_census = records
             .iter()
-            .filter_map(|record| record.workspace_id.as_deref())
-            .filter(|workspace| !workspace.is_empty())
-            .collect();
+            .any(|r| !r.is_headless() || r.viewer_tab().is_some());
+        let census = needs_census.then(|| {
+            self.client
+                .panes()
+                .and_then(|panes| self.client.agent_names().map(|names| (panes, names)))
+        });
+        let (panes, agent_names, census_known): (BTreeMap<String, Pane>, _, bool) = match census {
+            None => (BTreeMap::new(), BTreeMap::new(), false),
+            Some(Ok((panes, names))) => (
+                panes
+                    .into_iter()
+                    .map(|pane| (pane.pane_id.clone(), pane))
+                    .collect(),
+                names,
+                true,
+            ),
+            Some(Err(error)) if headless_only => {
+                let _ = error;
+                (BTreeMap::new(), BTreeMap::new(), false)
+            }
+            Some(Err(error)) => return Err(error.into()),
+        };
+        let workspaces: BTreeSet<&str> = if census_known {
+            records
+                .iter()
+                .filter(|record| !record.is_headless())
+                .filter_map(|record| record.workspace_id.as_deref())
+                .filter(|workspace| !workspace.is_empty())
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         let mut labels = BTreeMap::new();
         let mut missing_workspaces = BTreeSet::new();
         for workspace in workspaces {
@@ -13030,6 +13100,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
         }
         let shared_terminals = self.shared_terminal_findings(&records);
+        let census: Vec<Pane> = panes.values().cloned().collect();
         for (index, record) in records.iter().enumerate() {
             if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
                 eprintln!(
@@ -13039,21 +13110,28 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     record.name
                 );
             }
-            let (mut findings, orphaned) = if self.require_record_backend(record).is_err() {
+            let (mut findings, orphaned, headless_detail) = if record.is_headless() {
+                // #3091: before every pane and workspace check. A
+                // headless agent has no harness pane, and its viewer,
+                // when it has one, is a console.
+                let (found, detail) = self
+                    .headless_doctor_findings(record, census_known.then_some(census.as_slice()));
+                (found, None, Some(detail))
+            } else if self.require_record_backend(record).is_err() {
                 // This census cannot see the other backend's panes; say
                 // that instead of reporting the agent missing.
-                (vec!["backend-mismatch"], None)
+                (vec!["backend-mismatch"], None, None)
             } else if record
                 .workspace_id
                 .as_deref()
                 .is_some_and(|workspace| missing_workspaces.contains(workspace))
             {
-                (vec!["workspace-missing"], None)
+                (vec!["workspace-missing"], None, None)
             } else {
                 match self.doctor_findings(record, &panes, &agent_names, &labels) {
-                    Ok(found) => found,
+                    Ok((found, orphaned)) => (found, orphaned, None),
                     // Closed between the pane list and this record's checks.
-                    Err(error) => (vec![missing_target(&error).ok_or(error)?], None),
+                    Err(error) => (vec![missing_target(&error).ok_or(error)?], None, None),
                 }
             };
             if journal_names.contains(record.name.as_str()) {
@@ -13089,6 +13167,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
             if let Some(orphaned) = orphaned {
                 row["orphaned_harness"] = orphaned;
+            }
+            if let Some(detail) = headless_detail {
+                row["headless"] = detail;
             }
             if findings.contains(&"viewer-reexecuted") {
                 row["detail"] = json!(self.cloud_viewer_detail(record));
@@ -18216,6 +18297,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 quarantined: Vec::new(),
                                 pending: vec![identifier.to_owned()],
                                 cancelled: Vec::new(),
+                                unknown: Vec::new(),
                                 superseded: Vec::new(),
                                 blocked: None,
                                 blocked_id: None,
@@ -18356,6 +18438,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             quarantined: Vec::new(),
             pending: Vec::new(),
             cancelled: Vec::new(),
+            unknown: Vec::new(),
             superseded: Vec::new(),
             blocked: None,
             blocked_id: None,
@@ -21146,6 +21229,7 @@ its drain would also type, so it was not queued",
                 quarantined: Vec::new(),
                 pending: Vec::new(),
                 cancelled: Vec::new(),
+                unknown: Vec::new(),
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
@@ -21285,6 +21369,7 @@ its drain would also type, so it was not queued",
                 quarantined: Vec::new(),
                 pending: Vec::new(),
                 cancelled: Vec::new(),
+                unknown: Vec::new(),
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
@@ -35807,6 +35892,8 @@ fi
     mod headless_cancel;
     /// A headless harness's last stderr lines in its exit event and status (#2248).
     mod headless_exit;
+    /// Doctor diagnoses a wrapper record from its wrapper, not a pane (#3091).
+    mod headless_honesty;
     /// Takeover and handback of a headless agent: one writer per session.
     mod headless_takeover;
     /// The one console-viewer path every headless start goes through (#1973).

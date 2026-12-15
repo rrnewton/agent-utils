@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use serde::Serialize;
+use serde_json::Value;
 
 use super::events::{self, Event};
 
@@ -31,6 +32,11 @@ pub struct View {
     pub turn_completed_at: Option<f64>,
     /// How the last turn ended (`completed`, `interrupted`, `error`).
     pub last_outcome: Option<String>,
+    /// Why the last turn failed, typed (#3091): the wrapper's
+    /// `turn.completed` `error` (`class`, wire `kind`, `message`,
+    /// `retryable`, and quota or HTTP detail when the harness gave
+    /// it). A newer turn clears it.
+    pub last_error: Option<Value>,
     /// The prose of the last finished turn, last message last.
     pub last_text: Vec<String>,
     /// The tool call running now: tool, summary, and when it started (Unix seconds).
@@ -42,6 +48,10 @@ pub struct View {
     /// The oldest permission prompt waiting for the owner (`#671 headless-approval-surface`):
     /// its ID, tool, summary, and when it was asked (Unix seconds).
     pub pending_approval: Option<(String, String, String, f64)>,
+    /// Why the log could not be read, when it could not (#3091): an
+    /// unreadable log is no proof of anything, so this view must
+    /// never count as a clean empty one.
+    pub unreadable: Option<String>,
 }
 
 fn seconds(ts: u64) -> f64 {
@@ -60,6 +70,7 @@ pub fn view(events: &[Event]) -> View {
         view.turn = view.turn.max(event.turn);
         match event.kind.as_str() {
             "turn.started" => {
+                view.last_error = None;
                 view.busy_since = Some(seconds(event.ts));
                 view.open_tool = None;
                 pending.clear();
@@ -86,6 +97,11 @@ pub fn view(events: &[Event]) -> View {
                 pending.clear();
                 view.turn_completed_at = Some(seconds(event.ts));
                 view.last_outcome = event.data["outcome"].as_str().map(str::to_owned);
+                view.last_error = event
+                    .data
+                    .get("error")
+                    .filter(|error| error.is_object())
+                    .cloned();
                 view.last_text = std::mem::take(&mut text);
             }
             "assistant.text" => {
@@ -126,6 +142,17 @@ pub fn view(events: &[Event]) -> View {
 /// The view of the log in `dir`, from its newest [`RECENT_BYTES`].
 pub fn read(dir: &Path) -> std::io::Result<View> {
     Ok(view(&events::read_recent(dir, RECENT_BYTES)?))
+}
+
+/// [`read`], with a failure kept in the view (#3091 review): the
+/// watcher used to default an unreadable log to an empty view and
+/// then count that view as proof in the health sweep.
+#[must_use]
+pub fn read_or_unreadable(dir: &Path) -> View {
+    read(dir).unwrap_or_else(|error| View {
+        unreadable: Some(error.to_string()),
+        ..View::default()
+    })
 }
 
 /// The verdict of the last finished turn: the first line of its last message that has one,

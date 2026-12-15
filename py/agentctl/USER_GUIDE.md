@@ -4855,7 +4855,7 @@ because the source proves that much. A name stamped at writing time
 stands after a rename, so rename rewrites no authorship. The chat
 userguide gives the closed kinds, the wake, and the upgrade order.
 
-`agentctl doctor` compares every record with Herdr and prints one JSON report:
+`agentctl doctor` compares every record with what actually runs it and prints one JSON report. A headless record has no harness pane, so doctor probes its wrapper over the control socket and reads its queue and event log instead (#3091): `wrapper-not-running`, `wrapper-unreachable`, `wrapper-session-mismatch`, `headless-harness-not-running`, `headless-session-missing`, `headless-turn-failed`, `viewer-missing` for a recorded console viewer that is gone, `viewer-stale-tail` in Rust for a live tail that is not the paved console, `stop-requested`, and `takeover-needs-handback`, with the evidence under the row's `headless` object. No viewer is not a finding, unreadable queue or event-log evidence is `headless-evidence-unreadable` rather than a zero, a quarantined input on a running lane is `headless-input-quarantined`, and a registry with nothing for Herdr to prove does not call it; a recorded viewer does need the census, and Python proves the tab present where Rust also knows an idle shell from a live console. Both editions answer this way; the Python edition runs no wrapper, but a registry it doctors may hold one. Interactive records are compared with Herdr:
 per record `workspace-missing`, `tab-missing` and `pane-missing` (Herdr has
 closed it; doctor reports it and goes on to the other records), `harness-exited`, `harness-kind-mismatch`,
 `harness-replaced`, `terminal-mismatch`, `tab-moved`, `label-mismatch`,
@@ -5555,8 +5555,15 @@ input goes alone before non-owner work, an owner input still beats it and
 may carry urgents in the batchable prefix, and a fresh special input can
 be overtaken by that one batch.
 
-`agentctl interrupt` ends the running turn (`turn N interrupted`) and
-holds delivery for 30 s. Inputs still queued stay queued. An input that
+`agentctl interrupt` ends the running turn (`turn N interrupted`) and,
+once the harness accepts it, holds delivery for 30 s. Muse serve is
+given the exact turn it reported started; with no turn running the
+wrapper refuses and holds nothing, and a host refusal reaches you
+whole rather than reading as success (#3091). A headless `send` exits
+by its outcome too — 75 pending, 76 possibly submitted, 65 cancelled,
+1 unknown, while `--queue-only` pending stays 0 — and a failed Muse
+turn records why, typed, in its `turn.completed` event, where `tail`,
+`doctor` and the watcher read it. Inputs still queued stay queued. An input that
 had already started in that turn is shown as `cancelled [ID] after the
 model saw it` and is not delivered again. One the harness dropped before
 the model started it is `cancelled [ID] before the model saw it; returned

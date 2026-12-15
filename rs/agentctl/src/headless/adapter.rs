@@ -135,8 +135,18 @@ pub trait HarnessAdapter: std::fmt::Debug + Send + Sync {
     fn parse(&self, line: &Value) -> Vec<Signal>;
 
     /// The wire form that interrupts the running turn. `turn` is the
-    /// in-flight input's identifier, when one is known.
+    /// exact turn the harness reported started and has not finished
+    /// (#3091), never a written-but-unstarted input.
     fn interrupt_line(&self, request_id: &str, session: &str, turn: Option<&str>) -> String;
+
+    /// Whether an interrupt must name that exact turn. Muse serve
+    /// resolves an omitted `turnId` to whatever runs at admission, so
+    /// the wrapper refuses instead of interrupting a turn it cannot
+    /// name; Claude Code's control request and the exec relay have no
+    /// turn name to give.
+    fn interrupt_needs_turn(&self) -> bool {
+        false
+    }
 
     /// The wire form that refuses a control request the wrapper does not serve.
     fn control_error_line(&self, request_id: &str, error: &str) -> String;

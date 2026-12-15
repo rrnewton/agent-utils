@@ -1584,3 +1584,36 @@ fn a_proven_dead_protected_tail_heals_and_repair_stays_unprotected() {
         Some("console")
     );
 }
+
+#[test]
+fn doctor_calls_a_live_stale_tail_stale_on_its_own_census() {
+    // #3091 review: viewer-missing for a tab standing right there,
+    // proved by a fresh panes() on top of doctor's census.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    let before = fixture.client.panes_calls.load(Ordering::Relaxed);
+    let report = manager.doctor(false).unwrap();
+    let row = report["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "lead")
+        .unwrap();
+    assert!(
+        row["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|finding| finding == "viewer-stale-tail"),
+        "{row}"
+    );
+    assert_eq!(
+        row["headless"]["viewer_state"]["state"], "stale-tail",
+        "{row}"
+    );
+    assert_eq!(
+        fixture.client.panes_calls.load(Ordering::Relaxed) - before,
+        1,
+        "one census for the whole report"
+    );
+}

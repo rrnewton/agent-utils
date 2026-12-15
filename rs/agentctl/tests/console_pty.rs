@@ -21,7 +21,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// The turnover fake's protocol, minus turnover: acknowledge, start,
-/// answer with an echo, complete; record every input's text.
+/// answer with an echo, complete; record every input's text. A text
+/// carrying `hold-turn` holds its turn open instead: the fake names
+/// the running turn, then waits on its input queue for the interrupt's
+/// `control_request` and finishes the turn only after answering it,
+/// because an idle interrupt refuses now (#3091 headless-muse-honesty).
 const FAKE_CLAUDE: &str = r##"#!/usr/bin/env python3
 import json, os, re, sys, threading, queue
 args = sys.argv[1:]
@@ -40,13 +44,15 @@ def out(value):
     sys.stdout.flush()
 def life(uuid, state):
     out({"type": "command_lifecycle", "command_uuid": uuid, "state": state})
+def answer_control(message):
+    out({"type": "control_response", "response": {"subtype": "success",
+         "request_id": message["request_id"], "response": {"still_queued": []}}})
 while True:
     message = inputs.get()
     if message is None:
         break
     if message.get("type") == "control_request":
-        out({"type": "control_response", "response": {"subtype": "success",
-             "request_id": message["request_id"], "response": {"still_queued": []}}})
+        answer_control(message)
         continue
     uuid = message["uuid"]
     text = message["message"]["content"]
@@ -59,6 +65,19 @@ while True:
         handle.write(json.dumps({"type": "user", "uuid": uuid}) + "\n")
     out({"type": "system", "subtype": "init", "claude_code_version": "9.9.9", "model": "fake",
          "permissionMode": "dontAsk", "session_id": session, "tools": ["Bash"]})
+    if "hold-turn" in text:
+        out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+            {"type": "text", "text": "held-turn-running: " + text}]}})
+        while True:
+            held = inputs.get()
+            if held is None:
+                sys.exit(0)
+            if held.get("type") == "control_request":
+                answer_control(held)
+                break
+            # The wrapper delivers nothing behind a running turn, so
+            # anything else here is not a message this fake can take.
+            sys.exit("fake claude: input during a held turn: %r" % (held,))
     out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
         {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "echo tool-marker"}}]}})
     out({"type": "user", "parent_tool_use_id": None, "message": {"content": [
@@ -414,10 +433,16 @@ impl Console {
     }
 
     fn wait_for(&mut self, what: &str, needle: &str) {
+        self.wait_for_count(what, needle, 1);
+    }
+
+    /// Like [`Console::wait_for`], but for the `count`-th occurrence, so
+    /// a line an earlier step already printed cannot satisfy this wait.
+    fn wait_for_count(&mut self, what: &str, needle: &str, count: usize) {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let closed = self.pump();
-            if self.output.contains(needle) {
+            if self.output.matches(needle).count() >= count {
                 return;
             }
             assert!(
@@ -825,19 +850,37 @@ fn console_delivers_typed_lines_as_plain_turns() {
         fixture.texts()[2]
     );
 
-    // `/interrupt` interrupts through the control socket; it is never
-    // delivered as a message.
+    // `/interrupt` interrupts a turn that is really running, through
+    // the control socket; an idle interrupt refuses now (#3091 headless-muse-honesty), so
+    // the fake holds this turn open until the interrupt answers it.
+    // The command itself is never delivered as a message.
+    console.type_line(b"hold-turn one\r");
+    console.wait_for(
+        "first held turn running",
+        "held-turn-running: hold-turn one",
+    );
+    assert_eq!(fixture.texts().len(), 4);
     console.type_line(b"/interrupt\r");
-    console.wait_for("interrupt ack", "interrupt sent");
+    console.wait_for_count("interrupt ack", "interrupt sent", 1);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         fixture.texts().len(),
-        3,
+        4,
         "/interrupt reached the harness as a message"
     );
 
     // A single empty-line Ctrl-C only hints; two inside the window
-    // interrupt; a stray Ctrl-C never leaves the console.
+    // interrupt; a stray Ctrl-C never leaves the console. The second
+    // held turn gives the double press a turn of its own, and counting
+    // the acknowledgements keeps the first interrupt's line from
+    // satisfying this check before the second one happens. The fresh
+    // console line also releases the queue hold the bare interrupt set.
+    console.type_line(b"hold-turn two\r");
+    console.wait_for(
+        "second held turn running",
+        "held-turn-running: hold-turn two",
+    );
+    assert_eq!(fixture.texts().len(), 5);
     console.type_line(&[0x03]);
     console.wait_for("ctrl-c hint", "press Ctrl-C again to interrupt");
     assert!(
@@ -845,7 +888,7 @@ fn console_delivers_typed_lines_as_plain_turns() {
         "a single Ctrl-C must not leave the console"
     );
     console.type_line(&[0x03]);
-    console.wait_for("double ctrl-c interrupt", "interrupt sent");
+    console.wait_for_count("double ctrl-c interrupt", "interrupt sent", 2);
     assert!(console.alive(), "Ctrl-C must never leave the console");
 
     // /quit leaves, prints the disconnected notice, and the agent is

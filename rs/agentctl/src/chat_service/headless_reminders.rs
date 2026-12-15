@@ -301,7 +301,10 @@ pub(crate) fn due(
 
 /// Queue `reminder` for headless agent `agent_name` at the turn boundary and say what became of
 /// it. The wrapper delivers a queued input when the agent is idle, so queued is typed; an input
-/// set aside as possibly submitted is uncertain; anything else queued nothing.
+/// set aside as possibly submitted, or one that vanished or whose queue could not be read
+/// (`Unknown`, #3091), is uncertain, because a withdrawal would release the requests and a
+/// later check would recompose the reminder under a new ID. A cancelled input was set aside
+/// untyped, so it stays withdrawn.
 pub(crate) fn deliver<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
     runtime: &dyn crate::agent::AgentRuntime,
@@ -313,15 +316,24 @@ pub(crate) fn deliver<A: ManagedApi + ?Sized>(
         deliver_while_working: false,
         ..options
     };
-    match manager.send_identified_with_runtime(
+    reminder_outcome(manager.send_identified_with_runtime(
         agent_name,
         &reminder.prompt,
         options,
         &reminder.message_id,
         runtime,
-    ) {
+    ))
+}
+
+/// What a headless reminder send's typed outcome means (#3091).
+fn reminder_outcome(
+    result: std::result::Result<crate::agent::QueueResult, AgentError>,
+) -> ReminderOutcome {
+    match result {
         Ok(_) | Err(AgentError::Pending(_)) => ReminderOutcome::Typed,
-        Err(AgentError::PossiblySubmitted(why)) => ReminderOutcome::Uncertain(why.message),
+        Err(AgentError::PossiblySubmitted(why) | AgentError::Unknown(why)) => {
+            ReminderOutcome::Uncertain(why.message)
+        }
         Err(error) => ReminderOutcome::Withdrawn(error.to_string()),
     }
 }
@@ -481,6 +493,37 @@ mod tests {
 
     fn keys(names: &[&str]) -> BTreeMap<String, u64> {
         names.iter().map(|name| ((*name).to_owned(), 0)).collect()
+    }
+
+    #[test]
+    fn an_unknown_reminder_is_uncertain_never_withdrawn() {
+        // #3091 review: a withdrawal releases the requests, and a
+        // later check recomposes the reminder under a new ID — an
+        // input that vanished after it may have been typed could go
+        // out twice. Cancelled was set aside untyped, so it stays
+        // withdrawn.
+        let why = |message: &str| crate::agent::UndeliveredMessage {
+            message: message.to_owned(),
+            message_id: "reminder-1".to_owned(),
+            artifact: std::path::PathBuf::from("/queue"),
+            still_queued: false,
+        };
+        assert!(matches!(
+            reminder_outcome(Err(AgentError::Unknown(why("vanished")))),
+            ReminderOutcome::Uncertain(_)
+        ));
+        assert!(matches!(
+            reminder_outcome(Err(AgentError::PossiblySubmitted(why("maybe")))),
+            ReminderOutcome::Uncertain(_)
+        ));
+        assert!(matches!(
+            reminder_outcome(Err(AgentError::Cancelled(why("set aside")))),
+            ReminderOutcome::Withdrawn(_)
+        ));
+        assert!(matches!(
+            reminder_outcome(Err(AgentError::Pending(why("queued")))),
+            ReminderOutcome::Typed
+        ));
     }
 
     #[test]

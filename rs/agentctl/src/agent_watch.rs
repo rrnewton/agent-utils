@@ -277,8 +277,9 @@ pub enum EpisodeKind {
     ApprovalPrompt,
     /// The agent went idle or done without a verdict marker in its last reply.
     IdleNoVerdict,
-    /// The agent's last turn ended on a model-provider error its transcript records (#2523),
-    /// and it has sat idle since with no error left on screen (one still on screen is `Stuck`).
+    /// The agent's last turn ended on a typed failure (#2523, #3091): a
+    /// model-provider error its transcript records, or a headless
+    /// wrapper's typed `turn.completed` error. It has sat idle since.
     ApiError,
     /// The agent is marked working but its screen has not changed.
     Stalled,
@@ -2455,6 +2456,9 @@ fn classify(
         return Some(Finding::new(EpisodeKind::Dead, observation.detail.clone()));
     }
     if let Some(view) = &observation.headless {
+        if view.unreadable.is_some() {
+            return None;
+        }
         return classify_headless(observation, view, options, memory, now);
     }
     let screen = observation.screen.as_deref()?;
@@ -2807,6 +2811,45 @@ fn classify_headless(
             }
             if !observation.has_delivered {
                 return None;
+            }
+            // #3091: a turn the harness failed, typed, is an
+            // `api-error` episode naming its class — never an idle
+            // lane that merely "ended error", and never a verdict
+            // an earlier message happened to carry. No transient
+            // recovery acts on it: that path re-reads a pane, and a
+            // headless lane has none.
+            if let Some(error) = &view.last_error {
+                // Provider text is not ours (#3091 review): the tail
+                // already bounds and makes it inert, and an episode
+                // detail reaches a notice and a terminal too.
+                let inert = |text: &str, bytes: usize| {
+                    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                    crate::headless::events::excerpt(
+                        &crate::headless::render::sanitize(&flat),
+                        bytes,
+                    )
+                };
+                let class = inert(error["class"].as_str().unwrap_or("failed"), 64);
+                let status = error["http_status"]
+                    .as_u64()
+                    .map_or_else(String::new, |status| format!(" HTTP {status}"));
+                let retryable = match error["retryable"].as_bool() {
+                    Some(true) => ", retryable",
+                    Some(false) => ", not retryable",
+                    None => "",
+                };
+                let message = inert(error["message"].as_str().unwrap_or_default(), 400);
+                let ended = view.turn_completed_at.unwrap_or(now);
+                let mut detail = format!(
+                    "turn {} failed ({class}{status}{retryable}) {} ago; idle since",
+                    view.turn,
+                    age(ended)
+                );
+                if !message.is_empty() {
+                    detail.push_str(": ");
+                    detail.push_str(&message);
+                }
+                return Some(Finding::timed(EpisodeKind::ApiError, detail, ended, None));
             }
             if let Some(verdict) = crate::headless::watch::verdict(view, &options.markers) {
                 return Some(Finding::new(
@@ -3703,9 +3746,12 @@ fn update_episode(
     // An unreadable screen is no evidence either way: a transient read failure must
     // neither clear a live episode nor restart its clock. The episode freezes until
     // the screen can be read again; only `gone` classifies without one.
-    if observation.screen.is_none()
-        && observation.status != "gone"
-        && observation.headless.is_none()
+    if observation.status != "gone"
+        && ((observation.screen.is_none() && observation.headless.is_none())
+            || observation
+                .headless
+                .as_ref()
+                .is_some_and(|view| view.unreadable.is_some()))
     {
         return memory.episode.as_ref().map(|episode| {
             held_row(
@@ -3713,7 +3759,7 @@ fn update_episode(
                 episode,
                 now,
                 options,
-                "screen unreadable this pass; episode held",
+                "screen or event log unreadable this pass; episode held",
             )
         });
     }
@@ -5339,6 +5385,16 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
         .and_then(|t| t.turn_error.as_ref())
         .filter(|error| completed.is_none_or(|done| error.at > done))
         .filter(|_| matches!(row.status.as_str(), "idle" | "done"));
+    // A headless lane's typed failure lives in its event log (#3091
+    // review), the designated coordinator's included: a standing
+    // coordinator failing every turn must raise the sweep finding a
+    // transcript failure raises, instead of reading unproven.
+    let headless_error = row
+        .headless
+        .as_ref()
+        .and_then(|view| view.last_error.as_ref().map(|error| (view, error)))
+        .filter(|(view, _)| view.busy_since.is_none())
+        .filter(|_| matches!(row.status.as_str(), "idle" | "done"));
     // Quota, capacity and refusal screens have their own episodes; only
     // rescue-typed deaths qualify here.
     let rescue_cause = cause.filter(|c| {
@@ -5378,11 +5434,17 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
         "paused" | "move-pending" | "turning-over" | "taken-over"
     ) {
         "idle-expected"
-    } else if rescue_cause.is_some() || turn_error.is_some() {
+    } else if rescue_cause.is_some() || turn_error.is_some() || headless_error.is_some() {
         "failure-typed"
     } else if grace {
         "delivered-no-turn"
-    } else if row.screen.is_none() && transcript.is_none() {
+    } else if row.screen.is_none()
+        && transcript.is_none()
+        && row
+            .headless
+            .as_ref()
+            .is_none_or(|view| view.unreadable.is_some())
+    {
         "unproven"
     } else if row.standing || !row.has_pending {
         "idle-expected"
@@ -5396,13 +5458,20 @@ fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
         "status": row.status,
         "cause": cause.map(|c| c.as_str()),
         "transcript_status": if turn_error.is_some() { "turn-error" } else if transcript.is_some() { "readable" } else { "unproven" },
-        "turn_error": turn_error.map(|e| json!({"at": e.at, "status": e.status, "kind": e.kind, "detail": crate::harness::transcript::TurnError::short(&e.detail)})),
+        "turn_error": turn_error
+            .map(|e| json!({"at": e.at, "status": e.status, "kind": e.kind, "detail": crate::harness::transcript::TurnError::short(&e.detail)}))
+            .or_else(|| headless_error.map(|(view, error)| json!({
+                "at": view.turn_completed_at, "status": error["http_status"],
+                "kind": error["class"], "error": error,
+            }))),
+        "headless_unreadable": row.headless.as_ref().and_then(|view| view.unreadable.clone()),
         "last_completed_turn_at": completed,
         "prompt_at": prompt_at,
         "queue_waiting": row.backlog.waiting,
         "oldest_waiting_seconds": row.backlog.oldest_waiting_seconds,
         "proof": {
-            "typed_error": rescue_cause.is_some() || turn_error.is_some(),
+            "typed_error": rescue_cause.is_some() || turn_error.is_some()
+                || headless_error.is_some(),
             "delivered_after_completed": delivered_after,
             "no_completed_since": delivered_after,
             "grace_elapsed": grace,
@@ -9522,10 +9591,31 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
                     work: None,
                     progress: None,
                     harness: row["harness"].as_str().map(str::to_owned),
-                    transcript: live
+                    transcript: (live && row["adapter"].as_str() != Some(crate::headless::ADAPTER))
                         .then(|| transcript_for_row(&row, None, proc_view, &self.transcripts))
                         .flatten(),
-                    headless: None,
+                    // #3091 review: the coordinator gets the same
+                    // event-log view a lane does, so the sweep can see
+                    // its typed failures. Episodes still skip it; the
+                    // sweep's coordinator notice is its surface.
+                    headless: (live && row["adapter"].as_str() == Some(crate::headless::ADAPTER))
+                        .then(|| {
+                            let events = row["event_log"].as_str().map_or_else(
+                                || {
+                                    crate::headless::events::directory(
+                                        &agent_queue::registry::directory(&self.registry, &name)
+                                            .unwrap_or_else(|_| {
+                                                agent_queue::registry::current_directory(
+                                                    &self.registry,
+                                                    &name,
+                                                )
+                                            }),
+                                    )
+                                },
+                                PathBuf::from,
+                            );
+                            crate::headless::watch::read_or_unreadable(&events)
+                        }),
                     standing: false,
                     pinned: row["pinned"] == true,
                 }
@@ -9616,7 +9706,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
                     || crate::headless::events::directory(&directory()),
                     PathBuf::from,
                 );
-                crate::headless::watch::read(&events).unwrap_or_default()
+                crate::headless::watch::read_or_unreadable(&events)
             });
         let started = match &headless {
             Some(view) => view.busy_since,
@@ -19844,6 +19934,87 @@ mod tests {
             ..headless("idle", view_at(2, 0.0))
         };
         assert!(update_episode(&mut state, &fresh, 5_000.0, &options).is_none());
+    }
+
+    #[test]
+    fn a_failed_headless_turn_is_an_api_error_naming_its_class() {
+        // #3091: not idle-no-verdict saying "ended error", and not a
+        // verdict an earlier message carried.
+        let options = options();
+        let mut state = WatchState::default();
+        let failed = crate::headless::watch::View {
+            turn_completed_at: Some(100.0),
+            last_outcome: Some("error".to_owned()),
+            last_error: Some(json!({"class": "rate_limit", "kind": "modelError",
+                "http_status": 429, "retryable": true,
+                "message": "model failed after 2 attempts: API error 429 slow down"})),
+            last_text: vec!["DONE: earlier".to_owned()],
+            ..view_at(9, 100.0)
+        };
+        let row = update_episode(&mut state, &headless("idle", failed), 1_001.0, &options).unwrap();
+        assert_eq!(row["kind"], "api-error", "{row}");
+        let detail = row["detail"].as_str().unwrap();
+        assert!(
+            detail.contains("rate_limit HTTP 429, retryable"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_headless_coordinators_typed_failure_reaches_the_health_sweep() {
+        // #3091 review: the designated coordinator got no headless
+        // view, so a standing one failing every turn raised nothing.
+        let failed = crate::headless::watch::View {
+            turn_completed_at: Some(100.0),
+            last_outcome: Some("error".to_owned()),
+            last_error: Some(json!({"class": "quota", "kind": "modelError",
+                "retryable": false, "message": "usage exhausted"})),
+            ..view_at(9, 100.0)
+        };
+        let mut coordinator = headless("idle", failed);
+        coordinator.standing = true;
+        let row = health_row(&coordinator, true, 200.0);
+        assert_eq!(row["verdict"], "failure-typed", "{row}");
+        assert_eq!(row["turn_error"]["kind"], "quota", "{row}");
+        assert_eq!(row["proof"]["typed_error"], true, "{row}");
+        // A clean headless coordinator is proved by its log, not unproven.
+        let clean = headless("idle", view_at(9, 100.0));
+        assert_ne!(health_row(&clean, true, 200.0)["verdict"], "unproven");
+    }
+
+    #[test]
+    fn an_unreadable_headless_log_proves_nothing_and_freezes_the_episode() {
+        // #3091 review: an empty default view counted as proof, and
+        // the episode detail carried the provider's text raw.
+        let unreadable = crate::headless::watch::View {
+            unreadable: Some("events/9.jsonl is not a regular file".to_owned()),
+            ..Default::default()
+        };
+        let row = health_row(&headless("idle", unreadable.clone()), true, 200.0);
+        assert_eq!(row["verdict"], "unproven", "{row}");
+        assert!(row["headless_unreadable"].is_string(), "{row}");
+        let mut state = WatchState::default();
+        assert!(update_episode(
+            &mut state,
+            &headless("idle", unreadable),
+            1_001.0,
+            &options()
+        )
+        .is_none());
+        let hostile = crate::headless::watch::View {
+            turn_completed_at: Some(100.0),
+            last_outcome: Some("error".to_owned()),
+            last_error: Some(
+                json!({"class": format!("\u{1b}]52;c;x\u{7}{}", "k".repeat(500)),
+                "message": format!("bad \u{1b}[31m\n{}", "m ".repeat(2000))}),
+            ),
+            ..view_at(9, 100.0)
+        };
+        let row =
+            update_episode(&mut state, &headless("idle", hostile), 1_001.0, &options()).unwrap();
+        let detail = row["detail"].as_str().unwrap();
+        assert!(!detail.chars().any(char::is_control), "{detail:?}");
+        assert!(detail.len() < 700, "unbounded: {}", detail.len());
     }
 
     #[test]

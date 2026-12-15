@@ -2003,6 +2003,19 @@ class AgentRecord:
         value = self._unknown.get(PURPOSE)
         return value if isinstance(value, str) else None
 
+    @property
+    def viewer_tab(self) -> str | None:
+        """The Herdr tab viewing this agent (#3091), when one is named:
+        a headless console lives here, never in ``pane_id``."""
+        if self._nested_storage is not None:
+            extensions = self._nested_storage.get("extensions")
+            if isinstance(extensions, dict):
+                value = extensions.get("viewer_tab_id")
+                return value if isinstance(value, str) and value else None
+            return None
+        value = self._unknown.get("viewer_tab_id")
+        return value if isinstance(value, str) and value else None
+
     def set_purpose(self, purpose: str | None) -> None:
         """Record or clear the purpose; no purpose carries no key."""
         if self._nested_storage is not None:
@@ -13207,6 +13220,18 @@ class ManagedAgents:
                 try:
                     records.append(AgentRecord.load(self._directory(other_name) / "agent.json", other_name))
                 except AgentDeliveryError as exc:
+                    # #3091: a wrapper record the ordinary loader
+                    # refuses still gets a doctor row, diagnosed from
+                    # its own wrapper below; anything else the scan
+                    # reader accepts keeps today's unreadable row.
+                    try:
+                        scanned = AgentRecord._load_for_scan(
+                            self._directory(other_name) / "agent.json", other_name)
+                    except AgentDeliveryError:
+                        scanned = None
+                    if scanned is not None and scanned.adapter == "harness-wrapper":
+                        records.append(scanned)
+                        continue
                     if other_name in journal_names:
                         rows.append({"name": other_name, "findings": ["rename-incomplete"],
                                      "detail": str(exc)})
@@ -13216,9 +13241,28 @@ class ManagedAgents:
         # Progress (#1944): each Herdr probe is bounded but the total is not;
         # report progress on stderr so a slow registry never hangs silently.
         print(f"agentctl doctor: checking {len(records)} record(s) against live Herdr state", file=sys.stderr) if sys.stderr.isatty() else None
-        panes = {pane.pane_id: pane for pane in self.client.panes()}
-        agent_names = self.client.agent_names()
-        workspaces = sorted({record.workspace_id for record in records if record.workspace_id})
+        # #3091: nothing for Herdr to prove (no records, or wrapper
+        # records with no viewer tab) means Herdr is not called at
+        # all; a viewer does need the census, and a headless-only
+        # registry whose census fails keeps its wrapper diagnosis
+        # with the viewer unproven.
+        headless_only = all(record.adapter == "harness-wrapper" for record in records)
+        needs_census = any(record.adapter != "harness-wrapper" or record.viewer_tab
+                           for record in records)
+        census_known = needs_census
+        panes: dict[str, Pane] = {}
+        agent_names: dict[str, str] = {}
+        if needs_census:
+            try:
+                panes = {pane.pane_id: pane for pane in self.client.panes()}
+                agent_names = self.client.agent_names()
+            except HerdrUnavailable:
+                if not headless_only:
+                    raise
+                panes, agent_names, census_known = {}, {}, False
+        workspaces = sorted({record.workspace_id for record in records
+                             if record.workspace_id and census_known
+                             and record.adapter != "harness-wrapper"})
         labels: dict[str, str] = {}
         missing_workspaces: set[str] = set()
         for workspace in workspaces:
@@ -13237,7 +13281,12 @@ class ManagedAgents:
         for index, record in enumerate(records):
             print(f"agentctl doctor: {index + 1}/{len(records)} {record.name}", file=sys.stderr) if sys.stderr.isatty() else None
             orphaned: dict[str, object] | None = None
-            if record.workspace_id in missing_workspaces:
+            headless_detail: dict[str, object] | None = None
+            if record.adapter == "harness-wrapper":
+                # #3091: before every pane and workspace check, as Rust.
+                findings, headless_detail = self._headless_doctor_findings(
+                    record, panes if census_known else None)
+            elif record.workspace_id in missing_workspaces:
                 findings = ["workspace-missing"]
             else:
                 try:
@@ -13267,6 +13316,8 @@ class ManagedAgents:
                 row[SLOT_OWNER_OWED] = owed
             if orphaned is not None:
                 row["orphaned_harness"] = orphaned
+            if headless_detail is not None:
+                row["headless"] = headless_detail
             if (repair_labels and findings
                     and set(findings) <= {"label-mismatch", "herdr-name-mismatch"}
                     and record.adapter == "herdr" and not journals):
@@ -13297,6 +13348,266 @@ class ManagedAgents:
                 "shared_terminals": shared_terminals,
                 "workspace": workspace_findings,
                 "journals": [{"old": journal["old"], "new": journal["new"]} for journal in journals]}
+
+    def _headless_doctor_findings(
+        self, record: AgentRecord, panes: dict[str, Pane] | None,
+    ) -> tuple[builtins.list[str], dict[str, object]]:
+        """Doctor's diagnosis of one wrapper record (#3091), the Rust
+        edition's findings from the same evidence: the wrapper over
+        its control socket, the queue, and the event log's recent
+        window across segments. This edition runs no wrapper, but a
+        registry it doctors may hold one, and `pane-missing` was
+        never a diagnosis of it. One check is weaker here, honestly:
+        a viewer tab is proved present by the census, where Rust's
+        proof also knows an idle shell from a live console."""
+        import socket as socket_module
+
+        findings: list[str] = []
+        evidence_errors: list[str] = []
+        session = _headless_session(record)
+        if session is None:
+            findings.append("headless-session-missing")
+        # The viewer is a console tab, never `pane_id`, which
+        # headless start leaves empty (#3091 review).
+        viewer = record.viewer_tab
+        viewer_state: object = None
+        if viewer:
+            if panes is None:
+                findings.append("viewer-unproven")
+                viewer_state = {"state": "unproven", "reason":
+                                f"no Herdr census could prove viewer tab {viewer}"}
+            elif any(pane.tab_id == viewer for pane in panes.values()):
+                viewer_state = {"state": "present"}
+            else:
+                findings.append("viewer-missing")
+                viewer_state = {"state": "dead", "reason":
+                                f"recorded viewer tab {viewer} does not exist"}
+        detail: dict[str, object] = {
+            "session": session, "harness": record.harness,
+            "lifecycle": record.lifecycle, "paused": record.paused,
+            "viewer": viewer, "viewer_state": viewer_state, "wrapper": None,
+        }
+        directory = self._directory(record.name)
+        # Only absence reads absent (#3091 review), as Rust judges the
+        # marker: a link, a directory or a sealed directory at its
+        # path is damaged evidence, never a stop request. A regular
+        # file is the stop whatever its bytes say.
+        stop_marker = directory / "stop-requested.json"
+        try:
+            marker_info = stop_marker.lstat()
+        except FileNotFoundError:
+            marker_info = None
+        except OSError as exc:
+            detail["stop_requested_error"] = f"inspect the recorded stop {stop_marker}: {exc}"
+            findings.append("wrapper-unreachable")
+            marker_info = None
+        if marker_info is not None:
+            if stat.S_ISREG(marker_info.st_mode):
+                detail["stop_requested"] = True
+                if record.lifecycle == "running":
+                    findings.append("stop-requested")
+            else:
+                detail["stop_requested_error"] = (
+                    f"the recorded stop {stop_marker} is not a regular file; "
+                    "remove it by hand if no stop is wanted")
+                findings.append("wrapper-unreachable")
+        queue = directory / "queue"
+        # The queue root answers for every lane under it (#3091
+        # review): lanes reached through a symlinked or non-private
+        # root are another queue's items, not this agent's evidence.
+        queue_error: str | None = None
+        if os.path.lexists(queue):
+            try:
+                agent._validate_private_directory(str(queue), "queue directory")
+            except AgentDeliveryError as exc:
+                queue_error = str(exc)
+
+        def count(name: str, *lanes: str) -> int | None:
+            # Unreadable evidence is a finding, never a zero.
+            if queue_error is not None:
+                evidence_errors.append(f"queue {name}: {queue_error}")
+                return None
+            total = 0
+            for lane in lanes:
+                path = queue / lane
+                if not os.path.lexists(path):
+                    continue
+                try:
+                    agent._validate_private_directory(str(path), "queue state directory")
+                    names = [entry for entry in os.listdir(path)
+                             if entry.endswith(".json")]
+                except (AgentDeliveryError, OSError) as exc:
+                    evidence_errors.append(f"queue {name}: {exc}")
+                    return None
+                if any(agent._MESSAGE_ID.fullmatch(entry[:-5]) is None
+                       for entry in names):
+                    evidence_errors.append(
+                        f"queue {name}: an item name is not a message ID")
+                    return None
+                total += len(names)
+            return total
+
+        # Pending spans the classic inbox and the v2 lane, as Rust's
+        # pending_identifiers does; the wrapper's own lanes live there.
+        queue_state = {
+            "pending": count("pending", "inbox", "inbox.v2"),
+            "inflight": count("inflight", "inflight"),
+            "failed": count("failed", "failed"),
+        }
+        detail["queue_state"] = queue_state
+        if record.lifecycle == "running" and queue_state["failed"]:
+            findings.append("headless-input-quarantined")
+        # The recent window, across segment boundaries as Rust reads
+        # it (#3091 review): only canonical segment names count, each
+        # through a checked regular-file descriptor, so a FIFO or a
+        # link at a segment name is a refusal by name rather than a
+        # hang or another file's events, and a failure in the
+        # previous generation survives a restart's first event.
+        rows: list[str] = []
+        events_dir = directory / "events"
+        try:
+            names = sorted(os.listdir(events_dir)) if events_dir.lstat() and \
+                stat.S_ISDIR(events_dir.lstat().st_mode) else None
+        except FileNotFoundError:
+            names = []
+        except OSError as exc:
+            evidence_errors.append(f"event log: {exc}")
+            names = None
+        if names is None and not any("event log" in e for e in evidence_errors):
+            evidence_errors.append(f"event log: {events_dir} is not a directory")
+        segments: list[tuple[int, int, Path]] = []
+        for name in names or []:
+            match = re.fullmatch(r"([0-9]+)(?:\.([0-9]+))?\.jsonl", name)
+            if match is None:
+                continue
+            generation, segment = int(match.group(1)), int(match.group(2) or 0)
+            canonical = f"{generation}.jsonl" if segment == 0 else \
+                f"{generation}.{segment}.jsonl"
+            if generation == 0 or canonical != name \
+                    or (match.group(2) is not None and segment == 0):
+                continue
+            segments.append((generation, segment, events_dir / name))
+        chunks: list[list[str]] = []
+        budget = 512 * 1024
+        for _generation, _segment, path in sorted(segments, reverse=True):
+            if budget <= 0:
+                break
+            try:
+                descriptor = os.open(
+                    path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                evidence_errors.append(f"event log: {path}: {exc}")
+                continue
+            try:
+                if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                    evidence_errors.append(f"event log: {path} is not a regular file")
+                    continue
+                length = os.fstat(descriptor).st_size
+                start = max(0, length - budget)
+                budget -= length - start
+                prefix = 1 if start else 0
+                os.lseek(descriptor, start - prefix, os.SEEK_SET)
+                raw = os.read(descriptor, length - start + prefix)
+            except OSError as exc:
+                evidence_errors.append(f"event log: {path}: {exc}")
+                continue
+            finally:
+                os.close(descriptor)
+            if len(raw) <= prefix:
+                continue
+            cut = bool(start) and raw[:1] != b"\n"
+            body = raw[prefix:]
+            first = body.find(b"\n") + 1 if cut else 0
+            if cut and first == 0:
+                first = len(body)
+            end = body.rfind(b"\n") + 1
+            chunks.append(body[first:max(end, first)].decode(
+                "utf-8", "replace").splitlines())
+        for chunk in reversed(chunks):
+            rows.extend(chunk)
+        last_error: object = None
+        last_outcome: object = None
+        turn = 0
+        busy = False
+        for row in rows:
+            try:
+                event = json.loads(row)
+            except ValueError:
+                continue
+            if not isinstance(event, dict):
+                continue
+            if isinstance(event.get("turn"), int):
+                turn = max(turn, event["turn"])
+            raw_data = event.get("data")
+            data: dict[str, object] = raw_data if isinstance(raw_data, dict) else {}
+            if event.get("type") == "turn.started":
+                busy, last_error = True, None
+            elif event.get("type") == "turn.completed":
+                busy = False
+                last_outcome = data.get("outcome")
+                last_error = data.get("error") if isinstance(data.get("error"), dict) else None
+            elif event.get("type") in ("lifecycle.harness_exited", "lifecycle.stopped",
+                                       "lifecycle.started"):
+                busy = False
+        detail.update({"last_outcome": last_outcome, "last_error": last_error,
+                       "turn": turn})
+        if record.lifecycle == "running" and last_error is not None and not busy:
+            findings.append("headless-turn-failed")
+        if evidence_errors:
+            findings.append("headless-evidence-unreadable")
+            detail["evidence_errors"] = evidence_errors
+        headless = record._unknown.get("headless")
+        marker = headless.get("takeover") if isinstance(headless, dict) else None
+        if isinstance(marker, dict) and marker.get("schema") == "agentctl-headless-takeover/v1":
+            detail["takeover"] = marker
+            needs = marker.get("state") in ("ended", "failed")
+            if not needs and marker.get("state") in ("starting", "interactive"):
+                # A holder provably dead is a takeover that is over,
+                # as Rust judges it (#3091 review).
+                held = marker.get("holder_identity")
+                checker = getattr(self.client, "process_liveness", None)
+                if isinstance(held, dict) and checker is not None:
+                    fields = [held.get(k) for k in ("version", "pid", "starttime_ticks",
+                                                   "executable_device", "executable_inode")]
+                    if all(type(v) is int for v in fields) and isinstance(held.get("boot_id"), str):
+                        identity = CustomProcessIdentity(
+                            version=cast(int, fields[0]), boot_id=cast(str, held["boot_id"]),
+                            pid=cast(int, fields[1]), starttime_ticks=cast(int, fields[2]),
+                            executable_device=cast(int, fields[3]),
+                            executable_inode=cast(int, fields[4]))
+                        needs = checker(identity) == "dead"
+            if needs:
+                findings.append("takeover-needs-handback")
+            return findings, detail
+        if record.lifecycle != "running":
+            return findings, detail
+        try:
+            with socket_module.socket(socket_module.AF_UNIX) as client:
+                client.settimeout(2.0)
+                client.connect(str(directory / "control.sock"))
+                client.sendall(b'{"op": "status", "wait_ms": 2000}\n')
+                answer = json.loads(client.makefile("rb").readline(2 * 1024 * 1024))
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            detail["probe_error"] = f"the headless wrapper is not running ({exc})"
+            findings.append("wrapper-not-running")
+            return findings, detail
+        except (OSError, ValueError) as exc:
+            detail["probe_error"] = str(exc)
+            findings.append("wrapper-unreachable")
+            return findings, detail
+        if not isinstance(answer, dict) or answer.get("ok") is not True:
+            detail["probe_error"] = "the wrapper refused status"
+            findings.append("wrapper-unreachable")
+            return findings, detail
+        if session and isinstance(answer.get("session"), str) and answer["session"] != session:
+            findings.append("wrapper-session-mismatch")
+        if answer.get("harness_pid") is None and answer.get("status") not in (
+                "starting", "unreachable"):
+            findings.append("headless-harness-not-running")
+        detail["wrapper"] = answer
+        return findings, detail
 
     def _doctor_findings(
         self, record: AgentRecord, panes: dict[str, Pane], agent_names: dict[str, str],

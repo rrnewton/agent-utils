@@ -105,6 +105,11 @@ pub struct Request {
     /// The proved generation of the connecting peer, when the kernel named
     /// one and it was still that live process at connect.
     pub peer: Option<super::approval::Peer>,
+    /// When this server stops waiting for the loop's answer and tells
+    /// a claimed request's caller the outcome is unknown (#3045). The
+    /// loop needs it for a request it handed to the harness: past
+    /// this instant nobody will hear the harness's answer either.
+    pub answer_deadline: Instant,
     state: Arc<AtomicU8>,
     _queued: QueuedGuard,
 }
@@ -572,10 +577,12 @@ fn handle<T>(
                         Some(guard) => {
                             let (reply, answer) = mpsc::sync_channel(1);
                             let state = Arc::new(AtomicU8::new(PENDING));
+                            let wait = answer_wait(caller);
                             let request = Request {
                                 body,
                                 reply,
                                 peer,
+                                answer_deadline: Instant::now() + wait,
                                 state: Arc::clone(&state),
                                 _queued: guard,
                             };
@@ -583,7 +590,7 @@ fn handle<T>(
                                 json!({"ok": false, "class": "not_run", "retryable": true,
                                     "error": "the wrapper is shutting down; the request was not run"})
                             } else {
-                                wait_for_answer(&answer, &state, answer_wait(caller))
+                                wait_for_answer(&answer, &state, wait)
                             }
                         }
                     },

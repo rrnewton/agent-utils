@@ -877,6 +877,29 @@ fn io_fail(action: &str, error: impl std::fmt::Display) -> crate::agent::AgentEr
     fail(format!("{action}: {error}"))
 }
 
+/// One interrupt the harness has not answered yet (#3091). The
+/// `/interrupt MSG` follow-up is already queued durably, because a
+/// claimed interrupt on a silent harness is outcome-unknown and its
+/// message must not be lost with the caller's wait (#3045) — and the
+/// caller is proved while it is still alive, which a late answer
+/// cannot do. What waits for the answer is delivery: the queue
+/// delivers nothing while an interrupt stands here, a refusal
+/// cancels the follow-up untyped and holds nothing, and an answer
+/// that never comes releases the queue as unknown.
+struct PendingControl {
+    reply: SyncSender<Value>,
+    /// The console answer for the queued follow-up, when one was named.
+    follow: Option<Value>,
+    /// The exact turn named on the wire, when the harness takes one.
+    turn: Option<String>,
+    /// When the control server stops waiting for this answer.
+    deadline: Instant,
+    /// The post-interrupt hold standing before this interrupt's
+    /// follow-up was queued (#3091): queuing a console line clears
+    /// it, and a refusal must give it back.
+    prior_hold: Option<Instant>,
+}
+
 /// The running wrapper.
 struct Wrapper {
     config: WrapperConfig,
@@ -890,6 +913,12 @@ struct Wrapper {
     busy: bool,
     turn_causation: Option<String>,
     turn_started: Option<Instant>,
+    /// The exact turn the harness reported started and has not
+    /// finished (#3091): the first input that started the open turn,
+    /// cleared when it ends. `current` is a different thing — a
+    /// written-but-unstarted input — and an interrupt naming it
+    /// targeted a turn that was not running.
+    running_turn: Option<String>,
     current: Option<Written>,
     started_inputs: HashMap<String, String>,
     tools: HashMap<String, ToolCall>,
@@ -899,7 +928,7 @@ struct Wrapper {
     consume: HashMap<String, (String, Instant)>,
     /// Refusals of this turn's tool calls, by call ID, for its `permission.denied` events.
     denials: HashMap<String, Value>,
-    pending_controls: HashMap<String, SyncSender<Value>>,
+    pending_controls: HashMap<String, PendingControl>,
     next_request: u64,
     interrupt_requested: bool,
     /// Set by the control threads when a stop is answered there (#2695); folded into
@@ -1539,6 +1568,10 @@ impl Wrapper {
         if self.current.is_some()
             || self.stopping.is_some()
             || self.held
+            // An unanswered interrupt decides what may run next
+            // (#3091): its follow-up is queued but must not reach
+            // the harness before a refusal can cancel it.
+            || !self.pending_controls.is_empty()
             || self.interrupt_hold_until.is_some()
             || self.pause_until.is_some_and(|until| Instant::now() < until)
             || self
@@ -1855,6 +1888,10 @@ impl Wrapper {
     }
 
     fn input_signal(&mut self, uuid: &str, state: InputState) -> Result<()> {
+        if uuid.is_empty() {
+            // An unnamed input names no turn and no queue item (#3091).
+            return Ok(());
+        }
         let is_current = self
             .current
             .as_ref()
@@ -1885,27 +1922,33 @@ impl Wrapper {
                 let queue_id = current.queue_id.clone();
                 self.emit("input.queued", Some(&queue_id), data)?;
             }
-            InputState::Started if is_current => {
+            InputState::Started | InputState::Admitted if is_current => {
+                // A command admission (compaction) settles its item
+                // exactly as a start does, but begins and names no
+                // turn and counts toward no turn's fairness (#3091).
+                let admitted = state == InputState::Admitted;
                 let mut current = self.current.take().expect("current input");
                 let mid_turn = self.busy;
                 // Fairness counts effective priority (#2834): a child-done
                 // notice is the turn's normal input, never a mid-turn
                 // urgent start, and its start can discharge the debt.
                 let primary = effective_priority(&current.lane, &current.document);
-                if primary == Priority::Normal
-                    || current.batch.iter().any(|member| {
-                        effective_priority(&member.lane, &member.document) == Priority::Normal
-                    })
+                if !admitted
+                    && (primary == Priority::Normal
+                        || current.batch.iter().any(|member| {
+                            effective_priority(&member.lane, &member.document) == Priority::Normal
+                        }))
                 {
                     self.turn_had_normal = true;
                 }
-                if mid_turn && primary == Priority::Urgent {
+                if !admitted && mid_turn && primary == Priority::Urgent {
                     self.turn_mid_urgent_starts = self.turn_mid_urgent_starts.saturating_add(1);
                 }
                 // An aged normal that starts discharges the fairness debt:
                 // urgents and normals alternate instead of every queued
                 // normal counting as aged for the rest of the turn.
-                if primary == Priority::Normal
+                if !admitted
+                    && primary == Priority::Normal
                     && (self.urgent_only_boundaries >= 1 || self.turn_mid_urgent_starts >= 3)
                 {
                     self.urgent_only_boundaries = 0;
@@ -1967,13 +2010,20 @@ impl Wrapper {
                         queue::remove_claim_lock(&self.directories, &name);
                     }
                 }
-                if !self.busy {
+                if !admitted && !self.busy {
                     self.begin_turn("input", Some(current.queue_id.clone()))?;
+                }
+                // The first input that started the open turn names it
+                // (#3091); a mid-turn start joins that turn and must
+                // not rename it, and a command admission names none.
+                if !admitted && self.running_turn.is_none() {
+                    self.running_turn = Some(uuid.to_owned());
                 }
                 self.emit(
                     "input.started",
                     Some(&current.queue_id),
-                    json!({"queue_id": current.queue_id, "harness_input_id": uuid, "mid_turn": mid_turn}),
+                    json!({"queue_id": current.queue_id, "harness_input_id": uuid, "mid_turn": mid_turn,
+                           "command": admitted}),
                 )?;
                 for member in &current.batch {
                     self.emit(
@@ -1982,8 +2032,10 @@ impl Wrapper {
                         json!({"queue_id": member.queue_id, "harness_input_id": uuid, "mid_turn": mid_turn, "batched": true}),
                     )?;
                 }
-                self.started_inputs
-                    .insert(uuid.to_owned(), current.queue_id.clone());
+                if !admitted {
+                    self.started_inputs
+                        .insert(uuid.to_owned(), current.queue_id.clone());
+                }
                 self.rescan = true;
             }
             InputState::Cancelled if is_current => {
@@ -2045,11 +2097,14 @@ impl Wrapper {
                     json!({"queue_id": queue_id, "harness_input_id": uuid, "before_start": false}),
                 )?;
             }
-            InputState::Queued | InputState::Started => {
+            InputState::Queued | InputState::Started | InputState::Admitted => {
                 // An input this generation did not write, such as one recovered from the
                 // transcript: log it without a queue item.
                 if state == InputState::Started && !self.busy {
                     self.begin_turn("input", None)?;
+                }
+                if state == InputState::Started && self.running_turn.is_none() {
+                    self.running_turn = Some(uuid.to_owned());
                 }
                 if state == InputState::Started {
                     self.emit(
@@ -2077,11 +2132,50 @@ impl Wrapper {
         self.set_status("busy")
     }
 
+    /// Whether a completion naming `turn_id` ends nothing here
+    /// (#3091): another turn's while one runs, or any completion
+    /// while idle — a duplicate or an unnamed one used to emit
+    /// `turn.completed`, bump the fairness boundary and raise a
+    /// fresh failure for a turn that never ran. The one idle shape
+    /// that is real names the written input itself: its turn failed
+    /// before it started, and the caller files that input at once.
+    fn completion_is_stale(&self, turn_id: &Option<String>, subtype: &str) -> bool {
+        if matches!((&self.running_turn, turn_id),
+            (Some(running), Some(ended)) if running != ended)
+        {
+            return true;
+        }
+        !self.busy
+            && !(subtype != "success"
+                && turn_id.as_deref().is_some_and(|turn| {
+                    self.current
+                        .as_ref()
+                        .is_some_and(|current| current.uuid == turn)
+                }))
+    }
+
     fn harness_line(&mut self, line: &str, hooks: &dyn Hooks) -> Result<()> {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return Ok(());
         };
-        for signal in self.config.adapter.parse(&value) {
+        let mut signals = self.config.adapter.parse(&value);
+        // A cancelled stale completion carries its `Input::Cancelled`
+        // first (#3091 review), and that alone removed a started
+        // input or returned `current` to pending with a pause. The
+        // pair is one wire line, so it is judged as one.
+        let stale_turn = signals.iter().find_map(|signal| match signal {
+            Signal::Result {
+                turn_id, subtype, ..
+            } if self.completion_is_stale(turn_id, subtype) => turn_id.clone(),
+            _ => None,
+        });
+        if let Some(turn) = &stale_turn {
+            signals.retain(|signal| {
+                !matches!(signal, Signal::Input { uuid, state: InputState::Cancelled }
+                    if uuid == turn)
+            });
+        }
+        for signal in signals {
             let causation = self.turn_causation.clone();
             let causation = causation.as_deref();
             match signal {
@@ -2222,11 +2316,67 @@ impl Wrapper {
                     }
                 }
                 Signal::Result {
+                    turn_id, subtype, ..
+                } if self.completion_is_stale(&turn_id, &subtype) => {
+                    // Another turn's completion, and any completion
+                    // while idle, ends nothing here (#3091 review).
+                    // Clearing on one made a turn that was still
+                    // running look idle, and a duplicate while idle
+                    // emitted a fresh `turn.completed` and bumped the
+                    // fairness boundary. The event keeps the
+                    // evidence; approvals, tools, the running turn
+                    // and the written input stay as they were.
+                    self.emit(
+                        "error",
+                        causation,
+                        json!({"class": "stale_turn_completion",
+                               "turn_id": turn_id,
+                               "running_turn": self.running_turn,
+                               "subtype": subtype,
+                               "message": "the harness completed a turn the wrapper is not tracking; the running turn stands"}),
+                    )?;
+                }
+                Signal::Result {
+                    turn_id,
+                    subtype,
+                    duration_ms,
+                    usage,
+                    failure,
+                    ..
+                } if !self.busy => {
+                    // The written input's own turn failed before it
+                    // started (#3091 review): an exec process that
+                    // could not spawn is the live shape. Its typed
+                    // reason used to land at once while `current` sat
+                    // in flight until the acknowledgement deadline
+                    // filed it as possibly submitted, minutes later
+                    // and with the wrong words. File it now, and log
+                    // the failed turn doctor and the watcher read,
+                    // without a fairness boundary no turn earned.
+                    let reason = failure
+                        .as_ref()
+                        .map(|failure| failure.message.clone())
+                        .filter(|message| !message.is_empty())
+                        .unwrap_or_else(|| format!("the turn ended {subtype} before it started"));
+                    let queue_id = self.fail_current(&reason)?;
+                    let mut completed = json!({"outcome": "error", "subtype": subtype,
+                        "usage": usage, "duration_ms": duration_ms, "turn_id": turn_id,
+                        "before_start": true});
+                    if let Some(failure) = &failure {
+                        completed["error"] = failure.to_json();
+                    }
+                    self.emit("turn.completed", queue_id.as_deref(), completed)?;
+                    self.idle_since = Instant::now();
+                    self.rescan = true;
+                }
+                Signal::Result {
+                    turn_id,
                     subtype,
                     duration_ms,
                     usage,
                     cost_usd,
                     denials,
+                    failure,
                 } => {
                     for (tool, summary, id) in denials {
                         let mut data = json!({"tool": tool, "summary": summary});
@@ -2252,12 +2402,17 @@ impl Wrapper {
                     while !self.approvals.is_empty() {
                         self.settle_approval(0, "cancelled", "turn-end", None)?;
                     }
-                    self.emit(
-                        "turn.completed",
-                        causation,
-                        json!({"outcome": outcome, "subtype": subtype, "usage": usage,
-                               "cost_usd": cost_usd, "duration_ms": duration_ms.or(wall)}),
-                    )?;
+                    let mut completed = json!({"outcome": outcome, "subtype": subtype,
+                        "usage": usage, "cost_usd": cost_usd,
+                        "duration_ms": duration_ms.or(wall),
+                        "turn_id": turn_id.clone().or_else(|| self.running_turn.clone())});
+                    if let Some(failure) = &failure {
+                        // #3091: why, typed, beside the outcome — a
+                        // standing lane failing every turn must say
+                        // whether it is quota, context or the provider.
+                        completed["error"] = failure.to_json();
+                    }
+                    self.emit("turn.completed", causation, completed)?;
                     // #2590: count this boundary for the fairness rule.
                     self.boundary += 1;
                     if self.turn_had_normal {
@@ -2271,6 +2426,7 @@ impl Wrapper {
                     self.turn_mid_urgent_starts = 0;
                     self.busy = false;
                     self.interrupt_requested = false;
+                    self.running_turn = None;
                     self.turn_causation = None;
                     self.turn_started = None;
                     self.idle_since = Instant::now();
@@ -2353,11 +2509,88 @@ impl Wrapper {
                         json!({"class": "unsupported_control_request", "message": error}),
                     )?;
                 }
-                Signal::ControlResponse { request_id, body } => {
-                    if let Some(reply) = self.pending_controls.remove(&request_id) {
-                        let _ = reply.try_send(
-                            json!({"ok": true, "request_id": request_id, "response": body}),
-                        );
+                Signal::ControlResponse {
+                    request_id,
+                    body,
+                    error,
+                } => {
+                    if let Some(pending) = self.pending_controls.remove(&request_id) {
+                        match error {
+                            // #3091: a host refusal is a refusal. The
+                            // queue gets no hold, the follow-up it held
+                            // back is cancelled untyped, the turn is
+                            // not marked interrupted, and the caller
+                            // hears the harness's own error.
+                            Some(error) => {
+                                self.interrupt_requested =
+                                    self.busy && !self.pending_controls.is_empty();
+                                // The refused follow-up cleared an
+                                // earlier bare interrupt's hold when
+                                // it was queued; nothing ran, so the
+                                // hold stands again (#3091 review).
+                                if self.interrupt_hold_until.is_none() {
+                                    self.interrupt_hold_until =
+                                        pending.prior_hold.filter(|until| *until > Instant::now());
+                                }
+                                let message = error["message"]
+                                    .as_str()
+                                    .or_else(|| error["error"].as_str())
+                                    .unwrap_or("the harness refused the interrupt")
+                                    .to_owned();
+                                let cancelled = pending
+                                    .follow
+                                    .as_ref()
+                                    .and_then(|follow| follow["queue_id"].as_str())
+                                    .map(|queue_id| {
+                                        queue::cancel(
+                                            &self.queue_root,
+                                            queue_id,
+                                            "the harness refused the interrupt",
+                                        )
+                                        .map(|outcome| (queue_id.to_owned(), outcome))
+                                        .map_err(|error| error.to_string())
+                                    });
+                                self.rescan = true;
+                                self.emit(
+                                    "error",
+                                    causation,
+                                    json!({"class": "interrupt_refused",
+                                           "request_id": request_id,
+                                           "turn_id": pending.turn,
+                                           "message": message,
+                                           // Only an item actually set
+                                           // aside was cancelled; a
+                                           // tombstone, an inflight item
+                                           // or one already typed keeps
+                                           // its own outcome (#3091).
+                                           "follow_cancelled": cancelled.as_ref()
+                                               .and_then(|done| done.as_ref().ok())
+                                               .filter(|(_, outcome)| matches!(outcome,
+                                                   queue::CancelOutcome::SetAside
+                                                   | queue::CancelOutcome::AlreadyCancelled))
+                                               .map(|(queue_id, _)| queue_id),
+                                           "follow_cancel_outcome": cancelled.as_ref()
+                                               .and_then(|done| done.as_ref().ok())
+                                               .map(|(_, outcome)| json!(outcome)),
+                                           "follow_cancel_error": cancelled.as_ref()
+                                               .and_then(|done| done.as_ref().err()),
+                                           "harness_error": error}),
+                                )?;
+                                let _ = pending.reply.try_send(json!({
+                                    "ok": false, "class": "interrupt_refused",
+                                    "request_id": request_id, "turn_id": pending.turn,
+                                    "error": message, "harness_error": error,
+                                }));
+                            }
+                            None => {
+                                self.interrupt_decided(&pending);
+                                let _ = pending.reply.try_send(json!({
+                                    "ok": true, "request_id": request_id,
+                                    "turn_id": pending.turn, "response": body,
+                                    "follow": pending.follow.clone().unwrap_or(Value::Null),
+                                }));
+                            }
+                        }
                     }
                 }
                 Signal::SessionOpenFailed { message } => {
@@ -2442,6 +2675,7 @@ impl Wrapper {
                 "wrapper_pid": std::process::id(),
                 "harness_pid": self.harness.as_ref().map(|harness| harness.child.id()),
                 "current": self.current.as_ref().map(|current| current.queue_id.clone()),
+                "running_turn": self.running_turn,
                 "last_seq": self.writer.next_seq().saturating_sub(1),
                 "stopping": self.stopping,
                 "held": self.held,
@@ -2457,56 +2691,129 @@ impl Wrapper {
                     .harness
                     .as_ref()
                     .and_then(|harness| harness.input.clone());
-                match input {
-                    Some(input) => {
+                // #3091: the exact running turn, or a refusal. Muse
+                // serve resolves an omitted turnId to whatever runs at
+                // admission and `current` is a written-but-unstarted
+                // input, so neither may stand in for it. The other
+                // adapters name no turn, but the wrapper still knows
+                // `busy`, so an idle lane refuses there too instead of
+                // the exec relay acknowledging nothing and Claude Code
+                // receiving an interrupt for no turn. A written input
+                // the harness holds is not idle on those adapters;
+                // Muse serve still needs a turn there isn't yet, so
+                // takeover asks again once that input starts.
+                let turn = self.running_turn.clone();
+                let refusal = if !self.busy && self.current.is_none() {
+                    Some(json!({"ok": false, "class": "no_running_turn",
+                        "error": "no turn is running; nothing was interrupted and the queue was not held"}))
+                } else if self.config.adapter.interrupt_needs_turn() && turn.is_none() {
+                    Some(json!({"ok": false, "class": "no_running_turn",
+                    "error": if self.busy {
+                        "a turn is running but the harness has not named it; refusing to interrupt a turn the wrapper cannot name"
+                    } else {
+                        "no turn is running yet; the harness holds a written input that has not started, and only a started turn can be named"
+                    }}))
+                } else if input.is_none() {
+                    Some(json!({"ok": false, "error": "no harness is running"}))
+                } else {
+                    None
+                };
+                if let Some(refusal) = refusal {
+                    refusal
+                } else {
+                    let input = input.expect("a harness input was proved above");
+                    let prior_hold = self.interrupt_hold_until;
+                    // The follow-up is proved and queued before the
+                    // interrupt reaches the harness (#3091 review).
+                    // Delivery cannot run inside this control request,
+                    // and the pending control below blocks it until
+                    // the answer, so queuing first changes no delivery
+                    // order; what it changes is that a refused console
+                    // line — a bad peer, no identity, oversized text, a
+                    // queue error — refuses the whole request instead
+                    // of interrupting the turn, losing the message and
+                    // answering `ok: true`.
+                    let follow = match request.body["text"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|text| !text.is_empty())
+                    {
+                        Some(text) => Some(self.console_input(
+                            &json!({
+                                "text": text,
+                                "user": request.body["user"].as_str().unwrap_or_default(),
+                                "tty": request.body["tty"].as_str().unwrap_or_default(),
+                            }),
+                            request.peer,
+                        )?),
+                        None => None,
+                    };
+                    if let Some(follow) = follow.as_ref().filter(|follow| {
+                        follow["ok"] != true || follow["queue_id"].as_str().is_none()
+                    }) {
+                        let mut refusal = follow.clone();
+                        refusal["interrupted"] = json!(false);
+                        refusal
+                    } else {
                         self.next_request += 1;
                         let request_id = format!("agentctl-interrupt-{}", self.next_request);
                         let line = self.config.adapter.interrupt_line(
                             &request_id,
                             &self.config.session,
-                            self.current.as_ref().map(|current| current.uuid.as_str()),
+                            turn.as_deref(),
                         );
                         match input.send(line.into_bytes()) {
                             Ok(()) => {
-                                // Only a running turn can end interrupted.
+                                // Only a running turn can end interrupted;
+                                // a refusal clears this again (#3091).
                                 self.interrupt_requested = self.busy;
                                 let causation = self.turn_causation.clone();
                                 self.emit(
                                     "interrupt.requested",
                                     causation.as_deref(),
-                                    json!({"request_id": request_id, "busy": self.busy}),
+                                    json!({"request_id": request_id, "busy": self.busy,
+                                           "turn_id": turn}),
                                 )?;
-                                // #1879 B/C: `/interrupt MSG` enqueues MSG as the
-                                // urgent next turn; a bare interrupt holds the
-                                // queue until the next console line or ~30 s.
-                                let follow = request.body["text"]
-                                    .as_str()
-                                    .map(str::trim)
-                                    .filter(|text| !text.is_empty())
-                                    .map(str::to_owned);
-                                match follow {
-                                    Some(text) => {
-                                        let body = json!({
-                                            "text": text,
-                                            "user": request.body["user"].as_str().unwrap_or_default(),
-                                            "tty": request.body["tty"].as_str().unwrap_or_default(),
-                                        });
-                                        let _ = self.console_input(&body, request.peer)?;
-                                    }
-                                    None => {
-                                        self.interrupt_hold_until =
-                                            Some(Instant::now() + Duration::from_secs(30));
-                                    }
-                                }
-                                self.pending_controls.insert(request_id, request.reply);
+                                self.pending_controls.insert(
+                                    request_id,
+                                    PendingControl {
+                                        reply: request.reply,
+                                        follow,
+                                        turn,
+                                        deadline: request.answer_deadline,
+                                        prior_hold,
+                                    },
+                                );
                                 return Ok(());
                             }
                             Err(error) => {
-                                json!({"ok": false, "error": format!("harness input closed: {error}")})
+                                if self.interrupt_hold_until.is_none() {
+                                    self.interrupt_hold_until =
+                                        prior_hold.filter(|until| *until > Instant::now());
+                                }
+                                // The interrupt never reached the harness,
+                                // so its follow-up must not run as one.
+                                let cancelled = follow
+                                    .as_ref()
+                                    .and_then(|follow| follow["queue_id"].as_str())
+                                    .map(|queue_id| {
+                                        queue::cancel(
+                                            &self.queue_root,
+                                            queue_id,
+                                            "the interrupt could not reach the harness",
+                                        )
+                                        .map(|outcome| json!(outcome))
+                                        .map_err(|error| error.to_string())
+                                    });
+                                json!({"ok": false,
+                                       "error": format!("harness input closed: {error}"),
+                                       "follow_cancel_outcome": cancelled.as_ref()
+                                           .and_then(|done| done.as_ref().ok()),
+                                       "follow_cancel_error": cancelled.as_ref()
+                                           .and_then(|done| done.as_ref().err())})
                             }
                         }
                     }
-                    None => json!({"ok": false, "error": "no harness is running"}),
                 }
             }
             "relaunch" => {
@@ -3002,6 +3309,66 @@ impl Wrapper {
         Ok(())
     }
 
+    /// An interrupt the harness accepted, or one whose silence left
+    /// the outcome unknown, releases the queue the same way (#1879
+    /// B/C): a queued follow-up may run, while a bare interrupt holds
+    /// the queue until the next console line or ~30 s.
+    fn interrupt_decided(&mut self, pending: &PendingControl) {
+        // A message interrupt releases its message (#3091 review):
+        // a bare interrupt decided just before it used to hold the
+        // queue for 30 s with the follow-up inside. A bare interrupt
+        // likewise holds nothing while another interrupt's follow-up
+        // still waits for its answer.
+        if pending.follow.is_some() {
+            self.interrupt_hold_until = None;
+            self.rescan = true;
+        } else if self
+            .pending_controls
+            .values()
+            .any(|other| other.follow.is_some())
+        {
+            self.rescan = true;
+        } else {
+            self.interrupt_hold_until = Some(Instant::now() + Duration::from_secs(30));
+        }
+    }
+
+    /// Release every interrupt the harness never answered by the
+    /// caller's deadline (#3045, #3091). The interrupt reached the
+    /// harness, so its outcome is unknown rather than refused: the
+    /// follow-up that is already queued may be delivered, and a late
+    /// harness answer finds nothing pending and changes nothing.
+    fn check_pending_controls(&mut self) -> Result<()> {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .pending_controls
+            .iter()
+            .filter(|(_, pending)| now >= pending.deadline)
+            .map(|(request_id, _)| request_id.clone())
+            .collect();
+        for request_id in expired {
+            let Some(pending) = self.pending_controls.remove(&request_id) else {
+                continue;
+            };
+            let causation = self.turn_causation.clone();
+            self.emit(
+                "error",
+                causation.as_deref(),
+                json!({"class": "interrupt_unknown",
+                       "request_id": request_id,
+                       "turn_id": pending.turn,
+                       "message": "the harness did not answer the interrupt by the caller's deadline; it may have applied"}),
+            )?;
+            self.interrupt_decided(&pending);
+            let _ = pending.reply.try_send(json!({
+                "ok": false, "class": "outcome_unknown", "retryable": false,
+                "request_id": request_id, "turn_id": pending.turn,
+                "error": "the wrapper took up the request but did not answer in time; it may have applied — check status before retrying",
+            }));
+        }
+        Ok(())
+    }
+
     /// Take each queued chat message that carried an accepted answer out of the queue as
     /// processed (`consumed: approval`), without typing it: the harness already has the answer.
     /// [`Self::deliver`] does the same for one that arrives between this look and its own.
@@ -3088,6 +3455,17 @@ impl Wrapper {
         let Some(error) = error else {
             return Ok(());
         };
+        self.fail_current(&error).map(|_| ())
+    }
+
+    /// File the written input and its batch in `failed/` with `error`
+    /// (#3091): the acknowledgement deadline and a turn that failed
+    /// before it started share this, so neither leaves `current`
+    /// sitting in flight for the other to misname.
+    fn fail_current(&mut self, error: &str) -> Result<Option<String>> {
+        if self.current.is_none() {
+            return Ok(None);
+        }
         let mut current = self.current.take().expect("current input");
         strip_stamps(&mut current.document);
         current
@@ -3106,7 +3484,7 @@ impl Wrapper {
                 .to_owned();
             let failed = self.directories.failed.join(filename);
             transition(&current.inflight, &failed)?;
-            queue::failed_metadata(&failed, "possibly_submitted", &error)?;
+            queue::failed_metadata(&failed, "possibly_submitted", error)?;
             // The whole group shares the head's fate (#2668 review): members left
             // inflight would look provably unread to recovery although the group was
             // written as one combined input.
@@ -3126,7 +3504,7 @@ impl Wrapper {
                     .to_owned();
                 let failed = self.directories.failed.join(name);
                 transition(&member.inflight, &failed)?;
-                queue::failed_metadata(&failed, "possibly_submitted", &error)?;
+                queue::failed_metadata(&failed, "possibly_submitted", error)?;
             }
         }
         self.emit(
@@ -3141,7 +3519,7 @@ impl Wrapper {
                 json!({"class": "possibly_submitted", "queue_id": member.queue_id, "message": error}),
             )?;
         }
-        Ok(())
+        Ok(Some(current.queue_id))
     }
 
     /// The harness's output ended: reap it, then restart it or give up.
@@ -3191,14 +3569,33 @@ impl Wrapper {
         self.denials.clear();
         self.interrupt_requested = false;
         self.busy = false;
+        self.running_turn = None;
         self.turn_causation = None;
         self.tools.clear();
         self.started_inputs.clear();
         // An input written but not started stays in inflight/; recovery settles it from the
         // transcript before the next harness gets anything.
         self.current = None;
-        for (_, reply) in self.pending_controls.drain() {
-            let _ = reply.try_send(json!({"ok": false, "error": "the harness exited"}));
+        // The interrupt reached the harness before it exited, so it
+        // may have applied (#3091 review, #3045): outcome-unknown,
+        // never a bare refusal, and the queue releases exactly as a
+        // silent harness's deadline releases it — a queued follow-up
+        // stays for the restarted harness.
+        let exited_controls: Vec<PendingControl> = self
+            .pending_controls
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        for pending in &exited_controls {
+            self.interrupt_decided(pending);
+        }
+        for pending in exited_controls {
+            let _ = pending.reply.try_send(json!({
+                "ok": false, "class": "outcome_unknown", "retryable": false,
+                "turn_id": pending.turn,
+                "follow": pending.follow.clone().unwrap_or(Value::Null),
+                "error": "the harness exited after the interrupt reached it; it may have applied — check status before retrying",
+            }));
         }
         // A stop answered while this exit was being handled must win over the
         // restart-limit give-up below (#2695): it was already told "stopping".
@@ -3853,6 +4250,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         busy: false,
         turn_causation: None,
         turn_started: None,
+        running_turn: None,
         current: None,
         started_inputs: HashMap::new(),
         tools: HashMap::new(),
@@ -3965,6 +4363,7 @@ pub fn run(config: WrapperConfig, terminate: Arc<AtomicBool>, hooks: &dyn Hooks)
         }
         wrapper.check_ack_deadline()?;
         wrapper.check_approval_deadlines()?;
+        wrapper.check_pending_controls()?;
         wrapper.enforce_stop_deadline();
         // A stop answered during this tick's receive must be seen before the exit and
         // restart decisions below, not one tick later (#2695).

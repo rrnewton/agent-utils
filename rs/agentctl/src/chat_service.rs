@@ -5314,7 +5314,11 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
                 },
             )
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map_err(|error| {
+                self.manager
+                    .note_uncertain_delivery_error(agent_name, message_id, &error);
+                error.to_string()
+            })
     }
 
     fn drain_reporting_printed(
@@ -5335,7 +5339,17 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
                     printed,
                 },
             )
-            .map(|result| result.blocked)
+            .map(|result| {
+                for id in result
+                    .unknown
+                    .iter()
+                    .chain(&result.quarantined)
+                    .chain(&result.cancelled)
+                {
+                    self.manager.note_uncertain_delivery(agent_name, id);
+                }
+                result.blocked
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -5397,6 +5411,10 @@ impl<A: ManagedApi + ?Sized> chat_runtime::CoordinatorDelivery for CancellableDe
 
     fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
         self.manager.verified_submission(agent_name, message_id)
+    }
+
+    fn take_uncertain_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.manager.take_uncertain_delivery(agent_name, message_id)
     }
 }
 
@@ -5585,6 +5603,11 @@ impl chat_runtime::CoordinatorDelivery for TypingWatch<'_> {
 
     fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
         self.delivery.verified_submission(agent_name, message_id)
+    }
+
+    fn take_uncertain_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.delivery
+            .take_uncertain_submission(agent_name, message_id)
     }
 
     /// The prompt is proved admitted — a headless agent's model started it (#601

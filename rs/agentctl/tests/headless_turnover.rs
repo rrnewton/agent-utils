@@ -520,7 +520,12 @@ fn a_headless_send_keeps_stdout_one_json_document_and_receipts_on_stderr() {
         "--cwd",
         &work,
     ]);
-    let output = fixture.agentctl(&["send", "to-turn", "hello receipt", "--ready-timeout", "0"]);
+    // `--queue-only`, not a zero timeout: a send exits by its outcome
+    // (#3091 headless-muse-honesty), and a zero timeout would race the wrapper between the
+    // pending exit and delivery. Queue-only waits no time either, and
+    // exits 0 whatever the wrapper did first; the receipt below is
+    // written before any delivery wait in both cases.
+    let output = fixture.agentctl(&["send", "to-turn", "hello receipt", "--queue-only"]);
     assert!(
         output.status.success(),
         "send failed: {}",

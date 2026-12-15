@@ -48,7 +48,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 
 use super::adapter::{effective_env_os, HarnessAdapter, TranscriptVerdict};
-use super::claude::{self, InputState, PermissionRequest, Signal};
+use super::claude::{self, InputState, PermissionRequest, Signal, TurnFailure};
 use super::events;
 
 /// Muse build this translation was snapshot-tested against.
@@ -398,6 +398,107 @@ fn output_preview(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The typed failure a `turn/completed` carries (#3091), from the
+/// stable MSP schema the installed binary exports (`TurnError`:
+/// `kind`, `message`, `retryable`, optional `quota` and
+/// `requestDenied`). A synthesized host-death terminal carries only
+/// `reason`, and the schema says clients never branch on that text,
+/// so it becomes class `host_death` with the reason kept as display
+/// text alone. The exec relay instead carries `execReason` (its
+/// terminal payload's own reason, which is a model failure far more
+/// often than a host death) with `execRetryable` when the payload
+/// named one: class `failed`, because no wire kind proved more, but
+/// the text and an `API error NNN` status survive. A failed terminal
+/// with neither still names itself `failed`.
+fn turn_failure(terminal: &str, params: &Value) -> Option<TurnFailure> {
+    if terminal != "failed" {
+        return None;
+    }
+    let bounded = |text: &str| events::excerpt(&claude::mask_secrets(text), 1000);
+    // The TUI journal's own reading (`harness/muse.rs`): `API error
+    // NNN` and nothing looser, so prose holding a number proves none.
+    let http_of = |message: &str| {
+        message.split("API error ").nth(1).and_then(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            (digits.len() == 3)
+                .then(|| digits.parse::<u64>().ok())
+                .flatten()
+                .filter(|status| (100..=599).contains(status))
+        })
+    };
+    let Some(error) = params.get("error").filter(|error| error.is_object()) else {
+        let exec = text_of(params, "execReason");
+        if !exec.is_empty() {
+            return Some(TurnFailure {
+                class: "failed".to_owned(),
+                kind: None,
+                message: bounded(&exec),
+                retryable: params.get("execRetryable").and_then(Value::as_bool),
+                http_status: http_of(&exec),
+                quota: None,
+                request_denied: None,
+            });
+        }
+        let reason = text_of(params, "reason");
+        return Some(TurnFailure {
+            class: if reason.is_empty() {
+                "failed".to_owned()
+            } else {
+                "host_death".to_owned()
+            },
+            kind: None,
+            message: bounded(&reason),
+            retryable: None,
+            http_status: None,
+            quota: None,
+            request_denied: None,
+        });
+    };
+    // An open wire kind is bounded at ingestion (#3091 review): it
+    // rides the event log and the terminal, and nothing the harness
+    // names a kind needs more than this.
+    let kind = events::excerpt(&text_of(error, "kind"), 64);
+    let message = text_of(error, "message");
+    let http_status = http_of(&message);
+    // Only the schema's quota fields, bounded, never the object
+    // verbatim (#3091 review).
+    let quota = error
+        .get("quota")
+        .filter(|quota| quota.is_object())
+        .map(|quota| {
+            let mut kept = json!({});
+            if let Some(limit) = quota.get("limitKind").and_then(Value::as_str) {
+                kept["limitKind"] = json!(events::excerpt(limit, 64));
+            }
+            if let Some(resets) = quota.get("resetsAtMs").and_then(Value::as_u64) {
+                kept["resetsAtMs"] = json!(resets);
+            }
+            kept
+        });
+    let class = if quota.is_some() {
+        "quota"
+    } else {
+        match kind.as_str() {
+            "contextOverflow" => "context",
+            "authRequired" => "auth",
+            "modelError" if http_status == Some(429) => "rate_limit",
+            "modelError" if http_status.is_some_and(|status| status >= 500) => "provider",
+            "modelError" => "model",
+            "" => "failed",
+            other => other,
+        }
+    };
+    Some(TurnFailure {
+        class: class.to_owned(),
+        kind: (!kind.is_empty()).then_some(kind),
+        message: bounded(&message),
+        retryable: error.get("retryable").and_then(Value::as_bool),
+        http_status,
+        quota,
+        request_denied: error.get("requestDenied").and_then(Value::as_bool),
+    })
+}
+
 impl MuseHarness {
     fn session_open_line(&self, resume_hint: bool, session: &str, mode: &str) -> String {
         // A session this instance already opened (or collided with) is
@@ -521,11 +622,14 @@ impl MuseHarness {
                 state: InputState::Queued,
             }];
         }
-        if value.get("error").is_some() {
+        if let Some(error) = value.get("error") {
             if id.starts_with("agentctl-") {
+                // The host's JSON-RPC refusal, kept whole (#3091); the
+                // wrapper used to drop it and answer `ok: true`.
                 return vec![Signal::ControlResponse {
                     request_id: id.to_owned(),
                     body: Value::Null,
+                    error: Some(error.clone()),
                 }];
             }
             // The host refused the input outright (an unloaded session, a
@@ -540,12 +644,15 @@ impl MuseHarness {
                 return vec![Signal::ControlResponse {
                     request_id: id.to_owned(),
                     body: value.get("result").cloned().unwrap_or(Value::Null),
+                    error: None,
                 }];
             }
-            // A `session/compact` admission settles its queue item.
+            // A `session/compact` admission settles its queue item
+            // without beginning or naming a turn (#3091 review): the
+            // request ID is not a turnId.
             return vec![Signal::Input {
                 uuid: id.to_owned(),
-                state: InputState::Started,
+                state: InputState::Admitted,
             }];
         }
         Vec::new()
@@ -553,24 +660,37 @@ impl MuseHarness {
 
     fn parse_notification(&self, method: &str, params: &Value) -> Vec<Signal> {
         match method {
-            "turn/started" => vec![Signal::Input {
-                uuid: text_of(params, "turnId"),
-                state: InputState::Started,
-            }],
-            "turn/unqueued" | "turn/retracted" => vec![Signal::Input {
-                uuid: text_of(params, "turnId"),
-                state: InputState::Cancelled,
-            }],
+            // A turn the wire does not name proves nothing about the
+            // turn the wrapper tracks (#3091 review): an empty
+            // turnId must never become `Some("")`.
+            "turn/started" => match text_of(params, "turnId") {
+                turn if turn.is_empty() => Vec::new(),
+                turn => vec![Signal::Input {
+                    uuid: turn,
+                    state: InputState::Started,
+                }],
+            },
+            "turn/unqueued" | "turn/retracted" => match text_of(params, "turnId") {
+                turn if turn.is_empty() => Vec::new(),
+                turn => vec![Signal::Input {
+                    uuid: turn,
+                    state: InputState::Cancelled,
+                }],
+            },
             "turn/completed" => {
                 let terminal = text_of(params, "terminal");
+                let turn_id = Some(text_of(params, "turnId")).filter(|turn| !turn.is_empty());
                 let mut signals = Vec::new();
                 if terminal == "cancelled" {
-                    signals.push(Signal::Input {
-                        uuid: text_of(params, "turnId"),
-                        state: InputState::Cancelled,
-                    });
+                    if let Some(turn) = &turn_id {
+                        signals.push(Signal::Input {
+                            uuid: turn.clone(),
+                            state: InputState::Cancelled,
+                        });
+                    }
                 }
                 signals.push(Signal::Result {
+                    turn_id,
                     subtype: match terminal.as_str() {
                         "completed" => "success".to_owned(),
                         "cancelled" => "error_during_execution".to_owned(),
@@ -580,6 +700,7 @@ impl MuseHarness {
                     usage: params.get("usage").cloned().unwrap_or(json!({})),
                     cost_usd: None,
                     denials: Vec::new(),
+                    failure: turn_failure(&terminal, params),
                 });
                 signals
             }
@@ -657,20 +778,16 @@ impl MuseHarness {
                 }
             }
             ("item/started", "compaction") => vec![Signal::CompactStarted],
-            ("item/completed", "compaction") => vec![
-                Signal::CompactCompleted {
-                    trigger: "manual".to_owned(),
-                    pre_tokens: None,
-                    post_tokens: None,
-                },
-                Signal::Result {
-                    subtype: "success".to_owned(),
-                    duration_ms: None,
-                    usage: json!({}),
-                    cost_usd: None,
-                    denials: Vec::new(),
-                },
-            ],
+            // Compaction is not a turn ending (#3091 review). The
+            // fabricated success here cleared a turn that was still
+            // running, so interrupts refused it and idle selection
+            // delivered into it; a manual compaction's queue item
+            // settles at admission instead.
+            ("item/completed", "compaction") => vec![Signal::CompactCompleted {
+                trigger: "manual".to_owned(),
+                pre_tokens: None,
+                post_tokens: None,
+            }],
             _ => Vec::new(),
         }
     }
@@ -955,6 +1072,10 @@ impl HarnessAdapter for MuseHarness {
         }))
     }
 
+    fn interrupt_needs_turn(&self) -> bool {
+        self.transport == Transport::Serve
+    }
+
     fn control_error_line(&self, request_id: &str, error: &str) -> String {
         line(json!({
             "jsonrpc": "2.0", "id": request_id,
@@ -1044,19 +1165,74 @@ impl HarnessAdapter for MuseHarness {
     }
 
     fn transcript_path(&self, _cwd: &Path, session: &str, config: &Path) -> PathBuf {
-        // Muse journals live under `<muse home>/sessions/<date>/<id>/session.jsonl`.
+        // Muse journals live at `sessions/YYYY/MM/DD/<id>/session.jsonl`
+        // (#3091): this search used to look one level below `sessions/`,
+        // so it found nothing and a fresh wrapper depended on an exact
+        // `session_id_conflict` string to learn it should resume. Only
+        // canonical dated directories count — a four-digit year, a real
+        // month and day, none of them a link — and the session is
+        // checked directly inside each day, so a day holding thousands
+        // of sessions costs one stat, an old session is still found (no
+        // day cap), a linked day cannot supply another tree's journal,
+        // and a subagent journal under `subagent/` can never answer for
+        // the agent's own. The same session under several days is
+        // ambiguous and proves nothing, as a duplicated prompt does,
+        // rather than letting readdir order pick the resume proof.
         let root = config.join("sessions");
-        if let Ok(dates) = std::fs::read_dir(&root) {
-            for date in dates.flatten() {
-                let candidate = date.path().join(session).join("session.jsonl");
-                if candidate.is_file() {
-                    return candidate;
+        if !session.is_empty()
+            && !session.contains(['/', '\\'])
+            && session != "."
+            && session != ".."
+        {
+            let real_dir = |path: &Path| {
+                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+            };
+            let dated = |path: &Path, width: usize, range: std::ops::RangeInclusive<u32>| {
+                let mut entries: Vec<PathBuf> = std::fs::read_dir(path)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .map(|entry| entry.path())
+                            .filter(|entry| {
+                                entry
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .is_some_and(|name| {
+                                        name.len() == width
+                                            && name.bytes().all(|byte| byte.is_ascii_digit())
+                                            && name.parse::<u32>().is_ok_and(|n| range.contains(&n))
+                                    })
+                                    && real_dir(entry)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                entries.sort();
+                entries
+            };
+            let mut found = Vec::new();
+            if real_dir(&root) {
+                for year in dated(&root, 4, 1000..=9999) {
+                    for month in dated(&year, 2, 1..=12) {
+                        for day in dated(&month, 2, 1..=31) {
+                            let directory = day.join(session);
+                            let candidate = directory.join("session.jsonl");
+                            if real_dir(&directory)
+                                && std::fs::symlink_metadata(&candidate)
+                                    .is_ok_and(|meta| meta.file_type().is_file())
+                            {
+                                found.push(candidate);
+                            }
+                        }
+                    }
                 }
+            }
+            if found.len() == 1 {
+                return found.pop().expect("one journal");
             }
         }
         root.join(session).join("session.jsonl")
     }
-
     fn transcript_received(&self, transcript: &Path, uuid: &str) -> bool {
         let Ok(text) = std::fs::read_to_string(transcript) else {
             return false;
@@ -1265,7 +1441,8 @@ pub fn run_exec_relay(
                 // running exec's process group from here.
                 if let Ok(instruction) = serde_json::from_str::<Value>(&row) {
                     if instruction["relay"].as_str() == Some("interrupt") {
-                        if let Some(pid) = running.lock().ok().and_then(|slot| *slot) {
+                        let pid = running.lock().ok().and_then(|slot| *slot);
+                        if let Some(pid) = pid {
                             if let Ok(mut flag) = interrupted.lock() {
                                 *flag = true;
                             }
@@ -1275,15 +1452,24 @@ pub fn run_exec_relay(
                                 libc::killpg(pid as i32, libc::SIGTERM);
                             }
                         }
-                        let mut handle = std::io::stdout().lock();
-                        let _ = writeln!(
-                            handle,
-                            "{}",
+                        // No exec running is a refusal, not an ack
+                        // (#3091 review): the wrapper must not hold the
+                        // queue for an interrupt that ended nothing.
+                        let answer = if pid.is_some() {
                             json!({
                                 "id": instruction["id"].as_str().unwrap_or_default(),
                                 "result": {},
                             })
-                        );
+                        } else {
+                            json!({
+                                "id": instruction["id"].as_str().unwrap_or_default(),
+                                "error": {"code": -32000,
+                                          "message": "no exec process is running",
+                                          "data": {"kind": "notFound"}},
+                            })
+                        };
+                        let mut handle = std::io::stdout().lock();
+                        let _ = writeln!(handle, "{}", answer);
                         let _ = handle.flush();
                         continue;
                     }
@@ -1325,12 +1511,16 @@ pub fn run_exec_relay(
                 command.arg(&text);
                 std::os::unix::process::CommandExt::process_group(&mut command, 0);
                 let started = Instant::now();
-                let Ok(mut child) = command.spawn() else {
-                    emit(json!({
-                        "method": "turn/completed",
-                        "params": {"turnId": id, "terminal": "failed"},
-                    }));
-                    continue;
+                let mut child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(error) => {
+                        emit(json!({
+                            "method": "turn/completed",
+                            "params": {"turnId": id, "terminal": "failed",
+                                       "execReason": format!("the exec process could not start: {error}")},
+                        }));
+                        continue;
+                    }
                 };
                 if let Ok(mut slot) = running.lock() {
                     *slot = Some(child.id());
@@ -1339,6 +1529,9 @@ pub fn run_exec_relay(
                 let mut final_text = String::new();
                 let mut terminal = "failed".to_owned();
                 let mut usage = json!({});
+                let mut exec_reason = String::new();
+                let mut exec_error = Value::Null;
+                let mut exec_retryable: Option<bool> = None;
                 if let Some(out) = child.stdout.take() {
                     for row in BufReader::new(out).lines() {
                         let Ok(row) = row else { break };
@@ -1374,6 +1567,22 @@ pub fn run_exec_relay(
                                     .to_owned();
                                 final_text =
                                     payload["text"].as_str().unwrap_or_default().to_owned();
+                                // Why it failed travels too (#3091
+                                // review): the terminal payload's reason
+                                // (or its error), never a bare `failed`
+                                // with an empty message.
+                                exec_reason = payload["reason"]
+                                    .as_str()
+                                    .or_else(|| payload["error"].as_str())
+                                    .or_else(|| payload["error"]["message"].as_str())
+                                    .unwrap_or_default()
+                                    .to_owned();
+                                if payload["error"]["kind"].is_string() {
+                                    exec_error = payload["error"].clone();
+                                }
+                                exec_retryable = payload["failure_retryable"]
+                                    .as_bool()
+                                    .or_else(|| payload["retryable"].as_bool());
                             }
                             _ => {}
                         }
@@ -1416,6 +1625,9 @@ pub fn run_exec_relay(
                         "terminal": terminal,
                         "durationMs": started.elapsed().as_millis() as u64,
                         "usage": usage,
+                        "execReason": exec_reason,
+                        "execRetryable": exec_retryable,
+                        "error": exec_error,
                     },
                 }));
             }
@@ -1768,6 +1980,160 @@ mod tests {
             }] => {
                 assert_eq!(subtype, "success");
                 assert_eq!(*duration_ms, Some(5));
+            }
+            other => panic!("unexpected signals: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compaction_and_an_unnamed_turn_end_nothing() {
+        // #3091 review: a completed compaction item fabricated a
+        // successful Result, and a missing turnId became Some("").
+        let h = harness();
+        let compacted = json!({"method": "item/completed", "params": {"item": {
+            "itemId": "c1", "kind": "compaction", "status": "completed"}}});
+        assert!(
+            matches!(&h.parse(&compacted)[..], [Signal::CompactCompleted { .. }]),
+            "{:?}",
+            h.parse(&compacted)
+        );
+        assert!(h
+            .parse(&json!({"method": "turn/started", "params": {}}))
+            .is_empty());
+        assert!(h
+            .parse(&json!({"method": "turn/started",
+            "params": {"turnId": ""}}))
+            .is_empty());
+        let done = json!({"method": "turn/completed", "params": {
+            "terminal": "cancelled", "durationMs": 5}});
+        assert!(
+            matches!(&h.parse(&done)[..], [Signal::Result { turn_id: None, .. }]),
+            "{:?}",
+            h.parse(&done)
+        );
+        // A compact admission settles its item without naming a turn.
+        let admitted = json!({"id": "queue-uuid", "result": {"status": "accepted"}});
+        assert!(matches!(
+            &h.parse(&admitted)[..],
+            [Signal::Input {
+                state: claude::InputState::Admitted,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn the_journal_is_found_at_its_real_depth_however_old() {
+        // #3091: sessions/YYYY/MM/DD/<id>/session.jsonl, with no day
+        // cap and no subagent journal answering for the agent.
+        let dir = std::env::temp_dir().join(format!(
+            "agentctl-muse-journal-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let session = "11111111-2222-4333-8444-555555555555";
+        let journal = dir
+            .join("sessions/2024/01/02")
+            .join(session)
+            .join("session.jsonl");
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        std::fs::write(&journal, "{}\n").unwrap();
+        // Newer days and a subagent copy must not win or hide it.
+        let subagent = dir
+            .join("sessions/2026/12/15/other/subagent")
+            .join(session)
+            .join("session.jsonl");
+        std::fs::create_dir_all(subagent.parent().unwrap()).unwrap();
+        std::fs::write(&subagent, "{}\n").unwrap();
+        let h = harness();
+        assert_eq!(
+            h.transcript_path(std::path::Path::new("/x"), session, &dir),
+            journal
+        );
+        // A session that could escape the tree searches nothing.
+        assert!(!h
+            .transcript_path(std::path::Path::new("/x"), "../etc", &dir)
+            .is_file());
+        // Planted outside the dated tree, a journal reachable only
+        // through a linked day or a non-canonical name answers for
+        // nothing, and the same session under two real days is
+        // ambiguous (#3091 review).
+        let outside = dir.join("outside").join(session);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("session.jsonl"), "{}\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("outside"), dir.join("sessions/2026/12/16")).unwrap();
+        let odd = dir.join("sessions/2026/13/40").join(session);
+        std::fs::create_dir_all(&odd).unwrap();
+        std::fs::write(odd.join("session.jsonl"), "{}\n").unwrap();
+        assert_eq!(
+            h.transcript_path(std::path::Path::new("/x"), session, &dir),
+            journal,
+            "a linked day and an impossible date prove nothing"
+        );
+        let second = dir.join("sessions/2025/02/03").join(session);
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("session.jsonl"), "{}\n").unwrap();
+        assert!(
+            !h.transcript_path(std::path::Path::new("/x"), session, &dir)
+                .is_file(),
+            "two days holding one session is ambiguous"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_terminal_keeps_its_typed_error() {
+        // #3091, from the stable schema's TurnError. Quota branches
+        // on presence, an HTTP status on `API error NNN` alone, and a
+        // host-death reason is display text, never a class parsed
+        // from prose.
+        let failed = |params: Value| turn_failure("failed", &params).unwrap();
+        let quota = failed(json!({"error": {"kind": "modelError",
+            "message": "API error 429 quota", "retryable": false,
+            "quota": {"limitKind": "tierLimit", "resetsAtMs": 7}}}));
+        assert_eq!(quota.class, "quota");
+        assert_eq!(quota.quota.unwrap()["resetsAtMs"], 7);
+        let provider = failed(json!({"error": {"kind": "modelError",
+            "message": "API error 503 upstream", "retryable": true}}));
+        assert_eq!(
+            (provider.class.as_str(), provider.http_status),
+            ("provider", Some(503))
+        );
+        let prose = failed(json!({"error": {"kind": "modelError",
+            "message": "the provider said 429 things", "retryable": true}}));
+        assert_eq!((prose.class.as_str(), prose.http_status), ("model", None));
+        let death = failed(json!({"reason": "crash"}));
+        assert_eq!((death.class.as_str(), death.kind), ("host_death", None));
+        assert_eq!(failed(json!({})).class, "failed");
+        // The exec relay's reason is a model failure far more often
+        // than a host death, so it keeps its text and status under
+        // `failed`, never `host_death`.
+        let exec = failed(json!({"execReason": "model failed: API error 503 upstream",
+            "execRetryable": true}));
+        assert_eq!(
+            (exec.class.as_str(), exec.http_status, exec.retryable),
+            ("failed", Some(503), Some(true))
+        );
+        assert!(exec.message.contains("503"));
+        // An open kind and a quota object are bounded at ingestion.
+        let open = failed(json!({"error": {"kind": "k".repeat(500),
+            "message": "x", "quota": {"limitKind": "t".repeat(500),
+            "resetsAtMs": 7, "extra": "y".repeat(5000)}}}));
+        assert!(open.kind.unwrap().len() <= 80);
+        let quota = open.quota.unwrap();
+        assert!(quota.get("extra").is_none(), "{quota}");
+        assert!(quota["limitKind"].as_str().unwrap().len() <= 80);
+        assert!(turn_failure("completed", &json!({"error": {"kind": "modelError"}})).is_none());
+        // A refused control request keeps the host error whole.
+        let refused = json!({"id": "agentctl-interrupt-1",
+            "error": {"code": -32000, "message": "no", "data": {"kind": "notFound"}}});
+        match &harness().parse(&refused)[..] {
+            [Signal::ControlResponse { body, error, .. }] => {
+                assert!(body.is_null());
+                assert_eq!(error.as_ref().unwrap()["data"]["kind"], "notFound");
             }
             other => panic!("unexpected signals: {other:?}"),
         }

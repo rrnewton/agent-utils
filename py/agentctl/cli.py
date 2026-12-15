@@ -399,7 +399,7 @@ def parser() -> argparse.ArgumentParser:
     redact.add_argument("--include-archived", action="store_true",
         help="also rewrite the agent's archived records' processed queues and events")
     redact.add_argument("--dry-run", action="store_true", help="list the files and match counts without writing anything")
-    doctor = command("doctor", "Compare every registry record with live Herdr state and report each mismatch. "
+    doctor = command("doctor", "Compare every registry record with what runs it -- live Herdr state, or a headless wrapper over its control socket with its queue and event log (#3091) -- and report each mismatch. "
         "Read-only unless --repair-labels or --archived-native-sessions-apply. Exit 0 when clean, 1 with findings; the archived-session report exits 0.",
         "agentctl doctor")
     doctor.add_argument("--repair-labels", action="store_true",

@@ -5,6 +5,80 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.0] - 2026-12-15
+
+### Changed
+
+- Headless Muse honesty (#3091 headless-muse-honesty), the five
+  misreports an audit found before any missing feature. **Breaking
+  for exit-code readers:** a headless `send` exits 75 pending, 76
+  possibly submitted, 65 cancelled and 1 unknown, where every one of
+  those used to exit 0; `--queue-only` pending stays 0. `processed/`
+  alone earns `delivered`, and `QueueResult` gains `cancelled` and
+  `unknown` outcomes beside an `unknown` list, in both editions'
+  document shape.
+- An interrupt names the exact turn the harness reported started,
+  and only that turn's completion ends it: compaction fabricates no
+  turn, another turn's completion — a cancelled one included —
+  clears nothing, a duplicate or unnamed completion while idle
+  ends nothing, a turn that failed before it started files its
+  written input at once with its typed reason, and an unnamed
+  turn names none. No turn running refuses on every adapter, a host
+  JSON-RPC refusal reaches the caller whole, and a refused console
+  follow-up refuses the whole request before the interrupt is sent.
+  Delivery waits for the answer: a refusal cancels the
+  `/interrupt MSG` follow-up untyped and holds nothing, while a
+  silent harness, or one that exits after the interrupt reached it,
+  releases the durably queued follow-up as unknown (#3045). Claude
+  Code's control request and the exec relay name no turn, as before;
+  the relay refuses when no exec runs and carries its failure
+  reason.
+- A failed Muse turn keeps the typed `TurnError` the stable MSP
+  schema declares: class, wire kind, message, `retryable`, and quota
+  or HTTP detail when the harness gave it. `tail` prints it, the
+  watcher raises `api-error` naming the class, and `doctor` reports
+  `headless-turn-failed`. No transient recovery acts on it.
+- The Muse journal search reads canonical, unlinked
+  `sessions/YYYY/MM/DD/<id>` with no day cap, and an ambiguous
+  session proves nothing, so a fresh wrapper resumes on evidence
+  rather than on an exact conflict string. `doctor` in both
+  editions probes a wrapper record's control socket, queue and
+  event log across segment boundaries, proves its console viewer
+  tab rather than a pane it does not have, and names unreadable
+  evidence instead of counting it as zero, with the evidence under
+  `headless`; a registry with nothing for Herdr to prove does not
+  call it. The matrix's watcher cell is corrected in the same
+  change, because headless episodes were already supported, and
+  the designated headless coordinator's failures reach the hourly
+  health sweep.
+- The chat bridge's headless send keeps the same honesty: only an
+  input the queue still holds fails as pending, where a vanished
+  one is `Unknown` and a set-aside one `Cancelled`, neither still
+  queued nor safe to retry, so a reminder counts neither typed.
+- Chat consumers keep that honesty too: an `Unknown` reminder is
+  uncertain rather than withdrawn and recomposed, and a request or
+  fence-feedback prompt absent or unreadable after an uncertain
+  outcome stays uncertain instead of being submitted again under
+  the same ID — through a stop, a restart that forgot the
+  in-memory note (the durable `submitting` phase is the note), and
+  an in-flight input the chat drain now settles beside the inbox.
+  A refused console `/interrupt MSG` keeps its line in the editor
+  and gives an earlier bare interrupt's hold back, takeover asks
+  again once a queued input starts, an unreadable event log
+  proves nothing in the watcher or the sweep, doctor judges
+  viewers from its one census and calls a live stale tail
+  `viewer-stale-tail`, and a headless drain exits 65
+  cancelled-only and 76 for a quarantine beside a remainder. A
+  queue the settle cannot read is `unknown` with its error, never
+  pending, and a transient duplicate keeps the wait running.
+- Assembly renumbered this lane from its claimed 0.20.0 to 0.21.0 by
+  landing order. Tests are written against a scripted MSP peer that stays
+  busy, queues a mid-turn input, refuses an interrupt and fails
+  typed. A disposable live drill passed end to end before the
+  review fold; the fold's changes are covered by the scripted peer
+  and the drill, whose cleanup now proves the lane stopped, has not
+  rerun on them.
+
 ## [0.20.7] - 2026-12-15
 
 ### Fixed

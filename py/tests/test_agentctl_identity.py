@@ -1409,6 +1409,204 @@ def test_doctor_finds_missing_panes_legacy_records_and_unmanaged_tabs(
         list[dict[str, object]], report["workspace"])
 
 
+def test_doctor_diagnoses_a_wrapper_record_from_its_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3091: no viewer is not pane-missing, a dead wrapper names
+    itself, and a live one is clean -- the Rust findings, here too."""
+    import socket as socket_module
+    import threading
+
+    manager, fake = setup(tmp_path, monkeypatch)
+    # A Unix socket path has a hard length bound a pytest tmp_path
+    # can pass; the registry gets a short home of its own.
+    import tempfile
+    manager.registry = Path(tempfile.mkdtemp(prefix="h"))
+    session = "11111111-2222-4333-8444-555555555555"
+    directory = manager.registry / "agents" / "lead"
+    directory.mkdir(parents=True)
+    for path in (manager.registry, manager.registry / "agents", directory):
+        path.chmod(0o700)
+    record = directory / "agent.json"
+    record.write_text(json.dumps({
+        "name": "lead", "token": "synthetic-fixture", "harness": "muse",
+        "cwd": str(tmp_path), "created_at": 1.0, "schema": 1,
+        "lifecycle": "running", "pane_id": None, "arguments": [],
+        "mode": "headless", "adapter": "harness-wrapper", "backend": "none",
+        "headless": {"schema": "agentctl-headless/v1", "harness": "muse",
+                     "session": session},
+    }))
+    record.chmod(0o600)
+    events = directory / "events"
+    events.mkdir(mode=0o700)
+    (events / "1.jsonl").write_text("\n".join(json.dumps(row) for row in [
+        {"type": "turn.started", "turn": 3, "data": {}},
+        {"type": "turn.completed", "turn": 3,
+         "data": {"outcome": "error", "error": {"class": "quota",
+                  "message": "usage exhausted", "retryable": False}}},
+    ]) + "\n")
+    assert _findings(manager.doctor())["lead"] == [
+        "headless-turn-failed", "wrapper-not-running"]
+
+    server = socket_module.socket(socket_module.AF_UNIX)
+    server.bind(str(directory / "control.sock"))
+    server.listen(4)
+
+    def serve() -> None:
+        while True:
+            try:
+                client, _ = server.accept()
+            except OSError:
+                return
+            with client:
+                client.makefile("rb").readline()
+                client.sendall((json.dumps({
+                    "ok": True, "status": "idle", "busy": False,
+                    "session": session, "wrapper_pid": 111,
+                    "harness_pid": 222}) + "\n").encode())
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        # Herdr down changes nothing for a headless-only registry.
+        monkeypatch.setattr(fake, "panes", lambda: (_ for _ in ()).throw(
+            HerdrUnavailable("herdr is down")))
+        row = _rows(manager.doctor())[0]
+        assert row["findings"] == ["headless-turn-failed"], row
+        headless = cast(dict[str, object], row["headless"])
+        assert cast(dict[str, object], headless["wrapper"])["harness_pid"] == 222
+        assert cast(dict[str, object], headless["last_error"])["class"] == "quota"
+    finally:
+        server.close()
+
+
+def test_doctor_wrapper_evidence_crosses_generations_and_refuses_damage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3091 review: a FIFO hung doctor, a failure in the previous
+    generation vanished at a restart, the viewer check read a pane
+    production never sets, and a dead takeover holder needed no
+    handback. Each is the Rust finding here too."""
+    import tempfile
+
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.registry = Path(tempfile.mkdtemp(prefix="h"))
+    session = "11111111-2222-4333-8444-555555555555"
+    directory = manager.registry / "agents" / "lead"
+    directory.mkdir(parents=True)
+    for path in (manager.registry, manager.registry / "agents", directory):
+        path.chmod(0o700)
+    record = directory / "agent.json"
+    document: dict[str, object] = {
+        "name": "lead", "token": "synthetic-fixture", "harness": "muse",
+        "cwd": str(tmp_path), "created_at": 1.0, "schema": 1,
+        "lifecycle": "running", "pane_id": None, "arguments": [],
+        "mode": "headless", "adapter": "harness-wrapper", "backend": "none",
+        "viewer_tab_id": "w1:t9",
+        "headless": {"schema": "agentctl-headless/v1", "harness": "muse",
+                     "session": session},
+    }
+    record.write_text(json.dumps(document))
+    record.chmod(0o600)
+    events = directory / "events"
+    events.mkdir(mode=0o700)
+    (events / "1.jsonl").write_text(json.dumps(
+        {"type": "turn.completed", "turn": 3,
+         "data": {"outcome": "error", "error": {"class": "quota",
+                  "message": "usage exhausted", "retryable": False}}}) + "\n")
+    (events / "2.jsonl").write_text(json.dumps(
+        {"type": "lifecycle.started", "turn": 3, "data": {}}) + "\n")
+    findings = _findings(manager.doctor())["lead"]
+    assert "headless-turn-failed" in findings, findings
+    assert "viewer-missing" in findings, findings
+    # A pipe at a canonical segment name is a finding, not a hang; a
+    # non-canonical name is no segment at all, and a link is refused.
+    (events / "003.jsonl").write_text('{"type": "turn.completed"}\n')
+    os.mkfifo(events / "9.jsonl", 0o600)
+    (events / "8.jsonl").symlink_to(events / "1.jsonl")
+    row = _rows(manager.doctor())[0]
+    assert "headless-evidence-unreadable" in cast(list[str], row["findings"]), row
+    errors = cast(dict[str, object], row["headless"])["evidence_errors"]
+    assert len(cast(list[str], errors)) >= 2, row
+    # A takeover whose holder is provably dead wants a handback.
+    (events / "9.jsonl").unlink()
+    (events / "8.jsonl").unlink()
+    document.pop("viewer_tab_id")
+    cast(dict[str, object], document["headless"])["takeover"] = {
+        "schema": "agentctl-headless-takeover/v1", "state": "interactive",
+        "holder_identity": {"version": 1,
+                            "boot_id": "11111111-2222-3333-4444-555555555555",
+                            "pid": 4242, "starttime_ticks": 7,
+                            "executable_device": 1, "executable_inode": 2}}
+    record.write_text(json.dumps(document))
+    monkeypatch.setattr(fake, "process_liveness", lambda identity: "dead", raising=False)
+    assert "takeover-needs-handback" in _findings(manager.doctor())["lead"]
+    monkeypatch.setattr(fake, "process_liveness", lambda identity: "alive", raising=False)
+    assert "takeover-needs-handback" not in _findings(manager.doctor())["lead"]
+
+
+def test_doctor_refuses_a_linked_queue_bad_names_and_a_damaged_stop_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3091 review: Python counted lanes through a symlinked or
+    non-private queue root, counted names that are no message ID, and
+    judged the stop marker with exists()."""
+    import shutil
+    import tempfile
+
+    manager, _fake = setup(tmp_path, monkeypatch)
+    manager.registry = Path(tempfile.mkdtemp(prefix="h"))
+    directory = manager.registry / "agents" / "lead"
+    directory.mkdir(parents=True)
+    for path in (manager.registry, manager.registry / "agents", directory):
+        path.chmod(0o700)
+    record = directory / "agent.json"
+    record.write_text(json.dumps({
+        "name": "lead", "token": "synthetic-fixture", "harness": "muse",
+        "cwd": str(tmp_path), "created_at": 1.0, "schema": 1,
+        "lifecycle": "running", "pane_id": None, "arguments": [],
+        "mode": "headless", "adapter": "harness-wrapper", "backend": "none",
+        "headless": {"schema": "agentctl-headless/v1", "harness": "muse",
+                     "session": "11111111-2222-4333-8444-555555555555"},
+    }))
+    record.chmod(0o600)
+
+    def headless() -> dict[str, object]:
+        return cast(dict[str, object], _rows(manager.doctor())[0]["headless"])
+
+    # Another queue, reached through a link at this agent's root.
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "failed").mkdir(parents=True)
+    elsewhere.chmod(0o700)
+    (elsewhere / "failed").chmod(0o700)
+    (elsewhere / "failed" / "lost-1.json").write_text("{}")
+    (directory / "queue").symlink_to(elsewhere)
+    row = _rows(manager.doctor())[0]
+    assert "headless-evidence-unreadable" in cast(list[str], row["findings"]), row
+    assert "headless-input-quarantined" not in cast(list[str], row["findings"]), row
+    assert cast(dict[str, object], headless()["queue_state"])["failed"] is None
+    # A private root with a loose lane and a name that is no ID.
+    (directory / "queue").unlink()
+    queue = directory / "queue"
+    (queue / "inbox").mkdir(parents=True)
+    queue.chmod(0o700)
+    (queue / "inbox").chmod(0o755)
+    assert cast(dict[str, object], headless()["queue_state"])["pending"] is None
+    (queue / "inbox").chmod(0o700)
+    (queue / "inbox" / "not an id.json").write_text("{}")
+    assert cast(dict[str, object], headless()["queue_state"])["pending"] is None
+    (queue / "inbox" / "not an id.json").unlink()
+    (queue / "inbox" / "fine-1.json").write_text("{}")
+    assert cast(dict[str, object], headless()["queue_state"])["pending"] == 1
+    # A directory at the marker's path is damage, not a stop.
+    (directory / "stop-requested.json").mkdir()
+    row = _rows(manager.doctor())[0]
+    assert "stop-requested" not in cast(list[str], row["findings"]), row
+    assert "wrapper-unreachable" in cast(list[str], row["findings"]), row
+    shutil.rmtree(directory / "stop-requested.json")
+    (directory / "stop-requested.json").write_text("torn")
+    assert "stop-requested" in _findings(manager.doctor())["lead"]
+
+
 def test_doctor_reports_duplicate_claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     manager, _fake, pane = _started(tmp_path, monkeypatch)
     manager.start("other", cwd=str(tmp_path), harness="claude")

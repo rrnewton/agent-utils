@@ -84,11 +84,11 @@ Every cell names its code path. Paths are relative to this repository;
 | Launch-env replay | supported | supported | supported | partial | supported |
 | Permission bypass at launch | supported | supported | supported | n/a | supported |
 | Chat-bridge delivery | supported | supported | supported | partial | supported (Claude and Muse) |
-| Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | none (skipped) |
+| Watcher notices (DONE / BLOCKED / idle / stalled) | supported | supported | supported | partial | supported (event log) |
 | Bridge-down alert (#3059) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) | supported (record state and work age) |
 | Chat authorship stamp (#3060 chat-authorship-events) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | supported (capture, proved command, trace) | partial (capture, proved registered command; no trace) | supported (log capture, proved command, trace; approval is bridge) |
 | Lifecycle-lock ranks (#2834) | supported | supported | supported | supported | supported (Claude and Muse) |
-| Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | none (skipped) |
+| Turn ended on an API error (#2523) | supported | none (screen only) | supported | none | partial (Muse typed error, #3091) |
 | Raw messages (no sender header) | supported | supported | supported | partial | supported (Claude and Muse) |
 | Proved raw slash (`send --raw-slash`, #2838) | supported | supported | supported | none | none |
 | Goal commands | supported | supported | supported | none | partial |
@@ -219,7 +219,12 @@ on is #609 sender-header-mandatory).
   nothing, and the send stays possibly-submitted (#852, cited from
   `rs/agentctl/src/unknown_harness.rs`).
 - **Headless**: supported — the wrapper logs turn acceptance and
-  completion as typed events (`rs/agentctl/src/headless/events.rs`).
+  completion as typed events (`rs/agentctl/src/headless/events.rs`), and
+  `processed/` alone earns `delivered` (#3091
+  headless-muse-honesty). A vanished item is `unknown`, one set aside
+  untyped is `cancelled`, and `send` exits 75 pending, 76 possibly
+  submitted, 65 cancelled and 1 unknown, as `receipt` does;
+  `--queue-only` pending stays the success it asked for.
 
 ### Follow-up while working
 
@@ -449,9 +454,15 @@ edition still has no turn object.
 - **Unknown TUI**: partial — the same Escape path runs, judged by the
   generic screen rules; a turn that does not stop reads as unknown
   rather than interrupted.
-- **Headless**: supported for Claude Code — `agentctl interrupt` asks
-  the wrapper over its control socket; queued inputs stay queued
-  (`rs/agentctl/src/headless/control.rs`). The `interrupt` command
+- **Headless**: supported — `agentctl interrupt` asks the wrapper
+  over its control socket; queued inputs stay queued
+  (`rs/agentctl/src/headless/control.rs`). Muse serve gets the exact
+  turn the harness reported started, never a queued input, and no
+  running turn is a refusal rather than a host-resolved guess; a host
+  refusal reaches the caller whole and holds nothing (#3091); no turn
+  running refuses on every adapter, and compaction or another turn's
+  completion never ends the tracked turn. Claude Code's control
+  request and the exec relay name no turn. The `interrupt` command
   itself is headless-only; interactive interrupt rides on `send
   --urgent` and the watcher's auto-deliver policy. Inputs that had
   already started in the interrupted turn are not queued again; see
@@ -462,7 +473,10 @@ edition still has no turn object.
 How a headless agent's wrapper (`rs/agentctl/src/headless/wrapper.rs`)
 hands queued inputs to the harness, what an interrupt does to them, and
 what `agentctl tail` prints (`rs/agentctl/src/headless/tail.rs`). Claude
-Code is the harness observed here. Muse goes through the same queue code.
+Code is the harness observed live here. Muse goes through the same
+queue code, with its interrupt, typed failure and busy turn covered
+by a scripted MSP peer (#3091); a disposable live drill passed
+before the review fold and has not rerun on the folded code.
 
 **Two delivery modes.** Each queue item carries `deliver`. Older items
 without it count as `now` when their priority is `urgent`.
@@ -524,9 +538,12 @@ or `/interrupt` in `agentctl console`.
   then `turn N interrupted · ...` (subtype `error_during_execution`
   while an interrupt was requested). The same subtype without an
   interrupt request prints `turn N error`.
-- A bare interrupt holds all delivery for 30 s, or until the next
-  console line, so the owner can type what comes next. `/interrupt
-  MSG` queues MSG as the next turn instead.
+- A bare interrupt the harness accepted holds all delivery for 30 s,
+  or until the next console line, so the owner can type what comes
+  next. `/interrupt MSG` queues MSG as the next turn instead, but
+  delivery waits for the harness's answer (#3091): a refusal cancels
+  MSG untyped and holds nothing, and silence releases it as unknown
+  at the caller's deadline (#3045).
 - Items still in the queue are untouched and run next, in their usual
   order.
 
@@ -1442,8 +1459,12 @@ on screen, whatever harness drew it; progress evidence is per-harness.
 - **Unknown TUI**: partial — screen verdicts and quiet/idle only; no
   transcript episodes (untimed-tool, stream-silent by transcript) can
   fire.
-- **Headless**: none — the watcher skips headless and agentcloud agents
-  by record; their supervision is the wrapper's own health reporting.
+- **Headless**: supported — the event log supplies turn age, the open
+  tool, queued input, approvals and the last turn's prose, and
+  `classify_headless` raises child-done, idle-no-verdict, stalled,
+  turn-queued, approval and handback-needed (#589 headless-watch).
+  This cell said none until #3091 corrected it; only agentcloud is
+  skipped by mode.
 - **agentcloud**: none — skipped the same way; it has no local screen
   at all (`rs/agentctl/src/harness/agentcloud.rs`).
 
@@ -1554,11 +1575,22 @@ whose verified status still says working.
   health sweep and off-by-default monitor wake read the same rows. The
   Python edition has no watcher or turn-error surface.
 - **Unknown TUI**: none — no transcript adapter.
-- **Headless**: no turn-error surface — the watcher skips headless
-  lanes by record. The one exception is the designated coordinator in
-  the hourly health sweep (#3100): a `dead` or `unreachable` headless
-  coordinator with a probe error is an `unreachable` row, and a readable
-  transcript can still give it a verdict.
+- **Headless**: partial (#3091). Muse serve's typed `TurnError`
+  rides `turn.completed` as `error` — class (`quota`, `rate_limit`,
+  `provider`, `context`, `auth`, `model`, `host_death`, or the wire
+  kind), kind, message, `retryable`, and quota or HTTP detail when
+  the harness gave it — and an idle lane whose last turn failed is
+  an `api-error` episode naming that class. `tail` prints it under
+  the turn rule and `doctor` reports `headless-turn-failed`. Claude
+  Code stream-json names no typed failure this adapter has observed,
+  so its failed turn stays a bare error outcome, and no transient
+  recovery acts on either: that path re-reads a pane. The exec relay
+  carries its terminal reason as class `failed`, because no wire
+  kind proved more. The designated coordinator is not an exception
+  to the sweep: a dead or unreachable headless coordinator reads
+  gone (#3100), and a live one's event log gives the sweep the same
+  typed-failure finding a lane gets, its notice riding the sweep
+  rather than an episode of its own.
 
 ### Raw messages (no sender header)
 

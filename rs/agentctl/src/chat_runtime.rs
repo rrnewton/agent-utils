@@ -7184,6 +7184,18 @@ pub(crate) trait CoordinatorDelivery {
         let _ = (agent_name, message_id);
         (None, None)
     }
+    /// Whether the last submit or drain of `message_id` to
+    /// `agent_name` ended uncertain (#3091: the input vanished, its
+    /// queue could not be read, it may have been typed, or it was set
+    /// aside), taken so a later pass judges its own operation. The
+    /// operations answer in strings, and absent alone cannot tell a
+    /// prompt never queued from one that vanished after it may have
+    /// been typed; only the typed outcome can. A delivery that cannot
+    /// tell says no, and absent stays pending as before.
+    fn take_uncertain_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        let _ = (agent_name, message_id);
+        false
+    }
 }
 
 /// The open requests whose prompt has not reached the coordinator, or may not have, among those
@@ -7254,15 +7266,44 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
         message_id: &str,
         options: DrainOptions,
     ) -> std::result::Result<(), String> {
-        ManagedAgents::send_identified(self, agent_name, prompt, options, Some(message_id), None)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        // The general send answers a headless outcome in its result,
+        // not as an error (#3091 review): `Ok(Unknown)` dropped here
+        // read as delivered, because only the chat path's typed
+        // errors were ever noted. Judge the lists as the chat path
+        // does — processed alone succeeds.
+        let result = ManagedAgents::send_identified(
+            self,
+            agent_name,
+            prompt,
+            options,
+            Some(message_id),
+            None,
+        )
+        .map_err(|error| {
+            self.note_uncertain_delivery_error(agent_name, message_id, &error);
+            error.to_string()
+        })?;
+        for id in result
+            .unknown
+            .iter()
+            .chain(&result.quarantined)
+            .chain(&result.cancelled)
+        {
+            self.note_uncertain_delivery(agent_name, id);
+        }
+        if result.delivered.iter().any(|done| done == message_id) {
+            return Ok(());
+        }
+        Err(result.blocked.unwrap_or_else(|| {
+            format!(
+                "the queue did not deliver {message_id} ({})",
+                result.outcome.as_str()
+            )
+        }))
     }
 
     fn drain(&self, agent_name: &str, options: DrainOptions) -> std::result::Result<(), String> {
-        ManagedAgents::drain(self, agent_name, options)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        self.drain_reporting(agent_name, options).map(|_| ())
     }
 
     fn drain_reporting(
@@ -7271,7 +7312,17 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
         options: DrainOptions,
     ) -> std::result::Result<Option<String>, String> {
         ManagedAgents::drain(self, agent_name, options)
-            .map(|result| result.blocked)
+            .map(|result| {
+                for id in result
+                    .unknown
+                    .iter()
+                    .chain(&result.quarantined)
+                    .chain(&result.cancelled)
+                {
+                    self.note_uncertain_delivery(agent_name, id);
+                }
+                result.blocked
+            })
             .map_err(|error| error.to_string())
     }
 
@@ -7295,7 +7346,10 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
             },
         )
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| {
+            self.note_uncertain_delivery_error(agent_name, message_id, &error);
+            error.to_string()
+        })
     }
 
     fn drain_reporting_printed(
@@ -7313,7 +7367,17 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
                 printed,
             },
         )
-        .map(|result| result.blocked)
+        .map(|result| {
+            for id in result
+                .unknown
+                .iter()
+                .chain(&result.quarantined)
+                .chain(&result.cancelled)
+            {
+                self.note_uncertain_delivery(agent_name, id);
+            }
+            result.blocked
+        })
         .map_err(|error| error.to_string())
     }
 
@@ -7376,6 +7440,10 @@ impl<A: ManagedApi + ?Sized> CoordinatorDelivery for ManagedAgents<'_, A> {
 
     fn verified_submission(&self, agent_name: &str, message_id: &str) -> bool {
         ManagedAgents::verified_submission(self, agent_name, message_id)
+    }
+
+    fn take_uncertain_submission(&self, agent_name: &str, message_id: &str) -> bool {
+        self.take_uncertain_delivery(agent_name, message_id)
     }
 }
 
@@ -21002,24 +21070,46 @@ fn drive_fence_feedback(
         return Ok(CoordinatorDeliveryResult::Delivered);
     }
     let detail = operation.err().map(|error| error.to_string());
-    match delivery
-        .message_state(agent_name, &message_id)
-        .map_err(ChatRuntimeError::invalid)?
-    {
-        Some(QueueMessageState::Processed) => Ok(CoordinatorDeliveryResult::Delivered),
-        Some(QueueMessageState::Inflight | QueueMessageState::Failed) => {
+    // Absent or unreadable after an uncertain outcome is uncertain,
+    // not pending and not invalid (#3091): the settle already said
+    // the queue could not be read, so the reread erroring too is the
+    // same answer, and resubmitting the same ID once it reads cleanly
+    // could type it twice. A prompt the queue held at the first look
+    // and holds no longer vanished in between, note or no note.
+    let noted = delivery.take_uncertain_submission(agent_name, &message_id);
+    let uncertain = noted || initial == Some(QueueMessageState::Pending);
+    match delivery.message_state(agent_name, &message_id) {
+        Ok(Some(QueueMessageState::Processed)) => Ok(CoordinatorDeliveryResult::Delivered),
+        Ok(Some(QueueMessageState::Inflight | QueueMessageState::Failed)) => {
             Ok(CoordinatorDeliveryResult::Uncertain(detail.unwrap_or_else(
                 || "fence feedback may already have reached the coordinator".to_owned(),
             )))
         }
-        Some(QueueMessageState::Cancelled) => {
+        Ok(Some(QueueMessageState::Cancelled)) => {
             Ok(CoordinatorDeliveryResult::Uncertain(detail.unwrap_or_else(
                 || "the coordinator queue set fence feedback aside untyped".to_owned(),
             )))
         }
-        Some(QueueMessageState::Pending) | None => Ok(CoordinatorDeliveryResult::Pending(
+        Ok(None) if uncertain => Ok(CoordinatorDeliveryResult::Uncertain(detail.unwrap_or_else(
+            || "fence feedback has no readable queue artifact after its delivery".to_owned(),
+        ))),
+        Err(error) if uncertain => Ok(CoordinatorDeliveryResult::Uncertain(
+            detail.map_or(error.clone(), |operation| {
+                format!("{operation}; recovery probe failed: {error}")
+            }),
+        )),
+        // Still held untyped with no uncertain outcome behind it: a
+        // later drain owns it. Held after one, the coordinator may
+        // already have a copy, so it stays uncertain.
+        Ok(Some(QueueMessageState::Pending)) if noted => {
+            Ok(CoordinatorDeliveryResult::Uncertain(detail.unwrap_or_else(
+                || "fence feedback reappeared in the queue after an uncertain delivery".to_owned(),
+            )))
+        }
+        Ok(Some(QueueMessageState::Pending) | None) => Ok(CoordinatorDeliveryResult::Pending(
             detail.unwrap_or_else(|| "fence feedback remains pending".to_owned()),
         )),
+        Err(error) => Err(ChatRuntimeError::invalid(error)),
     }
 }
 
@@ -21458,6 +21548,26 @@ pub(crate) fn deliver_request_with(
             return Ok(CoordinatorDeliveryResult::Pending(error));
         }
     };
+    // A request this pass found already `submitting`, whose queue
+    // holds nothing for it, is uncertain (#3091 review). The phase
+    // is the durable note: a bridge that died or restarted between
+    // an uncertain outcome and recording it, or a queue that could
+    // not be read on an earlier pass and reads cleanly absent now —
+    // an operator deleting a duplicate phase, say — must not send
+    // the same ID again. A request that was never queued at all
+    // lands here too when its first queue read failed; it resolves
+    // or is reported as uncertain, which is the safe side of a
+    // state nothing can tell apart.
+    if observed.is_none() && found.0 == RequestPhase::Submitting {
+        let detail = found.1.clone().unwrap_or_else(|| {
+            "a prior delivery left this request submitting and the queue holds no artifact for it"
+                .to_owned()
+        });
+        state.set_delivery_phase(key, RequestPhase::DeliveryUncertain, Some(&detail))?;
+        reply_to_goal_command(state, delivery, &record, Some(&detail));
+        finish_raw_delivery(state, &record);
+        return Ok(CoordinatorDeliveryResult::Uncertain(detail));
+    }
 
     // Why a drain that did not fail left prompts in the queue's inbox, if it says.
     let mut blocked = None;
@@ -21532,14 +21642,24 @@ pub(crate) fn deliver_request_with(
         }
     };
 
+    // The note is taken before the stop can put anything back
+    // (#3091 review): a stop arriving after an `Unknown` used to
+    // restore the request first, and the note went with it.
+    let noted = delivery.take_uncertain_submission(agent_name, message_id);
     // A pass that failed because the loop is stopping records nothing (#2768). The queue is
     // still the record of what was typed, and the next pass reads it first, so the request goes
-    // back as the pass found it, keeping the error it had.
-    if operation_error.is_some() && delivery.cancelled() {
+    // back as the pass found it, keeping the error it had. An uncertain outcome is an outcome,
+    // though, and so is a prompt the queue held at the first look: both are judged by the
+    // reread below, stop or no stop.
+    if operation_error.is_some()
+        && delivery.cancelled()
+        && !noted
+        && observed != Some(QueueMessageState::Pending)
+    {
         return put_back();
     }
 
-    if operation_error.is_none() && observed != Some(QueueMessageState::Pending) {
+    if operation_error.is_none() && !noted && observed != Some(QueueMessageState::Pending) {
         // The queue showed the prompt processed, or took it: a headless agent's queue takes a
         // prompt only once the model started it, and a TUI record may carry the proof.
         state.note_processed(delivery, agent_name, message_id);
@@ -21576,6 +21696,31 @@ pub(crate) fn deliver_request_with(
             finish_raw_delivery(state, &record);
             Ok(CoordinatorDeliveryResult::Uncertain(detail))
         }
+        // Absent after an uncertain outcome, or absent after the
+        // queue held it at the first look, stays uncertain (#3091):
+        // the input vanished after it may have been typed — an
+        // in-flight input the drain snapshot used to miss included —
+        // and pending would submit the same ID again. Held again
+        // after an uncertain outcome is no better: the coordinator
+        // may already have a copy, so resolution decides it later.
+        Ok(None) if noted || observed == Some(QueueMessageState::Pending) => {
+            let detail = operation_error.unwrap_or_else(|| {
+                "the request has no readable queue artifact after its delivery".to_owned()
+            });
+            state.set_delivery_phase(key, RequestPhase::DeliveryUncertain, Some(&detail))?;
+            reply_to_goal_command(state, delivery, &record, Some(&detail));
+            finish_raw_delivery(state, &record);
+            Ok(CoordinatorDeliveryResult::Uncertain(detail))
+        }
+        Ok(Some(QueueMessageState::Pending)) if noted => {
+            let detail = operation_error.unwrap_or_else(|| {
+                "the request reappeared in the queue after an uncertain delivery".to_owned()
+            });
+            state.set_delivery_phase(key, RequestPhase::DeliveryUncertain, Some(&detail))?;
+            reply_to_goal_command(state, delivery, &record, Some(&detail));
+            finish_raw_delivery(state, &record);
+            Ok(CoordinatorDeliveryResult::Uncertain(detail))
+        }
         // Still waiting while the loop is stopping: a drain the stop cut short can end without an
         // error but with a reason the stop caused (a readiness wait it ended), which is not why
         // the request waits either, so it goes back as the pass found it (#2768).
@@ -21587,8 +21732,25 @@ pub(crate) fn deliver_request_with(
             state.set_delivery_phase(key, RequestPhase::Pending, Some(&detail))?;
             Ok(CoordinatorDeliveryResult::Pending(detail))
         }
+        // An unreadable reread after an uncertain outcome is the
+        // same answer the settle gave, not a fresh reason to wait
+        // (#3091 review): this arm used to record `submitting` and
+        // return pending with the note already taken, so a queue
+        // that later read cleanly absent sent the same ID again.
+        Err(error) if noted => {
+            let detail = operation_error.map_or(error.clone(), |operation| {
+                format!("{operation}; recovery probe failed: {error}")
+            });
+            state.set_delivery_phase(key, RequestPhase::DeliveryUncertain, Some(&detail))?;
+            reply_to_goal_command(state, delivery, &record, Some(&detail));
+            finish_raw_delivery(state, &record);
+            Ok(CoordinatorDeliveryResult::Uncertain(detail))
+        }
         Err(_) if delivery.cancelled() => put_back(),
         Err(error) => {
+            // No uncertain outcome behind it: `submitting` stands,
+            // and a later pass that reads the queue cleanly absent
+            // makes it uncertain above rather than resubmitting.
             let detail = operation_error.map_or(error.clone(), |operation| {
                 format!("{operation}; recovery probe failed: {error}")
             });
@@ -26839,6 +27001,15 @@ pub(crate) mod tests {
         verified: Mutex<bool>,
         /// Prompts noted proved admitted, for their receipt reaction.
         started: Mutex<Vec<String>>,
+        /// The next operation ended uncertain (#3091), as a vanished
+        /// headless input does.
+        uncertain: Mutex<bool>,
+        /// Every queue read fails, as a duplicate phase does (#3091).
+        queue_unreadable: Mutex<bool>,
+        /// The next submit or drain makes the queue unreadable.
+        unreadable_on_operation: Mutex<bool>,
+        /// The next drain makes the held input vanish, unnoted.
+        vanish_on_drain: Mutex<bool>,
     }
 
     impl CoordinatorDelivery for FakeDelivery {
@@ -26865,6 +27036,10 @@ pub(crate) mod tests {
                 .push(message_id.to_owned());
         }
 
+        fn take_uncertain_submission(&self, _agent_name: &str, _message_id: &str) -> bool {
+            std::mem::take(&mut *self.uncertain.lock().expect("uncertain lock"))
+        }
+
         fn message_state(
             &self,
             _agent_name: &str,
@@ -26875,6 +27050,9 @@ pub(crate) mod tests {
             let mut refusal = self.message_state_error.lock().expect("read error lock");
             if let Some((_, error)) = refusal.take_if(|(at, _)| *at == *reads) {
                 return Err(error);
+            }
+            if *self.queue_unreadable.lock().expect("unreadable lock") {
+                return Err("the item stands in two queue phases".to_owned());
             }
             Ok(*self.queue_state.lock().expect("queue state lock"))
         }
@@ -26911,6 +27089,14 @@ pub(crate) mod tests {
                 .lock()
                 .expect("prompt lock")
                 .push(prompt.to_owned());
+            if std::mem::take(
+                &mut *self
+                    .unreadable_on_operation
+                    .lock()
+                    .expect("unreadable lock"),
+            ) {
+                *self.queue_unreadable.lock().expect("unreadable lock") = true;
+            }
             if let Some(error) = self.submit_error.lock().expect("error lock").take() {
                 return Err(error);
             }
@@ -26925,6 +27111,18 @@ pub(crate) mod tests {
             _options: DrainOptions,
         ) -> std::result::Result<(), String> {
             *self.drains.lock().expect("drain lock") += 1;
+            if std::mem::take(&mut *self.vanish_on_drain.lock().expect("vanish lock")) {
+                *self.queue_state.lock().expect("queue state lock") = None;
+                return Ok(());
+            }
+            if std::mem::take(
+                &mut *self
+                    .unreadable_on_operation
+                    .lock()
+                    .expect("unreadable lock"),
+            ) {
+                *self.queue_unreadable.lock().expect("unreadable lock") = true;
+            }
             if let Some(error) = self.drain_error.lock().expect("drain error lock").take() {
                 return Err(error);
             }
@@ -30707,6 +30905,171 @@ fi"#
         assert_eq!(record.target_agent.as_deref(), Some("worker"));
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn a_vanished_headless_input_stays_uncertain_and_is_not_submitted_again() {
+        // #3091 review: Unknown stopped at the error type. The trait
+        // stringified it and absent read as pending, so the same ID
+        // went out again on a later pass.
+        let root = temporary("uncertain-headless");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let admission = state.admit_batch(&delivery(1, "c1", "r1")).unwrap();
+        let key = admission.new_request_keys[0].clone();
+        let delivery = FakeDelivery::default();
+        *delivery.submit_error.lock().unwrap() =
+            Some("no readable artifact for it in any queue state".to_owned());
+        *delivery.uncertain.lock().unwrap() = true;
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+            "{result:?}"
+        );
+        assert_eq!(
+            state.read_request(&key).unwrap().phase,
+            RequestPhase::DeliveryUncertain
+        );
+        assert_eq!(delivery.submitted_prompts.lock().unwrap().len(), 1);
+        let again = deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(again, CoordinatorDeliveryResult::Uncertain(_)),
+            "{again:?}"
+        );
+        assert_eq!(delivery.submitted_prompts.lock().unwrap().len(), 1);
+        // Fence feedback takes the same note.
+        *delivery.submit_error.lock().unwrap() = Some("vanished".to_owned());
+        *delivery.uncertain.lock().unwrap() = true;
+        let feedback = drive_fence_feedback(
+            &state,
+            &delivery,
+            &["missing_1".to_owned()],
+            "a routing notice",
+            DrainOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(feedback, CoordinatorDeliveryResult::Uncertain(_)),
+            "{feedback:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_or_vanished_queue_never_makes_a_delivery_pending_again() {
+        // #3091 review: the fake only ever answered absent, so an
+        // unreadable reread, a stop after the outcome, an input that
+        // vanished between the first look and the drain, and a
+        // restart that forgot the in-memory note all sent the same
+        // ID again.
+        let case = |name: &str| {
+            let root = temporary(name);
+            let state = BridgeState::initialize(&root, config()).unwrap();
+            let key = state
+                .admit_batch(&delivery(1, "c1", "r1"))
+                .unwrap()
+                .new_request_keys[0]
+                .clone();
+            (root, state, key, FakeDelivery::default())
+        };
+        // Unreadable at the settle and at the reread, then cleanly
+        // absent once an operator deletes the duplicate phase.
+        let (root, state, key, delivery) = case("uncertain-unreadable");
+        *delivery.submit_error.lock().unwrap() =
+            Some("no readable artifact: two phases".to_owned());
+        *delivery.uncertain.lock().unwrap() = true;
+        *delivery.unreadable_on_operation.lock().unwrap() = true;
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+            "{result:?}"
+        );
+        *delivery.queue_unreadable.lock().unwrap() = false;
+        let again = deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(again, CoordinatorDeliveryResult::Uncertain(_)),
+            "{again:?}"
+        );
+        assert_eq!(delivery.submitted_prompts.lock().unwrap().len(), 1);
+        // Fence feedback: the same unreadable reread is uncertain,
+        // never invalid.
+        *delivery.submit_error.lock().unwrap() = Some("two phases".to_owned());
+        *delivery.uncertain.lock().unwrap() = true;
+        *delivery.unreadable_on_operation.lock().unwrap() = true;
+        let feedback = drive_fence_feedback(
+            &state,
+            &delivery,
+            &["missing_1".to_owned()],
+            "a notice",
+            DrainOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            matches!(feedback, CoordinatorDeliveryResult::Uncertain(_)),
+            "{feedback:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
+        // A stop arriving after the uncertain outcome.
+        let (root, state, key, delivery) = case("uncertain-stopped");
+        *delivery.submit_error.lock().unwrap() = Some("vanished".to_owned());
+        *delivery.uncertain.lock().unwrap() = true;
+        *delivery.stopping.lock().unwrap() = true;
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+            "{result:?}"
+        );
+        assert_eq!(
+            state.read_request(&key).unwrap().phase,
+            RequestPhase::DeliveryUncertain
+        );
+        fs::remove_dir_all(root).unwrap();
+        // Held at the first look (an in-flight input reads pending),
+        // gone by the reread, with no note from the drain.
+        let (root, state, key, delivery) = case("uncertain-inflight-vanished");
+        *delivery.queue_state.lock().unwrap() = Some(QueueMessageState::Pending);
+        *delivery.vanish_on_drain.lock().unwrap() = true;
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+            "{result:?}"
+        );
+        let again = deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(again, CoordinatorDeliveryResult::Uncertain(_)),
+            "{again:?}"
+        );
+        assert!(delivery.submitted_prompts.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        // Restart: the note lived in a Mutex, the durable phase did not.
+        let (root, state, key, delivery) = case("uncertain-restart");
+        state
+            .set_delivery_phase(&key, RequestPhase::Submitting, Some("two phases"))
+            .unwrap();
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Uncertain(_)),
+            "{result:?}"
+        );
+        assert!(delivery.submitted_prompts.lock().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        // A transient unreadable probe with nothing uncertain behind
+        // it still waits, and only clean absence later condemns it.
+        let (root, state, key, delivery) = case("unreadable-transient");
+        *delivery.queue_state.lock().unwrap() = Some(QueueMessageState::Pending);
+        *delivery.drain_blocked.lock().unwrap() = Some("busy".to_owned());
+        *delivery.message_state_error.lock().unwrap() = Some((99, "unused".to_owned()));
+        let result =
+            deliver_request_with(&state, &delivery, &key, DrainOptions::default()).unwrap();
+        assert!(
+            matches!(result, CoordinatorDeliveryResult::Pending(_)),
+            "{result:?}"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -571,11 +571,16 @@ fn submit<A: ManagedApi + ?Sized>(
         if message.is_empty() {
             send_interrupt(socket, shared, None, user, tty);
         } else if message.len() > CONSOLE_INPUT_MAX_BYTES {
+            restore_buffer(shared, &line);
             shared.print_line(&format!(
-                "message too large (at most {CONSOLE_INPUT_MAX_BYTES} bytes); not sent"
+                "message too large (at most {CONSOLE_INPUT_MAX_BYTES} bytes); kept"
             ));
-        } else {
-            send_interrupt(socket, shared, Some(message), user, tty);
+        } else if !send_interrupt(socket, shared, Some(message), user, tty) {
+            // #3091 review: an idle lane used to queue MSG and now
+            // refuses it, and the text went with the refusal. The
+            // whole line stands in the editor again, as an ordinary
+            // line's does, so the owner can send it plain or edit it.
+            restore_buffer(shared, &line);
         }
         return false;
     }
@@ -842,7 +847,7 @@ fn send_interrupt(
     message: Option<&str>,
     user: &str,
     tty: &str,
-) {
+) -> bool {
     let body = match message {
         Some(text) => json!({"op": "interrupt", "text": text, "user": user, "tty": tty}),
         None => json!({"op": "interrupt"}),
@@ -850,19 +855,29 @@ fn send_interrupt(
     match hcontrol::request(socket, &body, CONTROL_WAIT) {
         Ok(answer) if answer["ok"] == json!(true) => {
             shared.print_line("interrupt sent");
+            true
         }
-        Ok(answer) => shared.print_line(&interrupt_failure(
-            answer["error"].as_str().unwrap_or("the wrapper refused"),
-            hcontrol::may_have_applied(&answer),
-        )),
+        // Every other answer keeps the caller's line (#3091): a
+        // refusal queued nothing, and an unknown outcome may have
+        // queued the message, which the printed warning names.
+        Ok(answer) => {
+            shared.print_line(&interrupt_failure(
+                answer["error"].as_str().unwrap_or("the wrapper refused"),
+                hcontrol::may_have_applied(&answer),
+            ));
+            false
+        }
         Err(hcontrol::ClientError::NotRunning(_)) => {
             shared.print_line("the headless wrapper is not running; nothing to interrupt");
+            false
         }
         Err(hcontrol::ClientError::NotSent(detail)) => {
             shared.print_line(&interrupt_failure(&detail, false));
+            false
         }
         Err(hcontrol::ClientError::Unreachable(detail)) => {
             shared.print_line(&interrupt_failure(&detail, true));
+            false
         }
     }
 }
@@ -1032,7 +1047,9 @@ pub fn run<A: ManagedApi + ?Sized>(
                         break 'input;
                     }
                 }
-                Action::Interrupt => send_interrupt(&socket, &shared, None, &user, &tty),
+                Action::Interrupt => {
+                    let _ = send_interrupt(&socket, &shared, None, &user, &tty);
+                }
                 Action::Hint => {
                     shared.print_line("press Ctrl-C again to interrupt");
                 }
@@ -1249,6 +1266,12 @@ mod console_override_tests {
                         json!({"ok": true, "pending": false, "busy": false})
                     }
                     Some("console.input") => json!({"ok": true, "queue_id": "q-fake"}),
+                    Some("interrupt")
+                        if body["text"].as_str().is_some_and(|t| t.contains("REFUSE")) =>
+                    {
+                        json!({"ok": false, "class": "no_running_turn",
+                               "error": "no turn is running"})
+                    }
                     _ => json!({"ok": true, "status": "idle", "busy": false, "session": session}),
                 };
                 let mut bytes = serde_json::to_vec(&answer).unwrap();
@@ -1436,5 +1459,60 @@ mod console_override_tests {
             .relaunched
             .recv_timeout(Duration::from_secs(10))
             .expect("direct /model relaunches too");
+    }
+    #[test]
+    fn a_refused_interrupt_message_stands_in_the_editor_again() {
+        // #3091 review: an idle `/interrupt MSG` used to queue MSG;
+        // the refusal took the text with it, unlike an ordinary line.
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        manager
+            .start_headless(
+                "lead",
+                &fixture.root,
+                HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    launch: false,
+                    ..HeadlessStart::default()
+                },
+            )
+            .unwrap();
+        let directory = fixture.root.join("registry").join("agents").join("lead");
+        let socket = hcontrol::socket_path(&directory);
+        let shared = shared_for("lead");
+        // A dead wrapper first: nothing listening at all.
+        submit_line(
+            &manager,
+            &socket,
+            "lead",
+            &shared,
+            "/interrupt keep this redirect",
+        );
+        assert_eq!(
+            shared.editor.lock().unwrap().display().0,
+            "/interrupt keep this redirect"
+        );
+        // Then a live refusal, and an accepted one that clears it.
+        let _fake = fake_wrapper(&socket, "session");
+        submit_line(
+            &manager,
+            &socket,
+            "lead",
+            &shared,
+            "/interrupt REFUSE this one",
+        );
+        assert_eq!(
+            shared.editor.lock().unwrap().display().0,
+            "/interrupt REFUSE this one"
+        );
+        submit_line(
+            &manager,
+            &socket,
+            "lead",
+            &shared,
+            "/interrupt accepted now",
+        );
+        assert!(shared.editor.lock().unwrap().display().0.is_empty());
     }
 }
