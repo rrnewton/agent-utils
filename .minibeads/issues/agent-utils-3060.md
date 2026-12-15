@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - chat
 created_at: 2026-12-14T13:47:54-08:00
-updated_at: 2026-12-14T16:51:48-08:00
+updated_at: 2026-12-15T02:23:03-08:00
 ---
 
 # Description
@@ -78,3 +78,32 @@ durable author facts must be stated as unknown, never guessed. The audit's
 acceptance matrix gives one fixture per layer. Start after #3057
 `vibe-talk-binding-health`; the rebind case also needs #3058
 `chat-rebind-thread`.
+
+## Current audit, 2026-12-15
+
+[spacecraft-preview] Audit only, on local `origin/main` `ae4ca19c8`.
+Full audit:
+`ai_docs/reports/research/2026-12-15-chat-authorship-events-audit.md`.
+No code, version, guide, or matrix change stands in this slice.
+
+#3056 `chat-binding-health`, #3058 `chat-rebind-thread`, and #3059
+`chat-bridge-down-alert` have landed. #3057
+`vibe-talk-binding-health` has not. No light author or event slice is
+decision-free. A transport field, bridge-only stamp, durable
+captured-or-command field, publisher wake-up, CLI wake-up, unknown-kind
+ignore, or queue dedupe each freezes a choice by drift.
+
+The hard facts are plain. A command reply proves a routed request,
+not a caller, because its key and reply id are not secrets. A captured
+reply needs a stamp at capture time, before a repoint. Bang and pending
+notices hold no origin. Generic publish serves the CLI, trace, and the
+watcher alarm with no author. The publisher revision changes for time
+and registry facts, not only binding writes. Additive author keys can
+ride through an older queue reader, but a new kind cannot. Python has
+no producer or sink, but Python rename writes pending notices.
+
+Freeze proof or attribution, taxonomy, durable facts, binding facts,
+wire, retry and edit, wake source, sink opt-in, trust, stamp store, and
+older-writer loss first. The audit gives recommendations, not approval,
+and a slice order after #3057 `vibe-talk-binding-health`. No cargo,
+build, test, gate, live bridge, or live registry was run or read.
