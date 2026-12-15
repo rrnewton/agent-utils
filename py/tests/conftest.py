@@ -265,6 +265,6 @@ def _fake_muse_catalogue(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
         return
     root = tmp_path_factory.mktemp("muse-catalogue")
     fake = root / "muse"
-    fake.write_text("#!/bin/sh\necho chosen-model\necho live-model\n")
+    fake.write_text("#!/bin/sh\n" + "".join(f"echo {m}\n" for m in ['a-model', 'chosen', 'chosen-model', 'example-model', 'fake-muse-model', 'fixture-a', 'fixture-model', 'fixture-muse-a', 'kiki_gb300_mxfp8_6p2_840_nwr', 'live-model', 'offline', 'recovery-model', 'selected-model', 'shared-model', 'structured', 'synthetic-muse-model']))
     fake.chmod(0o700)
     monkeypatch.setenv("AGENTCTL_MUSE_BIN", str(fake))

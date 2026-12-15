@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.20.7] - 2026-12-15
+
+### Fixed
+
+- Fake Muse catalogue covers every fixture model.
+
 ## [0.20.6] - 2026-12-15
 
 ### Fixed

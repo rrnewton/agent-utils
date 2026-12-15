@@ -915,7 +915,7 @@ save()
 _FAKE_MUSE_SKILLS = r'''import json, os, pathlib, shutil, sys
 args = sys.argv[1:]
 if args == ["exec", "--list-models"]:
-    print("chosen-model\nlive-model\nkiki_gb300_mxfp8_6p2_840_nwr")
+    print('a-model\nchosen\nchosen-model\nexample-model\nfake-muse-model\nfixture-a\nfixture-model\nfixture-muse-a\nkiki_gb300_mxfp8_6p2_840_nwr\nlive-model\noffline\nrecovery-model\nselected-model\nshared-model\nstructured\nsynthetic-muse-model')
     raise SystemExit(0)
 if args[:2] != ["skills", "install"] or len(args) < 8:
     print("unsupported fake Muse call", file=sys.stderr)
