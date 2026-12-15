@@ -55,7 +55,8 @@ function headsThread(message: Message): boolean {
  * A missing or unparseable timestamp is a NO. Guessing that two messages were sent together when
  * the page cannot tell when either was sent would be combining on no evidence at all.
  */
-function joinsGroup(previous: Message | null | undefined, message: Message, combineMessages: boolean): boolean {
+function joinsGroup(previous: Message | null | undefined, message: Message, combineMessages: boolean,
+  archived?: ReadonlySet<string>): boolean {
   if (!combineMessages || !previous) {
     return false;
   }
@@ -69,6 +70,13 @@ function joinsGroup(previous: Message | null | undefined, message: Message, comb
   // rows, not one: combined, the row would be neither read nor quiet, and the placeholder's text
   // would sit at the head of the real message.
   if (isNoise(previous) !== isNoise(message)) {
+    return false;
+  }
+  // `#3216 vibe-talk-archive-comes-back`: as with noise, an archived message and an unread
+  // one are two rows. Combined, the row is archived only when every part is, so a delayed
+  // second half (a lagging stream, a reply a later page brings) put a message the reader
+  // had just archived back to unread on screen.
+  if (archived && archived.has(String(previous.id)) !== archived.has(String(message.id))) {
     return false;
   }
   const before = messageDate(previous);

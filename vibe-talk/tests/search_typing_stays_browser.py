@@ -14,7 +14,9 @@ cards and its line drawn), at a desk (1280x800) and on a phone (412x915, keyboar
   panel): in every frame where that row still stands, it moved at most 0.5 px since the frame
   before (1.0 px in a phone frame where the list stands at the foot the browser clamps it to, which
   is on whole pixels; each such frame is named in the report and the trace). A row the new words hide hands the place to the next row standing; that change of row
-  is allowed only on a frame a key changed the query.
+  is allowed only on a frame a key changed the query or the settled pass the typing deferred
+landed (`#3217`: an ordinary list keeps its rows until that pass, so its one hand-over
+comes with the count that pass writes, never from a mark, a seam or the server's answer).
 
 On a channel over 200 rows the typing's fast pass (`#1913`) runs at each key; under that, the
 settled pass and the server's answer each used to move the row being read (40 px, 140 px).
@@ -81,6 +83,7 @@ TRACE_JS = """() => { window.__rr = []; window.__rrStop = false;
     const logStyle = log ? getComputedStyle(log) : null;
     const logTop = log ? log.getBoundingClientRect().top - area.getBoundingClientRect().top + area.scrollTop : null;
     const frame = {frame: window.__rr.length, query: document.getElementById('search-field').value,
+      count: document.getElementById('search-count').textContent,
       scrollTop: area.scrollTop, height: area.scrollHeight, client: area.clientHeight,
       padTop: logStyle ? parseFloat(logStyle.paddingTop) : null,
       padBottom: logStyle ? parseFloat(logStyle.paddingBottom) : null,
@@ -263,7 +266,7 @@ def walk(page: Page, api: TypingApi, name: str, parked: int, delay: int, touch: 
         drift = frame.get("drift")
         if drift is None:
             handed += 1
-            if frame.get("query") == before.get("query"):
+            if frame.get("query") == before.get("query") and frame.get("count") == before.get("count"):
                 failures.append(f"frame {frame.get('frame')}: row {frame.get('prior')} went with no key typed "
                                 f"(query {frame.get('query')!r})")
             continue

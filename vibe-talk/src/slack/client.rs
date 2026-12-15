@@ -131,6 +131,20 @@ const NOT_FOUND: [&str; 5] = [
     "file_not_found",
 ];
 
+/// Slack `error` strings that mean Slack (or a bridge speaking for it) failed on its own
+/// side. `#3218 slack-internal-error-send`: these arrive as `{ok:false}` like a refusal,
+/// but they refuse nothing about the request — the same send a minute later posts — so
+/// they map to a 503, which the send path already treats as uncertain, checks upstream,
+/// and only then retries, exactly as it treats a gateway's 5xx.
+const UNAVAILABLE: [&str; 6] = [
+    "internal_error",
+    "request_timeout",
+    "service_unavailable",
+    "fatal_error",
+    "gateway_timeout",
+    "unknown_error",
+];
+
 /// Whether a request may wait out a rate limit or should give up at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Patience {
@@ -854,6 +868,8 @@ impl HttpSlackClient {
             403
         } else if NOT_FOUND.contains(&error) {
             404
+        } else if UNAVAILABLE.contains(&error) {
+            503
         } else {
             400
         };
@@ -2716,6 +2732,30 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// `#3218 slack-internal-error-send`: Slack failing on its own side is not a
+    /// refusal. It maps to a transient 503, so a send goes through the uncertain
+    /// path (checked upstream before any retry) and a read serves its dated copy,
+    /// while a request Slack really refuses stays a 400.
+    #[test]
+    fn an_internal_error_is_transient_not_a_refusal() {
+        let client = client();
+        for code in UNAVAILABLE {
+            let error = client
+                .slack_error("chat.postMessage", code, &Value::Null)
+                .with_provider("Slack");
+            assert!(error.is_transient(), "{code} was not transient: {error}");
+            assert!(
+                error.may_have_delivered(),
+                "{code} did not leave the send uncertain: {error}"
+            );
+        }
+        let refused = client
+            .slack_error("chat.postMessage", "msg_too_long", &Value::Null)
+            .with_provider("Slack");
+        assert!(!refused.is_transient(), "a real refusal went transient");
+        assert!(!refused.may_have_delivered());
     }
 
     /// `#208 persistent-cache`: the message cache reads Slack's code back out of the failure this

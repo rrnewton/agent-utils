@@ -2195,6 +2195,9 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
   renderOlderControl();
   try {
     let payload;
+    // `#3216`: as every timeline read, this step records when it was sent, so a page
+    // sent before a Done cannot speak for that message when it lands after it.
+    const sentEpoch = readLedger.epoch();
     try {
       payload = await within(CHANNEL_READ_TIMEOUT_MS, (wire) => api(
         `/api/v1/channels/${encodeURIComponent(channel)}/page` +
@@ -2220,6 +2223,7 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       }
       throw error;
     }
+    if (payload && typeof payload === "object") readLedger.noteSent(payload, sentEpoch);
     if (channel !== selectedChannelId()) return;
     // `#2549 older-step-discarded-by-read`: as in `loadOlderTimeline`, the answer is stale
     // only when the cursor it was sent from is no longer the walk's — a read that merely
@@ -3294,7 +3298,7 @@ function appendChannelRow(arriving: Message, live = false, folded = false): bool
     const held = rowMessages(last);
     if (before) {
       list.insertBefore(discordNode([message]), before);
-    } else if (held.length > 0 && joinsGroup(held[held.length - 1], message, combineSwitch.on())) {
+    } else if (held.length > 0 && joinsGroup(held[held.length - 1], message, combineSwitch.on(), doneState().archived)) {
       // The row is REBUILT rather than edited: one constructor for a row, wherever it came from.
       list.replaceChildren(...rows.slice(0, -1), discordNode([...held, message]));
     } else {

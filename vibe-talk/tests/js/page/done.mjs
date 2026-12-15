@@ -3411,3 +3411,34 @@ test("DISMISS THEN A LAGGED READ ANSWERING AS BEFORE IT: no restore is sent and 
   assert.equal(rowWithId(page, inboxId(12)).getAttribute("data-archived"), "true",
     "a lagged read answered as before the dismiss put the row back");
 });
+
+test("`#3216 vibe-talk-archive-comes-back`: a delayed second half joining an archived message's row does not put it back to unread", async () => {
+  const page = newPage();
+  const messages = inboxChannel(page);
+  page.messages = messages;
+  await signIn(page);
+  await showDiscord(page, messages);
+  await doneButton(rowWithId(page, inboxId(12))).click();
+  await page.settle();
+  assert.equal(rowWithId(page, inboxId(12)).getAttribute("data-archived"), "true");
+  // The author's next message, said two seconds after the archived one but delivered
+  // late — a lagging stream on a flaky upstream, or a reply a later page brings. It
+  // used to combine into the archived row, and a row is archived only when every part
+  // is, so the archived message came back to unread on screen.
+  const original = messages.find((one) => one.id === inboxId(12));
+  const delayed = { ...original, id: inboxId(13), content: "the delayed second half",
+    timestamp: new Date(Date.parse(original.timestamp) + 2000).toISOString() };
+  page.messages = [...messages, delayed];
+  await deliver(page, page.stream(), sseMessage(delayed));
+  assert.equal(rowWithId(page, inboxId(12)).getAttribute("data-archived"), "true",
+    "a delayed joining message put an archived message back to unread");
+  assert.equal(rowWithId(page, inboxId(13)).getAttribute("data-archived"), "false",
+    "the new message itself was not left unread");
+  assert.notEqual(rowWithId(page, inboxId(12)), rowWithId(page, inboxId(13)),
+    "the archived and unread messages still share a row");
+  // A redraw from the store groups them the same way, not only the live append.
+  await reReadChannel(page);
+  assert.equal(rowWithId(page, inboxId(12)).getAttribute("data-archived"), "true",
+    "a redraw combined the archived message back to unread");
+  assert.notEqual(rowWithId(page, inboxId(12)), rowWithId(page, inboxId(13)));
+});

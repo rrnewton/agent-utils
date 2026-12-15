@@ -3535,6 +3535,7 @@ let searchEntryAtHead = false;
 // the typing pauses. Each keystroke replaces the pending one, so a burst of typing pays for
 // one full pass (place-keeping, seams, tallies, the server ask), never one per key.
 let fullSearchTimer = null;
+let pendingFullSearch = null;
 const FULL_SEARCH_PAUSE_MS = 150;
 const SEARCH_SETTLE_MAX_MS = 1000;
 let lastSearchKeyAt = 0;
@@ -3552,12 +3553,30 @@ function deferFullSearch(fn) {
   }
   lastSearchKeyAt = now;
   if (fullSearchTimer !== null) clock.clearTimeout(fullSearchTimer);
+  pendingFullSearch = fn;
   fullSearchTimer = clock.setTimeout(() => {
     fullSearchTimer = null;
+    pendingFullSearch = null;
     lastSearchKeyAt = 0;
     searchSettleMs = FULL_SEARCH_PAUSE_MS;
     clientDebug.span("search-settled", fn);
   }, searchSettleMs);
+}
+// `#3217`: Enter is the reader saying the words are typed, so the pending settled
+// pass runs now rather than after a pause they have already ended; closing the bar
+// cancels it, since the close draws the whole list itself.
+function flushFullSearch() {
+  if (!pendingFullSearch) return;
+  const fn = pendingFullSearch;
+  cancelFullSearch();
+  clientDebug.span("search-settled", fn);
+}
+function cancelFullSearch() {
+  if (fullSearchTimer !== null) clockOnUse().clearTimeout(fullSearchTimer);
+  fullSearchTimer = null;
+  pendingFullSearch = null;
+  lastSearchKeyAt = 0;
+  searchSettleMs = FULL_SEARCH_PAUSE_MS;
 }
 function noteSearchScreen() {
   // As the client debug mode's span (`#2276`, `#2282` section 9 item 5); one test and the call while it is off.
@@ -3572,6 +3591,10 @@ function noteSearchScreenPass() {
   }
   const identity = searchIdentity(text);
   searchScreenIdentity = identity;
+  // `#3217`: later keys of a burst whose settled pass is still pending have not
+  // moved a row, so the screen the first key noted is still the screen; measuring
+  // it again per key was layout work inside the input event for the same answer.
+  if (pendingFullSearch && searchScreenRows.length) return;
   // A redraw of the search already landed reads no row's layout again.
   if (identity === enteredSearchIdentity) return;
   // `#1968`: a new entry may move the reader; remember where they are before it does.
@@ -3721,6 +3744,8 @@ const searchOpenControl = createSearchOpenControl({
   sideColumnUp,
   refilterSideCards: () => refilterSideCards(),
   renderSearchScope: () => renderSearchScope(),
+  deferFullSearch: (fn) => deferFullSearch(fn),
+  cancelFullSearch: () => cancelFullSearch(),
 });
 const { setSearchOpen, showSearchOpen } = searchOpenControl;
 
@@ -5418,7 +5443,9 @@ const threadList = createThreadList({
   setLayout,
   paintCard: (row, choice, tally) => paintThreadCard(row, choice, /** @type {any} */ (tally)),
   // `#3207`: side list and older threads timed once, here.
-  fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("TimelineResponse", path, { signal })),
+  // `#3216`: through the timeline reader, so the read records when it was sent; a payload
+  // no read noted speaks for read state as of now, whenever it was actually sent.
+  fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal })),
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(),
   foldTimelineDelta: (p, sent, view, thread) => foldTimelineDelta(/** @type {any} */ (p), sent, view, /** @type {any} */ (thread)),
   foldTimelinePage: (p, o, view, thread) => foldTimelinePage(/** @type {any} */ (p), o, view, /** @type {any} */ (thread)),
@@ -11107,6 +11134,7 @@ const filterChips = mountFilterChips({
   renderEveryColumnsTools: () => eachColumn(renderScrollTools),
   applySearchFast: () => applySearchFast(),
   deferFullSearch: (fn) => deferFullSearch(fn),
+  flushFullSearch: () => flushFullSearch(),
   sideColumnUp: () => sideColumnUp(),
   refilterSideCards: () => refilterSideCards(),
   markSearchSoon: () => markSearchSoon(),

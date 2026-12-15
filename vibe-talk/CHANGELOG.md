@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.5.10 — 2026-12-15
+
+An archived message stays archived when a delayed message or another view's page lands (#3216), activating search and typing no longer run the full search inside the keystroke on an ordinary resident list (#3217), and a Slack `internal_error` is a transient, uncertain send checked upstream before any retry rather than a refusal (#3218).
+
 ## 0.5.9 — 2026-12-14
 
 A rate-limited or failing channel no longer silences the live poller: each channel waits only for its own due instant (a rate limit's `Retry-After` plus a second, not the interval doubled), healthy channels and their hints keep the cadence, refresh cannot take the last quarter of a method's call ceiling from live work, and the first offer of a recent message logs its delivery lag (#3215).

@@ -14,7 +14,7 @@ import { ALICE, CHANNEL, CODER, CSS, FakeElement, HOLD_MS, HTML, HTML_CODE, LINK
   press, reReadChannel, reloadPage, repliesPage, replyHint, rowWithId, ruledRows, said,
   savedUiState, search, searchDay, searchHistory, searchMoment, showDiscord, showPinned, shownIds,
   signIn, sourceConstant, sseMessage, startTalking, startTalkingNamed, state, statusText, storedPin,
-  tapArrow, tapRow, test, threadData, threadHistory, threadPage, threadsHistory, timelineAnswer,
+  tallChannel, tapArrow, tapRow, test, threadData, threadHistory, threadPage, threadsHistory, timelineAnswer,
   touchAt, turnTodoOn, twoColumns, typeAndPause, unfiltered, unpackPage, unpackRows, viewOf, youSay, togglePinned } from "./fixture.mjs";
 
 /** Everything the record holds for one call, in the order it was said. */
@@ -4268,4 +4268,35 @@ test("`#3207`: hung search, history and replies reads time out into their existi
     assert.equal(page.el("status").textContent, "Could not search further back — try again.");
     assert.match(repliesControl(page).textContent, /^Search replies before /);
   }
+});
+
+test("`#3217 vibe-talk-search-typing-again`: an ordinary resident list runs no full search inside the input event", async () => {
+  const page = newPage();
+  await signIn(page);
+  // 150 rows is the phone's whole resident budget (`#2427`): the old over-200-rows
+  // split never fired here, so every keystroke paid the full pass. The check is the
+  // work itself, not a clock: the count the full pass writes, and the timer it waits on.
+  await showDiscord(page, tallChannel(150));
+  assert.equal(page.el("discord-log").children.length, 150);
+  await page.el("search-toggle").click();
+  assert.equal(page.el("search-field").hidden, false, "the field did not open at once");
+  const field = page.el("search-field");
+  const standing = new Set(page.timers.keys());
+  const pending = () => [...page.timers].filter(([id, timer]) =>
+    !standing.has(id) && timer.ms >= 150 && timer.ms <= 1000);
+  field.value = "message 149";
+  await field.dispatch("input");
+  assert.equal(page.el("search-count").textContent, "",
+    "the full search pass ran inside the input event");
+  assert.equal(pending().length, 1, "the typing did not leave exactly one settled pass pending");
+  // Later keys of the burst replace that pass rather than adding work.
+  field.value = "message 14";
+  await field.dispatch("input");
+  assert.equal(page.el("search-count").textContent, "");
+  assert.equal(pending().length, 1);
+  // The pause lands the settled pass, with the count and the rows it owes.
+  for (const [id, timer] of pending()) { page.timers.delete(id); timer.fn(); }
+  await page.settle();
+  assert.match(page.el("search-count").textContent, /of 150 loaded/,
+    "the settled pass did not bring the search's count");
 });

@@ -45,6 +45,10 @@ export interface SearchOpenDependencies {
   refilterSideCards(): void;
   /** `#2251`: name the view the field searches, as it opens. Optional for doubles. */
   renderSearchScope?(): void;
+  /** `#3217`: run the opening's heavy drawing once typing pauses; typing replaces it. */
+  deferFullSearch?(fn: () => void): void;
+  /** `#3217`: drop a pending settled pass; the close draws the list itself. */
+  cancelFullSearch?(): void;
 }
 
 /** The search bar opened and closed. */
@@ -57,6 +61,7 @@ export interface SearchOpen {
 export function createSearchOpenControl(deps: SearchOpenDependencies): SearchOpen {
   function setSearchOpen(open: boolean): void {
     if (!open) {
+      deps.cancelFullSearch?.();
       deps.keepingFilterPlace(() => showSearchOpen(false), null, true);
       // `#1968`: only after the bar has folded and every row is back may the entry's
       // place be restored — placing it over a still-filtered list would look for the
@@ -112,9 +117,23 @@ export function createSearchOpenControl(deps: SearchOpenDependencies): SearchOpe
     // The pill shares the line the bar grows along, and gives way to it.
     deps.renderChannelFreshness();
     // Both columns: there is one search bar. `#229 desktop-two-column`.
-    if (deps.hidingRead() !== wasHidingRead) deps.eachColumn(deps.renderCachedTimeline);
-    deps.eachColumn(deps.renderScrollTools);
-    if (deps.sideColumnUp()) deps.refilterSideCards();
+    const draw = (): void => {
+      if (deps.hidingRead() !== wasHidingRead) deps.eachColumn(deps.renderCachedTimeline);
+      deps.eachColumn(deps.renderScrollTools);
+      if (deps.sideColumnUp()) deps.refilterSideCards();
+    };
+    if (open && deps.deferFullSearch) {
+      // `#3217 vibe-talk-search-typing-again`: the field takes the focus first, and the
+      // tools, seams and cards the opening redraws wait for the same pause a typed term
+      // waits for. Typing replaces this pending drawing with the search's own settled
+      // pass, so activating search never blocks the first keystrokes, and no result is
+      // shown before the page has it. Closing still draws at once: the reader is leaving.
+      deps.renderSearchScope?.();
+      deps.el("search-field").focus();
+      deps.deferFullSearch(draw);
+      return;
+    }
+    draw();
     if (open) {
       deps.renderSearchScope?.();
       deps.el("search-field").focus();

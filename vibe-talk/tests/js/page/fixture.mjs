@@ -1281,7 +1281,9 @@ class FakeElement {
     this.value = value;
     // A browser puts the caret at the end of a value set in code, as typing would.
     this.selectionStart = this.selectionEnd = value.length;
+    const before = this.beforeSetValue ? this.beforeSetValue() : null;
     await this.dispatch("input");
+    if (this.afterSetValue) this.afterSetValue(before);
   }
 
   setAttribute(name, value) {
@@ -3364,6 +3366,24 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     }
     return fired;
   };
+  // `#3217`: setting the search field's whole value is typing it and pausing, as a
+  // reader does before looking at results: the settled pass the typing deferred
+  // (the one timer the input armed, 150-1000 ms) runs. A test of the deferral
+  // itself dispatches `input` directly and keeps the timer in its own hands.
+  {
+    const field = elements.get("search-field");
+    if (field) {
+      field.beforeSetValue = () => new Set(page.timers.keys());
+      field.afterSetValue = (before) => {
+        for (const [id, timer] of [...page.timers]) {
+          if (!before.has(id) && timer.ms >= 150 && timer.ms <= 1000) {
+            page.timers.delete(id);
+            timer.fn();
+          }
+        }
+      };
+    }
+  }
 
   class FakeWebSocket {
     constructor(url) {

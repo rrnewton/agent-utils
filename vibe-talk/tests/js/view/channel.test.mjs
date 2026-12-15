@@ -1697,8 +1697,15 @@ test("`#624 voice-page-modularity`: the search's and the filter chips' listeners
   assert.deepStrictEqual(run(() => fire("search-field", "keydown", { key: "ArrowDown" })), ["newer?"]);
   state.recall = "held";
   assert.deepStrictEqual(run(() => fire("search-field", "keydown", { key: "ArrowUp" })),
-    ["older? \" \"", "note screen", "query held", "typed? \"<held>\"", "fast", "defer", "marked \"<held>\"", "keep place (", "lift (", "chips", ")", ")", "land", "swallow ArrowUp"]);
-  assert.equal(el("search-field").value, "held");
+    ["older? \" \"", "note screen", "query held", "typed? \"<held>\"", "keep place (", "lift (", "chips", ")", ")", "land", "mark soon", "swallow ArrowUp"],
+    "a recalled term, one deliberate key, did not apply at once");
+  // `#3217`: an ordinary resident list (150 rows on a phone) defers the full change
+  // too, with no fast pass ahead of it and its marks after it, as the immediate
+  // pass always ordered them.
+  el("discord-log").children = { length: 150 };
+  el("search-field").value = "foo";
+  assert.deepStrictEqual(run(() => fire("search-field", "input")),
+    ["history reset", "note screen", "query foo", "typed? \"<foo>\"", "defer", "keep place (", "lift (", "chips", ")", ")", "land", "mark soon"]);
   assert.deepStrictEqual(run(() => fire("search-field", "keydown", { key: "ArrowDown", isComposing: true })), [],
     "a history key was answered while an input method composed");
   chips.unmount();
@@ -3966,9 +3973,18 @@ test("`#624 voice-page-modularity`: Done's state, saving wait and refused-write 
   assert.equal(owner.doneState(), a, "doneState was not the column's own record");
   owner.noteArchived({ dismissed: ["m2"] }, false);
   assert.deepStrictEqual([...a.archived].sort(), ["m1", "m2"]);
-  const settle = owner.noteDoneSaving(["m1"]);
+  // `#3216 vibe-talk-archive-comes-back`: a replacing page speaks only for the
+  // messages it carries. A thread list carries none and Main's page carries no
+  // replies, so neither may forget an archive the column holds for another row.
+  owner.noteArchived({ messages: [], dismissed: [] }, true);
+  assert.deepStrictEqual([...a.archived].sort(), ["m1", "m2"],
+    "a page carrying no messages forgot the column's archives");
+  owner.noteArchived({ messages: [{ id: "m1" }], dismissed: [] }, true);
+  assert.deepStrictEqual([...a.archived], ["m2"],
+    "a page did not settle a message it carries, or settled one it does not");
+  const settle = owner.noteDoneSaving(["m2"]);
   let answered = null;
-  const waiting = owner.doneSaved(["m1"]).then((v) => { answered = v; });
+  const waiting = owner.doneSaved(["m2"]).then((v) => { answered = v; });
   await Promise.resolve();
   assert.equal(answered, null, "doneSaved answered before the write settled");
   settle();

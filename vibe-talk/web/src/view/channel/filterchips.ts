@@ -59,6 +59,8 @@ export interface FilterChipsDependencies {
    * replaces the pending one). Absent: the full change runs at once, as before.
    */
   deferFullSearch?(fn: () => void): void;
+  /** `#3217`: run the pending settled pass now (Enter). */
+  flushFullSearch?(): void;
   /** Whether the right column is drawn, and filtering its cards again. */
   sideColumnUp(): boolean;
   refilterSideCards(): void;
@@ -160,7 +162,7 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
   // so, and text that matches again puts back the message they were on before it.
   // The field's text changed — typed, or a history term recalled into it (`#1816`): the one
   // filter change both arrive as, so a recalled term filters exactly as if typed.
-  function fieldChanged(): void {
+  function fieldChanged(immediate = false): void {
     // `#1734 vibe-talk-search-view-scroll-default`. Which rows stand on screen
     // is read before the filter moves them: "on screen" names the screen the
     // reader was looking at when they typed, not the compacted list after.
@@ -190,9 +192,19 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
       // where the most recent hits stand.
       deps.landSearchEntry();
     };
-    // `#1913`: the fast/deferred split is for lists long enough that a full pass can block
-    // typing. A short list's full pass is a few milliseconds and lands at once, exactly as
-    // every reader (and check) expects of a typed filter.
+    // `#3217 vibe-talk-search-typing-again`: the split stands for every list, not one
+    // over 200 DOM rows. Residency (`#2427`, `#2862`) keeps 150 rows on a phone and 200
+    // on a desk, so the old threshold put the full pass — seams, reply arrows, tallies,
+    // the server ask — back inside every keystroke of an ordinary channel, which is the
+    // lag the owner reported again. A short list's full pass is cheap, but cheap is not
+    // free on a phone, and nothing about typing needs it before the pause. The fast
+    // visibility pass itself still stands only over a long list, where it was proved
+    // to hold the reader (`#2257`); an ordinary resident list simply keeps its rows
+    // until the settled pass, so no result is shown before the page has it and the
+    // place-keeper measures exactly what the immediate pass used to measure.
+    // `#2423` (owner 2026-11-27, rule 370): the field emptied is the search cleared, one key and no
+    // typing to keep pace with: its full change runs at once, so the place-keeper measures the message
+    // the reader found while the search's rows still stand, before the hidden rows come back around it.
     let bigList = false;
     try {
       const log = el("discord-log") as HTMLElement & { children?: { length: number } };
@@ -200,17 +212,18 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
     } catch (_error) {
       bigList = false;
     }
-    // `#2423` (owner 2026-11-27, rule 370): the field emptied is the search cleared, one key and no
-    // typing to keep pace with: its full change runs at once, so the place-keeper measures the message
-    // the reader found while the search's rows still stand, before the hidden rows come back around it.
-    if (bigList && !clearing && deps.applySearchFast && deps.deferFullSearch) {
-      deps.applySearchFast();
+    if (!immediate && !clearing && deps.applySearchFast && deps.deferFullSearch) {
+      if (bigList) deps.applySearchFast();
       // `#1984 vibe-talk-search-typing-changed-only`: mark and full are one settled pass — the
       // typed words become the marked words inside it, so no separate mark timer lands between
       // keys, and the marks it draws are the settled query's, exactly as the two passes drew them.
       deps.deferFullSearch(() => {
-        deps.setMarked(deps.query());
+        // A long list coalesces marks into the settled pass (`#1984`); an ordinary
+        // one keeps the order it always had — the pass, then its marks — so the
+        // place-keeper never measures a list the marks have just grown.
+        if (bigList) deps.setMarked(deps.query());
         fullChange();
+        if (!bigList) deps.markSearchSoon();
       });
     } else {
       fullChange();
@@ -232,6 +245,7 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
     // `#249 search-highlight`. Enter — a phone keyboard's Search — is the reader saying the words are
     // typed: the hits are marked now rather than when the pause would have.
     if (event.key === "Enter" && !event.isComposing) {
+      deps.flushFullSearch?.();
       deps.markSearchNow();
       // `#1816 vibe-talk-search-history-up-arrow`. Enter runs the search: its words are held
       // for Up to recall, newest first.
@@ -249,7 +263,8 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
       const term = event.key === "ArrowUp" ? deps.historyOlder(field.value) : deps.historyNewer();
       if (term !== null) {
         field.value = term;
-        fieldChanged();
+        // One deliberate key, as a Dates choice is: it applies at once.
+        fieldChanged(true);
         deps.swallow(event);
       }
     }
@@ -260,5 +275,5 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
       deps.swallow(event);
     }
   });
-  return { applyField: () => { deps.historyReset(); fieldChanged(); }, unmount };
+  return { applyField: () => { deps.historyReset(); fieldChanged(true); }, unmount };
 }

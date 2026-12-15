@@ -1291,9 +1291,10 @@ test("...and below the newest message, an arrival comes in under the line", asyn
   assert.equal(page.bookmarkCalls.length, calls, "an arrival wrote the bookmark");
 });
 
-test("...and an arrival that joins the newest row, below whose message the line sits, puts the line above that row, never under it", async () => {
-  // A row is one box, so the line cannot go between its messages: past the row would put a message
-  // still to read above the line, and above it only puts a message already read below the line.
+test("...and an arrival said just after the newest Done message takes its own row under the line", async () => {
+  // `#3216 vibe-talk-archive-comes-back`: the arrival used to combine into the Done
+  // message's row, which put that message back to unread and forced the line above
+  // the whole row. Archived and unread are two rows now, so the line sits between them.
   const page = newPage();
   await signIn(page);
   await showDiscord(page, backlog(2));
@@ -1308,9 +1309,10 @@ test("...and an arrival that joins the newest row, below whose message the line 
     timestamp: new Date(Date.parse(last.timestamp) + 1500).toISOString() })];
   await reReadChannel(page);
   assert.deepStrictEqual(page.el("discord-log").children.at(-1).getAttribute("data-ids").split(" "),
-    [id(1), "8000000000000000009"], "the fixture made no combined row");
-  assert.deepStrictEqual(bookmarkAt(page), { id: id(1), place: "above" },
-    "the line sits under a row holding a message still to read");
+    ["8000000000000000009"], "the arrival combined into the Done message's row");
+  assert.equal(channelRow(page, id(1)).getAttribute("data-archived"), "true");
+  assert.deepStrictEqual(bookmarkAt(page), { id: "8000000000000000009", place: "above" },
+    "the line does not sit above the message still to read");
   assert.equal(page.bookmark.anchor.place, "below", "drawing the line elsewhere moved the bookmark");
   assert.equal(page.bookmarkCalls.length, calls, "an arrival wrote the bookmark");
 });

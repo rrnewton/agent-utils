@@ -1016,11 +1016,12 @@ test("...but not a landing made on an earlier visit, when the thread comes back 
   const run = async (script) => {
     const page = newPage(new Map(), script);
     const messages = runThread(page, { tail: [...RUN_TAIL, ["agent", true], ["own", true]] });
-    // As in "...keeps the landed message open when the read joins ...": the read joins reply 12, unread,
-    // to the head of the answer's row, which is then kept folded under 12.
+    // The read joins reply 12, read as the answer is by then, to the head of the
+    // answer's row, which is then kept folded under 12. (`#3216`: an unread 12
+    // would take its own row now, and the joining is the premise here.)
     const at = Date.parse(messages[13].timestamp);
     messages[12] = { ...messages[12], ...CODER, content: "the canary answer, part one", timestamp: new Date(at - 1000).toISOString() };
-    page.dealtWith.delete(runId(12));
+    page.dealtWith.add(runId(12));
     const { hold, entering } = await enterFromHeldRows(page, messages, 7);
     const answer = rowWithId(page, runId(500));
     assert.ok(atTheHead(page, answer), "the premise: the first visit landed on the answer");

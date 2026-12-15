@@ -227,8 +227,16 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
   function noteArchived(payload: DonePayload, replace: boolean) {
     // Not over a Done or a put back made here since the read was sent (`readSpeaksFor`, `#222
     // unread-replies`): the read answers for the state before it.
-    if (replace) {
-      doneState().archived = new Set([...doneState().archived].filter((id: string) => !deps.readSpeaksFor(payload, id)));
+    if (replace && Array.isArray(payload.messages)) {
+      // `#3216 vibe-talk-archive-comes-back`: a page speaks only for the messages it
+      // carries. Its `dismissed` is cut to those rows, so replacing the whole set with
+      // it forgot every other archive the column held — a reply on Main's page, every
+      // message on a thread list (which carries none), a live row a lagging copy had
+      // not caught up with — and the next save wrote that forgetting over the store.
+      const carried = new Set(payload.messages.map((message) =>
+        String((message as { id?: unknown } | null)?.id)));
+      doneState().archived = new Set([...doneState().archived].filter((id: string) =>
+        !carried.has(id) || !deps.readSpeaksFor(payload, id)));
     }
     for (const id of payload.dismissed || []) {
       if (deps.readSpeaksFor(payload, String(id))) doneState().archived.add(String(id));

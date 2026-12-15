@@ -243,7 +243,7 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     for (const message of messages) {
       if (hiddenEmpty(message)) continue;
       const last = groups[groups.length - 1];
-      if (last && joinsGroup(last[last.length - 1] as Message, message, deps.combineOn())) {
+      if (last && joinsGroup(last[last.length - 1] as Message, message, deps.combineOn(), deps.archived())) {
         last.push(message);
       } else {
         groups.push([message]);
