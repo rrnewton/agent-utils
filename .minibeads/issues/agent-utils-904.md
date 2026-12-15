@@ -27,3 +27,14 @@ An agent-teams sender sees "accepted" when its message is queued, and nothing af
 # Notes
 
 Requested by the lead on 2026-11-05 at 12:43 PM ET (P1, together with #903), after the lost lead messages of that morning. Moved to the lead team's Muse lane mu-loss (014) on 2026-11-05 at 12:44 PM ET, the lead's call.
+
+[spacecraft-preview] Landed slice: status records pending, delivered,
+possibly_submitted or failed for a non-terminal outbox entry it can query.
+A failed or possibly-submitted result writes one directed, kind-specific
+notice under the reply team's notices directory, and the watcher tells it
+as a reported outcome. Stranded may have been typed and needs a human.
+
+Remaining: pump and terminal-entry recording, recipient-triggered notice,
+receipt detail and outcome time, delivery evidence, hook and command
+teams the watcher does not name, and real cross-host proof. This issue
+stays open.

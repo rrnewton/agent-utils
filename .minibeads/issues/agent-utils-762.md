@@ -12,3 +12,16 @@ updated_at: 2026-11-02T16:26:35.760597235+00:00
 # Description
 
 [opus 5.5] Queued by the coordinator (2026-10-28 to 2026-11-02). when a destination (team@host or route) has stuck messages (deferred/accepted-not-delivered older than ~15 min, or >=3), new sends to it fail fast with a distinct exit code naming the oldest stuck id and reason (override --queue-anyway); 'accepted' must progress to a delivery receipt within T or alarm; agent-teams status shows per-destination health; watcher escalates to coordinator then owner. Owner wants errors at the sender, not silent outbox piles. Next agent-teams lane after #722 fix lands.
+
+# Notes
+
+## Status
+
+[spacecraft-preview] Landed slice: sender backpressure exits 77 and queues
+nothing at 3 unsettled messages for the same team and host, or one over
+15 minutes old, naming the oldest id, state and reason. `--queue-anyway`
+overrides it, and a same-key retry answers first. Terminal and presented
+rows do not count. It is a fail-fast scan, not a lock.
+
+Remaining: accepted-to-receipt alarm, per-destination status health, and
+watcher escalation to coordinator then owner. This issue stays open.
