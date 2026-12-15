@@ -261,13 +261,13 @@ test("`#2277 vibe-talk-key-scroll-freezes-11-26`: the geometry is handed to ever
     }
   }
   geometry.write("--scroll-tools-clearance", "calc(40px + 0.5rem)");
-  assert.deepStrictEqual(written.map((line) => line.split(" ")[0]), ["status-line", ...GEOMETRY_CONSUMERS["--scroll-tools-clearance"].held]);
+  assert.deepStrictEqual(written.map((line) => line.split(" ")[0]), ["status-line", "autoplay-turn", ...GEOMETRY_CONSUMERS["--scroll-tools-clearance"].held]);
   written.length = 0;
   geometry.write("--scroll-tools-clearance", "calc(40px + 0.5rem)");
   assert.deepStrictEqual(written, [], "an unchanged value was written again");
   state.shown = false;
   geometry.write("--scroll-tools-clearance", "0px");
-  assert.deepStrictEqual(written, ["status-line --scroll-tools-clearance 0px"], "a held reader was written while another screen showed (#280)");
+  assert.deepStrictEqual(written, ["status-line --scroll-tools-clearance 0px", "autoplay-turn --scroll-tools-clearance 0px"], "a held reader was written while another screen showed (#280)");
   written.length = 0;
   geometry.write("--composer-top", "12px");
   assert.deepStrictEqual(written.map((line) => line.split(" ")[0]), [...CHIPS_FOOT_CONSUMERS]);

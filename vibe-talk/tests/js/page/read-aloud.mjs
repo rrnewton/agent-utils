@@ -696,8 +696,8 @@ test("`#886 voice-page-autoplay`: on, a read heard to its end goes on to the nex
   await page.settle();
   assert.equal(page.el("action-menu").hidden, true, "choosing Autoplay left the menu open");
   assert.equal(page.el("read-autoplay").getAttribute("aria-pressed"), "true", "the strip's toggle does not say Autoplay is on");
-  assert.equal(page.el("autoplay-toggle-label").text(), "Autoplay");
-  assert.equal(page.storage.get("vibe-talk.voice.autoplay"), "1", "Autoplay on is not kept");
+  assert.equal(page.el("autoplay-toggle-label").text(), "Autoplay ↓");
+  assert.equal(page.storage.get("vibe-talk.voice.autoplay"), "1", "Autoplay forward is not kept in the words it always used");
   // 1 goes on past the read 2 to 3, and 3 to 4; after 4 nothing is unread below, and nothing more is read.
   await page.el("discord-log").children[0].dispatch("click", {});
   await page.settle();
@@ -713,8 +713,11 @@ test("`#886 voice-page-autoplay`: on, a read heard to its end goes on to the nex
   const again = newPage(page.storage);
   await signIn(again);
   assert.equal(again.el("read-autoplay").getAttribute("aria-pressed"), "true", "a reload forgot Autoplay");
-  assert.equal(again.el("autoplay-toggle-label").text(), "Autoplay");
-  // Off from the strip's own toggle.
+  assert.equal(again.el("autoplay-toggle-label").text(), "Autoplay ↓");
+  // `#3220`: the strip's toggle cycles on through reverse before it comes back to off.
+  await again.el("read-autoplay").click();
+  assert.equal(again.storage.get("vibe-talk.voice.autoplay"), "reverse");
+  assert.equal(again.el("autoplay-toggle-label").text(), "Autoplay ↑");
   await again.el("read-autoplay").click();
   assert.equal(again.storage.get("vibe-talk.voice.autoplay"), "0");
   assert.equal(again.el("autoplay-toggle-label").text(), "Autoplay");
@@ -760,6 +763,76 @@ test("`#886 voice-page-autoplay`: the device voice goes on too", async () => {
   page.deviceSpeech.utterances.at(-1).end();
   await page.settle();
   assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), ids, "a read gone on to by the device voice was not marked read");
+});
+
+test("`#3220 vibe-talk-reverse-autoplay`: a forward sweep through recent messages ends in a banner, and one click turns it backwards through what's left", async () => {
+  const page = newPage();
+  await signIn(page);
+  const ids = [1, 2, 3, 4, 5].map((at) => `100000000000000000${at}`);
+  const rows = await inReadingMode(page, ids.map((id, at) => message({ id, content: `message ${at + 1}`,
+    timestamp: `2026-08-19T05:3${at}:00.000Z` })));
+  const heard = async () => { await page.players.at(-1).end(); await page.settle(); };
+  // The owner's sweep: start near the foot, forward from the strip's own toggle, and hear the recent pair out.
+  await rows[3].dispatch("click", {});
+  await page.settle();
+  await page.el("read-autoplay").click();
+  assert.equal(page.el("read-autoplay").text(), "Auto ↓", "the strip does not say which way the sweep runs");
+  assert.equal(page.el("autoplay-turn").hidden, true, "the banner stood before any sweep ran out");
+  await heard();
+  assert.deepEqual(readAloudMessages(page), [ids[3], ids[4]], "forward did not go on to the newest");
+  await heard();
+  // Past the last unread below, with three older ones still above: the banner, and nothing read by itself.
+  assert.equal(readAloudMessages(page).length, 2, "the page turned around without being asked");
+  assert.equal(page.el("autoplay-turn").hidden, false, "no banner at the end of the forward sweep");
+  assert.equal(page.el("autoplay-turn-title").text(), "↑ Play backwards");
+  assert.equal(page.el("autoplay-turn-words").text(), "Nothing unread below · 3 unread above");
+  assert.equal(page.el("status-line").hidden, true, "the archive's pill covered the banner it shares its place with");
+  // One click: reverse is the kept mode now, the strip says so, and the nearest unread above is already playing.
+  await page.el("autoplay-turn-go").click();
+  await page.settle();
+  assert.equal(page.el("autoplay-turn").hidden, true);
+  assert.equal(page.storage.get("vibe-talk.voice.autoplay"), "reverse");
+  assert.equal(page.el("read-autoplay").text(), "Auto ↑");
+  assert.equal(page.el("read-autoplay").getAttribute("data-autoplay"), "reverse");
+  assert.deepEqual(readAloudMessages(page), [ids[3], ids[4], ids[2]], "the turn did not keep playing backwards");
+  // And it keeps going that way, newest first, marking each read as any heard-out read is marked.
+  await heard();
+  await heard();
+  assert.deepEqual(readAloudMessages(page), [ids[3], ids[4], ids[2], ids[1], ids[0]]);
+  await heard();
+  assert.equal(page.el("autoplay-turn").hidden, true, "a banner offered a turn toward nothing unread");
+  assert.deepEqual(page.dismissCalls.map((call) => call.messages[0]), [ids[3], ids[4], ids[2], ids[1], ids[0]],
+    "a reverse read was not marked read as a read heard to its end is");
+});
+
+test("`#3220 vibe-talk-reverse-autoplay`: the oldest end offers its mirror, the × stops there, and a fresh read takes a standing offer down", async () => {
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", "reverse"]]));
+  await signIn(page);
+  const ids = [1, 2, 3, 4].map((at) => `100000000000000000${at}`);
+  const rows = await inReadingMode(page, ids.map((id, at) => message({ id, content: `message ${at + 1}`,
+    timestamp: `2026-08-19T05:3${at}:00.000Z` })));
+  const heard = async () => { await page.players.at(-1).end(); await page.settle(); };
+  assert.equal(page.el("autoplay-toggle-label").text(), "Autoplay ↑", "a kept reverse did not come back as reverse");
+  await rows[1].dispatch("click", {});
+  await page.settle();
+  await heard();
+  assert.deepEqual(readAloudMessages(page), [ids[1], ids[0]], "reverse did not go on to the oldest");
+  await heard();
+  assert.equal(page.el("autoplay-turn-title").text(), "↓ Play forwards");
+  assert.equal(page.el("autoplay-turn-words").text(), "Nothing unread above · 2 unread below");
+  // The × is a real stop: same mode, nothing read.
+  await page.el("autoplay-turn-dismiss").click();
+  await page.settle();
+  assert.deepEqual([page.el("autoplay-turn").hidden, page.storage.get("vibe-talk.voice.autoplay"),
+    readAloudMessages(page).length], [true, "reverse", 2]);
+  // Raised again by another sweep running out, then a read the reader starts themselves takes it down.
+  await page.el("discord-log").children[0].dispatch("click", {});
+  await page.settle();
+  await heard();
+  assert.equal(page.el("autoplay-turn").hidden, false, "the oldest end raised nothing the second time");
+  await page.el("discord-log").children[3].dispatch("click", {});
+  await page.settle();
+  assert.equal(page.el("autoplay-turn").hidden, true, "a fresh read left the old offer standing under it");
 });
 
 test("audio that FAILS archives nothing — the archive is how the reader knows what is left", async () => {
@@ -1466,9 +1539,9 @@ test("`#1035 read-next-finish`: the right-arrow key steps the read and finishes 
 
 // --- `#2623 vibe-talk-autoplay-back-to-previous-message`: Back rejoins the message read before ----
 
-/** A page with Autoplay on and three messages of three blocks each, in Read. */
-async function trailRead() {
-  const page = newPage(new Map([["vibe-talk.voice.autoplay", "1"]]));
+/** A page with Autoplay running `kept`'s way and three messages of three blocks each, in Read. */
+async function trailRead(kept = "1") {
+  const page = newPage(new Map([["vibe-talk.voice.autoplay", kept]]));
   page.enableStreamedAudio();
   page.enableAbort();
   const ids = ["1000000000000000001", "1000000000000000002", "1000000000000000003"];
@@ -1618,6 +1691,46 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the device voice goes
     "Back did not speak the first message's last chunk");
   assert.equal(page.dismissCalls.length, 1, "Back archived something more");
   assert.equal(page.deviceSpeech.utterances.length, spoken + 1, "something else was read after Back");
+});
+
+test("`#3220 vibe-talk-reverse-autoplay`: inside a message nothing reverses — the light and the arrows run forwards, ArrowRight finishes into the older unread, and Back rejoins what was heard before", async () => {
+  const { page, rows, ids } = await trailRead("reverse");
+  await rows[2].dispatch("click", {});
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "1 of 3");
+  // The keys steer the read as they always have, forwards through its chunks.
+  await press(page, page.el("scroll-area"), "ArrowRight");
+  assert.equal(page.el("read-steer-count").text(), "2 of 3", "ArrowRight did not step forwards inside the message");
+  await press(page, page.el("scroll-area"), "ArrowRight");
+  assert.equal(page.el("read-steer-count").text(), "3 of 3");
+  assert.equal(litBlock(page.el("discord-log").children[2]), "li:the rewrite is a draft",
+    "the light did not follow the chunks forwards to the message's end");
+  // On the last chunk the same key finishes it (`#1035`), and the sweep goes the way it's set: up to
+  // the older unread, which starts at its own first chunk rather than being read backwards.
+  await press(page, page.el("scroll-area"), "ArrowRight");
+  await page.settle();
+  assert.deepEqual(streamedMessages(page), [ids[2], ids[1]], "finishing in reverse did not go on to the older message");
+  assert.deepEqual(page.dismissCalls, [{ messages: [ids[2]] }], "the finished message was not marked read");
+  assert.equal(page.el("read-steer-count").text(), "1 of 3", "the older message did not start at its first chunk");
+  // Back is still what was heard before, which in reverse is the newer message below (`#2623`).
+  await page.el("read-prev").click();
+  await page.settle();
+  assert.equal(page.el("read-steer-count").text(), "3 of 3", "Back did not rejoin the message heard before");
+  assert.equal(litBlock(page.el("discord-log").children[2]), "li:the rewrite is a draft");
+  assert.deepEqual(page.dismissCalls, [{ messages: [ids[2]] }], "Back archived something more");
+});
+
+test("`#3220 vibe-talk-reverse-autoplay`: under Fold read a reverse advance still leaves the message just finished standing, archived and unfolded", async () => {
+  const { page, rows, ids } = await trailRead("reverse");
+  await chooseReadMode(page, "Fold read");
+  await rows[2].dispatch("click", {});
+  await page.settle();
+  await finishFromStrip(page);
+  assert.deepEqual(streamedMessages(page), [ids[2], ids[1]], "reverse did not go on to the older message");
+  const finished = page.el("discord-log").children[2];
+  assert.equal(finished.hidden, false, "the message just finished was folded away under the reverse advance");
+  assert.notEqual(finished.getAttribute("data-read-run"), "member", "the message just finished was folded into its run");
+  assert.equal(rowState(page, 2).archived, "true", "the held message isn't standing archived");
 });
 
 // --- `#2624 vibe-talk-nested-chunk-navigator` (was `#627 scrubber-thumb-arrows`, revised `#2266`): the big arrows jump groups, the small ones step chunks -------------
@@ -2346,10 +2459,10 @@ test("`scrubber-full-width`: on a phone the strip playing is a full-width row on
   // `#2277`: on each reader, which no longer inherit them (by the text: the rule parser splits a
   // selector at the commas inside its `:is`). The lists' boxes and the pill keep no room for the strip;
   // everything standing on the chips' foot stands on the strip.
-  assert.match(phone, /:root\[data-read-strip\] :is\(#status-line, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list\)\s*\{\s*--read-steer-clearance:\s*0px !important;/,
+  assert.match(phone, /:root\[data-read-strip\] :is\(#status-line, #autoplay-turn, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list\)\s*\{\s*--read-steer-clearance:\s*0px !important;/,
     "the list's foot keeps room for a strip it no longer runs under");
-  assert.match(phone, /:root\[data-read-strip\] :is\(#scroll-tools, #pull-refresh, #status-line, #read-steer, #discuss-panel, #discuss-current-section\)\s*\{\s*--chips-foot:\s*max\(calc\(var\(--read-steer-height, 0px\) \+ 0\.5rem\)/,
-    "the chips and the pill do not stand on the strip");
+  assert.match(phone, /:root\[data-read-strip\] :is\(#scroll-tools, #pull-refresh, #status-line, #autoplay-turn, #read-steer, #discuss-panel, #discuss-current-section\)\s*\{\s*--chips-foot:\s*max\(calc\(var\(--read-steer-height, 0px\) \+ 0\.5rem\)/,
+    "the chips, the pill and the turn banner do not stand on the strip");
   assert.match(PAGE_CODE, /"--read-steer-height"[\s\S]*?\.observe\(el\("read-steer"\)\)/, "nothing measures the strip's height");
   // Playing: the second row (in the dock or the header) and the chips go. Held: the second row only.
   assert.match(rule(":root[data-read-strip] #control-bar"), /display:\s*none;/, "the second row stays up during playback");

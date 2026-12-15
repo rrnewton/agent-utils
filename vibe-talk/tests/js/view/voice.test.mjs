@@ -165,10 +165,14 @@ test("`#2003 vibe-talk-read-starts-on-screen`: the first meaningful visible item
   assert.equal(firstMeaningfulVisible([], band), -1);
 });
 
-test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to its end goes on to the next unread row below it in its view, and stops at the end or when halted", async () => {
+test("`#886 voice-page-autoplay`: off by default and kept; forward, a read heard to its end goes on to the next unread row below it in its view, and stops at the end or when halted", async () => {
   const { createAutoplay, AUTOPLAY_WORDS } = VIEW_VOICE;
-  const toggle = { attributes: {}, getAttribute(name) { return this.attributes[name] ?? null; }, setAttribute(name, value) { this.attributes[name] = value; } };
-  const label = { textContent: "" };
+  const nodes = {};
+  const node = (id) => (nodes[id] ||= { attributes: {}, hidden: true, textContent: "", title: "",
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    setAttribute(name, value) { this.attributes[name] = value; } });
+  const toggle = node("read-autoplay");
+  const label = node("autoplay-toggle-label");
   const row = (id, { read = false, card = false, threadRead = false, ids = card ? [] : [id], root = null } = {}) => ({
     id, read, ids, isConnected: true, ...(root ? { cardRoot: { id: root } } : {}),
     getAttribute: (name) => (name === "data-id" ? id : null),
@@ -179,16 +183,16 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
   const cards = [row("t1", { card: true, root: "r1" }), row("t2", { card: true, threadRead: true, root: "r2" }), row("t3", { card: true, root: "r3" })];
   const panes = { main, cards };
   let order = ["main", "cards"];
-  let stored = false;
+  let stored = "off";
   const kept = [];
   const read = [];
   const advances = [];
   const said = [];
   const archived = Promise.resolve();
   const autoplay = createAutoplay({
-    byId: (id) => ({ "read-autoplay": toggle, "autoplay-toggle-label": label })[id],
+    byId: node,
     stored: () => stored,
-    keep: (on) => kept.push(on),
+    keep: (mode) => kept.push(mode),
     panes: () => order,
     paneRows: (pane) => panes[pane],
     idsOf: (one) => one.ids,
@@ -198,21 +202,23 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
     setStatus: (text) => said.push(text),
   });
   autoplay.render();
-  assert.deepStrictEqual([autoplay.on(), toggle.attributes["aria-pressed"], label.textContent], [false, "false", AUTOPLAY_WORDS.off]);
+  assert.deepStrictEqual([autoplay.mode(), toggle.attributes["aria-pressed"], label.textContent], ["off", "false", AUTOPLAY_WORDS.off]);
   assert.equal(autoplay.nextAfter(["1"]), null, "off, a read went on");
-  autoplay.setOn(true);
-  assert.deepStrictEqual([kept, toggle.attributes["aria-pressed"], label.textContent], [[true], "true", "Autoplay"]);
-  stored = false;
-  assert.equal(autoplay.on(), true, "the choice made here was lost to the storage's answer");
+  autoplay.setMode("forward");
+  assert.deepStrictEqual([kept, toggle.attributes["aria-pressed"], label.textContent], [["forward"], "true", "Autoplay ↓"]);
+  stored = "off";
+  assert.equal(autoplay.mode(), "forward", "the choice made here was lost to the storage's answer");
   // Below the read, skipping what is read: 1 goes on to 3, past the read 2.
   assert.equal(autoplay.nextAfter(["1"])(archived), true);
   assert.deepStrictEqual(read, ["3"]);
-  // A combined row read as its messages: 4 and 5 go on past the read 6 to nothing, said once the archive is said.
+  // A combined row read as its messages: 4 and 5 go on past the read 6 to nothing below. Older
+  // unread stand above, so `#3220`'s banner offers the turn at once and the status line gives way;
+  // nothing unread either way still says so there, which the `#3220` test below covers.
   const end = autoplay.nextAfter(["4", "5"]);
   assert.equal(end(archived), false, "past the last unread a read went on");
-  assert.deepStrictEqual(said, [], "the end was said before the archive's own lines");
+  assert.equal(node("autoplay-turn").hidden, false, "the end of a forward sweep raised no banner");
+  assert.deepStrictEqual(said, [""], "the status line said over the banner");
   await archived;
-  assert.deepStrictEqual(said, ["Autoplay: nothing unread below."]);
   // The message read is found as one of a combined row's messages too: 5 is in 4's row, and goes on to nothing.
   assert.equal(autoplay.nextAfter(["5"])(archived), false);
   // In the thread list, a card found by its thread's first message, on to the next card with unread replies.
@@ -246,16 +252,122 @@ test("`#886 voice-page-autoplay`: off by default and kept; on, a read heard to i
   assert.equal(read.length, 7, "a row gone from the page was read");
   // `#2721`: every read autoplay goes on to is threaded as an advance, so its landing top-aligns.
   assert.deepStrictEqual(advances, [true, true, true, true, true, true, true], "an autoplay read was not threaded as an advance");
-  autoplay.setOn(false);
-  assert.deepStrictEqual([kept, toggle.attributes["aria-pressed"], label.textContent], [[true, false], "false", "Autoplay"]);
+  autoplay.setMode("off");
+  assert.deepStrictEqual([kept, toggle.attributes["aria-pressed"], label.textContent], [["forward", "off"], "false", "Autoplay"]);
+});
+
+test("`#3220 vibe-talk-reverse-autoplay`: one three-way toggle cycles off, forward and reverse, reverse reads the nearest unread above, and either end offers one click the other way", async () => {
+  const { createAutoplay } = VIEW_VOICE;
+  const nodes = {};
+  const node = (id) => (nodes[id] ||= { attributes: {}, hidden: true, textContent: "", title: "",
+    getAttribute(name) { return this.attributes[name] ?? null; },
+    setAttribute(name, value) { this.attributes[name] = value; } });
+  const row = (id, { read = false, card = false, threadRead = false, ids = card ? [] : [id], root = null } = {}) => ({
+    id, read, ids, isConnected: true, ...(root ? { cardRoot: { id: root } } : {}),
+    getAttribute: (name) => (name === "data-id" ? id : null),
+    hasAttribute: (name) => (name === "data-card" ? card : name === "data-thread-read" ? threadRead : false),
+  });
+  // 1, a read 2, 3, 4, a read 5 and 6, oldest first, as the list draws them.
+  const panes = { main: [row("1"), row("2", { read: true }), row("3"), row("4"), row("5", { read: true }), row("6")],
+    cards: [row("t1", { card: true, root: "r1" }), row("t2", { card: true, threadRead: true, root: "r2" }),
+      row("t3", { card: true, root: "r3" })] };
+  const kept = [];
+  const read = [];
+  const said = [];
+  const archived = Promise.resolve();
+  const autoplay = createAutoplay({
+    byId: node,
+    stored: () => "off",
+    keep: (mode) => kept.push(mode),
+    panes: () => ["main", "cards"],
+    paneRows: (pane) => panes[pane],
+    idsOf: (one) => one.ids,
+    rowIsRead: (one) => one.read,
+    paneRowFor: (pane, id, card) => panes[pane].find((one) => one.id === id && one.hasAttribute("data-card") === card) || null,
+    read: (one, advance) => read.push([one.id, advance === true]),
+    setStatus: (text) => said.push(text),
+  });
+  const state = () => [autoplay.mode(), node("read-autoplay").textContent,
+    node("read-autoplay").attributes["aria-pressed"], node("read-autoplay").attributes["data-autoplay"],
+    node("autoplay-toggle-label").textContent];
+  autoplay.render();
+  assert.deepStrictEqual(state(), ["off", "Auto", "false", "off", "Autoplay"]);
+  // One button, three states, and the arrow points the way the sweep runs down or up the list.
+  autoplay.cycle();
+  assert.deepStrictEqual(state(), ["forward", "Auto ↓", "true", "forward", "Autoplay ↓"]);
+  autoplay.cycle();
+  assert.deepStrictEqual(state(), ["reverse", "Auto ↑", "true", "reverse", "Autoplay ↑"]);
+  assert.match(node("read-autoplay").attributes["aria-label"], /reverse/, "the name does not say which way autoplay runs");
+  autoplay.cycle();
+  assert.deepStrictEqual(state(), ["off", "Auto", "false", "off", "Autoplay"]);
+  assert.deepStrictEqual(kept, ["forward", "reverse", "off"], "the choice was not kept as it cycled");
+
+  // Reverse: the nearest unread ABOVE, skipping read rows, cards by their thread too.
+  autoplay.setMode("reverse");
+  assert.equal(autoplay.nextAfter(["6"])(archived), true);
+  assert.equal(autoplay.nextAfter(["3"])(archived), true);
+  assert.equal(autoplay.nextAfter(["r3"])(archived), true);
+  assert.deepStrictEqual(read, [["4", true], ["1", true], ["t1", true]],
+    "reverse did not read the nearest unread above, as an advance");
+  // The oldest end: unread stand below, so the banner offers the symmetric turn forwards.
+  assert.equal(autoplay.nextAfter(["1"])(archived), false, "past the oldest unread a read went on");
+  assert.equal(node("autoplay-turn").hidden, false, "the oldest end raised no banner");
+  assert.equal(node("autoplay-turn-title").textContent, "↓ Play forwards");
+  assert.equal(node("autoplay-turn-words").textContent, "Nothing unread above · 3 unread below");
+  assert.deepStrictEqual(said, [""], "the status line was not cleared for the banner it shares its place with");
+  // One click switches the mode and keeps playing, from the nearest unread below the message just heard.
+  autoplay.goOtherWay();
+  assert.deepStrictEqual([autoplay.mode(), node("autoplay-turn").hidden, read.at(-1)],
+    ["forward", true, ["3", true]], "the turn did not switch to forward and read on");
+
+  // The owner's case: a forward sweep runs out below, with older unread still above.
+  assert.equal(autoplay.nextAfter(["6"])(archived), false);
+  assert.equal(node("autoplay-turn-title").textContent, "↑ Play backwards");
+  assert.equal(node("autoplay-turn-words").textContent, "Nothing unread below · 3 unread above");
+  // Found again at the click: the finished row may have gone (Hide read), and the offer still reads its target.
+  panes.main = panes.main.filter((one) => one.id !== "6");
+  autoplay.goOtherWay();
+  assert.deepStrictEqual([autoplay.mode(), read.at(-1)], ["reverse", ["4", true]],
+    "the turn backwards did not keep playing from the nearest unread above");
+
+  // An offer goes away when it's dismissed, when another read starts, and when the mode cycles.
+  autoplay.setMode("forward");
+  panes.main.push(row("6"));
+  autoplay.nextAfter(["6"])(archived);
+  autoplay.dismissTurn();
+  assert.equal(node("autoplay-turn").hidden, true);
+  autoplay.nextAfter(["6"])(archived);
+  autoplay.readStarted();
+  assert.equal(node("autoplay-turn").hidden, true, "a fresh read left a stale offer standing");
+  autoplay.nextAfter(["6"])(archived);
+  autoplay.cycle();
+  assert.equal(node("autoplay-turn").hidden, true, "cycling the toggle left the offer standing");
+  const before = read.length;
+  autoplay.goOtherWay();
+  assert.equal(read.length, before, "the banner's act with no offer read something");
+
+  // Nothing unread either way: no banner, because there's nothing to offer, and the status line says so.
+  autoplay.setMode("forward");
+  for (const one of panes.main) one.read = one.id !== "6";
+  assert.equal(autoplay.nextAfter(["6"])(archived), false);
+  assert.equal(node("autoplay-turn").hidden, true, "a banner offered a turn toward nothing");
+  await archived;
+  assert.equal(said.at(-1), "Autoplay: nothing unread below.");
+  // A halted read (Hang up) ends no sweep, so it raises nothing either.
+  for (const one of panes.main) one.read = false;
+  autoplay.halt("6");
+  assert.equal(autoplay.nextAfter(["6"]), null);
+  assert.equal(node("autoplay-turn").hidden, true);
 });
 
 test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail keeps finished reads newest-last for Back, capped, and only while autoplay is on", () => {
   const { createAutoplay, AUTOPLAY_HISTORY_LIMIT } = VIEW_VOICE;
-  const toggle = { attributes: {}, getAttribute(name) { return this.attributes[name] ?? null; }, setAttribute(name, value) { this.attributes[name] = value; } };
+  const nodes = {};
   const autoplay = createAutoplay({
-    byId: (id) => ({ "read-autoplay": toggle, "autoplay-toggle-label": { textContent: "" } })[id],
-    stored: () => false,
+    byId: (id) => (nodes[id] ||= { attributes: {}, hidden: true, textContent: "", title: "",
+      getAttribute(name) { return this.attributes[name] ?? null; },
+      setAttribute(name, value) { this.attributes[name] = value; } }),
+    stored: () => "off",
     keep: () => {},
     panes: () => [],
     paneRows: () => [],
@@ -269,7 +381,7 @@ test("`#2623 vibe-talk-autoplay-back-to-previous-message`: the trail keeps finis
   // Off, nothing is kept: only an autoplay advance leaves a trail.
   autoplay.rememberFinished(["1"], ended(3));
   assert.equal(autoplay.takePrevious(), null, "with autoplay off a finished read was kept");
-  autoplay.setOn(true);
+  autoplay.setMode("reverse");
   // Newest last, taken newest first, each with the last chunk it ended on.
   const first = ["1"];
   autoplay.rememberFinished(first, ended(3));
@@ -326,8 +438,9 @@ test("`#624 voice-page-modularity`: the read-aloud controls reach the act each n
     onReadResizeKey: (event) => log.push(`resize key ${event.key}`),
     setReadSteerWidth: (px) => log.push(`width ${px}`),
     placeReadSteer: (...args) => log.push(`place ${args.length}`),
-    autoplayOn: () => autoplaying,
-    setAutoplay: (on) => { autoplaying = on; log.push(`autoplay ${on}`); },
+    cycleAutoplay: () => { autoplaying = !autoplaying; log.push(`autoplay ${autoplaying}`); },
+    goOtherWay: () => log.push("turn"),
+    dismissAutoplayTurn: () => log.push("turn dismissed"),
     forgetAutoplayHalt: () => log.push("halt forgotten"),
     readInProgress: () => inProgress,
     toggleReadingPaused: () => log.push("pause"),
@@ -346,7 +459,7 @@ test("`#624 voice-page-modularity`: the read-aloud controls reach the act each n
     "listen read-steer-resize pointerdown", "listen read-steer-resize pointermove", "listen read-steer-resize pointerup",
     "listen read-steer-resize pointercancel", "listen read-steer-resize lostpointercapture", "listen read-steer-resize keydown",
     "listen read-steer-resize dblclick",
-    "listen read-autoplay click", "listen window resize", "listen read-aloud click", "listen read-aloud-stop click",
+    "listen read-autoplay click", "listen autoplay-turn-go click", "listen autoplay-turn-dismiss click", "listen window resize", "listen read-aloud click", "listen read-aloud-stop click",
     "listen read-aloud-stop click", "listen document focusin"], "a listener was added out of the page's order");
   // `#1967 vibe-talk-reader-pause-on-any-composer`: focus in a reply composer holds the read; any other focus does not.
   fire("document", "focusin", { target: { id: "reply-text" } });
@@ -380,11 +493,13 @@ test("`#624 voice-page-modularity`: the read-aloud controls reach the act each n
   fire("read-steer-resize", "keydown", { key: "ArrowRight" });
   fire("read-steer-resize", "dblclick");
   fire("read-autoplay", "click");
+  fire("autoplay-turn-go", "click");
+  fire("autoplay-turn-dismiss", "click");
   fire("window", "resize", { n: 4 });
   assert.deepStrictEqual(log, ["pace -1", "pace 1", "pace box 0", "pace box 0", "pace box 0", "pace 1", "pace -1", "block -1", "block 1",
     "section -1", "section 1", "grip down 1", "grip move 2", "grip up 0", "grip up 0", "grip up 0", "grip key Home", "home null",
     "resize down 1", "resize move 2", "resize up 0", "resize up 0", "resize up 0", "resize key ArrowRight", "width null",
-    "autoplay true", "place 0"]);
+    "autoplay true", "turn", "turn dismissed", "place 0"]);
   log.length = 0;
   // Read: the mode with nothing playing; Stop while a read is fetched; Pause or Resume while one plays or is held.
   fire("read-aloud", "click");

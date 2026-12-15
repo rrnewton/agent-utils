@@ -201,6 +201,11 @@ export interface ReadAloudDependencies<Column = unknown> {
    */
   nextAfterRead?(parts: string[]): ((archived: Promise<unknown>) => boolean) | null;
   /**
+   * `#3220 vibe-talk-reverse-autoplay`. A fresh read is starting (not a jump, a retry or a carry),
+   * so autoplay takes down any turn still on offer from the sweep before it.
+   */
+  freshReadStarted?(): void;
+  /**
    * `#2721 vibe-talk-autoplay-advance-top-aligned`, through `#2617`'s one target
    * landing: place `row` (holding message `id`) with `place` and arm its stay-put
    * hold. Optional where a host does not wire the landing; the follow then stands.
@@ -4885,6 +4890,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         // 448): EVERY autoplay advance lands TOP-ALIGNED through the one shared
         // target landing (`#2617`) — message top at the head of the visible area,
         // below the header and any banner, never centred, short messages included.
+        // `#3220`: a reverse advance is no different, since the message itself
+        // reads forwards whichever way the sweep reached it.
         // A manual fresh start keeps today's behaviour: centred for a row that
         // fits (`#837`/`#1588`), and the same top-aligned landing for a row taller
         // than the port, whose centred start put its first sentence off screen.
@@ -4962,6 +4969,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
     // `#2527`: from the press on, a scroll of the reader's own cancels this read's start-follow.
     if (from === null) watchStartScroll(id);
+    // `#3220`: this read is the reader's (or the banner's) next move, so no earlier offer stands.
+    if (from === null) deps.freshReadStarted?.();
     // `#2721`: only an autoplay advance (`autoplay` reason, from===null) lands top-aligned.
     pendingAdvance = askedReason === "autoplay" && from === null;
     const ticket = readingTicket;
@@ -5125,6 +5134,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (already) {
       return;
     }
+    // `#3220`: a document is a fresh read too, and it leaves no channel offer standing under it.
+    if (from === null) deps.freshReadStarted?.();
     const ticket = readingTicket;
     pendingRead = id;
     setReadState("working");

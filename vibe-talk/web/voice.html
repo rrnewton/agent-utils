@@ -1620,6 +1620,25 @@
           </div>
 
           <!--
+            `#3220 vibe-talk-reverse-autoplay`. The turn at the end of a sweep: autoplay has read past
+            the last unread message its way, and unread ones still stand the other way, so this banner
+            stands at the foot of the screen with the one click that switches direction and keeps
+            playing. The owner asked for exactly that sweep — "we can sweep chronologically through a
+            few recent messages and then switch backwards with only one quick click" — and the oldest
+            end offers its mirror, because a reverse sweep can just as easily finish under messages
+            that arrived while it ran. It floats over the chips as the status pill does, so coming and
+            going moves no row, and the whole banner but its × is the click. web/src/view/voice's
+            `createAutoplay` raises it, names the count, and takes it down again.
+          -->
+          <div id="autoplay-turn" hidden>
+            <button id="autoplay-turn-go" type="button">
+              <span id="autoplay-turn-title"></span>
+              <span id="autoplay-turn-words"></span>
+            </button>
+            <button id="autoplay-turn-dismiss" type="button" aria-label="Dismiss, and stop here" title="Dismiss">×</button>
+          </div>
+
+          <!--
             `#376 read-aloud-blocks`. Where a read of several blocks is, and the way through it:
             Previous, "2 of 5", Next (since `#627`, arrows: see below). Shown only while such a read plays, floating as the status
             line does and for the same reason (nothing under the reader's thumb moves when it
@@ -1674,10 +1693,13 @@
                     <circle cx="2" cy="13" r="1.2" /><circle cx="6" cy="13" r="1.2" />
                   </svg>
                 </button>
-                <!-- `#886 voice-page-autoplay`. On, a read heard to its end goes on to the next unread message
-                     below it in this view. Its state is `aria-pressed`, its name fixed; the action menu says it too. -->
-                <button id="read-autoplay" class="read-steer-toggle" type="button" aria-pressed="false"
-                  aria-label="Autoplay" title="Autoplay: when a message ends, read the next unread one below it">Auto</button>
+                <!-- `#886 voice-page-autoplay`, widened by `#3220 vibe-talk-reverse-autoplay` into one
+                     three-way toggle: off, then a read heard to its end goes on to the next unread message
+                     below it in this view ("Auto ↓"), then to the nearest unread one above it ("Auto ↑").
+                     A mode switcher names its mode, so the arrow is the state at a glance and
+                     `aria-pressed` still says a sweep is running; the action menu says it too. -->
+                <button id="read-autoplay" class="read-steer-toggle" type="button" aria-pressed="false" data-autoplay="off"
+                  aria-label="Autoplay: off" title="Autoplay off. Press to read the next unread message below when one ends">Auto</button>
               </span>
               <button id="read-section-prev" class="read-steer-button read-steer-arrow" type="button" data-weight="fat"
                 aria-label="Previous group" title="First chunk of the previous group">
@@ -5106,7 +5128,8 @@ writable = true</pre>
                  while its accessible name and title keep the whole "Hide reader". -->
             <div id="reader-box" class="reader-box" role="group" aria-label="Reader">
               <span class="reader-box-label"><svg class="tray-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6.5 9H3v6h3.5L11 19z" /><path d="M15.5 8.5a5 5 0 0 1 0 7" /><path d="M18.5 5.5a9 9 0 0 1 0 13" /></svg>Reader</span>
-              <button id="autoplay-toggle" class="tray-button" type="button" aria-pressed="false" hidden>
+              <button id="autoplay-toggle" class="tray-button" type="button" aria-pressed="false" data-autoplay="off"
+                aria-label="Autoplay: off" title="Autoplay off. Press to read the next unread message below when one ends" hidden>
                 <span id="autoplay-toggle-label" class="tray-label">Autoplay</span>
               </button>
               <button id="reader-toggle" class="tray-button" type="button" aria-pressed="false" aria-label="Hide reader" title="Hide reader" hidden>
@@ -5114,7 +5137,8 @@ writable = true</pre>
               </button>
             </div>
             <!-- `#886 voice-page-autoplay`. The read strip's Autoplay, here too, so it can be turned on before a read and
-                 with the reader's row hidden. On the channel's view only, as reading is. -->
+                 with the reader's row hidden. `#3220`: the same three-way cycle, so the arrow here is the
+                 strip's arrow. On the channel's view only, as reading is. -->
             <!-- `#1265 documents-star-hide`. Hidden documents, shown dimmed with an
                  Unhide on each card. On the Documents view only; its word is what a
                  press does, as Hide reader's is. -->

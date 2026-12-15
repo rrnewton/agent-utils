@@ -327,6 +327,9 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     # off, the read stopped, the last short row tapped from the list's foot —
     # it must NOT come to rest top-aligned; it stays where the manual follow
     # leaves it, in view near the foot.
+    # `#3220`: the toggle cycles forward, reverse, off, so turning it off from forward is two presses.
+    page.click("#read-autoplay")
+    check(page.get_attribute("#read-autoplay", "data-autoplay") == "reverse", "autoplay did not cycle to reverse")
     page.click("#read-autoplay")
     check(page.get_attribute("#read-autoplay", "aria-pressed") == "false", "autoplay did not turn off")
     if viewport is not None and viewport["width"] < 600:

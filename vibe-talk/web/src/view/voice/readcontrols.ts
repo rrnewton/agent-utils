@@ -1,7 +1,7 @@
 // The read-aloud controls (`#567 pace-stepper`, `#376 read-aloud-blocks`, `#627 scrubber-thumb-arrows`, `#442
 // read-strip-order`, `#434 read-aloud-pause`, `#451 read-strip-followups`, `#886 voice-page-autoplay`; `#624
 // voice-page-modularity`, moved from the legacy script's wiring into view/voice for the plan's step 17): the pace's
-// steps and box, the strip's arrows, its grip on a desk, its Autoplay toggle, the window resizing under it, Read and
+// steps and box, the strip's arrows, its grip on a desk, its three-way Autoplay toggle and the turn banner at a sweep's end (`#3220`), the window resizing under it, Read and
 // Stop under the list. What each does is the read-aloud owner's and the page's; mounted once, in the page's order,
 // and taken down again.
 
@@ -32,10 +32,12 @@ export interface ReadControlsDependencies {
   setReadSteerWidth(px: number | null): unknown;
   /** Hold the strip inside the window. */
   placeReadSteer(): unknown;
-  /** `#886 voice-page-autoplay`. Whether autoplay is on, turning it on or off, and forgetting a Hang up's halt. */
-  autoplayOn(): boolean;
-  setAutoplay(on: boolean): unknown;
+  /** `#886 voice-page-autoplay`. Forgetting a Hang up's halt. */
   forgetAutoplayHalt(): unknown;
+  /** `#3220 vibe-talk-reverse-autoplay`. The three-way toggle's press, the banner's one click the other way, and its ×. */
+  cycleAutoplay(): unknown;
+  goOtherWay(): unknown;
+  dismissAutoplayTurn(): unknown;
   /** Whether a read plays or is held, its Pause and Resume, and the message still being fetched, if any. */
   readInProgress(): boolean;
   toggleReadingPaused(): unknown;
@@ -97,8 +99,11 @@ export function mountReadControls(deps: ReadControlsDependencies): ReadControls 
   listen(el("read-steer-resize"), "lostpointercapture", () => deps.onReadResizeUp());
   listen<KeyboardEvent>(el("read-steer-resize"), "keydown", (event) => deps.onReadResizeKey(event));
   listen(el("read-steer-resize"), "dblclick", () => { deps.setReadSteerWidth(null); });
-  // `#886 voice-page-autoplay`. The strip's Autoplay toggle.
-  listen(el("read-autoplay"), "click", () => deps.setAutoplay(!deps.autoplayOn()));
+  // `#886 voice-page-autoplay`, `#3220 vibe-talk-reverse-autoplay`. The strip's three-way Autoplay
+  // toggle, and the banner at the end of a sweep: its one click, and its ×.
+  listen(el("read-autoplay"), "click", () => deps.cycleAutoplay());
+  listen(el("autoplay-turn-go"), "click", () => deps.goOtherWay());
+  listen(el("autoplay-turn-dismiss"), "click", () => deps.dismissAutoplayTurn());
   const win = deps.win();
   if (win !== null) listen(win, "resize", () => deps.placeReadSteer());
   listen(el("read-aloud"), "click", () => {

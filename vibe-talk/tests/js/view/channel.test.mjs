@@ -2156,8 +2156,7 @@ test("`#624 voice-page-modularity`: the list's tools reach the act each names, i
     readerHidden: () => hidden,
     setReaderHidden: (wanted) => { hidden = wanted; log.push(`reader hidden ${wanted}`); },
     closeSpeedPopover: () => log.push("pace closed"),
-    autoplayOn: () => autoplaying,
-    setAutoplay: (wanted) => { autoplaying = wanted; log.push(`autoplay ${wanted}`); },
+    cycleAutoplay: () => { autoplaying = !autoplaying; log.push(`autoplay ${autoplaying}`); },
     focusInActionMenu: () => inside,
     closeActionMenu: () => log.push("menu closed"),
     jumpToNewest: () => log.push("newest"),
@@ -2194,11 +2193,11 @@ test("`#624 voice-page-modularity`: the list's tools reach the act each names, i
     "reader hidden true", "pace closed", "menu closed", "focus action-menu-open true", "reader hidden false", "menu closed", "focus action-menu-open true"],
     "an item's act came after the menu closed, Hide reader left the pace popover open, or Show reader closed it again");
   log.length = 0;
-  // `#886 voice-page-autoplay`. Autoplay on, then off, each closing the menu after it.
+  // `#886 voice-page-autoplay`, `#3220`. Autoplay's cycle, each press closing the menu after it.
   press("autoplay-toggle");
   press("autoplay-toggle");
   assert.deepStrictEqual(log, ["autoplay true", "menu closed", "focus action-menu-open true", "autoplay false", "menu closed",
-    "focus action-menu-open true"], "the menu's Autoplay did not flip it before closing the menu");
+    "focus action-menu-open true"], "the menu's Autoplay did not cycle it before closing the menu");
   controls.unmount();
   assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
 });

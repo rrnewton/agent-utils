@@ -123,6 +123,80 @@
      0.8rem would be a fifth narrower than the control pane beneath it. */
 }
 
+/* `#3220 vibe-talk-reverse-autoplay`. THE TURN AT THE END OF A SWEEP: a banner at the foot of the
+   screen, on the read strip's own surface (R15), standing where the status pill stands and in its
+   place — the archive's routine line gives way when this goes up. It floats for the pill's reason,
+   so no row moves as it comes and goes (R12), and it stacks over the chips and over React's moment
+   in the strip, which the reader may still want. The whole banner but its × is one button, a
+   thumb's whole target in a car; on a phone it fills the column (R2), and on a desk it centres at
+   a reading width. */
+#autoplay-turn {
+  position: absolute;
+  z-index: var(--z-pill);
+  inset-inline-start: 0;
+  inset-inline-end: var(--channel-pane-end, 0px);
+  bottom: calc(var(--chips-foot, 0.5rem) + var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px) + var(--channel-pane-bottom, 0px));
+  width: min(28rem, calc(100% - 2rem));
+  margin-inline: auto;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 8px;
+  background: color-mix(in srgb, var(--warn) 14%, var(--panel));
+  border: 1px solid var(--warn);
+  border-radius: 16px;
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--shadow) 35%, transparent);
+}
+
+#autoplay-turn[hidden] {
+  display: none;
+}
+
+#autoplay-turn-go {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 48px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 4px;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+#autoplay-turn-title {
+  font-size: 1.05rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+#autoplay-turn-words {
+  color: var(--muted);
+  font-size: 0.85rem;
+  line-height: 1.2;
+}
+
+#autoplay-turn-dismiss {
+  flex: 0 0 48px;
+  min-height: 48px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 1.25rem;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
 /* `#376 read-aloud-blocks`. Previous, "2 of 5", Next, Pause, Stop, while a read of several blocks plays.
    Floating for the reason the status line floats: coming and going, it moves nothing under the
    reader's thumb. Only its buttons take taps; between them the row underneath can still be tapped.
@@ -577,14 +651,14 @@
   }
 
   /* `#2277`: on each element that stands on the chips' foot, which no longer inherit it. */
-  :root[data-read-strip] :is(#scroll-tools, #pull-refresh, #status-line, #read-steer, #discuss-panel, #discuss-current-section) {
+  :root[data-read-strip] :is(#scroll-tools, #pull-refresh, #status-line, #autoplay-turn, #read-steer, #discuss-panel, #discuss-current-section) {
     --chips-foot: max(calc(var(--read-steer-height, 0px) + 0.5rem), calc(var(--composer-top, 0px) + 0.25rem));
   }
 
   /* `#2277`: every reader of the strip's room in the lists, their boxes, the pill and the pull's
      report, which used to inherit this 0 from #scroll-area and #side-column. `!important` because the
      page writes the measured room on each of them inline. */
-  :root[data-read-strip] :is(#status-line, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list) {
+  :root[data-read-strip] :is(#status-line, #autoplay-turn, #pull-refresh, #channel-composer, #voice-composer, #pane-discord, #side-composer, #side-pane, #side-list) {
     --read-steer-clearance: 0px !important;
   }
 

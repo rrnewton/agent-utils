@@ -29,7 +29,7 @@
    `--composer-top`, how far above the foot the box's top edge is, and 0 when they stay at the foot). The
    status pill, the pull's report, the read-aloud strip and the floating Discuss panel stand on the
    chips, so they rise with them. `#2277`: worked out on each of them (`CHIPS_FOOT_CONSUMERS`). */
-:is(#scroll-tools, #pull-refresh, #status-line, #read-steer, #discuss-panel, #discuss-current-section) {
+:is(#scroll-tools, #pull-refresh, #status-line, #autoplay-turn, #read-steer, #discuss-panel, #discuss-current-section) {
   --chips-foot: max(0.5rem, calc(var(--composer-top, 0px) + 0.25rem));
 }
 

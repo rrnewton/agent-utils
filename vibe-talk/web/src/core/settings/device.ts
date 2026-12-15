@@ -86,6 +86,13 @@ export type ReadAudioSource = "agent" | "device" | "wit";
 /** What `e` does after marking a message Done (`#1321 after-done-setting`): stay on it, go to the next message, or go to the next unread one. */
 export type AfterDone = "stay" | "next" | "unread";
 
+/**
+ * `#3220 vibe-talk-reverse-autoplay`. Where a read heard to its end goes on to:
+ * nowhere, the next unread message below it, or the nearest unread one above
+ * it. Only the sweep's direction reverses; each message is read forwards.
+ */
+export type AutoplayMode = "off" | "forward" | "reverse";
+
 // The Appearance and Colour choices are defined by their own modules (`appearance.ts`,
 // `colour.ts`) so the theme tables can use them without an import cycle; re-exported here
 // because the device's settings speak them.
@@ -135,9 +142,19 @@ export const DEVICE_SETTINGS = Object.freeze({
   /** `#880 voice-page-menu-placement`. Whether the channel's row of big reader buttons is hidden: a screen-layout
    * choice, kept on this device as `composerGrow` is. A refused read shows it. */
   readerHidden: offUnlessOn("vibe-talk.voice.reader-hidden", false),
-  /** `#886 voice-page-autoplay`. Whether a read heard to its end goes on to the next unread message below it: kept on
-   * this device, as the reader's row is. A refused read is off. */
-  autoplay: offUnlessOn("vibe-talk.voice.autoplay", false),
+  /**
+   * `#886 voice-page-autoplay`, widened by `#3220 vibe-talk-reverse-autoplay`. Where a read heard to
+   * its end goes on to: off, the next unread below, or the nearest unread above. Kept on this
+   * device, as the reader's row is, and in the old words where they're the same choice — "1" is
+   * forward and "0" is off, so a device that had Autoplay on keeps it on, running the way it ran,
+   * and an older page reading "reverse" simply finds it off. A refused read is off.
+   */
+  autoplay: {
+    key: "vibe-talk.voice.autoplay",
+    read: (raw: string | null): AutoplayMode => (raw === "1" ? "forward" : raw === "reverse" ? "reverse" : "off"),
+    write: (mode: AutoplayMode) => (mode === "forward" ? "1" : mode === "reverse" ? "reverse" : "0"),
+    refused: { value: "off" },
+  } satisfies DeviceSetting<AutoplayMode>,
   /** Whether Enter in the reply box sends. */
   enterSends: onUnlessOff("vibe-talk.voice.enter-sends"),
   /** `#1840 vibe-talk-draft-sync-across-devices`. Whether drafts auto-sync. */

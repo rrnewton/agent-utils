@@ -1,0 +1,20 @@
+steps:
+  # `#3220 vibe-talk-reverse-autoplay` (owner direct request, ui-rules R2/R9/R12/R15):
+  # a forward sweep through recent messages ends in a banner at the foot of the
+  # list, and one click on it switches to reverse and keeps playing from the
+  # nearest unread above, with that message's top in view. Four real audio
+  # sweeps, so the tones are the clock: latency, not CPU.
+  - group: check
+    job: reverse-autoplay-browser
+    desc: the three-way Autoplay toggle fits its box in every state, a forward sweep's end raises a counted banner over the chips, and one click turns it backwards into the older unread at its top, in current Chromium at 412x915 by touch and 1280x800, light and dark (#3220)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/reverse_autoplay_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4

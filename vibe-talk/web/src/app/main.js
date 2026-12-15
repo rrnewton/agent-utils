@@ -1061,6 +1061,8 @@ function readAloudOwner() {
     },
     // `#886 voice-page-autoplay`. What reads after a read heard to its end.
     nextAfterRead: (parts) => autoplay.nextAfter(parts),
+    // `#3220`: a fresh read takes down any turn still on offer from the sweep before it.
+    freshReadStarted: () => autoplay.readStarted(),
     // `#2721`: a tall fresh start lands top-aligned through the one target landing (`#2617`).
     landOnTarget: (row, id, place) => landOnTarget(row, id, place),
     floatingClearance: (area) => floatingClearance(area),
@@ -4435,13 +4437,14 @@ const readerRow = createReaderRow({
 });
 
 /**
- * `#886 voice-page-autoplay`. On, a read heard to its end goes on to the next unread message below it, in the view
- * it was read in (the pane the keys moved last first): web/src/view/voice `createAutoplay`, kept on this device.
+ * `#886 voice-page-autoplay`, `#3220 vibe-talk-reverse-autoplay`. A read heard to its end goes on to the nearest
+ * unread message its sweep's way, in the view it was read in (the pane the keys moved last first), and a sweep
+ * that runs out offers the turn: web/src/view/voice `createAutoplay`, kept on this device.
  */
 const autoplay = createAutoplay({
   byId: (id) => /** @type {any} */ (el(id)),
   stored: () => deviceSettings().get(DEVICE_SETTINGS.autoplay),
-  keep: (on) => deviceSettings().keep(DEVICE_SETTINGS.autoplay, on),
+  keep: (mode) => deviceSettings().keep(DEVICE_SETTINGS.autoplay, mode),
   panes: () => [...new Set([activePane(), ...KEY_PANES].filter(Boolean))],
   paneRows: (pane) => paneRows(pane),
   idsOf: (row) => idsOf(/** @type {any} */ (row)),
@@ -10170,8 +10173,9 @@ application.track(mountReadControls({
   onReadResizeKey: (event) => readAloudOwner().onReadResizeKey(event),
   setReadSteerWidth: (px) => readAloudOwner().setReadSteerWidth(px),
   placeReadSteer: () => readAloudOwner().placeReadSteer(),
-  autoplayOn: () => autoplay.on(),
-  setAutoplay: (on) => autoplay.setOn(on),
+  cycleAutoplay: () => autoplay.cycle(),
+  goOtherWay: () => autoplay.goOtherWay(),
+  dismissAutoplayTurn: () => autoplay.dismissTurn(),
   forgetAutoplayHalt: () => autoplay.halt(null),
   readInProgress: () => readAloudOwner().readInProgress(),
   toggleReadingPaused: () => readAloudOwner().toggleReadingPaused(),
@@ -11038,8 +11042,7 @@ application.track(mountListControls({
   toggleSummaries: () => applySummarizeCollapsed(!storedSummarizeCollapsed()),
   readerHidden: () => readerRow.hidden(),
   setReaderHidden: (hidden) => readerRow.setHidden(hidden),
-  autoplayOn: () => autoplay.on(),
-  setAutoplay: (on) => autoplay.setOn(on),
+  cycleAutoplay: () => autoplay.cycle(),
   closeSpeedPopover: () => closeSpeedPopover(),
   focusInActionMenu: () => nodeWithin(el("action-menu"), document.activeElement),
   closeActionMenu: () => setActionMenuOpen(false),

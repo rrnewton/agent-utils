@@ -24,10 +24,11 @@ export type GeometryName =
 /**
  * The elements that stand on the chips' foot (`--chips-foot`, worked out in each of their own rules
  * from `--composer-top`, and from `--read-steer-height` while a phone's strip plays): the chips, the
- * pull's report at the end, the status pill, the read-aloud strip and the floating Discuss panel.
+ * pull's report at the end, the status pill, autoplay's turn banner (`#3220`, which stands where
+ * the pill stands), the read-aloud strip and the floating Discuss panel.
  */
 export const CHIPS_FOOT_CONSUMERS: readonly string[] = Object.freeze([
-  "scroll-tools", "pull-refresh", "status-line", "read-steer", "discuss-panel", "discuss-current-section",
+  "scroll-tools", "pull-refresh", "status-line", "autoplay-turn", "read-steer", "discuss-panel", "discuss-current-section",
 ]);
 
 /**
@@ -39,12 +40,12 @@ export const GEOMETRY_CONSUMERS: Readonly<Record<GeometryName, { readonly live: 
   Object.freeze({
     "--composer-top": { live: CHIPS_FOOT_CONSUMERS, held: [] },
     "--scroll-tools-clearance": {
-      live: ["status-line"],
+      live: ["status-line", "autoplay-turn"],
       held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list", "scroll-area"],
     },
     "--scroll-tools-height": { live: ["read-steer"], held: [] },
     "--read-steer-clearance": {
-      live: ["status-line"],
+      live: ["status-line", "autoplay-turn"],
       held: ["pull-refresh", "channel-composer", "side-composer", "voice-composer", "pane-discord", "side-pane", "side-list"],
     },
     "--read-steer-height": { live: CHIPS_FOOT_CONSUMERS, held: ["screen-main", "scroll-area", "side-scroll"] },

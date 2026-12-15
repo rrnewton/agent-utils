@@ -42,9 +42,8 @@ export interface ListControlsDependencies {
   readerHidden(): boolean;
   setReaderHidden(hidden: boolean): void;
   closeSpeedPopover(): void;
-  /** `#886 voice-page-autoplay`. Whether autoplay is on, and turning it on or off. */
-  autoplayOn(): boolean;
-  setAutoplay(on: boolean): void;
+  /** `#886 voice-page-autoplay`, `#3220`. The three-way Autoplay toggle's press. */
+  cycleAutoplay(): void;
   /** `#820 voice-page-action-menu`. Whether the focus is in the action menu, and closing it. */
   focusInActionMenu(): boolean;
   closeActionMenu(): void;
@@ -92,8 +91,8 @@ export function mountListControls(deps: ListControlsDependencies): ListControls 
     deps.setReaderHidden(!deps.readerHidden());
     if (deps.readerHidden()) deps.closeSpeedPopover();
   });
-  // `#886 voice-page-autoplay`. Autoplay on or off, as the read strip's toggle.
-  listen(el("autoplay-toggle"), "click", () => deps.setAutoplay(!deps.autoplayOn()));
+  // `#886 voice-page-autoplay`, `#3220`. Autoplay's three-way cycle, as the read strip's toggle.
+  listen(el("autoplay-toggle"), "click", () => deps.cycleAutoplay());
   // `#820 voice-page-action-menu`. Those are the action menu's items: choosing one closes it, after the
   // item's own act (registered just above), and gives the keys back to its opener rather than to nothing.
   for (const id of ["expand-all", "collapse-all", "summarise", "reader-toggle", "autoplay-toggle", "discuss-menu-open", "todo-filter"]) {

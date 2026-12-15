@@ -34,6 +34,11 @@ export interface ElementById {
   "author-filter-tip": HTMLSpanElement;
   "autoplay-toggle": HTMLButtonElement;
   "autoplay-toggle-label": HTMLSpanElement;
+  "autoplay-turn": HTMLDivElement;
+  "autoplay-turn-dismiss": HTMLButtonElement;
+  "autoplay-turn-go": HTMLButtonElement;
+  "autoplay-turn-title": HTMLSpanElement;
+  "autoplay-turn-words": HTMLSpanElement;
   "back-to-reply": HTMLButtonElement;
   "bar-pack": HTMLDivElement;
   "bar-placement": HTMLSelectElement;

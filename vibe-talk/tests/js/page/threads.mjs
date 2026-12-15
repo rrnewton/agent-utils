@@ -574,11 +574,15 @@ test("the floating chips keep their height clear above the composer, and never s
     "nothing measures the chips any more");
   // ...and the chips, the status pill and the pull's report over them stand no lower than its top edge.
   // `#2277`: worked out on each element that stands on it, which no longer inherit it from #frame-body.
-  assert.match(CSS_CODE, /:is\(#scroll-tools, #pull-refresh, #status-line, #read-steer, #discuss-panel, #discuss-current-section\)\s*\{\s*--chips-foot:\s*max\(0\.5rem, calc\(var\(--composer-top, 0px\) \+ 0\.25rem\)\);/,
+  assert.match(CSS_CODE, /:is\(#scroll-tools, #pull-refresh, #status-line, #autoplay-turn, #read-steer, #discuss-panel, #discuss-current-section\)\s*\{\s*--chips-foot:\s*max\(0\.5rem, calc\(var\(--composer-top, 0px\) \+ 0\.25rem\)\);/,
     "the chips' foot does not follow the message box's top edge");
   assert.match(cssRules(CSS_CODE, "#scroll-tools")[0], /bottom:\s*calc\(var\(--chips-foot, 0\.5rem\) \+ var\(--channel-pane-bottom, 0px\)\);/, "the chips stand on the foot of the list whatever is under them");
   assert.match(cssBlock("#status-line"), /bottom:\s*calc\(var\(--chips-foot, 0\.5rem\) \+ var\(--scroll-tools-clearance, 0px\) \+ var\(--read-steer-clearance, 0px\) \+ var\(--channel-pane-bottom, 0px\)\);/,
     "the status pill does not rise with the chips, and stands on the box being typed in");
+  // `#3220`: autoplay's turn banner stands where the pill stands, so it rises with the chips too
+  // and never covers the composer a reader may still want.
+  assert.match(cssBlock("#autoplay-turn"), /bottom:\s*calc\(var\(--chips-foot, 0\.5rem\) \+ var\(--scroll-tools-clearance, 0px\) \+ var\(--read-steer-clearance, 0px\) \+ var\(--channel-pane-bottom, 0px\)\);/,
+    "the turn banner does not rise with the chips and the strip");
   // The edge is measured where it moves: on a scroll, a change of the list's geometry, and the room.
   // Both in the lists' watch (web/src/view/channel `mountListWatch`, `#624 voice-page-modularity`).
   // `#2277`: measured before the jump reads the foot, and stood after it, in the same pass.
