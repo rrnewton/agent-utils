@@ -1767,7 +1767,7 @@ pub trait Probe {
     /// could not be listed at all; the pass reports it and starts no episodes.
     fn observe(&mut self) -> Result<Vec<Observation>>;
     /// Cloud health rows from the pass's one bounded listing; reporting only.
-    fn cloud_health(&mut self) -> Vec<Value> {
+    fn cloud_health(&mut self, _deadline: Instant) -> Vec<Value> {
         Vec::new()
     }
     /// Every agent name currently registered, when the probe can list its registry.
@@ -5336,26 +5336,150 @@ fn coordinator_health_status(row: &Value, live: bool) -> String {
 /// listing is unproven, and nothing here starts an episode or effect.
 fn cloud_health_row(row: &Value) -> Value {
     let cloud = &row["cloud"];
-    let verdict = if !row["probe_error"].is_null() || cloud.is_null() {
+    let verdict = if (row["paused"] == true
+        && !matches!(
+            row["lifecycle"].as_str(),
+            Some("launch_failed" | "adopt_failed")
+        ))
+        || row["lifecycle"] == "stopped"
+    {
+        "idle-expected"
+    } else if !matches!(row["lifecycle"].as_str(), Some("running" | "starting")) {
+        // launch_failed, stopping and absent stay visible.
+        if matches!(
+            row["lifecycle"].as_str(),
+            Some("launch_failed" | "adopt_failed")
+        ) {
+            "failure-typed"
+        } else {
+            "unproven"
+        }
+    } else if !row["probe_error"].is_null() || cloud.is_null() {
         "unproven"
     } else if row["agent_status"] == "working" {
         "working"
-    } else {
+    } else if matches!(
+        row["agent_status"].as_str(),
+        Some("failed" | "error" | "dead")
+    ) || matches!(cloud["last_outcome"].as_str(), Some("failed" | "error"))
+    {
+        "failure-typed"
+    } else if matches!(row["agent_status"].as_str(), Some("idle" | "done")) {
         "healthy"
+    } else {
+        "unproven"
     };
     json!({
         "agent": row["name"], "coordinator": false, "status": row["agent_status"],
         "verdict": verdict, "cause": Value::Null, "transcript_status": "unproven",
         "turn_error": Value::Null, "queue_waiting": row["queue_waiting"],
-        "cloud": cloud, "lifecycle": row["lifecycle"], "profile": row["profile"],
-        "model": row["effective_model"], "node": row["agentcloud"]["launch"]["node_id"],
+        "lifecycle": row["lifecycle"], "profile": row["profile"],
+        "model": row["effective_model"], "token": row["token"], "session_id": row["session_id"], "node": row["agentcloud"]["launch"]["node_id"],
         "harness": cloud["harness"], "last_activity_unix_ms": cloud["last_activity_unix_ms"],
         "probe_error": row["probe_error"],
-        "cloud_reporting": if cloud["last_activity_unix_ms"].is_null() { "partial" } else { "listing" },
-        "proof": {"typed_error": false, "delivered_after_completed": false,
+        "cloud_reporting": if ["harness","status","last_activity_unix_ms","activity","last_outcome"].iter().any(|k| cloud[*k].is_null()) { "partial" } else { "listing" },
+        "proof": {"typed_error": matches!(row["lifecycle"].as_str(), Some("launch_failed"|"adopt_failed")), "delivered_after_completed": false,
                   "no_completed_since": false, "grace_elapsed": false, "recheck": false},
-        "decision": "cloud reporting only; no episode or effect",
+        "decision": "cloud reporting only", "cloud": true,
     })
+}
+
+fn merge_cloud_turn(row: &mut Value, turn: &Value) {
+    row["transcript_status"] = json!("readable");
+    row["cloud_turn"] = turn["turn"].clone();
+    row["cause"] = turn["cause"].clone();
+    if matches!(turn["turn"].as_str(), Some("working")) {
+        row["verdict"] = json!("working");
+        row["cause"] = Value::Null;
+    } else if turn["turn"] == "waiting" {
+        row["verdict"] = json!("unproven");
+    } else if !turn["cause"].is_null() {
+        row["verdict"] = json!("failure-typed");
+        row["proof"]["typed_error"] = json!(true);
+    }
+}
+
+fn turnover_eligible(row: &Value) -> bool {
+    row["coordinator"] == true
+        && row["proof"]["recheck"] == true
+        && (row["cloud"] != true || row["proof"]["typed_error"] == true)
+}
+fn merge_cloud_coordinator(first: &mut Value, cloud: Value) {
+    first["cloud"] = json!(true);
+    if matches!(
+        first["status"].as_str(),
+        Some("gone" | "paused" | "move-pending" | "turning-over" | "taken-over")
+    ) {
+        first["cloud_evidence"] = cloud;
+        return;
+    }
+    first["verdict"] = cloud["verdict"].clone();
+    first["cause"] = cloud["cause"].clone();
+    first["transcript_status"] = cloud["transcript_status"].clone();
+    first["proof"]["typed_error"] = cloud["proof"]["typed_error"].clone();
+    first["decision"] = json!(if matches!(
+        cloud["verdict"].as_str(),
+        Some("failure-typed" | "delivered-no-turn" | "unreachable")
+    ) {
+        "dry-run: notify only; would not restart (recheck missing, unattended mode does not exist)"
+    } else {
+        "none"
+    });
+    first["cloud_evidence"] = cloud;
+}
+fn tail_order(rows: &mut [Value], cursor: &mut usize, coordinator: &str) {
+    let count = rows.len().max(1);
+    rows.sort_by(|a, b| a["agent"].as_str().cmp(&b["agent"].as_str()));
+    rows.rotate_left(*cursor % count);
+    rows.sort_by_key(|r| r["agent"] != coordinator);
+}
+
+fn check_deadline(started: Instant, budget: Option<Duration>) -> Option<Instant> {
+    budget.map(|b| started + b)
+}
+fn run_cloud_tails(
+    rows: &mut [Value],
+    cursor: &mut usize,
+    coordinator: &str,
+    deadline: Instant,
+    mut fetch: impl FnMut(&str, &Value) -> Option<Result<Value>>,
+) {
+    tail_order(rows, cursor, coordinator);
+    let mut budget = 2;
+    let mut spent = false;
+    for row in rows.iter_mut() {
+        if budget == 0 || Instant::now() >= deadline {
+            break;
+        }
+        if !matches!(row["verdict"].as_str(), Some("unproven" | "failure-typed"))
+            || !matches!(row["lifecycle"].as_str(), Some("running" | "starting"))
+        {
+            continue;
+        }
+        let name = row["agent"].as_str().unwrap_or_default().to_owned();
+        let Some(result) = fetch(&name, row) else {
+            break;
+        };
+        budget -= 1;
+        spent = true;
+        match result {
+            Ok(turn) => merge_cloud_turn(row, &turn),
+            Err(e) => {
+                row["cloud_fetch_error"] =
+                    json!(crate::harness::transcript::TurnError::short(&e.to_string()))
+            }
+        }
+    }
+    for row in rows.iter_mut() {
+        if let Some(o) = row.as_object_mut() {
+            o.remove("token");
+            o.remove("session_id");
+        }
+    }
+    if spent {
+        *cursor += 1;
+    }
+    rows.sort_by(|a, b| a["agent"].as_str().cmp(&b["agent"].as_str()));
 }
 
 fn health_row(row: &Observation, coordinator: bool, now: f64) -> Value {
@@ -5503,7 +5627,14 @@ fn health_sweep(
         rows.push(health_row(row, true, now));
     }
     rows.extend(observations.iter().map(|row| health_row(row, false, now)));
-    rows.extend(probe.cloud_health());
+    for cloud in probe.cloud_health(Instant::now() + Duration::from_secs(30)) {
+        if let Some(first) = rows.first_mut().filter(|r| r["agent"] == cloud["agent"]) {
+            // One coordinator row, with its cloud evidence attached.
+            merge_cloud_coordinator(first, cloud);
+        } else {
+            rows.push(cloud);
+        }
+    }
     // Recheck proof: the same coordinator finding five minutes later.
     // A first finding schedules that recheck instead of consuming the hour.
     let mut recheck_due = false;
@@ -5603,6 +5734,7 @@ fn health_sweep(
     if let Some(monitor) = &options.health_monitor {
         let monitor_ok = rows.iter().any(|r| {
             r["agent"] == monitor.as_str()
+                && r["cloud"] != true
                 && matches!(
                     r["verdict"].as_str(),
                     Some("working" | "idle-expected" | "healthy")
@@ -5617,12 +5749,16 @@ fn health_sweep(
         });
         let lanes = rows
             .iter()
-            .filter(|r| r["coordinator"] != true && r["verdict"] == "failure-typed")
+            .filter(|r| {
+                r["coordinator"] != true && r["cloud"] != true && r["verdict"] == "failure-typed"
+            })
             .count();
         if monitor_ok && (coord || lanes >= 2) && !options.check_only {
             let fingerprint = findings
                 .iter()
-                .filter(|r| r["verdict"] != "unproven")
+                .filter(|r| {
+                    r["verdict"] != "unproven" && (r["cloud"] != true || r["coordinator"] == true)
+                })
                 .map(|r| r["agent"].to_string())
                 .collect::<Vec<_>>()
                 .join(",");
@@ -5631,7 +5767,7 @@ fn health_sweep(
                 .get(&fingerprint)
                 .is_none_or(|at| now - at >= 21600.0)
             {
-                let text = format!("[agentctl health monitor] Sweep findings {fingerprint}. Read status, panes and transcript tails read-only first; report to a healthy coordinator or prepare a rescue brief and stop. Do not stop, restart, designate, or answer approvals. Rows: {}", json!(findings));
+                let text = format!("[agentctl health monitor] Sweep findings {fingerprint}. Read status, panes and transcript tails read-only first; report to a healthy coordinator or prepare a rescue brief and stop. Do not stop, restart, designate, or answer approvals. Rows: {}", json!(findings.iter().filter(|r| r["cloud"] != true || r["coordinator"] == true).collect::<Vec<_>>()));
                 wake = match notifier.notify_expiring(
                     monitor,
                     &text,
@@ -5653,9 +5789,9 @@ fn health_sweep(
         let owed = state.health_turnover_owed.values().next().cloned();
         if let Some(row) = rows
             .first()
-            .filter(|r| r["coordinator"] == true && r["proof"]["recheck"] == true)
+            .filter(|r| turnover_eligible(r))
             .cloned()
-            .or(owed)
+            .or(owed.filter(turnover_eligible))
         {
             let name = row["agent"].as_str().unwrap_or_default().to_owned();
             if !options.check_only
@@ -9460,6 +9596,7 @@ pub struct ManagedProbe<'a, A: ManagedApi + ?Sized> {
     /// kept even when the pass ends in the all-gone error.
     bridge_roster: Vec<BridgeRosterFact>,
     cloud_health_latest: Vec<Value>,
+    cloud_cursor: usize,
 }
 
 impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
@@ -9486,6 +9623,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedProbe<'a, A> {
             coordinator_observation_latest: None,
             bridge_roster: Vec::new(),
             cloud_health_latest: Vec::new(),
+            cloud_cursor: 0,
         }
     }
 
@@ -10305,7 +10443,26 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     fn coordinator_observation(&mut self) -> Option<Observation> {
         self.coordinator_observation_latest.clone()
     }
-    fn cloud_health(&mut self) -> Vec<Value> {
+    fn cloud_health(&mut self, deadline: Instant) -> Vec<Value> {
+        let client = self.client;
+        let registry = self.registry.clone();
+        run_cloud_tails(
+            &mut self.cloud_health_latest,
+            &mut self.cloud_cursor,
+            &self.coordinator.clone(),
+            deadline,
+            |name, row| {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let manager = ManagedAgents::new(client, &registry)
+                    .ok()?
+                    .with_cloud_list_timeout(remaining.min(Duration::from_secs(15)));
+                Some(manager.cloud_health_turn(
+                    name,
+                    row["token"].as_str(),
+                    row["session_id"].as_str(),
+                ))
+            },
+        );
         self.cloud_health_latest.clone()
     }
 
@@ -10521,7 +10678,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     fn observe(&mut self) -> Result<Vec<Observation>> {
         self.bridge_roster = Vec::new();
         let started = Instant::now();
-        let deadline = self.budget.map(|budget| started + budget);
+        let deadline = check_deadline(started, self.budget);
         self.client.begin_pass(deadline);
         let cloud_timeout = deadline.map_or(PASS_CLOUD_TIMEOUT, |deadline| {
             PASS_CLOUD_TIMEOUT.min(deadline.saturating_duration_since(started))
@@ -14688,8 +14845,161 @@ mod tests {
             "probe_error":null,"agentcloud":{"launch":{"node_id":"node-a"}}}));
         assert_eq!(cloud["verdict"], "healthy");
         assert_eq!(cloud["cloud_reporting"], "partial");
+        for (life, want) in [
+            ("launch_failed", "failure-typed"),
+            ("adopt_failed", "failure-typed"),
+            ("stopping", "unproven"),
+            ("stopped", "idle-expected"),
+        ] {
+            assert_eq!(
+                cloud_health_row(&json!({"name":"x","lifecycle":life}))["verdict"],
+                want,
+                "{life}"
+            );
+        }
         assert_eq!(
-            cloud_health_row(&json!({"name":"x","probe_error":"list failed"}))["verdict"],
+            cloud_health_row(&json!({"name":"x"}))["verdict"],
+            "unproven"
+        );
+        assert_eq!(
+            cloud_health_row(
+                &json!({"name":"x","lifecycle":"running","agent_status":"working",
+            "cloud":{"last_outcome":"failed"},"probe_error":null})
+            )["verdict"],
+            "working",
+            "listing working wins over stale failed outcome"
+        );
+        let mut row = cloud_health_row(
+            &json!({"name":"x","lifecycle":"running","probe_error":"list failed"}),
+        );
+        merge_cloud_turn(&mut row, &json!({"turn":"working","cause":"failed"}));
+        assert_eq!(row["verdict"], "working");
+        assert_eq!(row["cause"], Value::Null, "open run beats older failure");
+        let cloud_row = |typed: bool, verdict: &str| {
+            json!({"coordinator":true,"cloud":true,
+            "verdict":verdict,"proof":{"recheck":true,"typed_error":typed}})
+        };
+        assert!(!turnover_eligible(&cloud_row(false, "failure-typed")));
+        assert!(turnover_eligible(&cloud_row(true, "failure-typed")));
+        assert!(!turnover_eligible(&cloud_row(false, "unreachable")));
+        let mut first = json!({"agent":"c","status":"gone","verdict":"unreachable","proof":{}});
+        merge_cloud_coordinator(
+            &mut first,
+            cloud_health_row(&json!({"name":"c","lifecycle":"stopped"})),
+        );
+        assert_eq!(
+            first["verdict"], "unreachable",
+            "observation lifecycle wins"
+        );
+        let mut taken =
+            json!({"agent":"c","status":"taken-over","verdict":"idle-expected","proof":{}});
+        merge_cloud_coordinator(
+            &mut taken,
+            cloud_health_row(
+                &json!({"name":"c","lifecycle":"running","agent_status":"idle","cloud":{},"probe_error":null}),
+            ),
+        );
+        assert_eq!(taken["verdict"], "idle-expected");
+        for state in [
+            "gone",
+            "paused",
+            "move-pending",
+            "turning-over",
+            "taken-over",
+        ] {
+            let mut first =
+                json!({"agent":"c","status":state,"verdict":"idle-expected","proof":{}});
+            merge_cloud_coordinator(
+                &mut first,
+                cloud_health_row(&json!({"name":"c","lifecycle":"launch_failed"})),
+            );
+            assert_eq!(first["verdict"], "idle-expected", "{state}");
+        }
+        let mut rows: Vec<Value> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| json!({"agent":n}))
+            .collect();
+        let mut cursor = 0;
+        tail_order(&mut rows, &mut cursor, "c");
+        assert_eq!(rows[0]["agent"], "c", "coordinator pinned");
+        assert_eq!(cursor, 0, "cursor moves only for tails spent");
+        let started = Instant::now();
+        assert_eq!(
+            check_deadline(started, Some(Duration::from_secs(60))),
+            Some(started + Duration::from_secs(60)),
+            "no reserve"
+        );
+        // One step per spent sweep reaches every lane.
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..4 {
+            tail_order(&mut rows, &mut cursor, "c");
+            seen.insert(rows[1]["agent"].as_str().unwrap_or_default().to_owned());
+            cursor += 1; // a tail was spent
+        }
+        assert!(seen.len() >= 3, "rotation coverage {seen:?}");
+        let mut rows: Vec<Value> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| {
+                json!({
+            "agent":n,"lifecycle":"running","verdict":if *n=="b" {"healthy"} else {"unproven"},
+            "proof":{}})
+            })
+            .collect();
+        let mut cursor = 0;
+        let mut fetched = Vec::new();
+        for _ in 0..4 {
+            run_cloud_tails(
+                &mut rows,
+                &mut cursor,
+                "a",
+                Instant::now() + Duration::from_secs(30),
+                |n, _| {
+                    fetched.push(n.to_owned());
+                    Some(Ok(json!({"turn":"idle","cause":null})))
+                },
+            );
+            for r in &mut rows {
+                if r["agent"] != "b" {
+                    r["verdict"] = json!("unproven");
+                }
+            }
+        }
+        assert!(
+            fetched.contains(&"d".to_owned()),
+            "d not starved {fetched:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["agent"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d"]
+        );
+        let mut typed = json!({"agent":"c","status":"idle","verdict":"unproven","proof":{}});
+        let mut failed = cloud_health_row(&json!({"name":"c","lifecycle":"launch_failed"}));
+        failed["agent"] = json!("c");
+        merge_cloud_coordinator(&mut typed, failed);
+        assert_eq!(typed["proof"]["typed_error"], true, "proof survives merge");
+        assert_eq!(
+            cloud_health_row(
+                &json!({"name":"x","lifecycle":"running","agent_status":"idle",
+            "cloud":{"last_outcome":"failed-ish"},"probe_error":null})
+            )["verdict"],
+            "healthy"
+        );
+        assert_eq!(
+            cloud_health_row(&json!({"name":"s","lifecycle":"stopped"}))["verdict"],
+            "idle-expected"
+        );
+        assert_eq!(
+            cloud_health_row(
+                &json!({"name":"f","lifecycle":"running","agent_status":"failed","cloud":{},"probe_error":null})
+            )["verdict"],
+            "failure-typed"
+        );
+        assert_eq!(
+            cloud_health_row(
+                &json!({"name":"x","lifecycle":"running","probe_error":"list failed"})
+            )["verdict"],
             "unproven"
         );
         for status in ["dead", "unreachable"] {

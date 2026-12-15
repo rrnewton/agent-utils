@@ -5,6 +5,40 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.22.0] - 2026-12-15
+
+### Added
+
+- Budgeted cloud journal health (#3100 agentctl-rescue-agent):
+  suspicious cloud lanes get at most two journal tails per pass,
+  reported as turn and typed cause with no episode or effect. The
+  tails run in the sweep itself under one shared budget, rotate
+  across lanes from a stable order, and the cursor advances only
+  for tails actually spent, so ordinary passes reserve no sweep
+  time they won't use.
+
+### Fixed
+
+- Cloud health verdicts distinguish stopped, paused, failed and
+  unknown lanes without duplicating the coordinator. An open cloud
+  journal run wins over a stale outcome, only exact failed or
+  error outcomes type a failure, a waiting journal stays unproven
+  rather than working, and run closure uses only the validated
+  run id from frames that carry their sequence and outcome.
+- Cloud evidence decides cloud coordinators, while lifecycle
+  observation states win the merge: stopped coordinators stay
+  expected, stopping ones stay unproven and spend no tail, and
+  turnover always needs typed journal or lifecycle proof, never
+  unreachability alone. Cloud rows neither wake the monitor nor
+  qualify it, a cloud coordinator wakes with its one row and earns
+  the first journal tail, and record tokens never leave the health
+  check.
+- Journal tails recheck lifecycle and record session after
+  reloading the record, and they run only for running or starting
+  records. Assembly squashed the lane's eighteen intermediate
+  version entries (0.10.4 through 0.11.16) into this one and
+  renumbered it by landing order.
+
 ## [0.21.0] - 2026-12-15
 
 ### Changed

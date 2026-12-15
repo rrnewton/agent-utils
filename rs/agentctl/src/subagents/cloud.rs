@@ -606,6 +606,24 @@ pub(super) fn reply_text_from_history(jsonl: &str) -> String {
 
 /// The journal event kinds that say whether a session's turn runs (#902
 /// cloud-coordinator-reminders), as `agentcloudctl history --type` takes them.
+pub(crate) fn cloud_identity_ok(token: Option<&str>, record: &str) -> bool {
+    token.is_some_and(|t| t == record)
+}
+pub(crate) fn valid_cloud_journal(raw: &str) -> bool {
+    !raw.trim().is_empty()
+        && raw.lines().filter(|l| !l.trim().is_empty()).all(|l| {
+            serde_json::from_str::<Value>(l).is_ok_and(|f| {
+                f["seq"].as_u64().is_some()
+                    && TURN_EVENTS.split(',').any(|t| f["event"]["type"] == t)
+                    && (!matches!(
+                        f["event"]["type"].as_str(),
+                        Some("run_started" | "run_finished")
+                    ) || f["ctx"]["run"].as_u64().is_some())
+                    && (f["event"]["type"] != "run_finished"
+                        || f["event"]["outcome"]["outcome"].is_string())
+            })
+        })
+}
 const TURN_EVENTS: &str = "run_started,run_finished,user_input,input_applied";
 /// How many of the newest [`TURN_EVENTS`] are read.
 const TURN_EVENTS_READ: &str = "200";
@@ -632,7 +650,7 @@ fn turn_from_history(raw: &str) -> &'static str {
                 }
             }
             Some("run_finished") => {
-                if let Some(run) = event["run"].as_u64() {
+                if let Some(run) = frame["ctx"]["run"].as_u64() {
                     open.remove(&run);
                 }
                 finished_at = finished_at.max(seq.unwrap_or(0));
@@ -2021,7 +2039,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let run = run_tool(
             &executable,
             &with_endpoint(words, &endpoint),
-            control_timeout(),
+            self.cloud_list_timeout.unwrap_or_else(control_timeout),
             self.child_session(),
         )?;
         if run.code != Some(0) {
@@ -2345,6 +2363,45 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Herdr never reports as a harness). Only the identity fields the
     /// bridge compares are promised; `agent` stays `None`.
     /// [`turn_from_history`] for cloud `record`'s session, or why its history is unreadable.
+    /// Budgeted cloud health turn (#3100): journal turn plus typed cause.
+    pub(crate) fn cloud_health_turn(
+        &self,
+        name: &str,
+        token: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        let record = self.load(name)?;
+        if !cloud_identity_ok(token, &record.token) {
+            return Err(fail("cloud record was replaced since the listing"));
+        }
+        if !matches!(record.lifecycle.as_str(), "running" | "starting") {
+            return Err(fail("cloud record is no longer running"));
+        }
+        let session = self.cloud_session_of(&record)?;
+        if session_id.is_none_or(|s| s != session) {
+            return Err(fail("cloud session was rebound since the listing"));
+        }
+        let endpoint = self.cloud_endpoint(&record)?;
+        let raw = self.session_history(
+            session,
+            Some(&endpoint),
+            &["--raw", "--type", TURN_EVENTS, "--last", TURN_EVENTS_READ],
+        )?;
+        if !valid_cloud_journal(&raw) {
+            return Err(fail("cloud journal has no parseable frame"));
+        }
+        let cause = raw
+            .lines()
+            .filter(|l| valid_cloud_journal(l))
+            .rev()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .find(|f| f["event"]["type"] == "run_finished")
+            .and_then(|f| f["event"]["outcome"]["outcome"].as_str().map(str::to_owned))
+            .filter(|o| matches!(o.as_str(), "failed" | "error"));
+        let validated: Vec<&str> = raw.lines().filter(|l| valid_cloud_journal(l)).collect();
+        Ok(json!({"turn": turn_from_history(&validated.join("\n")), "cause": cause}))
+    }
+
     fn cloud_turn(&self, record: &AgentRecord) -> Result<&'static str> {
         let session = self.cloud_session_of(record)?;
         let endpoint = self.cloud_endpoint(record)?;
@@ -3958,6 +4015,14 @@ exit 0
 
     #[test]
     fn a_session_turn_is_read_from_its_run_and_input_events() {
+        assert!(!valid_cloud_journal("{}"));
+        assert!(!valid_cloud_journal(r#"{"event":{"type":"run_finished"}}"#));
+        assert!(!valid_cloud_journal(
+            r#"{"seq":1,"event":{"type":"run_finished","outcome":{"outcome":"failed"}}}"#
+        ));
+        assert!(!cloud_identity_ok(None, "tok"));
+        assert!(!cloud_identity_ok(Some("old"), "tok"));
+        assert!(cloud_identity_ok(Some("tok"), "tok"));
         // #902 cloud-coordinator-reminders.
         let frame = |seq: u64, event: Value, run: Option<u64>| {
             let mut frame = json!({"frame": "durable", "seq": seq, "event": event});
@@ -4000,6 +4065,35 @@ exit 0
         assert_eq!(turn_from_history(&lines(&[&input, &finished])), "idle");
         let later = frame(790, json!({"type": "user_input", "text": "next"}), None);
         assert_eq!(turn_from_history(&lines(&[&finished, &later])), "waiting");
+        let mismatched = frame(
+            781,
+            json!({"type":"run_finished","run":10,"outcome":{"outcome":"completed"}}),
+            Some(99),
+        );
+        assert_eq!(
+            turn_from_history(&lines(&[&input, &started, &applied, &mismatched])),
+            "working",
+            "ctx.run closes, not event.run"
+        );
+        // Lifecycle and rebind refusals through a real record.
+        let fixture = Fixture::new();
+        fixture.list_row(false);
+        fixture.start(None).unwrap();
+        let manager = fixture.manager();
+        let record = manager.load("sub-worker").unwrap();
+        assert!(manager
+            .cloud_health_turn("sub-worker", Some(&record.token), Some("other"))
+            .unwrap_err()
+            .to_string()
+            .contains("rebound"));
+        let mut stopped = record.clone();
+        stopped.lifecycle = "stopping".into();
+        manager.save(&stopped).unwrap();
+        assert!(manager
+            .cloud_health_turn("sub-worker", Some(&record.token), None)
+            .unwrap_err()
+            .to_string()
+            .contains("no longer running"));
     }
 
     #[test]

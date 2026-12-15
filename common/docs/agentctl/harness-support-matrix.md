@@ -1590,7 +1590,9 @@ whose verified status still says working.
   to the sweep: a dead or unreachable headless coordinator reads
   gone (#3100), and a live one's event log gives the sweep the same
   typed-failure finding a lane gets, its notice riding the sweep
-  rather than an episode of its own.
+  rather than an episode of its own. Cloud health lanes report
+  listing and budgeted journal turns; lanes drive no wake, while a
+  rechecked cloud coordinator needs typed proof for turnover.
 
 ### Raw messages (no sender header)
 
