@@ -43,7 +43,8 @@ Client options on submit/status/queue/cancel/wait/collect/health: either
   --backend-config FILE  HTCondor coordinator config (see farmd htcondor --help)
 or the reference server's (ping and worker take these only):
   --server ADDR       default 127.0.0.1:7411, or unix:/abs/path
-  --token-file FILE   mode-600 token file (required; tokens never ride argv)
+  --token-file FILE   mode-600 token file (required, never argv; keep it in
+                      ~/.local/state/farmd/credentials/, mode 700)
   --server-key HEX    pinned server public key (required; farmd identity)
 ";
 
@@ -59,13 +60,16 @@ fn on_path(name: &str) -> bool {
 
 fn help(cmd: &str) -> Option<&'static str> {
     Some(match cmd {
-        "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=w1.token; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     mkdir -p \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Tokens do not expire. Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
-        "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token.\n",
+        "token" => "farmd token mint --state DIR --id ID --role submitter|worker|admin\nfarmd token list --state DIR\nfarmd token revoke --state DIR --id ID\n  Mint prints a 256-bit token once; only its SHA-256 is stored under\n  DIR/tokens/, and an existing ID refuses as token-exists. Never redirect\n  a mint straight at a token file: the shell truncates that file before\n  farmd can refuse, and the token cannot be recovered from its hash.\n  Refuse an existing destination, mint to a fresh temporary file in the\n  same directory, and move it into place only on success (replace DIR):\n    (set -eu; f=\"$HOME/.local/state/farmd/credentials/w1.token\"; [ ! -e \"$f\" ]; [ ! -L \"$f\" ]\n     install -d -m 700 \"$(dirname \"$f\")\"; tmp=$(mktemp \"$f.tmp.XXXXXX\")\n     if farmd token mint --state DIR --id w1 --role worker >\"$tmp\"\n     then chmod 600 \"$tmp\" && mv \"$tmp\" \"$f\"\n     else rm -f \"$tmp\"; exit 1; fi)\n  Credentials are state, not configuration: tokens belong in\n  ~/.local/state/farmd/credentials/ (directory 700, files 600), never\n  ~/.config, which home directory sync is built to carry; the non-secret\n  worker config stays there. .local/state is a convention, not a\n  guarantee: before minting, verify the credentials directory and the\n  server state (identity included) are local and excluded from home\n  directory sync, shared filesystems, and unchosen archives. Farmd\n  cannot detect sync. A token that has been synced or archived is\n  revoked and re-minted, never just moved. Tokens do not expire.\n  Revoke refuses new requests at once; it does not\n  stop a running attempt. A lost token file means drain, revoke, mint a\n  new token, and restart the client with the new file.\n",
+        "identity" => "farmd identity --state DIR\n  Prints the server Ed25519 public key (64 hex), creating the mode-600\n  private identity in DIR on first use. Pin it on every client:\n  --server-key HEX. Clients verify a fresh nonce signature before\n  sending any token. Verify DIR is local and excluded from home\n  directory sync, shared filesystems, and unchosen archives.\n",
         "serve" => "farmd serve --state DIR [--listen 127.0.0.1:7411] [--lease-ms 15000]\n            [--protected-after-ms 1800000] [--log-cap-bytes 8388608]\n            [--artifact-cap-bytes 67108864] [--connection-deadline-ms 30000]\n            [--worker-stale-ms 60000] [--class-credit ci=7200000]...\n            [--max-queued-jobs 1000] [--max-active-per-submitter 500]\n            [--max-state-bytes 68719476736] [--retain-terminal-jobs 1000]\n            [--attempt-grace-ms 3600000]\n  Numeric loopback or unix:/abs/path only: anything else refuses by\n  name. Port 0 picks a free port. Prints one JSON line {\"listening\":...,\"state\":...,\"server_key\":...}. Class credits\n  (ms subtracted from submission time) default ci 7200000, benchmark 3600000,\n  batch 600000, backfill 0; aged protection is decided before credits.\n",
         "worker" => "farmd worker --config FILE --server ADDR --server-key HEX --token-file FILE\n  Strict JSON config: state_dir, slots, cpus, memory_bytes, disk_bytes,\n  labels [], veto_file null, allowed_submitters [], poll_ms 500, renew_ms 5000, setup_timeout_secs 600, bundle_cache_bytes 0 (off; opt-in pull-worker\n  bundle-cache quota in bytes, at most disk_bytes),\n  profiles {name: {argv: [...{checkout} {work} {job_id}...], classes: [...],\n  executor {kind host|podman|docker|oci-runner, image name@sha256:<64hex>,\n  binary, pids 512, storage_root, devices []}, network none|egress|host, cpuset false}}.\n  devices is default-empty explicit grants, today only\n  [{\"path\": \"/dev/kvm\", \"access\": \"rw\"}] on ungoverned rootless\n  podman at network none; no privileged, capability, seccomp, or\n  group field exists, and host/docker/oci-runner, egress/host,\n  governed, HTCondor, and CONTAINER_HOST refuse by name (the\n  snapshot withholds the label under a service, so no attempt is\n  burned), and a device grant requires non-empty\n  allowed_submitters. The\n  dev-kvm label is generated by a host probe that opens the device,\n  never typed. See farmd userguide.\n  CPU: quota+thread-cap env (OMP/RAYON/TOKIO/MAKEFLAGS etc at\n  ceil(millicores/1000)); nproc may report the host unless the profile\n  sets cpuset true (container or governed host only). Containers:\n  the profile network (none by default), no runtime socket, two host bind\n  mounts (/work rw, /checkout ro), a read-only root, a bounded tmpfs /tmp,\n  declared CPU/memory (8 MiB floor), and ungoverned no hard disk quota;\n  farmd never pulls or prunes an image.\n  An optional governor block (see farmd governor --help) makes host\n  profiles and podman network-none profiles (--cgroups=split inside the\n  job cgroup, ext4-image /work, 128 MiB of declared memory kept for the\n  runtime; docker/oci-runner and egress/host containers refuse)\n  foreground-aware; governed jobs declare memory and disk.\n  While veto_file exists the worker claims nothing. See farmd userguide.\n",
         "doctor" => "farmd doctor [--config FILE]\n  Runs no job, pulls nothing, starts no container; a governed config's
   ext4-image quota is proved by mounting one minimum-size image under
-  state_dir, O_TRUNC probe included, then removing it, so a FUSE stack
+  state_dir, O_TRUNC probe included, then removing it (an absent
+  state_dir is created mode 700, as the worker would; an existing
+  wider one is named state-permissions, neither chmodded nor probed
+  under, and the verdict is nonzero), so a FUSE stack
   that keeps stale tails refuses here instead of corrupting a build; it\n  also prints the resolved fuse2fs path (configured fuse2fs_path or PATH\n  discovery) and its bounded -V, which is a name, not a gate. With a\n  worker config, one report per profile executor (host, podman, docker,\n  oci-runner): version, rootless, storage root/driver, architecture, pinned\n  image presence, a configured device opened on the host (host open\n  only; in-container use is the recorded acceptance probe and the\n  job's own assertion), and the gaps it can see, by name. Without one, host\n  plus podman/docker on PATH. It does not prove SSH, the server, Git, a\n  profile program, or a real job. Docker is unproven live in this tree;\n  an oci-runner's jobs refuse (limits unenforced). Exits nonzero when\n  any report cannot run jobs.\n",
         "submit" => "farmd submit --idempotency-key K --profile P [--label L] [--class ci]\n             [--bundle FILE --commit FULL40 --tree FULL40] [--cpus 1]\n             [--memory-bytes 0] [--disk-bytes 0] [--exclusive] [--require L]...\n             [--cpu-millicores 500] [--network none|egress|host]\n             [--timeout-secs 3600] [--max-attempts 3] [--output RELPATH]...\n  Classes: ci benchmark batch backfill. No command, environment, or secret\n  may be submitted. A repeat key returns the same job; a changed body refuses.\n",
         "status" => "farmd status --job ID --server ADDR --server-key HEX --token-file FILE\n  The job record plus explain: why it waits, runs, or ended.\n",
@@ -76,7 +80,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "ping" => "farmd ping --server ADDR|unix:PATH --server-key HEX --token-file FILE\n  Any role; returns id, role, version, wire. Claims and reads nothing.\n",
         "health" => "farmd health [--format json] [--timeout-ms 2000] [--config WORKER.json]\n             (--backend-config FILE | --server ADDR --server-key HEX --token-file FILE)\n  One farmd/health/v1 JSON snapshot for a tray poll: job and worker counts,\n  storage, limits, the local governor when --config names one, named\n  problems, and a tray icon/summary/read-only action ids. --format is json\n  only (the default); --timeout-ms is the overall bound in milliseconds,\n  100..=10000. Exit 0 ok, 2 degraded, 3 unavailable, JSON on stdout in all\n  three; 1 is usage only, on stderr with no JSON. Read-only: no sweep,\n  retention, reconcile, probe, or doctor. Poll no oftener than every 5 s,\n  never overlap polls, back off on backend-busy/backend-timeout. It does\n  not prove a job can run, image presence, or worker-process liveness;\n  HTCondor jobs are as last reconciled. Example:\n    farmd health --config worker.json --server unix:/run/farmd.sock \\\n      --server-key HEX --token-file admin.token\n  See farmd userguide, Health and tray polling.\n",
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
-        "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n",
+        "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json (sibling container\n  or host), and leaves one result, log, and upload bundle.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmProfiles/FarmLabels attributes.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty, required (the\n  execute nodes of record; queue names a node whose ads disagree\n  in ambiguous_nodes), and quota is explicit policy. See\n  common/docs/farmd/HTCONDOR.md.\n",
         _ => return None,
     })
@@ -739,7 +743,7 @@ fn unit_templates(rest: &[String]) -> Result<(), String> {
     let host = o.get("ssh-host").unwrap_or("FARM_SERVER_SSH_ALIAS");
     let token = o
         .get("token-file")
-        .unwrap_or("%h/.config/farmd/worker.token");
+        .unwrap_or("%h/.local/state/farmd/credentials/worker.token");
     let key = o.get("server-key").unwrap_or("PINNED_SERVER_KEY_HEX");
     // The socket's own parent, and every interpolated value quoted as
     // one systemd word ($ doubled so it is not a variable; % stays, so
@@ -768,13 +772,13 @@ fn unit_templates(rest: &[String]) -> Result<(), String> {
 # farmd-server.service (server box; socket parent must be own mode 700)
 [Unit]
 Description=farmd queue server
+StartLimitIntervalSec=60
+StartLimitBurst=10
 [Service]
 ExecStartPre=/usr/bin/install -d -m 700 {parent_q}
 ExecStart={bin} serve --state {state} --listen {unix_socket}
 Restart=on-failure
 RestartSec=2
-StartLimitIntervalSec=60
-StartLimitBurst=10
 [Install]
 WantedBy=default.target
 
@@ -782,12 +786,12 @@ WantedBy=default.target
 [Unit]
 Description=farmd SSH stream-local tunnel
 After=network-online.target
+StartLimitIntervalSec=0
 [Service]
 ExecStartPre=/usr/bin/install -d -m 700 {parent_q}
 ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o StreamLocalBindUnlink=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -L {forward} {host}
 Restart=always
 RestartSec=5
-StartLimitIntervalSec=0
 [Install]
 WantedBy=default.target
 
@@ -796,13 +800,13 @@ WantedBy=default.target
 Description=farmd pull worker
 Requires=farmd-tunnel.service
 After=farmd-tunnel.service
+StartLimitIntervalSec=60
+StartLimitBurst=10
 [Service]
 Environment=PATH=/usr/local/bin:/usr/bin:/bin
 ExecStart={bin} worker --config {config} --server {unix_socket} --server-key {key} --token-file {token}
 Restart=on-failure
 RestartSec=2
-StartLimitIntervalSec=60
-StartLimitBurst=10
 # A governed worker re-execs into its own delegated scope; no Delegate=
 # here, and TimeoutStopSec must cover lease-bounded reports.
 TimeoutStopSec=30

@@ -1984,7 +1984,13 @@ pub fn ensure_scope(state_dir: &Path, args: &[String]) -> Result<(), String> {
 /// is really mounted once, at the minimum size under `state_dir`
 /// (where attempts live) and removed again: binaries resolving
 /// once read as healthy on a stack that ignored `O_TRUNC`, so
-/// doctor now claims only what the mount-time probe proved.
+/// doctor now claims only what the mount-time probe proved. The
+/// doctor layer owns the state root before probing: an absent one
+/// is created mode 700 exactly as the worker would, and an existing
+/// wider one is named `state-permissions` with a nonzero verdict,
+/// neither chmodded nor probed under. That check stays out of
+/// `probe_ext4_image`, whose test capability gates pass a shared
+/// scratch directory that is no state root.
 pub fn doctor_lines(
     r: &Resolved,
     cfg_milli: u64,
@@ -2004,7 +2010,8 @@ pub fn doctor_lines(
     let quota = if r.disk_quota == "none" {
         Ok("no hard disk quota".to_string())
     } else {
-        probe_ext4_image(state_dir, r.fuse2fs_path.as_deref())
+        secure_state_root(state_dir)
+            .and_then(|()| probe_ext4_image(state_dir, r.fuse2fs_path.as_deref()))
             .map(|()| "minimum image mounted, O_TRUNC probe passed".to_string())
     };
     let quota_ok = quota.is_ok();
@@ -2986,6 +2993,57 @@ mod tests {
             line.contains("disk-quota-unenforceable: fuse2fs_path"),
             "{line}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_creates_absent_state_700_and_names_a_wider_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("farmd-doctor-state-{}", unique_suffix()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A pin that is not there refuses the mount probe by name, so
+        // no correct FUSE stack (and no mount) is needed: the state
+        // root must be right whether the probe passes or refuses.
+        let mut r = resolved(
+            r#"{"profile":"devserver","disk_quota":"ext4-image",
+                "probe":{"kind":"file","path":"/nonexistent-farmd-doctor-probe"}}"#,
+        );
+        r.fuse2fs_path = Some(dir.join("absent-fuse2fs"));
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Absent: created 700, not umask-default, and the worker's
+        // own first check accepts it afterwards.
+        let state = dir.join("absent-state");
+        let (lines, healthy) = doctor_lines(&r, 4000, 1 << 30, false, &state);
+        assert!(!healthy, "the absent pin must refuse: {lines:?}");
+        assert_eq!(mode(&state), 0o700, "{lines:?}");
+        assert!(secure_state_root(&state).is_ok());
+        // Existing wider: named, nonzero, neither chmodded nor
+        // probed under (no probe directory was created in it).
+        let wide = dir.join("wide-state");
+        std::fs::create_dir(&wide).unwrap();
+        std::fs::set_permissions(&wide, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (lines, healthy) = doctor_lines(&r, 4000, 1 << 30, false, &wide);
+        assert!(!healthy, "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("state-permissions")),
+            "{lines:?}"
+        );
+        assert_eq!(mode(&wide), 0o755, "doctor must not chmod it");
+        assert_eq!(std::fs::read_dir(&wide).unwrap().count(), 0);
+        // Existing 700: probed as before (the pin refuses, not the
+        // state), mode untouched.
+        let (lines, _) = doctor_lines(&r, 4000, 1 << 30, false, &state);
+        assert!(
+            !lines.iter().any(|l| l.contains("state-permissions")),
+            "{lines:?}"
+        );
+        assert_eq!(mode(&state), 0o700);
+        // disk_quota none never probes and creates nothing, as before.
+        let mut none = r.clone();
+        none.disk_quota = "none".into();
+        let untouched = dir.join("none-state");
+        let _ = doctor_lines(&none, 4000, 1 << 30, false, &untouched);
+        assert!(!untouched.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

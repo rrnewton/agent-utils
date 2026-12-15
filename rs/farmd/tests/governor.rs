@@ -1158,3 +1158,102 @@ fn admission_refusals_requeue_without_consuming_an_attempt() {
         .0;
     assert_eq!(done["job"]["state"], "succeeded", "{done}");
 }
+
+/// Printed units, parsed as units and sections rather than searched
+/// as substrings: a start-limit key in the wrong section contains
+/// exactly the same substring as one in the right section, and
+/// systemd ignored `StartLimitIntervalSec` in `[Service]` (the
+/// burst there is a legacy key it still accepts) while the runbook
+/// promised a brake that could not trip. The token default is
+/// pinned here too: credentials are state, not synced config.
+#[test]
+fn unit_templates_start_limits_in_unit_and_token_in_state() {
+    let out = Command::new(BIN).arg("unit-templates").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    // (unit, [(section, [(key, value)])]) in printed order.
+    let mut units = Vec::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# farmd-") {
+            let name = rest.split_whitespace().next().unwrap();
+            units.push((format!("farmd-{name}"), Vec::new()));
+        } else if line.starts_with('[') && line.ends_with(']') {
+            units
+                .last_mut()
+                .unwrap()
+                .1
+                .push((line[1..line.len() - 1].to_string(), Vec::new()));
+        } else if !line.is_empty() && !line.starts_with('#') {
+            let (k, v) = line.split_once('=').unwrap();
+            units
+                .last_mut()
+                .unwrap()
+                .1
+                .last_mut()
+                .unwrap()
+                .1
+                .push((k.to_string(), v.to_string()));
+        }
+    }
+    let names: Vec<&str> = units.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "farmd-server.service",
+            "farmd-tunnel.service",
+            "farmd-worker.service"
+        ],
+        "{text}"
+    );
+    let get = |unit: &str, section: &str, key: &str| -> Vec<String> {
+        units
+            .iter()
+            .find(|(n, _)| n == unit)
+            .unwrap()
+            .1
+            .iter()
+            .filter(|(s, _)| s == section)
+            .flat_map(|(_, kv)| kv.iter())
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.clone())
+            .collect()
+    };
+    for (unit, interval, burst) in [
+        ("farmd-server.service", "60", Some("10")),
+        ("farmd-tunnel.service", "0", None),
+        ("farmd-worker.service", "60", Some("10")),
+    ] {
+        assert_eq!(
+            get(unit, "Unit", "StartLimitIntervalSec"),
+            [interval],
+            "{unit}:\n{text}"
+        );
+        assert_eq!(
+            get(unit, "Unit", "StartLimitBurst"),
+            burst.map(str::to_string).into_iter().collect::<Vec<_>>(),
+            "{unit}:\n{text}"
+        );
+        let service: Vec<&str> = units
+            .iter()
+            .find(|(n, _)| n == unit)
+            .unwrap()
+            .1
+            .iter()
+            .filter(|(s, _)| s == "Service")
+            .flat_map(|(_, kv)| kv.iter())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        assert!(
+            !service.iter().any(|k| k.starts_with("StartLimit")),
+            "{unit} [Service] {service:?}:\n{text}"
+        );
+    }
+    let exec = get("farmd-worker.service", "Service", "ExecStart");
+    assert_eq!(exec.len(), 1, "{text}");
+    assert!(
+        exec[0].contains("--token-file \"%h/.local/state/farmd/credentials/worker.token\"")
+            && exec[0].contains("--config \"%h/.config/farmd/worker.json\""),
+        "token in state, non-secret config in config: {exec:?}"
+    );
+    assert!(!text.contains(".config/farmd/worker.token"), "{text}");
+}

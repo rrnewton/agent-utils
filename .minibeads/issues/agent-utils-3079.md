@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - farmd
 created_at: 2026-12-15T07:45:31+00:00
-updated_at: 2026-12-15T07:45:31+00:00
+updated_at: 2026-12-15T08:17:20+00:00
 ---
 
 # Description
@@ -87,3 +87,33 @@ is for. If the fixer chooses it anyway, the issue records why.
   it creates an absent root 700 and refuses a wider one, so the
   runbook's doctor-then-worker order reads as safe on purpose.
 - Patch version bump and changelog line per `rs/farmd/AGENTS.md`.
+
+# Notes
+
+## Implementation note (2026-12-15, unrun)
+
+[spacecraft-preview] Implemented in farmd 0.10.1, with #3078
+farmd-credential-location and #3080 farmd-unit-startlimit; left open
+because no test, build, or gate was run (light checks only: rustfmt,
+`sh -n`, a static unit verify). `doctor_lines` now calls
+`secure_state_root(state_dir)` before `probe_ext4_image` on the
+ext4-image path only, so an absent root is created 700 whether the
+probe passes or refuses, an existing wider root returns the
+`state-permissions` error as the quota line with `quota_ok` false —
+the nonzero verdict — and is neither chmodded nor probed under, and
+`disk_quota: "none"` still creates nothing. `probe_ext4_image` itself
+is untouched, so the shared-scratch capability gates keep their
+contract. Doctor help, the user guide, and both operations passages
+(enrollment order and the mount probe) say so. The unrun unit test
+`doctor_creates_absent_state_700_and_names_a_wider_one` needs no FUSE
+stack: a pinned fuse2fs that is not there refuses the probe by name,
+and it covers the absent root (700, then accepted by the worker's own
+`secure_state_root`), an existing 755 root (named, unhealthy, mode
+untouched, no probe directory created), an existing 700 root, and
+`none` creating nothing. Risks until it runs: it does not set the
+process umask (parallel tests share one), so 700 is asserted under
+the suite's umask rather than a forced 022; and `doctor_lines` also
+runs `systemd-run --help` and the presence probe, here a file probe
+at an absent path, so a host where those behave unexpectedly could
+still surprise the test even though its assertions do not depend on
+them beyond the refusal verdict.

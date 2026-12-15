@@ -55,11 +55,52 @@ default. If a token file is lost, the token cannot be recovered from
 its hash: drain the worker, revoke that ID, mint a new token, and
 restart the client with the new file.
 
+Credentials are state, not configuration. Client tokens live in
+`~/.local/state/farmd/credentials/` — their own directory, mode 700,
+files mode 600 — never under `~/.config` and never inside the server
+state (identity and token hashes) or a worker `state_dir` (attempts
+and bundles). The non-secret worker config stays in `~/.config/farmd`,
+and the split is the point: config is meant to be carried between
+hosts, a bearer token is per-host and per-role, and one token per box
+only bounds a leak if the file actually stays on that box. Home
+directory sync is built to carry `~/.config`, and mode 600 does
+nothing against sync, which runs as the owner. `.local/state` is a
+convention, not a guarantee — some sync setups carry it too — so
+before minting, verify the credentials directory is on a local
+filesystem and excluded from home directory sync, shared filesystems,
+and archives or backups you have not chosen, and give the server
+state, identity included, the same check. Farmd cannot detect sync
+and does not pretend to. A token that has been in a synced or
+archived tree is revoked and re-minted to the new location, never
+just moved: moving the local file does not unreplicate anything
+(the migration below).
+
+Existing installs are not moved by code, and nothing in farmd moves,
+reads, or logs an existing token to migrate it. A token that has been
+in a synced or archived tree — or one you cannot prove was not — is
+compromised, not misplaced: drain, revoke, mint again to
+`~/.local/state/farmd/credentials/` (700/600, verified local and
+unsynced first), and restart, exactly as rotation below reads; delete
+the old local copy only after the revocation, knowing deletion
+unreplicates nothing. Only a token provably never synced, shared, or
+archived may simply be relocated there, its unit re-rendered (or its
+`--token-file` corrected) and reloaded. Check the server state and
+identity for the same exposure; a synced identity has no rotation
+command and is the owner decision the credential-leak entry names.
+`doctor` does not warn about a config-tree token: it takes only
+`--config` and knows no token path, and #3078
+farmd-credential-location records why that warning was declined
+rather than guessed at.
+
 ## Enroll a worker (manual)
 
-1. On the server, mint one token per box with that helper. Move a
-   worker token by SSH stdin, never argv or a shared filesystem; save it
-   mode 600 on the worker. Pin `farmd identity --state "$STATE"` output
+1. On the server, mint one token per box with that helper, after
+   verifying the credentials directory and server state are local and
+   excluded from sync, shared filesystems, and unchosen archives
+   (above). Move a worker token by SSH stdin, never argv or a shared
+   filesystem; save it mode 600 on the worker in
+   `~/.local/state/farmd/credentials/` (mode 700, likewise verified),
+   never `~/.config`. Pin `farmd identity --state "$STATE"` output
    out of band.
 2. Write the worker config with a non-empty `allowed_submitters`, local
    state, the veto file present, and (for a donor box) a governor profile
@@ -84,7 +125,11 @@ restart the client with the new file.
    server's live listening socket on the server box, even where the
    two defaults spell the same path on different machines. The state
    directory must be mode 700; farmd refuses a mode-755 one by name.
-4. `farmd doctor --config FILE`, then `farmd ping --server
+4. `farmd doctor --config FILE` — a governed config's probe writes
+   under `state_dir`, creates an absent root mode 700 as the worker
+   would, and names an existing wider one `state-permissions` with a
+   nonzero verdict, neither chmodding nor probing under it, so this
+   doctor-then-worker order is safe on purpose — then `farmd ping --server
    unix:/abs/path --server-key HEX --token-file FILE` with the worker
    token (claims nothing; substitute the forwarded socket, pinned key,
    and token file), then remove the veto and submit one small job.
@@ -159,7 +204,12 @@ Never install all three everywhere. Points the templates cannot decide:
   with no start limit, so a bad host key or credential is a journal
   line every 5 s rather than a failed unit; the server and worker
   restart on failure, at most 10 starts in 60 s, then stay failed until
-  `systemctl --user reset-failed` and a fresh start. The worker
+  `systemctl --user reset-failed` and a fresh start. The keys sit in
+  `[Unit]`, where systemd reads them; a unit installed from an older
+  template carries `StartLimitIntervalSec` in `[Service]`, where it
+  is ignored, and keeps that unbounded loop until it is re-rendered
+  and `systemctl --user daemon-reload`ed — farmd updates no unit
+  itself. The worker
   `Requires` the tunnel. A governed worker re-execs into its own delegated scope, and whether
   stopping its service stops that scope is one of the unverified gates
   above — after any stop, look for the scope, containers, and mounts
@@ -287,7 +337,10 @@ a box is trusted with it. Split on other Podman/crun versions, a cold
 store's runtime peak, and fuse2fs build performance are per-box trials,
 not claims. One measured fuse2fs stack ignored `O_TRUNC` outright, so
 `doctor` now mounts a minimum image under `state_dir` and probes
-truncation, and every attempt mount re-probes it: a box doctor refuses
+truncation (creating an absent state root mode 700 first, and
+refusing an existing wider one as `state-permissions` rather than
+probing under a root the worker would refuse), and every attempt
+mount re-probes it: a box doctor refuses
 for `disk-quota-unenforceable` runs no governed jobs until its stack is
 fixed — ungoverned is the interim workaround, and no mount option
 rescues that stack (`direct_io` is a libfuse 2 option it lacks, and
@@ -413,7 +466,7 @@ instead of widening the credential the standing poll carries.
 ```bash
 # On the server box; substitute its socket, pinned key, and admin token.
 farmd health --server unix:/run/user/UID/farmd/farmd.sock \
-  --server-key HEX --token-file "$HOME/.config/farmd/admin.token"
+  --server-key HEX --token-file "$HOME/.local/state/farmd/credentials/admin.token"
 ```
 
 Know what a green poll does not say. Health runs no doctor, presence
@@ -589,7 +642,11 @@ anything, and do not hand-edit state to make a refusal go away.
   A governed job meeting ENOSPC inside its own image is the quota
   working; the declaration was too small, which is the submitter's
   number to raise.
-- **Credential loss or leak.** A lost token file is unrecoverable from
+- **Credential loss or leak.** A token home directory sync, a shared
+  filesystem, or an unchosen archive has carried is a leak, however
+  tidy the local mode 600 looks: revoke and rotate it to the
+  credentials directory above, never just move it. A lost token file
+  is unrecoverable from
   its hash: drain, revoke, mint again, restart. A leaked worker token
   is revoked first and drained second if the leak is live, accepting
   that a running attempt's report then refuses; a leaked SSH credential
@@ -638,7 +695,10 @@ Before touching the box:
 Standing it up, each step from the sections above:
 
 - [ ] Same binary commit as the server; worker token minted
-      non-destructively, moved by SSH stdin, mode 600; server key pinned
+      non-destructively, moved by SSH stdin, mode 600 in
+      `~/.local/state/farmd/credentials/` (700, verified local and
+      excluded from sync and unchosen archives, server state too);
+      server key pinned
       out of band; non-empty `allowed_submitters`; veto present.
 - [ ] Image seeded into the profile's own storage, the digest this box
       actually holds pinned in a versioned profile, config id and

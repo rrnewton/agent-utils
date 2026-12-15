@@ -5,6 +5,42 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.10.1] - 2026-12-15
+
+### Fixed
+
+- Credentials are state, not configuration (#3078
+  farmd-credential-location). The unit template's token default, the
+  quickstart mint example and helper (destination directory 700
+  regardless of umask), the token and unit-template help, the user
+  guide, operations, and the installer's closing note now name one
+  location, `~/.local/state/farmd/credentials/` (directory 700, files
+  600), never `~/.config`, which home directory sync is built to
+  carry; the non-secret worker config stays there and the server
+  identity was already in state. `.local/state` is named a convention,
+  not a guarantee: credentials and server state must be verified
+  local and excluded from sync, shared filesystems, and unchosen
+  archives, and a synced or archived token is revoked and rotated,
+  not moved. Nothing in code moves an existing token, installed units
+  do not update themselves, and no doctor token warning was built —
+  doctor knows no token path, for the reason the issue records.
+- Governed `doctor` no longer creates the worker state it then makes
+  unusable (#3079 farmd-doctor-state-permissions). The doctor layer
+  creates an absent `state_dir` mode 700 before the mount probe and
+  names an existing wider one `state-permissions` with a nonzero
+  verdict, neither chmodding nor probing under it; `probe_ext4_image`
+  itself gains no state-root requirement, so the test capability
+  gates that probe under a shared scratch directory still run.
+- The printed units' restart brake can trip (#3080
+  farmd-unit-startlimit). `StartLimitIntervalSec` and `StartLimitBurst`
+  moved from `[Service]`, where systemd ignored the interval (the
+  burst is a legacy key still accepted there), to `[Unit]` in all
+  three units at the same values (server and worker 10 in 60 s, tunnel
+  unlimited), pinned by a structural test. Already-installed units
+  keep the ignored keys and the old token path until re-rendered and
+  `systemctl --user daemon-reload`ed; farmd installs and updates no
+  unit itself.
+
 ## [0.10.0] - 2026-12-14
 
 ### Added

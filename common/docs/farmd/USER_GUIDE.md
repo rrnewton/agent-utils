@@ -39,7 +39,20 @@ Run `farmd help <command>` for each command's exact options.
   never redirect a mint straight at an existing token file, because the
   shell truncates it before that refusal and the token cannot be recovered
   from its hash. Mint to a fresh temporary file and rename it only on
-  success (the quickstart has a helper).
+  success (the quickstart has a helper). Credentials are state, not
+  configuration: tokens belong in `~/.local/state/farmd/credentials/`
+  (directory 700, files 600), their own directory beside — never
+  inside — the server state and any worker `state_dir`, and never
+  under `~/.config`, which home directory sync is built to carry; the
+  non-secret worker config stays there, because config is meant to be
+  carried between hosts and a bearer token is per-host and per-role.
+  `.local/state` is a convention, not a guarantee: before minting,
+  verify the credentials directory and the server state (identity
+  included) are local and excluded from home directory sync, shared
+  filesystems, and unchosen archives. Farmd cannot detect sync, and
+  `doctor` knows no token path, so it checks no credential custody
+  (#3078 farmd-credential-location records why no warning was built).
+  A synced or archived token is revoked and re-minted, never moved.
   `token revoke --state DIR --id ID` revokes a token (records reload per
   transaction). Refusals name themselves: `missing-token`,
   `bad-token`, `wrong-role`, `not-your-job`.
@@ -108,7 +121,10 @@ Run `farmd help <command>` for each command's exact options.
   endpoint can neither erase live accounting nor spin refusals.
 - `doctor [--config FILE]` runs no job, pull, or container — a governed
   config's ext4-image quota is proved by mounting one minimum-size image
-  under `state_dir`, `O_TRUNC` probe included, then removing it, and
+  under `state_dir`, `O_TRUNC` probe included, then removing it (an
+  absent `state_dir` is created mode 700, as the worker would; an
+  existing wider one is named `state-permissions` with a nonzero
+  verdict, neither chmodded nor probed under), and
   prints the resolved `fuse2fs` path with its bounded `-V` (a name
   for the record, never a gate): per
   profile executor (or host plus Podman/Docker on `PATH`) it prints
@@ -719,7 +735,12 @@ port another local user could squat or relay, which is the shared-box
 trial shape; see OPERATIONS.md. `ping` proves connectivity for any role
 without claiming, `token list|revoke` operate under the transaction lock
 (revocation does not stop a running attempt — drain first), and
-`unit-templates` prints systemd user units without installing anything.
+`unit-templates` prints systemd user units without installing anything;
+its token default is `%h/.local/state/farmd/credentials/worker.token`
+(the non-secret config stays `%h/.config/farmd/worker.json`), and the
+start limits sit in `[Unit]`, where systemd reads them — 10 starts in
+60 s for server and worker, none for the tunnel. Installed units do
+not update themselves; re-render and `systemctl --user daemon-reload`.
 Claim errors back off to 30 s with one log line per streak.
 
 ## Health and tray polling

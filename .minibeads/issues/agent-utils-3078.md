@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - farmd
 created_at: 2026-12-15T07:45:31+00:00
-updated_at: 2026-12-15T07:45:31+00:00
+updated_at: 2026-12-15T08:17:20+00:00
 ---
 
 # Description
@@ -122,3 +122,41 @@ issue records why the defaults and docs alone were judged enough.
 - Patch version bump and changelog line per `rs/farmd/AGENTS.md`, since
   the printed template default changes; the changelog tells operators
   with installed units that their units do not update themselves.
+
+# Notes
+
+## Implementation note (2026-12-15, unrun)
+
+[spacecraft-preview] Implemented in farmd 0.10.1, with #3079
+farmd-doctor-state-permissions and #3080 farmd-unit-startlimit; left
+open because no test, build, or gate was run (light checks only:
+rustfmt, `sh -n`, a static unit verify, and a tree sweep showing the
+only `~/.config/farmd` paths left are the non-secret worker config).
+One location everywhere — `~/.local/state/farmd/credentials/`,
+directory 700, files 600: the unit-template `--token-file` default
+(pinned, with the config path, by the structural template test in
+`rs/farmd/tests/governor.rs`), token/identity/unit-template CLI help,
+the quickstart helper (`install -d -m 700`, so it also tightens an
+existing destination directory) and example, the user guide,
+operations enrollment, health poll, checklist, and credential-leak
+entry, and a one-line installer closing warning; the installer still
+installs no credential. Embedded quickstart and guide are symlinks to
+those sources, checked as such. Operations carries the migration:
+synced, archived, or unprovable tokens are drained, revoked, and
+re-minted, never moved; only a provably never-synced token may be
+relocated and re-rendered; no code moves, reads, or logs an existing
+token. The changelog says installed units do not update themselves.
+
+Doctor warning: declined, on purpose. Doctor takes only `--config`
+and knows no token path, so a warning needs either a new
+`--token-file` argument that exists solely to be warned about — and
+says nothing on every run that omits it, which is the run the runbook
+prescribes — or a name-only look at the legacy default directory,
+which misses every custom config-tree location, warns on a genuinely
+local config tree, and reads as custody checked when only one guessed
+path was. Either is false reassurance beside a boundary farmd cannot
+detect at all (sync itself), so the defaults, the verified-local
+warning at mint time, and the rotation migration are the fix, and the
+guide and runbook say plainly that doctor checks no credential
+custody. Unverified until the suite runs: the new test compiles and
+passes, and no printed surface was missed beyond the sweep above.

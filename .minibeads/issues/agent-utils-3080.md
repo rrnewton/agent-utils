@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - farmd
 created_at: 2026-12-15T07:45:31+00:00
-updated_at: 2026-12-15T07:45:31+00:00
+updated_at: 2026-12-15T08:17:20+00:00
 ---
 
 # Description
@@ -95,3 +95,32 @@ suite dependency.
   templates and still true word for word, and the changelog names the
   re-render-and-reload step for installed units.
 - Patch version bump and changelog line per `rs/farmd/AGENTS.md`.
+
+# Notes
+
+## Implementation note (2026-12-15, unrun)
+
+[spacecraft-preview] Implemented in farmd 0.10.1, with #3078
+farmd-credential-location and #3079 farmd-doctor-state-permissions;
+left open because no test, build, or gate was run. Both keys moved to
+`[Unit]` in all three units at the same values (server and worker
+`StartLimitIntervalSec=60` / `StartLimitBurst=10`, tunnel
+`StartLimitIntervalSec=0`, no burst); no `StartLimit` key remains in
+any `[Service]`. The unrun structural test
+`unit_templates_start_limits_in_unit_and_token_in_state` parses the
+printed output into units, sections, and keys and pins the above per
+unit, so the template as printed before this change fails it on
+section alone. The operations restart paragraph was re-read: its
+policy claims were already the intended ones and are now true of the
+printed units, and it and the changelog name the re-render plus
+`systemctl --user daemon-reload` step for installed units.
+
+Manual evidence, with its limit named: no binary was built, so the
+three units were extracted from the template string in
+`rs/farmd/src/cli.rs` with placeholders substituted by existing
+paths, and `systemd-analyze verify --user` (systemd 262) exited 0
+with no unknown-key or any other warning for the farmd units
+(unrelated ambient user-unit warnings on that host omitted). That is
+the template text verified, not the binary's printed output, and no
+unit was installed or started; whether a real refusing worker now
+stays failed after ten starts is unproven until a standing trial.

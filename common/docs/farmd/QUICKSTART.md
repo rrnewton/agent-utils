@@ -106,6 +106,27 @@ passes) — bake the runner into the image or a script file — and OCI
 `save`/`load` archive seeding changed the manifest digest in both
 recorded trials (OPERATIONS.md), so record the digest on the box that
 will run it.
+
+Credentials are state, not configuration. Client tokens live in
+`~/.local/state/farmd/credentials/` — their own directory, mode 700,
+files mode 600 — never under `~/.config` and never inside the server
+state (identity and token hashes) or a worker `state_dir` (attempts
+and bundles). The non-secret worker config stays in `~/.config/farmd`,
+and the split is the point: config is meant to be carried between
+hosts, a bearer token is per-host and per-role, and one token per box
+only bounds a leak if the file actually stays on that box. Home
+directory sync is built to carry `~/.config`, and mode 600 does
+nothing against sync, which runs as the owner. `.local/state` is a
+convention, not a guarantee — some sync setups carry it too — so
+before minting, verify the credentials directory is on a local
+filesystem and excluded from home directory sync, shared filesystems,
+and archives or backups you have not chosen, and give the server
+state, identity included, the same check. Farmd cannot detect sync
+and does not pretend to. A token that has been in a synced or
+archived tree is revoked and re-minted to the new location, never
+just moved: moving the local file does not unreplicate anything
+(OPERATIONS.md has the migration).
+
 When you follow it, mint tokens non-destructively — a plain
 `farmd token mint ... > me.token` truncates the only copy before a rerun
 is refused:
@@ -117,16 +138,18 @@ mint_token() {
   if [ -e "$file" ] || [ -L "$file" ]; then
     echo "refusing to replace $file" >&2; return 1
   fi
-  mkdir -p "$(dirname "$file")" || return 1
+  install -d -m 700 "$(dirname "$file")" || return 1
   tmp=$(mktemp "$file.tmp.XXXXXX") || return 1
   if farmd token mint --state "$STATE" --id "$id" --role "$role" >"$tmp"; then
     chmod 600 "$tmp" && mv "$tmp" "$file"
   else rm -f "$tmp"; return 1; fi
 }
-mint_token me submitter "$HOME/.config/farmd/me.token"
+mint_token me submitter "$HOME/.local/state/farmd/credentials/me.token"
 ```
 
-Call it once per identity, with that identity's role and file, and run
+The helper creates (or tightens) the destination directory to mode
+700 regardless of umask. Call it once per identity, with that
+identity's role and file under `~/.local/state/farmd/credentials/`, and run
 mints for one destination sequentially: the check-then-rename is not
 atomic against a concurrent writer of the same file.
 

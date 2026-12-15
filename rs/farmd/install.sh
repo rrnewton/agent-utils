@@ -126,4 +126,5 @@ case :${PATH:-}: in
   *) echo "farmd install: note: $PREFIX/bin is not on PATH" >&2 ;;
 esac
 echo "installed $PREFIX/bin/farmd; operations: $PREFIX/share/farmd/OPERATIONS.md"
+echo "before minting: this script installed no credential; tokens go in ~/.local/state/farmd/credentials/ (700/600), never ~/.config, and .local/state is a convention, not a guarantee -- verify credentials and server state are local and excluded from home directory sync, shared filesystems, and unchosen archives"
 echo "demo, in a fresh directory: $PREFIX/share/farmd/demo.sh $PREFIX/bin/farmd \"\$(mktemp -d)\""
