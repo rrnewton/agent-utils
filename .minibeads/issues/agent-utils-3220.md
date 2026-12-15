@@ -1,11 +1,12 @@
 ---
 title: 'vibe-talk-reverse-autoplay: Autoplay becomes a three-way toggle, and the end of a forward sweep offers one click backwards'
-status: in_progress
+status: closed
 priority: 0
 issue_type: feature
 assignee: vt-auto2
 created_at: 2026-12-15T22:52:13.759448078+00:00
-updated_at: 2026-12-15T23:22:42.730148264+00:00
+updated_at: 2026-12-15T23:28:15.279063253+00:00
+closed_at: 2026-12-15T23:28:07.179987333+00:00
 ---
 
 # Description
@@ -22,3 +23,5 @@ No existing bead covers this: `.minibeads/issues` has `#886 voice-page-autoplay`
 Today's behaviour: `createAutoplay.nextAfter` in `vibe-talk/web/src/view/voice/autoplay.ts` finds the next unread row below the finished read and, with none left, says "Autoplay: nothing unread below." on the status line. The choice is a boolean kept on the device (`vibe-talk.voice.autoplay`); the read strip's Auto toggle and the hamburger menu's Autoplay item share it, with `aria-pressed` plus the shared active style.
 
 Fast-track evidence: focused tests, the full voice_page suite, page build, and stills on phone and desktop in light and dark, plus version bump and changelog.
+
+Resolution: [galaxy vt-auto2] landed c4925e68a9 and deployed as vibe-talk 0.6.0 on 2026-12-15, healthz and readyz both 200. Autoplay cycles off, forward and reverse in the strip and the hamburger, each message still playing forwards; a sweep that runs out offers the turn in a banner at either end, the oldest included. Full voice_page 2806/2806, module suites 272/272, the reverse and top-align Chromium walks and eight stills; the async gate follows on the landed SHA. Unverified: a sweep doesn't page older history in, so reverse stops at the oldest unread the view has loaded.
