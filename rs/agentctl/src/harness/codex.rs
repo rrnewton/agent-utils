@@ -260,25 +260,31 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
         .all(|character| haystack_chars.any(|candidate| candidate == character))
 }
 
-/// Whether a Codex composer holds only its placeholder, braille cells and whitespace.
+/// Whether a Codex composer holds only a known placeholder, braille cells and whitespace.
 ///
 /// Codex draws an idle particle animation in braille-pattern cells over its
-/// placeholder line. Those cells are decoration, not a draft. Real text,
-/// including text that mixes braille with letters, is not decoration.
-pub(crate) fn only_placeholder_and_braille(composer: &str, composer_solid: &str) -> bool {
+/// placeholder line. Those cells are decoration, not a draft. The judgement
+/// uses the composer as drawn, never its solid rows alone (#3089
+/// codex-spinner-drain): solid rows blank faint and reverse-video cells, so
+/// they cannot tell a faint known placeholder from faint foreign text, an
+/// unknown faint spinner, or a placeholder with faint words beside it. Any
+/// other drawn content fails closed and reads as composer text. A long
+/// in-order fragment of a known placeholder still counts, because braille
+/// cells overlaid on it can replace some of its cells.
+pub(crate) fn only_placeholder_and_braille(composer: &str) -> bool {
     if composer.contains("[Pasted text #") || composer.contains("[Pasted Content ") {
         return false;
     }
-    let solid = without_braille_and_whitespace(composer_solid);
-    if solid.is_empty() {
+    let drawn = without_braille_and_whitespace(composer);
+    if drawn.is_empty() {
         return true;
     }
     MARKERS.composer_placeholders.iter().any(|placeholder| {
         let compact_placeholder: String =
             placeholder.chars().filter(|c| !c.is_whitespace()).collect();
-        solid == compact_placeholder
-            || (solid.chars().count() * 2 >= compact_placeholder.chars().count()
-                && is_subsequence(&solid, &compact_placeholder))
+        drawn == compact_placeholder
+            || (drawn.chars().count() * 2 >= compact_placeholder.chars().count()
+                && is_subsequence(&drawn, &compact_placeholder))
     })
 }
 
@@ -357,15 +363,22 @@ fn view(rows: &[(Vec<char>, Vec<char>)]) -> Option<ComposerView> {
         (start + 1..footer).find(|index| rows[*index].0.iter().all(|c| c.is_whitespace()))
     {
         if (blank + 1..footer).any(|index| rows[index].0.iter().any(|c| !c.is_whitespace())) {
-            let (head, head_solid) = composer_from(&rows[start..blank], 1);
-            if only_placeholder_and_braille(&head, &head_solid) {
+            let (head, _) = composer_from(&rows[start..blank], 1);
+            if only_placeholder_and_braille(&head) {
                 return None;
             }
         }
     }
     let (composer, mut composer_solid) = composer_from(&rows[start..footer], 1);
-    if only_placeholder_and_braille(&composer, &composer_solid) {
+    if only_placeholder_and_braille(&composer) {
         composer_solid = "\n".repeat(composer_solid.matches('\n').count());
+    } else {
+        // Unknown drawn content is composer text, faint cells included
+        // (#3089 codex-spinner-drain). Keeping the drawn rows as the solid
+        // rows makes every generic gate agree: the baseline refuses to type,
+        // the composer is neither empty nor idle, and a key path must
+        // attribute the whole content before it presses anything.
+        composer_solid.clone_from(&composer);
     }
     Some(ComposerView {
         transcript: join_rows(&rows[..start]),
@@ -383,12 +396,7 @@ pub(crate) fn idle_composer(screen: &str) -> bool {
     let Some(view) = composer_view("codex", screen) else {
         return false;
     };
-    if !only_placeholder_and_braille(&view.composer, &view.composer_solid)
-        && !view.composer_solid.trim().is_empty()
-    {
-        return false;
-    }
-    if view.composer.contains("[Pasted text #") || view.composer.contains("[Pasted Content ") {
+    if !only_placeholder_and_braille(&view.composer) {
         return false;
     }
     let footer = view.footer.to_ascii_lowercase();

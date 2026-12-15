@@ -9,6 +9,7 @@ Older changes are in the git history. If your team went down, start with the
 
 **agentctl**
 - agentctl 0.18.0: chat event sinks stamp proved post authorship (closed kinds and origins, unknown where unproved) and may opt into a publisher-only `binding.changed` wake, poll staying truth; consumer store and display remain, and the Rust API breaks as its changelog names (#3060 chat-authorship-events, D1 and D2).
+- agentctl 0.17.1: a Codex spinner beside faint, unknown, or foreign composer text no longer reads as empty and idle, so a drain won't paste over it or press Enter on it in either edition; every composer-shaped key path attributes the whole composer, while a braille spinner beside only the drain's own prompt still submits it (#3089 codex-spinner-drain).
 
 **agent-teams**
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).

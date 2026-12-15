@@ -719,6 +719,56 @@ def test_codex_mixed_braille_and_letters_still_blocks_a_first_brief() -> None:
         _replay_submit(replay, _V159_PROMPT)
     assert replay.pastes == [] and replay.keys == []
 
+def test_codex_spinner_with_unknown_or_foreign_text_gets_no_paste_or_key() -> None:
+    # #3089: solid rows alone read every screen here as empty and idle, the
+    # drain pasted over the text, and the second Enter then pressed Enter on
+    # it. The substring case typed nothing and still got a second Enter.
+    cases = [
+        ("Codex\n» ⠋ " + _dim("operator half-typed note") + "\n  GPT default · /work/project\n", _V159_PROMPT),
+        ("Codex\n» " + _dim("◐ Working…") + "\n  GPT default · /work/project\n", _V159_PROMPT),
+        (
+            "• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ earlier\n» ⠋ "
+            + _dim("operator half-typed note") + "\n  GPT default · /work/project\n",
+            _V159_PROMPT,
+        ),
+        ("Codex\n» our prompt plus operator words\n  GPT default · /work/project\n", "our prompt"),
+    ]
+    for before, text in cases:
+        replay = Replay(before, _V159_STAGED, _V159_SUBMITTED)
+        clock = Clock()
+        with pytest.raises(PromptNotStaged, match="refusing to append"):
+            submit_verified(
+                replay, "w1:p1", "codex", text,
+                sleep=clock.sleep, monotonic=clock.monotonic, second_enter=True,
+            )
+        assert replay.pastes == [] and replay.keys == [], before
+
+
+def test_foreign_text_joining_a_codex_paste_or_chip_gets_no_key() -> None:
+    # #3089: Python had no human-race guard at all; faint words beside our
+    # text or beside a new chip now defer the delivery with nothing pressed.
+    before = "Codex\n» ⠋ " + _dim("Ask Codex to do anything") + "\n  GPT default · /work/project\n"
+    for staged in [
+        f"Codex\n» ⠋ {_V159_PROMPT} " + _dim("operator words") + "\n  GPT default · /work/project\n",
+        f"Codex\n» ⠋ [Pasted Content {len(_V159_PROMPT)} chars] " + _dim("operator words") + "\n  GPT default · /work/project\n",
+    ]:
+        replay = Replay(before, staged, _V159_SUBMITTED)
+        clock = Clock()
+        with pytest.raises(HerdrUnavailable, match="composer changed after our paste"):
+            submit_verified(
+                replay, "w1:p1", "codex", _V159_PROMPT,
+                sleep=clock.sleep, monotonic=clock.monotonic, second_enter=True,
+            )
+        assert len(replay.pastes) == 1 and replay.keys == [], staged
+
+
+def test_a_braille_spinner_beside_only_our_codex_text_still_submits() -> None:
+    before = "Codex\n» ⠋ " + _dim("Ask Codex to do anything") + "\n  GPT default · /work/project\n"
+    staged = f"Codex\n» ⠋ {_V159_PROMPT}\n  GPT default · /work/project\n"
+    replay = Replay(before, staged, _V159_SUBMITTED)
+    receipt = _replay_submit(replay, _V159_PROMPT)
+    assert getattr(receipt, "key") == "Enter"
+    assert replay.keys == ["Enter"]
 
 @pytest.mark.parametrize("screen", [
     _V159_FRESH_IDLE, _V159_SESSION_IDLE, FakeAgent("codex")._render(),

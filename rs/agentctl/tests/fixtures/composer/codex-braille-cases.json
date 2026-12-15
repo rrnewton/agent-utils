@@ -70,5 +70,53 @@
     "screen": "Codex\n» \u001b[2m[Pasted Content 1500 chars]\u001b[0m\n  GPT default · /work/project\n",
     "empty": false,
     "idle": false
+  },
+  {
+    "name": "spinner-braille-and-faint-foreign-text",
+    "screen": "Codex\n» ⠋ \u001b[2moperator half-typed note\u001b[0m\n  GPT default · /work/project\n",
+    "empty": false,
+    "idle": false
+  },
+  {
+    "name": "faint-non-braille-spinner",
+    "screen": "Codex\n» \u001b[2m◐ Working…\u001b[0m\n  GPT default · /work/project\n",
+    "empty": false,
+    "idle": false
+  },
+  {
+    "name": "placeholder-with-faint-foreign-text",
+    "screen": "Codex\n» Ask Codex to do anything \u001b[2moperator note\u001b[0m\n  GPT default · /work/project\n",
+    "empty": false,
+    "idle": false
+  },
+  {
+    "name": "unknown-faint-composer-content",
+    "screen": "Codex\n» \u001b[2mTry the new composer\u001b[0m\n  GPT default · /work/project\n",
+    "empty": false,
+    "idle": false
+  },
+  {
+    "name": "spinner-and-faint-paste-placeholder",
+    "screen": "Codex\n» ⠋ \u001b[2m[Pasted Content 1500 chars]\u001b[0m\n  GPT default · /work/project\n",
+    "empty": false,
+    "idle": false
+  },
+  {
+    "name": "pending-queue-above-known-placeholder",
+    "screen": "• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ earlier input\n» ⠋ \u001b[2mAsk Codex to do anything\u001b[0m\n  GPT default · /work/project\n",
+    "empty": true,
+    "idle": false
+  },
+  {
+    "name": "pending-queue-and-faint-foreign-text",
+    "screen": "• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ earlier input\n» ⠋ \u001b[2moperator half-typed note\u001b[0m\n  GPT default · /work/project\n",
+    "empty": false,
+    "idle": false
+  },
+  {
+    "name": "reverse-cursor-over-known-placeholder",
+    "screen": "Codex\n» \u001b[7mA\u001b[0m\u001b[2msk Codex to do anything\u001b[0m\n  GPT default · /work/project\n",
+    "empty": true,
+    "idle": true
   }
 ]

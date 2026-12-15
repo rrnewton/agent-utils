@@ -319,8 +319,10 @@ One extra Enter about 1 s after every TUI typing attempt, on every outcome
 (verified, unverified, stranded, paste-not-observed), before the pane lock
 is released (#1691 agentctl-second-enter; `second_enter` in
 `rs/agentctl/src/submission.rs`, mirrored in `py/agentctl/submission.py`).
-It presses only on an empty composer or on our own staged text or
-post-type placeholder, skips approval/permission/picker/dialog screens
+It presses only on an empty composer or when the whole composer is our
+own staged text or post-type placeholder, braille decoration aside
+(#3089: our text inside a longer draft, or words beside a chip, are
+merged text), skips approval/permission/picker/dialog screens
 and foreign drafts (`second_enter_skipped` on the queue record), and a
 flush is receipted as `submitted by second_enter` with `second_enter_at`
 stamped. Bare Enter on an empty composer was verified harmless live for
@@ -347,7 +349,14 @@ draft, and to feed the backstop above.
   no rule classifies read as composer-unknown beneath a
   placeholder-only composer (never a draft that refuses a send), and
   as the draft's own paragraphs beneath a composer holding real text
-  (#1553, landed 8a0d30a5).
+  (#1553, landed 8a0d30a5). Inside the composer the reader judges the
+  drawn rows and fails closed (#3089 codex-spinner-drain, both
+  editions): only a known placeholder or a long fragment of one, braille
+  decoration and whitespace read as empty, so faint foreign text, an
+  unknown spinner and a placeholder with words beside it are draft text
+  that refuses typing, idle and every key path that cannot attribute
+  the whole composer. Queued inputs above a known empty composer still
+  read as working with a queue, never idle.
 - **Muse**: supported, outside the adapter — the editor reader in
   `rs/agentctl/src/client.rs` (`muse_verified_process_editor_rows` and
   friends), used by delivery, status, and the sweep. Its placeholder

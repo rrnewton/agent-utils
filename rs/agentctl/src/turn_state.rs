@@ -502,7 +502,7 @@ pub fn composer_draft(screen: &str) -> Option<String> {
     // A Muse ghost hint is exactly one hint and nothing else (#1773); a longer
     // draft that merely starts with a hint's words is still a draft.
     (!text.is_empty()
-        && !crate::harness::codex::only_placeholder_and_braille(&text, &text)
+        && !crate::harness::codex::only_placeholder_and_braille(&text)
         && !crate::client::is_muse_hint_text(&text)
         && !composer_placeholders()
             .iter()

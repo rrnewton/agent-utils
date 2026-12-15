@@ -124,25 +124,29 @@ def _is_subsequence(needle: str, haystack: str) -> bool:
     return all(any(candidate == character for candidate in iterator) for character in needle)
 
 
-def _codex_only_placeholder_and_braille(composer: str, composer_solid: str) -> bool:
-    """Whether a Codex composer holds only its placeholder, braille cells and whitespace.
+def _codex_only_placeholder_and_braille(composer: str) -> bool:
+    """Whether a Codex composer holds only a known placeholder, braille cells and whitespace.
 
     Codex draws an idle particle animation in braille-pattern cells over its
-    placeholder line. Those cells are decoration, not a draft. Real text,
-    including text that mixes braille with letters, is not decoration.
+    placeholder line. Those cells are decoration, not a draft. The judgement
+    uses the composer as drawn, never its solid rows alone (#3089
+    codex-spinner-drain): solid rows blank faint and reverse-video cells, so
+    they cannot tell a faint known placeholder from faint foreign text, an
+    unknown faint spinner, or a placeholder with faint words beside it. Any
+    other drawn content fails closed and reads as composer text.
     """
     if _PASTE_PLACEHOLDER.search(composer) is not None:
         return False
-    solid = _without_braille_and_whitespace(composer_solid)
-    if not solid:
+    drawn = _without_braille_and_whitespace(composer)
+    if not drawn:
         return True
     for placeholder in _CODEX_PLACEHOLDERS:
         compact_placeholder = "".join(placeholder.split())
-        if solid == compact_placeholder:
+        if drawn == compact_placeholder:
             return True
-        # Braille cells overlaid on a solid-drawn placeholder replace some of
-        # its cells, leaving a long in-order fragment of the placeholder.
-        if len(solid) * 2 >= len(compact_placeholder) and _is_subsequence(solid, compact_placeholder):
+        # Braille cells overlaid on a placeholder replace some of its
+        # cells, leaving a long in-order fragment of the placeholder.
+        if len(drawn) * 2 >= len(compact_placeholder) and _is_subsequence(drawn, compact_placeholder):
             return True
     return False
 
@@ -508,20 +512,23 @@ def _codex_view(rows: list[tuple[str, str]]) -> ComposerView | None:
     )
     if blank is not None and any(rows[i][0].strip() for i in range(blank + 1, footer)):
         head_plain = [plain for plain, _ in rows[start:blank]]
-        head_solid = [solid for _, solid in rows[start:blank]]
         head_plain[0] = head_plain[0][1:]
-        head_solid[0] = head_solid[0][1:]
-        if _codex_only_placeholder_and_braille(
-            "\n".join(head_plain), "\n".join(head_solid)
-        ):
+        if _codex_only_placeholder_and_braille("\n".join(head_plain)):
             return None
     body = rows[start:footer]
     plain_lines = [plain for plain, _ in body]
     solid_lines = [solid for _, solid in body]
     plain_lines[0] = plain_lines[0][1:]
     solid_lines[0] = solid_lines[0][1:]
-    if _codex_only_placeholder_and_braille("\n".join(plain_lines), "\n".join(solid_lines)):
+    if _codex_only_placeholder_and_braille("\n".join(plain_lines)):
         solid_lines = ["" for _ in solid_lines]
+    else:
+        # Unknown drawn content is composer text, faint cells included
+        # (#3089 codex-spinner-drain). Keeping the drawn rows as the solid
+        # rows makes every generic gate agree: the baseline refuses to type,
+        # the composer is neither empty nor idle, and a key path must
+        # attribute the whole content before it presses anything.
+        solid_lines = list(plain_lines)
     return ComposerView(
         transcript="\n".join(plain for plain, _ in rows[:start]),
         composer="\n".join(plain_lines),
@@ -547,8 +554,7 @@ def codex_idle_composer(screen: str) -> bool:
     response, or an active queue or dialog in the final sixteen rows, refuses readiness.
     """
     view = composer_view("codex", screen)
-    if (view is None or view.composer_solid.strip()
-            or _PASTE_PLACEHOLDER.search(view.composer) is not None):
+    if view is None or not _codex_only_placeholder_and_braille(view.composer):
         return False
     footer = view.footer.strip()
     if not (
@@ -958,11 +964,52 @@ def _flush_region_draft(
             next_press = now + wait
 
 
+def _text_fragment_of(solid: str, wanted: str, min_fragment: int) -> bool:
+    """Whether compact `solid` is compact `wanted` or a fragment of it, raw
+    or with braille decoration dropped from both (#3089 codex-spinner-drain).
+    Dropping braille only ignores the known spinner range; every other drawn
+    character still has to belong to the prompt."""
+
+    def matches(solid: str, wanted: str) -> bool:
+        return bool(solid and wanted) and (
+            solid == wanted or (len(solid) >= min_fragment and solid in wanted)
+        )
+
+    return matches(solid, wanted) or matches(
+        _without_braille_and_whitespace(solid),
+        _without_braille_and_whitespace(wanted),
+    )
+
+
+def _holds_only_ours(view: ComposerView, text: str, placeholders_before: int) -> bool:
+    """Whether the composer holds only our paste (no human interleave): the
+    whole drawn content, braille decoration aside, is our text or a fragment
+    of it, or paste placeholders with nothing beside them. A new placeholder
+    alone does not vouch for words next to it, and our text as a substring of
+    a longer draft is merged text (#3089). An empty composer holds nothing
+    foreign."""
+    solid = "".join(view.composer_solid.split()).lower()
+    if not solid:
+        return True
+    if _text_fragment_of(solid, "".join(text.split()).lower(), 0):
+        return True
+    placeholders = len(_PASTE_PLACEHOLDER.findall(view.composer))
+    rest = re.sub(r"\[Pasted [^\]]*\]", "", view.composer_solid)
+    return (
+        placeholders > 0
+        and (placeholders > placeholders_before or _composer_is_this_text(view, text))
+        and not _without_braille_and_whitespace(rest)
+    )
+
+
 def _holds_exactly(view: ComposerView, text: str) -> bool:
-    """Whether the composer holds exactly `text`, or its paste placeholder."""
+    """Whether the composer holds exactly `text`, or its paste placeholder.
+    A placeholder of this size beside other words still answers true here,
+    because this is an observation; a path that presses a key also requires
+    `_holds_only_ours`, which those words fail."""
     solid = _compact(view.composer_solid)
     wanted = _compact(text)
-    if solid and (solid == wanted or (len(solid) >= 16 and solid in wanted)):
+    if _text_fragment_of(solid, wanted, 16):
         return True
     match = re.search(r"\[Pasted text #\d+ \+(\d+) lines\]", view.composer)
     if match and int(match.group(1)) in {
@@ -1000,7 +1047,7 @@ def _recheck_after_verify(
         return
     view = composer_view(harness, screen)
     if view is not None:
-        if composer_is_empty(view) or not _holds_exactly(view, text):
+        if composer_is_empty(view) or not _holds_exactly(view, text) or not _holds_only_ours(view, text, 0):
             return
         terminal.send_keys(pane_id, _submit_key(harness, view))
     elif _region_match(text, screen):
@@ -1053,7 +1100,7 @@ def _second_enter(terminal: PromptTerminal, pane_id: str, harness: str, text: st
         terminal.send_keys(pane_id, "Enter")
         if on_second_enter is not None: on_second_enter()
         return None
-    if _staged(view, text, placeholders_before) or _composer_is_this_text(view, text):
+    if (_staged(view, text, placeholders_before) or _composer_is_this_text(view, text)) and _holds_only_ours(view, text, placeholders_before):
         key = _submit_key(harness, view)
         terminal.send_keys(pane_id, key)
         if on_second_enter is not None: on_second_enter()
@@ -1071,7 +1118,7 @@ def _second_enter(terminal: PromptTerminal, pane_id: str, harness: str, text: st
 def _composer_is_this_text(view: ComposerView, text: str) -> bool:
     solid = "".join(view.composer_solid.split()).lower()
     wanted = "".join(text.split()).lower()
-    if solid and (solid == wanted or (len(solid) >= 16 and solid in wanted)):
+    if _text_fragment_of(solid, wanted, 16):
         return True
     # Newest placeholder wins (#1691), as in the Rust edition.
     labels = re.findall(r"\[Pasted text #\d+ \+(\d+) lines\]", view.composer)
@@ -1249,9 +1296,7 @@ def _submit_verified_typed(
             )
         sleep(POLL_SECONDS)
     draft = before.composer_solid.strip()
-    if harness == "codex" and _codex_only_placeholder_and_braille(
-        before.composer, before.composer_solid
-    ):
+    if harness == "codex" and _codex_only_placeholder_and_braille(before.composer):
         draft = ""
     # A harness that draws a paste placeholder faint (some Codex builds do) shows no solid text
     # for a paste left unsent; a new paste would join it, and the key would submit both.
@@ -1314,6 +1359,26 @@ def _submit_verified_typed(
             )
         sleep(POLL_SECONDS)
 
+    # Human-race guard, as in Rust (#3089): re-read immediately before the
+    # key. A prompt the harness already consumed needs no key; otherwise
+    # the whole composer has to be ours, braille decoration aside, so words
+    # that joined our text or chip are never submitted as merged text. A
+    # blocked form keeps the earlier behaviour, because our own prompt can
+    # quote a dialog.
+    current_screen = terminal.read_screen(pane_id)
+    current = composer_view(harness, current_screen)
+    if current is not None:
+        if not _staged(current, text, placeholders_before) and _transcript_count(current, text) > _transcript_count(before, text):
+            return SubmissionReceipt("Enter", 0, round(monotonic() - started, 3), "prompt text appeared above the composer")
+        from agentctl.harness_tui import State as _GuardState, harness_tui as _guard_tui
+        _guard = _guard_tui(harness)
+        _blocked = _guard is not None and _guard.classify(current_screen).state in (_GuardState.QUESTION, _GuardState.MENU)
+        if not _blocked and not _holds_only_ours(current, text, placeholders_before):
+            raise HerdrUnavailable(
+                f"pane {pane_id}: composer changed after our paste (possible human typing); "
+                "no submission key was sent; delivery deferred"
+            )
+        view = current
     key = _submit_key(harness, view)
     terminal.send_keys(pane_id, key)
     presses = 1
@@ -1332,7 +1397,7 @@ def _submit_verified_typed(
         view = composer_view(harness, terminal.read_screen(pane_id))
         if view is not None and _staged(view, text, placeholders_before):
             left_composer = False
-            if now >= submit_deadline and _WITHDRAW_UNACCEPTED.get():
+            if now >= submit_deadline and _WITHDRAW_UNACCEPTED.get() and _holds_only_ours(view, text, placeholders_before):
                 _withdraw_unaccepted(
                     terminal, pane_id, harness, text, before, presses, key, now - started, sleep,
                 )
@@ -1341,6 +1406,11 @@ def _submit_verified_typed(
                     f"pane {pane_id}: prompt is still staged in the {harness} composer after "
                     f"{presses} {key} key press(es) over {now - started:.1f}s; it was NOT "
                     "submitted and is left visible so it is never typed twice"
+                )
+            if not _holds_only_ours(view, text, placeholders_before):
+                raise HerdrUnavailable(
+                    f"pane {pane_id}: composer changed after our paste (possible human typing); "
+                    "no further submission key was sent; delivery deferred"
                 )
             if now >= next_press:
                 key = _submit_key(harness, view)
@@ -1369,15 +1439,17 @@ def _submit_verified_typed(
 
 
 def composer_is_empty(view: ComposerView) -> bool:
-    """No solid text and no paste placeholder: faint hints and the cursor cell do not count.
+    """No solid text and no paste placeholder.
 
-    Braille-pattern cells (U+2800-U+28FF) alone are decoration (the Codex idle
-    animation), so a composer holding only those cells, whitespace and a
-    Codex placeholder is also empty. Text mixing braille with letters counts.
+    Claude Code's faint hints and the cursor cell do not count. A Codex
+    composer is empty only when its drawn content is a known placeholder,
+    braille decoration (U+2800-U+28FF) and whitespace, because the Codex
+    reader keeps any other drawn content as solid text (#3089); text mixing
+    braille with letters counts, faint or not.
     """
     if _PASTE_PLACEHOLDER.findall(view.composer):
         return False
-    if _codex_only_placeholder_and_braille(view.composer, view.composer_solid):
+    if _codex_only_placeholder_and_braille(view.composer):
         return True
     return not _without_braille_and_whitespace(view.composer_solid)
 

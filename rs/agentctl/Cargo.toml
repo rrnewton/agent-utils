@@ -1,6 +1,6 @@
 [package]
 name = "agentctl"
-version = "0.20.1"
+version = "0.20.2"
 description = "Manage persistent coding-agent sessions with durable delivery and human access"
 readme = "README.md"
 keywords = ["agents", "terminal", "codex", "claude", "muse"]
@@ -12,12 +12,12 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-agent-harness = { version = "0.20.1", path = "../agent-harness" }
-claude-stream-session = { version = "0.20.1", path = "../claude-stream-session" }
-agent-queue = { version = "0.20.1", path = "../agent-queue" }
-term-backend = { version = "0.20.1", path = "../term-backend" }
-chat-subscription = { version = "0.20.1", path = "../chat-subscription" }
-chat-subscription-plugin = { version = "0.20.1", path = "../chat-subscription-plugin" }
+agent-harness = { version = "0.20.2", path = "../agent-harness" }
+claude-stream-session = { version = "0.20.2", path = "../claude-stream-session" }
+agent-queue = { version = "0.20.2", path = "../agent-queue" }
+term-backend = { version = "0.20.2", path = "../term-backend" }
+chat-subscription = { version = "0.20.2", path = "../chat-subscription" }
+chat-subscription-plugin = { version = "0.20.2", path = "../chat-subscription-plugin" }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 chrono-tz = "0.10"
@@ -29,11 +29,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha1 = "0.10"
 sha2 = "0.10"
-signal-hook = "0.20.1"
+signal-hook = "0.20.2"
 unicode-width = { version = "0.2", default-features = false }
 
 [dev-dependencies]
-agent-queue = { version = "0.20.1", path = "../agent-queue", features = ["test-hooks"] }
+agent-queue = { version = "0.20.2", path = "../agent-queue", features = ["test-hooks"] }
 libc = "0.2"
 
 [[bin]]

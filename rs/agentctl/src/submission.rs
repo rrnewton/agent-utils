@@ -983,12 +983,46 @@ pub(crate) fn static_tail_holds(screen: &str, text: &str) -> bool {
     }
 }
 
+/// Whether squashed `solid` is squashed `wanted` or a fragment of it, raw
+/// or with braille decoration dropped from both (#3089 codex-spinner-drain).
+/// Dropping braille only ignores the known spinner range; every other drawn
+/// character still has to belong to the prompt, so foreign words beside our
+/// text never match. `min_fragment` bounds the fragment form, measured on
+/// the text that remains after decoration goes.
+fn text_fragment_of(solid: &str, wanted: &str, min_fragment: usize) -> bool {
+    let matches = |solid: &str, wanted: &str| {
+        !solid.is_empty()
+            && !wanted.is_empty()
+            && (solid == wanted || (solid.len() >= min_fragment && wanted.contains(solid)))
+    };
+    matches(solid, wanted)
+        || matches(
+            &without_braille_and_whitespace(solid),
+            &without_braille_and_whitespace(wanted),
+        )
+}
+
+/// `text` with every paste placeholder label removed.
+fn without_paste_placeholders(text: &str) -> String {
+    let mut rest = text.to_owned();
+    while let Some(start) = rest.find("[Pasted ") {
+        let Some(end) = rest[start..].find(']') else {
+            break;
+        };
+        rest.replace_range(start..=start + end, "");
+    }
+    rest
+}
+
 /// Whether `view`'s composer holds this exact prompt (text, fragment, or
-/// a placeholder of its size), for the stranded-flush check.
+/// a placeholder of its size), for the stranded-flush check. A placeholder
+/// of this size beside other words still answers true here, because this
+/// is an observation; a path that presses a key also requires
+/// [`composer_holds_only_ours`], which those words fail.
 fn composer_is_this_text(view: &ComposerView, text: &str) -> bool {
     let solid = squash(&view.composer_solid);
     let wanted = squash(text);
-    if !solid.is_empty() && (solid == wanted || (solid.len() >= 16 && wanted.contains(&solid))) {
+    if text_fragment_of(&solid, &wanted, 16) {
         return true;
     }
     // Placeholder forms: line count or char count of this text. The line
@@ -1028,7 +1062,11 @@ pub(crate) fn composer_holds_prompt(harness: &str, screen: &str, text: &str) -> 
 /// may take for its own prompt (#2874).
 fn composer_is_exactly_this_text(view: &ComposerView, text: &str) -> bool {
     let solid = squash(&view.composer_solid);
-    !solid.is_empty() && solid == squash(text)
+    let wanted = squash(text);
+    (!solid.is_empty() && solid == wanted) || {
+        let solid = without_braille_and_whitespace(&solid);
+        !solid.is_empty() && solid == without_braille_and_whitespace(&wanted)
+    }
 }
 
 /// Whether `view`'s composer holds one paste placeholder and nothing else solid: on a stranded
@@ -1037,14 +1075,7 @@ fn holds_one_placeholder_only(view: &ComposerView) -> bool {
     if paste_placeholders(&view.composer) != 1 {
         return false;
     }
-    let mut rest = view.composer_solid.clone();
-    while let Some(start) = rest.find("[Pasted ") {
-        let Some(end) = rest[start..].find(']') else {
-            break;
-        };
-        rest.replace_range(start..=start + end, "");
-    }
-    rest.trim().is_empty()
+    without_braille_and_whitespace(&without_paste_placeholders(&view.composer_solid)).is_empty()
 }
 
 /// What a composer showed, for a refusal: its first 160 characters on one line, or that no
@@ -1066,16 +1097,25 @@ fn composer_evidence(view: Option<&ComposerView>) -> String {
     }
 }
 
-/// Whether `view`'s composer holds only our paste (no human interleave).
+/// Whether `view`'s composer holds only our paste (no human interleave):
+/// the whole drawn content, braille decoration aside, is our text or a
+/// fragment of it, or paste placeholders with nothing beside them. A new
+/// placeholder alone does not vouch for words next to it, and our text as
+/// a substring of a longer draft is merged text (#3089
+/// codex-spinner-drain). An empty composer holds nothing foreign.
 fn composer_holds_only_ours(view: &ComposerView, text: &str, placeholders_before: usize) -> bool {
     let solid = squash(&view.composer_solid);
     if solid.is_empty() {
-        return true; // empty or faint placeholder only
+        return true; // empty, or a known placeholder the reader blanked
     }
-    let wanted = squash(text);
-    solid == wanted
-        || wanted.contains(&solid)
-        || paste_placeholders(&view.composer) > placeholders_before
+    if text_fragment_of(&solid, &squash(text), 0) {
+        return true;
+    }
+    paste_placeholders(&view.composer) > 0
+        && (paste_placeholders(&view.composer) > placeholders_before
+            || composer_is_this_text(view, text))
+        && without_braille_and_whitespace(&without_paste_placeholders(&view.composer_solid))
+            .is_empty()
 }
 
 fn transcript_count(view: &ComposerView, text: &str) -> usize {
@@ -1214,7 +1254,7 @@ const DRAFT_SETTLE: Duration = Duration::from_secs(3);
 /// The draft a composer holds: its solid text, or a paste placeholder, which some Codex builds
 /// draw faint. `None` when it is empty.
 pub(crate) fn composer_draft(view: &ComposerView) -> Option<crate::stale_draft::Draft> {
-    if codex_only_placeholder_and_braille(&view.composer, &view.composer_solid) {
+    if codex_only_placeholder_and_braille(&view.composer) {
         return None;
     }
     let solid = view.composer_solid.trim();
@@ -1603,7 +1643,10 @@ fn recheck_submitted(
     let config = crate::paste_backstop::BackstopConfig::default();
     match composer_view(harness, &screen) {
         Some(view) => {
-            if composer_draft(&view).is_none() || !composer_is_this_text(&view, text) {
+            if composer_draft(&view).is_none()
+                || !composer_is_this_text(&view, text)
+                || !composer_holds_only_ours(&view, text, 0)
+            {
                 return;
             }
             let key = submit_key(harness, &view, runtime);
@@ -1695,7 +1738,9 @@ fn second_enter(
         }
         return None;
     }
-    if staged(&view, text, placeholders_before) || composer_is_this_text(&view, text) {
+    if (staged(&view, text, placeholders_before) || composer_is_this_text(&view, text))
+        && composer_holds_only_ours(&view, text, placeholders_before)
+    {
         let key = submit_key(harness, &view, runtime);
         if terminal.send_keys(pane_id, key).is_err() {
             runtime.note_second_enter_skipped("second Enter key failed");
@@ -1874,6 +1919,7 @@ fn submit_verified_typed(
                     && (composer_is_this_text(&before, text)
                         || holds_one_placeholder_only(&before)))
                     || composer_is_exactly_this_text(&before, text))
+                && composer_holds_only_ours(&before, text, 0)
                 && !blocked(harness, &screen)
             {
                 let key = submit_key(harness, &before, runtime);
@@ -1906,6 +1952,12 @@ fn submit_verified_typed(
                         }));
                     }
                     if now.saturating_sub(pressed_at) >= DRAFT_SUBMIT_TIMEOUT {
+                        break;
+                    }
+                    // A repeat needs the whole composer to still be ours:
+                    // words that joined it after the first press are merged
+                    // text, and no further key lands on them (#3089).
+                    if !composer_holds_only_ours(&current, text, 0) {
                         break;
                     }
                     if presses < DRAFT_PRESSES && now >= next_press {
@@ -2089,9 +2141,7 @@ fn submit_verified_typed(
     shown.note_before_paste(&before);
     // A harness that draws a paste placeholder faint (some Codex builds do) shows no solid text
     // for a paste left unsent; a new paste would join it, and the key would submit both.
-    let draft = if harness == "codex"
-        && codex_only_placeholder_and_braille(&before.composer, &before.composer_solid)
-    {
+    let draft = if harness == "codex" && codex_only_placeholder_and_braille(&before.composer) {
         ""
     } else {
         match before.composer_solid.trim() {
@@ -2137,7 +2187,9 @@ fn submit_verified_typed(
         let Some(view) = composer_view(harness, &screen) else {
             return;
         };
-        if staged(&view, text, placeholders_before) || composer_is_this_text(&view, text) {
+        if (staged(&view, text, placeholders_before) || composer_is_this_text(&view, text))
+            && composer_holds_only_ours(&view, text, placeholders_before)
+        {
             let key = submit_key(harness, &view, runtime);
             let _ = terminal.send_keys(pane_id, key);
         }
@@ -2262,15 +2314,6 @@ fn submit_verified_typed(
     {
         let screen = terminal.read_screen(pane_id)?;
         if let Some(current) = composer_view(harness, &screen) {
-            if !blocked(harness, &screen)
-                && staged(&current, text, placeholders_before)
-                && !composer_holds_only_ours(&current, text, placeholders_before)
-            {
-                return Err(AdapterError::unavailable(format!(
-                    "pane {pane_id}: composer changed after our paste (possible human typing); \
-                     no submission key was sent; delivery deferred"
-                )));
-            }
             if !staged(&current, text, placeholders_before)
                 && transcript_count(&current, text) > transcript_count(&before, text)
             {
@@ -2287,6 +2330,17 @@ fn submit_verified_typed(
                     settled: true,
                     queued,
                 }));
+            }
+            // The whole composer has to be ours, however staging was
+            // proved: a static-tail match above foreign composer text, or
+            // words that joined a chip, get no key (#3089).
+            if !blocked(harness, &screen)
+                && !composer_holds_only_ours(&current, text, placeholders_before)
+            {
+                return Err(AdapterError::unavailable(format!(
+                    "pane {pane_id}: composer changed after our paste (possible human typing); \
+                     no submission key was sent; delivery deferred"
+                )));
             }
         }
     }
@@ -2325,7 +2379,10 @@ fn submit_verified_typed(
             Some(current) if staged(&current, text, placeholders_before) => {
                 shown.note(&screen, Some(&current));
                 left_composer = false;
-                if now >= submit_deadline && runtime.withdraw_unaccepted_prompt() {
+                if now >= submit_deadline
+                    && runtime.withdraw_unaccepted_prompt()
+                    && composer_holds_only_ours(&current, text, placeholders_before)
+                {
                     return withdraw_unaccepted(
                         terminal, pane_id, harness, &shown, presses, key, started, runtime,
                     );
@@ -2340,6 +2397,12 @@ fn submit_verified_typed(
                          {presses} {key} key press(es) over {:.1}s; it was NOT submitted and is \
                          left visible so it is never typed twice",
                         now.saturating_sub(started).as_secs_f64()
+                    )));
+                }
+                if !composer_holds_only_ours(&current, text, placeholders_before) {
+                    return Err(AdapterError::unavailable(format!(
+                        "pane {pane_id}: composer changed after our paste (possible human typing); \
+                         no further submission key was sent; delivery deferred"
                     )));
                 }
                 if now >= next_press {
@@ -2454,17 +2517,18 @@ fn composer_content(view: &ComposerView) -> String {
         .join("\n")
 }
 
-/// Whether `view` shows an empty composer: no solid text and no paste placeholder. Faint
-/// placeholder and hint text, such as Claude Code's `Press up to edit queued messages`, and the
-/// reverse-video cursor cell do not count. Braille-pattern cells (U+2800-U+28FF) alone are
-/// decoration (the Codex idle animation), so a composer holding only those cells, whitespace
-/// and a Codex placeholder is also empty; text mixing braille with letters counts.
+/// Whether `view` shows an empty composer: no solid text and no paste placeholder. Claude
+/// Code's faint hint text, such as `Press up to edit queued messages`, and the reverse-video
+/// cursor cell do not count. A Codex composer is empty only when its drawn content is a known
+/// placeholder, braille-pattern decoration (U+2800-U+28FF) and whitespace, because the Codex
+/// reader keeps any other drawn content as solid text (#3089); text mixing braille with
+/// letters counts, faint or not.
 #[must_use]
 pub fn composer_is_empty(view: &ComposerView) -> bool {
     if paste_placeholders(&view.composer) != 0 {
         return false;
     }
-    if codex_only_placeholder_and_braille(&view.composer, &view.composer_solid) {
+    if codex_only_placeholder_and_braille(&view.composer) {
         return true;
     }
     without_braille_and_whitespace(view.composer_solid.trim()).is_empty()
@@ -4276,6 +4340,157 @@ mod tests {
         let reason = refusal(outcome);
         assert!(reason.contains("refusing to append"), "{reason}");
         assert!(replay.pastes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn codex_spinner_with_unknown_or_foreign_text_gets_no_paste_or_key() {
+        // #3089: solid rows alone read every screen here as empty and idle,
+        // the drain pasted over the text, and the second Enter then pressed
+        // Enter on it. The substring case typed nothing and still got a
+        // second Enter, because staging alone cannot attribute a merger.
+        let dim = |text: &str| format!("\u{1b}[2m{text}\u{1b}[0m");
+        let cases = [
+            (
+                format!(
+                    "Codex\n» ⠋ {}\n  GPT default · /work/project\n",
+                    dim("operator half-typed note")
+                ),
+                codex_v0_159_1::PROMPT,
+            ),
+            (
+                format!("Codex\n» {}\n  GPT default · /work/project\n", dim("◐ Working…")),
+                codex_v0_159_1::PROMPT,
+            ),
+            (
+                format!(
+                    "• Working (7s • esc to interrupt)\n• Queued follow-up inputs\n  ↳ earlier\n» ⠋ {}\n  GPT default · /work/project\n",
+                    dim("operator half-typed note")
+                ),
+                codex_v0_159_1::PROMPT,
+            ),
+            (
+                "Codex\n» our prompt plus operator words\n  GPT default · /work/project\n"
+                    .to_owned(),
+                "our prompt",
+            ),
+        ];
+        for (before, text) in cases {
+            let replay = Replay::new(
+                before.clone(),
+                codex_v0_159_1::staged(),
+                codex_v0_159_1::submitted(),
+            );
+            let clock = Clock {
+                second_enter: true,
+                ..Clock::default()
+            };
+            let outcome = submit_verified(
+                &replay,
+                "w1:p1",
+                "codex",
+                text,
+                SubmitTimeouts::default(),
+                &clock,
+            );
+            let reason = refusal(outcome);
+            assert!(
+                reason.contains("refusing to append"),
+                "{before:?}: {reason}"
+            );
+            assert!(replay.pastes.lock().unwrap().is_empty(), "{before:?}");
+            assert!(replay.keys.lock().unwrap().is_empty(), "{before:?}");
+        }
+    }
+
+    #[test]
+    fn foreign_text_joining_a_codex_paste_or_chip_gets_no_key() {
+        // #3089: the human-race guard and the second Enter both need the
+        // whole composer, so faint words beside our text or beside a new
+        // chip defer the delivery with nothing pressed.
+        let dim = |text: &str| format!("\u{1b}[2m{text}\u{1b}[0m");
+        let before = format!(
+            "Codex\n» ⠋ {}\n  GPT default · /work/project\n",
+            dim("Ask Codex to do anything")
+        );
+        for staged in [
+            format!(
+                "Codex\n» ⠋ {} {}\n  GPT default · /work/project\n",
+                codex_v0_159_1::PROMPT,
+                dim("operator words")
+            ),
+            format!(
+                "Codex\n» ⠋ [Pasted Content {} chars] {}\n  GPT default · /work/project\n",
+                codex_v0_159_1::PROMPT.chars().count(),
+                dim("operator words")
+            ),
+        ] {
+            let replay = Replay::new(before.clone(), staged.clone(), codex_v0_159_1::submitted());
+            let clock = Clock {
+                second_enter: true,
+                ..Clock::default()
+            };
+            let outcome = submit_verified(
+                &replay,
+                "w1:p1",
+                "codex",
+                codex_v0_159_1::PROMPT,
+                SubmitTimeouts::default(),
+                &clock,
+            );
+            assert!(outcome.is_err(), "{staged:?}: {outcome:?}");
+            assert_eq!(replay.pastes.lock().unwrap().len(), 1, "{staged:?}");
+            assert!(replay.keys.lock().unwrap().is_empty(), "{staged:?}");
+        }
+    }
+
+    #[test]
+    fn a_braille_spinner_beside_only_our_codex_text_still_submits() {
+        // #3089: dropping the known braille range ignores decoration, never
+        // words, so a spinner that stays up over our staged or stranded
+        // prompt does not wedge the drain.
+        let dim = |text: &str| format!("\u{1b}[2m{text}\u{1b}[0m");
+        let spinning = format!(
+            "Codex\n» ⠋ {}\n  GPT default · /work/project\n",
+            codex_v0_159_1::PROMPT
+        );
+        let replay = Replay::new(
+            format!(
+                "Codex\n» ⠋ {}\n  GPT default · /work/project\n",
+                dim("Ask Codex to do anything")
+            ),
+            spinning.clone(),
+            codex_v0_159_1::submitted(),
+        );
+        let outcome = submit_verified(
+            &replay,
+            "w1:p1",
+            "codex",
+            codex_v0_159_1::PROMPT,
+            SubmitTimeouts::default(),
+            &Clock::default(),
+        );
+        assert_eq!(receipt(outcome).key, "Enter");
+        assert_eq!(*replay.keys.lock().unwrap(), ["Enter"]);
+
+        let replay = Replay::new(spinning.clone(), spinning, codex_v0_159_1::submitted());
+        let clock = Clock {
+            stranded_since: Some(0.0),
+            ..Clock::default()
+        };
+        let outcome = submit_verified(
+            &replay,
+            "w1:p1",
+            "codex",
+            codex_v0_159_1::PROMPT,
+            SubmitTimeouts::default(),
+            &clock,
+        );
+        assert_eq!(
+            receipt(outcome).evidence,
+            "stranded prompt flushed with Enter"
+        );
+        assert!(replay.pastes.lock().unwrap().is_empty());
+        assert_eq!(*replay.keys.lock().unwrap(), ["Enter"]);
     }
 
     #[test]
