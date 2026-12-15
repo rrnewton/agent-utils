@@ -234,3 +234,19 @@ instead of guessing it.
 > and the uncertain queue entry above — no review result, gate result,
 > follow-up issue or capture state is known. If the replacement dies of
 > context-length again, the next attempt uses claude, not muse.
+
+### Notify-week measurement
+
+The draft above passed a cold agent grade against seed and rubric; a
+person still grades it before the week starts. The week runs the sweep
+with a named monitor and no other change, and records per sweep: rows,
+findings by verdict, notices sent, wakes, and for each wake a same-day
+label — real death, real stall, false (working or approval-parked),
+unproven, or duplicate of an episode notice. Success is stated before
+the week, not after: no missed coordinator death the watcher could
+see, no wake for a working agent, at most one wake per fingerprint per
+six hours in the log as in code, and every false wake explained by a
+named row field. A week with no findings proves cost only, not
+detection; the scripted drill remains the detection evidence. The
+report names sweep count, model turns woken, and each false wake, and
+the owner sees it before any restart discussion. Unattended stays off.
