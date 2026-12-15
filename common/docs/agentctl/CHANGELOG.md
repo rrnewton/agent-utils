@@ -5,6 +5,17 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.13.0] - 2026-12-14
+
+### Added
+
+- Doctor and single status name a harness orphaned by its dead pinned
+  leader (#1603 agentctl-orphaned-harness): a strict pinned-group
+  classifier in both editions, `harness-orphaned` in doctor and the same
+  `orphaned_harness` row in single status. Unanchored, non-leader, relay
+  and outside-group native-session shapes stay open on the issue rather
+  than guessed.
+
 ## [0.12.0] - 2026-12-14
 
 ### Added

@@ -1490,6 +1490,58 @@ fn doctor_reports_drift_read_only_and_repairs_only_presentation() {
     assert_eq!(label(&fixture, "tab"), "retitled-by-hand");
 }
 
+#[test]
+fn status_and_doctor_name_an_orphaned_harness_with_its_remedy() {
+    // #1603, as in the Python edition: the client proof scripts the
+    // leaderless group; status and doctor name the same row.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let worker = record(&fixture, "worker");
+    let pane = worker["pane_id"].as_str().unwrap().to_owned();
+    assert!(
+        fixture
+            .manager()
+            .status("worker")
+            .unwrap()
+            .get("orphaned_harness")
+            .is_none(),
+        "a live foreground harness is never orphaned"
+    );
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.clone());
+    fixture
+        .client
+        .orphaned_harness
+        .lock()
+        .unwrap()
+        .insert(pane, vec![302, 303]);
+    let expected = json!({
+        "pids": [302, 303],
+        "pinned_pid": worker["harness_identity"]["pid"],
+        "problem": "the pinned harness process is gone and its process \
+                    group still holds a live same-kind process in the \
+                    pane shell's session, outside the foreground",
+        "remedy": "stop process(es) 302, 303 first, then `agentctl revive \
+                   worker`; do not revive while the orphaned process \
+                   group lives",
+    });
+    let report = fixture.manager().doctor(false).unwrap();
+    assert_eq!(report["clean"], false, "{report}");
+    assert!(
+        findings(&report, "worker").contains(&"harness-orphaned".to_owned()),
+        "{report}"
+    );
+    assert_eq!(report["records"][0]["orphaned_harness"], expected);
+    assert_eq!(
+        fixture.manager().status("worker").unwrap()["orphaned_harness"],
+        expected
+    );
+}
+
 /// #1683: two registries recording one terminal (a chat bridge's
 /// coordinator and the project's) is named by doctor, as a warning the
 /// pairing is deliberate, so the report stays clean.

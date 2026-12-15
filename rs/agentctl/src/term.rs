@@ -1278,6 +1278,40 @@ impl crate::subagents::ManagedApi for TmuxBackend {
         agent_queue::identity::liveness(expected)
     }
 
+    fn orphaned_harness_processes(
+        &self,
+        pane: &str,
+        harness: &str,
+        pinned: &CustomProcessIdentity,
+    ) -> Vec<u64> {
+        // The Herdr proof over the shell and foreground group tmux
+        // re-derives from /proc (#1603 agentctl-orphaned-harness).
+        if !crate::client::pinned_dead_this_boot(pinned) {
+            return Vec::new();
+        }
+        let Ok(state) = pane_processes(self, pane) else {
+            return Vec::new();
+        };
+        let pids = crate::client::orphaned_harness_processes_in(
+            Path::new("/proc"),
+            state.shell_pid,
+            state.foreground_pgid,
+            pinned.pid,
+            harness,
+        );
+        if pids.is_empty() {
+            return pids;
+        }
+        let stands = pane_processes(self, pane).is_ok_and(|again| {
+            (again.shell_pid, again.foreground_pgid) == (state.shell_pid, state.foreground_pgid)
+        });
+        if stands && crate::client::pinned_dead_this_boot(pinned) {
+            pids
+        } else {
+            Vec::new()
+        }
+    }
+
     fn workspace_id_for_label(&self, label: &str) -> Result<Option<String>> {
         let matches: Vec<String> = term_err(self.list_workspaces())?
             .into_iter()

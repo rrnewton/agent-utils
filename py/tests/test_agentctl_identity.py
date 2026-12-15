@@ -13,7 +13,14 @@ from typing import cast
 import pytest
 
 import agentctl.subagents as subagents
-from agentctl.client import AgentPaneInfo, CustomProcessIdentity, HerdrClient, Pane, ProcessInfo
+from agentctl.client import (
+    AgentPaneInfo,
+    CustomProcessIdentity,
+    HerdrClient,
+    Pane,
+    ProcessInfo,
+    _orphaned_harness_pids_in,
+)
 from agentctl.errors import AgentDeliveryError, AgentPending, AgentPossiblySubmitted, HerdrUnavailable
 from agentctl.subagents import ManagedAgents
 
@@ -1302,6 +1309,83 @@ def test_doctor_reports_drift_and_repairs_only_presentation(
     report = manager.doctor(repair_labels=True)
     assert set(_findings(report)["worker"]) == {"label-mismatch", "harness-replaced"}
     assert "repaired" not in _rows(report)[0] and fake.labels[tab] == "retitled-by-hand"
+
+
+def _proc_process(
+    root: Path, pid: int, *, pgrp: int, session: int, state: str = "S",
+    executable: str | None = None,
+) -> None:
+    directory = root / str(pid)
+    directory.mkdir(exist_ok=True)
+    tail = [state, "1", str(pgrp), str(session), *(["0"] * 15), str(pid)]
+    (directory / "stat").write_text(
+        f"{pid} (prog) {' '.join(tail)}\n", encoding="ascii")
+    if executable is not None and not (directory / "exe").is_symlink():
+        (directory / "exe").symlink_to(executable)
+
+
+def test_orphaned_group_is_only_the_dead_leaders_same_kind_children(
+    tmp_path: Path,
+) -> None:
+    # #1603: the muse launcher (300) exited, the shell (100) reclaimed
+    # the foreground, and the runtime and a helper keep the leaderless
+    # group. An MCP child, another kind, a zombie, a later background
+    # job and another session are not this record's orphan.
+    _proc_process(tmp_path, 100, pgrp=100, session=100)
+    for pid, pgrp, session, state, executable in (
+        (303, 300, 100, "S", "/opt/muse/muse.real"),
+        (302, 300, 100, "S", "/opt/muse/muse.real"),
+        (304, 300, 100, "S", "/usr/bin/node"),
+        (305, 300, 999, "S", "/opt/muse/muse.real"),
+        (306, 400, 100, "S", "/opt/muse/muse.real"),
+        (307, 300, 100, "Z", "/opt/muse/muse.real"),
+        (308, 300, 100, "S", "/usr/bin/codex"),
+    ):
+        _proc_process(tmp_path, pid, pgrp=pgrp, session=session,
+                      state=state, executable=executable)
+
+    def orphans(foreground: int) -> tuple[int, ...]:
+        return _orphaned_harness_pids_in(
+            str(tmp_path), shell_pid=100, foreground_pgid=foreground,
+            pinned_pid=300, harness="muse")
+
+    assert orphans(100) == (302, 303)
+    assert orphans(300) == ()  # a live foreground group is never orphaned
+    _proc_process(tmp_path, 300, pgrp=300, session=100,
+                  executable="/opt/muse/muse")
+    assert orphans(100) == ()  # nor is a background job whose leader lives
+    _proc_process(tmp_path, 300, pgrp=300, session=100, state="Z")
+    assert orphans(100) == (302, 303)
+
+
+def test_status_and_doctor_name_an_orphaned_muse_with_its_remedy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #1603: a Muse pane pins its launcher as the custom process, so
+    # that pin, not only a native anchor, earns the finding.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="muse")
+    record = manager.get("worker")
+    pane = record.pane_id or ""
+    assert record.custom_process_identity is not None
+    assert "orphaned_harness" not in manager.status("worker")
+    fake.infos[pane] = replace(fake.infos[pane], agent=None, status="unknown")
+    fake.orphaned_harness[pane] = (302, 303)
+    expected = {
+        "pids": [302, 303],
+        "pinned_pid": record.custom_process_identity.pid,
+        "problem": ("the pinned harness process is gone and its process "
+                    "group still holds a live same-kind process in the "
+                    "pane shell's session, outside the foreground"),
+        "remedy": ("stop process(es) 302, 303 first, then "
+                   "`agentctl revive worker`; do not revive while the "
+                   "orphaned process group lives"),
+    }
+    report = manager.doctor()
+    assert report["clean"] is False
+    assert "harness-orphaned" in _findings(report)["worker"]
+    assert _rows(report)[0]["orphaned_harness"] == expected
+    assert manager.status("worker")["orphaned_harness"] == expected
 
 
 def test_doctor_finds_missing_panes_legacy_records_and_unmanaged_tabs(

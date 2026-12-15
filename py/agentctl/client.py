@@ -1216,6 +1216,116 @@ class PaneShellProof:
     executable_path: str
 
 
+def _native_harness_executable(harness: str, executable: str) -> bool:
+    """Whether a kernel executable path is ``harness``'s native program.
+
+    The Rust adapters' ``native_group_leader`` rules, wrapper excluded:
+    Muse's launcher or runtime, the plain Codex or agy binary, and
+    Claude's plain or versioned (``.../claude/versions/<version>``) one.
+    """
+    executable = executable.removesuffix(" (deleted)")
+    name = os.path.basename(executable)
+    if harness == "muse":
+        return name in ("muse", "muse.real")
+    if harness in ("codex", "agy"):
+        return name == harness
+    if harness == "claude":
+        parent = os.path.dirname(executable)
+        return name == "claude" or (
+            os.path.basename(parent) == "versions"
+            and os.path.basename(os.path.dirname(parent)) == "claude"
+        )
+    return False
+
+
+def _orphaned_harness_pids(
+    processes: Sequence[tuple[ProcessStat, str | None]], *,
+    shell_session: int, foreground_pgid: int, pinned_pid: int, harness: str,
+) -> tuple[int, ...]:
+    """Live same-kind processes the pinned leader left behind (#1603).
+
+    The strict group shape only: the pinned process led its job, so a
+    child its launcher exited under keeps that process group and the
+    pane shell's terminal session while the shell reclaims the
+    foreground. A live leader, a foreground pinned group, another
+    group or session, a zombie, and another program all prove nothing,
+    so a live foreground harness is never reported and a background
+    job the operator started later is never claimed as this record's.
+    The caller proves the pinned generation itself dead first; an
+    unanchored record, or one whose pin never led the group, stays
+    unnamed rather than guessed at from a session id in an argument
+    vector or an open file.
+    """
+    if foreground_pgid == pinned_pid or any(
+            stat.pid == pinned_pid and stat.state not in "ZXx"
+            for stat, _exe in processes):
+        return ()
+    return tuple(sorted(
+        stat.pid for stat, executable in processes
+        if stat.pid != pinned_pid and stat.pgrp == pinned_pid
+        and stat.session == shell_session and stat.state not in "ZXx"
+        and executable is not None
+        and _native_harness_executable(harness, executable)
+    ))
+
+
+def _proc_stat(proc_root: str, pid: int) -> ProcessStat | None:
+    try:
+        with open(os.path.join(proc_root, str(pid), "stat"), "rb") as stream:
+            raw = stream.read(8193)
+    except OSError:
+        return None
+    parsed = parse_process_stat(raw) if len(raw) <= 8192 else None
+    return parsed if parsed is not None and parsed.pid == pid else None
+
+
+def _orphaned_harness_pids_in(
+    proc_root: str, *, shell_pid: int, foreground_pgid: int,
+    pinned_pid: int, harness: str,
+) -> tuple[int, ...]:
+    """[`_orphaned_harness_pids`] over one procfs root.
+
+    Only a process in the pinned group has its executable read, and
+    its stat is read again after, so a pid reused mid-scan cannot
+    inherit another generation's image. Anything unreadable is
+    absent, never a finding.
+    """
+    shell = _proc_stat(proc_root, shell_pid)
+    if shell is None or shell.state in "ZXx":
+        return ()
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return ()
+    if len(entries) > _MAX_PROC_ENTRIES:
+        return ()
+    processes: list[tuple[ProcessStat, str | None]] = []
+    for entry in entries:
+        if not entry.isascii() or not entry.isdigit():
+            continue
+        stat = _proc_stat(proc_root, int(entry))
+        if stat is None:
+            continue
+        executable: str | None = None
+        if stat.pgrp == pinned_pid and stat.pid != pinned_pid:
+            try:
+                executable = os.readlink(
+                    os.path.join(proc_root, entry, "exe"))
+            except OSError:
+                executable = None
+            again = _proc_stat(proc_root, stat.pid)
+            if again is None or (
+                    (again.starttime, again.pgrp, again.session)
+                    != (stat.starttime, stat.pgrp, stat.session)):
+                continue
+            stat = again
+        processes.append((stat, executable))
+    return _orphaned_harness_pids(
+        processes, shell_session=shell.session,
+        foreground_pgid=foreground_pgid, pinned_pid=pinned_pid,
+        harness=harness)
+
+
 def _argv_session(harness: str, argv: Sequence[str]) -> str | None:
     """The session one harness argument vector resumes, or ``None`` when it does
     not name exactly one: Muse `... resume <id>`, Claude `--resume <id>` (or
@@ -3240,6 +3350,37 @@ class HerdrClient:
         if len(info.foreground) != 1:
             return False
         return self._pane_process_identity(info, None, expected) is not None
+
+    def orphaned_harness_processes(
+        self, pane_id: str, harness: str, pinned: CustomProcessIdentity,
+    ) -> tuple[int, ...]:
+        """Same-kind processes a dead pinned leader left in this pane (#1603).
+
+        Empty unless the pinned generation is positively dead in this
+        boot (a previous boot's group number names another job now)
+        and the pane's shell and foreground stand through the scan.
+        A pane that cannot be read, a foreign PID namespace included,
+        proves nothing: this names a finding, never a failure.
+        """
+        try:
+            if (self._liveness_boot_identity() != pinned.boot_id
+                    or self.process_liveness(pinned) != "dead"):
+                return ()
+            info = self.process_info(pane_id)
+            pids = _orphaned_harness_pids_in(
+                "/proc", shell_pid=info.shell_pid,
+                foreground_pgid=info.foreground_pgid,
+                pinned_pid=pinned.pid, harness=harness)
+            if not pids:
+                return ()
+            again = self.process_info(pane_id)
+            if ((again.shell_pid, again.foreground_pgid)
+                    != (info.shell_pid, info.foreground_pgid)
+                    or self.process_liveness(pinned) != "dead"):
+                return ()
+            return pids
+        except (HerdrUnavailable, OSError, UnicodeError, ValueError):
+            return ()
 
     def codex_idle_ready(self, info: AgentPaneInfo) -> bool:
         """Prove unknown Codex readiness with one stable foreground generation.

@@ -1007,6 +1007,26 @@ no cell either.
 - **Headless**: supported — the wrapper resumes its recorded session;
   restore skips live wrappers and never repeats a published revive.
 
+### Orphaned harness (`harness-orphaned`, #1603 agentctl-orphaned-harness)
+
+Status and doctor name a live same-kind process a dead pinned leader
+left in its own process group, in the pane shell's session and outside
+the foreground, with the stop-then-revive remedy, in both editions
+(`orphaned_harness_processes` in the clients; Rust tmux re-derives the
+shell and foreground from `/proc`). Same kind is each adapter's native
+executable rule. The strict group shape is the whole proof: a live
+leader or foreground group is never reported, and an unanchored
+record, a relay, or a pin that never led its group stays unnamed
+rather than guessed at from a session id in an argument vector or an
+open file.
+
+- **Claude Code, Codex, Muse, agy**: partial — the pinned-leader group
+  above only; a Muse pane's custom launcher pin counts beside a
+  native anchor.
+- **Unknown TUI**: none — no native executable rule names its kind.
+- **Headless**: none — the wrapper owns its process tree; no pane
+  shell session holds it.
+
 ### Profile refresh on revive (#1928)
 
 Declared settings apply at the next natural revive, restart or restore,

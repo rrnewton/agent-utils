@@ -7054,6 +7054,44 @@ class ManagedAgents:
         except Exception:
             return None
 
+    def _orphaned_harness_row(
+        self, record: AgentRecord,
+    ) -> dict[str, object] | None:
+        """A live harness orphaned by its pinned leader, with its remedy.
+
+        One row for status and doctor (#1603
+        agentctl-orphaned-harness). The pin is the one identity
+        selector, so a Muse pane's custom launcher counts beside a
+        native anchor; a relay's boxed process, a wrapper, and a
+        record with no pin prove no group here. The client proves
+        the pin dead in this boot and the group outside the pane's
+        foreground, so a live foreground harness never earns it.
+        """
+        if (record.lifecycle != "running" or record.mode != "interactive"
+                or record.pane_id is None
+                or record.adapter not in (
+                    "herdr", "herdr-foreign", "herdr-pane")):
+            return None
+        pinned = self._liveness_identity(record)
+        probe = getattr(self.client, "orphaned_harness_processes", None)
+        if pinned is None or probe is None:
+            return None
+        pids = probe(record.pane_id, record.harness, pinned)
+        if not pids:
+            return None
+        return {
+            "pids": list(pids),
+            "pinned_pid": pinned.pid,
+            "problem": (
+                "the pinned harness process is gone and its process "
+                "group still holds a live same-kind process in the "
+                "pane shell's session, outside the foreground"),
+            "remedy": (
+                f"stop process(es) {', '.join(str(pid) for pid in pids)} "
+                f"first, then `agentctl revive {record.name}`; do not "
+                "revive while the orphaned process group lives"),
+        }
+
     def status(self, name: str, *, show_argv: bool = False,
                children: int | None = None,
                deadline: float | None = None,
@@ -7083,6 +7121,11 @@ class ManagedAgents:
         if (drift := self._profile_drift(record)) is not None:
             result["profile_drift"] = drift
         self._add_dead_native_recovery(record, result)
+        # A process-table scan is a single agent's status only, never
+        # a fleet listing's per row (#1603 agentctl-orphaned-harness).
+        if deadline is None and (
+                orphaned := self._orphaned_harness_row(record)) is not None:
+            result["orphaned_harness"] = orphaned
         return result
 
     def _printed_prefix(self) -> list[str] | None:
@@ -13191,11 +13234,13 @@ class ManagedAgents:
         shared_terminals = self._shared_terminal_findings(records)
         for index, record in enumerate(records):
             print(f"agentctl doctor: {index + 1}/{len(records)} {record.name}", file=sys.stderr) if sys.stderr.isatty() else None
+            orphaned: dict[str, object] | None = None
             if record.workspace_id in missing_workspaces:
                 findings = ["workspace-missing"]
             else:
                 try:
-                    findings = self._doctor_findings(record, panes, agent_names, labels)
+                    findings, orphaned = self._doctor_findings(
+                        record, panes, agent_names, labels)
                 except HerdrUnavailable as exc:
                     # Closed between the pane list and this record's checks.
                     missing = _missing_target(exc)
@@ -13218,6 +13263,8 @@ class ManagedAgents:
                                       "pane_id": record.pane_id, "findings": findings}
             if owed is not None:
                 row[SLOT_OWNER_OWED] = owed
+            if orphaned is not None:
+                row["orphaned_harness"] = orphaned
             if (repair_labels and findings
                     and set(findings) <= {"label-mismatch", "herdr-name-mismatch"}
                     and record.adapter == "herdr" and not journals):
@@ -13252,10 +13299,10 @@ class ManagedAgents:
     def _doctor_findings(
         self, record: AgentRecord, panes: dict[str, Pane], agent_names: dict[str, str],
         labels: dict[str, str],
-    ) -> builtins.list[str]:
+    ) -> tuple[builtins.list[str], dict[str, object] | None]:
         findings: list[str] = []
         if record.pane_id is None or record.pane_id not in panes:
-            return ["pane-missing"]
+            return ["pane-missing"], None
         info = self.client.pane_info(record.pane_id)
         if info.workspace_id != record.workspace_id:
             findings.append("workspace-mismatch")
@@ -13282,7 +13329,10 @@ class ManagedAgents:
         elif record.adapter in ("herdr", "herdr-foreign") and not (
                 record.session_value is not None and record._session_source != "asserted"):
             findings.append("unanchored")
-        return findings
+        orphaned = self._orphaned_harness_row(record)
+        if orphaned is not None:
+            findings.append("harness-orphaned")
+        return findings, orphaned
 
     def _repair_presentation(self, name: str) -> bool:
         """Restore one owned agent's label and Herdr name when every other anchor holds."""

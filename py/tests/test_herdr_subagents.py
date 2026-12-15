@@ -107,6 +107,8 @@ class FakeManagedClient:
         self.command_lines: dict[int, tuple[str, ...]] = {}
         #: Panes Herdr restored as entries with no process behind them (#2662).
         self.gone_entries: set[str] = set()
+        #: Orphaned harness pids per pane, as the client proof scripts them (#1603).
+        self.orphaned_harness: dict[str, tuple[int, ...]] = {}
 
     def workspace_id_for_label(self, label: str) -> str | None:
         if label == "project-agents":
@@ -198,6 +200,12 @@ class FakeManagedClient:
     def verify_harness_identity(self, pane_id: str, expected: CustomProcessIdentity) -> bool:
         return (pane_id in self.infos and self.infos[pane_id].agent is not None
                 and self.harness_pids.get(pane_id) == expected.pid)
+
+    def orphaned_harness_processes(
+        self, pane_id: str, harness: str, pinned: CustomProcessIdentity,
+    ) -> tuple[int, ...]:
+        del harness, pinned
+        return self.orphaned_harness.get(pane_id, ())
 
     def input_expect_supported(self) -> bool:
         return self.expect_supported

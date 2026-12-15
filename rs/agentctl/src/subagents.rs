@@ -1729,6 +1729,18 @@ pub trait ManagedApi: AgentApi {
     fn process_liveness(&self, _expected: &CustomProcessIdentity) -> ProcessLiveness {
         ProcessLiveness::Unknown
     }
+    /// Same-kind processes a dead pinned leader left in the pane's
+    /// shell session, outside its foreground (#1603
+    /// agentctl-orphaned-harness); empty when this backend cannot
+    /// prove one, a live foreground harness included.
+    fn orphaned_harness_processes(
+        &self,
+        _pane: &str,
+        _harness: &str,
+        _pinned: &CustomProcessIdentity,
+    ) -> Vec<u64> {
+        Vec::new()
+    }
     /// Start one observer pass: a client that keeps read-only answers for a pass forgets the
     /// previous pass's and cancels calls still running at `deadline` (see
     /// [`HerdrClient::snapshotting`]); others ignore it.
@@ -2322,6 +2334,14 @@ impl ManagedApi for HerdrClient {
     }
     fn process_liveness(&self, expected: &CustomProcessIdentity) -> ProcessLiveness {
         HerdrClient::process_liveness(self, expected)
+    }
+    fn orphaned_harness_processes(
+        &self,
+        pane: &str,
+        harness: &str,
+        pinned: &CustomProcessIdentity,
+    ) -> Vec<u64> {
+        HerdrClient::orphaned_harness_processes(self, pane, harness, pinned)
     }
     fn begin_pass(&self, deadline: Option<std::time::Instant>) {
         HerdrClient::begin_pass(self, deadline);
@@ -12822,6 +12842,52 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }))
     }
 
+    /// A live harness orphaned by its pinned leader, with its remedy.
+    ///
+    /// One row for status and doctor (#1603
+    /// agentctl-orphaned-harness), as in the Python edition. The pin
+    /// is the one identity selector, so a Muse pane's custom
+    /// launcher counts beside a native anchor; a relay's boxed
+    /// process, a wrapper, and a record with no pin prove no group
+    /// here. The client proves the pin dead in this boot and the
+    /// group outside the pane's foreground, so a live foreground
+    /// harness never earns it.
+    fn orphaned_harness_row(&self, record: &AgentRecord) -> Option<Value> {
+        if record.lifecycle != "running"
+            || record.mode != "interactive"
+            || !matches!(
+                record.adapter.as_str(),
+                "herdr" | "herdr-foreign" | "herdr-pane" | "tmux" | "tmux-foreign"
+            )
+        {
+            return None;
+        }
+        let pane = record.pane_id.as_deref()?;
+        let pinned = Self::liveness_identity(record)?;
+        let pids = self
+            .client
+            .orphaned_harness_processes(pane, &record.harness, pinned);
+        if pids.is_empty() {
+            return None;
+        }
+        Some(json!({
+            "pids": pids,
+            "pinned_pid": pinned.pid,
+            "problem": "the pinned harness process is gone and its process \
+                        group still holds a live same-kind process in the \
+                        pane shell's session, outside the foreground",
+            "remedy": format!(
+                "stop process(es) {} first, then `agentctl revive {}`; do not \
+                 revive while the orphaned process group lives",
+                pids.iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                record.name
+            ),
+        }))
+    }
+
     /// Compare every registry record with live Herdr state; read-only unless repairing labels.
     pub fn doctor(&self, repair_labels: bool) -> Result<Value> {
         self.doctor_repairing(repair_labels, false)
@@ -12960,21 +13026,21 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     record.name
                 );
             }
-            let mut findings = if self.require_record_backend(record).is_err() {
+            let (mut findings, orphaned) = if self.require_record_backend(record).is_err() {
                 // This census cannot see the other backend's panes; say
                 // that instead of reporting the agent missing.
-                vec!["backend-mismatch"]
+                (vec!["backend-mismatch"], None)
             } else if record
                 .workspace_id
                 .as_deref()
                 .is_some_and(|workspace| missing_workspaces.contains(workspace))
             {
-                vec!["workspace-missing"]
+                (vec!["workspace-missing"], None)
             } else {
                 match self.doctor_findings(record, &panes, &agent_names, &labels) {
-                    Ok(findings) => findings,
+                    Ok(found) => found,
                     // Closed between the pane list and this record's checks.
-                    Err(error) => vec![missing_target(&error).ok_or(error)?],
+                    Err(error) => (vec![missing_target(&error).ok_or(error)?], None),
                 }
             };
             if journal_names.contains(record.name.as_str()) {
@@ -13007,6 +13073,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             });
             if let Some(owed) = owed {
                 row[SLOT_OWNER_OWED] = owed;
+            }
+            if let Some(orphaned) = orphaned {
+                row["orphaned_harness"] = orphaned;
             }
             if findings.contains(&"viewer-reexecuted") {
                 row["detail"] = json!(self.cloud_viewer_detail(record));
@@ -13150,23 +13219,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         panes: &BTreeMap<String, Pane>,
         agent_names: &BTreeMap<String, String>,
         labels: &BTreeMap<String, String>,
-    ) -> Result<Vec<&'static str>> {
+    ) -> Result<(Vec<&'static str>, Option<Value>)> {
         let Some(pane) = record
             .pane_id
             .as_deref()
             .filter(|pane| panes.contains_key(*pane))
         else {
-            return Ok(vec!["pane-missing"]);
+            return Ok((vec!["pane-missing"], None));
         };
         if record.is_cloud() {
             // An agentcloud tab runs agentterm, not a Herdr-detected harness. A viewer that
             // re-executed itself (an upgrade) no longer matches its recorded image; say so
             // (#933 agentctl-agentcloud-viewer-identity).
-            return Ok(if self.cloud_viewer_detail(record).is_some() {
-                vec!["viewer-reexecuted"]
-            } else {
-                Vec::new()
-            });
+            return Ok((
+                if self.cloud_viewer_detail(record).is_some() {
+                    vec!["viewer-reexecuted"]
+                } else {
+                    Vec::new()
+                },
+                None,
+            ));
         }
         let mut findings = Vec::new();
         let info = self.client.pane_info(pane)?;
@@ -13226,7 +13298,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         {
             findings.push("unanchored");
         }
-        Ok(findings)
+        let orphaned = self.orphaned_harness_row(record);
+        if orphaned.is_some() {
+            findings.push("harness-orphaned");
+        }
+        Ok((findings, orphaned))
     }
 
     /// Record the native session a live lane's pinned process holds, when
@@ -16573,6 +16649,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             result["profile_drift"] = drift;
         }
         self.add_dead_native_recovery(&record, &mut result);
+        // A process-table scan is a single agent's status only, never
+        // a fleet listing's per row (#1603 agentctl-orphaned-harness).
+        if let Some(orphaned) = self.orphaned_harness_row(&record) {
+            result["orphaned_harness"] = orphaned;
+        }
         Ok(result)
     }
 
@@ -24838,6 +24919,7 @@ pub(crate) mod tests {
                     fail_create_tab: AtomicBool::new(false),
                     fail_close_tab: AtomicBool::new(false),
                     fail_viewer_typing: AtomicBool::new(false),
+                    orphaned_harness: Mutex::new(BTreeMap::new()),
                 },
                 root,
                 registry_name: "registry",
@@ -25521,6 +25603,8 @@ pub(crate) mod tests {
         pub(crate) fail_close_tab: AtomicBool,
         /// Whether typing a viewer console line fails (#2791).
         pub(crate) fail_viewer_typing: AtomicBool,
+        /// Orphaned harness pids per pane, as the client proof scripts them (#1603).
+        pub(crate) orphaned_harness: Mutex<BTreeMap<String, Vec<u64>>>,
     }
     /// How a read that [`Fake::hold_reads`] holds ends.
     #[derive(Clone)]
@@ -26281,6 +26365,19 @@ pub(crate) mod tests {
                 }
             }
             ProcessLiveness::Unknown
+        }
+        fn orphaned_harness_processes(
+            &self,
+            pane: &str,
+            _harness: &str,
+            _pinned: &CustomProcessIdentity,
+        ) -> Vec<u64> {
+            self.orphaned_harness
+                .lock()
+                .unwrap()
+                .get(pane)
+                .cloned()
+                .unwrap_or_default()
         }
         fn workspace_id_for_label(&self, label: &str) -> AdapterResult<Option<String>> {
             if label == "ambiguous" {

@@ -61,6 +61,137 @@ struct PaneProcessState {
     processes: Vec<Map<String, Value>>,
 }
 
+/// Live same-kind processes the pinned leader left behind (#1603
+/// agentctl-orphaned-harness), as in the Python edition.
+///
+/// The strict group shape only: the pinned process led its job, so a
+/// child its launcher exited under keeps that process group and the
+/// pane shell's terminal session while the shell reclaims the
+/// foreground. A live leader, a foreground pinned group, another
+/// group or session, a zombie, and another program all prove nothing,
+/// so a live foreground harness is never reported and a background
+/// job the operator started later is never claimed as this record's.
+/// The caller proves the pinned generation itself dead first; an
+/// unanchored record, or one whose pin never led the group, stays
+/// unnamed rather than guessed at from a session id in an argument
+/// vector or an open file. Same kind is the adapter's own native
+/// executable rule, wrapper excluded.
+fn orphaned_harness_pids(
+    processes: &[(crate::foreign::procstat::ProcessStat, Option<PathBuf>)],
+    shell_session: i64,
+    foreground_pgid: u64,
+    pinned_pid: u64,
+    harness: &str,
+) -> Vec<u64> {
+    let dead = |state: &str| matches!(state, "Z" | "X" | "x");
+    let Ok(pinned) = i64::try_from(pinned_pid) else {
+        return Vec::new();
+    };
+    if foreground_pgid == pinned_pid
+        || processes
+            .iter()
+            .any(|(stat, _)| stat.pid == pinned && !dead(&stat.state))
+    {
+        return Vec::new();
+    }
+    let Some(adapter) = crate::harness::adapter(harness) else {
+        return Vec::new();
+    };
+    let mut pids: Vec<u64> = processes
+        .iter()
+        .filter(|(stat, executable)| {
+            stat.pid != pinned
+                && stat.pgrp == pinned
+                && stat.session == shell_session
+                && !dead(&stat.state)
+                && executable.as_ref().is_some_and(|path| {
+                    let path = path
+                        .to_str()
+                        .map(|text| text.strip_suffix(" (deleted)").unwrap_or(text));
+                    path.is_some_and(|text| adapter.native_group_leader(Path::new(text)))
+                })
+        })
+        .filter_map(|(stat, _)| u64::try_from(stat.pid).ok())
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+fn proc_stat_in(proc_root: &Path, pid: u64) -> Option<crate::foreign::procstat::ProcessStat> {
+    let raw = fs::read(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    if raw.len() > PROC_STAT_BYTES {
+        return None;
+    }
+    crate::foreign::procstat::parse_process_stat(&raw)
+        .filter(|stat| u64::try_from(stat.pid).ok() == Some(pid))
+}
+
+/// [`orphaned_harness_pids`] over one procfs root. Only a process in
+/// the pinned group has its executable read, and its stat is read
+/// again after, so a pid reused mid-scan cannot inherit another
+/// generation's image. Anything unreadable is absent, never a finding.
+pub(crate) fn orphaned_harness_processes_in(
+    proc_root: &Path,
+    shell_pid: u64,
+    foreground_pgid: u64,
+    pinned_pid: u64,
+    harness: &str,
+) -> Vec<u64> {
+    let Some(shell) = proc_stat_in(proc_root, shell_pid)
+        .filter(|stat| !matches!(stat.state.as_str(), "Z" | "X" | "x"))
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(proc_root) else {
+        return Vec::new();
+    };
+    let entries: Vec<_> = entries.flatten().collect();
+    if entries.len() > MAX_PROC_ENTRIES {
+        return Vec::new();
+    }
+    let mut processes = Vec::new();
+    for entry in entries {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(mut stat) = proc_stat_in(proc_root, pid) else {
+            continue;
+        };
+        let mut executable = None;
+        if u64::try_from(stat.pgrp).ok() == Some(pinned_pid) && pid != pinned_pid {
+            executable = fs::read_link(entry.path().join("exe")).ok();
+            let Some(again) = proc_stat_in(proc_root, pid) else {
+                continue;
+            };
+            if (again.starttime, again.pgrp, again.session)
+                != (stat.starttime, stat.pgrp, stat.session)
+            {
+                continue;
+            }
+            stat = again;
+        }
+        processes.push((stat, executable));
+    }
+    orphaned_harness_pids(
+        &processes,
+        shell.session,
+        foreground_pgid,
+        pinned_pid,
+        harness,
+    )
+}
+
+/// Whether the pinned generation is positively dead in this boot: a
+/// previous boot's group number names another job now (#1603).
+pub(crate) fn pinned_dead_this_boot(pinned: &CustomProcessIdentity) -> bool {
+    agent_queue::identity::current_boot_id().is_ok_and(|boot| boot == pinned.boot_id)
+        && agent_queue::identity::liveness(pinned) == ProcessLiveness::Dead
+}
+
 fn foreground_argv0(process: &Map<String, Value>) -> Result<Option<&str>> {
     let values = match process.get("argv") {
         None | Some(Value::Null) => return Ok(None),
@@ -4266,6 +4397,47 @@ impl HerdrClient {
         agent_queue::identity::liveness(expected)
     }
 
+    /// Same-kind processes a dead pinned leader left in this pane
+    /// (#1603 agentctl-orphaned-harness), as in the Python edition.
+    /// Empty unless the pinned generation is positively dead in this
+    /// boot and the pane's shell and foreground stand through the
+    /// scan. A pane that cannot be read proves nothing: this names a
+    /// finding, never a failure.
+    pub fn orphaned_harness_processes(
+        &self,
+        pane_id: &str,
+        harness: &str,
+        pinned: &CustomProcessIdentity,
+    ) -> Vec<u64> {
+        if !pinned_dead_this_boot(pinned) {
+            return Vec::new();
+        }
+        let Ok(state) = self.pane_process_state(pane_id, &|| false) else {
+            return Vec::new();
+        };
+        let pids = orphaned_harness_processes_in(
+            Path::new("/proc"),
+            state.shell_pid,
+            state.foreground_process_group_id,
+            pinned.pid,
+            harness,
+        );
+        if pids.is_empty() {
+            return pids;
+        }
+        let stands = self
+            .pane_process_state(pane_id, &|| false)
+            .is_ok_and(|again| {
+                (again.shell_pid, again.foreground_process_group_id)
+                    == (state.shell_pid, state.foreground_process_group_id)
+            });
+        if stands && pinned_dead_this_boot(pinned) {
+            pids
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Pin the sole foreground process, or a native harness group leader whose
     /// adapter permits foreground helpers. Never select a child or shell wrapper.
     pub fn harness_identity(
@@ -5151,6 +5323,66 @@ mod tests {
         let mut other = recorded.clone();
         other.starttime_ticks += 1;
         assert_eq!(reexecuted_command(&other, pid), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn orphaned_group_is_only_the_dead_leaders_same_kind_children() {
+        // #1603, as in the Python edition: the muse launcher (300)
+        // exited, the shell (100) reclaimed the foreground, and the
+        // runtime and a helper keep the leaderless group. An MCP
+        // child, another kind, a zombie, a later background job and
+        // another session are not this record's orphan.
+        let fixture = FakeExecutable::new("{}");
+        let root = fixture.root.join("proc");
+        let process = |pid: u64, pgrp: u64, session: u64, state: &str, exe: Option<&str>| {
+            let directory = root.join(pid.to_string());
+            fs::create_dir_all(&directory).unwrap();
+            let mut tail = vec![
+                state.to_owned(),
+                "1".to_owned(),
+                pgrp.to_string(),
+                session.to_string(),
+            ];
+            tail.extend(std::iter::repeat_n("0".to_owned(), 15));
+            tail.push(pid.to_string());
+            fs::write(
+                directory.join("stat"),
+                format!("{pid} (prog) {}\n", tail.join(" ")),
+            )
+            .unwrap();
+            if let Some(exe) = exe {
+                let _ = std::os::unix::fs::symlink(exe, directory.join("exe"));
+            }
+        };
+        process(100, 100, 100, "S", None);
+        for (pid, pgrp, session, state, exe) in [
+            (303, 300, 100, "S", "/opt/muse/muse.real"),
+            (302, 300, 100, "S", "/opt/muse/muse.real"),
+            (304, 300, 100, "S", "/usr/bin/node"),
+            (305, 300, 999, "S", "/opt/muse/muse.real"),
+            (306, 400, 100, "S", "/opt/muse/muse.real"),
+            (307, 300, 100, "Z", "/opt/muse/muse.real"),
+            (308, 300, 100, "S", "/usr/bin/codex"),
+        ] {
+            process(pid, pgrp, session, state, Some(exe));
+        }
+        let orphans =
+            |foreground| orphaned_harness_processes_in(&root, 100, foreground, 300, "muse");
+        assert_eq!(orphans(100), [302, 303]);
+        assert_eq!(
+            orphans(300),
+            Vec::<u64>::new(),
+            "a live foreground group is never orphaned"
+        );
+        process(300, 300, 100, "S", Some("/opt/muse/muse"));
+        assert_eq!(
+            orphans(100),
+            Vec::<u64>::new(),
+            "nor is a background job whose leader lives"
+        );
+        process(300, 300, 100, "Z", None);
+        assert_eq!(orphans(100), [302, 303]);
     }
 
     #[cfg(target_os = "linux")]

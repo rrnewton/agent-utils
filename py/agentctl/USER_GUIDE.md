@@ -4723,7 +4723,14 @@ per record `workspace-missing`, `tab-missing` and `pane-missing` (Herdr has
 closed it; doctor reports it and goes on to the other records), `harness-exited`, `harness-kind-mismatch`,
 `harness-replaced`, `terminal-mismatch`, `tab-moved`, `label-mismatch`,
 `herdr-name-mismatch`, `workspace-mismatch`, `rename-incomplete`,
-`unanchored`, `duplicate-claim`, `slot-owner-bind-owed` (a running slotted
+`unanchored`, `duplicate-claim`, `harness-orphaned` (the pinned harness
+process is positively dead in this boot and its own process group still
+holds a live same-kind process in the pane shell's session, outside the
+foreground, #1603 agentctl-orphaned-harness; the row's `orphaned_harness`, which a single agent's
+`status` carries too, names those pids and the remedy — stop them first,
+then `agentctl revive NAME`, never revive while the group lives. A live
+leader or foreground group, another group or session, an unanchored record
+and a pin that never led its group prove no orphan), `slot-owner-bind-owed` (a running slotted
 agent whose wrkslots owner bind refused past its retries, #1604; the row's
 `slot_owner_owed` names the slot, the last reason and the exact
 `agentctl rebind-slot NAME` remedy), and the informational `viewer-reexecuted`
