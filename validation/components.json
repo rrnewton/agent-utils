@@ -380,6 +380,7 @@
         "scripts/check_signal_targets.py",
         "scripts/check_site.py",
         "scripts/check_standalone.py",
+        "scripts/check_tool_versions.py",
         "scripts/embed_userguides.py",
         "scripts/gate.py",
         "scripts/gate_stats.py",

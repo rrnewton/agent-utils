@@ -1,6 +1,18 @@
 """local-ci-hub: validation on a dev box, with local+remote evidence in one ledger."""
 from __future__ import annotations
 
+def _build_commit(env: str) -> str:
+    import os as _os, re as _re, subprocess as _sp, sys as _sys
+    if not any(len(a.split("=")[0])>2 and "--version".startswith(a.split("=")[0]) for a in _sys.argv[1:]): return "unknown"  # incl. argparse abbreviations (--vers)
+    value = _os.environ.get(env, "")
+    if _re.fullmatch(r"[0-9a-f]{40}", value): return value
+    try:
+        d = str(__import__("pathlib").Path(__file__).parent)
+        if _sp.run(["git","-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
+        out=_sp.run(["git","-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
+        return out.stdout.strip() if _re.fullmatch(r"[0-9a-f]{40}", out.stdout.strip()) else "unknown"
+    except Exception: return "unknown"
+
 
 import argparse
 import json
@@ -62,6 +74,29 @@ def _out(obj: object, as_json: bool) -> None:
             print(row)
 
 
+class _VersionAction(argparse.Action):
+    """Print --version verbatim, then exit.
+
+    argparse's own version action reflows the text through the help
+    formatter, which under the default formatter collapses the
+    canonical "<tool> <version>\ncommit <sha>" stamp onto one line
+    (or wraps it mid-stamp), diverging from the Rust edition.
+    """
+
+    def __init__(self, option_strings: list[str], version: str,
+                 dest: str = argparse.SUPPRESS) -> None:
+        super().__init__(option_strings=option_strings, dest=dest,
+                         default=argparse.SUPPRESS, nargs=0,
+                         help="show program's version number and exit")
+        self.version = version
+
+    def __call__(self, parser: argparse.ArgumentParser,
+                 namespace: argparse.Namespace, values: object,
+                 option_string: str | None = None) -> None:
+        print(self.version)
+        parser.exit()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the local-ci-hub command line; returns the process exit code."""
     if "--userguide" in (argv if argv is not None else sys.argv[1:]):
@@ -70,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="local-ci-hub", description="Validation on a dev box: run, ledger, receipt, remote, health, land.")
     p.add_argument("--config", type=Path)
     p.add_argument("--json", action="store_true")
-    p.add_argument("--version", action="version", version="local-ci-hub 0.1.0")
+    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.1.1\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("quickstart", help="print the five-minute local-only quickstart", description="Print the toy local-only quickstart (config, doctor, run start --wait, receipt show, ledger query) and exit 0 without reading config or running anything.")
     sub.add_parser("userguide", help="print the local-ci-hub user guide", description="Print the full user guide (objects, config file, host limits, exit codes) and exit 0 without reading config or running anything.")

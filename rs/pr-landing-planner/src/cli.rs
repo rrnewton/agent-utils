@@ -534,7 +534,10 @@ pub fn main(args: &[String]) -> i32 {
     let options = match parse(args) {
         Ok(options) => options,
         Err(error) if error == "__VERSION__" => {
-            println!("{PROG} {VERSION}");
+            println!(
+                "{PROG} {VERSION}\ncommit {}",
+                option_env!("PLANNER_BUILD_COMMIT").unwrap_or("unknown")
+            );
             return 0;
         }
         Err(error) => {
@@ -597,10 +600,10 @@ mod tests {
         // G1: replaces the differential `version` byte-equality case and the
         // Rust half of guide:py/rs (compare_package_guides). The literal
         // golden fails if the version bumps without updating this test.
-        assert_eq!(format!("{PROG} {VERSION}\n"), "pr-landing-planner 0.1.0\n");
+        assert_eq!(VERSION, "0.1.1");
         let (code, version, _) = invoke(&["--version"]);
         assert_eq!(code, 0);
-        assert_eq!(version, "pr-landing-planner 0.1.0\n");
+        assert!(version.starts_with("pr-landing-planner 0.1.1\ncommit "));
         let (code, guide, _) = invoke(&["--userguide"]);
         assert_eq!(code, 0);
         assert!(guide.len() > 500, "guide too short: {}", guide.len());
@@ -633,9 +636,14 @@ mod tests {
         // Mirror cli::main: same exit codes and stdout/stderr shapes, in-process.
         let owned: Vec<String> = args.iter().map(|value| value.to_string()).collect();
         match parse(&owned) {
-            Err(error) if error == "__VERSION__" => {
-                (0, format!("{PROG} {VERSION}\n"), String::new())
-            }
+            Err(error) if error == "__VERSION__" => (
+                0,
+                format!(
+                    "{PROG} {VERSION}\ncommit {}\n",
+                    option_env!("PLANNER_BUILD_COMMIT").unwrap_or("unknown")
+                ),
+                String::new(),
+            ),
             Err(error) => (
                 2,
                 String::new(),

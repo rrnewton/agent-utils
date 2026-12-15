@@ -1,5 +1,7 @@
 # Agent Instructions
 
+**Semver: patch-bump basically every commit that changes tool code, with a changelog line; editions agree. Minor for features. `No-Version-Bump: <tool> <reason>` trailer only for invisible changes.**
+
 ## Publication Policy
 
 Routine changes to this repository go directly to `rrnewton/agent-utils:main`.
@@ -319,7 +321,7 @@ with entries naming the live edition meanwhile. Below 1.0, minor is a
 user-visible feature or behaviour change and patch is a fix; breaking
 changes are named as such, bump minor below 1.0 and major at or above 1.0.
 The bump and entry ride in the earning change, under the new version, not
-Unreleased; vibe-talk's settled right-after-a-batch bump is its exception.
+Unreleased; No batch exception.
 A bump moves every copy: manifests, runtime constants, lockfiles, path
 dependency constraints and test pins. Internal and shared libraries keep
 independent crate versions and no changelog of their own; user-visible

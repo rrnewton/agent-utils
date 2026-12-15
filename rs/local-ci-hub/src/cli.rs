@@ -40,7 +40,7 @@ use std::process::Command as ProcCommand;
 #[derive(Parser)]
 #[command(
     name = "local-ci-hub",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), "\ncommit ", env!("LOCAL_CI_HUB_BUILD_COMMIT")),
     about = "Local CI hub (Rust edition, read side): ledger history and receipt verdicts.",
     after_help = "EXAMPLES:\n  local-ci-hub quickstart\n  local-ci-hub --config local-ci-hub.toml receipt verify HEAD\n  local-ci-hub --config deployment.json ledger digest-rows\n  local-ci-hub --repo . --git-ref HEAD ledger rows --terminals\nSee rs/local-ci-hub/README.md for configuration and every deployment flag."
 )]

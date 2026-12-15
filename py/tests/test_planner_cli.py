@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -450,4 +451,6 @@ def test_version_via_module() -> None:
         check=True,
         cwd=str(py_root),
     )
-    assert result.stdout.strip() == f"{PROG} {__version__}"
+    assert re.fullmatch(
+        rf"{re.escape(PROG)} {re.escape(__version__)}\n"
+        r"commit (?:[0-9a-f]{40}|unknown)\n", result.stdout)

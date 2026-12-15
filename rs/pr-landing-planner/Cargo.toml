@@ -1,6 +1,6 @@
 [package]
 name = "pr-landing-planner"
-version = "0.1.0"
+version = "0.1.1"
 description = "Conflict-graph and CI-aware advisory pull-request landing planner"
 readme = "README.md"
 keywords = ["pull-request", "ci", "git", "planning"]

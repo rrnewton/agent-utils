@@ -511,7 +511,11 @@ where
                 return Ok(ParseResult::Exit(0));
             }
             "--version" => {
-                output::stdout(&format!("herdr-run {}\n", env!("CARGO_PKG_VERSION")))?;
+                output::stdout(&format!(
+                    "herdr-run {}\ncommit {}\n",
+                    env!("CARGO_PKG_VERSION"),
+                    option_env!("HERDR_RUN_BUILD_COMMIT").unwrap_or("unknown")
+                ))?;
                 return Ok(ParseResult::Exit(0));
             }
             "--dump-surface" => {

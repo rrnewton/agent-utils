@@ -267,7 +267,11 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
                 return Ok(0);
             }
             "--version" => {
-                println!("agent-teams {}", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "agent-teams {}\ncommit {}",
+                    env!("CARGO_PKG_VERSION"),
+                    option_env!("AGENT_TEAMS_BUILD_COMMIT").unwrap_or("unknown")
+                );
                 return Ok(0);
             }
             other => rest.push(other.to_string()),

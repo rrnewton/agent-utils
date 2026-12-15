@@ -24,6 +24,9 @@ The key is a SHA-256 over everything that decides the executable:
 - the worktree's own path, only for a build whose executable holds that path (learned the same
   way, per cache name). wrkvizd does: it finds a built gh-paced through
   ``env!("CARGO_MANIFEST_DIR")``, so an executable built in another worktree would look there.
+- ``HEAD``, only when a learned ``<TOOL>_SOURCE_COMMIT`` variable is unset: that build script
+  then stamps the checkout's commit into the executable, so an unrelated commit is a
+  different executable however identical the inputs above are.
 
 If any of those paths has uncommitted changes, including untracked files, there is no key: the
 helper builds exactly as before and nothing is published.
@@ -256,6 +259,13 @@ def inputs(spec: Spec, repo: Path, root: Path) -> Inputs | None:
     if index["worktree_bound"]:
         # An executable that holds its build worktree's path is reused only in that worktree.
         document["worktree"] = str(repo.resolve())
+    if any(name.endswith("_SOURCE_COMMIT") and not spec.env.get(name)
+           for name in index["env"]):
+        # A build script declaring <TOOL>_SOURCE_COMMIT stamps HEAD into the
+        # executable when the variable is unset (#3064 semver-enforcement:
+        # --version's commit line), so identical inputs at another commit
+        # are a different executable; a set variable is keyed in "env".
+        document["head"] = _git(repo, "rev-parse", "HEAD").strip()
     digest = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
     return Inputs(key=digest, extras=tuple(extras))
 

@@ -1,6 +1,6 @@
 [package]
 name = "merge-queue"
-version = "0.1.1"
+version = "0.1.2"
 description = "Local merge queue: orders, batches, validates and lands ready changes while keeping the base branch green"
 publish = false
 edition.workspace = true

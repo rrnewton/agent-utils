@@ -782,7 +782,11 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
             return if args.is_empty() { EXIT_USAGE } else { 0 };
         }
         Some("--version") => {
-            println!("gh-paced {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "gh-paced {}\ncommit {}",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("GH_PACED_BUILD_COMMIT").unwrap_or("unknown")
+            );
             return 0;
         }
         Some("quickstart") => {

@@ -670,7 +670,10 @@ pub fn run(args: &[String]) -> i32 {
             0
         }
         "--version" => {
-            println!("{PROG} {VERSION}");
+            println!(
+                "{PROG} {VERSION}\ncommit {}",
+                option_env!("DAGRUN_BUILD_COMMIT").unwrap_or("unknown")
+            );
             0
         }
         "__hold" => hold(),

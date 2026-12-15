@@ -225,7 +225,11 @@ fn run(args: &Args) -> Result<i32, String> {
             return Ok(0);
         }
         "version" => {
-            println!("agent-usage {}", env!("CARGO_PKG_VERSION"));
+            println!(
+                "agent-usage {}\ncommit {}",
+                env!("CARGO_PKG_VERSION"),
+                option_env!("AGENT_USAGE_BUILD_COMMIT").unwrap_or("unknown")
+            );
             return Ok(0);
         }
         "quickstart" => {

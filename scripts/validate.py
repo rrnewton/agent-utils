@@ -301,6 +301,7 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("scripts/check_rust_only.py", frozenset()),
     ("scripts/check_client_names.py", frozenset()),
     ("scripts/check_confidential_names.py", frozenset()),
+    ("scripts/check_tool_versions.py", frozenset()),
     ("scripts/check_documented_defaults.py", frozenset()),
     ("scripts/check_issue_numbers.py", frozenset()),
     ("scripts/check_issue_parse.py", frozenset()),
@@ -2695,6 +2696,7 @@ def _main(argv: list[str] | None, run_root: Path | None) -> int:
         "slot root is refused, because its own branch may be stale",
     )
     args = parser.parse_args(argv)
+    os.environ["VALIDATE_BASE"] = args.base
     # The gate's allowance is for this process only; steps must not inherit it.
     allowed_by_gate = os.environ.pop("AGENT_UTILS_ALLOW_SLOT_ROOT", None) == "1"
 

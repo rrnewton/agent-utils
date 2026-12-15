@@ -5280,7 +5280,10 @@ fn run_inner(argv: &[String]) -> i32 {
 
     match command {
         "--version" => {
-            println!("{PROG} {VERSION}");
+            println!(
+                "{PROG} {VERSION}\ncommit {}",
+                option_env!("DAGRUN_BUILD_COMMIT").unwrap_or("unknown")
+            );
             0
         }
         "-h" | "--help" => {

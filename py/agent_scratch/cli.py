@@ -2,6 +2,18 @@
 
 from __future__ import annotations
 
+def _build_commit(env: str) -> str:
+    import os as _os, re as _re, subprocess as _sp, sys as _sys
+    if not any(len(a.split("=")[0])>2 and "--version".startswith(a.split("=")[0]) for a in _sys.argv[1:]): return "unknown"  # incl. argparse abbreviations (--vers)
+    value = _os.environ.get(env, "")
+    if _re.fullmatch(r"[0-9a-f]{40}", value): return value
+    try:
+        d = str(__import__("pathlib").Path(__file__).parent)
+        if _sp.run(["git","-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
+        out=_sp.run(["git","-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
+        return out.stdout.strip() if _re.fullmatch(r"[0-9a-f]{40}", out.stdout.strip()) else "unknown"
+    except Exception: return "unknown"
+
 import argparse
 import json
 import os
@@ -52,7 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
         "  agent-scratch reap --apply\n\n"
         "Exit codes: 0 clean, 1 refusal or reap problems/deferrals, 2 usage.",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}",
+    p.add_argument("--version", action="version", version=f"%(prog)s {__version__}\ncommit {_build_commit('AGENT_SCRATCH_SOURCE_COMMIT')}",
                    help="show the version and exit")
     p.add_argument("--userguide", action="store_true",
                    help="print the complete embedded operator guide and exit")

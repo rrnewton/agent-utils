@@ -1251,7 +1251,7 @@ def _surface_dump(harness: Harness, report: Report, case: PairCase) -> None:
     version_python, _ = harness.invoke(case, ("--version",))
     report.require(
         "surface/dump-version-is-the-version",
-        version_python.stdout == f"herdr-run {version}\n",
+        version_python.stdout.startswith(f"herdr-run {version}\ncommit "),
         f"--dump-surface says version {version!r}; --version says {version_python.stdout!r}",
     )
     for label, args in (
@@ -1393,7 +1393,7 @@ def _bootstrap(harness: Harness, report: Report) -> None:
     python, rust = harness.invoke(case, ("--version",))
     report.exact("bootstrap/version", python, rust, expected_rc=0)
     version_pattern = re.compile(
-        r"herdr-run (?P<version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\n"
+        r"herdr-run (?P<version>\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)\ncommit (?:[0-9a-f]{40}|unknown)\n"
     )
     python_version = version_pattern.fullmatch(python.stdout)
     rust_version = version_pattern.fullmatch(rust.stdout)

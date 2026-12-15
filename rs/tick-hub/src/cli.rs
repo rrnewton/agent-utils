@@ -609,7 +609,11 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         return 0;
     }
     if args[0] == "--version" {
-        let _ = writeln!(stdout, "{PROG} {VERSION}");
+        let _ = writeln!(
+            stdout,
+            "{PROG} {VERSION}\ncommit {}",
+            option_env!("TICK_HUB_BUILD_COMMIT").unwrap_or("unknown")
+        );
         return 0;
     }
     if args[0] == "--userguide" {
@@ -773,9 +777,9 @@ mod tests {
     #[test]
     fn version_and_userguide_are_standalone() {
         let (_, version, _) = invoke(&["--version"]);
-        assert_eq!(version, format!("tick-hub {VERSION}\n"));
+        assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert_eq!(version, "tick-hub 0.2.0\n");
+        assert!(version.starts_with("tick-hub 0.2.1\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).

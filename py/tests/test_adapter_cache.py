@@ -219,6 +219,29 @@ def test_an_executable_holding_its_worktree_path_is_reused_only_there(
     assert build.count == 1 and other_build.count == 1
 
 
+class StampedBuild(FakeBuild):
+    """A build script declaring B_SOURCE_COMMIT, as the #3064 stamps do."""
+
+    def __call__(self) -> dict[str, Path]:
+        built = super().__call__()
+        output = self.target / "release/build/b-1/output"
+        output.write_text("cargo:rerun-if-env-changed=B_SOURCE_COMMIT\n")
+        return built
+
+
+def test_a_commit_stamped_executable_is_not_reused_at_another_commit(
+    repo: Path, tmp_path: Path,
+) -> None:
+    root, build = tmp_path / "cache", StampedBuild(repo)
+    _fetch(repo, root, build)
+    _fetch(repo, root, build)
+    assert build.count == 1  # same commit: the stamp matches, so a hit
+    (repo / "unrelated.txt").write_text("no input of b\n")
+    _commit(repo, "unrelated")
+    _fetch(repo, root, build)
+    assert build.count == 2  # identical inputs, but --version would name the old commit
+
+
 def test_the_worktree_path_scan_is_conservative(repo: Path, tmp_path: Path) -> None:
     holder, plain = tmp_path / "holder", tmp_path / "plain"
     holder.write_bytes(b"\0" * (1 << 20) + os.fsencode(str(repo.resolve())) + b"/rs/x\0")

@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -2456,7 +2457,9 @@ def test_version_via_module() -> None:
         text=True,
         check=True,
     )
-    assert result.stdout.strip() == f"{PROG} {__version__}"
+    assert re.fullmatch(
+        rf"{re.escape(PROG)} {re.escape(__version__)}\n"
+        r"commit (?:[0-9a-f]{40}|unknown)\n", result.stdout)
 
 
 def test_run_default_requires_cgroups_or_flag() -> None:

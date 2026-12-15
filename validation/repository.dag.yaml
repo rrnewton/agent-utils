@@ -279,6 +279,28 @@ steps:
       rss_baseline_bytes: 536870912
 
   - group: hygiene
+    job: tool-versions
+    desc: changed tool code bumps version and changelog
+    cmd: python3 scripts/check_tool_versions.py --self-test && python3 scripts/check_tool_versions.py
+    jobs_flag: ""
+    labels: [validation-hygiene]
+    timeout: 480
+    cpu_timeout: 60
+    hint:
+      est_duration_s: 2
+      classification: light
+      # Measured 2026-12-14, the exact gate command (VALIDATE_BASE set, two commits in
+      # range) alone in its own cgroup: memory.peak 418,181,120 and 505,159,680 bytes
+      # (399-482 MiB) across repeats, although the largest child RSS was only 15,308 KiB.
+      # The checker forks 236 `git show` children (59 manifests/changelogs x 2 trees x
+      # 2 commits) plus diffs and logs, so the cgroup peak is mostly reclaimable packfile
+      # and interpreter page cache charged here, and it grows with the range and the packs.
+      # The old 128 MiB baseline x 1.25 capped it at 160 MiB, so a contended gate OOMed
+      # into NO_RESULT (#1763). Peak + max(25%, 512 MiB) (#818's rule) = 1,042,030,592
+      # bytes; 1 GiB, the rustfmt baseline, x 1.25 caps it at 1.25 GiB.
+      rss_baseline_bytes: 1073741824
+
+  - group: hygiene
     job: issue-numbers-self-test
     desc: prove the issue-number collision guard can fail
     cmd: python3 scripts/check_issue_numbers.py --self-test

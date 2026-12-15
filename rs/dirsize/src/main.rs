@@ -21,7 +21,7 @@ use clap::{Args, Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "dirsize",
-    version,
+    version = concat!(env!("CARGO_PKG_VERSION"), "\ncommit ", env!("DIRSIZE_BUILD_COMMIT")),
     verbatim_doc_comment,
     args_conflicts_with_subcommands = true
 )]

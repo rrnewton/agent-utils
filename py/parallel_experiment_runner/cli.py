@@ -15,6 +15,18 @@ any optional dependency: YAML is imported lazily only when a ``.yaml`` spec file
 
 from __future__ import annotations
 
+def _build_commit(env: str) -> str:
+    import os as _os, re as _re, subprocess as _sp, sys as _sys
+    if not any(len(a.split("=")[0])>2 and "--version".startswith(a.split("=")[0]) for a in _sys.argv[1:]): return "unknown"  # incl. argparse abbreviations (--vers)
+    value = _os.environ.get(env, "")
+    if _re.fullmatch(r"[0-9a-f]{40}", value): return value
+    try:
+        d = str(__import__("pathlib").Path(__file__).parent)
+        if _sp.run(["git","-C",d,"ls-files","--error-unmatch",__import__("pathlib").Path(__file__).name],capture_output=True,timeout=2).returncode: return "unknown"
+        out=_sp.run(["git","-C",d,"rev-parse","HEAD"],capture_output=True,text=True,timeout=2)
+        return out.stdout.strip() if _re.fullmatch(r"[0-9a-f]{40}", out.stdout.strip()) else "unknown"
+    except Exception: return "unknown"
+
 import argparse
 import json
 import os
@@ -390,6 +402,29 @@ def _cmd_plan_round(ns: argparse.Namespace) -> int:
     return 0
 
 
+class _VersionAction(argparse.Action):
+    """Print --version verbatim, then exit.
+
+    argparse's own version action reflows the text through the help
+    formatter, which under the default formatter collapses the
+    canonical "<tool> <version>\ncommit <sha>" stamp onto one line
+    (or wraps it mid-stamp), diverging from the Rust edition.
+    """
+
+    def __init__(self, option_strings: list[str], version: str,
+                 dest: str = argparse.SUPPRESS) -> None:
+        super().__init__(option_strings=option_strings, dest=dest,
+                         default=argparse.SUPPRESS, nargs=0,
+                         help="show program's version number and exit")
+        self.version = version
+
+    def __call__(self, parser: argparse.ArgumentParser,
+                 namespace: argparse.Namespace, values: object,
+                 option_string: str | None = None) -> None:
+        print(self.version)
+        parser.exit()
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the complete command-line parser."""
     parser = argparse.ArgumentParser(
@@ -399,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
             "CONTAINMENT (CPU-time / memory / PID / wall caps)."
         ),
     )
-    parser.add_argument("--version", action="version", version=f"{PROG} {__version__}")
+    parser.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"{PROG} {__version__}\ncommit {_build_commit('EXPERIMENT_RUNNER_SOURCE_COMMIT')}")
     parser.add_argument(
         "--userguide",
         action="store_true",

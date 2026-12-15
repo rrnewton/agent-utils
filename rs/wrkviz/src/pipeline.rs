@@ -465,7 +465,10 @@ fn record_run_locked_full(
     let mut run_obj = serde_json::Map::new();
     run_obj.insert("schema_version".into(), 1.into());
     run_obj.insert("run_id".into(), Value::String(run_id.clone()));
-    run_obj.insert("tool_version".into(), Value::String("0.1.0".into()));
+    run_obj.insert(
+        "tool_version".into(),
+        Value::String(env!("CARGO_PKG_VERSION").into()),
+    );
     run_obj.insert("edition".into(), Value::String("rust".into()));
     run_obj.insert("started_at".into(), Value::String(started_at.to_string()));
     run_obj.insert("completed_at".into(), Value::String(completed_at.clone()));
@@ -539,7 +542,10 @@ fn record_run_locked_full(
     }
     teams.sort();
     manifest.insert("schema_version".into(), 1.into());
-    manifest.insert("tool_version".into(), Value::String("0.1.0".into()));
+    manifest.insert(
+        "tool_version".into(),
+        Value::String(env!("CARGO_PKG_VERSION").into()),
+    );
     manifest.insert("created_at".into(), Value::String(created_at));
     manifest.insert("last_run_at".into(), Value::String(completed_at.clone()));
     manifest.insert("last_run_id".into(), Value::String(run_id));
