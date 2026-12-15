@@ -615,23 +615,43 @@ fn killed_worker_retries_fenced_and_exhaustion_is_could_not_run() {
 
 #[test]
 fn cancellation_and_timeout_stop_the_proven_group() {
-    let mut f = Farm::new("cancel", &["--lease-ms", "5000"]);
-    let long = f.script("l.sh", LONG);
-    f.worker("w1", 2, vec![("check", argv(&long, "w1"))]);
+    // Neither server state nor progress proves a spawn: the claim sets
+    // the job running, and the worker sets its phase running before
+    // runtime preflight and spawn, so a renewal can publish either
+    // while setup still owns the attempt. Cancelling on that evidence
+    // raced setup under load and correctly got "cancelled before
+    // spawn", not the proven-group stop this test is about. The
+    // payload's own marker is the spawn proof, and a release file
+    // nobody writes holds it there instead of a sleep, so no loaded
+    // machine can let it finish before the cancel or the timeout.
+    // The lease is hang room, not a verdict: 100 ms renewals still
+    // deliver the cancellation.
+    let mut f = Farm::new("cancel", &["--lease-ms", "30000"]);
+    let gated = f.script(
+        "l.sh",
+        &format!(
+            "touch \"{0}/spawned-$3\"; \
+             while [ ! -e \"{0}/release-$3\" ]; do sleep 0.05; done; \
+             printf 'worker=%s\\n' \"$1\" > \"$2/out.txt\"",
+            f.dir.display()
+        ),
+    );
+    f.worker("w1", 2, vec![("check", argv(&gated, "w1"))]);
     f.wait_workers(1);
-    let id = f.submit(spec("c1", "check"), &[])["job"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    f.wait_state(&id, &["running"]);
+    let mut s = spec("c1", "check");
+    // The hang backstop, not the job wall clock, bounds this half.
+    s["timeout_secs"] = json!(3600);
+    let id = f.submit(s, &[])["job"]["id"].as_str().unwrap().to_string();
+    let spawned = f.dir.join(format!("spawned-{id}"));
+    wait_until("cancel payload spawned (its own marker)", || {
+        spawned.exists().then_some(())
+    });
     f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
     let done = f.wait_state(&id, &["aborted", "succeeded", "failed"]);
     assert_eq!(done["job"]["state"], "aborted", "{done}");
+    let reason = done["job"]["result_reason"].as_str().unwrap();
     assert!(
-        done["job"]["result_reason"]
-            .as_str()
-            .unwrap()
-            .contains("group gone: true"),
+        reason.starts_with("cancelled;") && reason.contains("group gone: true"),
         "{done}"
     );
     let mut s = spec("t1", "check");
@@ -639,11 +659,13 @@ fn cancellation_and_timeout_stop_the_proven_group() {
     let id = f.submit(s, &[])["job"]["id"].as_str().unwrap().to_string();
     let done = f.wait_state(&id, &["failed", "succeeded"]);
     assert_eq!(done["job"]["state"], "failed");
+    // The local timeout starts only after spawn, so its reason is the
+    // spawn proof here; the marker is not asserted, because a loaded
+    // machine need not schedule the payload to write it within the
+    // one second the worker is timing.
+    let reason = done["job"]["result_reason"].as_str().unwrap();
     assert!(
-        done["job"]["result_reason"]
-            .as_str()
-            .unwrap()
-            .starts_with("timeout:"),
+        reason.starts_with("timeout:") && reason.contains("group gone: true"),
         "{done}"
     );
     assert_eq!(
@@ -1050,7 +1072,24 @@ fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
     let shim = f.dir.join("shim");
     std::fs::create_dir_all(&shim).unwrap();
     let g = shim.join("git");
-    std::fs::write(&g, format!("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = clone ] && sleep 2; done\nexec {real_git} \"$@\"\n")).unwrap();
+    // A clone sleeps 2 s ordinarily; while the hold file stands it
+    // names itself held and waits for the test instead, so the
+    // cancelled-setup half below knows setup owns the attempt and
+    // cannot finish it first, however loaded the machine.
+    let hold_clone = f.dir.join("hold-clone");
+    let clone_held = f.dir.join("clone-held");
+    std::fs::write(
+        &g,
+        format!(
+            "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = clone ]; then \
+             if [ -e '{0}' ]; then touch '{1}'; \
+             while [ -e '{0}' ]; do sleep 0.05; done; else sleep 2; fi; \
+             fi; done\nexec {real_git} \"$@\"\n",
+            hold_clone.display(),
+            clone_held.display()
+        ),
+    )
+    .unwrap();
     std::fs::set_permissions(&g, std::fs::Permissions::from_mode(0o755)).unwrap();
     let home = f.dir.join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -1103,15 +1142,31 @@ fn setup_past_lease_renews_rechecks_and_git_is_isolated() {
         !f.dir.join("filter-ran").exists(),
         "operator filter executed"
     );
-    // Cancelled during setup: the profile must never spawn.
+    // Cancelled during setup: the profile must never spawn. The clone
+    // is held, not merely slow, so the cancellation is recorded while
+    // setup provably still owns the attempt; releasing it then leaves
+    // the worker's pre-spawn renewal no other correct answer. This is
+    // the explicit before-spawn case the proven-group test must not
+    // stumble into by cancelling on the running state alone.
+    std::fs::write(&hold_clone, "").unwrap();
     let id = f.submit(job("cancelled-setup"), &bundle)["job"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    f.wait_state(&id, &["running"]);
+    wait_until("cancelled-setup clone held in setup", || {
+        clone_held.exists().then_some(())
+    });
     f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    std::fs::remove_file(&hold_clone).unwrap();
     let done = f.wait_state(&id, &["aborted", "succeeded", "failed"]);
     assert_eq!(done["job"]["state"], "aborted", "{done}");
+    assert!(
+        done["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("cancelled before spawn"),
+        "{done}"
+    );
     assert!(
         !f.dir.join(format!("ran-{id}")).exists(),
         "cancelled attempt spawned"
