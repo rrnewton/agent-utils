@@ -11,6 +11,12 @@ from typing import Protocol
 TEACH_AUTO_MODE_DIALOG = "Teach auto mode about your environment?"
 TEACH_AUTO_MODE_DISMISSAL = "Not now"
 
+#: The phrases of Claude Code's folder-trust dialog (#3088
+#: claude-folder-trust-answer), as the send guards already knew them.
+CLAUDE_TRUST_QUESTION = "Quick safety check: Is this a project you created or one you trust?"
+CLAUDE_TRUST_ACCEPT = "Yes, I trust this folder"
+CLAUDE_TRUST_REFUSE = "No, exit"
+
 
 class State(str, Enum):
     """What the visible terminal, rather than its scrollback, currently accepts."""

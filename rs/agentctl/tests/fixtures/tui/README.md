@@ -16,3 +16,12 @@ peer-dialog detector's doc comment (a `Message from <peer>` heading and all
 four choices) above a running turn. Rows between the quoted block and the
 spinner were dropped so the quote sits in the bottom 24 rows, as it did when
 a running watcher reported the pane at a peer prompt; no row text changed.
+
+`claude-folder-trust.txt` is not a live capture (#3088
+claude-folder-trust-answer): its question and both options are the
+exact phrases the production send guards already matched, and the
+explanation rows around them are reconstructed in that dialog's
+shape with a neutral path. A live capture could still differ in
+its explanation or footer, which is why the recogniser pins the
+question, the options and the form's place at the screen's bottom
+rather than the body, and why the issue stays open for one.

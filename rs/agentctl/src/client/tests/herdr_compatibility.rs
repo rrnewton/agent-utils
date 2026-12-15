@@ -534,6 +534,34 @@ fn startup_timeout_reports_the_observed_agent_status_name_and_screen() {
         "{error}"
     );
     assert!(error.contains("named \"worker\""), "{error}");
+    // A Claude launch parked on folder trust is named, with the
+    // caller's remedy (#3088); the same screen under another kind
+    // is not agentctl's to interpret.
+    let trust = " Accessing workspace:\n\n /work/project\n\n Quick safety check: Is this a project you created or one you trust?\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n Enter to confirm · Esc to cancel\n";
+    configure_start(&herdr, process.0.id(), &executable, trust);
+    let error = herdr
+        .client()
+        .start_agent("worker", "claude", "pane", &[], Duration::from_millis(25))
+        .unwrap_err()
+        .to_string();
+    for part in [
+        "Claude Code's folder-trust dialog is showing for the launch directory",
+        "agentctl does not trust a folder on its own",
+        "`agentctl prompts worker`",
+        "`agentctl answer worker --option N`",
+        "no brief was delivered",
+        "`agentctl promote worker`",
+        "observed: Herdr reports agent codex",
+    ] {
+        assert!(error.contains(part), "{part:?} missing from {error}");
+    }
+    configure_start(&herdr, process.0.id(), &executable, trust);
+    let error = herdr
+        .client()
+        .start_agent("worker", "codex", "pane", &[], Duration::from_millis(25))
+        .unwrap_err()
+        .to_string();
+    assert!(!error.contains("folder-trust dialog is showing"), "{error}");
 }
 
 #[test]

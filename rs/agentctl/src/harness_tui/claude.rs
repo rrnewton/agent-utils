@@ -119,6 +119,85 @@ fn teach_auto_mode_form(form: &[&str], ruled: bool) -> Option<Question> {
         draft: String::new(),
     })
 }
+/// Claude Code's folder-trust dialog (#3088
+/// claude-folder-trust-answer), as a question a caller may answer
+/// explicitly: the screen's last rows are the one drawn form, its
+/// question starting its own row (the explanation may follow it
+/// there), exactly `1. Yes, I trust this folder` and `2. No, exit`
+/// on neighbouring rows with one cursor, plain explanation rows
+/// only between the question and the options, and a selection
+/// footer last. Anything less exact is no question here and keeps
+/// the classification it had, so a dialog quoted above a live
+/// composer never becomes one, and the folder-trust recogniser the
+/// send guard uses stays the looser one. Recognising it trusts
+/// nothing: no automatic path answers it, and the watcher's
+/// permission refusal still does not accept it (`No, exit` would
+/// quit the harness).
+fn folder_trust(rows: &[&str]) -> Option<Question> {
+    use crate::harness::claude::{TRUST_ACCEPT, TRUST_QUESTION, TRUST_REFUSE};
+    let end = rows.iter().rposition(|row| !row.trim().is_empty())? + 1;
+    let rows = &rows[..end];
+    let start = rows
+        .iter()
+        .rposition(|row| row.trim().starts_with(TRUST_QUESTION))?;
+    let form = &rows[start..];
+    if form.len() > 20 {
+        return None;
+    }
+    let footer = form.last()?.to_lowercase();
+    if !(footer.contains("enter to select") || footer.contains("enter to confirm"))
+        || !(footer.contains("esc to cancel") || footer.contains("esc to exit"))
+    {
+        return None;
+    }
+    let interior = &form[1..form.len() - 1];
+    let mut options = Vec::new();
+    let mut selected = None;
+    let mut first_option = None;
+    for (index, row) in interior.iter().enumerate() {
+        match option_row(row, '❯') {
+            Some((option, is_selected)) => {
+                if first_option.is_none() {
+                    first_option = Some(index);
+                } else if index != first_option.expect("checked") + options.len() {
+                    return None;
+                }
+                if is_selected {
+                    if selected.is_some() {
+                        return None;
+                    }
+                    selected = Some(option.number);
+                }
+                options.push(option);
+            }
+            None if second_marker(row) => return None,
+            None => {}
+        }
+    }
+    let first_option = first_option?;
+    if options.len() != 2
+        || selected.is_none()
+        || options[0].number != 1
+        || options[0].text != TRUST_ACCEPT
+        || options[1].number != 2
+        || options[1].text != TRUST_REFUSE
+        || interior[first_option + 2..]
+            .iter()
+            .any(|row| !row.trim().is_empty())
+    {
+        return None;
+    }
+    Some(Question {
+        text: TRUST_QUESTION.to_owned(),
+        options,
+        selected,
+        total: 1,
+        collapsed: false,
+        notes: false,
+        draft: String::new(),
+    })
+}
+
 pub struct ClaudeTui;
 impl HarnessTui for ClaudeTui {
     fn working_followups(&self) -> bool {
@@ -135,6 +214,9 @@ impl HarnessTui for ClaudeTui {
             // dialog exactly: unanswerable, never a generic question.
             Some(None) => return View::state(State::MenuOrPicker),
             None => {}
+        }
+        if let Some(question) = folder_trust(&clean.lines().collect::<Vec<_>>()) {
+            return View::question(question);
         }
         // A Claude hook confirmation (`Hook PreToolUse:Bash requires
         // confirmation … Do you want to proceed? 1. Yes 2. No`) is an

@@ -28,8 +28,9 @@ static MARKERS: ScreenMarkers = ScreenMarkers {
 pub const PASTE_HINT: &str = "paste again to expand";
 
 /// The two phrases of Claude Code's folder-trust screen.
-const TRUST_QUESTION: &str = "Quick safety check: Is this a project you created or one you trust?";
-const TRUST_ACCEPT: &str = "Yes, I trust this folder";
+pub(crate) const TRUST_QUESTION: &str =
+    "Quick safety check: Is this a project you created or one you trust?";
+pub(crate) const TRUST_ACCEPT: &str = "Yes, I trust this folder";
 /// The refusal on the same screen, which a managed send also requires before it refuses.
 pub const TRUST_REFUSE: &str = "No, exit";
 

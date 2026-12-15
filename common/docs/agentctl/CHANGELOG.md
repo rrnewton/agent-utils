@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.20.1] - 2026-12-15
+
+### Changed
+
+- Claude folder trust answer.
+
 ## [0.20.0] - 2026-12-15
 
 ### Changed

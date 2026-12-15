@@ -2583,8 +2583,9 @@ is then queued a note saying what was refused, that nothing ran, and to carry on
 another way or end with `BLOCKED:`; its manager (else the coordinator) gets one
 `FYI` line; nobody is asked anything, and the owner alarm for hook
 confirmations and the coordinator's blocked page wait while a refusal is
-pending. A prompt no recogniser accepts (a folder trust dialog, a question, a
-Muse peer dialog, a Codex screen, an unknown harness) is never answered: the `approval-prompt`
+pending. A prompt this refusal does not accept (a folder trust dialog, which
+only a caller may answer through `agentctl answer` since #3088, a question, a
+Muse peer dialog, a Codex screen, an unknown harness) is never answered by the watcher: the `approval-prompt`
 notice reports it as before. Two failed refusals of the same prompt hand it back
 to that notice. `permission_prompts: "report"` on a profile or at the top level
 keeps the old report-only behaviour, as does a policy that cannot be read, a
@@ -4171,8 +4172,18 @@ automatically; the same unchanged-screen and at-most-once submission guards appl
 With `--text`, an option form must offer a visible "None of the above"
 entry; the adapter selects it and opens its empty notes editor. Claude Code's
 recognized single-question selection form supports `--option`; unknown free-text
-and multi-question forms require interactive attention. Pickers and permission
-dialogs are not answered by these commands. Hidden options, multiple questions,
+and multi-question forms require interactive attention. Its permission prompt
+(#2011, a dangerous-operation warning only with `--confirm-dangerous`) and,
+since #3088, the exact folder-trust dialog a first launch in a new directory
+shows are likewise questions these commands name and can answer when you ask:
+agentctl never trusts a folder on its own, no watcher or launch chooses
+`Yes, I trust this folder` for you, and a dialog it does not recognise exactly
+is refused with nothing typed. A native launch that timed out on that dialog
+says so in its error, with these commands filled in; no brief was delivered,
+so recover the record (`agentctl promote NAME` when its proofs hold) before
+sending one, and answer in the pane itself when the record's recipient proofs
+do not hold, as after a timeout that left the pane unnamed. Other pickers are
+not answered by these commands, and a hook confirmation is owner-only. Hidden options, multiple questions,
 remapped submission hints, and unfamiliar layouts are refused. Existing drafts
 are preserved by default. For a Codex free-text form only, an explicit `--text`
 identical to the complete visible draft confirms that answer without retyping it.

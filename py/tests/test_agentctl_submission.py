@@ -2067,6 +2067,71 @@ def test_teach_auto_mode_dialog_is_a_strict_question() -> None:
         assert question is None or question.text != TEACH_AUTO_MODE_DIALOG, merged
 
 
+def test_claude_folder_trust_is_a_question_only_a_caller_answers() -> None:
+    # #3088, as Rust: the exact folder-trust form is a question a
+    # caller may answer explicitly; near misses keep the
+    # classification they had, and nothing automatic chooses.
+    from agentctl.tui_prompts import answer
+
+    screen = (
+        Path(__file__).resolve().parents[2]
+        / "rs/agentctl/tests/fixtures/tui/claude-folder-trust.txt"
+    ).read_text(encoding="utf-8")
+    adapter = harness_tui("claude")
+    assert adapter is not None
+    view = adapter.classify(screen)
+    assert view.state == State.QUESTION
+    assert view.question is not None
+    assert view.question.text.startswith("Quick safety check:")
+    assert view.question.selected == 1
+    assert [option.text for option in view.question.options] == [
+        "Yes, I trust this folder", "No, exit",
+    ]
+
+    class TrustTerminal(FormTerminal):
+        def send_keys(self, pane: str, key: str) -> None:
+            assert pane == "w1:p1"
+            self.keys.append(key)
+            if key == "Up":
+                self.screen = self.screen.replace(" ❯ 2.", "   2.").replace("   1.", " ❯ 1.")
+            elif key == "Enter" and not self.drop:
+                self.screen = "────────────────────────────────────────\n❯\n────────────────────────────────────────\n"
+
+    for start, keys in (
+        (screen, ["Enter"]),
+        (screen.replace(" ❯ 1.", "   1.").replace("   2. No", " ❯ 2. No"), ["Up", "Enter"]),
+    ):
+        terminal = TrustTerminal("options")
+        terminal.screen = start
+        result = answer(terminal, "w1:p1", adapter, option=1, verify=lambda p: None,
+                        sleep=terminal.sleep, monotonic=lambda: terminal.seconds)
+        assert result["answered"] is True
+        assert terminal.keys == keys
+        assert not terminal.texts
+    for broken in (
+        screen + "──────\n❯\n──────\n",
+        screen.replace("Yes, I trust this folder", "Yes, proceed"),
+        screen.replace("   2. No, exit\n", "   2. No, exit\n   3. Later\n"),
+        screen.replace("   2. No, exit", "\n   2. No, exit"),
+        screen.replace(" ❯ 1.", "   1."),
+        screen.replace("   2. No", " ❯ 2. No"),
+        screen.replace(" Enter to confirm · Esc to cancel\n", ""),
+        screen.replace(" Security guide", " Which scope should I use?"),
+        screen.replace(" Security guide", " ──────"),
+        screen.replace(" Quick safety check:", " ❯ Quick safety check:"),
+        "Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n"
+        "   2. No, exit\n Enter to confirm · Esc to exit\n",
+    ):
+        assert adapter.classify(broken).state != State.QUESTION, broken
+        terminal = TrustTerminal("options")
+        terminal.screen = broken
+        with pytest.raises(AgentDeliveryError):
+            answer(terminal, "w1:p1", adapter, option=1, verify=lambda p: None,
+                   sleep=terminal.sleep, monotonic=lambda: terminal.seconds)
+        assert not terminal.keys, broken
+        assert not terminal.texts, broken
+
+
 def test_dangerous_permission_answer_requires_confirm_dangerous() -> None:
     # #2046: without --confirm-dangerous the answer refuses, names the
     # warning line, and types nothing; with it, the answer goes through

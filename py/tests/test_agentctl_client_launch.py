@@ -1975,6 +1975,32 @@ def test_start_timeout_reports_the_observed_agent_status_name_and_screen(
         "screen: Codex | error: the argument '--no-alt-screen' cannot be used multiple times",
     ):
         assert part in message, (part, message)
+    # A Claude launch parked on folder trust is named, with the
+    # caller's remedy (#3088); the same screen under another kind
+    # is not agentctl's to interpret.
+    trust = (
+        " Accessing workspace:\n\n /work/project\n\n"
+        " Quick safety check: Is this a project you created or one you trust?\n\n"
+        " ❯ 1. Yes, I trust this folder\n   2. No, exit\n\n"
+        " Enter to confirm · Esc to cancel\n"
+    )
+    screen = trust
+    with pytest.raises(HerdrUnavailable) as raised:
+        client.start_agent("worker", "claude", info.pane_id, timeout=1)
+    message = str(raised.value)
+    for part in (
+        "Claude Code's folder-trust dialog is showing for the launch directory",
+        "agentctl does not trust a folder on its own",
+        "`agentctl prompts worker`",
+        "`agentctl answer worker --option N`",
+        "no brief was delivered",
+        "`agentctl promote worker`",
+        "observed: Herdr reports agent codex",
+    ):
+        assert part in message, (part, message)
+    with pytest.raises(HerdrUnavailable) as raised:
+        client.start_agent("worker", "codex", info.pane_id, timeout=1)
+    assert "folder-trust dialog is showing" not in str(raised.value)
 
 
 def test_startup_screen_evidence_keeps_the_last_rows_and_cuts_long_ones() -> None:

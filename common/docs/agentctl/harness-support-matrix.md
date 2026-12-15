@@ -672,7 +672,11 @@ answers a recognised form, per harness in
   (#3012 revive-auto-mode-dialog, both editions), and team verify —
   Rust only, as team verify itself is — dismisses it with its exact
   `Not now` label pinned on a re-read; plain revive/restore without
-  verify does not yet clear it.
+  verify does not yet clear it. The folder-trust dialog is likewise
+  recognised strictly (#3088 claude-folder-trust-answer, both
+  editions), so `prompts` names it and a caller may choose an
+  option with `answer --option N`; nothing automatic chooses one
+  (Trust dialogs row).
 - **Codex**: supported — question forms including free text through the
   "None of the above" option, plus the rate-limit model-switch form
   (`rs/agentctl/src/harness_tui/codex.rs`). The Replace-goal picker is
@@ -696,7 +700,35 @@ The folder/workspace trust screen each harness shows on first launch in
 a new directory (`trust_prompt` in `rs/agentctl/src/harness/mod.rs`). A
 managed send checks for it before typing into an idle pane.
 
-- **Claude Code**: supported (`rs/agentctl/src/harness/claude.rs`).
+- **Claude Code**: supported for detection and for an explicitly
+  requested answer, never for trusting a folder on agentctl's own
+  (`rs/agentctl/src/harness/claude.rs`,
+  `rs/agentctl/src/harness_tui/claude.rs`; #3088
+  claude-folder-trust-answer, both editions). The looser recogniser
+  still stops a root-relay or tmux launch and any checked pane
+  Herdr reports idle, each by name; a native launch Herdr
+  times out on now names the dialog and its remedy too, instead of
+  quoting screen rows alone (`startup_observation` in
+  `rs/agentctl/src/client.rs`, `_startup_observation` in
+  `py/agentctl/client.py`). The exact form — its question starting
+  its own row, exactly `1. Yes, I trust this folder` and
+  `2. No, exit` on neighbouring rows with one cursor, plain
+  explanation rows only between them, and a selection footer last
+  — is a blocking question, so `agentctl prompts` names it and
+  `agentctl answer --option N` submits the caller's option once
+  through the guarded answer flow, whose recipient checks pin the
+  recorded pane and working directory. Anything less exact keeps
+  the classification it had, including a dialog quoted above a
+  live composer, and the watcher's permission refusal (#2421)
+  still does not accept it. There is no pre-trust: agentctl knows
+  no session-only Claude trust argument and no supported writer
+  for Claude's persisted trust, and it never edits a harness's
+  files; whether a profile setting may answer the dialog
+  automatically, and on which launches, is the open remainder of
+  #3088. A record whose recipient proofs do not hold — a native
+  timeout that left no Herdr name, or a session the pane does not
+  report — still refuses `prompts` and `answer` before any key,
+  so that pane is answered in person.
 - **Codex**: supported (`rs/agentctl/src/harness/codex.rs`).
 - **Muse**: partial — Muse's trust phrases are in the cross-harness
   approval table the watcher scans, so a Muse trust prompt is reported,

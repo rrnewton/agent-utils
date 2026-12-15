@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol, cast
 
 from agentctl.errors import HerdrUnavailable, InputExpectationFailed
+from agentctl.harness_tui import CLAUDE_TRUST_ACCEPT, CLAUDE_TRUST_QUESTION, CLAUDE_TRUST_REFUSE
 from agentctl.jsonx import as_mapping, as_sequence, get_int, get_str, opt_str
 from agentctl.pidns import PidNamespaceView, Translation, TranslationRefused, translate
 from agentctl.procstat import ProcessStat, parse_process_stat
@@ -1508,8 +1509,7 @@ _PRODUCTION_RUNNER = default_runner
 def relay_trust_prompt(screen: str) -> bool:
     """Whether a Claude or Codex workspace trust dialog is on screen."""
     return (
-        ("Quick safety check: Is this a project you created or one you trust?" in screen
-         and "Yes, I trust this folder" in screen)
+        (CLAUDE_TRUST_QUESTION in screen and CLAUDE_TRUST_ACCEPT in screen)
         or ("Trust this folder?" in screen and "Trust and continue" in screen)
     )
 
@@ -1924,7 +1924,7 @@ class HerdrClient:
             detail = (completed.stderr or completed.stdout).strip() or f"exit {completed.returncode}"
             if herdr_error_code(completed.stderr or "") == "timeout":
                 raise HerdrUnavailable(
-                    f"agent start {name!r}: {detail}; {self._startup_observation(name, pane_id)}"
+                    f"agent start {name!r}: {detail}; {self._startup_observation(name, kind, pane_id)}"
                 )
             raise HerdrUnavailable(f"agent start {name!r}: {detail}")
 
@@ -1999,10 +1999,13 @@ class HerdrClient:
         return (self.agent_identity(name) == named and self.pane_info(info.pane_id) == info
                 and self.verify_harness_identity(info.pane_id, identity))
 
-    def _startup_observation(self, name: str, pane_id: str) -> str:
+    def _startup_observation(self, name: str, kind: str, pane_id: str) -> str:
         """What a timed-out ``agent start`` left in its pane, for the error: Herdr's agent kind
         and status, its screen-rule verdict, whether ``name`` was applied, and the last screen
-        rows. Each part is best effort; one Herdr cannot answer is reported as unavailable."""
+        rows. Claude Code's folder-trust dialog is named with its remedy (#3088
+        claude-folder-trust-answer): Herdr owns this wait, so the timeout is the first look
+        agentctl gets, and the quoted rows alone left a routine first launch reading as a
+        stall. Each part is best effort; one Herdr cannot answer is reported as unavailable."""
         try:
             info = self.pane_info(pane_id)
             pane = f"Herdr reports agent {info.agent or 'none'} with status {info.status}"
@@ -2022,11 +2025,25 @@ class HerdrClient:
             naming = (f"the name {_quoted(name)} was not applied"
                       if herdr_error_code(str(exc)) == "agent_not_found"
                       else f"the name {_quoted(name)} could not be checked")
+        trust = ""
         try:
-            screen = _startup_screen_evidence(self.read(pane_id, source="visible")) or "blank"
+            raw = self.read(pane_id, source="visible")
+            if kind == "claude" and all(
+                phrase in raw
+                for phrase in (CLAUDE_TRUST_QUESTION, CLAUDE_TRUST_ACCEPT, CLAUDE_TRUST_REFUSE)
+            ):
+                trust = (
+                    "Claude Code's folder-trust dialog is showing for the launch directory, "
+                    "and agentctl does not trust a folder on its own; inspect it with "
+                    f"`agentctl prompts {name}` and, when that recognises it, choose an "
+                    f"option with `agentctl answer {name} --option N`, otherwise answer it "
+                    "in the pane; no brief was delivered, so recover the record "
+                    f"(`agentctl promote {name}` when its proofs hold) before sending one; "
+                )
+            screen = _startup_screen_evidence(raw) or "blank"
         except HerdrUnavailable:
             screen = "unreadable"
-        return f"observed: {pane} ({verdict}); {naming}; screen: {screen}"
+        return f"{trust}observed: {pane} ({verdict}); {naming}; screen: {screen}"
 
     def _harness_executable(self, kind: str) -> str:
         if not kind or any(

@@ -157,6 +157,88 @@ fn teach_auto_mode_dialog_is_dismissed_by_label_not_number() {
 }
 
 #[test]
+fn claude_folder_trust_is_a_question_only_a_caller_answers() {
+    // #3088: the folder-trust dialog classified as a menu, so
+    // `prompts` could not name it and `answer` refused it while a
+    // first launch in a new directory sat there. The exact form is
+    // now a question; nothing automatic chooses for the caller, and
+    // the watcher's permission refusal still does not accept it.
+    let screen = include_str!("fixtures/tui/claude-folder-trust.txt");
+    let adapter = harness_tui(Some("claude")).unwrap();
+    let view = adapter.classify(screen);
+    assert_eq!(view.state, State::BlockingQuestion);
+    let question = view.question.unwrap();
+    assert!(question.text.starts_with("Quick safety check:"));
+    assert_eq!(question.selected, Some(1));
+    assert_eq!(question.options[0].text, "Yes, I trust this folder");
+    assert_eq!(question.options[1].text, "No, exit");
+    assert!(agentctl::harness_tui::permission_denial(Some("claude"), screen).is_none());
+    // The guarded answer submits the caller's option once, from
+    // either cursor position.
+    for (start, keys) in [
+        (screen.to_owned(), vec!["Enter"]),
+        (
+            screen
+                .replace(" ❯ 1.", "   1.")
+                .replace("   2. No", " ❯ 2. No"),
+            vec!["Up", "Enter"],
+        ),
+    ] {
+        let terminal = Terminal::new(&start);
+        let result = agentctl::tui_prompts::answer(
+            &terminal,
+            "pane",
+            adapter,
+            (Some(1), None),
+            false,
+            &|_| Ok(()),
+            &Runtime::default(),
+        )
+        .unwrap();
+        assert_eq!(result["answered"], true);
+        assert_eq!(*terminal.keys.borrow(), keys);
+        assert!(terminal.text.borrow().is_empty());
+    }
+    // Near misses keep the classification they had and get no key:
+    // a dialog quoted above a live composer, a renamed or third
+    // option, options that are not neighbours, no cursor or two, no
+    // selection footer, a second question or a rule inside the
+    // form, and the question quoted inside a transcript row.
+    for broken in [
+        format!("{screen}──────\n❯\n──────\n"),
+        screen.replace("Yes, I trust this folder", "Yes, proceed"),
+        screen.replace("   2. No, exit\n", "   2. No, exit\n   3. Later\n"),
+        screen.replace("   2. No, exit", "\n   2. No, exit"),
+        screen.replace(" ❯ 1.", "   1."),
+        screen.replace("   2. No", " ❯ 2. No"),
+        screen.replace(" Enter to confirm · Esc to cancel\n", ""),
+        screen.replace(" Security guide", " Which scope should I use?"),
+        screen.replace(" Security guide", " ──────"),
+        screen.replace(" Quick safety check:", " ❯ Quick safety check:"),
+        "Do you trust the files in this folder?\n ❯ 1. Yes, proceed\n   2. No, exit\n Enter to confirm · Esc to exit\n".to_owned(),
+    ] {
+        assert_ne!(
+            adapter.classify(&broken).state,
+            State::BlockingQuestion,
+            "{broken}"
+        );
+        let terminal = Terminal::new(&broken);
+        assert!(agentctl::tui_prompts::answer(
+            &terminal,
+            "pane",
+            adapter,
+            (Some(1), None),
+            false,
+            &|_| Ok(()),
+            &Runtime::default(),
+        )
+        .is_err());
+        assert!(terminal.keys.borrow().is_empty(), "no key: {broken}");
+        assert!(terminal.text.borrow().is_empty(), "no key: {broken}");
+    }
+}
+
+#[test]
 fn shared_state_corpus() {
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("fixtures/tui/states.json")).unwrap();
@@ -372,12 +454,13 @@ impl GuardedInput for Terminal {
             *self.screen.borrow_mut() = screen;
         } else if key == "Enter" && !self.drop_submit {
             if self.screen.borrow().contains("Do you want to proceed?")
+                || self.screen.borrow().contains("Quick safety check:")
                 || self
                     .screen
                     .borrow()
                     .contains(agentctl::harness_tui::TEACH_AUTO_MODE_DIALOG)
             {
-                // A Claude permission prompt dismisses to its idle composer.
+                // A Claude permission, trust or auto-mode dialog dismisses to its idle composer.
                 *self.screen.borrow_mut() =
                     "────────────────────────────────────────\n❯\n────────────────────────────────────────\n"
                         .to_owned();

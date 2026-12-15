@@ -4,6 +4,9 @@ from __future__ import annotations
 import re
 
 from . import (
+    CLAUDE_TRUST_ACCEPT,
+    CLAUDE_TRUST_QUESTION,
+    CLAUDE_TRUST_REFUSE,
     TEACH_AUTO_MODE_DIALOG,
     TEACH_AUTO_MODE_DISMISSAL,
     AnswerPlan,
@@ -110,6 +113,64 @@ def _teach_auto_mode_form(form: list[str], ruled: bool) -> Question | None:
     return Question(TEACH_AUTO_MODE_DIALOG, tuple(options), selected, total=1)
 
 
+def _folder_trust(rows: list[str]) -> Question | None:
+    """Claude Code's folder-trust dialog (#3088
+    claude-folder-trust-answer), as a question a caller may answer
+    explicitly: the screen's last rows are the one drawn form, its
+    question starting its own row (the explanation may follow it
+    there), exactly ``1. Yes, I trust this folder`` and ``2. No,
+    exit`` on neighbouring rows with one cursor, plain explanation
+    rows only between the question and the options, and a selection
+    footer last. Anything less exact is no question here and keeps
+    the classification it had, so a dialog quoted above a live
+    composer never becomes one, and the folder-trust recogniser the
+    send guard uses stays the looser one. Recognising it trusts
+    nothing: no automatic path answers it."""
+    while rows and not rows[-1].strip():
+        rows = rows[:-1]
+    start = max(
+        (i for i, row in enumerate(rows)
+         if row.strip().startswith(CLAUDE_TRUST_QUESTION)),
+        default=None,
+    )
+    if start is None:
+        return None
+    form = rows[start:]
+    if len(form) > 20:
+        return None
+    footer = form[-1].lower()
+    if not (
+        ("enter to select" in footer or "enter to confirm" in footer)
+        and ("esc to cancel" in footer or "esc to exit" in footer)
+    ):
+        return None
+    interior = form[1:-1]
+    options: list[Option] = []
+    selected = None
+    first_option = None
+    for index, row in enumerate(interior):
+        match = re.match(r"^\s*(❯\s*)?(\d+)\.\s+(.+)$", row)
+        if match:
+            if first_option is None:
+                first_option = index
+            elif index != first_option + len(options):
+                return None
+            if match[1]:
+                if selected is not None:
+                    return None
+                selected = int(match[2])
+            options.append(Option(int(match[2]), match[3].strip()))
+        elif _second_marker(row):
+            return None
+    if first_option is None or selected is None:
+        return None
+    if options != [Option(1, CLAUDE_TRUST_ACCEPT), Option(2, CLAUDE_TRUST_REFUSE)]:
+        return None
+    if any(row.strip() for row in interior[first_option + 2:]):
+        return None
+    return Question(CLAUDE_TRUST_QUESTION, tuple(options), selected, total=1)
+
+
 class ClaudeTui:
     """Working Claude follow-ups retain the existing explicit opt-in policy."""
 
@@ -131,6 +192,9 @@ class ClaudeTui:
             # The heading heads the final box but the form is not the
             # dialog exactly: unanswerable, never a generic question.
             return View(State.MENU)
+        trust = _folder_trust(rows)
+        if trust is not None:
+            return View(State.QUESTION, trust)
         # A Claude hook confirmation (``Hook PreToolUse:Bash requires
         # confirmation … Do you want to proceed? 1. Yes 2. No``) is an
         # owner-only decision (#1784): recognize it as a blocking question

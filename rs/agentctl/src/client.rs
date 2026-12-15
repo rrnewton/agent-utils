@@ -2360,7 +2360,7 @@ impl HerdrClient {
                 return Err(AdapterError::unavailable(format!(
                     "agent start {name:?}: {}; {}",
                     stderr_detail(&result),
-                    self.startup_observation(name, pane_id)
+                    self.startup_observation(name, kind, pane_id)
                 )));
             }
             return Err(AdapterError::unavailable(format!(
@@ -2578,8 +2578,12 @@ impl HerdrClient {
 
     /// What a timed-out `agent start` left in its pane, for the error: Herdr's agent kind and
     /// status, its screen-rule verdict, whether `name` was applied, and the last screen rows.
-    /// Each part is best effort; one Herdr cannot answer is reported as unavailable.
-    fn startup_observation(&self, name: &str, pane_id: &str) -> String {
+    /// Claude Code's folder-trust dialog is named with its remedy (#3088
+    /// claude-folder-trust-answer): Herdr owns this wait, so the timeout
+    /// is the first look agentctl gets, and the quoted rows alone left
+    /// a routine first launch reading as a stall. Each part is best
+    /// effort; one Herdr cannot answer is reported as unavailable.
+    fn startup_observation(&self, name: &str, kind: &str, pane_id: &str) -> String {
         let pane = match self.pane_info(pane_id) {
             Ok(info) => format!(
                 "Herdr reports agent {} with status {}",
@@ -2604,14 +2608,27 @@ impl HerdrClient {
             }
             Err(_) => format!("the name {name:?} could not be checked"),
         };
+        let mut trust = String::new();
         let screen = match self.read(pane_id, "visible", None) {
-            Ok(screen) => match startup_screen_evidence(&screen) {
-                rows if rows.is_empty() => "blank".to_owned(),
-                rows => rows,
-            },
+            Ok(screen) => {
+                if kind == "claude" && crate::harness::claude::trust_prompt_with_refusal(&screen) {
+                    trust = format!(
+                        "Claude Code's folder-trust dialog is showing for the launch directory, \
+                         and agentctl does not trust a folder on its own; inspect it with \
+                         `agentctl prompts {name}` and, when that recognises it, choose an \
+                         option with `agentctl answer {name} --option N`, otherwise answer it \
+                         in the pane; no brief was delivered, so recover the record \
+                         (`agentctl promote {name}` when its proofs hold) before sending one; "
+                    );
+                }
+                match startup_screen_evidence(&screen) {
+                    rows if rows.is_empty() => "blank".to_owned(),
+                    rows => rows,
+                }
+            }
             Err(_) => "unreadable".to_owned(),
         };
-        format!("observed: {pane} ({verdict}); {naming}; screen: {screen}")
+        format!("{trust}observed: {pane} ({verdict}); {naming}; screen: {screen}")
     }
 
     fn pane_process_state(
