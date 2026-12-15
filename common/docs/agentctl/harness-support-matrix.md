@@ -336,6 +336,9 @@ left alone, and the verified outcome stands.
 
 ### Composer / draft detection
 
+Verified idle Claude and Codex delivery clears a composer holding only
+terminal query answers (#3086). Muse and unknown TUIs do not yet.
+
 Reading the composer's current text — to refuse appending to a person's
 draft, and to feed the backstop above.
 

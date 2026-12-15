@@ -1883,6 +1883,7 @@ fn submit_verified_typed(
     let mut recovered: u32 = 0;
     // Whether the lower-region recovery ran against an unparseable screen.
     let mut region_recovery_tried = false;
+    let mut query_replies_cleared = false;
     // What the last recovery of a draft agentctl typed did: submitted it, or failed to.
     let mut recovery: Option<std::result::Result<String, String>> = None;
     let (screen, before) = 'baseline: loop {
@@ -1992,6 +1993,24 @@ fn submit_verified_typed(
                         continue 'baseline;
                     }
                 }
+            }
+            // A terminal can leak its colour or status answers into an idle
+            // composer (#3086). Only a draft made entirely of those answers
+            // is cleared, with editing keys that cannot submit or interrupt;
+            // one typed character makes it foreign again.
+            if !query_replies_cleared
+                && !runtime.stranded_retry()
+                && running_turn(&screen) == Some(false)
+                && crate::harness::agentterm::only_query_replies(before.composer_solid.trim())
+            {
+                query_replies_cleared = true;
+                if let Err(error) = clear_composer(terminal, pane_id, harness, runtime) {
+                    return refuse(format!(
+                        "pane {pane_id}: the {harness} composer held only terminal query                          replies, and clearing it failed: {error}; nothing was typed"
+                    ));
+                }
+                composer_deadline = runtime.monotonic() + timeouts.composer;
+                continue 'baseline;
             }
             // The draft submitted may have started a turn, and a harness that takes a prompt
             // during a turn only when its sender opts in waits for the next delivery.
@@ -2746,6 +2765,9 @@ pub(crate) mod fake {
         /// The clearing keys `ctrl+u` and `backspace` change nothing, as in a composer that
         /// binds them to something else.
         pub ignore_clear_keys: bool,
+        /// Row keys change nothing, as real Claude showed for an OSC answer;
+        /// backspace still deletes one character.
+        pub ignore_row_keys: bool,
         /// Every submission key, Enter or Tab, is dropped; editing keys still work.
         pub drop_submit_keys: bool,
         /// Codex draws a paste longer than this many characters as a `[Pasted Content N chars]`
@@ -2977,6 +2999,7 @@ pub(crate) mod fake {
             match keys {
                 "ctrl+e" => return Ok(()),
                 "ctrl+u" | "backspace" if state.ignore_clear_keys => return Ok(()),
+                "ctrl+u" if state.ignore_row_keys => return Ok(()),
                 "ctrl+u" | "backspace" if state.placeholder.is_some() => {
                     state.composer.clear();
                     state.placeholder = None;
@@ -3509,6 +3532,32 @@ mod tests {
         assert!(reason.contains("refusing to append"), "{reason}");
         let state = screen.state();
         assert!(state.pastes.is_empty() && state.keys.is_empty());
+    }
+
+    #[test]
+    fn idle_query_replies_are_cleared_before_typing() {
+        for harness in ["claude", "codex"] {
+            let screen = FakeScreen::new(harness, false);
+            screen.state().composer = "]4;77;rgb:5f5f/d7d7/5f5f".to_owned();
+            screen.state().ignore_row_keys = harness == "claude";
+            receipt(submit(&screen, "mine"));
+            let state = screen.state();
+            assert_eq!(state.pastes, ["mine"], "{harness}");
+            assert_eq!(&state.keys[..2], ["ctrl+e", "ctrl+u"], "{harness}");
+        }
+    }
+
+    #[test]
+    fn query_replies_with_text_or_a_running_turn_get_no_key() {
+        let screen = FakeScreen::new("claude", false);
+        screen.state().composer = "]4;77;rgb:5f5f/d7d7/5f5f hello".to_owned();
+        assert!(refusal(submit(&screen, "mine")).contains("refusing to append"));
+        assert!(screen.state().keys.is_empty());
+
+        let screen = FakeScreen::new("claude", true);
+        screen.state().composer = "]4;77;rgb:5f5f/d7d7/5f5f".to_owned();
+        assert!(refusal(submit(&screen, "mine")).contains("refusing to append"));
+        assert!(screen.state().keys.is_empty());
     }
 
     #[test]
