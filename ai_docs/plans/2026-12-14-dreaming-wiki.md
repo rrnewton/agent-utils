@@ -166,3 +166,34 @@ tool until the owner has seen this plan.
 - Generative Agents: <https://arxiv.org/abs/2304.03442>
 - zk: <https://github.com/zk-org/zk>; Tantivy:
   <https://github.com/quickwit-oss/tantivy>
+
+## Schema and search, specified before code
+
+One page, `ai_docs/wiki/<slug>.md`, slug rules as issues:
+
+    ---
+    status: current | stale | superseded
+    updated: YYYY-MM-DD
+    sources: [issue, path or commit, ...]
+    supersedes: [path, ...]
+    ---
+
+    # Title
+    ## Claim
+    Dated, cited prose. A claim without a source is a note, not a claim,
+    and says so. Invalidated claims stay, struck by a dated line naming
+    what replaced them. No transcript text, secret or client name, ever;
+    link the durable record instead.
+
+`SCHEMA.md` owns that shape and `INDEX.md` is the window: one line per
+current page, generated, never hand-edited. Search is one standard-library
+Python tool, FTS5 probed at start and refused clearly naming ripgrep when
+absent. Units are paragraph (blank-line block, code fences whole), section
+(heading to next heading of same or higher level) and article. The index
+lives outside git, keyed by path and content hash, rebuilt when a hash
+moves and disposable at any time. Default scope is the window; `--all`
+adds archived and superseded, `--since` reads the same date the row
+prints. Output is stable: path, heading trail, date, status, unit text,
+in rank then path order, so two runs on one tree agree byte for byte.
+Tests before any claim: unit splitting, front-matter and filename dates,
+window membership, FTS5 absence, and a query whose answer is known.
