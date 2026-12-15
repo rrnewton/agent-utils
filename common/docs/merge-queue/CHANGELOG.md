@@ -5,6 +5,13 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.3] - 2026-12-15
+
+### Fixed
+
+- Donor log tails start on a line boundary and failure lines include
+  `AssertionError` (#1066 merge-queue-early-red-receipt-cause).
+
 ## [0.1.2] - 2026-12-14
 
 ### Changed

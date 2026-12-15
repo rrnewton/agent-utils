@@ -4032,10 +4032,6 @@ impl Worker<'_> {
                 return Err(Unreported::Lost(reason));
             }
             let log_text = std::fs::read_to_string(&ran.log).unwrap_or_default();
-            let tail_start = log_text.len().saturating_sub(16 * 1024);
-            let tail_start = (tail_start..log_text.len())
-                .find(|i| log_text.is_char_boundary(*i))
-                .unwrap_or(log_text.len());
             let receipt = Receipt {
                 schema: RECEIPT_SCHEMA.to_owned(),
                 job: job.id.clone(),
@@ -4080,7 +4076,7 @@ impl Worker<'_> {
                     &log_text,
                     &job.validator.failure_patterns,
                 ),
-                log_tail: log_text[tail_start..].to_owned(),
+                log_tail: crate::validate::log_tail(&log_text, 16 * 1024).to_owned(),
                 log_path: ran.log.display().to_string(),
             };
             if receipt.refused {

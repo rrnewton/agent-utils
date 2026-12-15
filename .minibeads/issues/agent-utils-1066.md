@@ -1,10 +1,11 @@
 ---
 title: 'merge-queue-early-red-receipt-cause: a donor receipt keeps the early-red failure lines, not only the log tail'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 created_at: 2026-11-08T14:49:20.000000000+00:00
-updated_at: 2026-11-08T14:49:20.000000000+00:00
+updated_at: 2026-12-15T06:25:00-05:00
+closed_at: 2026-12-15T06:25:00-05:00
 ---
 
 # Description
@@ -30,3 +31,7 @@ Carry a structured early-red cause on the receipt in addition to the raw tail, m
 # Notes
 
 Reported 2026-11-08 by a consumer's queue operator via the lead coordinator, and split out by the #1059 merge-queue-donor-job-refusal lane the same day so the P1 stale-base fix was not delayed: this needs red-run failure extraction beyond the refusal path #1059 built. Related: #1059.
+
+## Resolution
+
+#1198 already added optional bounded `failure_lines` picked from the full log, with old receipts parsing empty and verdicts naming them before the tail. This slice adds `AssertionError` to the built-in patterns and makes the donor tail start on a line boundary, byte-safely. A chatty-teardown test pins FAILED, panic, and assert lines outside the tail. Whole-crate run is the integration gate's, not run in this light slice.

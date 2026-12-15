@@ -186,7 +186,7 @@ pub fn refusal_line(log_text: &str) -> Option<&str> {
 /// carries (#1198). `FAILED` is not in this list: it names a failure only
 /// as a standalone status token (see [`names_failure`]), never as a
 /// substring of a description.
-pub const FAILURE_LINE_PATTERNS: [&str; 2] = ["panicked at", "error["];
+pub const FAILURE_LINE_PATTERNS: [&str; 3] = ["panicked at", "error[", "AssertionError"];
 
 /// Most failure lines one receipt carries.
 pub const MAX_FAILURE_LINES: usize = 40;
@@ -254,6 +254,28 @@ pub fn failure_lines(log_text: &str, extra: &[String]) -> Vec<String> {
 /// The first line of `log_text` that names a failure, when it holds one.
 pub fn first_failure_line(log_text: &str, extra: &[String]) -> Option<String> {
     failure_lines(log_text, extra).into_iter().next()
+}
+
+/// The last `max_bytes` of a log, starting on a line boundary
+/// (#1066 merge-queue-early-red-receipt-cause). A cut inside a line
+/// advances past that line, so a tail never opens with its label cut
+/// off; one line longer than the bound yields an empty tail, with the
+/// failure lines picked from the full log carrying the cause.
+pub fn log_tail(log_text: &str, max_bytes: usize) -> &str {
+    if log_text.len() <= max_bytes {
+        return log_text;
+    }
+    let start = log_text.len() - max_bytes;
+    if log_text.as_bytes()[start - 1] == b'\n' {
+        return &log_text[start..];
+    }
+    match log_text.as_bytes()[start..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+    {
+        Some(offset) => &log_text[start + offset + 1..],
+        None => "",
+    }
 }
 
 /// A log line cut to at most 200 chars, for a reason quoted in a receipt
@@ -2187,6 +2209,31 @@ mod unit {
             "free text alone is not the marker"
         );
         assert_eq!(stale_base_refusal(""), None);
+    }
+
+    #[test]
+    fn a_log_tail_never_starts_mid_line_and_failure_lines_survive_it() {
+        // #1066: chatty teardown pushes the cause out of the tail.
+        let mut log =
+            "FAILED node-1 test_a\nthread panicked at src/a.rs:9: boom\nAssertionError: nope\n"
+                .to_owned();
+        log.push_str(&"ABORT teardown line\n".repeat(100));
+        let tail = log_tail(&log, 200);
+        assert!(tail.starts_with("ABORT"), "{tail:?}");
+        assert!(!tail.contains("FAILED"));
+        assert_eq!(
+            failure_lines(&log, &[]),
+            vec![
+                "FAILED node-1 test_a",
+                "thread panicked at src/a.rs:9: boom",
+                "AssertionError: nope",
+            ]
+        );
+        assert_eq!(log_tail("short", 200), "short");
+        assert_eq!(log_tail("one\ntwo\n", 4), "two\n");
+        assert_eq!(log_tail(&"x".repeat(50), 10), "");
+        // A cut inside a multibyte character does not panic.
+        assert_eq!(log_tail("éééé\nlast\n", 8), "last\n");
     }
 
     #[test]
