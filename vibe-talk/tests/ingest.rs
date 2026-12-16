@@ -826,3 +826,84 @@ async fn read_events(body: &mut Body, want: usize) -> String {
     }
     without_summaries(&text)
 }
+
+#[tokio::test]
+async fn a_short_refs_snapshot_needs_the_credential_and_a_channel_this_server_reads() {
+    // `#3196`: the consumer deploys before any bridge enables the kind, so
+    // its refusals have to be the contract's from the first day.
+    let dir = std::env::temp_dir().join(format!("vt-refs-route-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let text = format!(
+        "{}\n[ingest]\ntoken = \"{INGEST_TOKEN}\"\n[render]\nshort_refs_received_dir = {:?}\n",
+        vibe_talk::testing::config_toml(),
+        dir.to_string_lossy()
+    );
+    let (state, _chat, _voice) = vibe_talk::testing::state_from_toml(&text);
+    let app = router(state);
+    let snapshot = |channel: &str| {
+        json!({
+            "schema": "agentctl.chat-event.v1",
+            "event_id": "short_refs.snapshot:123e4567-e89b-42d3-a456-426614174000",
+            "kind": "short_refs.snapshot", "at": "2026-12-16T10:00:00.000Z",
+            "bridge": "lane-a", "channel_id": channel,
+            "revision": format!("sha256:{}", "a".repeat(64)),
+            "document": {"schema": "agentctl-short-refs/v1",
+                "threads": [{"n": 60, "channel": channel,
+                    "root_ts": "1793377304.077519", "root_message": "1793377304.077519"}],
+                "messages": []},
+        })
+    };
+    let post_refs = |token: Option<&'static str>, body: Value| {
+        let app = app.clone();
+        async move {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/v1/live/short-refs")
+                .header("content-type", "application/json");
+            if let Some(token) = token {
+                request = request.header("authorization", format!("Bearer {token}"));
+            }
+            let response = app
+                .oneshot(request.body(Body::from(body.to_string())).expect("request"))
+                .await
+                .expect("router responds");
+            let status = response.status();
+            let bytes = response
+                .into_body()
+                .collect()
+                .await
+                .expect("finite")
+                .to_bytes();
+            (
+                status,
+                serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    // No credential and a browser token alike: the body is never read.
+    assert_eq!(
+        post_refs(None, snapshot(READ_CHANNEL)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_refs(Some(WRITE_TOKEN), snapshot(READ_CHANNEL)).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_ne!(
+        post_refs(Some(INGEST_TOKEN), snapshot("C0NOTREAD")).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = post_refs(Some(INGEST_TOKEN), snapshot(READ_CHANNEL)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], json!(true));
+    // The heartbeat re-offers the same revision and changes nothing.
+    let (status, body) = post_refs(Some(INGEST_TOKEN), snapshot(READ_CHANNEL)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["changed"], json!(false));
+    let held = std::fs::read_to_string(dir.join(format!("{READ_CHANNEL}.json"))).expect("the file");
+    assert!(vibe_talk::short_refs::ShortRefs::parse(&held)
+        .expect("v1")
+        .thread_in(READ_CHANNEL, 60)
+        .is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

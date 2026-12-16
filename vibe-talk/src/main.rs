@@ -488,8 +488,20 @@ async fn main() -> anyhow::Result<()> {
     vibe_talk::render::set_document_prefixes(vibe_talk::render::DocumentPrefixes {
         paste_url_prefixes: config.documents.paste_url_prefixes.clone(),
     });
+    // `#3196`: a received file per configured channel joins the reader
+    // before any snapshot arrives, because a missing file resolves nothing
+    // and its arrival is an mtime change like any other.
+    let mut short_refs_files = config.render.short_refs_files.clone();
+    if let Some(dir) = &config.render.short_refs_received_dir {
+        short_refs_files.extend(
+            config
+                .channels
+                .iter()
+                .map(|channel| vibe_talk::short_refs_snapshot::path_for(dir, channel.id.as_str())),
+        );
+    }
     vibe_talk::short_refs::set_short_refs(
-        config.render.short_refs_files.clone(),
+        short_refs_files,
         config.render.issue_url_template.clone(),
     );
 

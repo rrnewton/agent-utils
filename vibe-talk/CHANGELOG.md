@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.10.0 — 2026-12-16
+
+POST /api/v1/live/short-refs takes one bridge's whole short-reference document for one channel under the ingest credential, checked before the body is read and bounded at 1 MiB. Validation covers the v1 document whole, the file lands atomically for the existing reader, an unchanged heartbeat rewrites nothing, and a channel a local file already covers is refused rather than merged (#3196 chat-short-refs-push).
+
 ## 0.9.9 — 2026-12-16
 
 The generated element ids module gains the push banner's two ids, which its commit hand-wrote into the markup without regenerating it. The async gate caught the stale module in both page suites (#3226 vibe-talk-push-delivery-banner).

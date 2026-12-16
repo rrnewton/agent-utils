@@ -506,6 +506,83 @@ fn require_ingest(headers: &HeaderMap, state: &AppState) -> Result<(), ApiError>
     Ok(())
 }
 
+/// `POST /api/v1/live/short-refs` — one bridge's whole short-reference
+/// document for one channel (`#3196 chat-short-refs-push`).
+///
+/// The ingest credential is checked before the body is read, the body is
+/// bounded at 1 MiB as the producer bounds its record, and a channel this
+/// server doesn't read is refused. Validation covers the v1 document whole,
+/// and a refusal names the field and the rule rather than a value. An
+/// unchanged document isn't rewritten, so the producer's heartbeat can't
+/// invalidate renders every few minutes.
+pub async fn ingest_short_refs(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    require_ingest(request.headers(), &state)?;
+    let Some(dir) = state.config.render.short_refs_received_dir.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "short_refs_not_configured",
+            "this server has no [render] short_refs_received_dir, so it takes no short-reference snapshots",
+        ));
+    };
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim);
+    if !content_type.is_some_and(|value| value.eq_ignore_ascii_case("application/json")) {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "short-reference snapshots require Content-Type: application/json",
+        ));
+    }
+    let body = axum::body::to_bytes(
+        request.into_body(),
+        crate::short_refs_snapshot::MAX_SNAPSHOT_BYTES,
+    )
+    .await
+    .map_err(|_| {
+        ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "a short-reference snapshot may be at most 1 MiB",
+        )
+    })?;
+    let snapshot = crate::short_refs_snapshot::prove(&body)
+        .map_err(|why| ApiError::bad_request(format!("the snapshot is refused: {why}")))?;
+    if state.channel(&snapshot.channel).is_none() {
+        return Err(OpError::UnknownChannel.into());
+    }
+    // A stale local file covering this channel would keep pruned entries
+    // alive beside the fresh one, because the reader merges per
+    // `(channel, n)`. Refuse rather than merge two truths.
+    for file in &state.config.render.short_refs_files {
+        if let Ok(held) = std::fs::read_to_string(file) {
+            if let Some(refs) = crate::short_refs::ShortRefs::parse(&held) {
+                if refs.covers(&snapshot.channel) {
+                    return Err(ApiError::new(
+                        StatusCode::CONFLICT,
+                        "short_refs_channel_is_local",
+                        "a configured local short-refs file already covers that channel, so this server takes no snapshot for it",
+                    ));
+                }
+            }
+        }
+    }
+    let changed = crate::short_refs_snapshot::write(&dir, &snapshot).map_err(|_| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "short_refs_write_failed",
+            "the snapshot could not be written",
+        )
+    })?;
+    Ok(Json(serde_json::json!({ "accepted": true, "changed": changed })).into_response())
+}
+
 /// A normalized event delivered by an external chat adapter.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -5382,7 +5459,7 @@ pub async fn catchup(
             false,
         ))
     };
-    let (mut text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
+    let (text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
     // `#3232`: no coverage sentence here. It counted fetched messages,
     // noise included, beside the page's unread count, and nothing said
     // which was which; the window carries both and the page prints one line.

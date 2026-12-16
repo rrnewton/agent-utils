@@ -694,6 +694,14 @@ pub struct RenderConfig {
     /// default, when short references stay plain text. See [`crate::short_refs`].
     #[serde(default)]
     pub short_refs_files: Vec<PathBuf>,
+    /// Where snapshots a bridge pushes (`#3196`) land, one file per channel,
+    /// written only by `POST /api/v1/live/short-refs` and read by the same
+    /// reader as `short_refs_files`. Absent, the route refuses: a deployment
+    /// that hasn't chosen a place hasn't asked for remote numbers. Never name
+    /// a local file for a channel that also pushes, because the reader merges
+    /// per `(channel, n)` and a stale local copy keeps pruned entries alive.
+    #[serde(default)]
+    pub short_refs_received_dir: Option<PathBuf>,
     /// Where `:issue:NNNN` in message text points: an https template holding exactly one
     /// `{n}` for the number, for example `https://tracker.example.invalid/issues/{n}`
     /// (`#1565 vibe-talk-short-ref-links`). Absent, issue references stay plain text.
@@ -727,6 +735,7 @@ impl Default for RenderConfig {
             single_newline: crate::render::SingleNewline::default(),
             reference_links: Vec::new(),
             short_refs_files: Vec::new(),
+            short_refs_received_dir: None,
             issue_url_template: None,
             pr_names: true,
             pr_names_file: None,

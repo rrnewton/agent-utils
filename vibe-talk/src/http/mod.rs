@@ -240,6 +240,10 @@ fn routes(state: AppState) -> Router {
         .route("/api/v1/client-config", get(api::client_config))
         .route("/api/v1/live/events", post(api::ingest_event))
         .route("/api/v1/live/hints", post(api::ingest_hint))
+        // `#3196`: one bridge's whole short-reference document for one
+        // channel, under the ingest credential. The consumer deploys before
+        // any bridge enables the sink kind.
+        .route("/api/v1/live/short-refs", post(api::ingest_short_refs))
         // `#452 slack-live-ingest`. The ingest credential, not a browser token: an adapter posts
         // its provider's stream records here, and asks which conversations to tail.
         .route(

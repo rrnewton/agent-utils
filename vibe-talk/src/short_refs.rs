@@ -200,6 +200,16 @@ impl ShortRefs {
         })
     }
 
+    /// Whether this document holds any entry of `channel` (`#3196`): a local
+    /// file covering a channel means no snapshot may also cover it.
+    #[must_use]
+    pub fn covers(&self, channel: &str) -> bool {
+        self.threads
+            .keys()
+            .chain(self.messages.keys())
+            .any(|(held, _)| held == channel)
+    }
+
     /// Whether nothing is resolved (no files, or none readable).
     #[must_use]
     pub fn is_empty(&self) -> bool {

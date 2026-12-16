@@ -62,7 +62,7 @@ fn needs_bearer(method: &Method, path: &str) -> bool {
         segments.next(),
     ];
     let own_credential = match segments {
-        [Some("v1"), Some("live"), Some("events" | "hints"), None, _] => method == Method::POST,
+        [Some("v1"), Some("live"), Some("events" | "hints" | "short-refs"), None, _] => method == Method::POST,
         // `#452 slack-live-ingest`: an adapter posts stream records and asks what to tail, both
         // under the ingest credential.
         [Some("v1"), Some("live"), Some("tail"), None, _] => {
@@ -115,6 +115,8 @@ mod tests {
         assert!(needs_bearer(&Method::GET, "/api/v1/live/events"));
         assert!(!needs_bearer(&Method::POST, "/api/v1/live/hints"));
         assert!(needs_bearer(&Method::GET, "/api/v1/live/hints"));
+        assert!(!needs_bearer(&Method::POST, "/api/v1/live/short-refs"));
+        assert!(needs_bearer(&Method::GET, "/api/v1/live/short-refs"));
         assert!(!needs_bearer(&Method::POST, "/api/v1/live/tail"));
         assert!(!needs_bearer(&Method::GET, "/api/v1/live/tail"));
         assert!(needs_bearer(&Method::DELETE, "/api/v1/live/tail"));

@@ -371,6 +371,13 @@ backend = "elevenlabs"
 # message links. The path is configured, never hard-coded; absent, short references stay
 # plain text. None by default.
 # short_refs_files = ["/home/you/.local/state/agentctl-bridge/short-refs.json"]
+# Where snapshots a bridge on another host pushes (#3196) land, one file per
+# channel, written only by POST /api/v1/live/short-refs under the ingest
+# credential and read by the same reader. Absent, that route refuses. Never
+# name a local file above for a channel that also pushes: the reader merges
+# per (channel, n), so a stale local copy keeps pruned entries alive, and the
+# route refuses that channel rather than merging two truths.
+# short_refs_received_dir = "/home/you/.local/state/vibe-talk/short-refs"
 # Where :issue:NNNN in message text points: an https template holding exactly one {n}.
 # Absent, issue references stay plain text.
 # issue_url_template = "https://tracker.example.invalid/issues/{n}"
