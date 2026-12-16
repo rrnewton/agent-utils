@@ -304,18 +304,66 @@ fn rollback_references(
 /// link protects nothing and stays ignored, because blocking on a
 /// stale one would make prune unusable until it is removed by hand; a
 /// non-matching entry is ignored too, and the `.UNIT.new.PID` crash
-/// residue a link swap can leave still protects its snapshot.
+/// residue a link swap can leave still protects its snapshot. A
+/// team's `current` and `previous` links are stricter (#3109):
+/// each one that stands there must prove as a link to a healthy
+/// snapshot of this root, and a dangling, replaced, or
+/// non-snapshot team link blocks the run, because the snapshots
+/// are shared by commit and one team's prune must never delete
+/// another team's CLI or its rollback on state it cannot read.
 fn link_references(
+    host: &dyn Host,
     root: &Path,
     snapshots: &[Snapshot],
     problems: &mut Vec<String>,
 ) -> BTreeMap<usize, Vec<String>> {
     let mut referenced: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    let Some(links) =
+    let links: Vec<(PathBuf, &'static str)> =
         directory_entries(&snapshot::links_dir(root), "services links", true, problems)
-    else {
-        return referenced;
-    };
+            .unwrap_or_default()
+            .into_iter()
+            .map(|link| (link, "services link"))
+            .collect();
+    for team in
+        directory_entries(&root.join("teams"), "team pins", true, problems).unwrap_or_default()
+    {
+        match fs::metadata(&team) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => {
+                problems.push(format!("team pin {} is not a directory", team.display()));
+                continue;
+            }
+            Err(error) => {
+                problems.push(format!(
+                    "team pin {} cannot be read: {error}",
+                    team.display()
+                ));
+                continue;
+            }
+        }
+        for name in ["current", "previous"] {
+            let link = team.join(name);
+            match super::pinned::team_link(host, root, &link, name) {
+                Ok(Some(commit)) => {
+                    match snapshots
+                        .iter()
+                        .position(|snapshot| snapshot.commit == commit)
+                    {
+                        Some(index) => referenced
+                            .entry(index)
+                            .or_default()
+                            .push(format!("team link {}", link.display())),
+                        None => problems.push(format!(
+                            "team link {} points at {commit}, which this run did not list",
+                            link.display()
+                        )),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => problems.push(error),
+            }
+        }
+    }
     let mut canonical: Vec<Option<PathBuf>> = Vec::new();
     for snapshot in snapshots {
         match fs::canonicalize(&snapshot.path) {
@@ -330,13 +378,13 @@ fn link_references(
             }
         }
     }
-    for link in links {
+    for (link, what) in links {
         let target = match fs::canonicalize(&link) {
             Ok(target) => target,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
             Err(error) => {
                 problems.push(format!(
-                    "services link {} cannot be resolved: {error}",
+                    "{what} {} cannot be resolved: {error}",
                     link.display()
                 ));
                 continue;
@@ -347,7 +395,7 @@ fn link_references(
                 referenced
                     .entry(index)
                     .or_default()
-                    .push(format!("services link {}", link.display()));
+                    .push(format!("{what} {}", link.display()));
             }
         }
     }
@@ -408,9 +456,61 @@ pub fn prune(
             entry.push(reason);
         }
     };
-    // Live units, and the snapshots turnover pins protect.
+    // Team markers first, for every registry in play and every
+    // team a cross-team restore lists, whether or not a unit maps
+    // to a snapshot (#3109): a malformed marker blocks the run
+    // instead of hiding behind a unit prune had nothing to keep
+    // for, and a restore unit whose teams cannot be proved blocks
+    // it too.
+    let mut markers: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    let mut service_registries: Vec<Vec<PathBuf>> = Vec::new();
     for service in &services {
-        let indices = snapshot_indices(service, &snapshots);
+        let mut registries = vec![discover::registry_identity(&service.registry)];
+        if let Some(unit) = &service.restore_teams {
+            match unit.registries(host) {
+                Ok(listed) => registries.extend(
+                    listed.iter().map(|registry| discover::registry_identity(registry)),
+                ),
+                Err(error) => problems.push(format!(
+                    "{}: it restores every team its command names, but those teams cannot be proved: {error}",
+                    service.unit
+                )),
+            }
+        }
+        registries.sort();
+        registries.dedup();
+        for registry in &registries {
+            if !markers.contains_key(registry) {
+                let reason = match super::pinned::marker_reason(registry) {
+                    Ok(reason) => reason,
+                    Err(error) => {
+                        problems.push(error);
+                        None
+                    }
+                };
+                markers.insert(registry.clone(), reason);
+            }
+        }
+        service_registries.push(registries);
+    }
+    // Live units, and the snapshots turnover pins protect.
+    for (service, registries) in services.iter().zip(&service_registries) {
+        let mut indices = snapshot_indices(service, &snapshots);
+        // A live process may still run the snapshot its definition
+        // left behind in a crash gap; that snapshot is live too.
+        if is_live(service) || service.state.main_pid.is_some() {
+            match super::running_binary(host, service) {
+                Ok(Some(exe)) if !exe.to_string_lossy().ends_with(" (deleted)") => {
+                    for index in snapshot_indices_for(&exe, None, &snapshots) {
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => problems.push(format!("{}: {error}", service.unit)),
+            }
+        }
         if indices.is_empty() {
             continue;
         }
@@ -441,9 +541,22 @@ pub fn prune(
                 Err(error) => problems.push(error),
             }
         }
+        for registry in registries {
+            if let Some(Some(reason)) = markers.get(registry) {
+                let reason = format!(
+                    "team pin {} pins {} ({reason})",
+                    super::pinned::marker_path(registry).display(),
+                    service.unit
+                );
+                for index in &indices {
+                    keep(*index, reason.clone());
+                }
+            }
+        }
     }
-    // #2441: every services link protects the snapshot it points at.
-    for (index, mut link_reasons) in link_references(root, &snapshots, &mut problems) {
+    // #2441 and #3109: every services link and team link protects
+    // the snapshot it points at.
+    for (index, mut link_reasons) in link_references(host, root, &snapshots, &mut problems) {
         for reason in link_reasons.drain(..) {
             keep(index, reason);
         }
@@ -970,7 +1083,7 @@ mod tests {
             document: Value::Null,
         };
         let mut problems = Vec::new();
-        let referenced = link_references(&root, &[gone], &mut problems);
+        let referenced = link_references(&EmptyHost::default(), &root, &[gone], &mut problems);
         assert!(referenced.is_empty(), "{referenced:?}");
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("aaaaaaaaaaaa"), "{problems:?}");

@@ -6,7 +6,9 @@
 //! their binary (reported; the snapshot carries no binary for them).
 //! Scope is opt-out: only a documented pin skips a unit or a registry
 //! (`REGISTRY/turnover.pin`, `REGISTRY/turnover-pins/<unit>.pin`, reason =
-//! file contents). Pins are re-read immediately before any action on a
+//! file contents), and a registry carrying `REGISTRY/team-pin.json`
+//! deploys from its own committed submodule pin instead (#3109), so
+//! turnover leaves it alone in every mode. Pins are re-read immediately before any action on a
 //! unit (#2120), so a pin written after planning still skips it.
 //! Refresh of agentctl units reuses `services refresh`
 //! per registry, bridges last within a registry, and the global agentctl
@@ -667,6 +669,12 @@ struct Pins {
     registry_path: PathBuf,
     /// The per-unit pin file looked for, by unit name.
     unit_paths: BTreeMap<String, PathBuf>,
+    /// The team-pin marker's reason (#3109), when this registry
+    /// deploys from its committed submodule pin. It is a turnover
+    /// boundary only: unlike `turnover.pin` it holds no watch repair.
+    team: Option<String>,
+    /// The marker looked for.
+    team_path: PathBuf,
 }
 
 fn pin_reason(host: &dyn Host, path: &Path) -> Result<Option<String>, String> {
@@ -694,12 +702,83 @@ fn fresh_pin_reason(
     Ok(pins.reason_for(unit).map(str::to_owned))
 }
 
+/// What the teams a cross-team restore unit restores say about
+/// moving it (#3109). The standard unit names no registry, so the
+/// registry discovery groups it under is only a default; a marker
+/// or pin in any listed registry holds the unit, and a teams file
+/// that cannot be proved leaves it unknown rather than movable.
+struct CrossTeam {
+    checked: Vec<PathBuf>,
+    found: Option<PathBuf>,
+    reason: Option<String>,
+    unproved: Option<String>,
+}
+
+fn cross_team(host: &dyn Host, service: &Service) -> Result<Option<CrossTeam>, String> {
+    let Some(unit) = &service.restore_teams else {
+        return Ok(None);
+    };
+    let registries = match unit.registries(host) {
+        Ok(registries) => registries,
+        Err(error) => {
+            return Ok(Some(CrossTeam {
+                checked: Vec::new(),
+                found: None,
+                reason: None,
+                unproved: Some(format!(
+                    "it restores every team its command names, but those teams cannot be proved: {error}"
+                )),
+            }))
+        }
+    };
+    let mut checked = Vec::new();
+    for registry in &registries {
+        let registry = discover::registry_identity(registry);
+        let pins = read_pins(host, &registry, &[&service.unit])?;
+        let (paths, found) = pins.lookup(&service.unit);
+        checked.extend(paths);
+        if let Some(reason) = pins.reason_for(&service.unit) {
+            return Ok(Some(CrossTeam {
+                checked,
+                found,
+                reason: Some(format!(
+                    "{reason} ({} restores {}, so turnover leaves the boot unit alone too)",
+                    service.unit,
+                    registry.display()
+                )),
+                unproved: None,
+            }));
+        }
+    }
+    Ok(Some(CrossTeam {
+        checked,
+        found: None,
+        reason: None,
+        unproved: None,
+    }))
+}
+
+/// The fresh pin reason for one service: its own registry first,
+/// then every team a cross-team restore lists, read now.
+fn fresh_service_pin_reason(
+    host: &dyn Host,
+    registry: &Path,
+    service: &Service,
+) -> Result<Option<String>, String> {
+    if let Some(reason) = fresh_pin_reason(host, registry, &service.unit)? {
+        return Ok(Some(reason));
+    }
+    Ok(cross_team(host, service)?.and_then(|cross| cross.reason))
+}
+
 fn read_pins(host: &dyn Host, registry: &Path, units: &[&str]) -> Result<Pins, String> {
     let mut pins = Pins {
         registry: pin_reason(host, &registry.join("turnover.pin"))?,
         units: BTreeMap::new(),
         registry_path: registry.join("turnover.pin"),
         unit_paths: BTreeMap::new(),
+        team: super::pinned::marker_reason(registry)?,
+        team_path: super::pinned::marker_path(registry),
     };
     for unit in units {
         let path = registry.join("turnover-pins").join(format!("{unit}.pin"));
@@ -731,6 +810,7 @@ impl Pins {
             .get(unit)
             .map(String::as_str)
             .or(self.registry.as_deref())
+            .or(self.team.as_deref())
     }
 
     /// The files looked for `unit`, and the one found, if any (#1493).
@@ -739,12 +819,14 @@ impl Pins {
         let checked: Vec<PathBuf> = unit_path
             .iter()
             .cloned()
-            .chain([self.registry_path.clone()])
+            .chain([self.registry_path.clone(), self.team_path.clone()])
             .collect();
         let found = if self.units.contains_key(unit) {
             unit_path
         } else if self.registry.is_some() {
             Some(self.registry_path.clone())
+        } else if self.team.is_some() {
+            Some(self.team_path.clone())
         } else {
             None
         };
@@ -1457,25 +1539,113 @@ pub fn turnover(
     let mut rows: Vec<Row> = Vec::new();
     for service in &services {
         let registry = discover::registry_identity(&service.registry);
-        let running = host.binary_commit(&service.binary);
+        // #3109: an active daemon is judged by the process it runs,
+        // not its definition. A crash between a link swap and its
+        // restart leaves the definition on the candidate while the
+        // daemon still runs old code, and unchanged would be a
+        // false claim. A bridge's plugin home counts too, because
+        // a drop-in edit plus a reload can drift it behind an
+        // unchanged executable, which would otherwise never reach
+        // refresh. An inactive oneshot has no process, so its
+        // definition decides its next boot.
+        let (running, process_error, plugin) =
+            if matches!(service.state.active_state.as_str(), "active" | "reloading")
+                || service.state.main_pid.is_some()
+            {
+                match super::running_process(host, service) {
+                    Ok(Some((_, exe))) if exe.to_string_lossy().ends_with(" (deleted)") => (
+                        None,
+                        Some(format!(
+                            "its process runs a deleted executable {}",
+                            exe.display()
+                        )),
+                        None,
+                    ),
+                    Ok(Some((pid, exe))) => (
+                        host.binary_commit(&exe),
+                        None,
+                        super::running_plugin_home(host, service, pid),
+                    ),
+                    Ok(None) => (None, Some("the unit has no main process".to_owned()), None),
+                    Err(error) => (None, Some(error), None),
+                }
+            } else {
+                (host.binary_commit(&service.binary), None, None)
+            };
+        let (plugin_drift, plugin_error) = match plugin {
+            Some(Ok(home))
+                if !service
+                    .run_plugin_home()
+                    .is_some_and(|definition| super::refresh::same_file(&home, &definition)) =>
+            {
+                (
+                    Some(format!(
+                        "its process runs the plugin home {} instead of {}, so it needs a restart even though its executable is unchanged",
+                        home.display(),
+                        service.run_plugin_home().map_or_else(
+                            || "the one its definition should name".to_owned(),
+                            |definition| definition.display().to_string()
+                        )
+                    )),
+                    None,
+                )
+            }
+            Some(Err(error)) => (None, Some(error)),
+            _ => (None, None),
+        };
         let paths: Vec<String> = affecting_paths(service.kind)
             .into_iter()
             .map(str::to_owned)
             .collect();
         let (mut decision, changed, mut detail) =
             decide(options, &candidate, &paths, running.as_deref());
-        let (pin_checked, pin_path) = pins
+        let (mut pin_checked, mut pin_path) = pins
             .get(&registry)
             .map_or((Vec::new(), None), |pins| pins.lookup(&service.unit));
-        if let Some(reason) = pins
+        let own_reason = pins
             .get(&registry)
             .and_then(|pins| pins.reason_for(&service.unit))
-        {
+            .map(str::to_owned);
+        let cross = cross_team(host, service)?;
+        if let Some(cross) = &cross {
+            pin_checked.extend(cross.checked.iter().cloned());
+        }
+        if let Some(reason) = own_reason {
             decision = Decision::Pinned;
             detail = format!("pinned: {reason}");
-        } else if decision == Decision::Unchanged && running.as_deref() != Some(candidate.as_str())
-        {
-            detail = format!("unchanged since {}", sha8(running.as_deref()));
+        } else if let Some(reason) = cross.as_ref().and_then(|cross| cross.reason.clone()) {
+            decision = Decision::Pinned;
+            detail = format!("pinned: {reason}");
+            pin_path = cross.as_ref().and_then(|cross| cross.found.clone());
+        } else if let Some(unproved) = cross.as_ref().and_then(|cross| cross.unproved.clone()) {
+            decision = Decision::Unknown;
+            detail = unproved;
+        } else if let Some(error) = &process_error {
+            detail = error.clone();
+        } else if let Some(error) = &plugin_error {
+            // An unproved home blocks only an unchanged or ahead
+            // claim (#3109). A move that's already due sets
+            // `AGENTCTL_HOME` itself, so it reaches refresh's
+            // gates, which health-check a scrubbed bridge as
+            // itself and still fail an unreadable environment
+            // behind a definition that names a home.
+            if decision == Decision::Refresh {
+                detail = format!("{error}; the move already due will judge it in refresh");
+            } else {
+                decision = Decision::Unknown;
+                detail = error.clone();
+            }
+        } else if decision == Decision::Unchanged {
+            if let Some(drift) = plugin_drift {
+                // Only unchanged turns into a refresh: a daemon ahead
+                // of the candidate must not be downgraded for a drifted
+                // plugin home, and one already refreshing will restart
+                // through refresh's stale-process gates.
+                decision = Decision::Refresh;
+                detail = drift;
+            } else if running.as_deref() != Some(candidate.as_str()) {
+                detail = format!("unchanged since {}", sha8(running.as_deref()));
+            }
         }
         rows.push(Row {
             kind_label: service.kind.label().to_owned(),
@@ -1803,8 +1973,29 @@ pub fn turnover(
                 let mut live: Vec<usize> = Vec::new();
                 for index in group.iter() {
                     let index = *index;
-                    if let Some(reason) = fresh.reason_for(&rows[index].unit).map(str::to_owned) {
-                        let (checked, found) = fresh.lookup(&rows[index].unit);
+                    let fresh_reason = match fresh.reason_for(&rows[index].unit) {
+                        Some(reason) => Some(reason.to_owned()),
+                        None => match &rows[index].service {
+                            Some(service) => {
+                                cross_team(host, service)?.and_then(|cross| cross.reason)
+                            }
+                            None => None,
+                        },
+                    };
+                    if let Some(reason) = fresh_reason {
+                        let (mut checked, mut found) = fresh.lookup(&rows[index].unit);
+                        if found.is_none() {
+                            if let Some(cross) = rows[index]
+                                .service
+                                .as_ref()
+                                .map(|service| cross_team(host, service))
+                                .transpose()?
+                                .flatten()
+                            {
+                                checked.extend(cross.checked);
+                                found = cross.found;
+                            }
+                        }
                         rows[index].decision = Decision::Pinned;
                         rows[index].detail = format!("pinned: {reason}");
                         rows[index].pin_checked = checked;
@@ -1839,7 +2030,7 @@ pub fn turnover(
                 let checked_registry = registry.clone();
                 let pin_check: super::refresh::PinCheck =
                     std::sync::Arc::new(move |host, service| {
-                        fresh_pin_reason(host, &checked_registry, &service.unit)
+                        fresh_service_pin_reason(host, &checked_registry, service)
                     });
                 // #3075: refresh judges the window per service and
                 // hands the deferral that stopped it back, observed at
@@ -1967,7 +2158,17 @@ pub fn turnover(
                     rows[index].decision = Decision::Pinned;
                     rows[index].detail = detail.clone();
                     if let Ok(fresh) = read_pins(host, registry, &[unit]) {
-                        let (checked, found) = fresh.lookup(unit);
+                        let (mut checked, mut found) = fresh.lookup(unit);
+                        if found.is_none() {
+                            if let Some(cross) = rows[index]
+                                .service
+                                .as_ref()
+                                .and_then(|service| cross_team(host, service).ok().flatten())
+                            {
+                                checked.extend(cross.checked);
+                                found = cross.found;
+                            }
+                        }
                         rows[index].pin_checked = checked;
                         rows[index].pin_path = found;
                     }

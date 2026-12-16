@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::discover::{discover, discover_all, Kind, OptionTables};
 use super::host::{Host, UnitState};
+use super::pinned::{team_dir, team_pin, TeamPinMode, TeamPinOptions};
 use super::prune::{prune, PruneOptions};
 use super::refresh::{definition, refresh, RefreshOptions, DROP_IN};
 use super::snapshot::{self, Snapshot};
@@ -24,6 +26,13 @@ use super::unit::{quote_word, shell_words, split_words, ExecCommand, UnitText};
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const NEW: &str = "2222222222222222222222222222222222222222";
+
+/// The real content hash, so a same-size replacement fails a
+/// snapshot proof in the fake exactly as it would on a host
+/// (#3109); a length alone cannot tell two helpers apart.
+fn content_sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 
 struct Tables;
 
@@ -38,6 +47,7 @@ impl OptionTables for Tables {
             ["watch-agents"] => &["state-dir", "stall-minutes"],
             ["watch"] => &["state-dir", "interval"],
             ["run-headless"] => &["approval-timeout"],
+            ["restore-teams"] => &["config", "startup-timeout", "cert-wait-seconds"],
             _ => &[],
         };
         names.extend(extra.iter().map(|name| (*name).to_owned()));
@@ -60,6 +70,8 @@ struct FakeUnit {
 
 /// One recorded turnover notify invocation.
 type NotifyCall = (PathBuf, Vec<(String, String)>);
+
+type Hook = Box<dyn FnOnce()>;
 
 struct Fake {
     units: RefCell<BTreeMap<String, FakeUnit>>,
@@ -125,6 +137,19 @@ struct Fake {
     children_unknown: Cell<bool>,
     /// What `transient_units` reports (#2441).
     transient_fields: RefCell<Vec<BTreeMap<String, String>>>,
+    /// A headless wrapper in a turn (#3109).
+    headless_busy: Cell<bool>,
+    /// Work another run does after this many `binary_commit`
+    /// calls: a marker declared, a snapshot pruned, a pin moved.
+    binary_commit_hook: RefCell<Option<(usize, Hook)>>,
+    /// Work that lands on the first unit stop, mid-refresh.
+    stop_hook: RefCell<Option<Hook>>,
+    /// A unit installed on the first stop: (name, text, active).
+    unit_on_stop: RefCell<Option<(String, String, bool)>>,
+    /// Discovery fails from the first unit stop on, as a bus that
+    /// goes away mid-refresh (#3109).
+    fail_discovery_after_stop: Cell<bool>,
+    discovery_failed: Cell<bool>,
 }
 
 /// `path` with any symbolic link among its directories replaced by its target, leaving the
@@ -188,6 +213,12 @@ impl Fake {
             children: RefCell::default(),
             children_unknown: Cell::new(false),
             transient_fields: RefCell::default(),
+            headless_busy: Cell::new(false),
+            binary_commit_hook: RefCell::new(None),
+            stop_hook: RefCell::new(None),
+            unit_on_stop: RefCell::new(None),
+            fail_discovery_after_stop: Cell::new(false),
+            discovery_failed: Cell::new(false),
         }
     }
 
@@ -335,6 +366,9 @@ impl Fake {
 
 impl Host for Fake {
     fn service_units(&self) -> Result<Vec<String>, String> {
+        if self.discovery_failed.get() {
+            return Err("systemctl list-units failed: bus gone".into());
+        }
         self.discovery_calls.set(self.discovery_calls.get() + 1);
         Ok(self.units.borrow().keys().cloned().collect())
     }
@@ -381,9 +415,24 @@ impl Host for Fake {
     }
 
     fn stop(&self, unit: &str) -> Result<(), String> {
+        if self.fail_discovery_after_stop.get() {
+            self.discovery_failed.set(true);
+        }
         if let Some((path, reason)) = self.pin_to_write.borrow_mut().take() {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, format!("{reason}\n")).unwrap();
+        }
+        if let Some(hook) = self.stop_hook.borrow_mut().take() {
+            hook();
+        }
+        if let Some((name, text, active)) = self.unit_on_stop.borrow_mut().take() {
+            self.add_unit_file(&name, &text);
+            if !active {
+                let mut units = self.units.borrow_mut();
+                let unit = units.get_mut(&name).unwrap();
+                unit.active = "inactive".into();
+                unit.pid = None;
+            }
         }
         self.calls.borrow_mut().push(format!("stop {unit}"));
         self.clock.set(self.clock.get() + self.stop_delay.get());
@@ -541,6 +590,14 @@ impl Host for Fake {
     }
 
     fn binary_commit(&self, binary: &Path) -> Option<String> {
+        let pending = self.binary_commit_hook.borrow_mut().take();
+        if let Some((left, hook)) = pending {
+            if left == 0 {
+                hook();
+            } else {
+                *self.binary_commit_hook.borrow_mut() = Some((left - 1, hook));
+            }
+        }
         if let Some(commit) = self.commits.borrow().get(binary) {
             return Some(commit.clone());
         }
@@ -572,12 +629,25 @@ impl Host for Fake {
             let text = binary.to_string_lossy().into_owned();
             let (_, rest) = text.split_once("/snapshots/")?;
             let name = rest.split('/').next().unwrap_or("");
+            // A snapshot that stands there reports its own commit;
+            // a staged one has no manifest yet, so its directory
+            // name is matched against the commits the test knows.
+            if let Some(commit) = binary
+                .parent()
+                .and_then(|bin| bin.parent())
+                .and_then(|dir| fs::read(dir.join("snapshot.json")).ok())
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .and_then(|document| document["commit"].as_str().map(str::to_owned))
+            {
+                return Some(commit);
+            }
+            let mut known: Vec<String> = self.commits.borrow().values().cloned().collect();
+            known.extend([NEW.to_owned(), THIRD.to_owned(), FOURTH.to_owned()]);
             Some(
-                [THIRD, FOURTH]
+                known
                     .into_iter()
-                    .find(|commit| name.contains(&commit[..12]))
-                    .unwrap_or(NEW)
-                    .to_owned(),
+                    .find(|commit| commit.len() >= 12 && name.contains(&commit[..12]))
+                    .unwrap_or_else(|| NEW.to_owned()),
             )
         })
     }
@@ -591,9 +661,7 @@ impl Host for Fake {
     }
 
     fn file_sha256(&self, path: &Path) -> Option<String> {
-        fs::read(path)
-            .ok()
-            .map(|bytes| format!("fake-{}", bytes.len()))
+        fs::read(path).ok().map(|bytes| content_sha256(&bytes))
     }
 
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
@@ -754,7 +822,9 @@ impl Host for Fake {
             .values()
             .find(|unit| unit.loaded.contains("run-headless") && unit.active == "active")
             .and_then(|unit| unit.pid);
-        Ok(json!({"ok": true, "status": "idle", "busy": false, "wrapper_pid": pid}))
+        Ok(
+            json!({"ok": true, "status": if self.headless_busy.get() { "working" } else { "idle" }, "busy": self.headless_busy.get(), "wrapper_pid": pid}),
+        )
     }
 
     fn now(&self) -> SystemTime {
@@ -1109,9 +1179,7 @@ impl Host for ConcurrentHost {
             .then(|| NEW.to_owned())
     }
     fn file_sha256(&self, path: &Path) -> Option<String> {
-        fs::read(path)
-            .ok()
-            .map(|bytes| format!("fake-{}", bytes.len()))
+        fs::read(path).ok().map(|bytes| content_sha256(&bytes))
     }
     fn read_file(&self, path: &Path) -> Option<Vec<u8>> {
         fs::read(path).ok()
@@ -1464,6 +1532,7 @@ fn turnover_continues_past_a_completed_rollback() {
         ("agentctl-slack-plugin", snapshot::PLUGIN),
     ] {
         fs::copy(release.join(from), destination.join(to)).unwrap();
+        fs::set_permissions(destination.join(to), fs::Permissions::from_mode(0o500)).unwrap();
     }
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"),
@@ -1480,7 +1549,7 @@ fn turnover_continues_past_a_completed_rollback() {
     .map(|relative| {
         (
             relative.to_owned(),
-            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": 1}),
+            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": fs::metadata(destination.join(relative)).unwrap().len()}),
         )
     })
     .collect();
@@ -2827,7 +2896,7 @@ fn fabricate_candidate_snapshot(world: &World, new: &str) -> PathBuf {
     .map(|relative| {
         (
             relative.to_owned(),
-            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": 1}),
+            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": fs::metadata(destination.join(relative)).unwrap().len()}),
         )
     })
     .collect();
@@ -2897,7 +2966,10 @@ fn global_only_adopts_an_unknown_symlink_without_discovery() {
         identity.contains(&previous.display().to_string()),
         "{identity}"
     );
-    assert!(identity.contains("fake-"), "{identity}");
+    assert!(
+        identity.contains(&content_sha256(b"unknown old binary\n")),
+        "{identity}"
+    );
 }
 
 #[test]
@@ -3087,6 +3159,7 @@ fn turnover_refreshes_bridges_last_and_notifies_in_order() {
         ("agentctl-slack-plugin", snapshot::PLUGIN),
     ] {
         fs::copy(release.join(from), destination.join(to)).unwrap();
+        fs::set_permissions(destination.join(to), fs::Permissions::from_mode(0o500)).unwrap();
     }
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"),
@@ -3103,7 +3176,7 @@ fn turnover_refreshes_bridges_last_and_notifies_in_order() {
     .map(|relative| {
         (
             relative.to_owned(),
-            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": 1}),
+            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": fs::metadata(destination.join(relative)).unwrap().len()}),
         )
     })
     .collect();
@@ -3285,7 +3358,7 @@ fn turnover_skips_an_unknown_unit_and_refreshes_the_rest() {
     .map(|relative| {
         (
             relative.to_owned(),
-            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": 1}),
+            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": fs::metadata(destination.join(relative)).unwrap().len()}),
         )
     })
     .collect();
@@ -3373,14 +3446,46 @@ const PRUNE_NEWEST: &str = "ffffffffffffffffffffffffffffffffffffffff";
 
 fn write_test_snapshot(root: &Path, commit: &str, committed_at: u64) -> PathBuf {
     let directory = root.join("snapshots").join(&commit[..12]);
+    fs::create_dir_all(directory.join("home/plugins/slack")).unwrap();
     fs::create_dir_all(directory.join("bin")).unwrap();
-    fs::write(directory.join("bin/agentctl"), "#!/bin/sh\n").unwrap();
+    let manifest = fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"),
+    )
+    .unwrap();
+    let mut files = serde_json::Map::new();
+    for relative in [
+        snapshot::AGENTCTL,
+        snapshot::OUTBOUND,
+        snapshot::PLUGIN,
+        snapshot::MANIFEST,
+    ] {
+        let bytes = if relative == snapshot::MANIFEST {
+            manifest.clone()
+        } else {
+            format!("#!/bin/sh\necho {relative} {commit}\n").into_bytes()
+        };
+        let path = directory.join(relative);
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(
+            &path,
+            fs::Permissions::from_mode(if relative == snapshot::MANIFEST {
+                0o400
+            } else {
+                0o500
+            }),
+        )
+        .unwrap();
+        files.insert(
+            relative.to_owned(),
+            json!({"sha256": content_sha256(&bytes), "bytes": bytes.len()}),
+        );
+    }
     let document = json!({
         "schema": snapshot::SNAPSHOT_SCHEMA,
         "commit": commit,
         "built_at": committed_at + 1000,
         "source": {"committed_at": committed_at},
-        "files": {},
+        "files": files,
     });
     fs::write(
         directory.join("snapshot.json"),
@@ -4366,6 +4471,7 @@ fn fabricate_candidate(world: &World, new: &str) -> PathBuf {
         ("agentctl-slack-plugin", snapshot::PLUGIN),
     ] {
         fs::copy(release.join(from), destination.join(to)).unwrap();
+        fs::set_permissions(destination.join(to), fs::Permissions::from_mode(0o500)).unwrap();
     }
     fs::copy(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"),
@@ -4382,7 +4488,7 @@ fn fabricate_candidate(world: &World, new: &str) -> PathBuf {
     .map(|relative| {
         (
             relative.to_owned(),
-            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": 1}),
+            json!({"sha256": world.fake.file_sha256(&destination.join(relative)), "bytes": fs::metadata(destination.join(relative)).unwrap().len()}),
         )
     })
     .collect();
@@ -5524,5 +5630,1898 @@ fn refresh_defers_a_service_whose_turn_falls_inside_the_window() {
         rows.iter()
             .any(|row| row["unit"] == "watch.service" && row["action"] == "refreshed"),
         "{rows:?}"
+    );
+}
+
+// #3109 team-pinned-agentctl: one registry deploys from its committed
+// gitlink, and host-wide turnover, the global binary, another team,
+// and another host's units all stay outside it.
+
+fn team_git(checkout: &Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(checkout)
+        .args(args)
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "user.email")
+        .env("GIT_CONFIG_VALUE_0", "team-pin@test")
+        .env("GIT_CONFIG_KEY_1", "user.name")
+        .env("GIT_CONFIG_VALUE_1", "team-pin")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+/// A harness repository whose committed tree pins `commit` at
+/// a tools submodule, not initialised. The
+/// objects come from the checkout the test names with `--from`, as
+/// a mirror would supply them.
+fn team_pin_superproject(base: &Path, commit: &str) -> PathBuf {
+    let superproject = base.join("harness");
+    fs::create_dir_all(superproject.join("tools/agent-utils")).unwrap();
+    team_git(&superproject, &["init", "--quiet"]);
+    fs::write(superproject.join("README.md"), "team\n").unwrap();
+    team_git(
+        &superproject,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{commit},tools/agent-utils"),
+        ],
+    );
+    team_git(&superproject, &["add", "README.md"]);
+    team_git(&superproject, &["commit", "-q", "-m", "pin"]);
+    superproject
+}
+
+fn team_pin_options(
+    world: &World,
+    superproject: PathBuf,
+    source: PathBuf,
+    mode: TeamPinMode,
+) -> TeamPinOptions {
+    TeamPinOptions {
+        registry: world.registry.clone(),
+        root: world.root.clone(),
+        superproject,
+        submodule: PathBuf::from("tools/agent-utils"),
+        source: Some(source),
+        mode,
+        allow_uncovered: Vec::new(),
+        drop_in_dir: world.fake.drop_in_dir.clone(),
+        cargo: None,
+        work_dir: world._temporary.0.clone(),
+        keep_work: false,
+        health_timeout: Duration::from_secs(60),
+        health_timeouts: std::collections::BTreeMap::new(),
+        headless_wait: Duration::from_secs(30),
+        allow_reload: true,
+        force: false,
+        interrupted: None,
+        hostname: Some("host-one.example".to_owned()),
+    }
+}
+
+#[test]
+fn a_team_pin_apply_moves_one_registry_and_flips_current_last() {
+    let world = world();
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    let superproject = team_pin_superproject(&world._temporary.0, &new);
+    let destination = fabricate_candidate_snapshot(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    // Another host's restore oneshot, in the shared unit directory.
+    world.fake.add_unit_file(
+        "restore-other-host.service",
+        &format!(
+            "[Unit]\nConditionHost=host-two*\n\n[Service]\nExecStart=/state/bin/agentctl-old --registry {} restore\n",
+            world.registry.display()
+        ),
+    );
+    {
+        let mut units = world.fake.units.borrow_mut();
+        let unit = units.get_mut("restore-other-host.service").unwrap();
+        unit.active = "inactive".into();
+        unit.pid = None;
+    }
+    let global = world._temporary.0.join("global-agentctl");
+    std::os::unix::fs::symlink(world.snapshot.agentctl(), &global).unwrap();
+    let other_before = world.fake.service_text("other-team.service");
+    let other_pid = world.fake.pid("other-team.service");
+    let restore_before = world.fake.service_text("restore-other-host.service");
+
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    assert_eq!(status.document["pinned_commit"], new);
+    assert_eq!(
+        status.document["other_host_units"][0]["unit"],
+        "restore-other-host.service"
+    );
+    assert!(!world.registry.join("team-pin.json").exists());
+
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(report.document["converged"], true);
+    let team = team_dir(&world.root, &world.registry);
+    assert_eq!(fs::read_link(team.join("current")).unwrap(), destination);
+    assert!(world.registry.join("team-pin.json").exists());
+    assert!(Path::new(report.document["deploy_record"].as_str().unwrap()).exists());
+    // The boundary: another team, another host, and the global link
+    // are byte-identical, process included.
+    assert_eq!(world.fake.service_text("other-team.service"), other_before);
+    assert_eq!(world.fake.pid("other-team.service"), other_pid);
+    assert_eq!(
+        world.fake.service_text("restore-other-host.service"),
+        restore_before
+    );
+    assert_eq!(fs::read_link(&global).unwrap(), world.snapshot.agentctl());
+    for unit in ["bridge.service", "watch.service"] {
+        assert!(
+            world
+                .fake
+                .service_text(unit)
+                .contains(&destination.to_string_lossy().into_owned()),
+            "{unit} did not move to the pin"
+        );
+    }
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 0, "{}", status.text);
+
+    // Rollback is a committed gitlink revert deployed the same way,
+    // and previous then holds the commit current came from.
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    team_git(
+        &superproject,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{old},tools/agent-utils"),
+        ],
+    );
+    team_git(&superproject, &["commit", "-q", "-m", "revert pin"]);
+    let rollback = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(rollback.exit_code, 0, "{}", rollback.text);
+    assert_eq!(
+        fs::read_link(team.join("current")).unwrap(),
+        old_destination
+    );
+    assert_eq!(fs::read_link(team.join("previous")).unwrap(), destination);
+}
+
+#[test]
+fn an_uncovered_unit_blocks_a_team_pin_and_a_crash_never_flips_current() {
+    let world = world();
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    let superproject = team_pin_superproject(&world._temporary.0, &new);
+    let destination = fabricate_candidate_snapshot(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    // The host-wide turnover oneshot itself: agentctl naming this
+    // registry, and no kind refresh knows.
+    world.fake.add_unit_file(
+        "agentctl-scheduled-turnover.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old --registry {} services turnover --from /mirror.git\n",
+            world.registry.display()
+        ),
+    );
+    let bridge_before = world.fake.service_text("bridge.service");
+    let blocked = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    assert!(
+        blocked
+            .text
+            .contains("--allow-uncovered agentctl-scheduled-turnover.service"),
+        "{}",
+        blocked.text
+    );
+    assert!(
+        world.registry.join("team-pin.json").exists(),
+        "ownership lands before the census can block"
+    );
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+    let team = team_dir(&world.root, &world.registry);
+    assert!(!team.join("current").exists());
+
+    // Named, the oneshot no longer blocks; a crashing snapshot does,
+    // and current stays where it was while refresh rolls back.
+    *world.fake.crashing.borrow_mut() = Some(destination.join(snapshot::AGENTCTL));
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Apply);
+    options.allow_uncovered = vec!["agentctl-scheduled-turnover".to_owned()];
+    let failed = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(failed.exit_code, 1, "{}", failed.text);
+    assert_eq!(failed.document["converged"], false);
+    assert!(!team.join("current").exists(), "{}", failed.text);
+    assert!(Path::new(failed.document["deploy_record"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn a_dirty_gitlink_declares_nothing_and_turnover_honours_the_marker() {
+    let world = world();
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    let superproject = team_pin_superproject(&world._temporary.0, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    // A staged pin move is not a pin.
+    team_git(
+        &superproject,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{old},tools/agent-utils"),
+        ],
+    );
+    let refused = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Declare,
+        ),
+    )
+    .unwrap();
+    assert_eq!(refused.exit_code, 1, "{}", refused.text);
+    assert!(!world.registry.join("team-pin.json").exists());
+    team_git(
+        &superproject,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{new},tools/agent-utils"),
+        ],
+    );
+    let declared = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout.clone(), TeamPinMode::Declare),
+    )
+    .unwrap();
+    assert_eq!(declared.exit_code, 0, "{}", declared.text);
+    assert!(
+        !world.registry.join("turnover.pin").exists(),
+        "watch repair stays on"
+    );
+
+    // Turnover still decides the unpinned team, and only that team.
+    let other_registry = world._temporary.0.join("other/.agentctl");
+    fs::create_dir_all(&other_registry).unwrap();
+    world.fake.add_unit_file(
+        "other-watch.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch-agents --state-dir /state/other-watch\nWorkingDirectory=/tmp\n",
+            other_registry.display()
+        ),
+    );
+    let report = turnover(&world.fake, &Tables, &turnover_options(&world, checkout)).unwrap();
+    let rows = report.document["services"].as_array().unwrap();
+    let by_unit = |unit: &str| rows.iter().find(|row| row["unit"] == unit).expect(unit);
+    assert_eq!(
+        by_unit("bridge.service")["decision"],
+        "pinned",
+        "{}",
+        report.text
+    );
+    assert!(by_unit("bridge.service")["detail"]
+        .as_str()
+        .unwrap()
+        .contains("team-pinned-agentctl"));
+    assert_eq!(
+        by_unit("bridge.service")["pin_path"],
+        json!(world.registry.join("team-pin.json"))
+    );
+    assert_eq!(
+        by_unit("other-watch.service")["decision"],
+        "refresh",
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn a_marker_written_after_planning_still_stops_turnover() {
+    // The fresh per-unit check, not only planning: the fake writes
+    // the marker on the first stop, as a team-pin apply declaring
+    // ownership while a turnover waits on the watcher would.
+    let world = world();
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    fabricate_candidate_snapshot(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    let bridge_before = world.fake.service_text("bridge.service");
+    *world.fake.pin_to_write.borrow_mut() = Some((
+        world.registry.join("team-pin.json"),
+        json!({
+            "schema": "agentctl-team-pin/v1",
+            "superproject": "/harness",
+            "submodule": "tools/agent-utils",
+        })
+        .to_string(),
+    ));
+    let mut options = turnover_options(&world, checkout);
+    options.report_only = false;
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+    let rows = report.document["services"].as_array().unwrap();
+    let bridge = rows
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(bridge["decision"], "pinned", "{}", report.text);
+    assert!(bridge["detail"]
+        .as_str()
+        .unwrap()
+        .contains("team-pinned-agentctl"));
+}
+
+#[test]
+fn prune_keeps_every_teams_current_and_previous() {
+    let world = prune_world();
+    let extra = write_test_snapshot(&world.root, "9999999999999999999999999999999999999999", 5);
+    let team = world.root.join("teams/0123456789abcdef");
+    fs::create_dir_all(&team).unwrap();
+    std::os::unix::fs::symlink(&world.directories["stale"], team.join("current")).unwrap();
+    std::os::unix::fs::symlink(&extra, team.join("previous")).unwrap();
+    let report = prune(&world.fake, &Tables, &prune_options(&world, true)).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert!(world.directories["stale"].exists(), "{}", report.text);
+    assert!(extra.exists(), "{}", report.text);
+    assert!(report.text.contains("team link"), "{}", report.text);
+
+    // A team directory that cannot be read as one blocks the run.
+    fs::write(world.root.join("teams/not-a-team"), "x\n").unwrap();
+    let blocked = prune(&world.fake, &Tables, &prune_options(&world, true)).unwrap();
+    assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    assert!(world.directories["stale"].exists());
+}
+
+// Cold-review probes for #3109: convergence must name the boot
+// restore, the running process, and a healthy team CLI, or fail.
+
+fn pinned_world() -> (World, PathBuf, String, String, PathBuf, PathBuf) {
+    let world = world();
+    let (checkout, old, new) = turnover_checkout(&world._temporary.0);
+    let superproject = team_pin_superproject(&world._temporary.0, &new);
+    let destination = fabricate_candidate_snapshot(&world, &new);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    (world, checkout, old, new, superproject, destination)
+}
+
+fn set_unit_state(fake: &Fake, unit: &str, active: &str) {
+    let mut units = fake.units.borrow_mut();
+    let unit = units.get_mut(unit).unwrap();
+    unit.active = active.into();
+    if active != "active" {
+        unit.pid = None;
+    }
+}
+
+/// Leave a process carrying `home` as its plugin home, whatever
+/// its definition now names: a drop-in edit plus a daemon-reload
+/// without a restart (#3109).
+fn drift_plugin_home(fake: &Fake, pid: u32, home: &str) {
+    let mut environs = fake.environs.borrow_mut();
+    let environment = environs.get_mut(&pid).unwrap();
+    match environment
+        .iter_mut()
+        .find(|(name, _)| name == "AGENTCTL_HOME")
+    {
+        Some(entry) => entry.1 = home.to_owned(),
+        None => environment.push(("AGENTCTL_HOME".to_owned(), home.to_owned())),
+    }
+}
+
+/// Leave a readable process environment naming neither
+/// `AGENTCTL_HOME` nor `HOME`, as a bridge started with a
+/// scrubbed environment carries (#3109).
+fn scrub_plugin_home(fake: &Fake, pid: u32) {
+    fake.environs
+        .borrow_mut()
+        .get_mut(&pid)
+        .unwrap()
+        .retain(|(name, _)| name != "AGENTCTL_HOME" && name != "HOME");
+}
+
+fn other_marker(registry: &Path) -> Hook {
+    let path = registry.join("team-pin.json");
+    Box::new(move || {
+        fs::write(
+            &path,
+            json!({"schema": "agentctl-team-pin/v1", "superproject": "/other-harness", "submodule": "tools/agent-utils"}).to_string(),
+        )
+        .unwrap();
+    })
+}
+
+#[test]
+fn the_installed_restore_teams_unit_blocks_and_turnover_holds_it() {
+    let (world, checkout, _old, _new, superproject, _destination) = pinned_world();
+    let base = world._temporary.0.clone();
+    let other = base.join("other/.agentctl");
+    fs::create_dir_all(&other).unwrap();
+    let teams = base.join("teams.json");
+    fs::write(
+        &teams,
+        json!({"schema": "agentctl-restore-teams/v1", "registries": [world.registry, other]})
+            .to_string(),
+    )
+    .unwrap();
+    // Exactly what install-units --teams-config renders: no
+    // --registry anywhere, so discovery's default is the home
+    // directory's .agentctl, kept in the scratch tree here.
+    world.fake.add_unit_file(
+        "agent-restore-teams.service",
+        &format!(
+            "[Unit]\nDescription=Restore every configured agentctl team after boot\n\n[Service]\nType=oneshot\nEnvironment=\"HOME={}\"\nExecStart=/state/bin/agentctl-old restore-teams --config {} --boot\n",
+            base.display(),
+            teams.display()
+        ),
+    );
+    set_unit_state(&world.fake, "agent-restore-teams.service", "inactive");
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    assert!(
+        status.document["uncovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["unit"] == "agent-restore-teams.service"
+                && row["category"] == "cross-team"),
+        "{}",
+        status.text
+    );
+    assert!(
+        status.text.contains("this team included"),
+        "{}",
+        status.text
+    );
+    let bridge_before = world.fake.service_text("bridge.service");
+    let blocked = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+
+    // Turnover reads the listed team's marker, not the default
+    // registry the unit is grouped under.
+    let report = turnover(
+        &world.fake,
+        &Tables,
+        &turnover_options(&world, checkout.clone()),
+    )
+    .unwrap();
+    let row = report.document["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "agent-restore-teams.service")
+        .expect("restore row");
+    assert_eq!(row["decision"], "pinned", "{}", report.text);
+    assert_eq!(row["pin_path"], json!(world.registry.join("team-pin.json")));
+
+    let mut options = team_pin_options(
+        &world,
+        superproject.clone(),
+        checkout.clone(),
+        TeamPinMode::Apply,
+    );
+    options.allow_uncovered = vec!["agent-restore-teams.service".to_owned()];
+    let applied = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+
+    // A teams file that cannot be proved blocks both commands by
+    // name instead of reading as no teams.
+    fs::write(&teams, "not json\n").unwrap();
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout.clone(), TeamPinMode::Status),
+    )
+    .unwrap();
+    assert!(status.text.contains("cannot be proved"), "{}", status.text);
+    assert_eq!(status.document["converged"], false);
+    let report = turnover(&world.fake, &Tables, &turnover_options(&world, checkout)).unwrap();
+    let row = report.document["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "agent-restore-teams.service")
+        .unwrap();
+    assert_eq!(row["decision"], "unknown", "{}", report.text);
+}
+
+#[test]
+fn a_stale_or_deleted_process_restarts_instead_of_reading_current() {
+    let (world, checkout, old, new, superproject, destination) = pinned_world();
+    world.fake.add_unit_file(
+        "linked.service",
+        &format!(
+            "[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch-agents --state-dir {}\n",
+            world.registry.display(),
+            world._temporary.0.join("linked-watch").display()
+        ),
+    );
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    // The crash gap: the link names the pin, the daemon is old.
+    let pid = world.fake.pid("linked.service").unwrap();
+    world
+        .fake
+        .exes
+        .borrow_mut()
+        .insert(pid, PathBuf::from("/state/bin/agentctl-old"));
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    let row = status.document["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "linked.service")
+        .unwrap();
+    assert_eq!(row["definition_commit"], new);
+    assert_eq!(row["running_commit"], old);
+    assert_eq!(row["on_pin"], false);
+    // Turnover on its own would also see the old process, but the
+    // marker holds this registry, so the pin apply restarts it.
+    let restarted = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(restarted.exit_code, 0, "{}", restarted.text);
+    assert_ne!(world.fake.pid("linked.service"), Some(pid));
+    assert!(
+        restarted.document["refresh"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["unit"] == "linked.service"
+                && row["action"] == "refreshed"
+                && row["stale_process"]["pid"] == pid),
+        "{}",
+        restarted.text
+    );
+
+    // A deleted inode at the pinned path is not the pin either.
+    let pid = world.fake.pid("linked.service").unwrap();
+    world.fake.exes.borrow_mut().insert(
+        pid,
+        PathBuf::from(format!(
+            "{} (deleted)",
+            destination.join(snapshot::AGENTCTL).display()
+        )),
+    );
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    let restarted = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(restarted.exit_code, 0, "{}", restarted.text);
+    assert_ne!(world.fake.pid("linked.service"), Some(pid));
+}
+
+#[test]
+fn a_reused_snapshot_is_proved_and_a_prune_in_the_gap_blocks() {
+    // A lone manifest, a truncated binary, and a helper replaced
+    // at the same size: none converges, and the last one is the
+    // hash's work rather than the size's.
+    for damage in ["missing", "truncated", "same-size"] {
+        let (world, checkout, _old, _new, superproject, destination) = pinned_world();
+        let binary = destination.join(snapshot::AGENTCTL);
+        if damage == "missing" {
+            fs::remove_file(&binary).unwrap();
+        } else if damage == "same-size" {
+            let helper = destination.join(snapshot::OUTBOUND);
+            let len = usize::try_from(fs::metadata(&helper).unwrap().len()).unwrap();
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&helper, "x".repeat(len)).unwrap();
+        } else {
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&binary, "x\n").unwrap();
+        }
+        let status = team_pin(
+            &world.fake,
+            &Tables,
+            &team_pin_options(
+                &world,
+                superproject.clone(),
+                checkout.clone(),
+                TeamPinMode::Status,
+            ),
+        )
+        .unwrap();
+        assert_eq!(status.exit_code, 74, "{damage}: {}", status.text);
+        assert!(
+            status.text.contains("not healthy"),
+            "{damage}: {}",
+            status.text
+        );
+        assert_eq!(status.document["snapshot"]["proved"], false);
+        let error = team_pin(
+            &world.fake,
+            &Tables,
+            &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+        )
+        .err()
+        .unwrap();
+        assert!(error.contains("not healthy"), "{damage}: {error}");
+        assert!(!team_dir(&world.root, &world.registry)
+            .join("current")
+            .exists());
+    }
+    // Prune deletes the unreferenced snapshot between the build
+    // and the refresh lock; the re-proof under the lock catches it.
+    let (world, checkout, _old, _new, superproject, destination) = pinned_world();
+    *world.fake.binary_commit_hook.borrow_mut() = Some((
+        1,
+        Box::new(move || {
+            for dir in [
+                destination.clone(),
+                destination.join("bin"),
+                destination.join("home"),
+                destination.join("home/plugins"),
+                destination.join("home/plugins/slack"),
+            ] {
+                let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+            }
+            fs::remove_dir_all(&destination).unwrap();
+        }),
+    ));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("gone or not healthy after the build"),
+        "{}",
+        report.text
+    );
+    assert!(
+        !world.registry.join("team-pin.json").exists(),
+        "nothing was declared"
+    );
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+    assert!(Path::new(report.document["deploy_record"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn ownership_and_the_pin_are_reproved_under_the_lock() {
+    // Declare: another run declares a different superproject first.
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    *world.fake.binary_commit_hook.borrow_mut() = Some((0, other_marker(&world.registry)));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Declare),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("another superproject"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.document["marker"]["written"], false);
+
+    // Apply: the marker lands during the build.
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    let bridge_before = world.fake.service_text("bridge.service");
+    *world.fake.binary_commit_hook.borrow_mut() = Some((1, other_marker(&world.registry)));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("another superproject"),
+        "{}",
+        report.text
+    );
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+
+    // Declare: the gitlink itself moves before the lock.
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let harness = superproject.clone();
+    *world.fake.binary_commit_hook.borrow_mut() = Some((
+        0,
+        Box::new(move || {
+            team_git(
+                &harness,
+                &[
+                    "update-index",
+                    "--cacheinfo",
+                    &format!("160000,{old},tools/agent-utils"),
+                ],
+            );
+            team_git(&harness, &["commit", "-q", "-m", "move pin"]);
+        }),
+    ));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Declare),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("pin moved or broke"),
+        "{}",
+        report.text
+    );
+    assert!(!world.registry.join("team-pin.json").exists());
+}
+
+#[test]
+fn repository_config_and_replace_refs_do_not_rewrite_the_pin() {
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    // Dirty and untracked submodule content, hidden by both
+    // ignore settings the review probed.
+    fs::write(
+        superproject.join(".gitmodules"),
+        "[submodule \"tools/agent-utils\"]\n\tpath = tools/agent-utils\n\turl = ../checkout\n",
+    )
+    .unwrap();
+    team_git(&superproject, &["add", ".gitmodules"]);
+    team_git(&superproject, &["commit", "-q", "-m", "modules"]);
+    fs::remove_dir(superproject.join("tools/agent-utils")).unwrap();
+    team_git(
+        &world._temporary.0,
+        &[
+            "clone",
+            "-q",
+            checkout.to_str().unwrap(),
+            superproject.join("tools/agent-utils").to_str().unwrap(),
+        ],
+    );
+    fs::write(
+        superproject.join("tools/agent-utils/rs/agentctl/code.rs"),
+        "dirty\n",
+    )
+    .unwrap();
+    fs::write(superproject.join("tools/agent-utils/untracked.txt"), "x\n").unwrap();
+    team_git(
+        &superproject,
+        &["config", "submodule.tools/agent-utils.ignore", "all"],
+    );
+    team_git(&superproject, &["config", "diff.ignoreSubmodules", "all"]);
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert!(
+        !status.document["pin_problems"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{}",
+        status.text
+    );
+    let refused = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Declare,
+        ),
+    )
+    .unwrap();
+    assert_eq!(refused.exit_code, 1, "{}", refused.text);
+
+    // A replace ref on the superproject head names another gitlink.
+    let (world, checkout, old, new, superproject, _d) = pinned_world();
+    let branch = team_git(&superproject, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    team_git(&superproject, &["checkout", "-q", "-b", "other"]);
+    team_git(
+        &superproject,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{old},tools/agent-utils"),
+        ],
+    );
+    team_git(&superproject, &["commit", "-q", "-m", "other pin"]);
+    let other = team_git(&superproject, &["rev-parse", "HEAD"]);
+    team_git(&superproject, &["checkout", "-q", &branch]);
+    team_git(&superproject, &["replace", "HEAD", &other]);
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Status),
+    )
+    .unwrap();
+    assert_eq!(status.document["pinned_commit"], new, "{}", status.text);
+}
+
+#[test]
+fn team_links_block_before_units_move_and_a_late_failure_keeps_its_record() {
+    // A current directory holding a manifest, a previous file,
+    // and an unwritable team directory all block in the census.
+    let (world, checkout, _old, _new, superproject, destination) = pinned_world();
+    let team = team_dir(&world.root, &world.registry);
+    fs::create_dir_all(team.join("current")).unwrap();
+    fs::copy(
+        destination.join("snapshot.json"),
+        team.join("current/snapshot.json"),
+    )
+    .unwrap();
+    fs::write(team.join("previous"), "x\n").unwrap();
+    let bridge_before = world.fake.service_text("bridge.service");
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("current") && report.text.contains("not a symbolic link"),
+        "{}",
+        report.text
+    );
+    assert!(report.text.contains("previous"), "{}", report.text);
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+    fs::remove_dir_all(team.join("current")).unwrap();
+    fs::remove_file(team.join("previous")).unwrap();
+    fs::set_permissions(&team, fs::Permissions::from_mode(0o500)).unwrap();
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    fs::set_permissions(&team, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(report.text.contains("not writable"), "{}", report.text);
+    assert_eq!(world.fake.service_text("bridge.service"), bridge_before);
+
+    // The same damage landing mid-refresh still keeps the report
+    // and the deploy record naming what moved.
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    let team = team_dir(&world.root, &world.registry);
+    let current = team.join("current");
+    *world.fake.stop_hook.borrow_mut() = Some(Box::new(move || {
+        fs::create_dir_all(&current).unwrap();
+    }));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert_eq!(report.document["converged"], false);
+    assert!(
+        report.document["refresh"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "refreshed"),
+        "{}",
+        report.text
+    );
+    assert!(Path::new(report.document["deploy_record"].as_str().unwrap()).exists());
+    assert!(
+        report.text.contains("not a symbolic link"),
+        "{}",
+        report.text
+    );
+}
+
+#[test]
+fn host_lines_cover_asserts_unknowns_and_unreadable_units() {
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    let registry = world.registry.display().to_string();
+    world.fake.add_unit_file("restore-assert.service", &format!("[Unit]\nAssertHost=host-two*\n\n[Service]\nType=oneshot\nExecStart=/state/bin/agentctl-old --registry {registry} restore\n"));
+    set_unit_state(&world.fake, "restore-assert.service", "inactive");
+    world.fake.add_unit_file("turnover-other.service", &format!("[Unit]\nConditionHost=host-two*\n\n[Service]\nType=oneshot\nExecStart=/state/bin/agentctl-old --registry {registry} services turnover --from /mirror.git\n"));
+    set_unit_state(&world.fake, "turnover-other.service", "inactive");
+    world.fake.add_unit_file("broken-other.service", &format!("[Unit]\nConditionHost=host-two*\n\n[Service]\nExecStart=/bin/sh -c \"exec /state/bin/agentctl-old --registry {registry} watch-agents; echo more\"\n"));
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    for unit in [
+        "restore-assert.service",
+        "turnover-other.service",
+        "broken-other.service",
+    ] {
+        assert!(
+            applied.document["other_host_units"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["unit"] == unit),
+            "{unit}: {}",
+            applied.text
+        );
+    }
+    // An unjudgeable unknown cannot be allowed away.
+    world.fake.add_unit_file("turnover-machine.service", &format!("[Unit]\nConditionHost=01234567-89ab-cdef-0123-456789abcdef\n\n[Service]\nType=oneshot\nExecStart=/state/bin/agentctl-old --registry {registry} services turnover --from /mirror.git\n"));
+    set_unit_state(&world.fake, "turnover-machine.service", "inactive");
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Apply);
+    options.allow_uncovered = vec!["turnover-machine.service".to_owned()];
+    let report = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(report.text.contains("machine ID"), "{}", report.text);
+}
+
+#[test]
+fn inactive_unreadable_and_outbound_drift_block_by_name() {
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    let registry = world.registry.display().to_string();
+    world.fake.add_unit_file("idle-watch.service", &format!("[Service]\nExecStart=/state/bin/agentctl-old --registry {registry} watch-agents --state-dir /state/idle\n"));
+    set_unit_state(&world.fake, "idle-watch.service", "inactive");
+    world.fake.add_unit_file("broken.service", &format!("[Service]\nExecStart=/bin/sh -c \"exec /state/bin/agentctl-old --registry {registry} watch-agents; echo more\"\n"));
+    let state = world._temporary.0.join("bridge-two");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("bridge.json"), json!({"config": {"outbound_command": {"executable": "/elsewhere/agentctl-slack-outbound"}}}).to_string()).unwrap();
+    world.fake.add_unit_file("bridge-two.service", &format!("[Service]\nEnvironment=\"AGENTCTL_HOME=/state/home-old\" \"HOME={}\"\nExecStart=/state/bin/agentctl-old --registry {registry} chat run --bridge-state {}\n", world._temporary.0.display(), state.display()));
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    for category in ["inactive", "unreadable", "outbound-drift"] {
+        assert!(
+            status.document["uncovered"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["category"] == category),
+            "{category}: {}",
+            status.text
+        );
+    }
+    let blocked = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    // An unreadable bridge.json is drift, not no helper.
+    fs::write(state.join("bridge.json"), "not json\n").unwrap();
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Status),
+    )
+    .unwrap();
+    assert!(
+        status.text.contains("outbound helper cannot be proved"),
+        "{}",
+        status.text
+    );
+}
+
+#[test]
+fn a_needs_reload_or_busy_headless_skip_holds_current() {
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    world.fake.add_unit_file("linked.service", &format!("[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch-agents --state-dir {}\n", world.registry.display(), world._temporary.0.join("linked-watch").display()));
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Apply);
+    options.allow_reload = false;
+    let report = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("needs-daemon-reload"),
+        "{}",
+        report.text
+    );
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+    assert!(Path::new(report.document["deploy_record"].as_str().unwrap()).exists());
+
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    world
+        .fake
+        .systemd_run(&transient_args(
+            "headless.service",
+            "headless wrapper",
+            &[&format!(
+                "WorkingDirectory={}",
+                world._temporary.0.join("team").display()
+            )],
+            &[
+                "/state/bin/agentctl-old",
+                "--registry",
+                &world.registry.to_string_lossy(),
+                "run-headless",
+                "coordinator",
+            ],
+        ))
+        .unwrap();
+    world.fake.headless_busy.set(true);
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Apply);
+    options.headless_wait = Duration::ZERO;
+    let report = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(report.text.contains("still in a turn"), "{}", report.text);
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+    assert!(
+        report.document["refresh"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["unit"] == "bridge.service" && row["action"] == "refreshed"),
+        "what moved is named: {}",
+        report.text
+    );
+}
+
+#[test]
+fn status_leaves_the_whole_tree_untouched_and_direct_refresh_refuses() {
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    fn inventory(path: &Path, out: &mut Vec<(PathBuf, bool, Vec<u8>, SystemTime)>) {
+        let mut entries: Vec<_> = fs::read_dir(path)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for entry in entries {
+            let metadata = fs::symlink_metadata(&entry).unwrap();
+            if metadata.file_type().is_symlink() {
+                out.push((
+                    entry.clone(),
+                    true,
+                    fs::read_link(&entry)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned()
+                        .into_bytes(),
+                    metadata.modified().unwrap(),
+                ));
+            } else if metadata.is_dir() {
+                out.push((
+                    entry.clone(),
+                    false,
+                    Vec::new(),
+                    metadata.modified().unwrap(),
+                ));
+                inventory(&entry, out);
+            } else {
+                out.push((
+                    entry.clone(),
+                    false,
+                    fs::read(&entry).unwrap(),
+                    metadata.modified().unwrap(),
+                ));
+            }
+        }
+    }
+    let mut before = Vec::new();
+    inventory(&world._temporary.0, &mut before);
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    let mut after = Vec::new();
+    inventory(&world._temporary.0, &mut after);
+    assert_eq!(before, after, "status wrote something of its own");
+
+    let declared = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Declare),
+    )
+    .unwrap();
+    assert_eq!(declared.exit_code, 0, "{}", declared.text);
+    let error = super::refresh(
+        &world.fake,
+        &Tables,
+        &world.registry,
+        &world.root,
+        &options(&world),
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("services team-pin --apply"), "{error}");
+}
+
+#[test]
+fn a_unit_installed_mid_apply_holds_the_flip_by_name() {
+    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    *world.fake.unit_on_stop.borrow_mut() = Some((
+        "late-watch.service".to_owned(),
+        format!("[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch-agents --state-dir {}\n", world.registry.display(), world._temporary.0.join("late-watch").display()),
+        true,
+    ));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("late-watch.service") && report.text.contains("during the apply"),
+        "{}",
+        report.text
+    );
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+    assert!(report.document["final_census"].is_object());
+    assert!(Path::new(report.document["deploy_record"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn prune_blocks_on_team_state_it_cannot_read() {
+    // A malformed marker beside a unit that maps to no snapshot.
+    let world = prune_world();
+    let other = world._temporary.0.join("other/.agentctl");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(other.join("team-pin.json"), "not json\n").unwrap();
+    world.fake.add_unit_file("other-watch.service", &format!("[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch-agents --state-dir /state/other\n", other.display()));
+    let report = prune(&world.fake, &Tables, &prune_options(&world, true)).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(world.directories["stale"].exists());
+
+    // Dangling and non-snapshot team links.
+    for kind in ["dangling", "directory"] {
+        let world = prune_world();
+        let team = world.root.join("teams/0123456789abcdef");
+        fs::create_dir_all(&team).unwrap();
+        if kind == "dangling" {
+            std::os::unix::fs::symlink(world.root.join("snapshots/gone"), team.join("current"))
+                .unwrap();
+        } else {
+            fs::create_dir_all(world._temporary.0.join("elsewhere")).unwrap();
+            std::os::unix::fs::symlink(world._temporary.0.join("elsewhere"), team.join("current"))
+                .unwrap();
+        }
+        let report = prune(&world.fake, &Tables, &prune_options(&world, true)).unwrap();
+        assert_eq!(report.exit_code, 1, "{kind}: {}", report.text);
+        assert!(world.directories["stale"].exists(), "{kind}");
+    }
+}
+
+#[test]
+fn a_bare_mirror_builds_the_pin_end_to_end_under_a_replace_ref() {
+    let world = world();
+    let base = world._temporary.0.clone();
+    let source = base.join("source");
+    fs::create_dir_all(source.join("rs/agentctl")).unwrap();
+    fs::create_dir_all(source.join("rs/chat-subscription-slack")).unwrap();
+    team_git(&source, &["init", "--quiet"]);
+    fs::write(source.join("rs/Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(source.join("rs/agentctl/code.rs"), "old\n").unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../chat-subscription-slack/manifest.json"),
+        source.join("rs/chat-subscription-slack/manifest.json"),
+    )
+    .unwrap();
+    team_git(&source, &["add", "-A"]);
+    team_git(&source, &["commit", "-q", "-m", "one"]);
+    let old = team_git(&source, &["rev-parse", "HEAD"]);
+    fs::write(source.join("rs/agentctl/code.rs"), "new\n").unwrap();
+    team_git(&source, &["commit", "-q", "-am", "two"]);
+    let new = team_git(&source, &["rev-parse", "HEAD"]);
+    // A replacement tree with no manifest: an archive that honoured
+    // the replace ref could not build a snapshot at all.
+    let branch = team_git(&source, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    team_git(&source, &["checkout", "-q", "-b", "other"]);
+    team_git(
+        &source,
+        &["rm", "-q", "rs/chat-subscription-slack/manifest.json"],
+    );
+    team_git(&source, &["commit", "-q", "-am", "no manifest"]);
+    let other = team_git(&source, &["rev-parse", "HEAD"]);
+    team_git(&source, &["checkout", "-q", &branch]);
+    let mirror = base.join("mirror.git");
+    team_git(
+        &base,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            source.to_str().unwrap(),
+            mirror.to_str().unwrap(),
+        ],
+    );
+    team_git(&mirror, &["replace", &new, &other]);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    let superproject = team_pin_superproject(&base, &new);
+    let destination = world.root.join("snapshots").join(&new[..12]);
+    // A lone manifest stands where the snapshot goes; the build
+    // must replace it soundly rather than reuse it.
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(
+        destination.join("snapshot.json"),
+        json!({"schema": snapshot::SNAPSHOT_SCHEMA, "commit": new, "built_at": 1, "files": {}})
+            .to_string(),
+    )
+    .unwrap();
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(destination.join(snapshot::AGENTCTL), new.clone());
+    let cargo = base.join("fake-cargo");
+    fs::write(&cargo, "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'cargo 1.0'; exit 0; fi\ngrep -q '^new$' agentctl/code.rs || exit 9\ntest -f chat-subscription-slack/manifest.json || exit 10\nwhile [ $# -gt 0 ]; do if [ \"$1\" = \"--target-dir\" ]; then shift; target=\"$1\"; fi; shift; done\nmkdir -p \"$target/release\"\nfor b in agentctl agentctl-slack-outbound agentctl-slack-plugin; do printf '#!/bin/sh\\necho %s\\n' \"$b\" > \"$target/release/$b\"; chmod +x \"$target/release/$b\"; done\n").unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut options = team_pin_options(&world, superproject, mirror, TeamPinMode::Apply);
+    options.cargo = Some(cargo);
+    let report = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert_eq!(report.document["snapshot"]["built"], true);
+    assert_eq!(
+        fs::read_link(team_dir(&world.root, &world.registry).join("current")).unwrap(),
+        destination
+    );
+    assert!(destination.join(snapshot::AGENTCTL).is_file());
+}
+
+#[test]
+fn turnover_judges_an_active_daemon_by_its_process() {
+    let (world, checkout, old, _new, _superproject, destination) = pinned_world();
+    world.fake.add_unit_file(
+        "linked.service",
+        &format!(
+            "[Service]\nExecStart={} --registry {} watch-agents --state-dir {}\n",
+            destination.join(snapshot::AGENTCTL).display(),
+            world.registry.display(),
+            world._temporary.0.join("linked-watch").display()
+        ),
+    );
+    let pid = world.fake.pid("linked.service").unwrap();
+    world
+        .fake
+        .exes
+        .borrow_mut()
+        .insert(pid, PathBuf::from("/state/bin/agentctl-old"));
+    let report = turnover(&world.fake, &Tables, &turnover_options(&world, checkout)).unwrap();
+    let row = report.document["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "linked.service")
+        .unwrap();
+    assert_eq!(row["running_commit"], old, "{}", report.text);
+    assert_eq!(row["decision"], "refresh", "{}", report.text);
+}
+
+#[test]
+fn a_bridge_plugin_home_stale_behind_a_current_definition_restarts() {
+    let (world, checkout, _old, new, superproject, destination) = pinned_world();
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    // The definition and the executable name the pin; only the
+    // process still carries the old plugin home.
+    let pid = world.fake.pid("bridge.service").unwrap();
+    drift_plugin_home(&world.fake, pid, "/state/home-old");
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    assert_eq!(status.document["converged"], false);
+    let row = status.document["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(row["definition_on_pin"], true, "{}", status.text);
+    assert_eq!(row["running_commit"], new);
+    assert_eq!(row["running_plugin_home"], "/state/home-old");
+    assert_eq!(row["plugin_home_matches"], false);
+    assert_eq!(row["process_on_pin"], false);
+    assert_eq!(row["on_pin"], false);
+
+    // The apply restarts that process through refresh's gates,
+    // health-checking the old bridge as itself first.
+    let restarted = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(restarted.exit_code, 0, "{}", restarted.text);
+    assert_ne!(world.fake.pid("bridge.service"), Some(pid));
+    assert!(
+        restarted.document["refresh"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["unit"] == "bridge.service"
+                && row["action"] == "refreshed"
+                && row["stale_process"]["pid"] == pid
+                && row["stale_process"]["plugin_home"] == "/state/home-old"),
+        "{}",
+        restarted.text
+    );
+    let pid = world.fake.pid("bridge.service").unwrap();
+    assert!(
+        world.fake.environs.borrow()[&pid]
+            .iter()
+            .any(|(name, value)| name == "AGENTCTL_HOME"
+                && Path::new(value) == destination.join(snapshot::HOME)),
+        "the new process must carry the pinned plugin home"
+    );
+
+    // Without AGENTCTL_HOME the process resolves $HOME/.agentctl,
+    // as plugin discovery does, and that isn't the pin either.
+    world
+        .fake
+        .environs
+        .borrow_mut()
+        .get_mut(&pid)
+        .unwrap()
+        .retain(|(name, _)| name != "AGENTCTL_HOME");
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    let row = status.document["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(row["running_plugin_home"], "/home/u/.agentctl");
+    assert_eq!(status.document["converged"], false);
+
+    // An unreadable environment blocks by name instead. The apply
+    // moves nothing, and current keeps the pin it already held.
+    world.fake.environs.borrow_mut().remove(&pid);
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert_eq!(report.document["converged"], false);
+    assert!(
+        report.text.contains("bridge.service")
+            && report.text.contains("environment of process")
+            && report.text.contains("cannot be read"),
+        "{}",
+        report.text
+    );
+    assert_eq!(world.fake.pid("bridge.service"), Some(pid));
+    assert_eq!(
+        fs::read_link(team_dir(&world.root, &world.registry).join("current")).unwrap(),
+        destination
+    );
+    assert!(Path::new(report.document["deploy_record"].as_str().unwrap()).exists());
+}
+
+#[test]
+fn turnover_refreshes_a_bridge_whose_plugin_home_drifted() {
+    // The candidate is the running commit, so the executable alone
+    // would read unchanged and never reach refresh.
+    let world = world();
+    let (checkout, old, _new) = turnover_checkout(&world._temporary.0);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    let mut turn = turnover_options(&world, checkout);
+    turn.revision = old;
+    let pid = world.fake.pid("bridge.service").unwrap();
+    drift_plugin_home(&world.fake, pid, "/state/home-older");
+    let report = turnover(&world.fake, &Tables, &turn).unwrap();
+    let rows = report.document["services"].as_array().unwrap();
+    let bridge = rows
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(bridge["decision"], "refresh", "{}", report.text);
+    assert!(
+        bridge["detail"]
+            .as_str()
+            .unwrap()
+            .contains("/state/home-older"),
+        "{}",
+        report.text
+    );
+    let watch = rows
+        .iter()
+        .find(|row| row["unit"] == "watch.service")
+        .unwrap();
+    assert_eq!(watch["decision"], "unchanged", "{}", report.text);
+
+    // Refresh can act on that plan even though a move was already
+    // due: it health-checks the drifted bridge as itself rather
+    // than refusing it against its own definition.
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let refreshed = refresh(&world.fake, &services, &options(&world)).unwrap();
+    assert_eq!(refreshed.exit_code, 0, "{}", refreshed.text);
+    assert_ne!(world.fake.pid("bridge.service"), Some(pid));
+    assert!(
+        refreshed.document["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["unit"] == "bridge.service"
+                && row["action"] == "refreshed"
+                && row["stale_process"]["plugin_home"] == "/state/home-older"),
+        "{}",
+        refreshed.text
+    );
+
+    // An unreadable environment is unknown to turnover when no
+    // move is due, never an unchanged bridge. Refresh's move is
+    // due, so the unproved home doesn't refuse it up front; the
+    // preflight judges the process against the home its
+    // definition names, and that fails honestly instead.
+    let world = self::world();
+    let (checkout, old, _new) = turnover_checkout(&world._temporary.0);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    let mut turn = turnover_options(&world, checkout);
+    turn.revision = old;
+    let pid = world.fake.pid("bridge.service").unwrap();
+    world.fake.environs.borrow_mut().remove(&pid);
+    let report = turnover(&world.fake, &Tables, &turn).unwrap();
+    let bridge = report.document["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(bridge["decision"], "unknown", "{}", report.text);
+    assert!(
+        bridge["detail"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be read"),
+        "{}",
+        report.text
+    );
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let mut only = options(&world);
+    only.only = vec!["bridge.service".to_owned()];
+    let failed = refresh(&world.fake, &services, &only).unwrap();
+    assert_eq!(failed.exit_code, 1, "{}", failed.text);
+    assert_eq!(failed.document["services"][0]["action"], "failed-unchanged");
+    assert!(
+        failed.text.contains("not healthy before the refresh")
+            && failed.text.contains("(unset or unreadable)")
+            && failed.text.contains("/state/home-old"),
+        "{}",
+        failed.text
+    );
+    assert_eq!(world.fake.pid("bridge.service"), Some(pid));
+}
+
+#[test]
+fn a_scrubbed_bridge_environment_blocks_current_but_not_a_move() {
+    // #3109 delta review: a readable environment naming neither
+    // AGENTCTL_HOME nor HOME is unproved, but the move that's
+    // already due sets the home itself. Turnover keeps its
+    // refresh decision, and refresh health-checks the old bridge
+    // as itself even though its definition names an old home.
+    let world = world();
+    let (checkout, old, _new) = turnover_checkout(&world._temporary.0);
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old);
+    let pid = world.fake.pid("bridge.service").unwrap();
+    scrub_plugin_home(&world.fake, pid);
+    let report = turnover(&world.fake, &Tables, &turnover_options(&world, checkout)).unwrap();
+    let bridge = report.document["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(bridge["decision"], "refresh", "{}", report.text);
+    assert!(
+        bridge["detail"]
+            .as_str()
+            .unwrap()
+            .contains("sets neither AGENTCTL_HOME nor HOME"),
+        "{}",
+        report.text
+    );
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let mut only = options(&world);
+    only.only = vec!["bridge.service".to_owned()];
+    let refreshed = refresh(&world.fake, &services, &only).unwrap();
+    assert_eq!(refreshed.exit_code, 0, "{}", refreshed.text);
+    let row = &refreshed.document["services"][0];
+    assert_eq!(row["action"], "refreshed", "{}", refreshed.text);
+    assert_eq!(row["stale_process"]["pid"], pid);
+    assert!(
+        row["stale_process"]["plugin_home_error"]
+            .as_str()
+            .unwrap()
+            .contains("sets neither AGENTCTL_HOME nor HOME"),
+        "{row}"
+    );
+    let pid = world.fake.pid("bridge.service").unwrap();
+    assert!(
+        world.fake.environs.borrow()[&pid]
+            .iter()
+            .any(|(name, value)| name == "AGENTCTL_HOME"
+                && Path::new(value) == world.snapshot.home()),
+        "the new process must prove the snapshot's plugin home"
+    );
+
+    // The definition and executable claim the snapshot now, so
+    // the same scrubbed environment refuses the current claim.
+    scrub_plugin_home(&world.fake, pid);
+    let (services, _) = discover(&world.fake, &Tables, &world.registry).unwrap();
+    let refused = refresh(&world.fake, &services, &only).unwrap();
+    assert_eq!(refused.exit_code, 1, "{}", refused.text);
+    assert_eq!(refused.document["services"][0]["action"], "refused");
+    assert!(
+        refused.text.contains("sets neither AGENTCTL_HOME nor HOME")
+            && refused.text.contains("cannot count as current"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(world.fake.pid("bridge.service"), Some(pid));
+
+    // Team-pin migration isn't stranded either: status names the
+    // unproved home without converging, then the apply moves the
+    // bridge and the final census proves its new process.
+    let (world, checkout, _old, _new, superproject, destination) = pinned_world();
+    let pid = world.fake.pid("bridge.service").unwrap();
+    scrub_plugin_home(&world.fake, pid);
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    let row = status.document["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(row["on_pin"], false, "{}", status.text);
+    assert!(
+        row["plugin_home_error"]
+            .as_str()
+            .unwrap()
+            .contains("sets neither AGENTCTL_HOME nor HOME"),
+        "{row}"
+    );
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    assert_eq!(applied.document["converged"], true, "{}", applied.text);
+    assert_ne!(world.fake.pid("bridge.service"), Some(pid));
+    let pid = world.fake.pid("bridge.service").unwrap();
+    assert!(
+        world.fake.environs.borrow()[&pid]
+            .iter()
+            .any(|(name, value)| name == "AGENTCTL_HOME"
+                && Path::new(value) == destination.join(snapshot::HOME)),
+        "the migrated bridge must carry the pinned plugin home"
+    );
+    assert_eq!(
+        fs::read_link(team_dir(&world.root, &world.registry).join("current")).unwrap(),
+        destination
+    );
+
+    // Scrubbed again behind a current definition and executable,
+    // the census blocks by name and nothing moves.
+    scrub_plugin_home(&world.fake, pid);
+    let blocked = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    assert!(
+        blocked.text.contains("sets neither AGENTCTL_HOME nor HOME")
+            && blocked.text.contains("cannot count as running the pin"),
+        "{}",
+        blocked.text
+    );
+    assert_eq!(world.fake.pid("bridge.service"), Some(pid));
+    assert_eq!(
+        fs::read_link(team_dir(&world.root, &world.registry).join("current")).unwrap(),
+        destination
+    );
+}
+
+#[test]
+fn a_final_census_failure_keeps_the_report_and_record() {
+    let (world, checkout, _old, _new, superproject, destination) = pinned_world();
+    let pid = world.fake.pid("bridge.service").unwrap();
+    // Discovery goes away on the first unit stop. The refresh
+    // itself doesn't need it, so units move and only the census
+    // before the flip fails.
+    world.fake.fail_discovery_after_stop.set(true);
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .expect("units moved, so a report and record must survive");
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert_eq!(report.document["converged"], false);
+    assert!(
+        report.document["final_census_error"]
+            .as_str()
+            .unwrap()
+            .contains("bus gone"),
+        "{}",
+        report.text
+    );
+    assert!(report.document["final_census"].is_null());
+    assert!(
+        report.text.contains("the final census failed")
+            && report.text.contains("current did not flip"),
+        "{}",
+        report.text
+    );
+    // The units really moved, the report names them, and current
+    // stayed put because nothing proved them on the pin.
+    assert_ne!(world.fake.pid("bridge.service"), Some(pid));
+    assert!(
+        world
+            .fake
+            .service_text("bridge.service")
+            .contains(&destination.to_string_lossy().into_owned()),
+        "the bridge didn't move"
+    );
+    assert!(
+        report.document["refresh"]["services"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["action"] == "refreshed"),
+        "{}",
+        report.text
+    );
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+    let record = PathBuf::from(report.document["deploy_record"].as_str().unwrap());
+    let saved: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    assert_eq!(saved["converged"], false);
+    assert!(
+        saved["final_census_error"]
+            .as_str()
+            .unwrap()
+            .contains("bus gone")
+            && saved["refresh"]["services"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+        "the record lost the outcome: {saved}"
     );
 }

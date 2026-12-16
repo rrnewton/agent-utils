@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-15
+
+### Added
+
+- `agentctl services team-pin` deploys one registry from the commit
+  its harness repository pins, without touching another team or the
+  global binary (#3109 team-pinned-agentctl, first slice). The
+  committed submodule gitlink is the only version it accepts, so
+  there's no revision flag and a rollback is a committed gitlink
+  revert, proved with replace refs off and submodule ignore settings
+  overridden. Status is a census that writes nothing of its own,
+  `--declare` writes `REGISTRY/team-pin.json` only, `--build` builds
+  the exact snapshot, and `--apply` builds, re-proves the pin, the
+  marker, and the snapshot under the refresh lock, declares,
+  refreshes only that registry's units bound to this host, censuses
+  again, and flips `ROOT/teams/KEY/current` last when every in-scope
+  unit passes in process as well as definition. Turnover reads the
+  marker in planning and in its fresh per-unit check, holds a
+  `restore-teams` unit under any listed team's marker, and judges
+  active daemons by their process, while watch repair keeps working,
+  because the marker isn't `turnover.pin`. Snapshot reuse proves
+  files and hashes, team links block before units move, and inactive,
+  unreadable, cross-team, and unknown units block by name until
+  `--allow-uncovered` names each one. Prune keeps every team's
+  current and previous and fails closed on team state it can't prove. The snapshot
+  still carries agentctl and Slack only, and every report names the
+  other tools uncovered. Rust only, as with every services command.
+
 ## [0.26.0] - 2026-12-15
 
 ### Added

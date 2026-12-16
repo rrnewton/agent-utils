@@ -199,7 +199,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl --herdr-bin ~/bin/herdr install-units --dest ~/.config/systemd/user --bridge-unit chat-bridge.service --dry-run\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --bridge coordinator\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --scheduled\n  agentctl --registry ~/project/.agentctl install-units --dest ~/.config/systemd/user --daily-turnover --from ~/project/source-mirror.git --after source-mirror-feed.service\n  agentctl install-units --dest ~/.config/systemd/user --teams-config ~/.config/agentctl/teams.json\n\nWith --teams-config PATH, only agent-restore-teams.service is written: a oneshot after\nherdr-server.service that runs `restore-teams --config PATH --boot`, treats exit 74 as\nsuccess, and retries only temporary failures, bounded. With --scheduled, every `scheduled` entry in REGISTRY/restore.json ({name, on_calendar,\ncommand}, command an argv whose first element is an absolute path; on_calendar may name a timezone such as *-*-* 05:30:00 America/New_York, and an entry may also declare timeout_start_seconds, environment, after and success_exit_status, rendered into the service) renders as\nagentctl-scheduled-NAME.service plus agentctl-scheduled-NAME.timer under --dest, each with\nConditionHost set to this host and the timer Persistent=true, so the pair replaces a\nsystemd-run transient and survives reboots. A command argument holding plain spaces is double-quoted, so turnover's --notify value renders\nas written; quotes, a backslash, a control character, $, ; and a backtick still refuse. With\n--daily-turnover, --from CHECKOUT is required and names the checkout or bare mirror turnover\nbuilds from, proved to hold --revision (default main) before anything is written; keeping that\nsource current stays the host's step (a mirror feed, ordered with --after UNIT, or a pull), and\nno source is guessed. It writes the scheduled turnover entry (05:30 America/New_York unless\n--on-calendar, a two-hour timeout, HOME, a built PATH, the XDG roots this shell sets and\nAGENTCTL_AGENT=turnover-timer, exits 0 and 74 as success, and services turnover-notify as the\nnotify command) into REGISTRY/restore.json atomically, keeping every other key and entry, then\nwrites only that pair for this host. --exclude-window 'HH:MM-HH:MM TIMEZONE' (#3075, default none) writes that wall-clock window into the turnover command, so the Persistent timer's boot catch-up inside it, such as '07:00-09:00 America/New_York', defers with a named report at exit 74 and the next scheduled run retries. A differing turnover entry or pair is refused unless\n--force, an identical rerun changes no configuration, and --dry-run writes neither. There\n--agentctl defaults to ~/.local/bin/agentctl, the global binary turnover moves, never the\nsnapshot running the install. Paths are rendered absolute: --agentctl\n(default: this executable, the global binary above for --daily-turnover), --herdr-bin (looked up on PATH when it is a bare name), and\n--registry. A file that exists with different contents is refused unless --force, and --force never\noverrides a unit whose one direct ExecStart names another registry, or a file that could\nnot be read. The other-registry refusal names both registries; either refusal applies\non a dry run too and writes none of the set. The\noutput lists the files and the systemctl commands an operator runs next.\n\nA bridge unit pins the resolved Herdr binary as --registry REGISTRY --herdr-bin PATH, because\nthe user manager's PATH need not hold a home or team directory, and it carries\nRestartPreventExitStatus=78, as the --bridge-unit drop-in does: chat run exits 78 when that\nbinary is gone or its configured target has no record, so the unit stays stopped until someone\nfixes the cause and runs reset-failed and start (#3094 bridge-herdr-path). Refresh preserves a\ncommand rather than inventing arguments, so a reinstalled base alone cannot migrate a refreshed\nbridge: when the destination holds a services drop-in that sets ExecStart=, the report warns on\na dry run too and names the one-line drop-in edit, which is where --herdr-bin belongs there. A\ndrop-in that cannot be read is named unchecked. Removing that drop-in is not the remedy, since\nit would drop the services link, the snapshot plugin home and any extra chat flags."
     )]
     InstallUnits(InstallUnits),
-    /// Build compiled snapshots of agentctl and move this registry's long-running services (chat bridges, the agent watcher, headless wrappers run as systemd user units) onto them: list, build, refresh, prune, turnover
+    /// Build compiled snapshots of agentctl and move this registry's long-running services (chat bridges, the agent watcher, headless wrappers run as systemd user units) onto them: list, build, refresh, prune, turnover, team-pin
     #[command(
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl services list\n  agentctl services build --from ~/project/agent-utils\n  agentctl --registry ~/project/.agentctl services refresh --dry-run\n  agentctl --registry ~/project/.agentctl services refresh --only chat-bridge\n\nA service is a systemd user unit whose one ExecStart= command runs an agentctl binary, directly\nor as the command of a `sh -c` script, with --registry resolving to this registry and the\nsubcommand chat run, watch-agents, or run-headless NAME. Snapshots and refresh records live under\n--root (default $XDG_STATE_HOME/agentctl/services): ROOT/snapshots/COMMIT12/ and\nROOT/refreshes/STAMP-COMMIT12/. `agentctl services userguide` explains the whole flow."
     )]
@@ -1075,17 +1075,17 @@ enum ServicesCommand {
     /// restart it on the snapshot's binary with every argument and environment variable kept,
     /// check its health, and roll it back automatically when the check fails. Prints old -> new
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl services refresh --dry-run\n  agentctl --registry ~/project/.agentctl services refresh\n  agentctl --registry ~/project/.agentctl services refresh --only chat-bridge --snapshot 1a2b3c4d\n\nOnly the agentctl binary changes, and for a bridge AGENTCTL_HOME, pointed at the snapshot's plugin\nhome so its Slack plugin matches. The outbound helper is part of the bridge's configuration\n(bridge.json) and is left alone; `services list` says when it differs from the snapshot's.\n\nA transient unit (made by systemd-run) is stopped and made again by systemd-run from its own\ndefinition, line for line. First, the same properties start a check unit whose shell only sleeps,\ngiven the planned command as arguments; it must read back as planned, so neither the change nor\nthe rollback can trip on a property systemd-run cannot express. A transient unit with drop-ins is\nrefused. A unit file runs through its services link ROOT/links/UNIT (a symbolic link to the\nsnapshot): the drop-in DROP_IN_DIR/UNIT.d/zz-agentctl-services.conf names the link, never a commit,\nso a move repoints the link and restarts the unit. It reloads (systemctl --user daemon-reload)\nonly when the drop-in must change (the first move to this link form, or a changed command) or\nsystemd reports NeedDaemonReload=yes for the unit: systemd applies a changed drop-in to a loaded\nunit only after a reload. Without --allow-reload (the default) nothing reloads, not even a rollback:\nsuch a unit is skipped unchanged and named (reason needs-daemon-reload: ...), and transient units\nmove as always. The report shows\nper unit form (transient, link, drop-in) and reload (none, daemon-reload). Before an unavoidable\nreload, `services transients --save` and, after it, `--check` show whether a live transient unit\nwas lost.\n\nEach service must pass the same health check before it is touched, or it is left alone. After the\nchange, for 30 seconds or more within --health-timeout counted from the new process's start\n(stopping the old process can take its full stop timeout; that time is added to the window and\nsaid in the report; a watcher or watch daemon gets at least its pass budget (or its interval)\nplus 90 s), the unit must stay active with the same main process running the new binary, then a\nbridge's `chat health` (run with the new binary) must not say DOWN, must see that process, which must\nrun with the snapshot's AGENTCTL_HOME, and its event stream must have delivered something since\nthe restart; a watcher or watch daemon must complete a pass\n(agent-watch.json or health.json checked_at after the restart) or show a daemon\nstarted after the restart with its heartbeat advancing at least twice\n(pass-progress.json in its state directory, written at daemon start;\nphase starting until its first pass begins, then pass); the report's\nhealth detail names the proof applied (health proof completed-pass,\npass-progress or daemon-start-progress); a headless wrapper must answer status on its\ncontrol socket from that process. A headless agent in a turn is waited for (--headless-wait), then\nskipped. Watchers go first, bridges next, headless wrappers last; the first failure stops the run.\n\nBefore changing a unit, ROOT/refreshes/STAMP-COMMIT12/ gets UNIT.before (its `systemctl cat`) and\nthe unit's commands in ROLLBACK.sh; report.json follows. Units that are not active are skipped.\nAn interrupt, hangup or termination signal does not stop a service halfway: the one in hand is\nfinished or rolled back, and the rest are not attempted. A SIGKILL can still leave a service\nstopped: run refresh in a terminal or a pane, not under a tool's timeout.\nExit status: 0 every selected service runs the snapshot and passed; 1 a service was refused or\nfailed and was rolled back (later services untouched); 4 a rollback failed too: run ROLLBACK.sh."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl services refresh --dry-run\n  agentctl --registry ~/project/.agentctl services refresh\n  agentctl --registry ~/project/.agentctl services refresh --only chat-bridge --snapshot 1a2b3c4d\n\nOnly the agentctl binary changes, and for a bridge AGENTCTL_HOME, pointed at the snapshot's plugin\nhome so its Slack plugin matches. The outbound helper is part of the bridge's configuration\n(bridge.json) and is left alone; `services list` says when it differs from the snapshot's.\n\nA transient unit (made by systemd-run) is stopped and made again by systemd-run from its own\ndefinition, line for line. First, the same properties start a check unit whose shell only sleeps,\ngiven the planned command as arguments; it must read back as planned, so neither the change nor\nthe rollback can trip on a property systemd-run cannot express. A transient unit with drop-ins is\nrefused. A unit file runs through its services link ROOT/links/UNIT (a symbolic link to the\nsnapshot): the drop-in DROP_IN_DIR/UNIT.d/zz-agentctl-services.conf names the link, never a commit,\nso a move repoints the link and restarts the unit. It reloads (systemctl --user daemon-reload)\nonly when the drop-in must change (the first move to this link form, or a changed command) or\nsystemd reports NeedDaemonReload=yes for the unit: systemd applies a changed drop-in to a loaded\nunit only after a reload. Without --allow-reload (the default) nothing reloads, not even a rollback:\nsuch a unit is skipped unchanged and named (reason needs-daemon-reload: ...), and transient units\nmove as always. The report shows\nper unit form (transient, link, drop-in) and reload (none, daemon-reload). Before an unavoidable\nreload, `services transients --save` and, after it, `--check` show whether a live transient unit\nwas lost.\n\nEach service must pass the same health check before it is touched, or it is left alone. After the\nchange, for 30 seconds or more within --health-timeout counted from the new process's start\n(stopping the old process can take its full stop timeout; that time is added to the window and\nsaid in the report; a watcher or watch daemon gets at least its pass budget (or its interval)\nplus 90 s), the unit must stay active with the same main process running the new binary, then a\nbridge's `chat health` (run with the new binary) must not say DOWN, must see that process, which must\nrun with the snapshot's AGENTCTL_HOME, and its event stream must have delivered something since\nthe restart; a watcher or watch daemon must complete a pass\n(agent-watch.json or health.json checked_at after the restart) or show a daemon\nstarted after the restart with its heartbeat advancing at least twice\n(pass-progress.json in its state directory, written at daemon start;\nphase starting until its first pass begins, then pass); the report's\nhealth detail names the proof applied (health proof completed-pass,\npass-progress or daemon-start-progress); a headless wrapper must answer status on its\ncontrol socket from that process. A headless agent in a turn is waited for (--headless-wait), then\nskipped. Watchers go first, bridges next, headless wrappers last; the first failure stops the run.\n\nBefore changing a unit, ROOT/refreshes/STAMP-COMMIT12/ gets UNIT.before (its `systemctl cat`) and\nthe unit's commands in ROLLBACK.sh; report.json follows. Units that are not active are skipped.\nAn interrupt, hangup or termination signal does not stop a service halfway: the one in hand is\nfinished or rolled back, and the rest are not attempted. A SIGKILL can still leave a service\nstopped: run refresh in a terminal or a pane, not under a tool's timeout.\nA registry carrying REGISTRY/team-pin.json is refused by name (#3109): services team-pin --apply deploys it, and refresh is not a way around its pin. A unit whose definition already names the snapshot while its process still runs an old or deleted binary, as a crash between a link swap and its restart leaves it, restarts through these same gates instead of reading current, and a restore-teams unit that lists a pinned team, or whose teams cannot be proved, is refused. Exit status: 0 every selected service runs the snapshot and passed; 1 a service was refused or\nfailed and was rolled back (later services untouched); 4 a rollback failed too: run ROLLBACK.sh."
     )]
     Refresh(ServicesRefresh),
     /// Delete snapshots nothing needs: keep every snapshot a live unit runs, a refresh rollback record names, a turnover pin protects, and the newest few; list the rest. Changes nothing without --apply
     #[command(
-        after_help = "Examples:\n  agentctl services prune\n  agentctl services prune --keep 5\n  agentctl services prune --apply\n\nDiscovery is host-wide, like turnover: a snapshot is kept when a live (active) unit runs it, when a rollback record under ROOT/refreshes/ names it (its run directory, report.json, a UNIT.before, or ROLLBACK.sh), when a turnover pin (REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or ROOT/global.pin for the global binary) protects the unit that runs it, or when it is among the newest --keep snapshots (by commit time). Everything else is deleted. The default is a dry run: it lists each snapshot it would delete and why each kept snapshot is kept, and changes nothing; --apply deletes. A unit that runs agentctl but cannot be read blocks the run: nothing is deleted and the exit status is 1. --json prints schema agentctl-services-prune/v1. Exit status: 0 the plan is safe (and, with --apply, was carried out); 1 blocked or a deletion failed."
+        after_help = "Examples:\n  agentctl services prune\n  agentctl services prune --keep 5\n  agentctl services prune --apply\n\nDiscovery is host-wide, like turnover: a snapshot is kept when a live (active) unit runs it, when a rollback record under ROOT/refreshes/ names it (its run directory, report.json, a UNIT.before, or ROLLBACK.sh), when a turnover pin (REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or ROOT/global.pin for the global binary) protects the unit that runs it, when a services link or a team's current or previous link points at it (#3109), when the unit's registry, or a team its restore-teams unit lists, carries a team-pin marker, or when it is among the newest --keep snapshots (by commit time). Everything else is deleted. The default is a dry run: it lists each snapshot it would delete and why each kept snapshot is kept, and changes nothing; --apply deletes. A unit that runs agentctl but cannot be read blocks the run, and so does team state that cannot be proved (a malformed marker in any registry in play, a dangling or non-snapshot team link, a restore-teams unit whose teams file cannot be read): nothing is deleted and the exit status is 1. --json prints schema agentctl-services-prune/v1. Exit status: 0 the plan is safe (and, with --apply, was carried out); 1 blocked or a deletion failed."
     )]
     Prune(ServicesPrune),
     /// Turn every daemon on this host over to main, only where its code changed: build one snapshot, refresh each changed unpinned unit of every registry (bridges last, the global binary last of all), or only report who is behind
     #[command(
-        after_help = "Examples:\n  agentctl services turnover --report\n  agentctl services turnover --from ~/project/agent-utils --dry-run\n  agentctl services turnover --from ~/project/agent-utils --notify 'agentctl send coordinator'\n\nDiscovery is host-wide: every user unit running an agentctl binary, whatever registry it names (chat run, watch-agents, watch, restore, restore-teams, run-headless), plus other agent-utils daemons by binary name (reported; no snapshot carries them). Scope is opt-out: a pin at REGISTRY/turnover.pin or REGISTRY/turnover-pins/<unit>.pin (contents are the reason; an empty pin is refused) skips that registry or unit, and ROOT/global.pin pins the global binary. A service refreshes only when paths affecting it changed between its running commit (its binary's --version) and the candidate (--from at --revision); unchanged services are not restarted. Per registry, restore, watchers and headless wrappers go first and bridges last; the global binary (--global-binary, default ~/.local/bin/agentctl) moves last of all, with a backup under ROOT/global-backups/. --notify COMMAND (or a registry's turnover-notify file, which wins) runs before a registry's first refresh and after each of its units with TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT in its environment; its failure is reported, never fatal.\n\n--report changes nothing: one line per unit (kind, registry, unit, running and candidate commits, changed-path count, decision) plus one tab-gardening row per registry (behind naming agentctl tabs enable when neither the keeper nor the timer is active and no opt-out pin exists, held under a pin, current with a runner active; turnover refreshes a running keeper and never installs one silently), exit 0 all current, 74 some behind (a behind gardening row counts), 75 errors or unknown commits that fail it. An unknown long-running unit systemd calls inactive at discovery (no commit, or a commit the checkout cannot compare) is skipped untouched and named in the notes, with active_state on its JSON row, and changes no exit code in a report, a dry run or an apply run and joins no alert (#3074); an active, reloading, activating, deactivating or failed unknown, a restore oneshot (inactive between boots), an unreadable unit and the global binary still exit 75 and alert. --dry-run prints the ordered plan including pins and notify calls. A watch or watch-agents unit's health window scales from its configured pass budget or interval (plus 90 s) unless --health-timeout-for names it exactly. A turnover run exits 0 when everything current or refreshed is healthy (a needs-daemon-reload, known inactive or inactive unknown skip is named with its reason and does not fail the run), 1 when a refresh or the global binary move failed, 4 when a rollback failed; a completed rollback leaves that unit on its old binary and the run continues with the remaining units, naming the rolled-back ones at the end. For a scheduled (timer) run, exits 0 and 74 are successes and 1, 4 and 75 are failures that alert the coordinator through the notify command, naming each failing unit and why and never a blank unit; notify reasons carry no raw unit values, sh -c script, or systemd-run output (a definition difference names the differing keys only, with full detail in the local report), and the verdict and unit fields are bounded with a truncation marker (use 'agentctl services turnover-notify', which sends under the turnover-timer identity). Like services refresh, turnover never runs a user-manager daemon-reload unless --allow-reload: a unit-file service whose move needs one (its first move to link form, a changed command, or NeedDaemonReload=yes) is skipped unchanged and named in the notes, and the rest move; use --allow-reload only in a window where a reload is safe. --exclude-window 'HH:MM-HH:MM TIMEZONE' (#3075, default none) defers a run that starts inside that IANA wall-clock window, a Persistent timer's boot catch-up included, before any discovery in every mode, and judges an applying run again before its build, after it, before each registry and group, per service, and before the global move: a build or service in hand finishes, nothing new starts inside, exclusion_window names the reading, and the exit is 74 unless a harder failure decided it. --json prints schema agentctl-services-turnover/v1."
+        after_help = "Examples:\n  agentctl services turnover --report\n  agentctl services turnover --from ~/project/agent-utils --dry-run\n  agentctl services turnover --from ~/project/agent-utils --notify 'agentctl send coordinator'\n\nDiscovery is host-wide: every user unit running an agentctl binary, whatever registry it names (chat run, watch-agents, watch, restore, restore-teams, run-headless), plus other agent-utils daemons by binary name (reported; no snapshot carries them). Scope is opt-out: a pin at REGISTRY/turnover.pin or REGISTRY/turnover-pins/<unit>.pin (contents are the reason; an empty pin is refused) skips that registry or unit, a registry carrying REGISTRY/team-pin.json deploys from its committed submodule pin instead (#3109; services team-pin), a restore-teams unit is held by a marker or pin in any team its teams file lists and is unknown when that file cannot be proved, and ROOT/global.pin pins the global binary. A service refreshes only when paths affecting it changed between its running commit (the process an active daemon runs, not only its definition; an inactive oneshot's binary --version) and the candidate (--from at --revision); unchanged services are not restarted. Per registry, restore, watchers and headless wrappers go first and bridges last; the global binary (--global-binary, default ~/.local/bin/agentctl) moves last of all, with a backup under ROOT/global-backups/. --notify COMMAND (or a registry's turnover-notify file, which wins) runs before a registry's first refresh and after each of its units with TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT in its environment; its failure is reported, never fatal.\n\n--report changes nothing: one line per unit (kind, registry, unit, running and candidate commits, changed-path count, decision) plus one tab-gardening row per registry (behind naming agentctl tabs enable when neither the keeper nor the timer is active and no opt-out pin exists, held under a pin, current with a runner active; turnover refreshes a running keeper and never installs one silently), exit 0 all current, 74 some behind (a behind gardening row counts), 75 errors or unknown commits that fail it. An unknown long-running unit systemd calls inactive at discovery (no commit, or a commit the checkout cannot compare) is skipped untouched and named in the notes, with active_state on its JSON row, and changes no exit code in a report, a dry run or an apply run and joins no alert (#3074); an active, reloading, activating, deactivating or failed unknown, a restore oneshot (inactive between boots), an unreadable unit and the global binary still exit 75 and alert. --dry-run prints the ordered plan including pins and notify calls. A watch or watch-agents unit's health window scales from its configured pass budget or interval (plus 90 s) unless --health-timeout-for names it exactly. A turnover run exits 0 when everything current or refreshed is healthy (a needs-daemon-reload, known inactive or inactive unknown skip is named with its reason and does not fail the run), 1 when a refresh or the global binary move failed, 4 when a rollback failed; a completed rollback leaves that unit on its old binary and the run continues with the remaining units, naming the rolled-back ones at the end. For a scheduled (timer) run, exits 0 and 74 are successes and 1, 4 and 75 are failures that alert the coordinator through the notify command, naming each failing unit and why and never a blank unit; notify reasons carry no raw unit values, sh -c script, or systemd-run output (a definition difference names the differing keys only, with full detail in the local report), and the verdict and unit fields are bounded with a truncation marker (use 'agentctl services turnover-notify', which sends under the turnover-timer identity). Like services refresh, turnover never runs a user-manager daemon-reload unless --allow-reload: a unit-file service whose move needs one (its first move to link form, a changed command, or NeedDaemonReload=yes) is skipped unchanged and named in the notes, and the rest move; use --allow-reload only in a window where a reload is safe. --exclude-window 'HH:MM-HH:MM TIMEZONE' (#3075, default none) defers a run that starts inside that IANA wall-clock window, a Persistent timer's boot catch-up included, before any discovery in every mode, and judges an applying run again before its build, after it, before each registry and group, per service, and before the global move: a build or service in hand finishes, nothing new starts inside, exclusion_window names the reading, and the exit is 74 unless a harder failure decided it. --json prints schema agentctl-services-turnover/v1."
     )]
     Turnover(ServicesTurnover),
     /// Notify wrapper for a timer-driven turnover: read TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT, format them into a file, and send it to the coordinator under the timer identity (default: turnover-timer). Used as turnover's --notify command
@@ -1093,6 +1093,11 @@ enum ServicesCommand {
         after_help = "Example: agentctl services turnover --notify 'agentctl services turnover-notify'\n\nThe scheduled turnover entry sets AGENTCTL_AGENT=turnover-timer and SuccessExitStatus for exits 0 and 74; exits 1, 4 and 75 are failures, and turnover sends a run-failed phase through this wrapper so the coordinator is alerted. Exit status is the send's."
     )]
     TurnoverNotify(ServicesTurnoverNotify),
+    /// One team on the commit its own repository pins (#3109 team-pinned-agentctl): census this registry against the committed submodule gitlink, build that exact snapshot, or refresh only this registry's units on this host and flip the team's current link last. The global binary and other teams are never touched
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl services team-pin --superproject ~/project --submodule tools/agent-utils --from ~/project/mirror/agent-utils.git\n  agentctl --registry ~/project/.agentctl services team-pin --superproject ~/project --submodule tools/agent-utils --from ~/project/mirror/agent-utils.git --declare\n  agentctl --registry ~/project/.agentctl services team-pin --superproject ~/project --submodule tools/agent-utils --from ~/project/mirror/agent-utils.git --apply\n\n--registry DIR is required in effect: the bare .agentctl default is refused, because neither the environment nor an ancestor directory may choose the team a deployer moves (spell a registry here ./.agentctl). The committed gitlink decides the version, proved with replace refs off, inherited GIT_* variables removed, and submodule ignore settings overridden, so repository config cannot rewrite the proof. The run proves it from the superproject's HEAD tree, refuses a staged or dirty pin move, and proves the object source (--from, else the submodule checkout) holds that full commit; a mirror supplies objects and never chooses what runs. With no mode flag it is a census that writes nothing of its own: pin, the proved snapshot (files, hashes, --version, plugin home), marker, the team's current and previous links, every unit of this registry conditioned for this host with its definition and running process judged apart (a bridge's plugin home included, an unproved one blocking a current claim by name while a move already due sets AGENTCTL_HOME and proves the new process), units conditioned for another host, and anything uncovered, exit 0 converged and 74 on drift. It does execute each relevant binary's --version, as services list does, so read-only means no writes, not no execution. --declare writes only REGISTRY/team-pin.json, which host-wide turnover reads in planning and again before each unit, so turnover leaves this registry alone while watch repair still works; a turnover binary older than this command does not know the marker, so move that executor first or disable its timer. --build builds or reuses the pinned snapshot and touches no unit. --apply builds, then re-proves the pin, the marker, and the snapshot under the refresh lock (a marker declared or a snapshot pruned during the build blocks it), declares, and refreshes only the in-scope units with refresh's backups, health checks, stop on failure, and automatic rollback. In scope means this registry, ConditionHost and AssertHost passing here, active bridges, watchers, the watch, and headless wrappers, plus a restore oneshot in any state. Discovery is host-wide, because the installed restore-teams unit names no registry: its teams are proved from its --config teams file and filters, and one that restores this team, or whose teams cannot be proved, never moves for one team and blocks by name. Unknown and unreadable candidates are host-judged too, so another host's unit neither moves nor blocks here. Inactive or unreadable units, outbound-helper drift, and other agentctl units naming this registry block the apply by name until --allow-uncovered UNIT names each one. The team directory and both links are preflighted before any unit moves, the census runs again after the refresh so a unit installed mid-apply or a daemon still on old code holds the flip by name, and a final census or flip that still fails keeps the report and deploy record naming what moved. The team's current link (ROOT/teams/KEY/current, so the team CLI is its bin/agentctl) flips last, and only when every in-scope unit is current in process as well as definition, refreshed, or updated while inactive: a needs-daemon-reload or busy-headless skip leaves current where it was and exits 1, a failed rollback 4. There is no --dry-run, because status is the census, and no revision flag, because a rollback is a committed gitlink revert deployed the same way. The snapshot still carries agentctl, the Slack plugin, and the Slack outbound helper only; wrkslots and the other tools are named uncovered. --json prints schema agentctl-services-team-pin/v1. The services guide has the migration, frequent pin bumps, and rollback."
+    )]
+    TeamPin(ServicesTeamPin),
     /// Read-only: list every live transient unit (scopes and services made through the systemd API) with its cgroup and accounting, save that list, or check a saved list after a daemon-reload: each unit whose cgroup still runs must still be active by name in systemd, in the same cgroup, with its CPU accounting still readable
     #[command(
         after_help = "Examples:\n  agentctl services transients\n  agentctl services transients --save ~/reload-window/before.json\n  agentctl services transients --check ~/reload-window/before.json\n\nFor a user-manager daemon-reload that cannot be avoided (the one-time move of a unit file to link form by services refresh), save the list just before the reload and check it just after. The record has, per transient unit: systemd's ActiveState/SubState, ControlGroup and MainPID, and from the cgroup under --cgroup-root: populated (cgroup.events), processes (cgroup.procs), cpu usage_usec (cpu.stat) and memory.current. The check reads both again. A unit whose cgroup still has processes is LOST when systemd no longer lists it by name, reports it inactive or failed, names another cgroup, or its cpu.stat stops reading or goes backwards: a meter that finds the unit by name would go blind. A unit whose cgroup has no processes now ENDED (its work finished or it was stopped); units started since are listed. Nothing is changed; --save refuses an existing file. --json prints schema agentctl-services-transients/v1 (list, save) or agentctl-services-transients-check/v1 (check). Exit status: 0 listed, saved, or no recorded unit lost; 1 a recorded unit was lost."
@@ -1258,6 +1263,61 @@ struct ServicesTurnover {
     #[arg(long, value_name = "WINDOW", value_parser = parse_exclusion_window)]
     exclude_window: Option<crate::services::turnover::ExclusionWindow>,
     /// Print the report as JSON (schema agentctl-services-turnover/v1) instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct ServicesTeamPin {
+    /// The harness repository whose committed tree holds the pin; it must be the repository top level, never a directory inside one (required)
+    #[arg(long, value_name = "DIR")]
+    superproject: PathBuf,
+    /// The submodule carrying this tool, as a plain relative path inside the superproject. A separate tools submodule keeps a development primary out of the deploy path (required)
+    #[arg(long, value_name = "PATH")]
+    submodule: PathBuf,
+    /// Where the pinned objects come from, a bare mirror or another clone proved to hold the gitlink commit (default: the submodule checkout, which must be a checkout of its own)
+    #[arg(long = "from", value_name = "SOURCE")]
+    from: Option<PathBuf>,
+    /// Write REGISTRY/team-pin.json only, so host-wide turnover skips this registry in planning and in its fresh per-unit check while watch repair still works. No unit is discovered or moved; a turnover binary older than this command does not know the marker
+    #[arg(long, conflicts_with_all = ["build", "apply"])]
+    declare: bool,
+    /// Build or reuse the exact pinned snapshot in the shared cache. No unit is discovered or moved and no link flips
+    #[arg(long, conflicts_with = "apply")]
+    build: bool,
+    /// Build the pin, declare ownership, refresh only this registry's units on this host, and flip ROOT/teams/KEY/current last when every in-scope unit passes. Without a mode flag the run is a read-only census
+    #[arg(long)]
+    apply: bool,
+    /// Accept one uncovered unit by name, with or without .service; repeat for several. Uncovered means inactive, unreadable, cross-team, outbound-helper drift, or another agentctl unit naming this registry, and each unaccepted one blocks an apply before anything moves
+    #[arg(long, value_name = "UNIT")]
+    allow_uncovered: Vec<String>,
+    /// Restart a service that already runs the pinned snapshot
+    #[arg(long)]
+    force: bool,
+    /// cargo executable for the snapshot build (default: cargo on PATH, else ~/.cargo/bin/cargo; needed only when the snapshot is not built)
+    #[arg(long, value_name = "PATH")]
+    cargo: Option<PathBuf>,
+    /// Parent of the snapshot build's temporary directory (default: the system temporary directory)
+    #[arg(long, value_name = "DIR")]
+    work_dir: Option<PathBuf>,
+    /// Keep the snapshot build's temporary directory, for inspecting a failed build
+    #[arg(long)]
+    keep_work: bool,
+    /// Seconds a restarted service has to pass its health check, 10-3600 (default: 120)
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(10..=3600), value_name = "SECONDS")]
+    health_timeout: u64,
+    /// Explicit health timeout for one unit, UNIT=SECONDS (10-3600); repeat for several. Wins exactly over the scaled watch window
+    #[arg(long = "health-timeout-for", value_name = "UNIT=SECONDS")]
+    health_timeout_for: Vec<String>,
+    /// Seconds to wait for a headless agent in a turn to go idle before skipping it, 0-86400 (default: 600). A skipped wrapper blocks the current flip
+    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(0..=86400), value_name = "SECONDS")]
+    headless_wait: u64,
+    /// Where drop-ins for unit-file services go (default: $XDG_CONFIG_HOME/systemd/user, else ~/.config/systemd/user)
+    #[arg(long, value_name = "DIR")]
+    drop_in_dir: Option<PathBuf>,
+    /// Run `systemctl --user daemon-reload` where a unit-file move needs one. Without it (the default) such a unit is skipped unchanged, the current link does not flip, and the run exits 1 naming it: use it only in a window where a reload is safe on this host
+    #[arg(long)]
+    allow_reload: bool,
+    /// Print the report as JSON (schema agentctl-services-team-pin/v1) instead of text
     #[arg(long)]
     json: bool,
 }
@@ -4239,13 +4299,18 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
     };
     set_tokens_shown(args.show_tokens);
     // One registry resolution for every command (#1169 slot-registry-discovery): explicit
-    // --registry, then AGENTCTL_REGISTRY, then the nearest ancestor .agentctl. Three commands
+    // --registry, then AGENTCTL_REGISTRY, then the nearest ancestor .agentctl. A few commands
     // keep the raw value: skill install and codex-goal refuse --registry outright (their guard
-    // compares against the default), and restore-teams deliberately has no discovery — a bare
-    // .agentctl there must stay "no filter", never the enclosing team's registry.
+    // compares against the default), restore-teams deliberately has no discovery — a bare
+    // .agentctl there must stay "no filter", never the enclosing team's registry — and
+    // services team-pin never guesses the team it deploys (#3109), so its bare default stays
+    // bare for run_services to refuse by name.
     if !matches!(
         args.command,
         Some(Commands::Skill(_) | Commands::CodexGoal(_) | Commands::RestoreTeams(_))
+    ) && !matches!(
+        &args.command,
+        Some(Commands::Services(services)) if matches!(services.command, ServicesCommand::TeamPin(_))
     ) {
         args.registry = crate::chat_lookup::resolve_registry(&args.registry, environment);
     }
@@ -5396,7 +5461,23 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|candidate| candidate.is_file())
 }
 
+/// A team pin names its team (#3109): the bare `.agentctl` global
+/// default is not a team, and neither the environment nor an
+/// ancestor directory may choose one for a deployer. A registry in
+/// the current directory is spelled `./.agentctl`.
+fn team_pin_named_registry(registry: &Path) -> Result<(), Failure> {
+    if registry == Path::new(".agentctl") {
+        return Err(Failure::Usage(
+            "services team-pin needs --registry DIR: a team pin never guesses its team from the environment or an ancestor directory (spell a registry here ./.agentctl)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn run_services(registry: &Path, value: Services) -> Result<i32, Failure> {
+    if matches!(value.command, ServicesCommand::TeamPin(_)) {
+        team_pin_named_registry(registry)?;
+    }
     let failed = |message: String| Failure::Agent(AgentError::Delivery(message));
     let absolute =
         |path: &Path| std::path::absolute(path).map_err(|error| Failure::Usage(error.to_string()));
@@ -5585,6 +5666,75 @@ fn run_services(registry: &Path, value: Services) -> Result<i32, Failure> {
             )
             .map_err(failed)?;
             if prune.json {
+                write_json(&report.document).map_err(Failure::Output)?;
+            } else {
+                write_text(&report.text).map_err(Failure::Output)?;
+            }
+            Ok(report.exit_code)
+        }
+        ServicesCommand::TeamPin(pin) => {
+            use crate::services::pinned;
+            let mode = if pin.apply {
+                pinned::TeamPinMode::Apply
+            } else if pin.build {
+                pinned::TeamPinMode::Build
+            } else if pin.declare {
+                pinned::TeamPinMode::Declare
+            } else {
+                pinned::TeamPinMode::Status
+            };
+            let drop_in_dir = match pin.drop_in_dir {
+                Some(directory) => absolute(&directory)?,
+                None => crate::services::default_drop_in_dir().ok_or_else(|| {
+                    Failure::Usage(
+                        "neither XDG_CONFIG_HOME nor HOME is set; pass --drop-in-dir".to_owned(),
+                    )
+                })?,
+            };
+            let mut options = pinned::TeamPinOptions {
+                registry: registry.clone(),
+                root,
+                superproject: absolute(&pin.superproject)?,
+                submodule: pin.submodule,
+                source: pin.from.as_deref().map(absolute).transpose()?,
+                mode,
+                allow_uncovered: pin.allow_uncovered,
+                drop_in_dir,
+                cargo: pin.cargo.or_else(|| {
+                    on_path("cargo").or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".cargo/bin/cargo"))
+                            .filter(|cargo| cargo.is_file())
+                    })
+                }),
+                work_dir: match pin.work_dir {
+                    Some(directory) => absolute(&directory)?,
+                    None => std::env::temp_dir(),
+                },
+                keep_work: pin.keep_work,
+                health_timeout: Duration::from_secs(pin.health_timeout),
+                health_timeouts: parse_health_timeouts(&pin.health_timeout_for)?,
+                headless_wait: Duration::from_secs(pin.headless_wait),
+                allow_reload: pin.allow_reload,
+                force: pin.force,
+                interrupted: None,
+                hostname: crate::subagents::local_hostname(),
+            };
+            if mode == pinned::TeamPinMode::Apply {
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                for signal in [
+                    signal_hook::consts::SIGINT,
+                    signal_hook::consts::SIGTERM,
+                    signal_hook::consts::SIGHUP,
+                ] {
+                    signal_hook::flag::register(signal, std::sync::Arc::clone(&flag)).map_err(
+                        |error| failed(format!("cannot handle signal {signal}: {error}")),
+                    )?;
+                }
+                options.interrupted = Some(flag);
+            }
+            let report = pinned::team_pin(&host, &CliOptionTables, &options).map_err(failed)?;
+            if pin.json {
                 write_json(&report.document).map_err(Failure::Output)?;
             } else {
                 write_text(&report.text).map_err(Failure::Output)?;
@@ -11273,6 +11423,81 @@ mod tests {
             "05:30 America/New_York",
             "global binary turnover moves",
             "keeping that",
+        ] {
+            assert!(help.contains(needle), "{needle}: {help}");
+        }
+    }
+
+    #[test]
+    fn team_pin_needs_its_pin_named_and_takes_one_mode() {
+        // #3109: no revision, source, or submodule is guessed, and
+        // status is the no-flag census.
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "--registry",
+            "/team/.agentctl",
+            "services",
+            "team-pin",
+            "--superproject",
+            "/team",
+            "--submodule",
+            "tools/agent-utils",
+            "--from",
+            "/mirror.git",
+        ])
+        .unwrap();
+        match parsed.command {
+            Some(Commands::Services(services)) => match services.command {
+                ServicesCommand::TeamPin(pin) => {
+                    assert!(!pin.declare && !pin.build && !pin.apply);
+                    assert_eq!(pin.submodule, PathBuf::from("tools/agent-utils"));
+                }
+                _ => panic!("expected services team-pin"),
+            },
+            _ => panic!("expected services"),
+        }
+        for refused in [
+            vec!["agentctl", "services", "team-pin"],
+            vec![
+                "agentctl",
+                "services",
+                "team-pin",
+                "--superproject",
+                "/team",
+                "--submodule",
+                "tools/agent-utils",
+                "--declare",
+                "--apply",
+            ],
+            vec![
+                "agentctl",
+                "services",
+                "team-pin",
+                "--superproject",
+                "/team",
+                "--submodule",
+                "tools/agent-utils",
+                "--revision",
+                "main",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(refused.clone()).is_err(), "{refused:?}");
+        }
+        let mut command = Cli::command();
+        let services = command.find_subcommand_mut("services").unwrap();
+        let help = services
+            .find_subcommand_mut("team-pin")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        // The bare global default is not a team; ./.agentctl is.
+        assert!(team_pin_named_registry(Path::new(".agentctl")).is_err());
+        assert!(team_pin_named_registry(Path::new("./.agentctl")).is_ok());
+        assert!(team_pin_named_registry(Path::new("/team/.agentctl")).is_ok());
+        for needle in [
+            "--allow-uncovered",
+            "team-pin.json",
+            "agentctl-services-team-pin/v1",
         ] {
             assert!(help.contains(needle), "{needle}: {help}");
         }

@@ -140,7 +140,86 @@ pub fn list(root: &Path) -> Vec<Snapshot> {
     snapshots
 }
 
+/// Prove a snapshot on disk is the one its manifest describes
+/// (#3109): every recorded file present with its recorded size and
+/// SHA-256, the binaries executable, `agentctl --version` reporting
+/// the snapshot's commit, and plugin discovery accepting its plugin
+/// home. [`read`] alone proves only that `snapshot.json` parses, so
+/// a lone manifest, a truncated binary, or a replaced helper would
+/// otherwise pass as a deployable snapshot. The build checks the
+/// fresh binary and plugin home before it writes the hashes; reuse
+/// owes the equivalent proof, hashes included.
+pub fn prove(host: &dyn Host, snapshot: &Snapshot) -> Result<(), String> {
+    for relative in [AGENTCTL, OUTBOUND, PLUGIN, MANIFEST] {
+        let path = snapshot.path.join(relative);
+        let recorded = &snapshot.document["files"][relative];
+        let (Some(sha256), Some(bytes)) = (recorded["sha256"].as_str(), recorded["bytes"].as_u64())
+        else {
+            return Err(format!(
+                "snapshot {} records no size and SHA-256 for {relative}",
+                snapshot.path.display()
+            ));
+        };
+        let metadata = fs::metadata(&path)
+            .map_err(|error| format!("snapshot file {} cannot be read: {error}", path.display()))?;
+        if !metadata.is_file() {
+            return Err(format!(
+                "snapshot file {} is not a regular file",
+                path.display()
+            ));
+        }
+        if relative != MANIFEST && metadata.permissions().mode() & 0o111 == 0 {
+            return Err(format!(
+                "snapshot file {} is not executable",
+                path.display()
+            ));
+        }
+        if metadata.len() != bytes {
+            return Err(format!(
+                "snapshot file {} holds {} bytes, not the {bytes} its manifest records",
+                path.display(),
+                metadata.len()
+            ));
+        }
+        if host.file_sha256(&path).as_deref() != Some(sha256) {
+            return Err(format!(
+                "snapshot file {} does not match the SHA-256 its manifest records",
+                path.display()
+            ));
+        }
+    }
+    let inventory = crate::plugins::discover_at(snapshot.home());
+    if !inventory.refused.is_empty()
+        || !inventory
+            .discovered
+            .iter()
+            .any(|plugin| plugin.name == "slack")
+    {
+        return Err(format!(
+            "plugin discovery refuses snapshot {}'s plugin home: {}",
+            snapshot.path.display(),
+            inventory
+                .refused
+                .iter()
+                .map(|refusal| format!("{}: {}", refusal.entry, refusal.detail))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+    }
+    let reported = host.binary_commit(&snapshot.agentctl());
+    if reported.as_deref() != Some(snapshot.commit.as_str()) {
+        return Err(format!(
+            "snapshot {} agentctl reports commit {} instead of {}",
+            snapshot.path.display(),
+            reported.as_deref().unwrap_or("(none)"),
+            snapshot.commit
+        ));
+    }
+    Ok(())
+}
+
 /// Read one snapshot directory; `None` when it has no readable `snapshot.json`.
+/// This is an inventory read, not a health proof: see [`prove`].
 #[must_use]
 pub fn read(path: &Path) -> Option<Snapshot> {
     let bytes = fs::read(path.join("snapshot.json")).ok()?;
@@ -252,10 +331,78 @@ pub(crate) fn git_in(checkout: &Path, args: &[&str]) -> Result<String, String> {
     git(checkout, args)
 }
 
-fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+/// One git command whose answer is the repository's, not the
+/// caller's (#3109). Replace refs are off, because `ls-tree HEAD`
+/// under a replacement reports a gitlink the committed HEAD does
+/// not hold and `git archive <pinned>` emits a different tree whose
+/// binary still reports the pinned commit. Every inherited `GIT_*`
+/// variable goes too, so a `GIT_DIR`, index, object directory,
+/// config injection, or replace-ref base in the deployer's
+/// environment cannot point the proof elsewhere; the `-c` values
+/// pin the config a repository could otherwise use to hide a
+/// submodule or shorten a commit. Callers still pass the flags
+/// their own command owns, such as `status --ignore-submodules=none`,
+/// because `submodule.<name>.ignore=all` has no generic `-c`.
+pub(crate) fn git_command(checkout: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--no-optional-locks",
+            "--no-replace-objects",
+            "--no-pager",
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "core.abbrev=40",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "log.showSignature=false",
+        ])
         .arg("-C")
-        .arg(checkout)
+        .arg(checkout);
+    scrub_git_env(&mut command);
+    command
+}
+
+/// Remove every inherited `GIT_*` variable from `command`.
+fn scrub_git_env(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(&name);
+        }
+    }
+    for name in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_ATTR_SOURCE",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(name);
+    }
+}
+
+fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {
+    let output = git_command(checkout)
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -287,9 +434,7 @@ pub fn resolve_commit(checkout: &Path, revision: &str) -> Result<String, String>
 /// committed tree only, never the working tree's edits or untracked files.
 fn archive(checkout: &Path, commit: &str, destination: &Path) -> Result<(), String> {
     private_dir(destination).map_err(|error| error.to_string())?;
-    let mut git = Command::new("git")
-        .arg("-C")
-        .arg(checkout)
+    let mut git = git_command(checkout)
         .args(["archive", "--format=tar", commit])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -362,17 +507,22 @@ fn install_snapshot_locked(
     let snapshots = snapshots_dir(root);
     private_dir(&snapshots).map_err(|error| format!("{}: {error}", snapshots.display()))?;
     let destination = snapshots.join(&commit[..12]);
-    // #2110: under the lock, a complete snapshot of this commit is
+    // #2110: under the lock, a proved snapshot of this commit is
     // success (the other builder finished first), and an incomplete
     // leftover is a dead builder's, moved aside rather than blocking.
+    // #3109: a manifest whose files are missing, truncated, or
+    // replaced is such a leftover too, never a reuse, because the
+    // fresh build in hand can replace it soundly.
     if let Some(existing) = read(&destination) {
-        if existing.commit == commit {
+        if existing.commit != commit {
+            return Err(format!(
+                "{} already holds a complete snapshot of a different commit",
+                destination.display()
+            ));
+        }
+        if prove(host, &existing).is_ok() {
             return Ok(existing);
         }
-        return Err(format!(
-            "{} already holds a complete snapshot of a different commit",
-            destination.display()
-        ));
     }
     if destination.exists() {
         let aside = snapshots.join(format!(".incomplete-{}-{}", &commit[..12], unique_suffix()));
@@ -390,8 +540,10 @@ fn install_snapshot_locked(
             Ok(()) => Ok(()),
             Err(error) => {
                 // A builder that ignores the lock landed first: its
-                // complete snapshot is still success.
-                if read(&destination).is_some_and(|snapshot| snapshot.commit == commit) {
+                // proved snapshot is still success.
+                if read(&destination).is_some_and(|snapshot| {
+                    snapshot.commit == commit && prove(host, &snapshot).is_ok()
+                }) {
                     Ok(())
                 } else {
                     Err(format!(
@@ -408,7 +560,10 @@ fn install_snapshot_locked(
     }
     result?;
     let _ = fs::remove_dir_all(&staging);
-    read(&destination).ok_or_else(|| format!("{} is unreadable", destination.display()))
+    let installed =
+        read(&destination).ok_or_else(|| format!("{} is unreadable", destination.display()))?;
+    prove(host, &installed)?;
+    Ok(installed)
 }
 
 fn stage(
@@ -490,7 +645,7 @@ pub fn build(host: &dyn Host, options: &BuildOptions) -> Result<(Snapshot, bool)
     // check until the rename into place.
     let _lock = snapshot_lock(&options.root, &commit)?;
     if let Some(existing) = read(&snapshots_dir(&options.root).join(&commit[..12])) {
-        if existing.commit == commit {
+        if existing.commit == commit && prove(host, &existing).is_ok() {
             return Ok((existing, false));
         }
     }
@@ -524,7 +679,11 @@ fn build_in(
         .as_fd()
         .try_clone_to_owned()
         .map_err(|error| error.to_string())?;
-    let status = Command::new(&options.cargo)
+    let mut cargo = Command::new(&options.cargo);
+    // A build script must not find the deployer's repository
+    // through an inherited GIT_DIR either.
+    scrub_git_env(&mut cargo);
+    let status = cargo
         .current_dir(source.join("rs"))
         .env("CARGO_INCREMENTAL", "0")
         .env("AGENTCTL_SOURCE_COMMIT", commit)
@@ -568,4 +727,38 @@ fn build_in(
         &manifest,
         &description,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_answers_for_the_repository_not_the_caller() {
+        let command = git_command(Path::new("/repo"));
+        let args: Vec<String> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|arg| arg == "--no-replace-objects"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-optional-locks"),
+            "{args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "diff.ignoreSubmodules=none"),
+            "{args:?}"
+        );
+        for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT"] {
+            assert!(
+                command
+                    .get_envs()
+                    .any(|(key, value)| key == name && value.is_none()),
+                "{name} must be removed"
+            );
+        }
+    }
 }

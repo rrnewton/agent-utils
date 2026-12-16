@@ -15,11 +15,14 @@
 //! ROOT/snapshots/COMMIT12/          one compiled snapshot per commit (see `snapshot`)
 //! ROOT/refreshes/STAMP-COMMIT12/    one directory per refresh run: UNIT.before, ROLLBACK.sh,
 //!                                   report.json
+//! ROOT/teams/KEY/                   one team's current and previous links and deploy
+//!                                   records (#3109; see `pinned`)
 //! ROOT/refresh.lock                 held while a refresh runs
 //! ```
 
 pub mod discover;
 pub mod host;
+pub mod pinned;
 pub mod prune;
 pub mod refresh;
 pub mod snapshot;
@@ -147,32 +150,182 @@ fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
+/// What a bridge's `bridge.json` says about its outbound helper.
+/// A file that is there but cannot be read as that configuration
+/// is drift a deploy must name (#3109), never the same answer as
+/// a bridge with no outbound helper.
+pub(crate) enum Outbound {
+    /// No `bridge.json`, or one that configures no outbound command.
+    Absent,
+    /// `config.outbound_command.executable`.
+    Helper(PathBuf),
+    /// The file is there and cannot be proved.
+    Unreadable(String),
+}
+
+pub(crate) fn outbound_state(host: &dyn Host, service: &Service) -> Outbound {
+    let Some(state) = &service.bridge_state else {
+        return Outbound::Absent;
+    };
+    let path = state.join("bridge.json");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Outbound::Absent,
+        Err(error) => {
+            return Outbound::Unreadable(format!("{} cannot be read: {error}", path.display()))
+        }
+    }
+    if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return Outbound::Unreadable(format!("{} is not a regular file", path.display()));
+    }
+    let Some(bytes) = host.read_file(&path) else {
+        return Outbound::Unreadable(format!("{} cannot be read", path.display()));
+    };
+    let document: Value = match serde_json::from_slice(&bytes) {
+        Ok(document) => document,
+        Err(error) => {
+            return Outbound::Unreadable(format!("{} is not JSON: {error}", path.display()))
+        }
+    };
+    let Some(config) = document.get("config") else {
+        return Outbound::Absent;
+    };
+    if !config.is_object() {
+        return Outbound::Unreadable(format!("{} config is not an object", path.display()));
+    }
+    match config.get("outbound_command") {
+        None | Some(Value::Null) => Outbound::Absent,
+        Some(command) => match command.get("executable").and_then(Value::as_str) {
+            Some(executable) if !executable.is_empty() => {
+                Outbound::Helper(PathBuf::from(executable))
+            }
+            _ => Outbound::Unreadable(format!(
+                "{} configures an outbound command with no executable",
+                path.display()
+            )),
+        },
+    }
+}
+
 /// The outbound helper a bridge's state configures (`config.outbound_command.executable` in
 /// `bridge.json`).
-fn outbound_helper(host: &dyn Host, service: &Service) -> Option<PathBuf> {
-    let bytes = host.read_file(&service.bridge_state.as_ref()?.join("bridge.json"))?;
-    let document: Value = serde_json::from_slice(&bytes).ok()?;
-    document["config"]["outbound_command"]["executable"]
-        .as_str()
-        .map(PathBuf::from)
+pub(crate) fn outbound_helper(host: &dyn Host, service: &Service) -> Option<PathBuf> {
+    match outbound_state(host, service) {
+        Outbound::Helper(helper) => Some(helper),
+        Outbound::Absent | Outbound::Unreadable(_) => None,
+    }
+}
+
+/// The executable a service's process runs now, as the kernel
+/// names it, or `None` when the unit has no main process. A script
+/// without `exec` keeps the shell as the main process, with
+/// agentctl its child. This is the proof a unit definition cannot
+/// give (#3109): refresh swaps a link-form unit's link before it
+/// restarts the unit, so after a crash in that gap the definition
+/// names the new snapshot while the daemon still runs the old one.
+/// A ` (deleted)` suffix stays on the path, because that process
+/// runs a deleted inode even when the path names a sound binary
+/// again. An unreadable executable or an undeterminable child set
+/// is an error, never an empty answer a caller could call current.
+pub(crate) fn running_binary(
+    host: &dyn Host,
+    service: &Service,
+) -> Result<Option<PathBuf>, String> {
+    Ok(running_process(host, service)?.map(|(_, exe)| exe))
+}
+
+/// [`running_binary`] with the process that runs it.
+pub(crate) fn running_process(
+    host: &dyn Host,
+    service: &Service,
+) -> Result<Option<(u32, PathBuf)>, String> {
+    let Some(pid) = service.state.main_pid else {
+        return Ok(None);
+    };
+    let exe = host
+        .process_exe(pid)
+        .ok_or_else(|| format!("the executable of main process {pid} cannot be read"))?;
+    if discover::is_agentctl_name(exe.to_string_lossy().trim_end_matches(" (deleted)")) {
+        return Ok(Some((pid, exe)));
+    }
+    let children = host.process_children(pid).ok_or_else(|| {
+        format!(
+            "the children of main process {pid} could not be determined, so what it runs is unknowable"
+        )
+    })?;
+    let mut unreadable = false;
+    for child in children {
+        match host.process_exe(child) {
+            Some(child_exe)
+                if discover::is_agentctl_name(
+                    child_exe.to_string_lossy().trim_end_matches(" (deleted)"),
+                ) =>
+            {
+                return Ok(Some((child, child_exe)))
+            }
+            Some(_) => {}
+            None => unreadable = true,
+        }
+    }
+    if unreadable {
+        return Err(format!(
+            "a child of main process {pid} has an unreadable executable, so what it runs is unknowable"
+        ));
+    }
+    Ok(Some((pid, exe)))
+}
+
+/// The plugin home a bridge process started with, or `None` for a
+/// service kind that loads no plugin. The executable alone can't
+/// prove this (#3109): a drop-in edit plus a daemon-reload without
+/// a restart leaves the definition and the executable naming the
+/// new snapshot while the process still carries the old
+/// `AGENTCTL_HOME`, so the bridge still starts the old Slack
+/// plugin. The process environment resolves as plugin discovery
+/// resolves it — `AGENTCTL_HOME`, else `$HOME/.agentctl` — and an
+/// unreadable environment, or one naming neither, is an error a
+/// caller must surface rather than read as current. `pid` is the
+/// agentctl process [`running_process`] found, so a shell without
+/// `exec` is judged by its child, not by the shell.
+pub(crate) fn running_plugin_home(
+    host: &dyn Host,
+    service: &Service,
+    pid: u32,
+) -> Option<Result<PathBuf, String>> {
+    if service.kind != Kind::Bridge {
+        return None;
+    }
+    Some(
+        host.process_environ(pid)
+            .ok_or_else(|| {
+                format!(
+                    "the environment of process {pid} cannot be read, so the plugin home it runs is unproved"
+                )
+            })
+            .and_then(|variables| {
+                let get = |name: &str| {
+                    variables
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .map(|(_, value)| value.clone())
+                };
+                if let Some(home) = get(crate::plugins::AGENTCTL_HOME_ENV) {
+                    Ok(PathBuf::from(home))
+                } else if let Some(home) = get("HOME") {
+                    Ok(PathBuf::from(home).join(".agentctl"))
+                } else {
+                    Err(format!(
+                        "process {pid} sets neither AGENTCTL_HOME nor HOME, so the plugin home it runs is unproved"
+                    ))
+                }
+            }),
+    )
 }
 
 /// What `services list` reports about one service.
 fn describe(host: &dyn Host, service: &Service, newest: Option<&Snapshot>) -> Value {
     let commit = host.binary_commit(&service.binary);
-    let running = service.state.main_pid.and_then(|pid| {
-        let exe = host.process_exe(pid)?;
-        if discover::is_agentctl_name(&exe.to_string_lossy()) {
-            return Some(exe);
-        }
-        // A script without `exec` runs agentctl as the shell's child.
-        host.process_children(pid)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|child| host.process_exe(child))
-            .find(|child| discover::is_agentctl_name(&child.to_string_lossy()))
-            .or(Some(exe))
-    });
+    let running = running_binary(host, service).ok().flatten();
     let running_text = running
         .as_ref()
         .map(|path| path.to_string_lossy().into_owned());
@@ -438,6 +591,23 @@ pub fn refresh(
         refresh::reap_check_units(host);
         Some(lock)
     };
+    // #3109: a direct refresh is not a way around a team pin.
+    // Turnover passes its fresh pin check and judges the marker
+    // per unit, and team-pin calls the refresh itself with its own
+    // proved scope; a caller with neither gets a refusal naming
+    // the deployer, read under the lock an apply holds so a marker
+    // cannot land between the check and the first unit.
+    if options.pin_check.is_none() && pinned::read_marker(registry)?.is_some() {
+        return Err(format!(
+            "registry {} deploys from its committed submodule pin ({}), so services refresh will not move it; run services team-pin --apply, or remove the marker by hand only when the team really leaves pinning",
+            registry.display(),
+            pinned::marker_path(registry).display()
+        ));
+    }
+    // #3109: the snapshot a caller selected is proved here too,
+    // under the lock, so no refresh path deploys a lone manifest
+    // or a truncated binary.
+    snapshot::prove(host, &options.snapshot)?;
     let (services, unreadable) = discover::discover(host, tables, registry)?;
     let mut report = refresh::refresh(host, &services, options)?;
     for (unit, error) in &unreadable {

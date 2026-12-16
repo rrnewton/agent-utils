@@ -707,7 +707,13 @@ fn health_timeout(service: &Service, options: &RefreshOptions) -> Duration {
 /// blamed for, or rolled back over, a problem the service already had. The
 /// snapshot runs `chat health` (#766): the old binary may not support it, while
 /// the process must still be the old binary.
-fn preflight(host: &dyn Host, service: &Service, health_binary: &Path) -> Result<String, String> {
+fn preflight(
+    host: &dyn Host,
+    service: &Service,
+    running: &Path,
+    environment: &[(String, String)],
+    health_binary: &Path,
+) -> Result<String, String> {
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -718,9 +724,9 @@ fn preflight(host: &dyn Host, service: &Service, health_binary: &Path) -> Result
         match probe(
             host,
             service,
-            &service.binary,
+            running,
             health_binary,
-            &service.environment,
+            environment,
             UNIX_EPOCH,
             &mut first_pid,
             &mut progress,
@@ -1267,6 +1273,39 @@ fn deferral(
     }
 }
 
+/// Why refresh will not move a cross-team restore unit (#3109):
+/// it restores a team that deploys from its own pin, or the teams
+/// it restores cannot be proved from its teams file now. Turnover's
+/// fresh pin check normally pins the first case by name before this
+/// runs; this is the backstop for a direct refresh and for a marker
+/// or teams-file edit landing inside a group.
+fn cross_team_refusal(host: &dyn Host, service: &Service) -> Option<String> {
+    let unit = service.restore_teams.as_ref()?;
+    let registries = match unit.registries(host) {
+        Ok(registries) => registries,
+        Err(error) => {
+            return Some(format!(
+                "it restores every team its command names, but those teams cannot be proved: {error}; refresh will not choose the binary that restores them"
+            ))
+        }
+    };
+    for registry in &registries {
+        let registry = super::discover::registry_identity(registry);
+        match super::pinned::marker_reason(&registry) {
+            Ok(Some(_)) => {
+                return Some(format!(
+                    "it restores {}, which deploys from its committed submodule pin ({}); one refresh will not choose the binary that restores a pinned team at boot",
+                    registry.display(),
+                    super::pinned::marker_path(&registry).display()
+                ))
+            }
+            Ok(None) => {}
+            Err(error) => return Some(error),
+        }
+    }
+    None
+}
+
 /// Run `services refresh`.
 pub fn refresh(
     host: &dyn Host,
@@ -1381,13 +1420,125 @@ pub fn refresh(
             rows.push(entry);
             continue;
         }
-        let plan = match plan(
+        if let Some(reason) = cross_team_refusal(host, service) {
+            entry["action"] = json!("refused");
+            entry["reason"] = json!(reason);
+            text.push_str(&format!("{label}: refused: {reason}\n"));
+            exit_code = exit_code.max(1);
+            rows.push(entry);
+            continue;
+        }
+        let mut planned = plan(
             service,
             snapshot,
             &options.drop_in_dir,
             &options.links_dir,
-            options.force,
-        ) {
+            false,
+        );
+        // #3109: a current definition is not a current daemon. A
+        // crash between a link swap and its restart leaves the unit
+        // naming this snapshot while the process still runs the old
+        // one, and every rerun used to call that current without a
+        // restart or a health check. The process decides: a stale
+        // or deleted executable plans the restart through the
+        // normal gates below, and a process that cannot be proved
+        // refuses by name. A bridge's plugin home is process state
+        // on the same terms, since a drop-in edit plus a reload can
+        // leave the executable current while the process still
+        // starts the old plugin. That drift also marks the process
+        // stale when a move was already planned, so the health
+        // check below judges the old bridge as itself instead of
+        // refusing the restart that fixes it. An unproved home —
+        // an unreadable environment, or one naming neither
+        // `AGENTCTL_HOME` nor `HOME` — blocks only the current
+        // claim, never a move that's already due: a scrubbed
+        // bridge is health-checked as itself and the move sets
+        // `AGENTCTL_HOME` for the new process to prove, while an
+        // unreadable environment behind a definition that names
+        // a home still fails that preflight. An inactive restore
+        // oneshot has no process, so its definition is still the
+        // whole proof.
+        let mut stale_process: Option<(u32, PathBuf)> = None;
+        if planned.is_ok() && !inactive_oneshot {
+            let current = matches!(planned, Ok(None));
+            match super::running_process(host, service) {
+                Ok(Some((pid, exe))) => {
+                    let plugin = super::running_plugin_home(host, service, pid);
+                    let executable_current = !exe.to_string_lossy().ends_with(" (deleted)")
+                        && same_file(&exe, &snapshot.agentctl());
+                    let plugin_error = match &plugin {
+                        Some(Err(error)) => Some(error.clone()),
+                        _ => None,
+                    };
+                    if current && executable_current && plugin_error.is_some() {
+                        let error = plugin_error.as_deref().expect("checked above");
+                        planned = Err(format!("{error}, so it cannot count as current").into());
+                    } else {
+                        let running_home = match plugin {
+                            Some(Ok(home)) => Some(home),
+                            _ => None,
+                        };
+                        let plugin_drift = running_home.as_ref().is_some_and(|home| {
+                            !service
+                                .run_plugin_home()
+                                .is_some_and(|definition| same_file(home, &definition))
+                        });
+                        if current && executable_current && !plugin_drift {
+                            if options.force {
+                                planned = plan(
+                                    service,
+                                    snapshot,
+                                    &options.drop_in_dir,
+                                    &options.links_dir,
+                                    true,
+                                );
+                            }
+                        } else if current || plugin_drift || plugin_error.is_some() {
+                            entry["stale_process"] = json!({
+                                "pid": pid,
+                                "binary": exe,
+                                "plugin_home": running_home,
+                                "plugin_home_error": plugin_error,
+                            });
+                            stale_process = Some((pid, strip_deleted(exe)));
+                            if current {
+                                planned = plan(
+                                    service,
+                                    snapshot,
+                                    &options.drop_in_dir,
+                                    &options.links_dir,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) if current => {
+                    planned = Err(format!(
+                        "its definition names this snapshot, but the unit is {} with no main process, so nothing proves a daemon runs it",
+                        service.state.active_state
+                    )
+                    .into());
+                }
+                Err(error) if current => {
+                    planned = Err(format!(
+                        "its definition names this snapshot, but {error}, so it cannot count as current"
+                    )
+                    .into());
+                }
+                Ok(None) | Err(_) => {}
+            }
+        }
+        if matches!(planned, Ok(None)) && inactive_oneshot && options.force {
+            planned = plan(
+                service,
+                snapshot,
+                &options.drop_in_dir,
+                &options.links_dir,
+                true,
+            );
+        }
+        let plan = match planned {
             Ok(Some(plan)) => plan,
             Ok(None) => {
                 entry["action"] = json!("current");
@@ -1512,7 +1663,20 @@ pub fn refresh(
                 continue;
             }
         }
-        if let Err(reason) = preflight(host, service, &snapshot.agentctl()) {
+        // A stale process is health-checked as itself, executable
+        // and environment alike: the definition already names the
+        // new snapshot, so judging the old daemon against it would
+        // refuse the restart that fixes it.
+        let (running, environment) = match &stale_process {
+            Some((pid, exe)) => (
+                exe.clone(),
+                host.process_environ(*pid)
+                    .unwrap_or_else(|| service.environment.clone()),
+            ),
+            None => (service.binary.clone(), service.environment.clone()),
+        };
+        if let Err(reason) = preflight(host, service, &running, &environment, &snapshot.agentctl())
+        {
             exit_code = exit_code.max(1);
             stopped = true;
             entry["action"] = json!("failed-unchanged");
@@ -1910,12 +2074,21 @@ fn write_drop_in(path: &Path, content: &str) -> Result<(), String> {
     write_atomically(path, content.as_bytes())
 }
 
+/// Fsync a path's parent directory, so a rename or removal in it
+/// survives the power loss the atomic rename alone does not (#3109).
+pub(crate) fn sync_parent(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("the path has no directory")?;
+    fs::File::open(parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|error| format!("{}: {error}", parent.display()))
+}
+
 /// Point the services link `link` at `target` atomically: a new link renamed over the old one
-/// (#2441). `None` removes the link.
-fn swap_link(link: &Path, target: Option<&Path>) -> Result<(), String> {
+/// (#2441), with the parent directory fsynced. `None` removes the link.
+pub(crate) fn swap_link(link: &Path, target: Option<&Path>) -> Result<(), String> {
     let Some(target) = target else {
         return match fs::remove_file(link) {
-            Ok(()) => Ok(()),
+            Ok(()) => sync_parent(link),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(format!("{}: {error}", link.display())),
         };
@@ -1937,7 +2110,8 @@ fn swap_link(link: &Path, target: Option<&Path>) -> Result<(), String> {
     fs::rename(&temporary, link).map_err(|error| {
         let _ = fs::remove_file(&temporary);
         format!("{}: {error}", link.display())
-    })
+    })?;
+    sync_parent(link)
 }
 
 /// Put back the drop-in (only when `wrote`) and the services link as they were.
@@ -2477,5 +2651,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::rename(&temporary, path).map_err(|error| {
         let _ = fs::remove_file(&temporary);
         format!("{}: {error}", path.display())
-    })
+    })?;
+    sync_parent(path)
 }

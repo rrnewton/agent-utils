@@ -107,6 +107,65 @@ pub struct Service {
     pub agent: Option<String>,
     /// The redirection of the script, such as `2>>/state/logs/bridge.log`.
     pub log: Option<String>,
+    /// The parsed subcommand path, such as `["restore-teams"]`. An
+    /// option value that merely spells a subcommand never lands here.
+    pub subcommand: Vec<String>,
+    /// The cross-team restore this unit runs, when the parsed
+    /// subcommand is `restore-teams` (#3109).
+    pub restore_teams: Option<RestoreTeamsUnit>,
+}
+
+/// A `restore-teams` unit's own naming of the teams it restores:
+/// its `--config` teams file and its repeated `--registry` filters,
+/// both resolved against the unit's working directory. The standard
+/// installed unit (`install-units --teams-config`) names no registry
+/// at all, so [`Service::registry`] for it is only the `.agentctl`
+/// default under its working directory and proves nothing about
+/// whose boot it owns; [`RestoreTeamsUnit::registries`] is the proof.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RestoreTeamsUnit {
+    /// Every `--config` the command names; more than one cannot be
+    /// proved, because the real command refuses it.
+    pub configs: Vec<PathBuf>,
+    /// The `--registry` filters, in order. With a config they only
+    /// limit its list; without one they are the list.
+    pub filters: Vec<PathBuf>,
+}
+
+impl RestoreTeamsUnit {
+    /// The registries this unit restores, proved now from its teams
+    /// file and filters through the restore command's own parser
+    /// and resolution. Reading the file at call time matters: a
+    /// teams file edited while a turnover waits on another unit
+    /// must decide this unit's turn, not the planning snapshot.
+    /// Anything unproved — no config and no filter, a missing or
+    /// malformed teams file, a filter the file does not name — is
+    /// an error naming it, never an empty list.
+    pub fn registries(&self, host: &dyn Host) -> Result<Vec<PathBuf>, String> {
+        let config = match self.configs.as_slice() {
+            [] => None,
+            [path] => {
+                let bytes = host
+                    .read_file(path)
+                    .ok_or_else(|| format!("its teams file {} cannot be read", path.display()))?;
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| format!("its teams file {} is not UTF-8", path.display()))?;
+                Some(
+                    crate::restore_teams::TeamsConfig::parse(&text, path)
+                        .map_err(|error| error.to_string())?,
+                )
+            }
+            many => {
+                return Err(format!(
+                    "it names {} --config teams files, so the teams it restores cannot be proved",
+                    many.len()
+                ))
+            }
+        };
+        crate::restore_teams::resolve_entries(config.as_ref(), &self.filters)
+            .map(|entries| entries.into_iter().map(|entry| entry.registry).collect())
+            .map_err(|error| error.to_string())
+    }
 }
 
 impl Service {
@@ -395,6 +454,23 @@ pub fn read_service_any(
         }),
         _ => None,
     };
+    let restore_teams = (reading.path == ["restore-teams"]).then(|| {
+        // The CLI drops a sole bare `.agentctl` as its unset global
+        // default, so a unit spelling only that filters nothing.
+        let filters: Vec<PathBuf> = if reading.registries == [".agentctl"] {
+            Vec::new()
+        } else {
+            reading
+                .registries
+                .iter()
+                .map(|value| resolve(value))
+                .collect()
+        };
+        RestoreTeamsUnit {
+            configs: reading.configs.iter().map(|value| resolve(value)).collect(),
+            filters,
+        }
+    });
     Ok(Some(Service {
         unit: state.id.clone(),
         kind,
@@ -413,6 +489,8 @@ pub fn read_service_any(
         state_dir,
         agent: reading.agent,
         log,
+        subcommand: reading.path,
+        restore_teams,
     }))
 }
 
@@ -498,7 +576,10 @@ fn locate(exec: &ExecCommand) -> Result<Option<Located>, ReportedError> {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Reading {
     kind: Option<Kind>,
+    path: Vec<String>,
     registry: Option<String>,
+    registries: Vec<String>,
+    configs: Vec<String>,
     bridge_state: Option<String>,
     state_dir: Option<String>,
     agent: Option<String>,
@@ -568,7 +649,13 @@ fn read_arguments(args: &[String], tables: &dyn OptionTables) -> Reading {
                 reading.bridge_state = Some(value);
             } else {
                 match tables.canonical(&name).as_str() {
-                    "registry" => reading.registry = Some(value),
+                    "registry" => {
+                        reading.registries.push(value.clone());
+                        reading.registry = Some(value);
+                    }
+                    "config" if path.as_slice() == ["restore-teams"] => {
+                        reading.configs.push(value);
+                    }
                     "bridge-state" => reading.bridge_state = Some(value),
                     "state-dir" => reading.state_dir = Some(value),
                     _ => {}
@@ -576,7 +663,8 @@ fn read_arguments(args: &[String], tables: &dyn OptionTables) -> Reading {
             }
         }
     }
-    let path: Vec<&str> = path.iter().map(String::as_str).collect();
+    reading.path = path;
+    let path: Vec<&str> = reading.path.iter().map(String::as_str).collect();
     reading.kind = match path.as_slice() {
         ["chat", "run"] if reading.bridge_state.is_some() => Some(Kind::Bridge),
         ["watch-agents"] => Some(Kind::Watcher),
@@ -650,6 +738,7 @@ mod tests {
                 ["chat", "run"] | ["chat"] => &["bridge-state", "config"],
                 ["watch-agents"] => &["state-dir", "interval", "stall-minutes", "coordinator"],
                 ["run-headless"] => &["claude-bin", "approval-timeout"],
+                ["restore-teams"] => &["config", "startup-timeout", "cert-wait-seconds"],
                 _ => &[],
             };
             names.extend(extra.iter().map(|name| (*name).to_owned()));
@@ -718,6 +807,30 @@ mod tests {
         assert_eq!(reading.kind, None);
         let other = read_arguments(&words("--registry /r send coordinator hello"), &Tables);
         assert_eq!(other.kind, None);
+    }
+
+    #[test]
+    fn restore_teams_is_the_parsed_subcommand_with_its_teams() {
+        // The installed form names no registry; the filters form
+        // names several. A value that spells restore-teams is
+        // neither.
+        let installed =
+            read_arguments(&words("restore-teams --config /teams.json --boot"), &Tables);
+        assert_eq!(installed.kind, Some(Kind::Restore));
+        assert_eq!(installed.path, ["restore-teams"]);
+        assert_eq!(installed.configs, ["/teams.json"]);
+        assert!(installed.registries.is_empty());
+        let filtered = read_arguments(
+            &words("restore-teams --registry /a/.agentctl --registry=/b/.agentctl"),
+            &Tables,
+        );
+        assert_eq!(filtered.registries, ["/a/.agentctl", "/b/.agentctl"]);
+        let spelled = read_arguments(
+            &words("--registry /r --herdr-bin restore-teams watch-agents"),
+            &Tables,
+        );
+        assert_eq!(spelled.path, ["watch-agents"]);
+        assert!(spelled.configs.is_empty());
     }
 
     #[test]

@@ -104,6 +104,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Strict MCP pin (`strict_mcp_config`, #2558) | supported | none | none | none | partial (Claude only) |
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
+| Team-pinned services (#3109) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (wrappers move) |
 
 The rows below give, for each capability, the one-line truth per harness,
 the issue that tracks it, and the code that implements it. A reader who
@@ -2056,6 +2057,31 @@ The two smallest divergences, kept as rows so they cannot hide:
   when its goal stalls): **Codex only** (`/goal resume`,
   `stalled_goal_resume` in `rs/agentctl/src/harness/codex.rs`). Every
   other harness: none.
+
+### Team-pinned services (#3109)
+
+Harness-neutral services code with no per-harness branch
+(`rs/agentctl/src/services/pinned.rs`, the marker in
+`rs/agentctl/src/services/turnover.rs`, team links in
+`rs/agentctl/src/services/prune.rs`). `services team-pin` deploys one
+registry from its committed submodule gitlink, refreshes only that
+registry's units on this host, and flips the team's `current` link
+last; host-wide turnover leaves a marked registry alone. Every cell
+is partial for the same reason: the snapshot carries agentctl, the
+Slack plugin, and the Slack outbound helper, while wrkslots and the
+other tools stay uncovered on #3109 team-pinned-agentctl. A running
+agent's PATH also doesn't change in place. New agents need
+`launch_env`, agents that already use `BASH_ENV` see an edited team
+env file, and the rest relaunch.
+
+- **Claude Code, Codex, Muse, Unknown TUI**: partial — bridges,
+  watchers, the watch, and restore move whatever harness they serve,
+  and the team CLI is the same binary.
+- **Headless**: partial — an active wrapper refreshes when idle, and
+  a busy wrapper blocks the `current` flip rather than being cut
+  short.
+- **Python edition**: none, as with every `services` command; it
+  refuses the command by name.
 
 ## Where the owner would be surprised
 
