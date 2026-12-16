@@ -163,6 +163,37 @@ Run `farmd help <command>` for each command's exact options.
   there is no compiler-cache line (farmd has no store in version 1)
   and no environment line (doctor's environment is not the unit's).
   Bare `doctor` is unchanged.
+- `storage audit [--state DIR] [--config FILE]` sizes whichever roles
+  are named, at least one, in bounded read-only walks: reference-server
+  jobs, workers, tokens, blobs, logs, and staging, with blob inputs,
+  outputs, both, and unreferenced split from the job records that pass
+  the loader's checks and the staging-to-blobs rename filesystem named;
+  worker attempts by
+  component (`work.ext4`, work, checkout, `input.bundle`, `job.log`,
+  custody records, other), bundles, and image stores by identity only.
+  Every tier says whether its bound is physical, accounting, or absent,
+  with apparent beside allocated bytes, because a sparse attempt image
+  is its declaration in one and its use in the other. It creates,
+  mounts, locks, and contacts nothing — governed doctor mounts a probe
+  image, so doctor isn't the read-only way to size a live farm — charges
+  at most 200,000 entries per tier including enumeration, with attempts
+  sharing one budget across the root listing, every attempt listing, and
+  the walks, and caps job records at 1 MiB each and 64 MiB in total. A
+  named tier root that's a symlink is followed and named as such on its
+  line, since a symlinked scratch tree is a supported layout, and no
+  nested symlink is followed. A tier the audit couldn't finish says
+  `partial` or `incomplete` on every line that spoils — an attempt it
+  couldn't list is custody-unknown rather than ordinary, and the blob
+  split carries its own unreadable or missing side — while a relative
+  `--state` or `state_dir` warns that it's read against the audit's
+  current directory. `--state` doesn't price an HTCondor coordinator's
+  `records/`, `cas/`, or `spool/`, and names those markers when they're
+  there, so a coordinator's `logs/` can't read as its total. The audit
+  never walks a Podman store and never reads token, identity, or
+  credential content, though a token kept inside `state_dir` can appear by
+  name like any other entry. The server bulk quota is a `serve` argument
+  rather than state, so the audit doesn't guess it, and findings never
+  fail it.
 - `submit` needs `--idempotency-key` and `--profile`; `--class` defaults to
   `ci` (also `benchmark`, `batch`, `backfill`), `--cpus 1`,
   `--memory-bytes 0`, `--disk-bytes 0`, `--timeout-secs 3600`,

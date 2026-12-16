@@ -37,6 +37,7 @@ Usage: farmd <command> [options]     (farmd help <command> for details)
   dashboard    loopback web page from one health snapshot (token in the URL)
   tray         --once prints the tray state; no adapter exists yet
   governor     probe|status for a governed worker config
+  storage      audit: bounded read-only present bytes by tier (no mount)
   htcondor     wrapper|attrs: execute-box provisioning (not a job verb)
   unit-templates  print-only systemd user units (server, tunnel, worker)
   --version    version, and the source commit when the build named one
@@ -86,6 +87,7 @@ fn help(cmd: &str) -> Option<&'static str> {
         "governor" => "farmd governor probe|status --config FILE\n  probe: one JSON presence observation. status: the worker's published\n  governor.json with age_ms and stale. Config: governor {profile\n  devserver|desktop, probe {kind login|file|command,...}, cpu/memory\n  floor/ceiling percent, idle_after_secs, ramp_step_percent,\n  ramp_interval_secs, poll_ms, external_cpu_block_percent,\n  host_memory_reserve_percent, cpu_weight, pids_per_job, presence_uids,\n  allow_no_session_idle, disk_quota ext4-image (required),\n  fuse2fs_path absolute pinned fuse2fs (optional; unset is PATH\n  discovery, set must be a regular executable, no fallback)}.\n  See userguide.\n",
         "unit-templates" => "farmd unit-templates [--binary PATH] [--state DIR] [--config FILE]\n  [--socket PATH] [--remote-socket PATH] [--ssh-host HOST]\n  [--token-file FILE] [--server-key HEX]\n  Prints three systemd user units; installs and starts nothing.\n  Defaults: --state %h/.local/state/farmd/server, --config\n  %h/.config/farmd/worker.json (non-secret), --token-file\n  %h/.local/state/farmd/credentials/worker.token (directory 700,\n  file 600; verify it local and unsynced, see farmd help token).\n  Start limits sit in [Unit], where systemd reads them.\n",
         "htcondor" => "farmd htcondor wrapper --config WORKER.json --node NODE [ignored wrapper args...]\n  USER_JOB_WRAPPER for an execute box: ignores the transferred\n  executable, runs only a profile from WORKER.json (sibling container\n  or host), and leaves one result, log, and upload bundle.\nfarmd htcondor attrs --config WORKER.json --node NODE\n  Prints the startd FarmNode/FarmProfiles/FarmLabels attributes.\n  Client verbs pick this backend with --backend-config FILE: strict JSON\n  {backend:\"htcondor\", state_dir, submitter, condor_config,\n  condor_bin_dir null, schedd null, inventory [\"ep1\"],\n  upload_quota_bytes, upload_quota_files, log_cap_bytes 8388608,\n  command_timeout_secs 60}. Inventory is non-empty, required (the\n  execute nodes of record; queue names a node whose ads disagree\n  in ambiguous_nodes), and quota is explicit policy. See\n  common/docs/farmd/HTCONDOR.md.\n",
+        "storage" => "farmd storage audit [--state DIR] [--config FILE]\n  Bounded read-only present bytes for whichever roles are named (at\n  least one): reference-server jobs/workers/tokens/blobs/logs/staging\n  with blob inputs, outputs, both, and unreferenced split from the job\n  records that pass the loader's checks, and the staging-to-blobs\n  rename filesystem; worker attempts by component (work.ext4, work,\n  checkout, input.bundle, job.log, custody records, other), bundles,\n  and image stores by identity only. --state doesn't price an HTCondor\n  coordinator's records/, cas/, or spool/, and names those markers\n  when they're present. Every tier says whether its bound is physical,\n  accounting, or absent, with apparent beside allocated bytes\n  (st_blocks, hardlinked allocation once per tier). It creates,\n  mounts, locks, and contacts nothing -- unlike governed doctor, which\n  mounts a probe image -- charges at most 200000 entries per tier\n  including enumeration (the blob split lists jobs/ and blobs/\n  again under the same cap), caps job records at 1 MiB each and 64 MiB in\n  total, follows a named tier root that's a symlink and says so on\n  its line, and never follows a nested symlink. A tier it couldn't\n  finish says partial or incomplete on the lines that spoils;\n  custody it couldn't prove is custody-unknown. It never walks a\n  Podman store and never reads token, identity, or credential\n  content, though a token kept inside state_dir can appear by name. The\n  server bulk quota is a serve argument, not state, so the audit does\n  not guess it.\n  Findings never fail it; usage errors do. Example:\n    farmd storage audit --state ~/.local/state/farmd/server \\\n      --config ~/.local/state/farmd/worker.json\n",
         _ => return None,
     })
 }
@@ -337,6 +339,7 @@ fn run_rest(args: &[String]) -> Result<(), String> {
         "governor" => governor_cli(rest),
         "dashboard" => dashboard_cli(rest),
         "tray" => tray_cli(rest),
+        "storage" => storage_cli(rest),
         "htcondor" => htcondor_cli(rest).map(|_| ()),
         "unit-templates" => unit_templates(rest),
         "serve" => {
@@ -842,6 +845,32 @@ fn tray_cli(rest: &[String]) -> Result<(), String> {
         Err(_) => tray::unavailable(dashboard::SNAPSHOT_FAILED, now_ms()),
     };
     println!("{}", serde_json::to_string_pretty(&state).unwrap());
+    Ok(())
+}
+
+/// `storage audit`: a config loads through the real loader, so a
+/// config the worker would refuse is refused here by the same name
+/// before anything is walked. A missing `--state` is a finding in
+/// the report, not a usage error, because sizing a farm that does
+/// not exist yet is an ordinary question.
+fn storage_cli(rest: &[String]) -> Result<(), String> {
+    if rest.first().map(|s| s.as_str()) != Some("audit") {
+        return Err("usage: farmd storage audit [--state DIR] [--config FILE]".into());
+    }
+    let o = parse_opts(&rest[1..], &["state", "config"], &[])?;
+    if o.get("state").is_none() && o.get("config").is_none() {
+        return Err(
+            "storage audit: name --state DIR, --config FILE, or both (see farmd help storage)"
+                .into(),
+        );
+    }
+    let cfg = o
+        .get("config")
+        .map(|f| worker::load_config(Path::new(f)))
+        .transpose()?;
+    for line in doctor_storage::audit_lines(cfg.as_ref(), o.get("state").map(Path::new)) {
+        println!("{line}");
+    }
     Ok(())
 }
 

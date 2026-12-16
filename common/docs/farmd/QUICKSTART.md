@@ -218,6 +218,13 @@ not wide-area proof.
   the worst-case arithmetic; available bytes under the bounded worst
   case are a finding, not a failure). It does not prove SSH, the
   server, Git, a profile program, or a real job.
+- `farmd storage audit --state DIR --config FILE` (either role alone is
+  fine) prints what each storage tier actually holds, apparent beside
+  allocated bytes, and whether its bound is physical or only
+  accounting, following a symlinked tier root and saying so. The audit
+  mounts and creates nothing, so it's the safe way to size a live farm;
+  doctor's governed probe isn't. `--state` covers the reference server
+  only, not an HTCondor coordinator.
 - `farmd health`, with the reference options or `--backend-config FILE`,
   prints one bounded, read-only `farmd/health/v1` JSON snapshot (exit 0
   ok, 2 degraded, 3 unavailable, 1 usage). Poll it no oftener than every

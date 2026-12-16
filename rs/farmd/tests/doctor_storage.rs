@@ -95,3 +95,43 @@ fn config_doctor_names_missing_tiers_without_creating_or_failing() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn storage_audit_is_read_only_and_names_no_role_as_usage() {
+    let dir = scratch("audit-cli");
+    // No role named is a usage error; a missing state is a finding.
+    let out = Command::new(BIN)
+        .args(["storage", "audit"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("--state DIR, --config FILE, or both"),);
+    let absent = dir.join("absent");
+    let out = Command::new(BIN)
+        .args(["storage", "audit", "--state", absent.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{stdout}");
+    for want in [
+        "storage audit: read-only, nothing created, mounted, locked, or contacted",
+        "audit server blobs:",
+        "missing",
+        "audit server blob-roles:",
+        "no token, identity, or credential content is read",
+    ] {
+        assert!(stdout.contains(want), "audit missing {want:?}:\n{stdout}");
+    }
+    assert!(!absent.exists(), "the audit created state:\n{stdout}");
+    let out = Command::new(BIN)
+        .args(["help", "storage"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("farmd storage audit"),);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -590,6 +590,28 @@ configured and the cache off (`attempts/` onto `state_dir` would put
 is ordinary, and an unresolvable tree with no store to judge stays
 doctor's unreadable finding.
 
+`farmd storage audit [--state DIR] [--config FILE]` is how you size
+what a farm actually holds before changing any of those numbers. It
+walks each named tier under an entry cap that charges enumeration as
+well as visits, attempts sharing one budget across every listing and
+walk, and prints apparent beside allocated bytes with the bound each
+tier really has — physical for a governed attempt image, accounting
+for blobs, logs, and bundles, absent for staging, checkouts, and
+ungoverned work. The reference-server half also splits blobs into
+inputs, outputs, both, and unreferenced from the job records that pass
+the loader's checks, and says whether staging and blobs still share
+the filesystem their publish rename needs; an HTCondor coordinator's
+`records/`, `cas/`, and `spool/` aren't priced, and the audit names
+those markers rather than letting `logs/` read as a total. A named
+tier root that's a symlink is followed and said so, so a scratch tree
+outside `state_dir` prices as itself, and nothing nested is followed.
+It's a separate command from doctor on purpose: governed doctor mounts
+a probe image under `state_dir`, while the audit creates, mounts,
+locks, and contacts nothing, never walks a Podman store, and never
+reads token, identity, or credential content. A tier it couldn't
+finish says `partial` or `incomplete` where that matters, custody it
+couldn't prove is unknown, and no finding fails the report.
+
 **Images are the operator's GC.** The image-GC policy module — thresholds,
 hysteresis, pinned and in-use exclusions — is unwired: no runtime
 adapter, pull path, or worker pass calls it, health reports it

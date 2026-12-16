@@ -5,6 +5,48 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.0] - 2026-12-15
+
+### Added
+
+- `farmd storage audit [--state DIR] [--config FILE]`, the first slice
+  of #3107 farmd-capped-storage-images. Doctor's storage lines
+  deliberately walk nothing, and governed doctor mounts a probe image
+  under `state_dir`, so there wasn't a read-only way to size a live
+  farm before deciding what an image layout has to hold. The audit
+  charges each named tier at most 200,000 entries including enumeration
+  — attempts share one budget across the root listing, every attempt
+  listing, and the walks, so a residue tree costs the cap rather than
+  the cap times itself, and job records stop at 1 MiB each and 64 MiB in
+  total — and prints apparent beside allocated bytes with the bound
+  each tier really has. A named root that's a symlink is followed and
+  named as such, because attempts on a separate scratch tree is a layout
+  the loader keeps, and no nested symlink is followed. The
+  reference-server half covers jobs, workers, tokens, blobs, logs, and
+  staging, splits present blobs into inputs, outputs, both, and
+  unreferenced from the records that pass the loader's job checks
+  (misfiled and duplicate records are rejected, a blob both roles want
+  counts once when it's missing), and names whether staging and blobs
+  share the filesystem their publish rename needs. An HTCondor
+  coordinator's `records/`, `cas/`, and `spool/` aren't priced, and the
+  scope line names those markers so `logs/` can't read as a total. The
+  worker half breaks attempts into `work.ext4`, work, checkout,
+  `input.bundle`, `job.log`, custody records, and other, includes the
+  root and attempt directories in its total, counts hardlinked
+  allocation once per tier, and reads image stores by identity only,
+  since a host walk of subuid layer files would price what it could stat
+  and call it the store. What the audit couldn't read stays on the line
+  it spoils: an unlistable attempt is custody-unknown with an error, a
+  broken blob split says `incomplete`, components of an unfinished tier
+  are floors, and the `other` line escapes and clips names before it
+  counts the rest. Nothing is created, mounted, locked, or contacted,
+  token and identity content is never opened (a token kept inside
+  `state_dir` can still appear by name), relative paths warn as doctor's
+  do, and a missing tier or corrupt record is a finding rather than a
+  failure.
+  No image, mount, config field, admission change, or LRU wiring rides
+  along; the issue carries the nested design and the probes it waits on.
+
 ## [0.14.0] - 2026-12-15
 
 ### Added

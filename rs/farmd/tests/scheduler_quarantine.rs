@@ -73,6 +73,8 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         // Bounded health snapshot: diagnosis, not a seventh verb.
         "health",
         "governor",
+        // Bounded read-only storage audit: diagnosis, not a job verb.
+        "storage",
         "unit-templates",
         // Execute-box wrapper and startd attributes: provisioning.
         "htcondor",
