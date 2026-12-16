@@ -31,3 +31,10 @@ A project's configured post-provision hooks (for example a submodule update, or 
 # Notes
 
 Requested by a consumer team's lead on 2026-11-24 (low priority).
+
+#3108 wrkslots-submodule-subset has since made `--offline-reason` skip every
+configured hook (wrkslots 0.14.0, journalled empty so recovery agrees), so
+the description's "not even with `--offline-reason`" no longer holds. This
+issue stays open for what that slice didn't do: an opt-out that isn't tied to
+declaring the slot offline, the skipped state and reason in the event and in
+status, and re-provisioning a skipped slot on request.

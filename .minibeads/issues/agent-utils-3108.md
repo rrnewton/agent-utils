@@ -32,3 +32,21 @@ a recorded `--skip-post-provision-hooks REASON`, status visibility, and
 re-provisioning a skipped slot on request. This issue is the narrower
 submodule intent, so the two should be read together rather than either one
 absorbing the other.
+
+The first slice, wrkslots 0.14.0, is narrower than the acceptance above and
+this issue stays open for the rest. An offline create now journals an empty
+hook list in both editions, so it runs no post-provision hooks and recovery
+can't quietly restore them, and create says how many it skipped. That's all
+it does. There's no recorded submodule subset or no-submodules intent,
+doctor doesn't name one, and nothing refuses an unlisted initialized
+submodule.
+
+It also doesn't make Python offline creates network-free, which matters
+because denied egress is the reported pain. (The Rust create doesn't share
+submodule object stores, so it has no pin prefetch to skip.) Create's
+prepare step still runs `_prefetch_pinned_submodule_commits` unconditionally, and
+`_ensure_pinned_submodule_commit` fetches a missing pinned commit and
+refuses when the fetch fails. A slot whose shared module repository lacks
+the pin can therefore still die before the hooks would have run. Closing
+that gap — refusing by name, or honouring a subset so the pin isn't needed
+— belongs with the subset intent itself.

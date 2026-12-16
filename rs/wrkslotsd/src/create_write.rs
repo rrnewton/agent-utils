@@ -1463,7 +1463,13 @@ fn create_slot_inner(
         .get("heartbeat_ttl_seconds")
         .and_then(Value::as_i64)
         .unwrap_or(60);
-    let hooks: Vec<String> = crate::config_validate::post_provision_hooks_for(&config, slot_type);
+    let configured_hooks: Vec<String> =
+        crate::config_validate::post_provision_hooks_for(&config, slot_type);
+    let hooks: Vec<String> = if offline_reason.is_some() {
+        Vec::new()
+    } else {
+        configured_hooks.clone()
+    };
     let journal_path = cfg.control.join(format!(
         "CREATE.{}.{}.{}.{}.journal",
         selected.chars().count(),
@@ -1570,6 +1576,12 @@ fn create_slot_inner(
         )?;
     }
     // Post-provision hooks.
+    if offline_reason.is_some() && !configured_hooks.is_empty() {
+        eprintln!(
+            "offline create: skipping {} configured post-provision hook(s); the slot is not fully provisioned, and recovery won't run them either",
+            configured_hooks.len()
+        );
+    }
     let total = (created.len() * hooks.len()) as i64;
     let mut progress: i64 = 0;
     for (checkout_index, checkout) in created.iter().enumerate() {

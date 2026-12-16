@@ -785,6 +785,13 @@ environment variables:
 A hook that fails leaves the slot for inspection with its create journal; fix the cause and run
 `wrkslots recover`, which resumes from the failed hook.
 
+An offline create (`create --offline-reason TEXT`) runs none of them. The journal records an
+empty hook list rather than the configured one, so recovery won't run them either, and `create`
+says how many it skipped; treat that slot as not fully provisioned, since submodule clones and
+local setup that live in hooks simply didn't happen. Offline still isn't network-free in the
+Python edition: a pinned submodule commit the shared module repository lacks is fetched during
+create's prepare step, and the create refuses when that fetch fails (#3108 wrkslots-submodule-subset, partial).
+
 A hook that has nothing to do in a checkout (for example a generator hook in a repository with
 no generator) can mark itself skipped: exit 0 and print a stderr line beginning
 `wrkslots-hook-skip: ` followed by the reason. `create` then reports the step as

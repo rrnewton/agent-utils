@@ -15,6 +15,7 @@ import contextlib
 import io
 import json
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -59,10 +60,27 @@ def _args(root: Path, **overrides: object) -> argparse.Namespace:
 
 
 def _create(root: Path, **overrides: object) -> int:
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
-        io.StringIO()
-    ):
-        return wrkslots_cli._cmd_create(_args(root, **overrides))
+    return _create_captured(root, **overrides)[0]
+
+
+def _create_captured(root: Path, **overrides: object) -> tuple[int, str]:
+    stderr = io.StringIO()
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+        rc = wrkslots_cli._cmd_create(_args(root, **overrides))
+    return rc, stderr.getvalue()
+
+
+def _add_hook(root: Path) -> None:
+    config = root / ".wrkslots.yml"
+    config.write_text(
+        config.read_text() + "post_provision_hooks:\n  - 'printf ran > hook-ran'\n"
+    )
+
+
+_OFFLINE_NOTICE = (
+    "offline create: skipping 1 configured post-provision hook(s); "
+    "the slot is not fully provisioned, and recovery won't run them either"
+)
 
 
 def _events(root: Path) -> list[dict[str, object]]:
@@ -186,3 +204,75 @@ def test_rust_create_text_offline_skips_fetch(tmp_path: Path) -> None:
     evidence = created[0]["evidence"]
     assert isinstance(evidence, dict)
     assert evidence["offline_reason"] == "GHE unreachable; provenance only"
+
+
+def test_offline_create_runs_no_hooks_and_says_so(tmp_path: Path) -> None:
+    """#3108: the journal records no hooks, and create names the skip.
+
+    The online control runs the same hook in the same fixture, so the
+    absent marker can't be a hook that never worked in the first place.
+    """
+
+    online = _fixture(tmp_path / "online")
+    _add_hook(online)
+    rc, stderr = _create_captured(online)
+    assert rc == 0
+    marker = online / "worktrees" / "slot-off" / "repo" / "hook-ran"
+    assert marker.read_text() == "ran"
+    assert _OFFLINE_NOTICE not in stderr
+
+    offline = _fixture(tmp_path / "offline")
+    _add_hook(offline)
+    _break_remote(tmp_path / "offline")
+    rc, stderr = _create_captured(offline, offline_reason="egress denied")
+    assert rc == 0
+    assert not (offline / "worktrees" / "slot-off" / "repo" / "hook-ran").exists()
+    assert (offline / "worktrees" / "slot-off" / "repo" / "file.txt").exists()
+    assert _OFFLINE_NOTICE in stderr
+
+
+def _rust_create_text(
+    root: Path, slot: str, branch: str, *, offline: bool
+) -> subprocess.CompletedProcess[str]:
+    from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+    env = dict(os.environ)
+    env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+    args = [
+        str(rust_wrkslotsd()), "create-text", slot, "--slot-type", "agent",
+        "--coordinator-authorized", "--agent", f"agent-{slot}", "--task", "task-1",
+        "--purpose", "hooks", "--coordinator-pid", str(os.getpid()),
+        "--owner-pid", str(os.getpid()), "--repo", "repo=../upstream-repo",
+        "--branch", f"repo={branch}", "--machine", "node-a",
+        "--root", str(root), "--format", "human",
+    ]
+    if offline:
+        args += ["--offline-reason", "egress denied"]
+    return subprocess.run(
+        args, capture_output=True, text=True, check=False, timeout=900, env=env
+    )
+
+
+def test_rust_offline_create_runs_no_hooks_and_says_so(tmp_path: Path) -> None:
+    """#3108 in the Rust edition, with the same online control."""
+
+    online = _fixture(tmp_path / "online")
+    _add_hook(online)
+    result = _rust_create_text(
+        online, "slot-on", "suite/rust-online", offline=False
+    )
+    assert result.returncode == 0, result.stderr
+    marker = online / "worktrees" / "slot-on" / "repo" / "hook-ran"
+    assert marker.read_text() == "ran"
+    assert _OFFLINE_NOTICE not in result.stderr
+
+    offline = _fixture(tmp_path / "offline")
+    _add_hook(offline)
+    _break_remote(tmp_path / "offline")
+    result = _rust_create_text(
+        offline, "slot-off", "suite/rust-offline", offline=True
+    )
+    assert result.returncode == 0, result.stderr
+    assert not (offline / "worktrees" / "slot-off" / "repo" / "hook-ran").exists()
+    assert (offline / "worktrees" / "slot-off" / "repo" / "file.txt").exists()
+    assert _OFFLINE_NOTICE in result.stderr

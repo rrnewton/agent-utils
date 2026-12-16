@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.0] - 2026-12-15
+
+### Changed
+
+- Offline creates run no post-provision hooks in either edition
+  (#3108 wrkslots-submodule-subset, partial). The journal records an empty
+  hook list, so recovery can't quietly restore them, and create says on
+  stderr how many configured hooks it's skipping, because the slot isn't
+  fully provisioned. This doesn't make Python offline creates network-free:
+  a pinned submodule commit the shared module repository lacks is still
+  fetched, and the create refuses when that fetch fails. It also records no submodule
+  subset, so the issue stays open.
+
 ## [0.13.1] - 2026-12-15
 
 ### Fixed

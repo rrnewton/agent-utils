@@ -55830,7 +55830,13 @@ def _create_journal_payload(
         "coordinator_lease": _identity_to_obj(coordinator_lease),
         "planned": [_planned_to_obj(item) for item in plan],
         "created": [_checkout_to_obj(item) for item in created],
-        "post_provision_hooks": list(_post_provision_hooks_for(config, args.slot_type)),
+        # #3108: an offline create journals no hooks, so the runner and
+        # recovery, which both read the journal, can't restore them.
+        "post_provision_hooks": (
+            []
+            if getattr(args, "offline_reason", None)
+            else list(_post_provision_hooks_for(config, args.slot_type))
+        ),
         "hook_progress": hook_progress,
         "hook_failure": None,
         "failure_policy": "leave-for-inspection",
@@ -60425,6 +60431,16 @@ def _cmd_create(args: argparse.Namespace) -> int:
                 operation_id=operation_id,
             )
             _hook_journals.append(hook_journal)
+            if getattr(args, "offline_reason", None):
+                _configured_hooks = _post_provision_hooks_for(config, args.slot_type)
+                if _configured_hooks:
+                    print(
+                        "offline create: skipping "
+                        f"{len(_configured_hooks)} configured post-provision "
+                        "hook(s); the slot is not fully provisioned, and "
+                        "recovery won't run them either",
+                        file=sys.stderr,
+                    )
             hook_progress = _run_post_provision_hooks(
                 config, created, journal_path, hook_journal, event_writer=event_writer
             )
@@ -123259,11 +123275,18 @@ usage or audit gate unknown, 3 fail-closed refusal.
         default=None,
         help=(
             "declare this slot offline/provenance-only: skip the create-time remote "
-            "probe (ls-remote + fetch) so an unreachable remote does not refuse it. "
+            "probe (ls-remote + fetch) so an unreachable remote does not refuse it, "
+            "and run no post-provision hooks -- the journal records an empty hook "
+            "list, so recovery won't run them either and the slot is not fully "
+            "provisioned (create says so on stderr when hooks are configured). "
+            "Offline isn't network-free, though: a pinned submodule commit the "
+            "shared module repository lacks is still fetched, and create refuses "
+            "when that fetch fails. "
             "TEXT (non-empty) is the reason, recorded only in the slot-created "
             "event's evidence; the start ref must already resolve locally and the "
             "remote's configured URL is still recorded. Without this flag create "
-            "always probes the remote. Cannot combine with --eden"
+            "always probes the remote and runs the configured hooks. Cannot combine "
+            "with --eden"
         ),
     )
     create.add_argument(

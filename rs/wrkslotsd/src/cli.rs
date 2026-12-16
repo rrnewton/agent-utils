@@ -1428,7 +1428,7 @@ pub(crate) enum Lifecycle {
         /// Why a harness checkout is needed; recorded on the slot
         #[arg(long, value_name = "TEXT")]
         harness_checkout_reason: Option<String>,
-        /// Declare this slot offline/provenance-only: skip the create-time remote fetch; TEXT is recorded in the slot-created event evidence
+        /// Declare this slot offline/provenance-only: skip the create-time remote fetch and run no post-provision hooks (the journal records an empty hook list, so recovery won't run them either and the slot isn't fully provisioned). TEXT is recorded in the slot-created event evidence
         #[arg(long = "offline-reason", value_name = "TEXT")]
         offline_reason: Option<String>,
         /// Storage representation: config, worktree, or image
@@ -1496,7 +1496,7 @@ pub(crate) enum Lifecycle {
         /// Why a harness checkout is needed; recorded on the slot
         #[arg(long, value_name = "TEXT")]
         harness_checkout_reason: Option<String>,
-        /// Declare this slot offline/provenance-only: skip the create-time remote fetch; TEXT is recorded in the slot-created event evidence
+        /// Declare this slot offline/provenance-only: skip the create-time remote fetch and run no post-provision hooks (the journal records an empty hook list, so recovery won't run them either and the slot isn't fully provisioned). TEXT is recorded in the slot-created event evidence
         #[arg(long = "offline-reason", value_name = "TEXT")]
         offline_reason: Option<String>,
         /// Storage representation: config, worktree, or image
