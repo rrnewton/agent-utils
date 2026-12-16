@@ -17,7 +17,7 @@ use crate::finish_write::stored_path;
 
 type Result<T> = std::result::Result<T, String>;
 
-const SCRIPT: &str = "scripts/setup-hooks.sh";
+pub(crate) const SCRIPT: &str = "scripts/setup-hooks.sh";
 const TIMEOUT_SECONDS: f64 = 60.0;
 const CLEARED_ENV: [&str; 8] = [
     "GIT_DIR",
@@ -61,6 +61,9 @@ fn git_check(repo: &Path, args: &[&str]) -> Result<(i32, String, String)> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    // Recycle runs the setup-hook installers too, and its boundary
+    // covers wrkslots' own Git around them (#3137).
+    crate::finish_write::judge_git_network(&mut command, args)?;
     let output = command
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -188,12 +191,12 @@ fn setup_repositories(checkout: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[derive(Clone)]
-struct HookResult {
-    path: String,
-    status: String,
-    returncode: Option<i64>,
-    output_tail: String,
-    detail: String,
+pub(crate) struct HookResult {
+    pub(crate) path: String,
+    pub(crate) status: String,
+    pub(crate) returncode: Option<i64>,
+    pub(crate) output_tail: String,
+    pub(crate) detail: String,
 }
 
 impl HookResult {
@@ -206,7 +209,7 @@ impl HookResult {
             detail: String::new(),
         }
     }
-    fn to_obj(&self) -> Value {
+    pub(crate) fn to_obj(&self) -> Value {
         json!({
             "path": self.path,
             "script": SCRIPT,
@@ -319,7 +322,7 @@ fn run_one_installer(repository: &Path) -> HookResult {
     result
 }
 
-fn run_setup_hook_installers(
+pub(crate) fn run_setup_hook_installers(
     cfg: &crate::active_state::Cfg,
     checkouts: &[Value],
 ) -> (i64, Vec<HookResult>) {

@@ -429,6 +429,10 @@ pub(crate) fn boot_id() -> std::result::Result<String, String> {
 }
 
 fn parse_proc_stat(raw: &[u8], pid: i64) -> Option<i64> {
+    parse_proc_stat_state(raw, pid).map(|(start_ticks, _state)| start_ticks)
+}
+
+fn parse_proc_stat_state(raw: &[u8], pid: i64) -> Option<(i64, char)> {
     let text = String::from_utf8_lossy(raw);
     let opening = text.find(" (")?;
     let closing = text.rfind(") ")?;
@@ -452,7 +456,7 @@ fn parse_proc_stat(raw: &[u8], pid: i64) -> Option<i64> {
     if parent < 0 || flags < 0 || start_ticks <= 0 {
         return None;
     }
-    Some(start_ticks)
+    Some((start_ticks, fields[0].chars().next()?))
 }
 
 pub(crate) fn process_start_ticks(pid: i64) -> std::result::Result<Option<i64>, String> {
@@ -466,6 +470,113 @@ pub(crate) fn process_start_ticks(pid: i64) -> std::result::Result<Option<i64>, 
             "process generation is indeterminate because {path} is unreadable: {error}"
         )),
     }
+}
+
+/// One pane shell a recycle caller recorded, in agentctl's
+/// `ProcessIdentity` terms. This deliberately isn't [`Identity`]:
+/// that type binds a host and a cgroup (a shell can move), and it
+/// carries no executable, so it can't tell a bare shell from a
+/// harness that reused its pid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AllowedShell {
+    pub(crate) pid: i64,
+    pub(crate) start_ticks: i64,
+    pub(crate) boot_id: String,
+    pub(crate) executable_device: i64,
+    pub(crate) executable_inode: i64,
+}
+
+/// A canonical lowercase UUID, as `/proc/sys/kernel/random/boot_id`
+/// spells it.
+pub(crate) fn canonical_uuid(value: &str) -> bool {
+    let groups = [8usize, 4, 4, 4, 12];
+    let parts: Vec<&str> = value.split('-').collect();
+    parts.len() == groups.len()
+        && parts.iter().zip(groups).all(|(part, length)| {
+            part.len() == length
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+}
+
+impl AllowedShell {
+    /// Whether the five values name one process generation at all.
+    pub(crate) fn names_one_generation(&self) -> bool {
+        (1..=2_147_483_647).contains(&self.pid)
+            && self.start_ticks > 0
+            && self.executable_device > 0
+            && self.executable_inode > 0
+            && canonical_uuid(&self.boot_id)
+    }
+
+    pub(crate) fn to_value(&self) -> Value {
+        json!({
+            "pid": self.pid,
+            "start_ticks": self.start_ticks,
+            "boot_id": self.boot_id,
+            "executable_device": self.executable_device,
+            "executable_inode": self.executable_inode,
+        })
+    }
+}
+
+/// Whether `shell` is exactly the live shell generation the caller
+/// recorded (#3137 recycle).
+///
+/// The proof is the whole generation, never the pid: this boot, the
+/// recorded start ticks in a non-terminal state, a shell executable
+/// name, and that image's device and inode. `stat` on
+/// `/proc/<pid>/exe` follows the magic link to the running image, so
+/// a package upgrade that replaced the path doesn't change the
+/// answer, and the closing `stat` re-read brackets the executable
+/// reads with the same generation. Anything unreadable is unproved,
+/// which callers take as "not the recorded shell".
+pub(crate) fn allowed_shell_is_live(shell: &AllowedShell) -> bool {
+    allowed_shell_is_live_at(Path::new("/proc"), shell)
+}
+
+/// [`allowed_shell_is_live`] over `proc_root`; the boot id still
+/// comes from this host, as the census's own ancestry does.
+pub(crate) fn allowed_shell_is_live_at(proc_root: &Path, shell: &AllowedShell) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    if boot_id().ok().as_deref() != Some(shell.boot_id.as_str()) {
+        return false;
+    }
+    let base = proc_root.join(shell.pid.to_string());
+    let same_generation = |base: &Path| {
+        std::fs::read(base.join("stat"))
+            .ok()
+            .and_then(|raw| parse_proc_stat_state(&raw, shell.pid))
+            .is_some_and(|(start_ticks, state)| {
+                start_ticks == shell.start_ticks && !matches!(state, 'Z' | 'X' | 'x')
+            })
+    };
+    if !same_generation(&base) {
+        return false;
+    }
+    let Ok(executable) = std::fs::read_link(base.join("exe")) else {
+        return false;
+    };
+    let executable = executable.as_os_str().as_bytes();
+    let executable = executable.strip_suffix(b" (deleted)").unwrap_or(executable);
+    let name = executable
+        .rsplit(|byte| *byte == b'/')
+        .next()
+        .unwrap_or_default();
+    if !matches!(name, b"bash" | b"zsh" | b"sh" | b"dash" | b"fish" | b"ksh") {
+        return false;
+    }
+    let Ok(image) = std::fs::metadata(base.join("exe")) else {
+        return false;
+    };
+    if i64::try_from(image.dev()).ok() != Some(shell.executable_device)
+        || i64::try_from(image.ino()).ok() != Some(shell.executable_inode)
+    {
+        return false;
+    }
+    same_generation(&base)
 }
 
 pub(crate) fn read_process_identity(pid: i64) -> std::result::Result<Identity, String> {
@@ -1241,6 +1352,14 @@ pub(crate) fn status_cli(
     slot_filter: Option<&str>,
     human: bool,
 ) -> Result<(String, i32)> {
+    // A slot-scoped read is what a caller judges a recycle from, so
+    // it keeps recycle's boundary (#3137): the whole command, the
+    // configuration load and the storage census included, runs
+    // wrkslots' Git with lazy fetching off and network commands
+    // refused. A full status keeps the Git it always ran. The guard
+    // covers this thread, and the read below runs its Git here.
+    let _local = (slot_filter.is_some() && !all_machines)
+        .then(|| crate::finish_write::no_git_network("status --slot"));
     // Published only from a read the registry did not change under
     // (#1200 rust-status-consistency).
     let (cfg, _selected) = load_cfg(root, machine_override)?;
@@ -1395,7 +1514,7 @@ fn status_cli_once(
         }
         records.push(record);
     }
-    let journal_reports = crate::journals_state::journal_reports(&cfg.control, &journals);
+    let journal_reports = crate::journals_state::journal_reports(&cfg, &journals);
     // A warning field, not an exit: the readable roster still returns
     // 0, as for every other typed inconsistency (#1700).
     let exit_code = 0;

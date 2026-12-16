@@ -3436,3 +3436,19 @@ def test_recheck_proves_arrival_from_scrollback_past_the_visible_screen(tmp_path
     assert reclassified == ["scrolled-1"]
     assert (root / "processed" / "scrolled-1.json").is_file()
     assert not (root / "failed" / "scrolled-1.json").exists()
+
+
+def test_rename_moves_a_muse_pane_by_its_tab_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("mu-worker", cwd=str(tmp_path), harness="muse",
+                  harness_args=["--approval-mode", "never"])
+    before = manager.get("mu-worker")
+    assert before.adapter == "herdr-pane"
+    result = manager.rename("mu-worker", "mu-parser")
+    assert result["herdr_steps"] == "done"
+    after = manager.get("mu-parser")
+    assert after.token == before.token and after.pane_id == before.pane_id
+    assert fake.labels[before.tab_id or ""] == "mu-parser"
+    assert not manager._directory("mu-worker").exists()

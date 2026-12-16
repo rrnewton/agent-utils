@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-16
+
+### Added
+
+- `agentctl replace NAME --file brief.md` gives a finished lane a new
+  task in a fresh session (#3137 agentctl-replace-new-task). The old
+  session ends and the lane relaunches in the same pane, tab and slot, on
+  the same harness or another through `--profile`, with the brief as its
+  first prompt. Replace means what deleting and starting new would mean,
+  so chat bindings and children don't follow without `--keep-bindings`, a
+  lane that isn't idle refuses unless you wait or force it, and prompts
+  queued for the old task need an explicit policy, arrivals during the
+  idle wait included. `--name` renames the lane for its new task, and
+  rename now supports Muse panes in both editions. A slotted lane's slot
+  recycles through wrkslots by default, caches kept, cruft archived and a
+  fresh branch at the exact base commit the journalled plan pinned;
+  `--keep-checkout` leaves the tree as it is, and a slotted rename needs
+  the recycle. The slot is preflighted under the exit's own
+  idle-and-empty-queue proof, a crashed recycle recovers through its typed
+  journal, and no other operation's journal is ever recovered for it: the
+  journal's target has to match the plan the replace recorded, whole,
+  while a journal status couldn't name a slot for, or couldn't validate,
+  refuses instead of disappearing. A prompt arriving inside the exit's
+  flap check goes back to the wait rather than refusing, and a preflight
+  refusal names the prompts already cancelled. The
+  Python edition refuses `replace` by name, because it has no same-pane
+  reuse, and the journal fence is Rust-only for the same reason.
+
 ## [0.28.0] - 2026-12-15
 
 ### Fixed

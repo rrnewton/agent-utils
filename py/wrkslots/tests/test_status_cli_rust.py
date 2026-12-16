@@ -11,10 +11,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 from typing import cast
+
+import pytest
 
 from wrkslots.tests.test_status_state_rust import _fixture, _root
 
@@ -24,20 +28,48 @@ from wrkslots.tests.rust_binary import rust_wrkslotsd
 AU_ROOT = Path(__file__).resolve().parents[3]
 
 
-def _python(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = dict(os.environ)
-    env["PYTHONPATH"] = str(AU_ROOT / "py")
+def _python(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    environment = dict(os.environ)
+    environment.update(env or {})
+    environment["PYTHONPATH"] = str(AU_ROOT / "py")
     return subprocess.run(
         ["python3", "-m", "wrkslots", "--project-root", str(root), "status", *args],
-        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900, env=env,
+        cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900,
+        env=environment,
     )
 
 
-def _rust(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def _rust(
+    root: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    environment = dict(os.environ)
+    environment.update(env or {})
     return subprocess.run(
         [str(rust_wrkslotsd()), "status-text", "--root", str(root), *args],
         cwd=AU_ROOT, capture_output=True, text=True, check=False, timeout=900,
+        env=environment,
     )
+
+
+def _recording_git(base: Path) -> tuple[dict[str, str], Path]:
+    """A PATH git that logs GIT_NO_LAZY_FETCH beside every call (#3137)."""
+
+    real = shutil.which("git")
+    assert real is not None
+    fake_bin = base / "recording-git"
+    fake_bin.mkdir(parents=True)
+    log = base / "git-calls.log"
+    script = fake_bin / "git"
+    script.write_text(
+        "#!/bin/bash\n"
+        f"printf '%s\\t%s\\n' \"${{GIT_NO_LAZY_FETCH-<unset>}}\" \"$*\" "
+        f">> {shlex.quote(str(log))}\n"
+        f"exec {shlex.quote(real)} \"$@\"\n"
+    )
+    script.chmod(0o755)
+    return {"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}"}, log
 
 
 def _normalized(document: dict[str, object]) -> dict[str, object]:
@@ -149,7 +181,7 @@ def test_status_interrupted_journal_matches_python(tmp_path: Path) -> None:
     assert rust_result.returncode == 0, rust_result.stderr
     python_document = cast(dict[str, object], json.loads(python_result.stdout))
     rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
-    fields = ("slot", "kind", "schema", "actor_pid", "alive", "state", "recover_command")
+    fields = ("slot", "kind", "schema", "actor_pid", "alive", "state", "recover_command", "recycle_target")
     python_reports = cast(list[dict[str, object]], python_document["interrupted_journals"])
     rust_reports = cast(list[dict[str, object]], rust_document["interrupted_journals"])
     assert [
@@ -160,6 +192,8 @@ def test_status_interrupted_journal_matches_python(tmp_path: Path) -> None:
     assert report["kind"] == "finish"
     assert report["alive"] is False
     assert report["actor_pid"] == raw["owner"]["pid"]
+    # Every report carries the key; only a recycle earns a target.
+    assert report["recycle_target"] is None
 
     python_human = _python(project)
     rust_human = _rust(project)
@@ -244,3 +278,159 @@ def test_status_nested_rows_match_python(tmp_path: Path) -> None:
     assert rust_human.returncode == 0, rust_human.stderr
     assert _scrub_ages(rust_human.stdout) == _scrub_ages(python_human.stdout)
     assert f"  NESTED path={trees['x']} branch=lane/x depth=1" in rust_human.stdout
+
+
+def test_status_recycle_journal_target_matches_python(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3137 review: both editions name whose recycle a journal is.
+
+    A caller that recorded its plan holds the journal to the whole
+    target -- the old row, the new agent and task, and every
+    checkout's branch and exact base commit -- before it recovers
+    anything, because a slot still at its starting generation looks
+    the same whoever recycled it during the downtime. The same
+    fixture walks the shapes that must earn no target, and the one
+    a crash between the event append and the journal write leaves.
+    """
+
+    from wrkslots.tests.test_lifecycle import (
+        checkout,
+        command,
+        git,
+        make_project,
+        mark_owner_dead,
+    )
+    from wrkslots.tests.test_recycle import journal_path, recycle
+
+    # Recycle's gate check is strict, so the host's tickets stay out.
+    monkeypatch.setenv("GATE_ADMISSION_DIR", str(tmp_path / "gate-admission"))
+    project, repository, remote = make_project(tmp_path)
+    second_repository = project / "repo-two"
+    subprocess.run(
+        ["git", "clone", str(remote), str(second_repository)],
+        check=True, capture_output=True, text=True,
+    )
+    remote_url = git(repository, "remote", "get-url", "origin").stdout.strip()
+    made = command(
+        project, "create", "slot01",
+        "--agent", "codex-1", "--task", "task-slot01",
+        "--purpose", "two checkouts",
+        "--owner-pid", str(os.getpid()), "--coordinator-pid", str(os.getpid()),
+        "--repo", "first=repo", "--remote-url", f"first={remote_url}",
+        "--branch", "first=codex/first",
+        "--repo", "second=repo-two", "--remote-url", f"second={remote_url}",
+        "--branch", "second=codex/second",
+    )
+    assert made.returncode == 0, made.stderr
+    trees = {name: checkout(project, name=name) for name in ("first", "second")}
+    for name, tree in trees.items():
+        (tree / f"{name}.txt").write_text(f"{name}\n")
+        git(tree, "add", f"{name}.txt")
+        git(tree, "commit", "-q", "-m", f"publish {name}")
+        git(tree, "push", "-q", "-u", "origin", f"codex/{name}")
+    git(repository, "fetch", "-q", "origin")
+    git(repository, "merge", "-q", "--no-ff", "origin/codex/first", "-m", "land first")
+    git(repository, "merge", "-q", "--no-ff", "origin/codex/second", "-m", "land second")
+    git(repository, "push", "-q", "origin", "main")
+    main = git(repository, "rev-parse", "main").stdout.strip()
+    git(trees["second"], "fetch", "-q", "origin")
+    old_heads = {
+        name: git(tree, "rev-parse", "HEAD").stdout.strip()
+        for name, tree in trees.items()
+    }
+    mark_owner_dead(project)
+    interrupted = recycle(
+        project,
+        # Pinned the way a caller that journaled its plan pins them,
+        # so each journaled base ref is the commit itself.
+        "--base", f"first={main}", "--base", f"second={main}",
+        "--branch", "first=muse-2/first-next",
+        "--branch", "second=muse-2/second-next",
+        env={"WRKSLOTS_TEST_INTERRUPT": "after-recycle-journal"},
+    )
+    assert interrupted.returncode == 86, interrupted.stderr
+    target = {
+        "machine": "testhost",
+        "previous": {"agent": "codex-1", "generation": 1, "task": "task-slot01"},
+        "new_agent": "muse-2",
+        "task": "task-next",
+        "purpose": "the next lane's work",
+        "checkouts": [
+            {
+                "name": name,
+                "old_branch": f"codex/{name}",
+                "old_head": old_heads[name],
+                "new_branch": f"muse-2/{name}-next",
+                "base_ref": main,
+                "base_sha": main,
+            }
+            for name in ("first", "second")
+        ],
+    }
+    fields = (
+        "journal", "slot", "kind", "schema", "actor_pid", "alive",
+        "state", "recover_command", "recycle_target",
+    )
+
+    def reports(
+        python_env: dict[str, str] | None = None,
+        rust_env: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        found = []
+        for run, env in ((_python, python_env), (_rust, rust_env)):
+            result = run(project, "--slot", "slot01", "--format", "json", env=env)
+            assert result.returncode == 0, result.stdout + result.stderr
+            document = cast(dict[str, object], json.loads(result.stdout))
+            rows = cast(list[dict[str, object]], document["interrupted_journals"])
+            assert len(rows) == 1, rows
+            found.append({key: rows[0][key] for key in fields})
+        assert found[0] == found[1]
+        return found[0]
+
+    # The scoped read keeps recycle's boundary in both editions:
+    # every Git call it makes, census included, loses its lazy fetch.
+    python_env, python_log = _recording_git(tmp_path / "python-git")
+    rust_env, rust_log = _recording_git(tmp_path / "rust-git")
+    standing = reports(python_env, rust_env)
+    assert standing["slot"] == "slot01"
+    assert standing["kind"] == "recycle"
+    assert standing["state"] == "interrupted"
+    assert standing["recycle_target"] == target
+    for log in (python_log, rust_log):
+        calls = log.read_text(encoding="utf-8").splitlines()
+        assert calls, f"the scoped status ran no Git through {log}"
+        assert all(call.startswith("1\t") for call in calls), calls
+
+    journal = journal_path(project)
+    valid = journal.read_bytes()
+    # A crash between the event append and the journal write leaves
+    # no file. Both editions read the append-only copy instead of
+    # calling the operation unreadable.
+    journal.unlink()
+    assert reports()["recycle_target"] == target
+    # A symlinked journal is unreadable rather than a pointer status
+    # follows, and its filename names no slot.
+    saved = tmp_path / "valid.journal"
+    saved.write_bytes(valid)
+    journal.symlink_to(saved)
+    linked = reports()
+    assert (linked["slot"], linked["kind"], linked["recycle_target"]) == (
+        None, None, None,
+    )
+    journal.unlink()
+    # A recycle that fails the shape check recovery trusts earns no
+    # target, though the best-effort fields still name it.
+    raw = json.loads(valid)
+    raw["checkouts"][1]["new_branch"] = raw["checkouts"][1]["old_branch"]
+    journal.write_text(json.dumps(raw), encoding="utf-8")
+    malformed = reports()
+    assert (malformed["slot"], malformed["kind"]) == ("slot01", "recycle")
+    assert malformed["recycle_target"] is None
+    # An unreadable journal stays unnamed, so a caller sees the
+    # nulls and refuses rather than filtering the report away.
+    journal.write_text("not json\n", encoding="utf-8")
+    unreadable = reports()
+    assert (unreadable["slot"], unreadable["kind"]) == (None, None)
+    assert unreadable["recycle_target"] is None
+    assert unreadable["state"] == "interrupted"

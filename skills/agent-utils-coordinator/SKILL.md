@@ -96,17 +96,42 @@ being warm helps.
   pull request's reviewer reviews that pull request's later heads (a delta review), when a
   change's author takes a follow-up on that same change (review findings, a rebase, a CI
   failure on that change), or when a same-workstream follow-up is queued to that workstream's
-  warm lane. An agent being idle, or already running, is never a reason to reuse it.
+  warm lane. An agent being idle, or already running, is never a reason to reuse it; idle is a reason to replace it or stop it, since finished lanes leak panes, slots and caches.
 - **Never reuse a context that does not match the task.** Sending an unrelated task to an
   existing agent makes every later turn carry context that does not help, and it pulls that
   agent off its own work. If an earlier agent's context matters to a new task, have it write a
   handoff brief and start the new agent from that brief. Then stop the earlier agent, or let it
   get back to its own work. A stopped session stays resumable by ID.
+- **Fresh context for unrelated work, by a fresh lane or by replacing a finished one.**
+  Name lanes for their harness (`mu-…`, `cl-…`, `cx-…`, `agy-…`), so a roster says what each
+  seat runs without a status call. `agentctl replace NAME --file brief.md` (#3137) is the
+  send you shouldn't make: it ends that lane's session and starts a fresh one, on the same
+  harness or another through `--profile`, with your brief as its first prompt. Only finished
+  lanes by default, because a lane that isn't idle refuses; `--when-idle` waits and `--force`
+  interrupts. Habitual replacement is also what stops the leak, since a finished lane gets
+  reused instead of another worktree being created beside it. `--name NEW` renames the lane for its new task, with rename's chat-binding guard whole.
+  A slotted lane's slot is recycled through wrkslots, caches kept and a fresh branch at
+  the landed ref, though that path still needs its real-lane proof; a fresh lane is for a different
+  repository set, a bigger slot, or a second lane rather than this seat.
 - **Reviewers are allocated per pull request**: one fresh reviewer agent per pull request, or
   one reviewer for a stack where independence allows it (the same stack's related changes,
   never a review that must be independent of the context that reviewer already holds). It
   stays for those later heads and is stopped when the pull request or stack lands or closes.
   Context from one unrelated review is mostly noise for the next.
+
+Replace means what deleting and starting new would mean, with the pane and slot reused as an
+optimisation inside that contract. Every difference is named here:
+
+| State | Delete and start new | Replace |
+|---|---|---|
+| Conversation, goal, background work | Fresh, gone | Fresh, gone |
+| Queued prompts | Stranded-cancelled at stop | Refused until you cancel them or let the old session finish them |
+| Chat bindings, children, designation | Don't follow | Don't follow; `--keep-bindings` opts in |
+| Purpose, progress, landing hold | New or absent | New, cleared, cleared |
+| Pane and tab | A fresh tab | The same seat, unless the launch carries profile environment |
+| Slot and caches | A new slot, cold caches | The same slot; caches stay warm once recycling lands |
+| Manager edges | Recorded from the starter | The old edges stay in this build |
+
 
 ## Span and pacing
 

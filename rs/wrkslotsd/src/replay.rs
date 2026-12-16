@@ -100,6 +100,9 @@ pub(crate) struct PendingOperation {
     /// Storage a create or import journal places, carried from the journal to
     /// the recovery attempt that inherits it.
     storage: Option<AttemptStorage>,
+    /// The next generation a recycle journal's final record promises, when
+    /// the journal has reached one.
+    recycle_terminal: Option<RecycleTerminal>,
 }
 
 /// The slot type and checkout paths one create or import attempt placed or
@@ -166,6 +169,71 @@ impl AttemptStorage {
     }
 }
 
+/// What a recycle's `final_record` proves once ACTIVE shows it: the slot
+/// advanced to the generation after the journaled row, under the new agent,
+/// still owning its checkouts. Storage alone proves nothing for a recycle,
+/// because the old row owned the same paths all along; the generation
+/// advance is the terminal fact. Only these fields travel, since a
+/// heartbeat or an adopt can legitimately rewrite the rest of the row
+/// before a duplicate completion arrives.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RecycleTerminal {
+    generation: u64,
+    agent: String,
+    storage: AttemptStorage,
+}
+
+impl RecycleTerminal {
+    /// Read the proof a recycle journal carries once it records its final
+    /// row. `None` means the journal hasn't reached one or doesn't describe
+    /// this slot's next generation coherently, so no later row can close a
+    /// recovery through it. An absent `slot_type` is `agent`, as Python
+    /// reads records.
+    fn from_journal(operation: &str, slot: &str, journal: &Map<String, Value>) -> Option<Self> {
+        if operation != "recycle" {
+            return None;
+        }
+        let record = journal.get("record")?.as_object()?;
+        let final_record = journal.get("final_record")?.as_object()?;
+        if record.get("slot")?.as_str()? != slot || final_record.get("slot")?.as_str()? != slot {
+            return None;
+        }
+        let generation = final_record.get("generation")?.as_u64()?;
+        let previous = record.get("generation")?.as_u64()?;
+        if previous == 0 || previous.checked_add(1) != Some(generation) {
+            return None;
+        }
+        let agent = final_record.get("agent")?.as_str()?;
+        let slot_type = match final_record.get("slot_type") {
+            None => "agent",
+            Some(value) => value.as_str()?,
+        };
+        if agent.is_empty() || slot_type.is_empty() {
+            return None;
+        }
+        let mut paths = BTreeSet::new();
+        for checkout in final_record.get("checkouts")?.as_array()? {
+            let path = checkout.as_object()?.get("path")?.as_str()?;
+            if path.is_empty() || !paths.insert(path.to_owned()) {
+                return None;
+            }
+        }
+        (!paths.is_empty()).then(|| Self {
+            generation,
+            agent: agent.to_owned(),
+            storage: AttemptStorage {
+                slot_type: slot_type.to_owned(),
+                paths,
+            },
+        })
+    }
+
+    /// Whether `row` is the generation this recycle promised.
+    fn matches(&self, row: &ActiveRecordMeta) -> bool {
+        row.generation == self.generation && row.agent == self.agent && self.storage.owned_by(row)
+    }
+}
+
 /// Stable classes of unfinished lifecycle work understood by the observer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum PendingOperationKind {
@@ -214,6 +282,9 @@ struct CompletedOperation {
     sequence: u64,
     /// Storage of the completed journal, for a recovery that loads it again.
     storage: Option<AttemptStorage>,
+    /// The recycle proof of the completed journal, for the recovery that
+    /// loads it again when a crash kept the file past its completion.
+    recycle_terminal: Option<RecycleTerminal>,
 }
 
 impl CompletedOperation {
@@ -1275,12 +1346,18 @@ const JOURNAL_OPERATIONS: &[&str] = &[
     "ownerless-agent-cache-relocate",
     "recover-absent-validate-rows",
     "recover-absent-agent-row",
+    // A recycle journal is always the singleton, so the default path
+    // in `expected_journal_path` already names it (#3137). It doesn't
+    // join the storage completions below: its terminal condition is the
+    // generation advance its final record promises.
+    "recycle",
 ];
 
 /// Operations whose journal completion is terminal for a recovery attempt when
-/// the slot has an ACTIVE row. Finish and the ownerless cleanups also complete
-/// journals on rollback or refusal paths that keep their storage, so they are
-/// excluded.
+/// an ACTIVE row owns the attempt's storage. Finish and the ownerless cleanups
+/// also complete journals on rollback or refusal paths that keep their storage,
+/// so they are excluded, and a recycle's old row owns its paths all along, so
+/// recycle closes on its final record's generation instead.
 const TERMINAL_COMPLETION_OPERATIONS: &[&str] = &["create", "import-existing"];
 
 fn active_generation(state: &State, slot: &str) -> Option<u64> {
@@ -1443,6 +1520,10 @@ fn apply_operation_progress(event: &Event, state: &mut State) -> Result<(), Obse
     }
     let generation = active_generation(state, &slot);
     let storage = AttemptStorage::from_journal(&operation, journal);
+    // Each progress write replaces the journal marker whole, so the proof
+    // completion sees is the last journal's: a recovery that began before
+    // the final record existed still closes through the write that added it.
+    let recycle_terminal = RecycleTerminal::from_journal(&operation, &slot, journal);
     insert_pending(
         state,
         &journal_path,
@@ -1455,6 +1536,7 @@ fn apply_operation_progress(event: &Event, state: &mut State) -> Result<(), Obse
             journal_sha256: Some(canonical_sha256(&Value::Object(journal.clone()))?),
             event_sha256: event.sha256.clone(),
             storage,
+            recycle_terminal,
         },
     );
     Ok(())
@@ -1488,26 +1570,39 @@ fn apply_operation_completed(event: &Event, state: &mut State) -> Result<(), Obs
             "operation-completed has no pending progress or recovery attempt",
         ));
     }
-    let storage = match pending_journal {
+    let (storage, recycle_terminal) = match pending_journal {
         Some(pending)
             if pending.operation.as_deref() == Some(operation.as_str())
                 && pending.journal_path.as_deref() == Some(journal_path.as_str()) =>
         {
             // The completion closes this physical journal only. Lifecycle
             // attempts have a different terminal condition below.
-            pending.storage
+            (pending.storage, pending.recycle_terminal)
         }
         Some(_) => {
             return Err(ObserverError::invalid(
                 "append-only completion does not match its pending operation",
             ))
         }
+        // A duplicate completion has no pending journal left, so the proof
+        // comes from the completion that first cleared this path.
         None => state
             .completed_operations
             .get(&journal_path)
             .filter(|completed| completed.is(&slot, &operation))
-            .and_then(|completed| completed.storage.clone()),
+            .map(|completed| {
+                (
+                    completed.storage.clone(),
+                    completed.recycle_terminal.clone(),
+                )
+            })
+            .unwrap_or((None, None)),
     };
+    let recovery_key = pending_key(
+        PendingOperationKind::Recovery,
+        &slot,
+        &recovery_suffix(&operation, &journal_path),
+    );
     if TERMINAL_COMPLETION_OPERATIONS.contains(&operation.as_str()) {
         // A create or import completion ends a recovery attempt bound to the
         // same journal only when an ACTIVE row now owns every checkout path
@@ -1518,17 +1613,32 @@ fn apply_operation_completed(event: &Event, state: &mut State) -> Result<(), Obs
         // slot type proves only that its own root was clear. An attempt whose
         // storage is unknown, or a recovery bound elsewhere such as the legacy
         // singleton default, stays pending.
-        let recovery_key = pending_key(
-            PendingOperationKind::Recovery,
-            &slot,
-            &recovery_suffix(&operation, &journal_path),
-        );
         let closed = state.active_records.get(&slot).is_some_and(|row| {
             state
                 .pending_operations
                 .get(&recovery_key)
                 .and_then(|pending| pending.storage.as_ref())
                 .is_some_and(|storage| storage.owned_by(&row.meta))
+        });
+        if closed {
+            state.pending_operations.remove(&recovery_key);
+        }
+    }
+    if operation == "recycle" {
+        // A recycle completion ends a recovery attempt bound to the same
+        // journal only when ACTIVE holds the journaled final record's
+        // generation, under its agent and slot type, owning its checkout
+        // paths. This lives here rather than on the active event because
+        // the shortcut recovery publishes none: a crash after the active
+        // write leaves recovery to verify the row and clear the journal,
+        // and a crash after the completion leaves a duplicate completion.
+        // No final record, or a row still at the old generation, proves
+        // only that a journal was cleared, so the marker stays.
+        let closed = recycle_terminal.as_ref().is_some_and(|terminal| {
+            state
+                .active_records
+                .get(&slot)
+                .is_some_and(|row| terminal.matches(&row.meta))
         });
         if closed {
             state.pending_operations.remove(&recovery_key);
@@ -1541,6 +1651,7 @@ fn apply_operation_completed(event: &Event, state: &mut State) -> Result<(), Obs
             operation,
             sequence: event.sequence,
             storage,
+            recycle_terminal,
         },
     );
     clear_archived_removal_markers(state, &slot);
@@ -1550,9 +1661,10 @@ fn apply_operation_completed(event: &Event, state: &mut State) -> Result<(), Obs
 /// Close lifecycle attempts only after the append-only history proves that the
 /// same generation was archived with removed storage and left ACTIVE. Python's
 /// `operation-completed` means only that a journal was cleared: rollback and
-/// late-refusal paths emit it while deliberately retaining the slot. Create and
-/// import completions that leave an ACTIVE row owning the attempt's storage are
-/// the exception handled in `apply_operation_completed`.
+/// late-refusal paths emit it while deliberately retaining the slot. The
+/// exceptions live in `apply_operation_completed`: create and import
+/// completions that leave an ACTIVE row owning the attempt's storage, and
+/// recycle completions that leave the journaled final record's generation.
 fn clear_archived_removal_markers(state: &mut State, slot: &str) {
     let Some(generation) = state.archived_generations.get(slot).copied() else {
         return;
@@ -1595,6 +1707,7 @@ fn clear_archived_removal_markers(state: &mut State, slot: &str) {
                         journal_sha256: None,
                         event_sha256: pending.event_sha256.clone(),
                         storage: None,
+                        recycle_terminal: None,
                     });
                 }
             }
@@ -1722,6 +1835,7 @@ fn apply_reclaim_started(event: &Event, state: &mut State) -> Result<(), Observe
             journal_sha256: None,
             event_sha256: event.sha256.clone(),
             storage: None,
+            recycle_terminal: None,
         },
     );
     Ok(())
@@ -1821,6 +1935,10 @@ fn apply_recovery_started(event: &Event, state: &mut State) -> Result<(), Observ
             journal_sha256: None,
             event_sha256: event.sha256.clone(),
             storage,
+            // The journal, pending or completed, carries the recycle proof.
+            // This marker may predate the final record, so copying one here
+            // could only go stale.
+            recycle_terminal: None,
         },
     );
     clear_archived_removal_markers(state, slot);
@@ -1877,6 +1995,7 @@ fn apply_retirement_attempted(event: &Event, state: &mut State) -> Result<(), Ob
             journal_sha256: None,
             event_sha256: event.sha256.clone(),
             storage: None,
+            recycle_terminal: None,
         },
     );
     Ok(())

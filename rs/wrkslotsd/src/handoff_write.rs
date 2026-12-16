@@ -512,13 +512,13 @@ pub(crate) fn committed_project_file(path: &Path) -> bool {
                 command.env(key, value);
             }
         }
-        let output = command
+        command
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .output()
-            .ok()?;
+            .env("GIT_CONFIG_SYSTEM", "/dev/null");
+        crate::finish_write::judge_git_network(&mut command, args).ok()?;
+        let output = command.output().ok()?;
         if output.status.success() {
             Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
         } else {

@@ -148,7 +148,7 @@ fn git_output(repo: &Path, args: &[&str]) -> (bool, String, String) {
 }
 
 /// The configured `identity` (#1096) as (name, email); None when absent.
-fn configured_author(config: &Value) -> Option<(String, String)> {
+pub(crate) fn configured_author(config: &Value) -> Option<(String, String)> {
     let section = config.get("identity")?.as_object()?;
     Some((
         section.get("name")?.as_str()?.to_string(),
@@ -246,7 +246,7 @@ fn author_shared_refusal(shared: &str, main_checkout: Option<&Path>) -> String {
 /// linked worktree (#1096). Mirrors `_assert_git_identity_supported`.
 /// The identity caller refuses rather than moving the value; moving it
 /// is the explicit shared-submodule preparation's job (#1435).
-fn assert_author_supported(repositories: &[PathBuf]) -> Result<()> {
+pub(crate) fn assert_author_supported(repositories: &[PathBuf]) -> Result<()> {
     let mut seen: Vec<&PathBuf> = Vec::new();
     for repository in repositories {
         if seen.contains(&repository) {
@@ -309,7 +309,7 @@ fn ensure_worktree_config(repo: &Path) -> Result<()> {
 /// (#1096): `git config --worktree` in the slot's own checkout, plain
 /// `git config` in each populated submodule whose Git directory is
 /// private to the slot. Mirrors `_apply_slot_git_identity`.
-fn apply_author(
+pub(crate) fn apply_author(
     root: &Path,
     created: &[Value],
     author: &(String, String),

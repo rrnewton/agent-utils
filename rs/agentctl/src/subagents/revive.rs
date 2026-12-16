@@ -2724,6 +2724,110 @@ fn check_background_panel(
     )))
 }
 
+/// What a replace does with prompts still queued for the old task
+/// (#3137 agentctl-replace-new-task). The default refuses, because those
+/// prompts must neither contaminate the new context nor vanish silently.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ReplacePending {
+    /// Refuse while any prompt waits, listing each id and its age.
+    #[default]
+    Refuse,
+    /// Set them aside untyped in `cancelled/`, with the reason recorded.
+    Cancel,
+    /// Wait while the old session drains its own queue, then goes idle.
+    FinishFirst,
+}
+
+/// One `agentctl replace` (#3137): the brief a fresh session starts with,
+/// and how that session should launch. The sender header rides beside the
+/// brief, because the first prompt opens with it and the replace preamble
+/// follows it.
+#[derive(Clone, Debug)]
+pub struct ReplaceOptions {
+    /// The new task's brief, exactly as the caller wrote it.
+    pub brief: String,
+    /// The rendered sender header line the first prompt opens with.
+    pub sender_header: String,
+    /// A handoff the caller already has; discard is the default.
+    pub handoff: Option<String>,
+    /// A local interactive profile for the new session, same harness or
+    /// not. Without one, the recorded profile and per-agent overrides stay.
+    pub profile: Option<String>,
+    /// A model override for the new session.
+    pub model: Option<String>,
+    /// A reasoning-effort override for the new session.
+    pub effort: Option<String>,
+    /// What the lane is for now; the brief's first line is the default.
+    pub purpose: Option<String>,
+    /// What happens to prompts queued for the old task.
+    pub pending: ReplacePending,
+    /// Wait for the running turn to end. Without it, and without
+    /// `force`, a lane that isn't already idle refuses: replace is for
+    /// finished lanes lying around, not for work in flight.
+    pub when_idle: bool,
+    /// Interrupt a running turn, stop its background items and discard
+    /// its queued UI input. Prompts in agentctl's queue still need their
+    /// own policy, because they're other senders' work.
+    pub force: bool,
+    /// How long that wait may run.
+    pub wait_idle: Duration,
+    /// The fresh harness's startup deadline.
+    pub startup_timeout: Duration,
+    /// Stop background items the exit would otherwise refuse on.
+    pub stop_background_tasks: bool,
+    /// Discard queued UI inputs the exit would drop without replay.
+    pub discard_queued_input: bool,
+    /// Keep the former tokens, so chat bindings and management edges
+    /// still route to the new session. That's a deviation from deleting
+    /// and starting new, which is why it isn't the default (#3137).
+    pub keep_bindings: bool,
+    /// The new lane's name. Unrelated work should always pass one, with
+    /// the harness prefix the fresh session deserves.
+    pub new_name: Option<String>,
+    /// What the rename does with active chat bindings; refusing is the
+    /// default, exactly as a plain rename does.
+    pub bindings: RenameBindings,
+    /// The caller inspected a quarantined or lost brief, so the journal
+    /// may close (#3137).
+    pub brief_inspected: bool,
+    /// Keep the checkout as it is, rather than recycling the slot.
+    pub keep_checkout: bool,
+    /// The new task's slug, for the slot and its default branch.
+    pub task: Option<String>,
+    /// Per-repository base refs, as `REPO=REF`.
+    pub bases: Vec<String>,
+    /// Per-repository branch names, as `REPO=BRANCH`.
+    pub branches: Vec<String>,
+    /// An exact record generation, when the caller wants the guard.
+    pub expected_token: Option<String>,
+    /// A caller-supplied id for the brief; derived from the fresh session
+    /// when absent, so a rerun queues nothing twice.
+    pub message_id: Option<String>,
+}
+
+/// The harness a lane name's prefix claims, when it claims one. Fresh
+/// lanes are harness-prefixed by convention, so a replace that changes
+/// harness can leave a prefix that lies.
+fn prefixed_harness(name: &str) -> Option<&'static str> {
+    ["mu-", "cl-", "cx-", "agy-"]
+        .iter()
+        .zip(["muse", "claude", "codex", "agy"])
+        .find(|(prefix, _)| name.starts_with(*prefix))
+        .map(|(_, harness)| harness)
+}
+
+/// The warning a replace owes when the name's prefix no longer matches
+/// the harness it starts, or `None` when it still tells the truth.
+fn prefix_warning(name: &str, harness: &str) -> Option<String> {
+    let claimed = prefixed_harness(name)?;
+    (claimed != harness).then(|| {
+        format!(
+            "{name} now runs {harness}, so its harness prefix no longer matches; \
+             pass --name with the right prefix next time, or rename it now"
+        )
+    })
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     pub(super) fn resolve_recovery_target<D: AgentApi + ?Sized>(
         &self,
@@ -5035,7 +5139,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         agent_name: &str,
         startup_timeout: Duration,
     ) -> Result<Value> {
-        self.revive_with_mode(agent_name, false, None, startup_timeout, false, true, None)
+        self.revive_with_mode(
+            agent_name,
+            false,
+            None,
+            startup_timeout,
+            false,
+            true,
+            None,
+            false,
+        )
     }
 
     /// Wait for an idle turn with nothing queued, exit the harness in
@@ -5053,7 +5166,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             wait_timeout,
             false,
             false,
+            false,
             &mut ExitNotes::default(),
+            &|_| Ok(()),
             &|_| Ok(()),
         )
     }
@@ -5066,11 +5181,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         wait_timeout: Duration,
         stop_background_tasks: bool,
         discard_queued_input: bool,
+        // Only a forced replace may clear the draft its own interrupt
+        // returned; a plain restart never clears a human's (#3137).
+        clear_returned_draft: bool,
         notes: &mut ExitNotes,
+        // What each poll's queued prompts mean to the caller. A restart
+        // simply waits for them to drain; a replace applies its pending
+        // policy here, inside the one wait, so a prompt arriving while
+        // the lane finishes is refused or cancelled by name instead of
+        // draining unseen into the old session (#3137 review).
+        on_pending: &dyn Fn(&[(String, Option<u64>)]) -> Result<()>,
         // Persists the captured notes once they are known and before
         // `/exit` is typed: a restart journals them at `exiting`, so an
-        // interruption during the exit loses no list (#2838). The
-        // gentle shutdown persists nothing.
+        // interruption during the exit loses no list (#2838). It runs
+        // under the lifecycle lock after the final idle-and-empty-queue
+        // proof, which is also where a replace preflights its slot, so
+        // no second, weaker poll stands beside this one. The gentle
+        // shutdown persists nothing.
         before_exit: &dyn Fn(&ExitNotes) -> Result<()>,
     ) -> Result<()> {
         let agent_name = record.name.as_str();
@@ -5112,12 +5239,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         let idle = |this: &Self| -> Result<(bool, String)> {
             bound(this)?;
+            // The caller's policy sees this poll's queue first, then
+            // the queue is read again: a policy that cancelled an
+            // arrival has emptied it, and one that refuses has already
+            // returned its own error.
+            match this.pending_prompts(agent_name) {
+                Ok(pending) => on_pending(&pending)?,
+                Err(error) => return Ok((false, format!("queue unreadable: {error}"))),
+            }
             match this.pending_prompts(agent_name) {
                 Ok(pending) if !pending.is_empty() => {
                     return Ok((false, format!("{} prompt(s) queued", pending.len())));
                 }
                 Ok(_) => {}
                 Err(error) => return Ok((false, format!("queue unreadable: {error}"))),
+            }
+            // A harness that died while the wait ran is already out,
+            // once its queue has been judged above. Polling its pane
+            // for an idle status would wait out the whole deadline on
+            // a shell, and typing `/exit` into that shell isn't an
+            // exit at all.
+            if this.revive_liveness(record) == ProcessLiveness::Dead {
+                bound(this)?;
+                return Ok((true, "dead".to_owned()));
             }
             let client = this.workspace_client(record);
             let info = match AgentApi::pane_info(&client, pane) {
@@ -5153,30 +5297,58 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 poll.1
             )));
         }
-        while !poll.0 {
-            if std::time::Instant::now() >= deadline {
+        // The wait and the locked flap check are one loop, because a
+        // caller that asked to wait shouldn't lose to what arrived
+        // during the three seconds between them: a finish-first
+        // prompt queued there is exactly what the wait exists to
+        // drain, and refusing it as "did not stay idle" read as
+        // flaky (#3137 review). A caller that didn't ask to wait
+        // still gets that refusal.
+        let (_lock, detail) = loop {
+            while !poll.0 {
+                if std::time::Instant::now() >= deadline {
+                    return Err(fail(format!(
+                        "'{agent_name}' did not become idle within {wait_timeout:?} (last status {}); nothing was exited",
+                        poll.1
+                    )));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+                poll = idle(self)?;
+            }
+            // Idle twice, seconds apart: Herdr status flaps. A dead
+            // harness doesn't flap, though the locked proof below
+            // still judges its queue again.
+            if poll.1 != "dead" {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            // The agent's lifecycle lock covers the final proof
+            // through the bare shell (#3090). Every managed send and
+            // drain holds it while typing, so no concurrent send can
+            // land between the idle proof and `/exit`. It isn't taken
+            // for the idle wait above, because a queued prompt must
+            // still be able to drain while `--when-idle` waits, and a
+            // re-wait drops it for the same reason.
+            let lock = self.lock(agent_name)?;
+            let (stayed, detail) = idle(self)?;
+            if stayed {
+                break (lock, detail);
+            }
+            if !when_idle {
                 return Err(fail(format!(
-                    "'{agent_name}' did not become idle within {wait_timeout:?} (last status {}); nothing was exited",
-                    poll.1
+                    "'{agent_name}' did not stay idle (status {detail}); nothing was exited"
                 )));
             }
-            std::thread::sleep(Duration::from_millis(250));
-            poll = idle(self)?;
-        }
-        // Idle twice, seconds apart: Herdr status flaps.
-        std::thread::sleep(Duration::from_secs(3));
-        // The agent's lifecycle lock covers the final proof through the
-        // bare shell (#3090). Every managed send and drain holds it
-        // while typing, so no concurrent send can land between the
-        // idle proof and `/exit`. It isn't taken for the idle wait
-        // above, because a queued prompt must still be able to drain
-        // while `--when-idle` waits.
-        let _lock = self.lock(agent_name)?;
-        let (stayed, detail) = idle(self)?;
-        if !stayed {
-            return Err(fail(format!(
-                "'{agent_name}' did not stay idle (status {detail}); nothing was exited"
-            )));
+            drop(lock);
+            poll = (false, detail);
+        };
+        if detail == "dead" {
+            // Already out, with the queue judged and the lifecycle
+            // lock held: the caller's before-exit work (a replace's
+            // slot preflight included) still runs at this same proof,
+            // and no screen, draft or `/exit` stands between them.
+            bound(self)?;
+            before_exit(notes)?;
+            return Ok(());
         }
         // Right before the exit: the harness's own queued UI inputs are
         // not in agentctl's queue and no resume replays them (#2045),
@@ -5198,7 +5370,28 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             discard_queued_input,
             &mut notes.discarded_queued_input,
         )?;
-        check_composer_draft(agent_name, harness, &screen)?;
+        if clear_returned_draft {
+            // Force's interrupt returns queued input to the composer
+            // (#3137); the same consent clears exactly that draft and
+            // proves the composer empty before /exit.
+            let (_, draft, _) = crate::agent_watch::editor_draft(harness, &screen);
+            if let Some(draft) = draft {
+                notes
+                    .discarded_queued_input
+                    .push(format!("composer draft ({})", draft.describe()));
+                for key in crate::submission::CLEAR_ROW_KEYS {
+                    self.client.send_keys(pane, key)?;
+                }
+                let screen = self.client.read(pane, "visible", Some(200)).map_err(|e| {
+                    fail(format!(
+                        "pane unreadable after clearing the returned draft: {e}"
+                    ))
+                })?;
+                check_composer_draft(agent_name, harness, &screen)?;
+            }
+        } else {
+            check_composer_draft(agent_name, harness, &screen)?;
+        }
         // Same screen, same moment: the panel items this exit stops,
         // for a restart (the gentle shutdown captures none).
         if let Some(stopped) = notes.stopped_background_items.as_mut() {
@@ -5265,14 +5458,27 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     fn switch_journal(&self, record: &AgentRecord) -> Option<Value> {
-        fs::read(
-            self.registry
-                .join(".restarts")
-                .join(format!("{}.json", record.token)),
-        )
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|doc| doc["name"] == record.name && doc.get("harness_switch").is_some())
+        self.switch_journal_at(record).map(|(_, doc)| doc)
+    }
+
+    /// The standing switch or replace journal for this name, wherever its
+    /// token filename stands. A crash between the revive minting a new
+    /// token and the journal moving under it must not make the operation
+    /// invisible (#3137 review).
+    fn switch_journal_at(&self, record: &AgentRecord) -> Option<(PathBuf, Value)> {
+        let directory = self.registry.join(".restarts");
+        let exact = directory.join(format!("{}.json", record.token));
+        let mut paths = vec![exact];
+        if let Ok(entries) = fs::read_dir(&directory) {
+            paths.extend(entries.filter_map(|e| e.ok().map(|e| e.path())));
+        }
+        paths.into_iter().find_map(|path| {
+            let doc: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+            ((doc["name"] == record.name
+                || doc["replace"]["new_name"].as_str() == Some(record.name.as_str()))
+                && doc.get("harness_switch").is_some())
+            .then_some((path, doc))
+        })
     }
 
     fn refuse_switch_journal(&self, record: &AgentRecord, action: &str) -> Result<()> {
@@ -5280,6 +5486,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let target = doc["harness_switch"]["harness"]
                 .as_str()
                 .unwrap_or_default();
+            // A same-harness replace (#3137) leaves the harness name
+            // unchanged, so comparing harnesses can't fence it. Any
+            // standing replace journal refuses, and only the replace
+            // that wrote it may revive through it.
+            if doc.get("replace").is_some_and(Value::is_object) {
+                return Err(fail(format!(
+                    "agent '{}' has an interrupted replace; rerun that replace instead of {action}",
+                    record.name
+                )));
+            }
             if record.harness != target {
                 return Err(fail(format!(
                     "agent '{}' has an interrupted harness switch to {target}; rerun that switch instead of {action}",
@@ -5288,6 +5504,75 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         Ok(())
+    }
+
+    /// The pane a fresh session may take over in place, or a refusal
+    /// naming what the record actually is (#3090, #3137). Headless work
+    /// that should continue under a handoff is `turnover`, and a cloud,
+    /// tmux, relay or unrecognised pane has no same-pane reuse to build on.
+    fn fresh_pane(&self, record: &AgentRecord, verb: &str) -> Result<String> {
+        if record.mode == "headless" {
+            return Err(fail(format!(
+                "{verb} doesn't support a headless agent yet; `agentctl turnover {}` \
+                 continues its work in a fresh session under a handoff, and a new task \
+                 needs a fresh lane",
+                record.name
+            )));
+        }
+        if record.agentcloud.is_some()
+            || record.mode != "interactive"
+            || !matches!(record.adapter.as_str(), "herdr" | "herdr-pane")
+            || record.backend != "herdr"
+        {
+            return Err(fail(format!(
+                "{verb} supports a local interactive Herdr pane only, not this \
+                 {} {} record on the {} backend",
+                record.mode, record.harness, record.backend
+            )));
+        }
+        if !matches!(record.harness.as_str(), "muse" | "claude" | "codex" | "agy") {
+            return Err(fail(format!(
+                "{verb} supports Muse, Claude Code, Codex and agy, not {:?}",
+                record.harness
+            )));
+        }
+        record.pane_id.clone().ok_or_else(|| {
+            fail(format!(
+                "agent '{}' has no recorded pane for {verb}",
+                record.name
+            ))
+        })
+    }
+
+    /// A named local interactive profile, checked against the record.
+    /// `distinct` is the switch's rule; a replace takes the same harness
+    /// gladly, since starting fresh is the point either way.
+    fn fresh_profile(
+        &self,
+        record: &AgentRecord,
+        profile_name: &str,
+        distinct: bool,
+    ) -> Result<crate::profiles::LaunchProfile> {
+        let cwd = fs::canonicalize(&record.cwd)
+            .map_err(|_| fail("recorded starting directory is unavailable"))?;
+        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
+        let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
+        let profile = profiles
+            .get(profile_name)
+            .ok_or_else(|| fail(format!("launch profile {profile_name:?} is not defined")))?;
+        if profile.cloud.is_some() || profile.mode != "interactive" {
+            return Err(fail("target profile must name a local interactive harness"));
+        }
+        const TUI: [&str; 4] = ["muse", "claude", "codex", "agy"];
+        if !TUI.contains(&profile.harness.as_str())
+            || (distinct && record.harness == profile.harness)
+        {
+            return Err(fail(format!(
+                "harness switch supports distinct local TUI pairs among muse, claude, codex and agy, not {:?} to {:?}",
+                record.harness, profile.harness
+            )));
+        }
+        Ok(profile.clone())
     }
 
     /// Plan a cross-harness in-place switch (#3090
@@ -5307,40 +5592,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {agent_name:?} was replaced since it was read; nothing changed"
             )));
         }
-        if record.agentcloud.is_some()
-            || record.mode != "interactive"
-            || !matches!(record.adapter.as_str(), "herdr" | "herdr-pane")
-            || record.backend != "herdr"
-        {
-            return Err(fail(
-                "harness switch supports a local interactive pane only",
-            ));
-        }
-        let Some(pane) = record.pane_id.clone() else {
-            return Err(fail(format!(
-                "agent '{agent_name}' has no recorded pane to switch in"
-            )));
-        };
-        let cwd = fs::canonicalize(&record.cwd)
-            .map_err(|_| fail("recorded starting directory is unavailable"))?;
-        let root = crate::profiles::configuration_root(&cwd, &self.registry, false)?;
-        let (_, profiles) = crate::profiles::load_profiles(&root, false)?;
-        let profile = profiles
-            .get(profile_name)
-            .ok_or_else(|| fail(format!("launch profile {profile_name:?} is not defined")))?;
-        if profile.cloud.is_some() || profile.mode != "interactive" {
-            return Err(fail("target profile must name a local interactive harness"));
-        }
-        const TUI: [&str; 4] = ["muse", "claude", "codex", "agy"];
-        if !TUI.contains(&record.harness.as_str())
-            || !TUI.contains(&profile.harness.as_str())
-            || record.harness == profile.harness
-        {
-            return Err(fail(format!(
-                "harness switch supports distinct local TUI pairs among muse, claude, codex and agy, not {:?} to {:?}",
-                record.harness, profile.harness
-            )));
-        }
+        let pane = self.fresh_pane(&record, "a harness switch")?;
+        let profile = self.fresh_profile(&record, profile_name, true)?;
         Ok(json!({
             "name": agent_name,
             "action": "harness-switch-plan",
@@ -5355,11 +5608,785 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "keeps": ["name", "pane", "tab", "queue", "slot", "edges",
                       "chat channel and thread bindings by former token"],
             "loses": ["native conversation", "background shells",
-                      "monitors", "session crons", "goal session"],
+                      "monitors", "session crons", "goal"],
             "conversation": "fresh with handoff brief",
             "token": "new generation; old token kept in former_tokens",
             "apply": "rerun without --dry-run; the journal carries the target profile and old record before exit",
         }))
+    }
+
+    /// What this replace's recycle must look like, taken from the
+    /// preflight's own plan (#3137): the slot and machine, the
+    /// previous agent, generation and task, the new agent, task and
+    /// purpose, and for every checkout its old branch and head beside
+    /// the fresh branch and the exact base commit. The preflight
+    /// carries all of it, so the journal records all of it. The real
+    /// run pins those commits and branches, so a base ref that moves
+    /// during the exit can't quietly change what this operation
+    /// meant, and both later judgements can hold what they find to
+    /// the whole plan: recognition holds the row to it, and recovery
+    /// holds a standing journal's `recycle_target` to it, because a
+    /// row still at the starting generation doesn't say whose
+    /// recycle that journal is.
+    fn slot_plan(
+        preflight: &Value,
+        generation: i64,
+        slot: &str,
+        new_agent: &str,
+        task: &str,
+        purpose: &str,
+    ) -> Result<Value> {
+        if preflight["previous"]["generation"].as_i64() != Some(generation) {
+            return Err(fail(format!(
+                "the recycle preflight judged generation {}, not the generation {generation} the status row read; no recycle was started",
+                preflight["previous"]["generation"]
+            )));
+        }
+        // The answer has to be about the recycle this call asked for,
+        // or the journal would pin somebody else's plan as its own.
+        for (key, want) in [
+            ("slot", slot),
+            ("agent", new_agent),
+            ("task", task),
+            ("purpose", purpose),
+        ] {
+            if preflight[key].as_str() != Some(want) {
+                return Err(fail(format!(
+                    "the recycle preflight judged {key} {}, not {want:?}; no recycle was started",
+                    preflight[key]
+                )));
+            }
+        }
+        if preflight["generation"].as_i64() != Some(generation + 1) {
+            return Err(fail(format!(
+                "the recycle preflight lands on generation {}, not one past {generation}; no recycle was started",
+                preflight["generation"]
+            )));
+        }
+        let text = |value: &Value, what: &str| {
+            value
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| fail(format!("the recycle preflight has no {what}")))
+        };
+        let machine = text(&preflight["machine"], "machine")?;
+        let previous = json!({
+            "agent": text(&preflight["previous"]["agent"], "previous agent")?,
+            "generation": generation,
+            "task": text(&preflight["previous"]["task"], "previous task")?,
+        });
+        let checkouts = preflight["checkouts"]
+            .as_array()
+            .filter(|checkouts| !checkouts.is_empty())
+            .ok_or_else(|| fail("the recycle preflight named no checkouts"))?;
+        let mut planned = Vec::new();
+        for checkout in checkouts {
+            let field = |key: &str| {
+                checkout[key]
+                    .as_str()
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| {
+                        fail(format!(
+                            "the recycle preflight's checkout plan has no {key}: {checkout}"
+                        ))
+                    })
+            };
+            let name = field("name")?;
+            if planned
+                .iter()
+                .any(|planned: &Value| planned["name"].as_str() == Some(name))
+            {
+                return Err(fail(format!(
+                    "the recycle preflight planned checkout {name} twice; no recycle was started"
+                )));
+            }
+            planned.push(json!({
+                "name": name, "old_branch": field("old_branch")?,
+                "old_head": field("old_head")?, "branch": field("branch")?,
+                "base_ref": field("base_ref")?, "base_sha": field("base_sha")?,
+            }));
+        }
+        Ok(json!({
+            "slot": slot, "machine": machine, "generation": generation,
+            "previous": previous, "agent": new_agent, "task": task,
+            "purpose": purpose, "checkouts": planned,
+        }))
+    }
+
+    /// Whether `row` is exactly the recycle `plan` describes, finished:
+    /// one generation on, unbound, under the new agent and task, with
+    /// every checkout on its planned branch at its planned base commit.
+    fn row_matches_slot_plan(row: &Value, plan: &Value, new_agent: &str, task: &str) -> bool {
+        let Some(starting) = plan["generation"].as_i64() else {
+            return false;
+        };
+        let (Some(planned), Some(checkouts)) =
+            (plan["checkouts"].as_array(), row["checkouts"].as_array())
+        else {
+            return false;
+        };
+        row["generation"].as_i64() == Some(starting + 1)
+            && row["agent"].as_str() == Some(new_agent)
+            && row["task"].as_str() == Some(task)
+            // A plan recorded before it carried these still recognizes
+            // its finished row; recovery below is stricter, because
+            // it acts on a journal rather than believing a row.
+            && plan["machine"]
+                .as_str()
+                .is_none_or(|machine| row["machine"].as_str() == Some(machine))
+            && plan["purpose"]
+                .as_str()
+                .is_none_or(|purpose| row["purpose"].as_str() == Some(purpose))
+            && row["owner"].is_null()
+            && !planned.is_empty()
+            && planned.len() == checkouts.len()
+            && planned.iter().all(|want| {
+                checkouts.iter().any(|got| {
+                    got["name"] == want["name"]
+                        && got["branch"] == want["branch"]
+                        && got["start_point"] == want["base_sha"]
+                        && got["head"] == want["base_sha"]
+                })
+            })
+    }
+
+    /// Whether a standing journal's `recycle_target` is this
+    /// replace's own recycle, whole (#3137 review). Wrkslots reports
+    /// the journaled plan itself for a recycle that passes the shape
+    /// check recovery trusts, and null for everything else, so a
+    /// null target matches nothing here. The comparison takes the
+    /// machine (the plan's, and the status row's too, since another
+    /// shard can hold the same slot name), the previous agent,
+    /// generation and task, the new agent, task and purpose, and
+    /// every checkout's old branch and head, new branch and exact
+    /// base commit, one for one. `base_ref` isn't compared with the
+    /// preflight's ref: the real run pins `--base name=<base_sha>`,
+    /// so its own journal records that commit as the ref, and the
+    /// check requires exactly that instead. A plan recorded before
+    /// it carried the previous identity can't prove a journal its
+    /// own, so it recovers nothing.
+    pub(super) fn recycle_target_matches_plan(
+        target: &Value,
+        plan: &Value,
+        row: &Value,
+        slot: &str,
+        new_agent: &str,
+        task: &str,
+    ) -> bool {
+        fn text(value: &Value) -> Option<&str> {
+            value.as_str().filter(|text| !text.is_empty())
+        }
+        if !target.is_object()
+            || text(&plan["slot"]) != Some(slot)
+            || text(&plan["agent"]) != Some(new_agent)
+            || text(&plan["task"]) != Some(task)
+        {
+            return false;
+        }
+        let (Some(starting), Some(machine), Some(purpose), Some(was), Some(was_task)) = (
+            plan["generation"].as_i64(),
+            text(&plan["machine"]),
+            text(&plan["purpose"]),
+            text(&plan["previous"]["agent"]),
+            text(&plan["previous"]["task"]),
+        ) else {
+            return false;
+        };
+        if text(&target["machine"]) != Some(machine)
+            || text(&row["machine"]) != Some(machine)
+            || text(&target["previous"]["agent"]) != Some(was)
+            || target["previous"]["generation"].as_i64() != Some(starting)
+            || plan["previous"]["generation"].as_i64() != Some(starting)
+            || text(&target["previous"]["task"]) != Some(was_task)
+            || text(&target["new_agent"]) != Some(new_agent)
+            || text(&target["task"]) != Some(task)
+            || text(&target["purpose"]) != Some(purpose)
+        {
+            return false;
+        }
+        let (Some(planned), Some(checkouts)) =
+            (plan["checkouts"].as_array(), target["checkouts"].as_array())
+        else {
+            return false;
+        };
+        if planned.is_empty() || planned.len() != checkouts.len() {
+            return false;
+        }
+        let mut used = vec![false; checkouts.len()];
+        planned.iter().all(|want| {
+            // Every planned field has to be real text first, or a
+            // malformed target's nulls could match an old plan's
+            // missing fields.
+            if ["name", "old_branch", "old_head", "branch", "base_sha"]
+                .iter()
+                .any(|key| text(&want[*key]).is_none())
+            {
+                return false;
+            }
+            let found = checkouts.iter().enumerate().find(|(index, got)| {
+                !used[*index]
+                    && got["name"] == want["name"]
+                    && got["old_branch"] == want["old_branch"]
+                    && got["old_head"] == want["old_head"]
+                    && got["new_branch"] == want["branch"]
+                    && got["base_sha"] == want["base_sha"]
+                    && got["base_ref"] == want["base_sha"]
+            });
+            match found {
+                Some((index, _)) => {
+                    used[index] = true;
+                    true
+                }
+                None => false,
+            }
+        })
+    }
+
+    /// The standing journals a status document leaves this slot to
+    /// answer for, or a refusal (#3137 review). The document lists
+    /// every outstanding journal, not just this slot's, so a report
+    /// naming another slot is that slot's business. A report naming
+    /// none isn't: wrkslots still reports a journal it couldn't
+    /// parse, with `slot` and `kind` both null, and dropping it
+    /// would let a row that looks finished launch into a slot with
+    /// an unreadable journal standing. A document with no
+    /// `interrupted_journals` array proves nothing either way, so it
+    /// refuses for the same reason.
+    pub(super) fn standing_journals<'a>(document: &'a Value, slot: &str) -> Result<Vec<&'a Value>> {
+        let reports = document["interrupted_journals"].as_array().ok_or_else(|| {
+            fail(format!(
+                "wrkslots status for slot {slot} carried no interrupted_journals \
+                 array, so this replace can't tell what journals stand; it won't \
+                 recycle or launch into the slot on that reading"
+            ))
+        })?;
+        let mut standing = Vec::new();
+        for report in reports {
+            match report["slot"].as_str().filter(|name| !name.is_empty()) {
+                Some(name) if name == slot => standing.push(report),
+                Some(_) => {}
+                None => {
+                    return Err(fail(format!(
+                        "wrkslots status reports a standing journal it can't name a \
+                         slot for ({}: {}), so this replace can't prove it isn't slot \
+                         {slot}'s; it won't recycle or launch into the slot until that \
+                         journal is dealt with",
+                        report["journal"].as_str().unwrap_or("unnamed"),
+                        report["reason"].as_str().unwrap_or("no reason reported")
+                    )));
+                }
+            }
+        }
+        Ok(standing)
+    }
+
+    /// Record one more fact in the standing replace journal, or stop.
+    ///
+    /// The journal is the operation record a crash needs, so a read or
+    /// parse failure must never become a stub holding only the newest
+    /// field, and a failed write must never read as a durable one
+    /// (#3137 review). The original stands untouched when this
+    /// refuses, which leaves a rerun something whole to resume from.
+    pub(super) fn record_in_replace_journal(
+        journal_path: &Path,
+        what: &str,
+        record: impl FnOnce(&mut Value),
+    ) -> Result<()> {
+        let bytes = fs::read(journal_path).map_err(|error| {
+            fail(format!(
+                "the replace journal couldn't be read to record {what} ({error}); \
+                 it stands as it was, and a rerun resumes from it"
+            ))
+        })?;
+        let mut doc: Value = serde_json::from_slice(&bytes).map_err(|error| {
+            fail(format!(
+                "the replace journal couldn't be parsed to record {what} ({error}); \
+                 it stands as it was, and a rerun resumes from it"
+            ))
+        })?;
+        if !doc["replace"].is_object() {
+            return Err(fail(format!(
+                "the replace journal carries no replace record to add {what} to; \
+                 it stands as it was"
+            )));
+        }
+        record(&mut doc);
+        agent::atomic_json(journal_path, &doc)
+    }
+
+    /// Finish one interrupted recycle of `slot` through wrkslots'
+    /// `recover`, surfacing its refusal rather than discarding it.
+    fn recover_recycle_journal(executable: &Path, project: &Path, slot: &str) -> Result<()> {
+        let output = std::process::Command::new(executable)
+            .arg("--project-root")
+            .arg(project)
+            .args([
+                "recover",
+                "--coordinator-pid",
+                &std::process::id().to_string(),
+                "--coordinator-authorized",
+                "--slot",
+                slot,
+            ])
+            .current_dir(project)
+            .env("NO_COLOR", "1")
+            .output()
+            .map_err(|e| fail(format!("recovering slot {slot}'s recycle failed: {e}")))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(fail(format!(
+            "wrkslots wouldn't recover slot {slot}'s interrupted recycle, so the replace won't launch into it: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
+
+    /// Recycle the lane's slot through wrkslots, which owns checkout
+    /// identity, cleanliness and salvage (#3137). Agentctl never runs git
+    /// in somebody's slot.
+    /// `plan` is what the preflight judged and the journal recorded
+    /// (see `slot_plan`), so a real run pins the same commits and
+    /// branches and can tell this replace's own finished recycle from
+    /// a row other work left behind. A preflight returns the plan it
+    /// judged beside wrkslots' answer; `recovered` bounds journal
+    /// recovery to one pass.
+    fn recycle_slot(
+        &self,
+        record: &AgentRecord,
+        options: &ReplaceOptions,
+        preflight: bool,
+        plan: Option<&Value>,
+        recovered: bool,
+    ) -> Result<(Value, Option<Value>)> {
+        let slot = record.slot.as_deref().unwrap_or_default();
+        let project = record
+            .slot_project
+            .clone()
+            .map(PathBuf::from)
+            .or_else(|| discovered_slot_project(Path::new(&record.cwd)))
+            .ok_or_else(|| fail(format!("slot {slot} has no project root to recycle in")))?;
+        let executable = project_wrkslots(&self.registry)
+            .ok_or_else(|| fail("no wrkslots found to recycle the slot"))?;
+        // A local status read, never slot-blockers: that command fetches,
+        // and recycle does no network (#3137). The shared helper spells
+        // it `--wait-lock 30 status --slot SLOT --format json` and
+        // retries a busy lock; a hand-rolled `status --json` isn't a
+        // wrkslots command at all, and it also swallowed the refusal
+        // into an empty row.
+        let (row, document) = crate::restore::slot_row_with_document(
+            &crate::restore::SystemHost,
+            &executable,
+            &project,
+            slot,
+        )?;
+        let generation = row["generation"]
+            .as_i64()
+            .ok_or_else(|| fail(format!("slot {slot} generation unreadable")))?;
+        let new_agent = options.new_name.as_deref().unwrap_or(&record.name);
+        let task = options.task.clone().unwrap_or_else(|| {
+            new_agent
+                .split_once('-')
+                .map_or(new_agent.to_owned(), |(_, rest)| rest.to_owned())
+        });
+        let finished =
+            plan.is_some_and(|plan| Self::row_matches_slot_plan(&row, plan, new_agent, &task));
+        // Journals first, before the row is believed (#3137 review).
+        // A recycle interrupted after ACTIVE landed leaves a row that
+        // looks finished beside a standing journal, and only
+        // `recover` runs wrkslots' post-ACTIVE judgement of the tree.
+        // The typed `interrupted_journals` reports decide, never the
+        // refusal's prose: a refused recycle's remedy always names
+        // `wrkslots recycle`, so text sniffing matched a finish
+        // journal and recovered somebody else's removal. Only this
+        // operation's own recycle is its to recover, and the row
+        // can't say that: somebody who recycles the same slot during
+        // the downtime, for another task on other branches, and stops
+        // before ACTIVE lands leaves one interrupted recycle journal
+        // beside a row still at the starting generation, which is
+        // exactly the shape our own crash leaves. Status carries the
+        // journal's target now, so the target has to match the plan
+        // this replace journalled, whole, with the row still at the
+        // starting generation or at the planned finish. A journal
+        // status couldn't name a slot for refuses in
+        // `standing_journals`, before any of this.
+        let journals = Self::standing_journals(&document, slot)?;
+        if let Some(journal) = journals.first() {
+            let kind = journal["kind"].as_str().unwrap_or("unknown");
+            let state = journal["state"].as_str().unwrap_or("unknown");
+            let target = &journal["recycle_target"];
+            let own_target = plan.is_some_and(|plan| {
+                Self::recycle_target_matches_plan(target, plan, &row, slot, new_agent, &task)
+            });
+            let own_recycle = kind == "recycle"
+                && state == "interrupted"
+                && journals.len() == 1
+                && own_target
+                && plan.is_some_and(|plan| {
+                    plan["generation"].as_i64() == Some(generation) || finished
+                });
+            if own_recycle && !recovered {
+                Self::recover_recycle_journal(&executable, &project, slot)?;
+                return self.recycle_slot(record, options, preflight, plan, true);
+            }
+            let why = if kind != "recycle" {
+                "it isn't a recycle at all"
+            } else if !target.is_object() {
+                "status couldn't validate its recycle_target, which stands null, \
+                 so nothing proves whose recycle it is"
+            } else if plan.is_none() {
+                "this replace journalled no slot plan to hold its recycle_target to"
+            } else if !own_target {
+                "its recycle_target doesn't match the plan this replace journalled, \
+                 so it's a recycle somebody else started"
+            } else if state != "interrupted" {
+                "its actor hasn't been proved dead"
+            } else if recovered {
+                "it still stands after recover ran once"
+            } else {
+                "the row beside it is neither at the plan's starting generation \
+                 nor at its planned finish, or it isn't the only journal standing"
+            };
+            return Err(fail(format!(
+                "slot {slot} holds {} standing journal(s), the first a {state} {kind} ({}), \
+                 and {why}; this replace won't {} it, because finishing another operation \
+                 isn't replace's consent to give. Run 'wrkslots recover --coordinator-pid \
+                 PID --slot {slot}' if that operation should finish, then rerun the replace",
+                journals.len(),
+                journal["journal"].as_str().unwrap_or("unnamed"),
+                if recovered {
+                    "recover"
+                } else {
+                    "launch into the slot or recover"
+                }
+            )));
+        }
+        // A recycle this replace already finished, same name included,
+        // with no journal standing: the row matches the whole plan the
+        // preflight judged. A rerun's preflight recognizes it here too,
+        // because wrkslots would only refuse the unbound row this
+        // operation itself left. A journal with no recorded plan
+        // proves nothing, so it recognizes nothing and wrkslots judges
+        // the row itself.
+        if finished {
+            return Ok((
+                json!({"slot": slot, "generation": generation, "recognized": true}),
+                None,
+            ));
+        }
+        // The plan's purpose, once one stands: the journal a crash
+        // leaves has to carry the purpose the plan recorded, or its
+        // own target wouldn't match.
+        let purpose = plan
+            .and_then(|plan| plan["purpose"].as_str())
+            .map(str::to_owned)
+            .or_else(|| {
+                control::resolve_purpose(options.purpose.as_deref(), None, Some(&options.brief))
+            })
+            .unwrap_or_else(|| task.clone());
+        let mut command = std::process::Command::new(&executable);
+        command.arg("--project-root").arg(&project).args([
+            "recycle",
+            slot,
+            "--agent",
+            &record.name,
+            "--to-agent",
+            new_agent,
+            "--task",
+            &task,
+            "--purpose",
+            &purpose,
+            "--expected-generation",
+            &generation.to_string(),
+            "--coordinator-authorized",
+            "--coordinator-pid",
+            &std::process::id().to_string(),
+            "--json",
+        ]);
+        if preflight {
+            command.arg("--preflight");
+        }
+        if let Some(pane) = &record.pane_id {
+            // A capture that fails refuses by name rather than dropping
+            // the flags: a preflight without them can pass while the
+            // real census refuses the exited lane's own shell.
+            let shell = self.client.pane_shell_identity(pane).map_err(|error| {
+                fail(format!(
+                    "the pane shell of {} couldn't be captured ({error}), so wrkslots' \
+                     slot-use census couldn't be told which shell is the lane's own; \
+                     no recycle was started",
+                    record.name
+                ))
+            })?;
+            command.args([
+                "--allow-shell-pid",
+                &shell.pid.to_string(),
+                "--allow-shell-start-ticks",
+                &shell.starttime_ticks.to_string(),
+                "--allow-shell-boot-id",
+                &shell.boot_id,
+                "--allow-shell-executable-device",
+                &shell.executable_device.to_string(),
+                "--allow-shell-executable-inode",
+                &shell.executable_inode.to_string(),
+            ]);
+        }
+        // A journalled plan pins every checkout's exact base commit
+        // and branch, defaults included; only a first preflight takes
+        // the caller's refs as they stand.
+        if let Some(checkouts) = plan.and_then(|plan| plan["checkouts"].as_array()) {
+            for checkout in checkouts {
+                command.args([
+                    "--base",
+                    &format!(
+                        "{}={}",
+                        checkout["name"].as_str().unwrap_or_default(),
+                        checkout["base_sha"].as_str().unwrap_or_default()
+                    ),
+                ]);
+            }
+            for checkout in checkouts {
+                command.args([
+                    "--branch",
+                    &format!(
+                        "{}={}",
+                        checkout["name"].as_str().unwrap_or_default(),
+                        checkout["branch"].as_str().unwrap_or_default()
+                    ),
+                ]);
+            }
+        } else {
+            for base in &options.bases {
+                command.args(["--base", base]);
+            }
+            for branch in &options.branches {
+                command.args(["--branch", branch]);
+            }
+        }
+        let output = command
+            .current_dir(&project)
+            .env("NO_COLOR", "1")
+            .output()
+            .map_err(|e| fail(format!("recycling slot {slot} failed: {e}")))?;
+        // A recycle that crashed mid-run leaves its own journal, which
+        // the next pass's typed check above recovers once. The failed
+        // run's own output can't say that happened: a crash may print
+        // nothing, and a refusal's JSON carries only a broad
+        // `refusal_class` ("operator" covers a dirty tree too) beside
+        // prose. So the status document decides whether a second pass
+        // is warranted at all, and a dirty tree keeps its one refusal.
+        // The same typed check decides here, slotless and unreadable
+        // journals included: a crash after ACTIVE whose journal
+        // status can't read has to reach the second pass and refuse
+        // there, not read as one more recycle refusal beside a row a
+        // rerun might then believe.
+        if !output.status.success() && !preflight && !recovered && plan.is_some() {
+            let journalled = crate::restore::slot_status_document(
+                &crate::restore::SystemHost,
+                &executable,
+                &project,
+                slot,
+            )
+            .is_ok_and(|document| {
+                Self::standing_journals(&document, slot)
+                    .map_or(true, |journals| !journals.is_empty())
+            });
+            if journalled {
+                return self.recycle_slot(record, options, false, plan, false);
+            }
+        }
+        if !output.status.success() {
+            return Err(fail(format!(
+                "recycling slot {slot} refused{}: {}{}",
+                if preflight {
+                    " at preflight, so no recycle was started and the session wasn't \
+                     exited for it"
+                } else {
+                    ", and the old session has already ended"
+                },
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+        let answer: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+            fail(format!(
+                "wrkslots recycle of slot {slot} succeeded but printed no JSON ({error}); \
+                 rerun the replace, which will judge the row against its journalled plan"
+            ))
+        })?;
+        let judged = if preflight {
+            Some(Self::slot_plan(
+                &answer, generation, slot, new_agent, &task, &purpose,
+            )?)
+        } else {
+            None
+        };
+        Ok((answer, judged))
+    }
+
+    /// Plan a replace, changing nothing.
+    pub fn replace_plan(&self, name: &str, options: &ReplaceOptions) -> Result<Value> {
+        let record = self.load(name)?;
+        if options
+            .expected_token
+            .as_deref()
+            .is_some_and(|expected| !token_matches(expected, &record.token))
+        {
+            return Err(fail(format!(
+                "agent {name:?} was replaced since it was read; nothing changed"
+            )));
+        }
+        let pane = self.fresh_pane(&record, "replace")?;
+        record.input_allowed()?;
+        if record.lifecycle != "running" {
+            return Err(fail(format!(
+                "{name}'s lifecycle is {}, not running",
+                record.lifecycle
+            )));
+        }
+        if !options.keep_bindings && self.designated_coordinator()?.as_deref() == Some(name) {
+            return Err(fail(format!(
+                "{name} is this registry's designated coordinator; hand the designation over first, or pass --keep-bindings"
+            )));
+        }
+        let status = if self.revive_liveness(&record) == ProcessLiveness::Dead {
+            "dead".to_owned()
+        } else {
+            let client = self.workspace_client(&record);
+            AgentApi::pane_info(&client, &pane)
+                .map_or_else(|e| format!("unreadable ({e})"), |i| i.status)
+        };
+        if !matches!(status.as_str(), "idle" | "done" | "dead")
+            && !options.force
+            && !options.when_idle
+        {
+            return Err(fail(format!(
+                "{name} isn't idle (status {status}), and replace is for finished lanes; --when-idle waits, --force interrupts"
+            )));
+        }
+        let profile_name = options.profile.clone().or_else(|| record.profile.clone());
+        let profile = profile_name
+            .as_deref()
+            .map(|profile| self.fresh_profile(&record, profile, false))
+            .transpose()?;
+        let harness = profile
+            .as_ref()
+            .map_or_else(|| record.harness.clone(), |p| p.harness.clone());
+        if let Some(model) = &options.model {
+            crate::profiles::validate_model(&harness, model)?;
+        }
+        if let Some(effort) = &options.effort {
+            crate::profiles::validate_effort(&harness, effort)?;
+        }
+        let waiting = self.replace_waiting(&record, None)?;
+        if !waiting.is_empty() && options.pending == ReplacePending::Refuse {
+            return Err(self.pending_refusal(name, &waiting));
+        }
+        let environment = profile.as_ref().is_some_and(|p| !p.environment.is_empty())
+            || (options.profile.is_none() && !record.environment_names.is_empty());
+        Ok(json!({
+            "name": name,
+            "action": "replace-plan",
+            "dry_run": true,
+            "from": {"harness": record.harness, "profile": record.profile,
+                     "session": record.effective_native_session().map(|n| n.value)
+                        .or_else(|| record.session_value.clone())},
+            "to": {"harness": harness, "profile": profile_name,
+                   "model": options.model.clone().or_else(|| {
+                        if options.profile.is_some() {
+                            profile.as_ref().and_then(|p| p.model.clone())
+                        } else {
+                            record.declared_model().or_else(|| profile.as_ref().and_then(|p| p.model.clone()))
+                        }
+                   }),
+                   "reasoning_effort": options.effort.clone().or_else(|| {
+                        if options.profile.is_some() {
+                            profile.as_ref().and_then(|p| p.reasoning_effort.clone())
+                        } else {
+                            record.reasoning_effort.clone().or_else(|| profile.as_ref().and_then(|p| p.reasoning_effort.clone()))
+                        }
+                   })},
+            "status": status,
+            "new_name": options.new_name,
+            "rename": options.new_name.as_ref().map(|new| {
+                format!("{name} becomes {new}, tab label with it")
+            }),
+            "pane_id": pane,
+            "tab_id": record.tab_id,
+            "workspace_id": record.workspace_id,
+            "slot": record.slot,
+            "presentation": if environment {
+                "a fresh tab, because the launch carries profile environment a reused shell cannot receive"
+            } else { "the same pane and tab" },
+            "keeps": if options.keep_bindings {
+                json!(["name", "slot", "working directory", "chat bindings by former token"])
+            } else {
+                json!(["name", "slot", "working directory"])
+            },
+            "loses": ["native conversation", "goal", "background shells",
+                      "monitors", "session crons", "progress metric", "landing hold"],
+            "conversation": if options.handoff.is_some() {
+                "fresh, with the caller's handoff before the brief"
+            } else { "fresh, brief only; the old conversation is discarded" },
+            "pending": waiting.iter().map(|(id, at)| json!({"message_id": id, "queued_at_ms": at})).collect::<Vec<_>>(),
+            "pending_policy": format!("{:?}", options.pending),
+            "warnings": prefix_warning(name, &harness).into_iter().collect::<Vec<_>>(),
+            "token": if options.keep_bindings { "new generation; former tokens kept, so chat bindings still route" } else { "new generation; former tokens severed, as a delete would leave them" },
+            "apply": "rerun without --dry-run; the journal carries the brief before exit",
+        }))
+    }
+
+    /// Prompts queued for the old task, the replace's own brief aside.
+    fn replace_waiting(
+        &self,
+        record: &AgentRecord,
+        brief_id: Option<&str>,
+    ) -> Result<Vec<(String, Option<u64>)>> {
+        Ok(self
+            .pending_prompts(&record.name)?
+            .into_iter()
+            .filter(|(id, _)| Some(id.as_str()) != brief_id)
+            .collect())
+    }
+
+    fn pending_refusal(&self, name: &str, waiting: &[(String, Option<u64>)]) -> AgentError {
+        let now = agent::now_millis();
+        let listed = waiting
+            .iter()
+            .map(|(id, at)| match at {
+                Some(at) => format!(
+                    "{id} (queued {} ago)",
+                    crate::turn_state::format_age(now.saturating_sub(*at) as f64 / 1000.0)
+                ),
+                None => id.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        fail(format!(
+            "{} prompt(s) queued for {name}'s old task still wait: {listed}; pass \
+             --finish-pending-first to let the old session drain its own queue, or \
+             --cancel-pending to set them aside untyped. The session wasn't exited",
+            waiting.len()
+        ))
+    }
+
+    /// Replace one lane's session with a fresh one carrying a new task
+    /// (#3137). The brief queues after the harness exits and before the
+    /// revive, so revive's own queue carry puts it first.
+    pub fn replace(&self, name: &str, options: &ReplaceOptions) -> Result<Value> {
+        self.fresh_in_place(
+            name,
+            options.profile.as_deref(),
+            false,
+            options.expected_token.as_deref(),
+            options.when_idle || options.pending == ReplacePending::FinishFirst,
+            options.wait_idle,
+            options.startup_timeout,
+            options.stop_background_tasks,
+            options.discard_queued_input,
+            Some(options),
+        )
     }
 
     /// Apply a cross-harness switch (#3090). The journal is
@@ -5377,29 +6404,181 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         stop_background: bool,
         discard_queued_input: bool,
     ) -> Result<Value> {
-        let pending = journals(&self.registry)?
+        self.fresh_in_place(
+            name,
+            Some(profile_name),
+            true,
+            Some(expected),
+            when_idle,
+            wait_idle,
+            startup_timeout,
+            stop_background,
+            discard_queued_input,
+            None,
+        )
+    }
+
+    /// The one fresh-session lifecycle behind the harness switch and the
+    /// replace (#3090, #3137): journal, exit at an idle boundary, rewrite
+    /// only launch identity, revive, then finish the slot rebind and the
+    /// first prompt. `replace` adds the brief, the pending policy and the
+    /// stale-state clearing; a switch keeps its distinct-harness rule and
+    /// its canned notice.
+    #[allow(clippy::too_many_arguments)]
+    fn fresh_in_place(
+        &self,
+        name: &str,
+        explicit_profile: Option<&str>,
+        distinct: bool,
+        expected: Option<&str>,
+        when_idle: bool,
+        wait_idle: Duration,
+        startup_timeout: Duration,
+        stop_background: bool,
+        discard_queued_input: bool,
+        replace: Option<&ReplaceOptions>,
+    ) -> Result<Value> {
+        let pending_revive = journals(&self.registry)?
             .into_iter()
             .find(|j| j.name == name);
-        let record = match &pending {
+        let record = match &pending_revive {
             Some(journal) => {
                 let (mut old, _) = stopped_artifact(&self.registry, journal)?;
                 old.lifecycle = "running".into();
                 old
             }
-            None => self.load(name)?,
+            None => match self.load(name) {
+                Ok(record) => record,
+                Err(error) => {
+                    // A crash after the rename: the journal names the new lane.
+                    let directory = self.registry.join(".restarts");
+                    let found = fs::read_dir(&directory).ok().and_then(|entries| {
+                        entries.filter_map(|e| e.ok()).find_map(|entry| {
+                            let doc: Value =
+                                serde_json::from_slice(&fs::read(entry.path()).ok()?).ok()?;
+                            (doc["name"] == name)
+                                .then(|| doc["replace"]["new_name"].as_str().map(str::to_owned))?
+                        })
+                    });
+                    match found {
+                        Some(new) => self.load(&new)?,
+                        None => return Err(error),
+                    }
+                }
+            },
         };
-        if !token_matches(expected, &record.token) {
+        let name = record.name.as_str();
+        let found = self.switch_journal_at(&record);
+        // The standing journal proves a rerun is the same operation, even
+        // after the revive minted a new token.
+        if found.is_none()
+            && expected.is_some_and(|expected| !token_matches(expected, &record.token))
+        {
             return Err(fail(
                 "agent was replaced since it was read; nothing changed",
             ));
         }
-        let mut journal_path = self
-            .registry
-            .join(".restarts")
-            .join(format!("{}.json", record.token));
-        let prior = self.switch_journal(&record);
+        let mut journal_path = found.as_ref().map_or_else(
+            || {
+                self.registry
+                    .join(".restarts")
+                    .join(format!("{}.json", record.token))
+            },
+            |(path, _)| path.clone(),
+        );
+        let prior = found.map(|(_, doc)| doc);
+        // A rerun finishes the operation its journal names, never a
+        // different one the caller may be thinking about now.
+        let brief_digest = replace.map(|options| {
+            digest(
+                format!(
+                    "{}\0{}",
+                    options.brief,
+                    options.handoff.as_deref().unwrap_or_default()
+                )
+                .as_bytes(),
+            )
+        });
         if let Some(doc) = &prior {
-            if doc["harness_switch"]["profile"] != profile_name {
+            match (replace, doc.get("replace").filter(|v| v.is_object())) {
+                (Some(options), Some(standing)) => {
+                    if standing.get("new_name").is_some()
+                        && standing["new_name"] != json!(options.new_name)
+                    {
+                        return Err(fail(
+                            "an interrupted replace recorded a different --name; rerun it as it started",
+                        ));
+                    }
+                    // Every choice a target rebuild would read from
+                    // the caller, not just the slot's: a rerun that
+                    // hasn't saved the target yet must not change the
+                    // model, effort, purpose or bindings policy
+                    // mid-operation.
+                    for (key, value) in [
+                        ("keep_checkout", json!(options.keep_checkout)),
+                        ("task", json!(options.task)),
+                        ("model", json!(options.model)),
+                        ("effort", json!(options.effort)),
+                        ("purpose_option", json!(options.purpose)),
+                        ("pending", json!(format!("{:?}", options.pending))),
+                        ("bindings", json!(format!("{:?}", options.bindings))),
+                        ("force", json!(options.force)),
+                    ] {
+                        if standing.get(key).is_some() && standing[key] != value {
+                            return Err(fail(format!(
+                                "an interrupted replace recorded a different {key}; rerun it as it started"
+                            )));
+                        }
+                    }
+                    // Bases and branches name one choice per checkout,
+                    // so order isn't part of the choice.
+                    for (key, values) in
+                        [("bases", &options.bases), ("branches", &options.branches)]
+                    {
+                        if let Some(recorded) = standing[key].as_array() {
+                            let mut recorded: Vec<&str> =
+                                recorded.iter().filter_map(Value::as_str).collect();
+                            let mut values: Vec<&str> = values.iter().map(String::as_str).collect();
+                            recorded.sort_unstable();
+                            values.sort_unstable();
+                            if recorded != values {
+                                return Err(fail(format!(
+                                    "an interrupted replace recorded a different {key}; rerun it as it started"
+                                )));
+                            }
+                        }
+                    }
+                    if standing.get("keep_bindings").is_some()
+                        && standing["keep_bindings"] != options.keep_bindings
+                    {
+                        return Err(fail(
+                            "an interrupted replace recorded a different --keep-bindings; rerun it as it started",
+                        ));
+                    }
+                    if standing["digest"].as_str() != brief_digest.as_deref() {
+                        return Err(fail(
+                            "an interrupted replace carries a different brief; rerun it \
+                             with that brief, or finish it before replacing again",
+                        ));
+                    }
+                }
+                (Some(_), None) => {
+                    return Err(fail(
+                        "an interrupted harness switch stands for this agent; finish \
+                         that switch before replacing it",
+                    ));
+                }
+                (None, Some(_)) => {
+                    return Err(fail(
+                        "an interrupted replace stands for this agent; rerun that \
+                         replace instead of a harness switch",
+                    ));
+                }
+                (None, None) => {}
+            }
+            if explicit_profile
+                .is_some_and(|profile| doc["harness_switch"]["profile"].as_str() != Some(profile))
+            {
                 return Err(fail(
                     "an interrupted switch names another target profile; finish that switch",
                 ));
@@ -5413,10 +6592,158 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             return Err(fail("a revive is already pending; finish it first"));
         }
         let handoff_pending = prior.as_ref().is_some_and(|doc| doc["phase"] == "handoff");
-        let pane = record
-            .pane_id
-            .clone()
-            .ok_or_else(|| fail("no recorded pane"))?;
+        let verb = if replace.is_some() {
+            "replace"
+        } else {
+            "a harness switch"
+        };
+        let pane = if prior.is_some() {
+            record
+                .pane_id
+                .clone()
+                .ok_or_else(|| fail("no recorded pane"))?
+        } else {
+            self.fresh_pane(&record, verb)?
+        };
+        let profile_name = prior
+            .as_ref()
+            .and_then(|doc| doc["harness_switch"]["profile"].as_str().map(str::to_owned))
+            .or_else(|| explicit_profile.map(str::to_owned))
+            .or_else(|| {
+                replace.and_then(|_| {
+                    record
+                        .extra
+                        .get("harness_switch")
+                        .and_then(|m| m["profile"].as_str().map(str::to_owned))
+                        .or_else(|| record.profile.clone())
+                })
+            });
+        // Shared with the exit's queue policy, which cancels arrivals
+        // during the wait and records them here for the journal.
+        let cancelled = std::cell::RefCell::new(
+            prior
+                .as_ref()
+                .and_then(|doc| doc["replace"]["pending_cancelled"].as_array().cloned())
+                .unwrap_or_default(),
+        );
+        let (mut when_idle, mut stop_background, mut discard_queued_input) =
+            (when_idle, stop_background, discard_queued_input);
+        let mut interrupted_this_run = false;
+        let mut forced = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"]["forced"].as_object().cloned())
+            .map(Value::Object);
+        if forced.is_some() {
+            // The interrupt already happened, and the harness may have
+            // started another turn since: a rerun waits for the same
+            // idle proof instead of refusing a lane it interrupted.
+            when_idle = true;
+            stop_background = true;
+            discard_queued_input = true;
+        }
+        let mut replace_idle = true;
+        let mut replace_waiting: Vec<(String, Option<u64>)> = Vec::new();
+        let mut recycled: Option<Value> = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"].get("recycled").cloned())
+            .filter(|v| !v.is_null());
+        // What the preflight judged, journalled at `exiting` so a
+        // rerun can tell its own finished recycle from a row other
+        // work advanced to the same agent and task. Shared with the
+        // exit's before-exit hook, which is where the preflight runs.
+        let slot_plan = std::cell::RefCell::new(
+            prior
+                .as_ref()
+                .and_then(|doc| doc["replace"].get("slot_plan").cloned())
+                .filter(|plan| plan.is_object()),
+        );
+        let mut arrivals_cancelled: Vec<String> = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"]["arrivals_cancelled"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        let mut exit_notes = prior.as_ref().map(|doc| {
+            json!({"discarded_queued_input": doc["discarded_queued_input"],
+                   "stopped_background_items": doc["stopped_background_items"]})
+        });
+        // A fresh replace decides idleness and the old task's queue
+        // before anything is journalled. A rerun's queue holds the brief
+        // and whatever arrived meanwhile, and both belong to the new
+        // session.
+        if let (Some(options), None) = (replace, &prior) {
+            // Idle is the verified status `agentctl status` reports, read
+            // from the recorded pane through its workspace client, the
+            // same proof the exit repeats twice under the lifecycle lock.
+            // A dead harness counts: a finished lane whose process is
+            // gone is exactly what replace is for.
+            record.input_allowed()?;
+            if record.lifecycle != "running" {
+                return Err(fail(format!(
+                    "{name}'s lifecycle is {}, not running; nothing changed",
+                    record.lifecycle
+                )));
+            }
+            if options.new_name.is_some() && options.keep_checkout && record.slot.is_some() {
+                return Err(fail(
+                    "renaming a slotted lane needs its slot recycled under the new name; --keep-checkout would leave the slot naming the old agent",
+                ));
+            }
+            if let Some(new_name) = &options.new_name {
+                crate::subagents::name(new_name)?;
+                if self.load(new_name).is_ok() {
+                    return Err(fail(format!("agent '{new_name}' is already registered")));
+                }
+                let scan = self.scan_chat_bindings(name, &Self::binding_tokens(&record), &[])?;
+                if !scan.matched.is_empty() && options.bindings == RenameBindings::Refuse {
+                    return Err(refused(rename_bindings_refusal(name, new_name, &scan)));
+                }
+            }
+            let status = if self.revive_liveness(&record) == ProcessLiveness::Dead {
+                "dead".to_owned()
+            } else {
+                let client = self.workspace_client(&record);
+                match AgentApi::pane_info(&client, &pane) {
+                    Ok(info) if info.pane_id == pane => info.status,
+                    Ok(_) => "another pane".to_owned(),
+                    Err(error) => format!("unreadable ({error})"),
+                }
+            };
+            let idle = matches!(status.as_str(), "idle" | "done" | "dead");
+            if !idle && !options.force && !when_idle {
+                return Err(fail(format!(
+                    "{name} isn't idle (status {status}), and replace is for finished \
+                     lanes; --when-idle waits for the turn to end, and --force \
+                     interrupts it, stops its background items and discards its queued \
+                     UI input. Nothing changed"
+                )));
+            }
+            if !options.keep_bindings && self.designated_coordinator()?.as_deref() == Some(name) {
+                return Err(fail(format!(
+                    "{name} is this registry's designated coordinator, and a replace \
+                     severs the identity that designation names; hand the designation \
+                     over first, or pass --keep-bindings to keep it. Nothing changed"
+                )));
+            }
+            let waiting = self.replace_waiting(&record, None)?;
+            if !waiting.is_empty() && options.pending == ReplacePending::Refuse {
+                return Err(self.pending_refusal(name, &waiting));
+            }
+            if status == "dead"
+                && !waiting.is_empty()
+                && options.pending == ReplacePending::FinishFirst
+            {
+                return Err(fail(format!(
+                    "{name}'s harness is dead, so it can't drain the {} prompt(s) still \
+                     queued for its old task; pass --cancel-pending to set them aside \
+                     untyped. Nothing changed",
+                    waiting.len()
+                )));
+            }
+            replace_idle = idle;
+            replace_waiting = waiting;
+        }
         let (target, fresh, from, from_session) = if prior.is_some()
             && record.extra.contains_key("harness_switch")
         {
@@ -5428,11 +6755,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 marker["from_session"].as_str().map(str::to_owned),
             )
         } else {
-            let plan = self.harness_switch_plan(name, profile_name, expected)?;
-            let to = plan["to"]["harness"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
+            let profile = profile_name
+                .as_deref()
+                .map(|profile| self.fresh_profile(&record, profile, distinct))
+                .transpose()?;
+            let to = profile
+                .as_ref()
+                .map_or_else(|| record.harness.clone(), |p| p.harness.clone());
+            if let Some(options) = replace {
+                if let Some(model) = &options.model {
+                    crate::profiles::validate_model(&to, model)?;
+                }
+                if let Some(effort) = &options.effort {
+                    crate::profiles::validate_effort(&to, effort)?;
+                }
+            }
             let fresh = prior
                 .as_ref()
                 .and_then(|d| d["harness_switch"]["session"].as_str().map(str::to_owned))
@@ -5443,19 +6780,51 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .or_else(|| record.session_value.clone());
             let mut target = record.clone();
             target.harness = to.clone();
-            target.profile = Some(profile_name.to_owned());
+            target.profile = profile_name.clone();
             target.adapter = if to == "muse" {
                 "herdr-pane".into()
             } else {
                 "herdr".into()
             };
-            target.model = None;
-            target.reasoning_effort = None;
-            target.model_override = None;
-            target.args_override = None;
+            // An explicit profile decides cleanly. Keeping the recorded
+            // one keeps the per-agent overrides, as a restart does.
+            if explicit_profile.is_some() {
+                target.model = None;
+                target.reasoning_effort = None;
+                target.model_override = None;
+                target.args_override = None;
+            }
+            if let Some(options) = replace {
+                if options.model.is_some() {
+                    target.model_override = options.model.clone();
+                }
+                if options.effort.is_some() {
+                    target.reasoning_effort = options.effort.clone();
+                }
+            }
             target.resolved_model = None;
             target.effective_reasoning_effort = None;
+            // The goal goes whole, not only its session pin: goal text
+            // standing beside a fresh conversation is the old task
+            // leaking into the new one (#3137).
+            target.goal = None;
+            target.goal_delivery = None;
             target.goal_session_id = None;
+            target.goal_command = None;
+            target.goal_messages.clear();
+            target.goal_message_id = None;
+            if replace.is_some() {
+                // Unnamed deviations the review found: a standing lane's
+                // completion nobody reports, and the old task's masks and
+                // start arguments aren't the new task's base.
+                target.set_standing(false);
+                target.set_pinned(None);
+                if explicit_profile.is_some() {
+                    target.masked_paths_override = None;
+                    target.user_args = None;
+                    target.args_change = None;
+                }
+            }
             target.resume = None;
             target.native_session = None;
             target.session_agent = None;
@@ -5474,28 +6843,188 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             } else {
                 target.custom_process_identity = predecessor;
             }
-            target.launch_spec = Some(json!({"argv": []}));
             target.extra.insert(
                 "harness_switch".into(),
                 json!({
                 "from": record.harness, "from_session": from_session,
-                "session": fresh, "profile": profile_name}),
+                "session": fresh, "profile": profile_name,
+                "sever_bindings": replace.is_some_and(|o| !o.keep_bindings && o.bindings == RenameBindings::Refuse)}),
             );
-            let (mut target, _) = self.refreshed_from_profile(&target)?;
-            if !target.environment_names.is_empty() {
-                return Err(fail("target profile names environment variables; a same-pane launch cannot inject them"));
+            if let Some(options) = replace {
+                let purpose = control::resolve_purpose(
+                    options.purpose.as_deref(),
+                    None,
+                    Some(&options.brief),
+                );
+                target.set_purpose(purpose.as_deref());
             }
-            target.extra.insert(FRESH_REVIVE.into(), json!({"schema": FRESH_REVIVE_SCHEMA, "session": fresh, "reason": "harness switch"}));
-            if target.harness == "claude" && !claude_workspace_trusted(&record.cwd) {
+            let mut target = if profile.is_some() {
+                target.launch_spec = Some(json!({"argv": []}));
+                let (refreshed, _) = self.refreshed_from_profile(&target)?;
+                refreshed
+            } else {
+                // No profile anywhere: the recorded launch spec replays
+                // with a fresh conversation selector.
+                target
+            };
+            if distinct && !target.environment_names.is_empty() {
+                return Err(fail(
+                    "target profile names environment variables; a same-pane launch cannot inject them",
+                ));
+            }
+            if target.harness == "muse"
+                && target.reasoning_effort.as_deref() == Some("ultra")
+                && !target
+                    .environment_names
+                    .iter()
+                    .any(|n| n == "MUSE_EXPERIMENTAL_ULTRA_REASONING_EFFORT")
+            {
+                return Err(fail(
+                    "ultra needs its experimental gate in the launch environment, which \
+                     this launch doesn't carry; the harness would silently run at xhigh. \
+                     Use a profile that declares ultra, or a lower --effort",
+                ));
+            }
+            target.extra.insert(FRESH_REVIVE.into(), json!({"schema": FRESH_REVIVE_SCHEMA, "session": fresh, "reason": if replace.is_some() { "replace" } else { "harness switch" }}));
+            if target.harness == "claude"
+                && record.harness != "claude"
+                && !claude_workspace_trusted(&record.cwd)
+            {
                 return Err(fail(format!(
                     "Claude does not already trust {}; refusing before exit, because its trust dialog would strand the pane. Trust the workspace in Claude first",
-                    record.cwd)));
+                    record.cwd
+                )));
             }
-            self.revive_launch_plan(&target, startup_timeout, Some(pane.clone()), None)?;
+            let reuse = target.environment_names.is_empty().then(|| pane.clone());
+            self.revive_launch_plan(&target, startup_timeout, reuse, None)?;
             (target, fresh, record.harness.clone(), from_session)
         };
+        // A launch carrying profile environment gets a fresh tab, because
+        // a reused shell can't receive those values (#1139). Everything
+        // else stays in the recorded pane, and that stays proved.
+        let require_reuse = target.environment_names.is_empty();
+        // Only now, with the profile, model, effort, trust and launch
+        // plan all proved, does anything change (#3137 review).
+        if let (Some(options), None) = (replace, &prior) {
+            // No poll of replace's own stands here. The exit below owns
+            // the one idle-and-empty-queue proof, bound to the record
+            // and the pane, and the slot preflight runs in its
+            // before-exit hook under the lifecycle lock; a weaker poll
+            // beside it read a lane idle with prompts still queued,
+            // preflighted a clean tree, and then let the exit wait
+            // through the queue that dirtied it (#3137 review).
+            if options.pending == ReplacePending::Cancel {
+                for (id, at) in &replace_waiting {
+                    let outcome =
+                        self.cancel_message(name, id, "queued for the task this replace ended")?;
+                    cancelled.borrow_mut().push(json!({
+                        "message_id": id, "queued_at_ms": at,
+                        "outcome": outcome["outcome"].clone(),
+                    }));
+                }
+            }
+            if options.force {
+                stop_background = true;
+                discard_queued_input = true;
+                if !replace_idle {
+                    let report = self.interrupt_turn_discarding(
+                        name,
+                        Duration::from_secs(30),
+                        wait_idle,
+                        &agent::SystemRuntime::default(),
+                    )?;
+                    if report["interrupted"] != true {
+                        // The queue policy already ran, deliberately:
+                        // cancelling after an interrupt would let the
+                        // dispatcher deliver an old prompt into the
+                        // turn the interrupt just ended.
+                        return Err(fail(format!(
+                            "--force didn't interrupt {name}: {}; the session wasn't exited{}",
+                            report["detail"]
+                                .as_str()
+                                .unwrap_or("no running turn was visible"),
+                            if cancelled.borrow().is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    ", though {} queued prompt(s) for the old task were already cancelled",
+                                    cancelled.borrow().len()
+                                )
+                            }
+                        )));
+                    }
+                    forced = Some(report);
+                    interrupted_this_run = true;
+                    when_idle = true;
+                }
+            }
+        }
         let switch = json!({"from": from, "from_session": from_session,
             "harness": target.harness, "profile": profile_name, "session": fresh});
+        let brief_id = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"]["message_id"].as_str().map(str::to_owned))
+            .or_else(|| {
+                replace.map(|options| {
+                    options
+                        .message_id
+                        .clone()
+                        .unwrap_or_else(|| format!("replace-{}", &fresh[..8.min(fresh.len())]))
+                })
+            });
+        let first_prompt = prior
+            .as_ref()
+            .and_then(|doc| doc["replace"]["brief"].as_str().map(str::to_owned))
+            .or_else(|| {
+                replace.map(|options| {
+                    let mut text = format!(
+                        "{}\n[agentctl replace] You are {}, starting a fresh {} \
+                         session for a new task. Your previous {from} conversation{} \
+                         ended and did not carry over, and neither did its chat \
+                         bindings or children. Background shells, monitors, \
+                         crons and goals from before are gone.",
+                        options.sender_header,
+                        options.new_name.as_deref().unwrap_or(name),
+                        target.harness,
+                        from_session
+                            .as_deref()
+                            .map(|s| format!(" ({s})"))
+                            .unwrap_or_default()
+                    );
+                    if let Some(handoff) = &options.handoff {
+                        text.push_str(&format!(
+                            "\n\n## Handoff from the previous session\n\n{}",
+                            handoff.trim_end()
+                        ));
+                    }
+                    text.push_str(&format!("\n\n## Your task\n\n{}", options.brief));
+                    text
+                })
+            });
+        // Built at each write, because the exit's wait can cancel
+        // arrivals and its before-exit hook judges the slot plan: the
+        // `exiting` journal has to carry both.
+        let replace_journal = || {
+            replace.map(|options| {
+                json!({
+                    "brief": first_prompt, "digest": brief_digest,
+                    "message_id": brief_id, "handoff": options.handoff.is_some(),
+                    "purpose": target.purpose(), "pending_cancelled": *cancelled.borrow(),
+                    "keep_bindings": options.keep_bindings, "new_name": options.new_name,
+                    "keep_checkout": options.keep_checkout, "task": options.task,
+                    "bases": options.bases, "branches": options.branches,
+                    "model": options.model, "effort": options.effort,
+                    "purpose_option": options.purpose,
+                    "pending": format!("{:?}", options.pending),
+                    "bindings": format!("{:?}", options.bindings),
+                    "force": options.force,
+                    "slot_plan": *slot_plan.borrow(),
+                    "recycled": prior.as_ref().and_then(|doc| doc["replace"].get("recycled").cloned()),
+                    "arrivals_cancelled": prior.as_ref().and_then(|doc| doc["replace"].get("arrivals_cancelled").cloned()),
+                    "forced": forced,
+                })
+            })
+        };
         let write = |phase: &str, notes: &ExitNotes| -> Result<()> {
             agent::create_private_directory(
                 &self.registry.join(".restarts"),
@@ -5508,8 +7037,87 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &json!({
                 "schema":"agentctl-restart/v1","name":name,"token":record.token,
                 "session":fresh,"phase":phase,"discarded_queued_input":notes.discarded_queued_input,"stopped_background_items":notes.stopped_background_items,"harness_switch":switch,
+                "replace":replace_journal(),
                 "old_record": serde_json::to_value(&record).unwrap_or_default(), "started_at": unix_seconds()}),
             )
+        };
+        // The pending policy, applied to whatever queue a poll finds.
+        // The brief itself isn't the old task's, and a prompt already
+        // cancelled and recorded isn't judged twice.
+        let apply_pending = |pending: &[(String, Option<u64>)]| -> Result<()> {
+            let Some(options) = replace else {
+                return Ok(());
+            };
+            let waiting: Vec<(String, Option<u64>)> = pending
+                .iter()
+                .filter(|(id, _)| Some(id.as_str()) != brief_id.as_deref())
+                .cloned()
+                .collect();
+            if waiting.is_empty() {
+                return Ok(());
+            }
+            match options.pending {
+                ReplacePending::FinishFirst => Ok(()),
+                ReplacePending::Refuse => Err(self.pending_refusal(name, &waiting)),
+                ReplacePending::Cancel => {
+                    for (id, at) in &waiting {
+                        if cancelled
+                            .borrow()
+                            .iter()
+                            .any(|row| row["message_id"].as_str() == Some(id.as_str()))
+                        {
+                            continue;
+                        }
+                        let outcome = self.cancel_message(
+                            name,
+                            id,
+                            "queued for the task this replace ended",
+                        )?;
+                        cancelled.borrow_mut().push(json!({
+                            "message_id": id, "queued_at_ms": at,
+                            "outcome": outcome["outcome"].clone(),
+                        }));
+                    }
+                    Ok(())
+                }
+            }
+        };
+        // The slot preflight, at the exit's final proof or, for a
+        // harness already dead, right after its queue is judged.
+        let preflight_slot = || -> Result<()> {
+            if let Some(options) =
+                replace.filter(|o| !o.keep_checkout && record.slot.is_some() && recycled.is_none())
+            {
+                let plan = slot_plan.borrow().clone();
+                // A refusal here can remove the planned journal, so
+                // the error names the prompts the queue policy already
+                // cancelled, arrivals during the wait included, rather
+                // than leaving them unrecorded (#3137 review).
+                let (_, judged) = self
+                    .recycle_slot(&record, options, true, plan.as_ref(), false)
+                    .map_err(|error| {
+                        let cancelled = cancelled.borrow();
+                        let named: Vec<&str> = cancelled
+                            .iter()
+                            .filter_map(|row| row["message_id"].as_str())
+                            .collect();
+                        if named.is_empty() {
+                            error
+                        } else {
+                            fail(format!(
+                                "{error}; these prompts for the old task were already \
+                                 cancelled and won't be typed: {}",
+                                named.join(", ")
+                            ))
+                        }
+                    })?;
+                if plan.is_none() {
+                    // A recognized finish can only stand under a plan,
+                    // so a first preflight always judges one.
+                    *slot_plan.borrow_mut() = judged;
+                }
+            }
+            Ok(())
         };
         if !record.extra.contains_key("harness_switch") {
             let mut notes = ExitNotes {
@@ -5530,19 +7138,64 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     wait_idle,
                     stop_background,
                     discard_queued_input,
+                    interrupted_this_run,
                     &mut notes,
+                    &apply_pending,
                     &|n| {
+                        // The slot is judged here, under the lifecycle
+                        // lock at the final idle-and-empty-queue proof,
+                        // with the screen, draft and panel checks
+                        // already passed. Nothing is typed yet, so a
+                        // dirty tree refuses with the session still
+                        // running, though a forced lane has of course
+                        // already lost its turn and its queue.
+                        preflight_slot()?;
                         typing.set(true);
                         write("exiting", n)
                     },
                 );
                 if let Err(error) = exited {
-                    if !typing.get() {
+                    if !typing.get() && prior.is_none() {
                         let _ = fs::remove_file(&journal_path);
                     }
                     return Err(error);
                 }
                 write("exited", &notes)?;
+                exit_notes = Some(json!({
+                    "discarded_queued_input": notes.discarded_queued_input,
+                    "stopped_background_items": notes.stopped_background_items,
+                }));
+            } else if replace.is_some() {
+                // Already dead when the replace arrived, so there's no
+                // pane to prove idle. Its queue still gets the caller's
+                // policy, arrivals since the first check included, and
+                // the slot still gets its preflight before the recycle.
+                // A switch doesn't come here: it keeps the queue whole.
+                let judged = (|| -> Result<()> {
+                    let waiting = self.replace_waiting(&record, brief_id.as_deref())?;
+                    apply_pending(&waiting)?;
+                    let waiting = self.replace_waiting(&record, brief_id.as_deref())?;
+                    if !waiting.is_empty() {
+                        return Err(fail(format!(
+                            "{name}'s harness is dead, so it can't drain the {} \
+                             prompt(s) still queued for its old task; pass \
+                             --cancel-pending to set them aside untyped",
+                            waiting.len()
+                        )));
+                    }
+                    preflight_slot()
+                })();
+                if let Err(error) = judged {
+                    if prior.is_none() {
+                        let _ = fs::remove_file(&journal_path);
+                    }
+                    return Err(error);
+                }
+                write("exited", &notes)?;
+                exit_notes = Some(json!({
+                    "discarded_queued_input": notes.discarded_queued_input,
+                    "stopped_background_items": notes.stopped_background_items,
+                }));
             }
             if let Some(id) = if record.anchors_with_harness_identity() {
                 record.harness_anchor().cloned()
@@ -5551,14 +7204,57 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             } {
                 self.await_harness_gone(name, &id)?;
             }
+            // The brief queues now, with the old harness gone and before
+            // the revive. Revive carries pending items with their ids and
+            // order and drains them itself, so the brief lands first and a
+            // message arriving during the relaunch lands behind it.
+            if let Some(options) = replace {
+                if !options.keep_checkout && record.slot.is_some() && recycled.is_none() {
+                    let plan = slot_plan.borrow().clone();
+                    let (done, _) =
+                        self.recycle_slot(&record, options, false, plan.as_ref(), false)?;
+                    // Durable before anything else can crash: a rerun
+                    // must never recycle the new row again, and a
+                    // journal this run can't update stops it here
+                    // rather than letting it launch on a marker that
+                    // only exists in memory.
+                    let recorded = done.clone();
+                    Self::record_in_replace_journal(
+                        &journal_path,
+                        "the finished recycle",
+                        |doc| doc["replace"]["recycled"] = recorded,
+                    )?;
+                    recycled = Some(done);
+                }
+            }
+            if let (Some(prompt), Some(id)) = (&first_prompt, &brief_id) {
+                arrivals_cancelled = self.queue_first(name, prompt, id)?;
+                let arrivals = arrivals_cancelled.clone();
+                if !arrivals.is_empty() {
+                    // Recorded, never silent: these arrived while the
+                    // old session was ending, after the last queue
+                    // proof, and queue_first set them aside by name.
+                    Self::record_in_replace_journal(
+                        &journal_path,
+                        "the arrivals it cancelled",
+                        |doc| doc["replace"]["arrivals_cancelled"] = json!(arrivals),
+                    )?;
+                }
+            }
             self.save(&target)?;
+        } else if !handoff_pending {
+            // A rerun whose crash fell between the exit and the queue:
+            // the same deterministic id queues nothing twice.
+            if let (Some(prompt), Some(id)) = (&first_prompt, &brief_id) {
+                let _ = self.queue_identified(name, prompt, None, None, Some(id));
+            }
         }
         if handoff_pending {
             // The harness already runs in the pane; only the slot
             // rebind or handoff is owed, so nothing is revived again.
         } else if journals(&self.registry)?.iter().any(|j| j.name == name) {
             // Our own revive journal: revive_with_mode resumes it.
-        } else {
+        } else if require_reuse {
             let (plan, _) = self.preflight_revive(&target, startup_timeout, None)?;
             if plan.options.reuse_pane.as_deref() != Some(&pane) {
                 return Err(fail(
@@ -5567,7 +7263,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let mut result = if handoff_pending {
-            json!({"name": name, "action": "harness-switch-handoff-retried"})
+            json!({"name": name, "action": if replace.is_some() {
+                "replace-handoff-retried"
+            } else { "harness-switch-handoff-retried" }})
         } else {
             self.revive_with_mode(
                 name,
@@ -5577,10 +7275,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 false,
                 None,
+                true,
             )?
         };
         let new = self.load(name)?;
-        if new.pane_id.as_deref() != Some(&pane) {
+        if require_reuse && new.pane_id.as_deref() != Some(&pane) {
             return Err(fail(
                 "switch revive landed in another pane; journal remains",
             ));
@@ -5618,28 +7317,84 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 notes.push(format!("slot rebind owed: {e}"));
             }
         }
-        let brief = format!("[agentctl harness switch] You are {name}, now running {} in the same pane. Your previous {} conversation{} did not carry over; name, queue, slot and chat bindings did. Background shells, monitors, crons and goals from before are gone, so re-arm what the work needs.",
-            new.harness, from, from_session.as_deref().map(|s| format!(" ({s})")).unwrap_or_default());
-        if let Err(e) = self.send_identified(
-            name,
-            &brief,
-            DrainOptions {
-                ready_timeout: Duration::from_secs(60),
-                ..DrainOptions::default()
-            },
-            Some(&format!("harness-switch-{}", &fresh[..8.min(fresh.len())])),
-            None,
-        ) {
-            notes.push(format!("handoff notice not queued: {e}"));
-        }
-        if notes.is_empty() {
-            let mut done = self.load(name)?;
-            done.extra.remove("harness_switch");
-            self.save(&done)?;
-            let _ = fs::remove_file(&journal_path);
+        let mut cleared = Vec::new();
+        if replace.is_some() {
+            // Both described the old task, so neither may steer the new
+            // one. Clearing twice is harmless, which is what makes the
+            // owed-handoff rerun simple.
+            match crate::progress_metric::clear(&self.registry, name) {
+                Ok(true) => cleared.push("progress metric"),
+                Ok(false) => {}
+                Err(error) => notes.push(format!("progress metric clearing owed: {error}")),
+            }
+            if crate::landing_queue::drop_hold(
+                &crate::landing_queue::path(&self.registry),
+                name,
+                unix_seconds(),
+            )
+            .map(|(found, _)| found)
+            .unwrap_or(false)
+            {
+                cleared.push("landing hold");
+            }
         } else {
+            let brief = format!(
+                "[agentctl harness switch] You are {name}, now running {} in the same pane. Your previous {} conversation{} did not carry over; name, queue, slot and chat bindings did. Background shells, monitors, crons and goals from before are gone, so re-arm what the work needs.",
+                new.harness,
+                from,
+                from_session
+                    .as_deref()
+                    .map(|s| format!(" ({s})"))
+                    .unwrap_or_default()
+            );
+            if let Err(e) = self.send_identified(
+                name,
+                &brief,
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(60),
+                    ..DrainOptions::default()
+                },
+                Some(&format!("harness-switch-{}", &fresh[..8.min(fresh.len())])),
+                None,
+            ) {
+                notes.push(format!("handoff notice not queued: {e}"));
+            }
+        }
+        if let Some(id) = &brief_id {
+            let quarantined = result["queued_drain"]["quarantined"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)));
+            if result.get("archived_prompts_error").is_some()
+                || result.get("queued_drain_error").is_some()
+                || (result["queued_pending"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+                    && !quarantined)
+            {
+                notes.push(format!(
+                    "the brief ({id}) wasn't carried and delivered cleanly ({}); it may still sit in the archive or queue",
+                    result["archived_prompts_error"].as_str().or(result["queued_drain_error"].as_str()).unwrap_or("still pending")
+                ));
+            }
+            if quarantined
+                || (prior
+                    .as_ref()
+                    .is_some_and(|doc| doc["replace"].get("brief_owed").is_some())
+                    && !replace.is_some_and(|o| o.brief_inspected))
+            {
+                notes.push(format!(
+                    "the brief ({id}) is still owed: it may have crossed the submission boundary, or it may sit in the archive after a failed carry; inspect the pane and rerun with --brief-inspected"
+                ));
+            }
+        }
+        if !notes.is_empty() && replace.is_some() {
             notes.push(format!(
-                "rerun `agentctl restart {name} --switch-profile {profile_name} --expected-token {}` to finish the owed handoff",
+                "rerun `agentctl replace {name}` with the same brief to finish the owed work"
+            ));
+        } else if !notes.is_empty() {
+            notes.push(format!(
+                "rerun `agentctl restart {name} --switch-profile {} --expected-token {}` to finish the owed handoff",
+                profile_name.as_deref().unwrap_or_default(),
                 token_marker(&new.token)
             ));
         }
@@ -5671,16 +7426,108 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
         }
+        let mut effective = name.to_owned();
+        let mut renamed = None;
+        if let Some(new_name) = replace.and_then(|o| o.new_name.clone()) {
+            if name == new_name {
+                effective = new_name;
+            } else if self.load(name).is_ok() {
+                let bindings = replace
+                    .map(|o| o.bindings)
+                    .unwrap_or(RenameBindings::Refuse);
+                match self.rename_with_bindings(name, &new_name, None, bindings, &[]) {
+                    Ok(result) => {
+                        renamed = Some(result);
+                        effective = new_name;
+                    }
+                    Err(error) => notes.push(format!(
+                        "rename to {new_name} owed: {error}; rerun `agentctl replace {name} \
+                         --name {new_name}` with the same brief"
+                    )),
+                }
+            } else {
+                effective = new_name;
+            }
+        }
+        if replace.is_some()
+            && !notes.iter().any(|n| n.contains("rename to"))
+            && !replace.is_some_and(|o| o.keep_bindings || o.bindings == RenameBindings::Move)
+        {
+            // Delete-and-new equivalence: revive keeps former tokens so
+            // bindings and edges survive a revival, and a new task must
+            // not inherit either. The rename runs first, while its
+            // binding scan can still see them.
+            let mut live = self.load(&effective)?;
+            if live.extra.remove("former_tokens").is_some() {
+                self.save(&live)?;
+                cleared.push("chat bindings and former tokens");
+            }
+        }
+        if replace.is_some()
+            && journal_path.exists()
+            && notes
+                .iter()
+                .any(|n| n.contains("submission boundary") || n.contains("wasn't carried"))
+        {
+            let owed = json!(notes);
+            Self::record_in_replace_journal(&journal_path, "the brief it still owes", |doc| {
+                doc["replace"]["brief_owed"] = owed
+            })?;
+        }
+        if notes.is_empty() {
+            let mut done = self.load(&effective)?;
+            done.extra.remove("harness_switch");
+            self.save(&done)?;
+            let _ = fs::remove_file(&journal_path);
+        }
+        let live = self.load(&effective)?;
+        let mut warnings: Vec<String> = Vec::new();
         // An absent capture isn't a failed switch, but the next revive
         // of a sessionless record blocks by name. Say so now, while the
         // operator can still bind the session the pane is running.
-        if self.load(name)?.native_session.is_none() {
-            result["warnings"] = json!([format!(
+        if live.native_session.is_none() {
+            warnings.push(format!(
                 "no native session was captured for {name}; its next revive will block until `agentctl bind-session {name} <id>` names the running conversation"
-            )]);
+            ));
         }
+        if replace.is_some() {
+            warnings.extend(prefix_warning(&effective, &live.harness));
+            let delivered = brief_id.as_ref().is_some_and(|id| {
+                result["queued_delivered"]
+                    .as_array()
+                    .is_some_and(|ids| ids.iter().any(|v| v.as_str() == Some(id)))
+            });
+            result["action"] = json!("replaced");
+            result["replace"] = json!({
+                "from": from, "from_session": from_session,
+                "harness": live.harness, "profile": profile_name,
+                "session": live.effective_native_session().map(|n| n.value),
+                "brief_message_id": brief_id,
+                "brief_delivered": delivered,
+                "handoff": replace.is_some_and(|o| o.handoff.is_some()),
+                "pending_cancelled": *cancelled.borrow(),
+                "arrivals_cancelled": arrivals_cancelled,
+                "forced": forced,
+                "exit": exit_notes,
+                "renamed": renamed,
+                "recycled": recycled,
+                "cleared": cleared,
+                "purpose": live.purpose(),
+                "previous_pane_id": pane,
+                "same_pane": live.pane_id.as_deref() == Some(&pane),
+                "presentation": if live.pane_id.as_deref() == Some(&pane) {
+                    "the same pane and tab"
+                } else {
+                    "a fresh tab, because the launch carries profile environment a reused shell cannot receive; the old pane is closed"
+                },
+            });
+        }
+        if !warnings.is_empty() {
+            result["warnings"] = json!(warnings);
+        }
+        result["name"] = json!(effective);
         result["harness_switch"] = switch;
-        result["pane_id"] = json!(pane);
+        result["pane_id"] = json!(live.pane_id.clone().unwrap_or_else(|| pane.clone()));
         result["notes"] = json!(notes);
         Ok(result)
     }
@@ -6004,7 +7851,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 wait_timeout,
                 stop_background_tasks,
                 discard_queued_input,
+                false,
                 &mut notes,
+                &|_| Ok(()),
                 &|notes| write_journal("exiting", notes),
             )?;
             write_journal("exited", &notes)?;
@@ -6052,6 +7901,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 false,
                 planned.as_deref(),
+                false,
             )
         };
         let result = relaunch().map_err(|error| {
@@ -6170,7 +8020,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         };
         let notice = format!(
             "You were restarted in place (same pane, session {session}). Background shells, monitors, internal subagents, and session-only crons did NOT survive: {stopped}. Your slot ownership was {}.",
-            if slot == json!("transferred") { "transferred to the new process" } else { "not transferred; check the restart report" }
+            if slot == json!("transferred") {
+                "transferred to the new process"
+            } else {
+                "not transferred; check the restart report"
+            }
         );
         let notified = self
             .send_identified(
@@ -6240,7 +8094,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "'{agent_name}' left its pane, but its harness process {} is {} after being ended; \
                  its pane holds a shell; once it is gone, rerun `agentctl restart {agent_name}` with the same flags, rather than a bare revive: it resumes from the restart journal",
                 identity.pid,
-                if liveness == ProcessLiveness::Alive { "still alive" } else { "of unprovable state" },
+                if liveness == ProcessLiveness::Alive {
+                    "still alive"
+                } else {
+                    "of unprovable state"
+                },
             ))),
         }
     }
@@ -6365,6 +8223,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             abandon_candidate,
             false,
             None,
+            false,
         )
     }
 
@@ -6380,6 +8239,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         abandon_candidate: bool,
         recorded_only: bool,
         planned: Option<&str>,
+        // The switch or replace that wrote the standing restart journal
+        // may revive through it; a bare revive may not (#3137).
+        own_journal: bool,
     ) -> Result<Value> {
         let mut result = self.revive_once(
             agent_name,
@@ -6389,6 +8251,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             abandon_candidate,
             recorded_only,
             planned,
+            own_journal,
         )?;
         if let Some(archive) = result["archive"].as_str().filter(|_| !dry_run) {
             match self.carry_over_queue(agent_name, Path::new(archive)) {
@@ -6451,6 +8314,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         abandon_candidate: bool,
         recorded_only: bool,
         planned: Option<&str>,
+        own_journal: bool,
     ) -> Result<Value> {
         name(agent_name)?;
         if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
@@ -6684,6 +8548,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 false,
                 recorded_only,
                 planned,
+                own_journal,
             )?;
             result["abandoned_candidate"] = abandoned;
             return Ok(result);
@@ -6702,7 +8567,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "no recorded native session; recorded-only revive refuses discovery",
             ));
         }
-        self.refuse_switch_journal(&record, "a bare revive")?;
+        if !own_journal {
+            self.refuse_switch_journal(&record, "a bare revive")?;
+        }
         let (plan, proof) = self.preflight_revive(&record, startup_timeout, planned)?;
         let pinned = self.pinned_agent_directory(agent_name)?;
         let original = self.record_bytes(&pinned)?;
@@ -6783,6 +8650,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &record,
             self.token_referenced(&record.token) || record.extra.contains_key("harness_switch"),
         );
+        // A replace publishes its candidate already severed (#3137), so
+        // no live successor ever answers to the old token during the
+        // relaunch or its queue drain.
+        if record
+            .extra
+            .get("harness_switch")
+            .is_some_and(|m| m["sever_bindings"] == true)
+        {
+            candidate.extra.remove("former_tokens");
+        }
         candidate.storage_directory = Some(StorageDirectory {
             path: new_path,
             device: new_directory.device,

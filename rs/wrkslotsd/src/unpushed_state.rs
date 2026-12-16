@@ -100,7 +100,7 @@ fn git_check(repo: &Path, args: &[&str]) -> Result<(i32, String, String)> {
 /// a storage finding naming the target slot (or any row finding when
 /// no slot is named) refuses; other slots' defects are warned about
 /// by name and retained.
-fn assert_registry_storage(
+pub(crate) fn assert_registry_storage(
     cfg: &Cfg,
     root: Option<&Path>,
     slot_filter: Option<&str>,

@@ -5,15 +5,17 @@
 //! the journal paths still pending in each machine's append-only
 //! history (an operation-progress event without its matching
 //! completion). Event chains are validated as they are folded, so a
-//! corrupt log refuses with the event loader's message. Read-only;
-//! journal contents are not validated here (see `parse-journal`).
+//! corrupt log refuses with the event loader's message. Read-only.
+//! The listing doesn't validate journal contents (see
+//! `parse-journal`); a journal report validates a recycle whole
+//! before it carries that recycle's target (#3137).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::{json, Value};
 
-use crate::active_state::{as_mapping, as_str, load_cfg};
+use crate::active_state::{as_mapping, as_str, load_cfg, Cfg};
 use crate::config_validate::validate_name;
 use crate::global_state::{event_log_status, load_event_chain, EventLogStatus};
 
@@ -212,7 +214,7 @@ fn identity_from_value(value: Option<&Value>) -> Option<crate::status_state::Ide
     })
 }
 
-fn journal_actor_identities(
+pub(crate) fn journal_actor_identities(
     raw: &serde_json::Map<String, Value>,
 ) -> Vec<crate::status_state::Identity> {
     let mut identities: Vec<crate::status_state::Identity> = Vec::new();
@@ -242,7 +244,7 @@ fn journal_actor_identities(
     identities
 }
 
-fn journal_since(raw: &serde_json::Map<String, Value>, path: &Path) -> Option<String> {
+pub(crate) fn journal_since(raw: &serde_json::Map<String, Value>, path: &Path) -> Option<String> {
     for field in ["finished_at", "created_at", "recorded_at"] {
         if let Some(value) = raw.get(field).and_then(Value::as_str) {
             if !value.is_empty() {
@@ -544,30 +546,145 @@ pub(crate) fn journal_blocker_message_heartbeat(
 /// The exact command that resumes one interrupted mutation (#1700).
 pub(crate) fn recover_command(slot: Option<&str>, kind: Option<&str>) -> String {
     match (slot, kind) {
-        (Some(slot), Some("create" | "create-eden" | "finish")) => {
+        (Some(slot), Some("create" | "create-eden" | "finish" | "recycle")) => {
             format!("wrkslots recover --coordinator-pid PID --slot {slot}")
         }
         _ => "wrkslots recover --coordinator-pid PID".to_string(),
     }
 }
 
+/// The append-only copy of one journal whose file isn't there, as
+/// Python's `_pending_journal_for_path` reads it.
+///
+/// A writer appends the event before it writes the file, so a crash
+/// between the two leaves exactly this shape, and the report should
+/// name the operation rather than call it unreadable. Only a missing
+/// file pays for the event chains. Anything the fold refuses -- an
+/// invalid log, two histories claiming the path -- reports None, the
+/// same answer Python's report gives a journal it couldn't read.
+fn pending_journal(cfg: &Cfg, path: &Path) -> Option<serde_json::Map<String, Value>> {
+    let mut events_by_machine: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for entry in std::fs::read_dir(&cfg.control).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(machine) = name.strip_prefix("EVENTS.").filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let directory = entry.path();
+        if !directory
+            .symlink_metadata()
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        match event_log_status(&directory) {
+            EventLogStatus::Invalid(_) => return None,
+            EventLogStatus::Snapshot => {}
+            EventLogStatus::Derived => {
+                events_by_machine.insert(
+                    machine.to_string(),
+                    load_event_chain(&directory, machine).ok()?,
+                );
+            }
+        }
+    }
+    crate::journal_state::pending_journal_for_path(cfg, &events_by_machine, path).ok()?
+}
+
+/// The recycle one journal would finish, or None (#3137), mirroring
+/// Python's `_recycle_journal_target` field for field.
+///
+/// A slot and a kind don't say whose recycle a journal is: somebody
+/// else can recycle the same slot for another task while a caller is
+/// down, and a row still at the starting generation looks the same
+/// either way. Status therefore carries the journaled plan itself --
+/// the machine, the old row's agent, generation and task, the new
+/// agent, task and purpose, and every checkout's old branch and head
+/// beside its new branch, base ref and exact base commit, in the
+/// journal's own order -- so a caller can hold the journal to the
+/// plan it recorded before it recovers anything. The whole old row
+/// stays out: its caches, handoff and containing refs identify
+/// nothing a caller planned, and a sidecarred row would make a
+/// status read as large as the journal.
+///
+/// Only a journal that passes the whole shape check recovery trusts
+/// (sidecars expanded, filename, schema, cross-checks against the
+/// embedded row and any final row included) earns a target. Another
+/// kind, an unreadable journal and a recycle that fails that check
+/// all report none, so a caller that compares the plan refuses
+/// instead of believing fields wrkslots itself wouldn't act on.
+/// Provenance against the event copy isn't rechecked here, because
+/// recover judges it before it mutates anything.
+fn recycle_journal_target(
+    cfg: &Cfg,
+    name: &str,
+    raw: &serde_json::Map<String, Value>,
+) -> Option<Value> {
+    if raw.get("kind").and_then(Value::as_str) != Some("recycle") {
+        return None;
+    }
+    crate::journal_state::validate_journal_shape(cfg, name, raw).ok()?;
+    let record = raw.get("record")?.as_object()?;
+    let text = |map: &serde_json::Map<String, Value>, field: &str| {
+        map.get(field).and_then(Value::as_str).map(str::to_string)
+    };
+    let checkouts = raw
+        .get("checkouts")?
+        .as_array()?
+        .iter()
+        .map(|item| {
+            let item = item.as_object()?;
+            Some(json!({
+                "name": text(item, "name")?,
+                "old_branch": text(item, "old_branch")?,
+                "old_head": text(item, "old_head")?,
+                "new_branch": text(item, "new_branch")?,
+                "base_ref": text(item, "base_ref")?,
+                "base_sha": text(item, "base_sha")?,
+            }))
+        })
+        .collect::<Option<Vec<Value>>>()?;
+    Some(json!({
+        "machine": text(raw, "machine")?,
+        "previous": {
+            "agent": text(record, "agent")?,
+            "generation": record.get("generation")?.as_i64()?,
+            "task": text(record, "task")?,
+        },
+        "new_agent": text(raw, "new_agent")?,
+        "task": text(raw, "task")?,
+        "purpose": text(raw, "purpose")?,
+        "checkouts": checkouts,
+    }))
+}
+
 /// One outstanding journal as status and doctor report it (#1700).
 ///
-/// Mirrors the Python `_journal_report`: the journal is parsed and its
-/// recorded actor generation is checked with the start-time identity
-/// proof, never by PID existence alone. A journal that cannot be read
-/// still reports, with `alive` unknown.
-pub(crate) fn journal_reports(control: &Path, names: &[String]) -> Vec<Value> {
+/// Mirrors the Python `_journal_report`: the journal is parsed -- or
+/// read from its append-only copy when the file isn't there -- and
+/// its recorded actor generation is checked with the start-time
+/// identity proof, never by PID existence alone. A journal that
+/// cannot be read still reports, with `slot`, `kind` and `alive`
+/// null. Every report carries `recycle_target`: the validated plan
+/// for a recycle journal, and null for every other journal,
+/// unreadable ones included (#3137).
+pub(crate) fn journal_reports(cfg: &Cfg, names: &[String]) -> Vec<Value> {
     names
         .iter()
         .map(|name| {
-            let path = control.join(name);
+            let path = cfg.control.join(name);
             let _file_age = crate::classify_journals::journal_age_seconds(&path);
-            let contents = std::fs::read_to_string(&path).ok();
-            let raw = contents
-                .as_deref()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .and_then(|value| value.as_object().cloned());
+            // A symlinked journal is unreadable, as Python's reader
+            // has it, rather than a pointer status follows.
+            let raw = match path.symlink_metadata() {
+                Ok(meta) if meta.file_type().is_symlink() => None,
+                Ok(_) => std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                    .and_then(|value| value.as_object().cloned()),
+                Err(_) => pending_journal(cfg, &path),
+            };
             let Some(raw) = raw else {
                 return json!({
                     "journal": name,
@@ -579,6 +696,7 @@ pub(crate) fn journal_reports(control: &Path, names: &[String]) -> Vec<Value> {
                     "state": "interrupted",
                     "age_seconds": null,
                     "recover_command": recover_command(None, None),
+                    "recycle_target": null,
                     "reason": "journal cannot be read",
                 });
             };
@@ -653,6 +771,7 @@ pub(crate) fn journal_reports(control: &Path, names: &[String]) -> Vec<Value> {
                     Some(slot) => failed_create_cleanup_command(slot),
                     None => recover_command(slot, kind),
                 },
+                "recycle_target": recycle_journal_target(cfg, name, &raw),
                 "reason": match &failed {
                     Some(slot) => format!(
                         "post-provision hook failed; clean it up with '{}'",

@@ -84,6 +84,7 @@ def _expected(
         "retire_freeze": config.retire_freeze,
         "root": str(config.root),
         "salvage_push_remotes": list(config.salvage_push_remotes),
+        "share_submodules": config.share_submodules,
         "remote_ssh_commands": [
             {
                 "remote": name,

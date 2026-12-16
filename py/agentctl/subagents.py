@@ -1371,7 +1371,7 @@ def _validate_rename_journal(value: object, path: Path) -> dict[str, object]:
             or not isinstance(journal["old"], str) or not _NAME.fullmatch(journal["old"])
             or not isinstance(journal["new"], str) or not _NAME.fullmatch(journal["new"])
             or journal["old"] == journal["new"]
-            or journal["adapter"] not in ("herdr", "herdr-foreign")
+            or journal["adapter"] not in ("herdr", "herdr-foreign", "herdr-pane")
             or not isinstance(journal["pane_id"], str) or not journal["pane_id"]
             or not isinstance(journal["tab_id"], str) or not journal["tab_id"]
             or (journal["terminal_id"] is not None and not isinstance(journal["terminal_id"], str))
@@ -12294,13 +12294,16 @@ class ManagedAgents:
                         f"agent {old!r} has been renamed {len(record.name_history)} times, the "
                         "most a record keeps; start a new agent instead"
                     )
-                if record.adapter not in ("herdr", "herdr-foreign") or record.lifecycle != "running":
+                # A Muse pane (#3137) anchors on its pinned custom
+                # process, and Herdr holds no agent name for it, so its
+                # name is the registry entry and the tab label.
+                if record.adapter not in ("herdr", "herdr-foreign", "herdr-pane") or record.lifecycle != "running":
                     raise AgentDeliveryError(
-                        "rename supports running native and adopted Herdr agents"
+                        "rename supports running native, adopted and Muse Herdr agents"
                     )
                 if record.pane_id is None or record.tab_id is None:
                     raise AgentDeliveryError(f"agent {old!r} has no confirmed pane and tab")
-                if record.harness_anchor is None and not (
+                if record.harness_anchor is None and record.custom_process_identity is None and not (
                         record.session_value is not None and record._session_source != "asserted"):
                     raise AgentDeliveryError(
                         f"agent {old!r} pins no harness process or observed session; "
@@ -12355,7 +12358,7 @@ class ManagedAgents:
                         )
                     if new in self.client.agent_names():
                         raise AgentDeliveryError(f"a Herdr agent is already named {new!r}")
-                    if (record.adapter == "herdr" and record.workspace_id is not None
+                    if (record.adapter in ("herdr", "herdr-pane") and record.workspace_id is not None
                             and new in self.client.tab_labels(record.workspace_id).values()):
                         raise AgentDeliveryError(f"a tab in the workspace is already labelled {new!r}")
                     self._write_rename_journal(journal)
@@ -12420,6 +12423,16 @@ class ManagedAgents:
                             f"pane {pane_id} is named neither {old!r} nor {new!r} in Herdr; refusing"
                         )
                     self.client.rename_agent(pane_id, new)
+                label = self.client.tab_label(tab_id)
+                if label != new:
+                    if label != old:
+                        raise AgentDeliveryError(
+                            f"tab {tab_id} is labelled {label!r}, neither {old!r} nor {new!r}; refusing"
+                        )
+                    self.client.rename_tab(tab_id, new)
+            if journal["adapter"] == "herdr-pane":
+                # Herdr reports no agent name for a pane agentctl reported
+                # itself, so the tab label is the whole presentation.
                 label = self.client.tab_label(tab_id)
                 if label != new:
                     if label != old:
@@ -12522,6 +12535,12 @@ class ManagedAgents:
         if record.harness_anchor is not None:
             if not self.client.verify_harness_identity(pane_id, record.harness_anchor):
                 failures.append("the anchored harness process is no longer in the foreground")
+        elif record.adapter == "herdr-pane":
+            try:
+                self.client.verify_custom_harness(
+                    pane_id, record.harness, record.custom_process_identity)
+            except Exception:
+                failures.append("the pinned Muse process is no longer in the foreground")
         elif record.session_value is None:
             failures.append("no anchored harness process or observed session")
         if failures:

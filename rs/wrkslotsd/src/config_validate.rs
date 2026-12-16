@@ -22,7 +22,7 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.14.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.15.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
 /// Untracked per-host override beside the tracked configuration
@@ -47,7 +47,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 41] = [
+const OPTIONAL: [&str; 42] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -69,6 +69,7 @@ const OPTIONAL: [&str; 41] = [
     "identity",
     "harness_repo",
     "product_repos",
+    "share_submodules",
     "salvage_push_remotes",
     "remote_ssh_commands",
     "ttl_rescue_ref_root",
@@ -2536,6 +2537,10 @@ fn refuse_tracked_local_override(root: &Path, local: &Path) -> Result<()> {
     if root.join(".git").exists() {
         command.env("GIT_WORK_TREE", root);
     }
+    // This index read runs Git directly, so it takes the boundary by
+    // hand (#3137): a slot-scoped status loads its configuration
+    // inside it, and the read shouldn't be the one Git beside it.
+    crate::finish_write::judge_git_network(&mut command, &["ls-files"])?;
     let output = command
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -2893,6 +2898,17 @@ pub(crate) fn load_config_with_sha(
     };
     let identity = identity_settings(raw)?;
     let (harness_repo, product_repos) = parse_harness_declaration(raw, &layout)?;
+    // Rust doesn't share submodule stores, but it has to read the key:
+    // recycle's refusal for a sharing project was unreachable while
+    // the validator called the key unknown, unless the project also
+    // listed it as ignorable.
+    let share_submodules = match raw.get("share_submodules") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err("configuration.share_submodules must be true or false".to_owned());
+        }
+    };
     let ttl_rescue_ref_root = match raw.get("ttl_rescue_ref_root") {
         None => "refs/rescue".to_owned(),
         Some(value) => validate_rescue_ref_root(value)?,
@@ -3182,6 +3198,7 @@ pub(crate) fn load_config_with_sha(
         "retire_freeze": raw.get("retire_freeze").cloned().unwrap_or(Value::Null),
         "root": root.to_string_lossy(),
         "salvage_push_remotes": salvage,
+        "share_submodules": share_submodules,
         "remote_ssh_commands": remote_ssh_commands,
         "ttl_rescue_ref_root": ttl_rescue_ref_root,
         "sandbox": sandbox_settings(raw)?,

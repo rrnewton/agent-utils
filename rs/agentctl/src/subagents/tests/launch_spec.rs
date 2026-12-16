@@ -2210,3 +2210,1638 @@ fn harness_switch_late_rollout_captures_only_when_unbound() {
     );
     assert!(result["warnings"].to_string().contains("bind-session"));
 }
+
+/// A finished Muse lane in the fake, idle on screen and ready to exit.
+fn finished_muse(name: &str) -> Fixture {
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            name,
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                harness_args: strings(&["--approval-mode", "never"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let rule = "\u{2500}".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "old work\n{rule}\n\u{276f}\n{rule}\nmodel-a-preview \u{b7} xhigh \u{b7} /work \u{b7} YOLO\n"
+    ));
+    for flag in [
+        &fixture.client.started,
+        &fixture.client.custom_alive,
+        &fixture.client.exit_to_shell,
+    ] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    fixture
+}
+
+fn replace_options(brief: &str) -> ReplaceOptions {
+    ReplaceOptions {
+        brief: brief.to_owned(),
+        sender_header: "[from coordinator via agentctl \u{b7} reply: agentctl send coordinator]"
+            .to_owned(),
+        handoff: None,
+        profile: None,
+        model: None,
+        effort: None,
+        purpose: None,
+        pending: ReplacePending::Refuse,
+        when_idle: false,
+        force: false,
+        wait_idle: Duration::from_secs(30),
+        startup_timeout: Duration::from_secs(30),
+        stop_background_tasks: true,
+        discard_queued_input: false,
+        keep_bindings: false,
+        new_name: None,
+        bindings: RenameBindings::Refuse,
+        brief_inspected: false,
+        keep_checkout: false,
+        task: None,
+        bases: Vec::new(),
+        branches: Vec::new(),
+        expected_token: None,
+        message_id: None,
+    }
+}
+
+/// Every prompt in the lane's queue, whatever phase it reached. The fake
+/// can't prove Muse read-back, so a carried brief lands quarantined as
+/// possibly submitted; its document is still the exact text that was typed.
+fn typed(fixture: &Fixture) -> Vec<String> {
+    let mut texts = fixture.client.runs.lock().unwrap().clone();
+    fn walk(path: &Path, texts: &mut Vec<String>) {
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                if entry.path().is_dir() {
+                    walk(&entry.path(), texts);
+                } else if let Ok(text) = fs::read_to_string(entry.path()) {
+                    if let Ok(doc) = serde_json::from_str::<Value>(&text) {
+                        if let Some(prompt) = doc["text"].as_str().or(doc["prompt"].as_str()) {
+                            texts.push(prompt.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk(&fixture.root.join("registry/agents"), &mut texts);
+    texts
+}
+
+#[test]
+fn replace_gives_a_finished_lane_a_fresh_session_and_the_brief_first() {
+    let fixture = finished_muse("mu-worker");
+    let mut before = fixture.manager().load("mu-worker").unwrap();
+    before.goal = Some("the old goal".to_owned());
+    before.set_purpose(Some("the old task"));
+    fixture.manager().save(&before).unwrap();
+    let before = fixture.manager().load("mu-worker").unwrap();
+    let result = fixture
+        .manager()
+        .replace(
+            "mu-worker",
+            &replace_options("Fix the parser\n\nDetails follow."),
+        )
+        .unwrap();
+    let after = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert_eq!(after.pane_id, before.pane_id);
+    assert_eq!(after.tab_id, before.tab_id);
+    assert_ne!(after.token, before.token);
+    assert!(
+        after.former_tokens().is_empty(),
+        "bindings should not follow a new task"
+    );
+    assert_eq!(after.harness, "muse");
+    assert!(after.goal.is_none(), "the old goal leaked: {after:?}");
+    assert_eq!(after.purpose(), Some("Fix the parser".to_owned()));
+    assert_eq!(result["replace"]["same_pane"], true);
+    let prompts = typed(&fixture);
+    let brief = prompts
+        .iter()
+        .find(|text| text.contains("Fix the parser"))
+        .unwrap_or_else(|| panic!("brief never queued: {prompts:?}"));
+    assert!(
+        brief.starts_with("[from coordinator via agentctl"),
+        "{brief}"
+    );
+    assert!(brief.contains("[agentctl replace]"), "{brief}");
+    assert!(brief.contains("## Your task"), "{brief}");
+    // The old generation stays archived, with its goal still on it.
+    let archives: Vec<_> = fs::read_dir(fixture.root.join("registry/archive"))
+        .map(|entries| entries.filter_map(|e| e.ok()).collect())
+        .unwrap_or_default();
+    assert!(!archives.is_empty(), "nothing archived");
+}
+
+#[test]
+fn replace_refuses_a_working_lane_unless_forced() {
+    let fixture = finished_muse("mu-worker");
+    let rule = "\u{2500}".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "Working\u{2026} (3m 12s \u{b7} esc to interrupt)\n{rule}\n\u{276f}\n{rule}\nmodel-a-preview \u{b7} xhigh\n"
+    ));
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let before = fixture.manager().load("mu-worker").unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("isn't idle"), "{error}");
+    assert!(error.contains("--force"), "{error}");
+    assert_eq!(
+        fixture.manager().load("mu-worker").unwrap().token,
+        before.token,
+        "a refused replace changed the record"
+    );
+    assert!(
+        !fixture
+            .root
+            .join(format!("registry/.restarts/{}.json", before.token))
+            .exists(),
+        "a refused replace left a journal"
+    );
+}
+
+#[test]
+fn replace_keeps_prompts_queued_for_the_old_task_out_of_the_new_one() {
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified(
+            "mu-worker",
+            "also fix the old thing",
+            None,
+            None,
+            Some("old-1"),
+        )
+        .unwrap();
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("old-1"), "{error}");
+    assert!(error.contains("--cancel-pending"), "{error}");
+    let mut options = replace_options("New work");
+    options.pending = ReplacePending::Cancel;
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(
+        result["replace"]["pending_cancelled"][0]["message_id"], "old-1",
+        "{result}"
+    );
+    assert!(
+        !result["queued_carried"].to_string().contains("old-1"),
+        "a prompt for the old task was carried to the new context: {result}"
+    );
+    assert_eq!(
+        result["queued_carried"].as_array().unwrap().len(),
+        1,
+        "only the brief should carry: {result}"
+    );
+}
+
+#[test]
+fn replace_carries_a_handoff_only_when_the_caller_has_one() {
+    let fixture = finished_muse("mu-worker");
+    let mut options = replace_options("Continue the parser");
+    options.handoff = Some("The lexer is done; the printer isn't.".to_owned());
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["replace"]["handoff"], true, "{result}");
+    let brief = typed(&fixture)
+        .into_iter()
+        .find(|text| text.contains("Continue the parser"))
+        .expect("brief typed");
+    assert!(
+        brief.contains("## Handoff from the previous session"),
+        "{brief}"
+    );
+    assert!(
+        brief.find("The lexer is done").unwrap() < brief.find("## Your task").unwrap(),
+        "{brief}"
+    );
+}
+
+#[test]
+fn replace_fences_bare_revive_and_restart_behind_its_journal() {
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let restarts = fixture.root.join("registry/.restarts");
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    agent::atomic_json(
+        &restarts.join(format!("{}.json", record.token)),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "token": record.token, "phase": "exited",
+            "harness_switch": {"from": "muse", "harness": "muse",
+                               "profile": null, "session": "fresh"},
+            "replace": {"brief": "b", "digest": "d", "message_id": "replace-1"},
+        }),
+    )
+    .unwrap();
+    let error = fixture
+        .manager()
+        .revive("mu-worker", false, None, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "{error}");
+    let error = fixture
+        .manager()
+        .restart("mu-worker", false, TIMEOUT, TIMEOUT)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted replace"), "{error}");
+    // A rerun with a different brief refuses rather than briefing the
+    // session the caller isn't thinking about.
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &replace_options("Other work"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("different brief"), "{error}");
+}
+
+#[test]
+fn replace_plan_names_the_prefix_a_harness_change_would_strand() {
+    let fixture = finished_muse("mu-worker");
+    write_profiles(
+        &fixture,
+        &[("claude-fast", "claude", &["--dangerously-skip-permissions"])],
+    );
+    let mut options = replace_options("New work");
+    options.profile = Some("claude-fast".to_owned());
+    let plan = fixture
+        .manager()
+        .replace_plan("mu-worker", &options)
+        .unwrap();
+    assert_eq!(plan["to"]["harness"], "claude", "{plan}");
+    assert!(plan["warnings"].to_string().contains("prefix"), "{plan}");
+    assert_eq!(plan["dry_run"], true);
+}
+
+#[test]
+fn replace_force_interrupts_a_working_lane_and_records_it() {
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() =
+        Some("$ sleep 3600\nsome shell output\nesc to interrupt\n".to_owned());
+    *fixture.client.screen_after_escape.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    let mut options = replace_options("New work");
+    options.force = true;
+    let result = fixture.manager().replace("cx-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        fs::read_dir(fixture.root.join("registry/.restarts"))
+            .map(|mut e| e.next().is_none())
+            .unwrap_or(true),
+        "a clean replace left its journal standing: {result}"
+    );
+    assert!(
+        result["replace"]["forced"].is_object(),
+        "the interrupt wasn't recorded: {result}"
+    );
+    assert!(
+        fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "no Escape was sent"
+    );
+}
+
+#[test]
+fn replace_matches_deleting_and_starting_new() {
+    // The equivalence table, checked against a real stop and start rather
+    // than against replace's own idea of itself (#3137).
+    let replaced = finished_muse("mu-worker");
+    let mut before = replaced.manager().load("mu-worker").unwrap();
+    before.goal = Some("the old goal".to_owned());
+    before.set_purpose(Some("the old task"));
+    replaced.manager().save(&before).unwrap();
+    replaced
+        .manager()
+        .replace("mu-worker", &replace_options("Fix the parser"))
+        .unwrap();
+    let after = replaced.manager().load("mu-worker").unwrap();
+
+    let fresh = finished_muse("mu-worker");
+    let mut before = fresh.manager().load("mu-worker").unwrap();
+    before.goal = Some("the old goal".to_owned());
+    before.set_purpose(Some("the old task"));
+    fresh.manager().save(&before).unwrap();
+    fresh.manager().stop("mu-worker").unwrap();
+    fresh
+        .manager()
+        .start(
+            "mu-worker",
+            &fresh.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                harness_args: strings(&["--approval-mode", "never"]),
+                purpose: Some("Fix the parser".to_owned()),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let started = fresh.manager().load("mu-worker").unwrap();
+
+    for (label, a, b) in [
+        ("harness", json!(after.harness), json!(started.harness)),
+        ("goal", json!(after.goal), json!(started.goal)),
+        ("purpose", json!(after.purpose()), json!(started.purpose())),
+        (
+            "former tokens",
+            json!(after.former_tokens()),
+            json!(started.former_tokens()),
+        ),
+        ("profile", json!(after.profile), json!(started.profile)),
+        (
+            "lifecycle",
+            json!(after.lifecycle),
+            json!(started.lifecycle),
+        ),
+    ] {
+        assert_eq!(a, b, "{label} differs from delete-and-new");
+    }
+    // The named deviation: replace keeps the seat the owner was watching.
+    assert_eq!(after.pane_id, Some("owned".to_owned()));
+}
+
+#[test]
+fn rename_moves_a_muse_pane_by_its_tab_label() {
+    let fixture = finished_muse("mu-worker");
+    let before = fixture.manager().load("mu-worker").unwrap();
+    assert_eq!(before.adapter, "herdr-pane");
+    let result = fixture.manager().rename("mu-worker", "mu-parser").unwrap();
+    let after = fixture.manager().load("mu-parser").unwrap();
+    assert_eq!(after.token, before.token, "{result}");
+    assert_eq!(after.pane_id, before.pane_id);
+    assert_eq!(after.tab_id, before.tab_id);
+    assert!(fixture.manager().load("mu-worker").is_err());
+    assert_eq!(after.name_history.len(), 1);
+    assert_eq!(after.name_history[0].name, "mu-worker");
+}
+
+#[test]
+fn replace_renames_the_lane_for_its_new_task() {
+    let fixture = finished_muse("mu-worker");
+    let mut options = replace_options("Fix the parser");
+    options.new_name = Some("mu-parser".to_owned());
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["name"], "mu-parser", "{result}");
+    assert!(fixture.manager().load("mu-worker").is_err());
+    let after = fixture.manager().load("mu-parser").unwrap();
+    assert_eq!(after.purpose(), Some("Fix the parser".to_owned()));
+    assert!(after.former_tokens().is_empty());
+}
+
+#[test]
+fn replace_refuses_a_typod_profile_before_cancelling_anything() {
+    let fixture = finished_muse("mu-worker");
+    fixture
+        .manager()
+        .queue_identified("mu-worker", "old work", None, None, Some("old-1"))
+        .unwrap();
+    let mut options = replace_options("New work");
+    options.pending = ReplacePending::Cancel;
+    options.profile = Some("nope".to_owned());
+    assert!(fixture.manager().replace("mu-worker", &options).is_err());
+    assert_eq!(
+        fixture
+            .manager()
+            .pending_prompts("mu-worker")
+            .unwrap()
+            .len(),
+        1,
+        "a refused replace cancelled another sender's prompt"
+    );
+}
+
+#[test]
+fn replace_refuses_a_paused_lane_and_a_slotted_rename() {
+    let fixture = finished_muse("mu-worker");
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.paused = true;
+    fixture.manager().save(&record).unwrap();
+    assert!(fixture
+        .manager()
+        .replace("mu-worker", &replace_options("New"))
+        .is_err());
+    record.paused = false;
+    record.slot = Some("worker".to_owned());
+    fixture.manager().save(&record).unwrap();
+    let mut options = replace_options("New");
+    options.new_name = Some("mu-parser".to_owned());
+    let error = fixture
+        .manager()
+        .replace("mu-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("slot"), "{error}");
+}
+
+#[test]
+fn a_crashed_muse_rename_finishes_from_its_journal() {
+    let fixture = finished_muse("mu-worker");
+    let record = fixture.manager().load("mu-worker").unwrap();
+    let directory = fixture.root.join("registry/.renames");
+    agent::create_private_directory(&directory, "test renames", false, false).unwrap();
+    agent::atomic_json(
+        &directory.join(format!("{}.json", record.token)),
+        &json!({
+            "schema": "agentctl-rename/v1", "token": record.token,
+            "old": "mu-worker", "new": "mu-parser", "adapter": "herdr-pane",
+            "pane_id": record.pane_id, "tab_id": record.tab_id,
+            "terminal_id": record.terminal_id, "workspace_id": record.workspace_id,
+            "journal_id": "0123456789abcdef0123456789abcdef", "started_at": 1.0,
+        }),
+    )
+    .unwrap();
+    let result = fixture.manager().rename("mu-worker", "mu-parser").unwrap();
+    assert_eq!(
+        fixture.manager().load("mu-parser").unwrap().token,
+        record.token,
+        "{result}"
+    );
+}
+
+#[test]
+fn replace_force_exits_a_lane_whose_queued_input_escape_returned() {
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    *fixture.client.screen.lock().unwrap() =
+        Some("$ sleep 3600\nsome shell output\nesc to interrupt\n".to_owned());
+    // Escape puts the queued input back in the composer as a draft.
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("\u{2022} done\n\n\u{bb} also fix the old thing\n\n  model \u{b7} /work\n".to_owned());
+    let mut options = replace_options("New work");
+    options.force = true;
+    let result = fixture.manager().replace("cx-worker", &options).unwrap();
+    assert_eq!(result["action"], "replaced", "{result}");
+    assert!(
+        fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "ctrl+u"),
+        "the returned draft wasn't cleared"
+    );
+}
+
+#[test]
+fn replace_recovers_a_crash_after_the_rename() {
+    let fixture = finished_muse("mu-worker");
+    let mut options = replace_options("Fix the parser");
+    options.new_name = Some("mu-parser".to_owned());
+    fixture.manager().replace("mu-worker", &options).unwrap();
+    // Put the journal back as a crash after the rename would leave it.
+    let record = fixture.manager().load("mu-parser").unwrap();
+    let restarts = fixture.root.join("registry/.restarts");
+    let _ = fs::remove_dir_all(&restarts);
+    agent::create_private_directory(&restarts, "test journals", false, false).unwrap();
+    let digest = {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest("Fix the parser\0".as_bytes()))
+    };
+    agent::atomic_json(
+        &restarts.join("oldtoken.json"),
+        &json!({
+            "schema": "agentctl-restart/v1", "name": "mu-worker",
+            "token": "oldtoken", "phase": "handoff", "session": "fresh",
+            "harness_switch": {"from": "muse", "harness": "muse", "profile": null, "session": "fresh"},
+            "replace": {"brief": "b", "digest": digest, "message_id": "replace-1",
+                        "keep_bindings": false, "new_name": "mu-parser"},
+            "old_record": serde_json::to_value(&record).unwrap(),
+        }),
+    )
+    .unwrap();
+    let result = fixture.manager().replace("mu-worker", &options).unwrap();
+    assert_eq!(result["name"], "mu-parser", "{result}");
+    assert!(result["notes"].as_array().unwrap().is_empty(), "{result}");
+}
+
+#[test]
+fn replace_force_never_clears_an_idle_lanes_draft() {
+    let fixture = Fixture::new();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "cx-worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    for flag in [&fixture.client.started, &fixture.client.exit_to_shell] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    *fixture.client.screen.lock().unwrap() =
+        Some("\u{2022} done\n\n\u{bb} a human typed this\n\n  model \u{b7} /work\n".to_owned());
+    let mut options = replace_options("New work");
+    options.force = true;
+    let error = fixture
+        .manager()
+        .replace("cx-worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("draft"), "{error}");
+    assert!(!fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, k)| k == "ctrl+u"));
+}
+
+#[test]
+fn replace_binding_policies_act_on_the_scanned_thread() {
+    for (policy, active) in [(RenameBindings::End, false), (RenameBindings::Move, true)] {
+        let fixture = finished_muse("mu-worker");
+        let bridges = fixture.root.join("registry/bridges");
+        fs::create_dir_all(&bridges).unwrap();
+        let state_dir = bridges.join("bridge-1");
+        let state = crate::chat_runtime::BridgeState::initialize(
+            &state_dir,
+            crate::chat_runtime::tests::config(),
+        )
+        .unwrap();
+        let token = fixture.manager().load("mu-worker").unwrap().token;
+        state
+            .save_thread_bindings(&[crate::chat_runtime::bang::ThreadBinding {
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/t1".to_owned(),
+                agent_name: "mu-worker".to_owned(),
+                agent_token: token,
+                root_message_id: "spaces/example/messages/t1".to_owned(),
+                opened_at_millis: 1_000,
+                state: "active".to_owned(),
+                ended_reason: None,
+                parent_notice_id: crate::chat_runtime::bang::parent_notice_id(
+                    "spaces/example/threads/t1",
+                ),
+                parent_notified: false,
+                replaced_by: None,
+                replaced_notice_body: None,
+                opened_by: Some("owner-bang".to_owned()),
+                pending_notice: None,
+                ended_at_millis: None,
+                superseded_by_thread_id: None,
+            }])
+            .unwrap();
+        let mut options = replace_options("Fix the parser");
+        options.new_name = Some("mu-parser".to_owned());
+        // The default refuses before anything changes.
+        assert!(fixture.manager().replace("mu-worker", &options).is_err());
+        options.bindings = policy;
+        let result = fixture.manager().replace("mu-worker", &options).unwrap();
+        assert_eq!(result["name"], "mu-parser", "{result}");
+        let bindings = crate::chat_runtime::BridgeState::inspect(&state_dir)
+            .unwrap()
+            .thread_bindings()
+            .unwrap();
+        assert_eq!(bindings[0].is_active(), active, "{bindings:?}");
+        if active {
+            assert_eq!(bindings[0].agent_name, "mu-parser");
+        }
+    }
+}
+
+/// The exact wrkslots argument lists a slotted replace may send, as the
+/// real parsers in `py/wrkslots/cli.py` accept them. The fake below
+/// matches whole argument lists and refuses everything else, because a
+/// fake that accepts any `status` is what let `status --json` through:
+/// `status` takes the global `--wait-lock 30` before the subcommand and
+/// `--format json` after it, `recycle` takes `--json`, and the two
+/// spellings aren't interchangeable.
+struct SlottedReplaceCalls {
+    status: String,
+    shell_command: String,
+    preflight: String,
+    recycle: String,
+    recycle_other_generation: String,
+    recover: String,
+}
+
+/// The pane shell the fake client reports, which recycle carries as
+/// the five --allow-shell-* flags.
+const PANE_SHELL_FLAGS: &str = "--allow-shell-pid 100 --allow-shell-start-ticks 8001 \
+                 --allow-shell-boot-id aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee \
+                 --allow-shell-executable-device 13 --allow-shell-executable-inode 17";
+
+fn slotted_replace_calls(fixture: &Fixture) -> SlottedReplaceCalls {
+    let root = fixture.root.display();
+    let pid = std::process::id();
+    let shell = PANE_SHELL_FLAGS;
+    // The preflight takes the caller's ref; every later call pins the
+    // commit that ref judged to, so a moving base can't change the
+    // operation between the exit and the recycle.
+    let recycle = |generation: i64, preflight: &str, base: &str| {
+        format!(
+            "--project-root {root} recycle slot-a --agent mu-worker \
+             --to-agent mu-parser --task parser-fix --purpose fix-parser \
+             --expected-generation {generation} --coordinator-authorized \
+             --coordinator-pid {pid} --json{preflight} {shell} \
+             --base product={base} \
+             --branch product=mu-parser/parser-fix"
+        )
+    };
+    let pinned = "1111111111111111111111111111111111111111";
+    SlottedReplaceCalls {
+        status: format!("--project-root {root} --wait-lock 30 status --slot slot-a --format json"),
+        shell_command: format!(
+            "--project-root {root} shell-command slot-a --isolation cgroup --format json"
+        ),
+        preflight: recycle(1, " --preflight", "refs/remotes/origin/main"),
+        recycle: recycle(1, "", pinned),
+        recycle_other_generation: recycle(2, "", pinned),
+        recover: format!(
+            "--project-root {root} recover --coordinator-pid {pid} \
+             --coordinator-authorized --slot slot-a"
+        ),
+    }
+}
+
+fn slotted_replace_options() -> ReplaceOptions {
+    let mut options = replace_options("Fix the parser");
+    options.new_name = Some("mu-parser".to_owned());
+    options.task = Some("parser-fix".to_owned());
+    // One word, so the fake's whole-argument-list match stays exact.
+    options.purpose = Some("fix-parser".to_owned());
+    options.bases = vec!["product=refs/remotes/origin/main".to_owned()];
+    options.branches = vec!["product=mu-parser/parser-fix".to_owned()];
+    options
+}
+
+fn slot_the_lane(fixture: &Fixture) {
+    let mut record = fixture.manager().load("mu-worker").unwrap();
+    record.slot = Some("slot-a".to_owned());
+    record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+    if let Some(spec) = record.launch_spec.as_mut() {
+        spec["slot"] = json!("slot-a");
+        record.slot_isolation = Some("cgroup".to_owned());
+        spec["slot_isolation"] = json!("cgroup");
+        spec["slot_project"] = json!(fixture.root.to_string_lossy());
+    }
+    fixture.manager().save(&record).unwrap();
+}
+
+/// A wrkslots that accepts only the exact calls above and keeps the
+/// slot's state in marker files beside its log. The preflight marks
+/// nothing, as the real one writes no archive, journal, branch or row,
+/// so the real recycle still has the slot to recycle and a test can't
+/// stay green on recognition alone. `transfer-owner` is the one call
+/// whose owner pid the test doesn't choose, so the fake checks its
+/// argument count and that the pid is numeric instead of matching one
+/// number. Modes: `happy`, `dirty` (the preflight refuses), `crash`
+/// (the real recycle dies leaving its journal), `active` (it dies
+/// after ACTIVE landed, so the row looks finished beside the journal),
+/// `finish` (somebody else's finish journal appears after the
+/// preflight), `other` (other work recycles the slot for the same
+/// agent and task on a different base), `stranger` (a stranger's
+/// recycle stops before ACTIVE after the preflight, leaving its
+/// journal beside the row at the starting generation), `unreadable`
+/// (the recycle dies after ACTIVE and status can't read the journal
+/// it left), `targetless` (it dies before ACTIVE and status couldn't
+/// validate the journal's target) and `no-journals` (status carries
+/// no `interrupted_journals` array at all). The journal reports carry
+/// `recycle_target` exactly as wrkslots now spells it, null on the
+/// finish and unreadable ones, and the pinned recycle's target records
+/// the base commit as its `base_ref`, as the real journal does.
+fn slotted_wrkslots(fixture: &Fixture, mode: &str) -> (PathBuf, PathBuf) {
+    let bin = fixture.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = fixture.root.join("wrkslots.log");
+    let script = bin.join("wrkslots");
+    let calls = slotted_replace_calls(fixture);
+    let root = fixture.root.display().to_string();
+    let text = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__LOG__'
+mode='__MODE__'
+old='{"slot":"slot-a","agent":"mu-worker","task":"old","purpose":"the-old-task","slot_type":"agent","machine":"host","generation":1,"owner":{"pid":4242},"owner_state":"live","handoff":null,"checkouts":[{"name":"product","branch":"mu-worker/old","start_point":"0000000000000000000000000000000000000000","head":"0000000000000000000000000000000000000000","landed_ref":"refs/remotes/origin/main"}]}'
+new='{"slot":"slot-a","agent":"mu-parser","task":"parser-fix","purpose":"fix-parser","slot_type":"agent","machine":"host","generation":2,"owner":null,"owner_state":"indeterminate","owner_binding":"unbound","handoff":null,"checkouts":[{"name":"product","branch":"mu-parser/parser-fix","start_point":"1111111111111111111111111111111111111111","head":"1111111111111111111111111111111111111111","landed_ref":"refs/remotes/origin/main"}]}'
+other='{"slot":"slot-a","agent":"mu-parser","task":"parser-fix","purpose":"fix-parser","slot_type":"agent","machine":"host","generation":2,"owner":null,"owner_state":"indeterminate","owner_binding":"unbound","handoff":null,"checkouts":[{"name":"product","branch":"mu-parser/other","start_point":"2222222222222222222222222222222222222222","head":"2222222222222222222222222222222222222222","landed_ref":"refs/remotes/origin/main"}]}'
+journal='{"journal":"FINISH.1.host.6.slot-a.journal","slot":"slot-a","kind":"recycle","schema":1,"actor_pid":4243,"alive":false,"state":"interrupted","age_seconds":3,"recover_command":"wrkslots recover --coordinator-pid PID --slot slot-a","recycle_target":{"machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"new_agent":"mu-parser","task":"parser-fix","purpose":"fix-parser","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","new_branch":"mu-parser/parser-fix","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}]},"reason":"actor PID 4243 is dead"}'
+stranger='{"journal":"FINISH.1.host.6.slot-a.journal","slot":"slot-a","kind":"recycle","schema":1,"actor_pid":4245,"alive":false,"state":"interrupted","age_seconds":3,"recover_command":"wrkslots recover --coordinator-pid PID --slot slot-a","recycle_target":{"machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"new_agent":"mu-parser","task":"parser-fix","purpose":"other-work","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","new_branch":"mu-parser/other","base_ref":"2222222222222222222222222222222222222222","base_sha":"2222222222222222222222222222222222222222"}]},"reason":"actor PID 4245 is dead"}'
+targetless='{"journal":"FINISH.1.host.6.slot-a.journal","slot":"slot-a","kind":"recycle","schema":1,"actor_pid":4243,"alive":false,"state":"interrupted","age_seconds":3,"recover_command":"wrkslots recover --coordinator-pid PID --slot slot-a","recycle_target":null,"reason":"actor PID 4243 is dead"}'
+unreadable='{"journal":"ACTIVE.host.journal","slot":null,"kind":null,"schema":null,"actor_pid":null,"alive":null,"state":"interrupted","age_seconds":null,"recover_command":"wrkslots recover --coordinator-pid PID","recycle_target":null,"reason":"journal cannot be read: torn JSON"}'
+finish='{"journal":"ACTIVE.host.journal","slot":"slot-a","kind":"finish","schema":1,"actor_pid":4244,"alive":false,"state":"interrupted","age_seconds":3,"recover_command":"wrkslots recover --coordinator-pid PID --slot slot-a","recycle_target":null,"reason":"actor PID 4244 is dead"}'
+case "$*" in
+'__STATUS__')
+  if [ -e '__LOG__.recycled' ]; then row=$new
+  elif [ -e '__LOG__.other' ]; then row=$other
+  else row=$old; fi
+  if [ -e '__LOG__.stranger' ]; then journals="[$stranger]"
+  elif [ -e '__LOG__.unreadable' ]; then journals="[$unreadable]"
+  elif [ -e '__LOG__.targetless' ]; then journals="[$targetless]"
+  elif [ -e '__LOG__.journal' ]; then journals="[$journal]"
+  elif [ -e '__LOG__.finish' ]; then journals="[$finish]"
+  else journals='[]'; fi
+  if [ "$mode" = no-journals ]; then printf '{"active":[%s]}\n' "$row"
+  else printf '{"active":[%s],"interrupted_journals":%s}\n' "$row" "$journals"; fi ;;
+'__SHELL__')
+  echo '{"command":"sh","slot_path":"__ROOT__","isolation":"cgroup"}' ;;
+'__PREFLIGHT__')
+  if [ -e '__LOG__.recycled' ] || [ -e '__LOG__.journal' ]; then
+    echo 'preflight after the recycle' >&2; exit 2; fi
+  if [ "$mode" = dirty ]; then
+    echo '{"message":"checkout product has uncommitted changes; state: REFUSED -- nothing changed","refusal_class":"operator","remedy":"commit or discard them","retryable":true,"schema":1,"status":"refused"}'
+    echo 'REFUSED: checkout product has uncommitted changes' >&2; exit 3; fi
+  # The markers stand for other work landing after this check.
+  if [ "$mode" = other ]; then touch '__LOG__.other'; fi
+  if [ "$mode" = finish ]; then touch '__LOG__.finish'; fi
+  if [ "$mode" = stranger ]; then touch '__LOG__.stranger'; fi
+  echo '{"schema":1,"status":"preflight","dry_run":true,"preflight":true,"skipped_checks":["owner-death","slot-use"],"slot":"slot-a","machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-parser","generation":2,"task":"parser-fix","purpose":"fix-parser","owner_process":"unbound","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","branch":"mu-parser/parser-fix","base_ref":"refs/remotes/origin/main","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
+'__RECYCLE__')
+  if [ -e '__LOG__.recycled' ]; then
+    echo 'the slot was recycled twice' >&2; exit 2; fi
+  if [ "$mode" = crash ] && [ ! -e '__LOG__.journal' ]; then
+    touch '__LOG__.journal'; exit 86; fi
+  if [ "$mode" = active ] && [ ! -e '__LOG__.journal' ]; then
+    touch '__LOG__.journal' '__LOG__.recycled'; exit 86; fi
+  if [ "$mode" = unreadable ] && [ ! -e '__LOG__.unreadable' ]; then
+    touch '__LOG__.unreadable' '__LOG__.recycled'; exit 86; fi
+  if [ "$mode" = targetless ] && [ ! -e '__LOG__.targetless' ]; then
+    touch '__LOG__.targetless'; exit 86; fi
+  touch '__LOG__.recycled'
+  echo '{"schema":1,"status":"recycled","dry_run":false,"preflight":false,"slot":"slot-a","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-parser","generation":2,"task":"parser-fix","owner_process":"unbound","checkouts":[{"name":"product","branch":"mu-parser/parser-fix","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
+'__RECYCLE_OTHER__')
+  # Prose naming a recycle journal, with no journal in the status
+  # document: recovery must gate on the document, never on this text.
+  echo '{"message":"ownership mismatch for slot slot-a: expected mu-parser, got mu-worker; no recycle journal stands","refusal_class":"owner","retryable":true,"schema":1,"status":"refused"}'
+  echo 'REFUSED: ownership mismatch for slot slot-a' >&2; exit 3 ;;
+'__RECOVER__')
+  if [ ! -e '__LOG__.journal' ]; then
+    echo "REFUSED: no interrupted mutation is recorded for slot 'slot-a'" >&2; exit 3; fi
+  rm '__LOG__.journal'; touch '__LOG__.recycled'
+  echo 'recovered recycle: slot=slot-a agent=mu-parser generation=2 owner=unbound' ;;
+'--project-root __ROOT__ --wait-lock 30 transfer-owner slot-a --agent mu-parser --owner-pid '*' --expected-generation 2')
+  if [ "$#" -ne 12 ]; then echo "unexpected argv: $*" >&2; exit 2; fi
+  case "${10}" in ''|*[!0-9]*) echo "unexpected owner pid: $*" >&2; exit 2 ;; esac
+  if [ ! -e '__LOG__.recycled' ]; then
+    echo 'transfer-owner before the recycle' >&2; exit 3; fi
+  echo "transferred slot=slot-a agent=mu-parser generation=2 owner_pid=${10} basis=dead previous=unbound" ;;
+*)
+  echo "fake wrkslots: unexpected argv: $*" >&2; exit 2 ;;
+esac
+"#;
+    let text = text
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__MODE__", mode)
+        .replace("__STATUS__", &calls.status)
+        .replace("__SHELL__", &calls.shell_command)
+        .replace("__PREFLIGHT__", &calls.preflight)
+        .replace("__RECYCLE_OTHER__", &calls.recycle_other_generation)
+        .replace("__RECYCLE__", &calls.recycle)
+        .replace("__RECOVER__", &calls.recover)
+        .replace("__ROOT__", &root);
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (script, log)
+}
+
+/// The default path's calls: no `--name`, no task, no base or branch
+/// from the caller, so the task is the lane's own suffix and the
+/// preflight takes no `--base`/`--branch` at all. Wrkslots then judges
+/// its own defaults (the landed ref, and `agent/slot-g<next>` for the
+/// branch, as `_recycle_admission` spells them), and the real run pins
+/// exactly what the preflight judged.
+fn same_name_replace_calls(fixture: &Fixture) -> SlottedReplaceCalls {
+    let root = fixture.root.display();
+    let pid = std::process::id();
+    let shell = PANE_SHELL_FLAGS;
+    let recycle = |preflight: &str, pinned: &str| {
+        format!(
+            "--project-root {root} recycle slot-a --agent mu-worker \
+             --to-agent mu-worker --task worker --purpose fix-parser \
+             --expected-generation 1 --coordinator-authorized \
+             --coordinator-pid {pid} --json{preflight} {shell}{pinned}"
+        )
+    };
+    SlottedReplaceCalls {
+        status: format!("--project-root {root} --wait-lock 30 status --slot slot-a --format json"),
+        shell_command: format!(
+            "--project-root {root} shell-command slot-a --isolation cgroup --format json"
+        ),
+        preflight: recycle(" --preflight", ""),
+        recycle: recycle(
+            "",
+            " --base product=1111111111111111111111111111111111111111 \
+             --branch product=mu-worker/slot-a-g2",
+        ),
+        recycle_other_generation: String::new(),
+        recover: format!(
+            "--project-root {root} recover --coordinator-pid {pid} \
+             --coordinator-authorized --slot slot-a"
+        ),
+    }
+}
+
+/// The same exact-argv fake for a lane that keeps its name. `happy`
+/// recycles cleanly; `active` dies after ACTIVE landed, leaving the
+/// unbound row under the same agent beside its own journal, which is
+/// the shape recognition has to tell from a slot nobody touched.
+fn same_name_wrkslots(fixture: &Fixture, mode: &str) -> (PathBuf, PathBuf) {
+    let bin = fixture.root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = fixture.root.join("wrkslots.log");
+    let script = bin.join("wrkslots");
+    let calls = same_name_replace_calls(fixture);
+    let root = fixture.root.display().to_string();
+    let text = r#"#!/bin/sh
+printf '%s\n' "$*" >> '__LOG__'
+mode='__MODE__'
+old='{"slot":"slot-a","agent":"mu-worker","task":"old","purpose":"the-old-task","slot_type":"agent","machine":"host","generation":1,"owner":{"pid":4242},"owner_state":"live","handoff":null,"checkouts":[{"name":"product","branch":"mu-worker/old","start_point":"0000000000000000000000000000000000000000","head":"0000000000000000000000000000000000000000","landed_ref":"refs/remotes/origin/main"}]}'
+new='{"slot":"slot-a","agent":"mu-worker","task":"worker","purpose":"fix-parser","slot_type":"agent","machine":"host","generation":2,"owner":null,"owner_state":"indeterminate","owner_binding":"unbound","handoff":null,"checkouts":[{"name":"product","branch":"mu-worker/slot-a-g2","start_point":"1111111111111111111111111111111111111111","head":"1111111111111111111111111111111111111111","landed_ref":"refs/remotes/origin/main"}]}'
+journal='{"journal":"FINISH.1.host.6.slot-a.journal","slot":"slot-a","kind":"recycle","schema":1,"actor_pid":4243,"alive":false,"state":"interrupted","age_seconds":3,"recover_command":"wrkslots recover --coordinator-pid PID --slot slot-a","recycle_target":{"machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"new_agent":"mu-worker","task":"worker","purpose":"fix-parser","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","new_branch":"mu-worker/slot-a-g2","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}]},"reason":"actor PID 4243 is dead"}'
+case "$*" in
+'__STATUS__')
+  if [ -e '__LOG__.recycled' ]; then row=$new; else row=$old; fi
+  if [ -e '__LOG__.journal' ]; then journals="[$journal]"; else journals='[]'; fi
+  printf '{"active":[%s],"interrupted_journals":%s}\n' "$row" "$journals" ;;
+'__SHELL__')
+  echo '{"command":"sh","slot_path":"__ROOT__","isolation":"cgroup"}' ;;
+'__PREFLIGHT__')
+  if [ -e '__LOG__.recycled' ] || [ -e '__LOG__.journal' ]; then
+    echo 'preflight after the recycle' >&2; exit 2; fi
+  echo '{"schema":1,"status":"preflight","dry_run":true,"preflight":true,"skipped_checks":["owner-death","slot-use"],"slot":"slot-a","machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-worker","generation":2,"task":"worker","purpose":"fix-parser","owner_process":"unbound","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","branch":"mu-worker/slot-a-g2","base_ref":"refs/remotes/origin/main","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
+'__RECYCLE__')
+  if [ -e '__LOG__.recycled' ]; then
+    echo 'the slot was recycled twice' >&2; exit 2; fi
+  if [ "$mode" = active ] && [ ! -e '__LOG__.journal' ]; then
+    touch '__LOG__.journal' '__LOG__.recycled'; exit 86; fi
+  touch '__LOG__.recycled'
+  echo '{"schema":1,"status":"recycled","dry_run":false,"preflight":false,"slot":"slot-a","machine":"host","previous":{"agent":"mu-worker","generation":1,"task":"old"},"agent":"mu-worker","generation":2,"task":"worker","purpose":"fix-parser","owner_process":"unbound","checkouts":[{"name":"product","old_branch":"mu-worker/old","old_head":"0000000000000000000000000000000000000000","branch":"mu-worker/slot-a-g2","base_ref":"1111111111111111111111111111111111111111","base_sha":"1111111111111111111111111111111111111111"}]}' ;;
+'__RECOVER__')
+  if [ ! -e '__LOG__.journal' ]; then
+    echo "REFUSED: no interrupted mutation is recorded for slot 'slot-a'" >&2; exit 3; fi
+  rm '__LOG__.journal'; touch '__LOG__.recycled'
+  echo 'recovered recycle: slot=slot-a agent=mu-worker generation=2 owner=unbound' ;;
+'--project-root __ROOT__ --wait-lock 30 transfer-owner slot-a --agent mu-worker --owner-pid '*' --expected-generation 2')
+  if [ "$#" -ne 12 ]; then echo "unexpected argv: $*" >&2; exit 2; fi
+  case "${10}" in ''|*[!0-9]*) echo "unexpected owner pid: $*" >&2; exit 2 ;; esac
+  if [ ! -e '__LOG__.recycled' ]; then
+    echo 'transfer-owner before the recycle' >&2; exit 3; fi
+  echo "transferred slot=slot-a agent=mu-worker generation=2 owner_pid=${10} basis=dead previous=unbound" ;;
+*)
+  echo "fake wrkslots: unexpected argv: $*" >&2; exit 2 ;;
+esac
+"#;
+    let text = text
+        .replace("__LOG__", &log.display().to_string())
+        .replace("__MODE__", mode)
+        .replace("__STATUS__", &calls.status)
+        .replace("__SHELL__", &calls.shell_command)
+        .replace("__PREFLIGHT__", &calls.preflight)
+        .replace("__RECYCLE__", &calls.recycle)
+        .replace("__RECOVER__", &calls.recover)
+        .replace("__ROOT__", &root);
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (script, log)
+}
+
+/// How many times one exact call appears in the fake's log.
+fn wrkslots_call_count(log: &Path, call: &str) -> usize {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| *line == call)
+        .count()
+}
+
+#[test]
+fn replace_recycles_a_slotted_lane_under_its_new_name() {
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "happy");
+    slot_the_lane(&fixture);
+    let options = slotted_replace_options();
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script.clone());
+    let result = manager.replace("mu-worker", &options).unwrap();
+    assert_eq!(result["name"], "mu-parser", "{result}");
+    assert_eq!(result["replace"]["recycled"]["generation"], 2, "{result}");
+    assert_eq!(
+        result["replace"]["recycled"]["status"], "recycled",
+        "this run recycled the slot itself; recognition would say so: {result}"
+    );
+    assert!(
+        !result["notes"].to_string().contains("slot rebind"),
+        "the slot work is owed, not done: {result}"
+    );
+    // Deleting the real recycle can't stay green here. The preflight
+    // marked nothing, so the slot still stood bound at generation 1
+    // and only the real call could advance it, report "recycled" and
+    // let the generation-2 transfer-owner through.
+    let expected = slotted_replace_calls(&fixture);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1, "{calls}");
+    assert_eq!(wrkslots_call_count(&log, &expected.recycle), 1, "{calls}");
+    assert_eq!(wrkslots_call_count(&log, &expected.recover), 0, "{calls}");
+    assert!(
+        wrkslots_call_count(&log, &expected.status) >= 2,
+        "the status read wasn't the shared helper's spelling: {calls}"
+    );
+    assert!(!calls.contains("status --json"), "{calls}");
+}
+
+#[test]
+fn replace_recovers_its_own_crashed_recycle_journal_once() {
+    // Both crash windows: before ACTIVE lands, and after it, where the
+    // row already looks finished beside the standing journal. The
+    // second is why journals are judged before the row is believed.
+    for mode in ["crash", "active"] {
+        let fixture = finished_muse("mu-worker");
+        let (script, log) = slotted_wrkslots(&fixture, mode);
+        slot_the_lane(&fixture);
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        let result = manager
+            .replace("mu-worker", &slotted_replace_options())
+            .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        assert_eq!(
+            result["replace"]["recycled"]["recognized"], true,
+            "{mode}: {result}"
+        );
+        assert_eq!(result["replace"]["recycled"]["generation"], 2);
+        let expected = slotted_replace_calls(&fixture);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.recycle),
+            1,
+            "{mode}: {calls}"
+        );
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.recover),
+            1,
+            "{mode}: {calls}"
+        );
+    }
+}
+
+#[test]
+fn replace_never_recovers_a_finish_journal() {
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "finish");
+    slot_the_lane(&fixture);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &slotted_replace_options())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("interrupted finish"), "{error}");
+    let expected = slotted_replace_calls(&fixture);
+    let calls = fs::read_to_string(&log).unwrap();
+    // Recovering it would complete somebody else's removal.
+    assert_eq!(wrkslots_call_count(&log, &expected.recover), 0, "{calls}");
+    assert_eq!(wrkslots_call_count(&log, &expected.recycle), 0, "{calls}");
+}
+
+#[test]
+fn replace_wont_claim_a_slot_other_work_recycled_on_another_base() {
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "other");
+    slot_the_lane(&fixture);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &slotted_replace_options())
+        .unwrap_err()
+        .to_string();
+    // Same agent, same task, same generation, different branch and
+    // base commit: recognition holds the row to the whole plan.
+    assert!(error.contains("ownership mismatch"), "{error}");
+    let expected = slotted_replace_calls(&fixture);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        wrkslots_call_count(&log, &expected.recycle_other_generation),
+        1,
+        "{calls}"
+    );
+    // The refusal's prose names a recycle journal, but the status
+    // document holds none, so nothing recovers.
+    assert_eq!(wrkslots_call_count(&log, &expected.recover), 0, "{calls}");
+    // The operation record stands whole for a rerun, plan included.
+    let journals: Vec<_> = fs::read_dir(fixture.root.join("registry/.restarts"))
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .collect();
+    assert_eq!(journals.len(), 1);
+    let doc: Value = serde_json::from_slice(&fs::read(journals[0].path()).unwrap()).unwrap();
+    assert_eq!(doc["replace"]["slot_plan"]["generation"], 1, "{doc}");
+    assert_eq!(
+        doc["replace"]["slot_plan"]["checkouts"][0]["base_sha"],
+        "1111111111111111111111111111111111111111"
+    );
+    // The plan carries the previous identity too, since that's half
+    // of what a standing journal's target is held to.
+    assert_eq!(doc["replace"]["slot_plan"]["machine"], "host", "{doc}");
+    assert_eq!(
+        doc["replace"]["slot_plan"]["previous"]["agent"], "mu-worker",
+        "{doc}"
+    );
+    assert_eq!(doc["replace"]["slot_plan"]["previous"]["task"], "old");
+    assert_eq!(
+        doc["replace"]["slot_plan"]["checkouts"][0]["old_branch"],
+        "mu-worker/old"
+    );
+    assert_eq!(
+        doc["replace"]["slot_plan"]["checkouts"][0]["old_head"],
+        "0000000000000000000000000000000000000000"
+    );
+    assert!(doc["replace"]["brief"].is_string(), "{doc}");
+}
+
+#[test]
+fn replace_recycles_a_slotted_lane_that_keeps_its_name() {
+    // The default path, which no fixture covered while every slotted
+    // one renamed: no name or task from the caller, so the new agent
+    // equals the old one and only the generation, the unbound owner
+    // and the planned checkouts tell the finished recycle from a slot
+    // nobody touched. `active` adds the crash after ACTIVE landed,
+    // where the same-name row looks finished beside its own journal.
+    for mode in ["happy", "active"] {
+        let fixture = finished_muse("mu-worker");
+        let (script, log) = same_name_wrkslots(&fixture, mode);
+        slot_the_lane(&fixture);
+        let mut options = replace_options("Fix the parser");
+        // One word, so the fake's whole-argument-list match stays exact.
+        options.purpose = Some("fix-parser".to_owned());
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        let result = manager
+            .replace("mu-worker", &options)
+            .unwrap_or_else(|error| panic!("{mode}: {error}"));
+        assert_eq!(result["name"], "mu-worker", "{mode}: {result}");
+        assert_eq!(
+            result["replace"]["recycled"]["generation"], 2,
+            "{mode}: {result}"
+        );
+        if mode == "happy" {
+            assert_eq!(
+                result["replace"]["recycled"]["status"], "recycled",
+                "this run recycled the slot itself; recognition would say so: {result}"
+            );
+        } else {
+            assert_eq!(
+                result["replace"]["recycled"]["recognized"], true,
+                "{result}"
+            );
+        }
+        assert!(
+            !result["notes"].to_string().contains("slot rebind"),
+            "{mode}: the slot work is owed, not done: {result}"
+        );
+        let expected = same_name_replace_calls(&fixture);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.preflight),
+            1,
+            "{mode}: {calls}"
+        );
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.recycle),
+            1,
+            "{mode}: {calls}"
+        );
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.recover),
+            usize::from(mode == "active"),
+            "{mode}: {calls}"
+        );
+        // The lane is still itself, in its slot, with the brief typed.
+        let record = fixture.manager().load("mu-worker").unwrap();
+        assert_eq!(record.slot.as_deref(), Some("slot-a"));
+        assert!(
+            typed(&fixture)
+                .iter()
+                .any(|text| text.contains("Fix the parser")),
+            "{mode}: the brief never reached the fresh session"
+        );
+    }
+}
+
+#[test]
+fn replace_never_recovers_a_strangers_recycle_at_the_starting_generation() {
+    // The hole the target closes: somebody recycles the same slot
+    // during the downtime and stops before ACTIVE lands, leaving one
+    // interrupted recycle journal beside a row still at the starting
+    // generation. That shape alone used to read as this operation's
+    // own crash. Here even the previous row, the agent and the task
+    // agree, and only the purpose, branch and base commit differ.
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "stranger");
+    slot_the_lane(&fixture);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &slotted_replace_options())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("recycle_target doesn't match the plan"),
+        "{error}"
+    );
+    assert!(error.contains("somebody else started"), "{error}");
+    let expected = slotted_replace_calls(&fixture);
+    let calls = fs::read_to_string(&log).unwrap();
+    assert_eq!(wrkslots_call_count(&log, &expected.recover), 0, "{calls}");
+    assert_eq!(wrkslots_call_count(&log, &expected.recycle), 0, "{calls}");
+}
+
+#[test]
+fn replace_refuses_a_journal_status_cant_name_or_validate() {
+    // Three readings that prove nothing, each refusing rather than
+    // disappearing. The unreadable one stands beside a row that
+    // otherwise looks finished, which is where dropping it launched
+    // into the slot; the targetless recycle has a null target; and a
+    // status document with no array at all isn't an empty one.
+    for (mode, named) in [
+        ("unreadable", "can't name a slot for"),
+        ("targetless", "recycle_target, which stands null"),
+        ("no-journals", "no interrupted_journals array"),
+    ] {
+        let fixture = finished_muse("mu-worker");
+        let (script, log) = slotted_wrkslots(&fixture, mode);
+        slot_the_lane(&fixture);
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        let error = manager
+            .replace("mu-worker", &slotted_replace_options())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(named), "{mode}: {error}");
+        let expected = slotted_replace_calls(&fixture);
+        let calls = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            wrkslots_call_count(&log, &expected.recover),
+            0,
+            "{mode}: {calls}"
+        );
+        if mode == "no-journals" {
+            // The first status read already proves nothing, so the
+            // preflight never runs and nothing is exited for it.
+            assert_eq!(wrkslots_call_count(&log, &expected.preflight), 0, "{calls}");
+            assert!(
+                !fixture
+                    .client
+                    .runs
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|run| run == "/exit"),
+                "the session exited on a status reading that proved nothing"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_recycle_target_matches_the_plan_whole_or_not_at_all() {
+    let plan = json!({
+        "slot": "slot-a", "machine": "host", "generation": 1,
+        "previous": {"agent": "mu-worker", "generation": 1, "task": "old"},
+        "agent": "mu-parser", "task": "parser-fix", "purpose": "fix-parser",
+        "checkouts": [
+            {"name": "product", "old_branch": "mu-worker/old",
+             "old_head": "0000000000000000000000000000000000000000",
+             "branch": "mu-parser/parser-fix",
+             "base_ref": "refs/remotes/origin/main",
+             "base_sha": "1111111111111111111111111111111111111111"},
+            {"name": "docs", "old_branch": "mu-worker/docs",
+             "old_head": "3333333333333333333333333333333333333333",
+             "branch": "mu-parser/docs",
+             "base_ref": "refs/remotes/origin/main",
+             "base_sha": "4444444444444444444444444444444444444444"},
+        ],
+    });
+    // The checkouts stand in the other order, and base_ref holds the
+    // pinned commit rather than the preflight's ref: both are this
+    // operation's own journal as wrkslots writes it.
+    let target = json!({
+        "machine": "host",
+        "previous": {"agent": "mu-worker", "generation": 1, "task": "old"},
+        "new_agent": "mu-parser", "task": "parser-fix", "purpose": "fix-parser",
+        "checkouts": [
+            {"name": "docs", "old_branch": "mu-worker/docs",
+             "old_head": "3333333333333333333333333333333333333333",
+             "new_branch": "mu-parser/docs",
+             "base_ref": "4444444444444444444444444444444444444444",
+             "base_sha": "4444444444444444444444444444444444444444"},
+            {"name": "product", "old_branch": "mu-worker/old",
+             "old_head": "0000000000000000000000000000000000000000",
+             "new_branch": "mu-parser/parser-fix",
+             "base_ref": "1111111111111111111111111111111111111111",
+             "base_sha": "1111111111111111111111111111111111111111"},
+        ],
+    });
+    let row = json!({"slot": "slot-a", "machine": "host", "generation": 1});
+    let matches = |target: &Value, plan: &Value, row: &Value| {
+        ManagedAgents::<Fake>::recycle_target_matches_plan(
+            target,
+            plan,
+            row,
+            "slot-a",
+            "mu-parser",
+            "parser-fix",
+        )
+    };
+    assert!(matches(&target, &plan, &row));
+    let mut changed: Vec<(&str, Value)> = vec![("null target", Value::Null)];
+    let mutations: [(&str, fn(&mut Value)); 7] = [
+        ("machine", |t| t["machine"] = json!("other-host")),
+        ("previous agent", |t| {
+            t["previous"]["agent"] = json!("mu-other")
+        }),
+        ("previous generation", |t| {
+            t["previous"]["generation"] = json!(2)
+        }),
+        ("previous task", |t| {
+            t["previous"]["task"] = json!("another")
+        }),
+        ("new agent", |t| t["new_agent"] = json!("mu-other")),
+        ("task", |t| t["task"] = json!("another")),
+        ("purpose", |t| t["purpose"] = json!("other-work")),
+    ];
+    for (what, mutate) in mutations {
+        let mut target = target.clone();
+        mutate(&mut target);
+        changed.push((what, target));
+    }
+    for (what, key, value) in [
+        ("checkout name", "name", "other"),
+        ("old branch", "old_branch", "mu-worker/other"),
+        (
+            "old head",
+            "old_head",
+            "5555555555555555555555555555555555555555",
+        ),
+        ("new branch", "new_branch", "mu-parser/other"),
+        (
+            "base commit",
+            "base_sha",
+            "2222222222222222222222222222222222222222",
+        ),
+        // An unpinned base ref isn't the journal this replace's real
+        // run leaves, however well the rest agrees.
+        ("base ref", "base_ref", "refs/remotes/origin/main"),
+    ] {
+        let mut target = target.clone();
+        target["checkouts"][1][key] = json!(value);
+        changed.push((what, target));
+    }
+    let mut short = target.clone();
+    short["checkouts"].as_array_mut().unwrap().pop();
+    changed.push(("a checkout missing", short));
+    let mut doubled = target.clone();
+    doubled["checkouts"][0] = doubled["checkouts"][1].clone();
+    changed.push(("one checkout twice", doubled));
+    for (what, target) in &changed {
+        assert!(!matches(target, &plan, &row), "{what} still matched");
+    }
+    // Another shard can hold the same slot name, so the row's machine
+    // answers too.
+    let elsewhere = json!({"slot": "slot-a", "machine": "other-host", "generation": 1});
+    assert!(!matches(&target, &plan, &elsewhere));
+    // A plan recorded before it carried the previous identity can't
+    // prove a journal its own, nulls included.
+    let old_plan = json!({
+        "generation": 1,
+        "checkouts": [{"name": "product", "branch": "mu-parser/parser-fix",
+                       "base_ref": "refs/remotes/origin/main",
+                       "base_sha": "1111111111111111111111111111111111111111"}],
+    });
+    assert!(!matches(&target, &old_plan, &row));
+}
+
+#[test]
+fn standing_journals_refuse_what_they_cant_name() {
+    let standing = |document: &Value| {
+        ManagedAgents::<Fake>::standing_journals(document, "slot-a").map(|journals| journals.len())
+    };
+    // Status lists every outstanding journal, so another slot's named
+    // journal is that slot's business.
+    let named = json!({"interrupted_journals": [
+        {"journal": "a.journal", "slot": "slot-b", "kind": "finish"},
+        {"journal": "b.journal", "slot": "slot-a", "kind": "recycle"},
+    ]});
+    assert_eq!(standing(&named).unwrap(), 1);
+    assert_eq!(standing(&json!({"interrupted_journals": []})).unwrap(), 0);
+    for (what, document) in [
+        ("missing array", json!({"active": []})),
+        (
+            "non-array",
+            json!({"interrupted_journals": {"slot": "slot-a"}}),
+        ),
+        ("null array", json!({"interrupted_journals": null})),
+        (
+            "unreadable beside another slot's",
+            json!({"interrupted_journals": [
+                {"journal": "a.journal", "slot": "slot-b", "kind": "finish"},
+                {"journal": "ACTIVE.host.journal", "slot": null, "kind": null,
+                 "recycle_target": null, "reason": "journal cannot be read"},
+            ]}),
+        ),
+        (
+            "empty slot",
+            json!({"interrupted_journals": [{"journal": "a.journal", "slot": ""}]}),
+        ),
+        (
+            "no slot key",
+            json!({"interrupted_journals": [{"journal": "a.journal"}]}),
+        ),
+        ("non-object report", json!({"interrupted_journals": ["a"]})),
+    ] {
+        assert!(standing(&document).is_err(), "{what} didn't refuse");
+    }
+}
+
+#[test]
+fn replace_judges_prompts_that_arrive_during_the_idle_wait() {
+    // The prompt lands after the first queue check, while the exit
+    // waits for the turn. The old weaker poll preflighted past it and
+    // let the exit drain it into the old session.
+    for policy in [ReplacePending::Cancel, ReplacePending::Refuse] {
+        let fixture = finished_muse("mu-worker");
+        let (script, log) = slotted_wrkslots(&fixture, "happy");
+        slot_the_lane(&fixture);
+        *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+        let mut options = slotted_replace_options();
+        options.when_idle = true;
+        options.pending = policy;
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // The launch plan's shell-command proves the first
+                // queue check is behind us; no duration is asserted.
+                while !fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains("shell-command")
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                fixture
+                    .manager()
+                    .queue_identified(
+                        "mu-worker",
+                        "also fix the old thing",
+                        None,
+                        None,
+                        Some("arrival-1"),
+                    )
+                    .unwrap();
+                *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+            });
+            let mut manager = fixture.manager();
+            manager.revive_wrkslots_executable = Some(script);
+            manager.replace("mu-worker", &options)
+        });
+        let expected = slotted_replace_calls(&fixture);
+        let calls = fs::read_to_string(&log).unwrap();
+        match policy {
+            ReplacePending::Cancel => {
+                let result = result.unwrap();
+                assert_eq!(
+                    result["replace"]["pending_cancelled"][0]["message_id"], "arrival-1",
+                    "{result}"
+                );
+                assert!(
+                    !result["queued_carried"].to_string().contains("arrival-1"),
+                    "{result}"
+                );
+                assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1, "{calls}");
+                assert_eq!(wrkslots_call_count(&log, &expected.recycle), 1, "{calls}");
+            }
+            _ => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("arrival-1"), "{error}");
+                assert_eq!(wrkslots_call_count(&log, &expected.preflight), 0, "{calls}");
+                assert!(
+                    !fixture
+                        .client
+                        .runs
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|run| run == "/exit"),
+                    "the session exited past a refused arrival"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_preflight_refusal_names_the_prompts_already_cancelled() {
+    // The cancellation happens during the wait and the preflight then
+    // refuses the dirty tree, which removes the planned journal. The
+    // error has to name the prompt, because nothing else records it.
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "dirty");
+    slot_the_lane(&fixture);
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let mut options = slotted_replace_options();
+    options.when_idle = true;
+    options.pending = ReplacePending::Cancel;
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("shell-command")
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            fixture
+                .manager()
+                .queue_identified(
+                    "mu-worker",
+                    "also fix the old thing",
+                    None,
+                    None,
+                    Some("arrival-1"),
+                )
+                .unwrap();
+            *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+        });
+        let mut manager = fixture.manager();
+        manager.revive_wrkslots_executable = Some(script);
+        manager.replace("mu-worker", &options)
+    });
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert!(error.contains("arrival-1"), "{error}");
+    assert!(error.contains("already cancelled"), "{error}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited for a slot that couldn't recycle"
+    );
+}
+
+#[test]
+fn replace_preflights_a_dead_lanes_slot_and_a_dirty_tree_never_exits() {
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "happy");
+    slot_the_lane(&fixture);
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .custom_alive
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let result = manager
+        .replace("mu-worker", &slotted_replace_options())
+        .unwrap();
+    assert_eq!(
+        result["replace"]["recycled"]["status"], "recycled",
+        "{result}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "a dead harness was typed at"
+    );
+    let expected = slotted_replace_calls(&fixture);
+    assert_eq!(wrkslots_call_count(&log, &expected.preflight), 1);
+    assert_eq!(wrkslots_call_count(&log, &expected.recycle), 1);
+
+    let fixture = finished_muse("mu-worker");
+    let (script, log) = slotted_wrkslots(&fixture, "dirty");
+    slot_the_lane(&fixture);
+    let mut manager = fixture.manager();
+    manager.revive_wrkslots_executable = Some(script);
+    let error = manager
+        .replace("mu-worker", &slotted_replace_options())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("uncommitted"), "{error}");
+    assert!(error.contains("wasn't"), "{error}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "the session exited for a slot that couldn't recycle"
+    );
+    let expected = slotted_replace_calls(&fixture);
+    assert_eq!(wrkslots_call_count(&log, &expected.recycle), 0);
+}
+
+#[test]
+fn a_replace_journal_write_never_becomes_a_stub() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("journal.json");
+    let whole = json!({
+        "schema": "agentctl-restart/v1", "name": "mu-worker",
+        "replace": {"brief": "the brief", "slot_plan": {"generation": 1}},
+    });
+    fs::write(&path, "{ torn").unwrap();
+    let torn = fs::read(&path).unwrap();
+    assert!(
+        ManagedAgents::<Fake>::record_in_replace_journal(&path, "the arrivals", |doc| {
+            doc["replace"]["arrivals_cancelled"] = json!(["arrival-1"])
+        })
+        .is_err()
+    );
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        torn,
+        "the torn journal was stubbed"
+    );
+    assert!(ManagedAgents::<Fake>::record_in_replace_journal(
+        &fixture.root.join("missing.json"),
+        "the arrivals",
+        |_| {},
+    )
+    .is_err());
+    agent::atomic_json(&path, &whole).unwrap();
+    ManagedAgents::<Fake>::record_in_replace_journal(&path, "the arrivals", |doc| {
+        doc["replace"]["arrivals_cancelled"] = json!(["arrival-1"])
+    })
+    .unwrap();
+    let doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(doc["replace"]["brief"], "the brief", "{doc}");
+    assert_eq!(doc["replace"]["arrivals_cancelled"][0], "arrival-1");
+}

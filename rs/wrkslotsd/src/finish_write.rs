@@ -38,7 +38,7 @@ use crate::storage_state::py_repr;
 
 type Result<T> = std::result::Result<T, String>;
 
-const OPERATION_STATE_NAMES: [&str; 7] = [
+pub(crate) const OPERATION_STATE_NAMES: [&str; 7] = [
     "MERGE_HEAD",
     "CHERRY_PICK_HEAD",
     "REVERT_HEAD",
@@ -48,12 +48,12 @@ const OPERATION_STATE_NAMES: [&str; 7] = [
     "sequencer",
 ];
 
-struct GitOutput {
-    code: i32,
-    stdout: String,
+pub(crate) struct GitOutput {
+    pub(crate) code: i32,
+    pub(crate) stdout: String,
     /// Stdout before the lossy decode, for byte-structural listings.
-    stdout_bytes: Vec<u8>,
-    stderr: String,
+    pub(crate) stdout_bytes: Vec<u8>,
+    pub(crate) stderr: String,
 }
 
 // When the GitHub credential helper's pacing bucket is full it tells Git
@@ -81,6 +81,48 @@ thread_local! {
     > = const { std::cell::RefCell::new(BTreeMap::new()) };
     static REMOTE_PROOFS: std::cell::RefCell<Vec<RemoteProof>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    // Set while recycle (or its recovery) or a slot-scoped status
+    // read runs (#3137): the caller fetches first, so wrkslots' own
+    // Git must do no network at all. The runners refuse
+    // fetch/push/ls-remote outright and turn lazy fetching off, which
+    // means a missed call site can't quietly reach a remote the
+    // caller didn't authorize, or pull promisor objects during a
+    // checkout or a census. Configured hooks are the caller's
+    // scripts, not wrkslots' Git, and they don't inherit this. The
+    // value names the operation a refusal blames.
+    static GIT_NETWORK_FORBIDDEN: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The no-network boundary, restored when the guard drops.
+pub(crate) struct NoGitNetwork(Option<&'static str>);
+
+pub(crate) fn no_git_network(operation: &'static str) -> NoGitNetwork {
+    GIT_NETWORK_FORBIDDEN.with(|flag| NoGitNetwork(flag.replace(Some(operation))))
+}
+
+impl Drop for NoGitNetwork {
+    fn drop(&mut self) {
+        GIT_NETWORK_FORBIDDEN.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Refuse one network Git command under the boundary, and otherwise
+/// keep a missing promisor object from turning an ordinary read or
+/// checkout into a fetch.
+pub(crate) fn judge_git_network(command: &mut Command, args: &[&str]) -> Result<()> {
+    let Some(operation) = GIT_NETWORK_FORBIDDEN.with(std::cell::Cell::get) else {
+        return Ok(());
+    };
+    if network_operation(args) {
+        return Err(format!(
+            "wrkslots {operation} does no network of its own, so it won't run git {}; \
+             fetch the recorded remote first, then rerun {operation}",
+            args[0]
+        ));
+    }
+    command.env("GIT_NO_LAZY_FETCH", "1");
+    Ok(())
 }
 
 /// A fresh `ls-remote` listing captured by wrkslots itself (#1876),
@@ -417,7 +459,7 @@ fn filesystem_common(repo: &Path) -> Option<PathBuf> {
     Some(git_dir)
 }
 
-fn fetched_tracking_tip(checkout: &Path, reference: &str) -> Option<String> {
+pub(crate) fn fetched_tracking_tip(checkout: &Path, reference: &str) -> Option<String> {
     if !reference.starts_with("refs/remotes/") {
         return None;
     }
@@ -490,7 +532,7 @@ fn git_run_paced_env(
     }
 }
 
-fn git_run(repo: &Path, args: &[&str], dev_null_dir: bool) -> Result<GitOutput> {
+pub(crate) fn git_run(repo: &Path, args: &[&str], dev_null_dir: bool) -> Result<GitOutput> {
     git_run_env(repo, args, dev_null_dir, None, None, false, None)
 }
 
@@ -546,6 +588,7 @@ fn git_run_env(
     if dev_null_dir {
         command.env("GIT_DIR", "/dev/null");
     }
+    judge_git_network(&mut command, args)?;
     let output = command
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -574,7 +617,7 @@ pub(crate) fn git_with_ssh(
     )
 }
 
-fn git(repo: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(repo: &Path, args: &[&str]) -> Result<String> {
     git_maybe(repo, args, false)
 }
 
@@ -1355,7 +1398,7 @@ pub(crate) fn remote_authority(checkout: &Path, remote: &str) -> Result<(String,
     Ok((format!("{:x}", Sha256::digest(url.as_bytes())), url))
 }
 
-fn git_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String> {
+pub(crate) fn git_stdin(repo: &Path, args: &[&str], input: &str) -> Result<String> {
     git_stdin_env(repo, args, input, None)
 }
 
@@ -1394,6 +1437,7 @@ fn git_stdin_env(
     if let Some(objects) = object_directory {
         command.env("GIT_OBJECT_DIRECTORY", objects);
     }
+    judge_git_network(&mut command, args)?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -2562,6 +2606,7 @@ fn git_patch_id(path: &Path, input: &str) -> Result<String> {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    judge_git_network(&mut command, &["patch-id", "--stable"])?;
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -2903,22 +2948,31 @@ pub(crate) fn describe_provisioned(base: &Path, relative: &str) -> Result<Value>
         let mut file_count: u64 = 0;
         let mut total_bytes: u64 = 0;
         let mut max_mtime: i64 = 0;
-        // Match the Python walk: each directory's sorted entries in
-        // walk (breadth) order, directories queued in sorted order.
-        let mut queue: std::collections::VecDeque<PathBuf> =
-            std::collections::VecDeque::from([target.clone()]);
-        while let Some(directory) = queue.pop_front() {
+        // Match Python's `os.walk`, which is depth-first: one
+        // directory's sorted entries first, then each subdirectory in
+        // sorted order, whole. A queue here hashed `vendor/a/b`
+        // beside `vendor/c` in breadth order, so a recycle journal
+        // one edition wrote refused in the other with nothing changed.
+        fn visit(
+            base: &Path,
+            directory: &Path,
+            lines: &mut Vec<String>,
+            file_count: &mut u64,
+            total_bytes: &mut u64,
+            max_mtime: &mut i64,
+        ) -> Result<()> {
             let mut names: Vec<PathBuf> = Vec::new();
-            for entry in std::fs::read_dir(&directory)
+            for entry in std::fs::read_dir(directory)
                 .map_err(|error| format!("cannot list {}: {error}", directory.display()))?
             {
                 names.push(entry.map_err(|error| error.to_string())?.path());
             }
             names.sort();
+            let mut subdirectories: Vec<PathBuf> = Vec::new();
             for child in names {
                 let child_meta = std::fs::symlink_metadata(&child)
                     .map_err(|error| format!("cannot inspect {}: {error}", child.display()))?;
-                max_mtime = max_mtime.max(mtime_ns(&child_meta));
+                *max_mtime = (*max_mtime).max(mtime_ns(&child_meta));
                 let rel = child
                     .strip_prefix(base)
                     .map(|path| path.to_string_lossy().replace('\\', "/"))
@@ -2931,16 +2985,35 @@ pub(crate) fn describe_provisioned(base: &Path, relative: &str) -> Result<Value>
                     lines.push(format!("{rel}\nsymlink\n{}", dest.to_string_lossy()));
                 } else if kind.is_dir() {
                     lines.push(format!("{rel}\ndirectory"));
-                    queue.push_back(child);
+                    subdirectories.push(child);
                 } else if kind.is_file() {
-                    file_count += 1;
-                    total_bytes += child_meta.len();
+                    *file_count += 1;
+                    *total_bytes += child_meta.len();
                     lines.push(format!("{rel}\nfile\n{}", sha256_regular(&child)?));
                 } else {
                     lines.push(format!("{rel}\nother"));
                 }
             }
+            for subdirectory in subdirectories {
+                visit(
+                    base,
+                    &subdirectory,
+                    lines,
+                    file_count,
+                    total_bytes,
+                    max_mtime,
+                )?;
+            }
+            Ok(())
         }
+        visit(
+            base,
+            &target,
+            &mut lines,
+            &mut file_count,
+            &mut total_bytes,
+            &mut max_mtime,
+        )?;
         let mut digest = Sha256::new();
         digest.update(lines.join("\n").as_bytes());
         if file_count <= PROVISIONED_EXACT_FILES && total_bytes <= PROVISIONED_EXACT_BYTES {
@@ -3135,7 +3208,7 @@ pub(crate) fn provisioned_unchanged(path: &Path, entry: &Value) -> bool {
         .unwrap_or(false)
 }
 
-fn status_line_path(line: &str) -> Option<String> {
+pub(crate) fn status_line_path(line: &str) -> Option<String> {
     if let Some(rest) = line.strip_prefix("? ").or_else(|| line.strip_prefix("! ")) {
         return Some(rest.to_string());
     }
@@ -3203,7 +3276,11 @@ pub(crate) fn status_outside_provisioned(
     }
 }
 
-fn unpushed_refusal(checkout_path: &Path, checkout: &Value, head: &str) -> Result<String> {
+pub(crate) fn unpushed_refusal(
+    checkout_path: &Path,
+    checkout: &Value,
+    head: &str,
+) -> Result<String> {
     let name = checkout
         .get("name")
         .and_then(Value::as_str)
@@ -3312,12 +3389,16 @@ pub(crate) fn assert_checkout_safe_accounting(
         crate::remove_write::IgnoredMode::Refuse,
         None,
         None,
+        true,
     )
 }
 
 /// The checkout safety proof with a finish/remove ignored judgment
 /// (#1686): `ignored_mode` plus `ignored_sink` for a finish decision,
 /// or `expected` triples for a remove recheck of a recorded one.
+/// `refresh_remote` is finish's fetch, as in Python; recycle passes
+/// false (#3137), because its caller fetches first and the accounting
+/// must judge the local remote-tracking refs exactly as they stand.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn assert_checkout_safe_judged(
     cfg: &Cfg,
@@ -3328,6 +3409,7 @@ pub(crate) fn assert_checkout_safe_judged(
     ignored_mode: crate::remove_write::IgnoredMode,
     ignored_sink: Option<&mut BTreeMap<String, Vec<crate::remove_write::IgnoredFile>>>,
     expected: Option<&[(String, u64, String)]>,
+    refresh_remote: bool,
 ) -> Result<Value> {
     let name = checkout
         .get("name")
@@ -3565,7 +3647,7 @@ pub(crate) fn assert_checkout_safe_judged(
         .unwrap_or_default()
         .to_string();
     let proof = proof_for_url_digest(&authority_sha)?;
-    if proof.is_none() {
+    if proof.is_none() && refresh_remote {
         fetch_remote(
             &path,
             &remote,
@@ -3966,17 +4048,19 @@ fn gather_finish_accounting(
         record,
         slot_path,
         crate::remove_write::IgnoredMode::Refuse,
+        true,
     )?;
     Ok((final_checkouts, entries))
 }
 
 #[allow(clippy::type_complexity)]
-fn gather_finish_accounting_judged(
+pub(crate) fn gather_finish_accounting_judged(
     cfg: &Cfg,
     config: &Value,
     record: &Value,
     slot_path: &Path,
     ignored_mode: crate::remove_write::IgnoredMode,
+    refresh_remote: bool,
 ) -> Result<(
     Vec<Value>,
     Vec<AccountingEntry>,
@@ -4018,6 +4102,7 @@ fn gather_finish_accounting_judged(
             ignored_mode,
             Some(&mut ignored_sink),
             None,
+            refresh_remote,
         )?);
         let remote = checkout
             .get("remote")
@@ -4351,7 +4436,9 @@ pub(crate) fn finish_slot(
                 BTreeMap::new(),
             )
         }
-        _ => gather_finish_accounting_judged(&cfg, &config, &record, &slot_path, ignored_mode)?,
+        _ => {
+            gather_finish_accounting_judged(&cfg, &config, &record, &slot_path, ignored_mode, true)?
+        }
     };
     let (landed_count, open_count, unaccounted) = accounting_totals(&entries);
     if !unaccounted.is_empty() && !discard_unaccounted {

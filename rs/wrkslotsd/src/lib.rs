@@ -99,6 +99,8 @@ mod recover_main_write;
 mod recover_ownerless_write;
 mod recover_unbound_write;
 mod recover_validate_write;
+mod recycle_journal;
+mod recycle_write;
 mod register_write;
 mod relay;
 mod release_frozen;

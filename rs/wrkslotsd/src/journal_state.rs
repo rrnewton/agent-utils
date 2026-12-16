@@ -2738,6 +2738,7 @@ pub(crate) fn validate_journal_shape(
         match kind.as_str() {
             "create" => "create journal",
             "import-existing" => "import journal",
+            "recycle" => "recycle journal",
             "finish" => "finish journal",
             "legacy-validate-remove" => "legacy validate removal journal",
             "ownerless-validate-remove" => "ownerless validation journal",
@@ -2854,6 +2855,18 @@ pub(crate) fn validate_journal_shape(
         }
         "recover-absent-agent-row" => {
             absent_agent_shape(raw, &machine)?;
+        }
+        "recycle" => {
+            // The singleton above is a recycle journal's only path; it
+            // never gets a scoped one. Sidecars expand first, as for
+            // finish in Python: a truncated containing-refs list would
+            // otherwise load as an unknown checkout field. This
+            // validator takes the journal immutably, so it expands a
+            // clone and leaves the caller's stored form alone for
+            // provenance.
+            let mut expanded = raw.clone();
+            crate::classify_journals::expand_finish_sidecars(cfg, &mut expanded)?;
+            crate::recycle_journal::validate_recycle_journal(&expanded)?;
         }
         _ => return Err(format!("unsupported recovery journal kind '{kind}'")),
     }
@@ -3483,7 +3496,7 @@ fn scoped_create_completed(
     Ok(())
 }
 
-fn validate_journal_provenance(
+pub(crate) fn validate_journal_provenance(
     cfg: &Cfg,
     config: &Value,
     path: &Path,
@@ -3497,8 +3510,17 @@ fn validate_journal_provenance(
         .unwrap_or_default();
     let (machine, kind, _slot) = validate_journal_shape(cfg, &name, raw)?;
     if path == journal_legacy_path(cfg, &machine) {
-        if let Some(pending) = pending_journal_for_path(cfg, events_by_machine, path)? {
-            if !json_equal(&Value::Object(raw.clone()), &Value::Object(pending)) {
+        if let Some(mut pending) = pending_journal_for_path(cfg, events_by_machine, path)? {
+            // A recycle writer shrinks both copies identically (#1757)
+            // and Python expands the pending one before comparing; this
+            // reader's shape check expanded only a clone, so expand
+            // clones of both here rather than manufacture a mismatch.
+            let mut stored = raw.clone();
+            if kind == "recycle" {
+                crate::classify_journals::expand_finish_sidecars(cfg, &mut stored)?;
+                crate::classify_journals::expand_finish_sidecars(cfg, &mut pending)?;
+            }
+            if !json_equal(&Value::Object(stored), &Value::Object(pending)) {
                 return Err(
                     "standalone recovery journal differs from append-only operation evidence"
                         .to_owned(),
@@ -3599,7 +3621,7 @@ pub(crate) fn validated_journals(
         .to_owned();
         if !matches!(
             kind.as_str(),
-            "create" | "import-existing" | "finish" | "ownerless-agent-remove"
+            "create" | "import-existing" | "finish" | "recycle" | "ownerless-agent-remove"
         ) {
             return Err(format!("unsupported cache recovery journal kind '{kind}'"));
         }

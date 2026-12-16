@@ -393,6 +393,59 @@ _EDEN_CREATE_PHASES = frozenset({"provisioning", "cleanup-failed"})
 _IMPORT_JOURNAL_REQUIRED = frozenset(
     {"schema", "kind", "machine", "slot", "record"}
 )
+_RECYCLE_JOURNAL_REQUIRED = frozenset(
+    {
+        "schema",
+        "kind",
+        "machine",
+        "slot",
+        "slot_type",
+        "recorded_at",
+        "phase",
+        # The wrkslots process doing the recycle (#1121's rule): the
+        # liveness classifiers read the top-level owner first, so this
+        # is never the dead agent inside ``record``.
+        "owner",
+        "coordinator",
+        "coordinator_authorized",
+        "record",
+        "new_agent",
+        "task",
+        "purpose",
+        "checkouts",
+        "accounting",
+        "ignored_archives",
+        "ignored_summary",
+        # The pane shell generation the caller recorded, or null, and the
+        # receipt for the clean manifest beside the archives.  Recovery
+        # reads both from here, so it needs no flag and no fresh plan.
+        "allowed_shell",
+        "clean_manifest",
+        "release",
+        "post_provision_hooks",
+        "hook_progress",
+        "hook_failure",
+        # One tree snapshot per checkout a hook step has finished or
+        # failed for, refreshed around the final submodule update.  A
+        # hook left "running" has none for its own effects, which is
+        # why that one recovery still needs the operator's flag.
+        "provisioning_snapshots",
+        # The checkout whose final submodule update was running, or
+        # null.  The update journals itself per checkout the way a
+        # hook does, so a crash inside it resumes instead of asking
+        # the operator to restore a submodule head by hand.
+        "submodule_update_running",
+        "x",
+    }
+)
+_RECYCLE_JOURNAL_OPTIONAL = frozenset({"final_record"})
+_RECYCLE_PHASES = frozenset(
+    {"prepared", "cleaning", "cleaned", "switched", "provisioned"}
+)
+# The release whose readers understand a recycle journal. Written as
+# x.min_wrkslots_version, so an older reader refuses naming both
+# versions instead of misclassifying a tree that disagrees with its row.
+_RECYCLE_MIN_VERSION = "0.15.0"
 _FINISH_JOURNAL_REQUIRED = frozenset(
     {
         "schema",
@@ -16305,8 +16358,8 @@ def _write_journal(
         # #2392 seat N2: a helper recorded in the file (launched/abandoned)
         # is never dropped by a write of an older in-memory copy.
         payload = _carry_recorded_helpers(selected_path, payload)
-    if payload.get("kind") == "finish":
-        # Shrink every finish-journal write (#1757): side files are
+    if payload.get("kind") in {"finish", "recycle"}:
+        # Shrink every finish- and recycle-journal write (#1757): side files are
         # written and fsynced by the transform, before the event and the
         # journal that reference them. The event copy shrinks identically
         # so provenance comparisons keep matching the file.
@@ -19493,6 +19546,7 @@ def _validate_journal_shape(
             "create": "create journal",
             _CREATE_EDEN_KIND: "eden create journal",
             "import-existing": "import journal",
+            "recycle": "recycle journal",
             "finish": "finish journal",
             "legacy-validate-remove": "legacy validate removal journal",
             "ownerless-validate-remove": "ownerless validation journal",
@@ -19738,6 +19792,11 @@ def _validate_journal_shape(
         _absent_validate_batch_items(dataclasses.replace(config, machine=machine), raw)
     elif kind == "recover-absent-agent-row":
         _absent_agent_journal_inputs(dataclasses.replace(config, machine=machine), raw)
+    elif kind == "recycle":
+        # Sidecars expanded first, as for finish: a truncated containing-
+        # refs list would otherwise load as an unknown checkout field.
+        _expand_finish_sidecars(config, raw)
+        _recycle_journal_inputs(raw)
     else:
         raise StateError(f"unsupported recovery journal kind {kind!r}")
 
@@ -24581,6 +24640,45 @@ def _remote_proof_scope(proofs: tuple[_RemoteProof, ...]) -> Iterator[None]:
         _REMOTE_PROOF_SCOPE.reset(token)
 
 
+# Set while recycle (or its recovery) or a slot-scoped status read
+# runs (#3137): the caller fetches first, so wrkslots' own Git must
+# do no network at all. The runner refuses fetch/push/ls-remote
+# outright and turns lazy fetching off, which means a missed call
+# site can't quietly reach a remote the caller didn't authorize, or
+# pull promisor objects during a checkout or a census. Configured
+# hooks are the caller's scripts, not wrkslots' Git, and they don't
+# inherit this. The value names the operation a refusal blames.
+_GIT_NETWORK_FORBIDDEN: contextvars.ContextVar[str | None] = (
+    contextvars.ContextVar("wrkslots_git_network_forbidden", default=None)
+)
+
+
+@contextlib.contextmanager
+def _no_git_network(operation: str = "recycle") -> Iterator[None]:
+    token = _GIT_NETWORK_FORBIDDEN.set(operation)
+    try:
+        yield
+    finally:
+        _GIT_NETWORK_FORBIDDEN.reset(token)
+
+
+def _local_git_env(env: dict[str, str]) -> dict[str, str]:
+    """One direct Git read's environment, under the boundary above.
+
+    The central runner judges its own commands, but a few reads run
+    Git directly because the caller's configuration is the authority
+    (a remote's effective URL, an effective setting) or because only
+    a config file is being parsed. None of those should be able to
+    turn a missing promisor object into a fetch either, so they take
+    the same lazy-fetch ban while the boundary stands and run exactly
+    as before outside it.
+    """
+
+    if _GIT_NETWORK_FORBIDDEN.get() is not None:
+        env["GIT_NO_LAZY_FETCH"] = "1"
+    return env
+
+
 def _proof_for_url_digest(url_sha256: str) -> _RemoteProof | None:
     """The in-scope proof bound to ``url_sha256``, freshness rechecked.
 
@@ -24796,7 +24894,7 @@ def _foreign_read_env(
             probe = subprocess.run(
                 ["git", "-C", str(repository), "rev-parse", "--git-common-dir"],
                 capture_output=True, text=True, check=False, timeout=30,
-                env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"},
+                env=_local_git_env({**os.environ, "GIT_OPTIONAL_LOCKS": "0"}),
             )
         except OSError:
             probe = None
@@ -27675,7 +27773,7 @@ def _caller_git(
             ["git", "-C", str(checkout), *args],
             capture_output=True,
             check=False,
-            env=env,
+            env=_local_git_env(env),
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -27881,6 +27979,62 @@ def _parse_worktree_list_z(
     return records
 
 
+_GIT_C_QUOTE_ESCAPES = {
+    "a": 7,
+    "b": 8,
+    "f": 12,
+    "n": 10,
+    "r": 13,
+    "t": 9,
+    "v": 11,
+    '"': 34,
+    "\\": 92,
+}
+
+
+def _decode_clean_path(value: str, checkout: Path) -> str:
+    """One ``git clean -n`` path: C-quoted bytes decoded to UTF-8."""
+
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        body = value[1:-1]
+        raw = bytearray()
+        index = 0
+        while index < len(body):
+            character = body[index]
+            if character != "\\":
+                raw.extend(character.encode("utf-8", "surrogateescape"))
+                index += 1
+                continue
+            following = body[index + 1 : index + 2]
+            if following in _GIT_C_QUOTE_ESCAPES:
+                raw.append(_GIT_C_QUOTE_ESCAPES[following])
+                index += 2
+                continue
+            digits = body[index + 1 : index + 4]
+            if (
+                len(digits) == 3
+                and all(c in "01234567" for c in digits)
+                and int(digits, 8) < 256
+            ):
+                raw.append(int(digits, 8))
+                index += 4
+                continue
+            raise Refusal(
+                f"Git clean dry run in {checkout} reported an unreadable "
+                f"quoted path: {value!r}"
+            )
+        encoded = bytes(raw)
+    else:
+        encoded = value.encode("utf-8", "surrogateescape")
+    try:
+        return encoded.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refusal(
+            f"checkout {checkout} holds a path a clean would remove that is "
+            f"not valid UTF-8: {value!r}; rename it before recycling"
+        ) from exc
+
+
 class _GitVcs:
     """The small Git boundary used by slot operations."""
 
@@ -28078,6 +28232,17 @@ class _GitVcs:
         if "GIT_WORK_TREE" not in env and has_dotgit:
             env["GIT_WORK_TREE"] = str(repository)
         network_operation = _GitVcs._network_operation(args)
+        local_operation = _GIT_NETWORK_FORBIDDEN.get()
+        if local_operation is not None:
+            if network_operation:
+                raise Refusal(
+                    f"wrkslots {local_operation} does no network of its own, so "
+                    f"it won't run git {args[0]}; fetch the recorded remote "
+                    f"first, then rerun {local_operation}"
+                )
+            # A missing promisor object must fail locally rather than
+            # turn an ordinary read or checkout into a fetch.
+            env["GIT_NO_LAZY_FETCH"] = "1"
         if expected_network_config is not None:
             observed_network_config = hashlib.sha256(
                 _read_bounded_regular_file(
@@ -28420,6 +28585,139 @@ class _GitVcs:
             ["worktree", "add", "-b", branch, str(destination), start_point],
         )
         return self.head(destination)
+
+    def tree_entries(
+        self, repository: Path, commit: str
+    ) -> tuple[tuple[str, str, str], ...]:
+        """``(mode, object, path)`` for every entry of ``commit``, recursively.
+
+        Gitlinks appear once, as mode 160000; the walk never enters one.
+        """
+
+        result = self._run(repository, ["ls-tree", "-r", "-z", commit])
+        entries: list[tuple[str, str, str]] = []
+        for record in result.stdout.split("\x00"):
+            if not record:
+                continue
+            metadata, separator, path = record.partition("\t")
+            parts = metadata.split(" ")
+            if not separator or len(parts) != 3:
+                raise Refusal(f"Git reported an unreadable tree entry in {repository}")
+            entries.append((parts[0], parts[2], path))
+        return tuple(entries)
+
+    @staticmethod
+    def _clean_arguments(
+        keep_directories: Sequence[str],
+        keep_paths: Sequence[str],
+        *,
+        dry_run: bool,
+    ) -> list[str]:
+        """One clean's arguments, so a dry run exempts exactly what the clean does.
+
+        Exemptions are concrete anchored paths, never globs, with wildcard
+        characters in real names escaped; a kept directory carries a
+        trailing slash and a kept symlink does not.
+        """
+
+        def exemption(relative: str, *, directory: bool) -> str:
+            escaped = "".join(
+                f"\\{character}" if character in "\\*?[" else character
+                for character in relative
+            )
+            return f"/{escaped}/" if directory else f"/{escaped}"
+
+        arguments = ["clean", "-ndx" if dry_run else "-fdx"]
+        for relative in keep_directories:
+            arguments.extend(("-e", exemption(relative, directory=True)))
+        for relative in keep_paths:
+            arguments.extend(("-e", exemption(relative, directory=False)))
+        arguments.extend(("--", "."))
+        return arguments
+
+    def clean_worktree(
+        self,
+        checkout: Path,
+        *,
+        keep_directories: Sequence[str],
+        keep_paths: Sequence[str],
+    ) -> None:
+        """Remove every untracked and ignored path except the kept ones.
+
+        One ``-f`` on purpose: Git then refuses to remove an embedded
+        repository rather than deleting work nobody judged, and it never
+        follows a symlink.
+        """
+
+        self._run(
+            checkout,
+            self._clean_arguments(keep_directories, keep_paths, dry_run=False),
+        )
+
+    def clean_worktree_dry_run(
+        self,
+        checkout: Path,
+        *,
+        keep_directories: Sequence[str],
+        keep_paths: Sequence[str],
+    ) -> tuple[str, ...]:
+        """The paths ``clean_worktree`` would remove, directories slashed.
+
+        Git has no ``-z`` for clean, so ``core.quotePath`` is pinned and a
+        quoted path is decoded from its C escapes back to bytes and then
+        to UTF-8; a name that isn't UTF-8 refuses by name rather than
+        travelling into a manifest nobody can match against the tree.
+        ``LC_ALL=C`` is already set, which makes the prefix stable, and
+        any other line, or anything on stderr, refuses: a clean list that
+        quietly dropped a line would prove less than it claims.
+        """
+
+        result = self._run(
+            checkout,
+            self._clean_arguments(keep_directories, keep_paths, dry_run=True),
+            config=(("core.quotePath", "true"),),
+        )
+        if result.stderr:
+            raise Refusal(
+                f"Git clean dry run in {checkout} reported: "
+                f"{result.stderr.strip().splitlines()[0]}"
+            )
+        paths: list[str] = []
+        for line in result.stdout.splitlines():
+            prefix = "Would remove "
+            if not line.startswith(prefix) or len(line) == len(prefix):
+                raise Refusal(
+                    f"Git clean dry run in {checkout} reported an unreadable "
+                    f"line: {line!r}"
+                )
+            paths.append(_decode_clean_path(line[len(prefix) :], checkout))
+        return tuple(paths)
+
+    def checkout_new_branch(
+        self, checkout: Path, branch: str, start_point: str
+    ) -> str:
+        self.check_branch_name(checkout, branch)
+        if self.branch_exists(checkout, branch):
+            raise Refusal(f"local branch already exists: {branch}")
+        self.verify_ref(checkout, start_point, "start point")
+        self._run(checkout, ["checkout", "-b", branch, start_point])
+        return self.head(checkout)
+
+    def update_submodules(self, checkout: Path) -> bool:
+        """Move populated submodules to the recorded gitlinks, without fetching.
+
+        No ``--init``: a submodule the old lane never populated stays
+        unpopulated for the hooks to decide, and no fetch happens under
+        the registry locks with this boundary's stripped configuration.
+        Returns whether Git could do it from the objects already here.
+        """
+
+        result = self._run(
+            checkout,
+            ["submodule", "update", "--no-fetch", "--recursive"],
+            check=False,
+        )
+        return result.returncode == 0
 
     def _worktree_listing(
         self, repository: Path, *, env_overrides: Mapping[str, str] | None = None
@@ -30593,7 +30891,7 @@ class _GitVcs:
                 capture_output=True,
                 text=True,
                 check=False,
-                env=user_env,
+                env=_local_git_env(user_env),
                 timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -30621,7 +30919,7 @@ class _GitVcs:
                 capture_output=True,
                 text=True,
                 check=False,
-                env=user_env,
+                env=_local_git_env(user_env),
                 timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired):
@@ -37422,11 +37720,105 @@ _LSOF_DIAGNOSTIC_TRUNCATION = "...<truncated>"
 
 
 @dataclasses.dataclass(frozen=True)
+class _AllowedShell:
+    """One pane shell generation a recycle caller recorded exactly.
+
+    The five fields are the caller's recorded pane-shell identity: the
+    process generation (pid, start ticks, boot) and the executable image
+    it runs (device, inode).  A census may exempt that one generation's
+    working directory and mount-table references, because a boxed pane
+    shell sits in its own slot and names it in its mount namespace; every
+    other use, and every child, is still judged normally.
+    """
+
+    pid: int
+    start_ticks: int
+    boot_id: str
+    executable_device: int
+    executable_inode: int
+
+    def to_obj(self) -> dict[str, object]:
+        return {
+            "pid": self.pid,
+            "start_ticks": self.start_ticks,
+            "boot_id": self.boot_id,
+            "executable_device": self.executable_device,
+            "executable_inode": self.executable_inode,
+        }
+
+
+_BOOT_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_SHELL_EXECUTABLES = frozenset({"bash", "zsh", "sh", "dash", "fish", "ksh"})
+
+
+def _allowed_shell_values_valid(shell: _AllowedShell) -> bool:
+    return (
+        1 <= shell.pid <= 2147483647
+        and shell.start_ticks > 0
+        and shell.executable_device > 0
+        and shell.executable_inode > 0
+        and _BOOT_ID_RE.fullmatch(shell.boot_id) is not None
+    )
+
+
+def _allowed_shell_is_live(
+    shell: _AllowedShell, *, proc_root: Path = Path("/proc")
+) -> bool:
+    """Whether ``shell`` is exactly the live shell generation recorded.
+
+    The boot must be the current one, the process generation's start
+    ticks must match while it isn't exiting, and its executable must be
+    a shell whose device and inode match.  ``stat`` of the ``exe`` magic
+    link reaches the running image even when the file was replaced, and
+    the generation is read again afterwards, so a process that exited or
+    was reused during the proof never passes it.
+    """
+
+    pid_dir = proc_root / str(shell.pid)
+    try:
+        if _boot_id(proc_root) != shell.boot_id:
+            return False
+        before = _read_process_stat(pid_dir)
+        if (
+            before is None
+            or before.start_ticks != shell.start_ticks
+            or before.state in {"Z", "X", "x"}
+        ):
+            return False
+        executable = os.readlink(pid_dir / "exe").removesuffix(" (deleted)")
+        if Path(executable).name not in _SHELL_EXECUTABLES:
+            return False
+        metadata = os.stat(pid_dir / "exe")
+        if (metadata.st_dev, metadata.st_ino) != (
+            shell.executable_device,
+            shell.executable_inode,
+        ):
+            return False
+        after = _read_process_stat(pid_dir)
+    except (OSError, Refusal):
+        return False
+    return (
+        after is not None
+        and after.start_ticks == shell.start_ticks
+        and after.state not in {"Z", "X", "x"}
+    )
+
+
+@dataclasses.dataclass(frozen=True)
 class _LsofUseDiagnostic:
     pid: int
     command_excerpt: str | None
     descriptor_excerpt: str | None
     name_excerpt: str | None
+    #: Every complete file record the stream carried, so a census that
+    #: exempts one process can still judge the others.  Excluded from
+    #: equality: the diagnostic itself is the selected record, and a
+    #: caller (or a test stub) that builds one by hand names no others.
+    all_records: tuple[_LsofUseRecord, ...] = dataclasses.field(
+        default=(), compare=False, repr=False
+    )
 
 
 # PIDFD_THREAD (Linux 6.9): a pidfd for one thread, readable once that thread
@@ -37555,9 +37947,13 @@ def _parse_lsof_use_diagnostic(
     process, while ``n`` belongs to the preceding file descriptor.  Keeping
     that association here avoids presenting a command from one process beside
     a path from another.  Each unique ``p`` set must contain its requested
-    ``c`` before one or more complete ``f``/``n`` pairs.  Only bounded, escaped
-    excerpts survive this parser.  Malformed records never become evidence of
-    absence or eligibility for a transient-holder retry.
+    ``c`` before one or more complete ``f``/``n`` pairs.  The diagnostic
+    carries only bounded, escaped excerpts, and beside them every complete
+    record in the stream: a census that exempts one process (the invoking
+    ancestry, a recorded pane shell) must still see the others, and keeping
+    only the lowest PID hid every foreign user behind an exempt one.
+    Malformed records never become evidence of absence or eligibility for a
+    transient-holder retry.
     """
 
     selected_pid: int | None = None
@@ -37571,6 +37967,8 @@ def _parse_lsof_use_diagnostic(
     current_has_complete_file = False
     current_file_needs_name = False
     current_files_started = False
+    current_command = ""
+    records: list[_LsofUseRecord] = []
     seen_pids: set[int] = set()
     malformed = False
 
@@ -37598,6 +37996,7 @@ def _parse_lsof_use_diagnostic(
             current_has_complete_file = False
             current_file_needs_name = False
             current_files_started = False
+            current_command = ""
             if not re.fullmatch(r"[0-9]{1,20}", value):
                 malformed = True
                 current_pid = None
@@ -37628,6 +38027,7 @@ def _parse_lsof_use_diagnostic(
                 malformed = True
                 continue
             current_has_command = True
+            current_command = value
             if current_pid == selected_pid and selected_command is None:
                 selected_command = _lsof_diagnostic_excerpt(value)
             continue
@@ -37660,6 +38060,11 @@ def _parse_lsof_use_diagnostic(
                 continue
             if current_is_selected_record and selected_name is None:
                 selected_name = _lsof_diagnostic_excerpt(value)
+            records.append(
+                _LsofUseRecord(
+                    current_pid, current_command, current_descriptor, value
+                )
+            )
             current_descriptor = None
             current_is_selected_record = False
             current_file_needs_name = False
@@ -37679,9 +38084,81 @@ def _parse_lsof_use_diagnostic(
             selected_command,
             selected_descriptor,
             selected_name,
+            tuple(records),
         ),
         malformed,
     )
+
+
+def _lsof_evidence_after_exemptions(
+    evidence: _LsofUseDiagnostic,
+    *,
+    malformed: bool,
+    ancestry: AbstractSet[int],
+    allowed_shell: _AllowedShell | None,
+    before_lsof: AbstractSet[tuple[int, int | None]],
+    proc_root: Path,
+) -> _LsofUseDiagnostic | None:
+    """The lowest lsof user no exemption covers, or None when none remains.
+
+    The invoking ancestry is the remover itself.  A recorded pane shell
+    counts only when it still proves exact, existed as that generation
+    when lsof ran, and every descriptor lsof saw for it is its working
+    directory; a root, executable, descriptor or mapping record is a use
+    like any other, and it is the record the refusal names.  A malformed
+    stream exempts nothing, because its records can't be trusted to be
+    the whole population.  Evidence a caller built by hand names no other
+    records, so it stands for its one process alone.
+    """
+
+    if malformed:
+        return evidence
+    records = evidence.all_records
+    if not records:
+
+        def decoded(excerpt: str | None) -> str:
+            try:
+                value = json.loads(excerpt) if excerpt is not None else ""
+            except ValueError:
+                return ""
+            return value if isinstance(value, str) else ""
+
+        records = (
+            _LsofUseRecord(
+                evidence.pid,
+                decoded(evidence.command_excerpt),
+                decoded(evidence.descriptor_excerpt),
+                decoded(evidence.name_excerpt),
+            ),
+        )
+    by_pid: dict[int, list[_LsofUseRecord]] = {}
+    for item in records:
+        by_pid.setdefault(item.pid, []).append(item)
+    for pid in sorted(by_pid):
+        if pid in ancestry:
+            continue
+        mine = by_pid[pid]
+        chosen = mine[0]
+        if (
+            allowed_shell is not None
+            and pid == allowed_shell.pid
+            and (pid, allowed_shell.start_ticks) in before_lsof
+            and _allowed_shell_is_live(allowed_shell, proc_root=proc_root)
+        ):
+            outside = [item for item in mine if item.descriptor != "cwd"]
+            if not outside:
+                continue
+            chosen = outside[0]
+        if not evidence.all_records:
+            return evidence
+        return _LsofUseDiagnostic(
+            pid,
+            _lsof_diagnostic_excerpt(chosen.command) if chosen.command else None,
+            _lsof_diagnostic_excerpt(chosen.descriptor),
+            _lsof_diagnostic_excerpt(chosen.name),
+            evidence.all_records,
+        )
+    return None
 
 
 def _format_lsof_use_diagnostic(
@@ -37817,12 +38294,27 @@ def _assert_slot_unused(
     after_fence: bool = False,
     unlocked: bool = False,
     strict_lsof_warnings: bool = False,
+    host_wide: bool = False,
+    allowed_shell: _AllowedShell | None = None,
 ) -> None:
+    # A supplied census or batch captured its evidence earlier and judges
+    # pids by number alone, so it can neither force a fresh host-wide walk
+    # nor exempt one shell generation; combining them would silently drop
+    # the caller's requirement.
+    if (host_wide or allowed_shell is not None) and (
+        census is not None or fallback_census is not None or agent_batch is not None
+    ):
+        raise StateError(
+            "a host-wide slot-use census with a recorded pane shell cannot "
+            "reuse a supplied census or an agent removal batch"
+        )
     # A stale image copy this command discards is invisible to the path checks
     # below wherever a process reaches it other than under the slot's path.
     _assert_discarded_copies_unused()
     if (
-        census is None
+        not host_wide
+        and allowed_shell is None
+        and census is None
         and fallback_census is None
         and agent_batch is None
         and record is not None
@@ -37861,6 +38353,7 @@ def _assert_slot_unused(
             proc_root=proc_root,
             ignore_current_process=ignore_current_process,
             capture_generation=live_use_recheck is not None,
+            allowed_shell=allowed_shell,
             **_agent_batch_use_check(
                 agent_batch,
                 canonical_path,
@@ -37907,6 +38400,7 @@ def _observe_slot_use_once(
     after_fence: bool = False,
     unlocked: bool = False,
     strict_lsof_warnings: bool = False,
+    allowed_shell: _AllowedShell | None = None,
 ) -> _LiveUseObservation | None:
     try:
         current_directory = Path.cwd().resolve(strict=True)
@@ -37915,6 +38409,13 @@ def _observe_slot_use_once(
     if _path_is_within(current_directory, slot_path) and not ignore_invoking_ancestry:
         raise Refusal(
             f"the wrkslots process is running from inside slot {slot_path}; change directory and retry"
+        )
+    if allowed_shell is not None and (
+        census is not None or fallback_census is not None or agent_batch is not None
+    ):
+        raise StateError(
+            "a host-wide slot-use census with a recorded pane shell cannot "
+            "reuse a supplied census or an agent removal batch"
         )
     if agent_batch is not None:
         if (
@@ -37981,16 +38482,26 @@ def _observe_slot_use_once(
             if strict_lsof_warnings
             else _lsof_slot_use(lsof, slot_path)
         )
-        if (
-            evidence is not None
-            and ignore_invoking_ancestry
-            and evidence.pid in _invoking_ancestry_pids()
+        if evidence is not None and (
+            ignore_invoking_ancestry or allowed_shell is not None
         ):
-            # The invoking ancestry itself (the owner shell that
-            # launched this removal from inside its slot) is not a
-            # foreign use; the /proc scan below still judges every
-            # other process.
-            evidence = None
+            # The invoking ancestry itself (the owner shell that launched
+            # this removal from inside its slot) is not a foreign use, and
+            # neither is a recorded pane shell's working directory.  Both
+            # exemptions judge every record lsof returned: suppressing the
+            # lowest reported PID alone hid every other user behind it,
+            # because the /proc scan below then reads only mount tables
+            # for the generations lsof saw.
+            evidence = _lsof_evidence_after_exemptions(
+                evidence,
+                malformed=malformed_lsof,
+                ancestry=(
+                    _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
+                ),
+                allowed_shell=allowed_shell,
+                before_lsof=before_lsof,
+                proc_root=proc_root,
+            )
         if evidence is not None:
             refusal = Refusal(
                 f"live process {evidence.pid} uses slot {slot_path}"
@@ -38017,11 +38528,27 @@ def _observe_slot_use_once(
 
                 def revalidate_lsof_use() -> bool:
                     try:
+                        recheck_before = _proc_generations(proc_root)
                         rechecked, rechecked_malformed, rechecked_returncode = (
                             _lsof_slot_use(lsof, slot_path)
                         )
                     except Refusal:
                         return False
+                    if rechecked is not None and (
+                        ignore_invoking_ancestry or allowed_shell is not None
+                    ):
+                        rechecked = _lsof_evidence_after_exemptions(
+                            rechecked,
+                            malformed=rechecked_malformed,
+                            ancestry=(
+                                _invoking_ancestry_pids()
+                                if ignore_invoking_ancestry
+                                else set()
+                            ),
+                            allowed_shell=allowed_shell,
+                            before_lsof=recheck_before,
+                            proc_root=proc_root,
+                        )
                     return (
                         rechecked is not None
                         and rechecked.pid == evidence_pid
@@ -38091,6 +38618,7 @@ def _observe_slot_use_once(
                 break
         pid_dir = pending.pop()
         pid = int(pid_dir.name)
+        visit_generation: tuple[int, int | None] | None = None
         if pid_dir not in surviving_threads:
             visit_generation = (pid, _quiet_start_ticks(pid_dir))
             visited.add(visit_generation)
@@ -38117,6 +38645,16 @@ def _observe_slot_use_once(
             continue
         if uids is None:
             continue
+        # One recorded shell generation, proven exact again here: if it
+        # went away or changed, the exemption drops and this process is
+        # judged like any other.  The generation is the (pid, start ticks)
+        # this walk read, never the pid alone, and a surviving thread of a
+        # zombie leader has no generation here, so it never matches.
+        exempt_shell = (
+            allowed_shell is not None
+            and visit_generation == (allowed_shell.pid, allowed_shell.start_ticks)
+            and _allowed_shell_is_live(allowed_shell, proc_root=proc_root)
+        )
         if owner_cgroup_is_evidence and record is not None and record.owner is not None:
             try:
                 cgroup = _census_process_cgroup(pid_dir)
@@ -38183,6 +38721,15 @@ def _observe_slot_use_once(
             threads = ()
         surviving_threads.update(threads)
         pending.extend(reversed(threads))
+        if uses and exempt_shell:
+            # A boxed pane shell sits in its slot and names it in its mount
+            # namespace.  Those two facts are the exemption; its root,
+            # executable, descriptors and mappings still refuse.
+            uses = [
+                use
+                for use in uses
+                if not use.startswith("cwd=") and not use.startswith("mount=")
+            ]
         if uses and record is not None and _record_is_eden(record):
             daemon_use = all(
                 u.startswith("mount=") or "/.eden-state/" in u for u in uses
@@ -38225,6 +38772,7 @@ def _observe_slot_use_once(
                 proc_root=proc_root,
                 ignore_current_process=ignore_current_process,
                 capture_generation=capture_generation,
+                allowed_shell=allowed_shell,
             )
         raise indeterminate_use
     return None
@@ -54390,9 +54938,79 @@ def _journal_blocker(
 def _recover_command(slot: str | None, kind: object) -> str:
     """The exact command that resumes one interrupted mutation (#1700)."""
 
-    if slot is not None and kind in {"create", _CREATE_EDEN_KIND, "finish"}:
+    if slot is not None and kind in {"create", _CREATE_EDEN_KIND, "finish", "recycle"}:
         return f"wrkslots recover --coordinator-pid PID --slot {slot}"
     return "wrkslots recover --coordinator-pid PID"
+
+
+def _recycle_journal_target(
+    config: Config, path: Path, raw: Mapping[str, object]
+) -> dict[str, object] | None:
+    """The recycle one journal would finish, or None (#3137).
+
+    A slot and a kind don't say whose recycle a journal is: somebody
+    else can recycle the same slot for another task while a caller is
+    down, and a row still at the starting generation looks the same
+    either way. Status therefore carries the journaled plan itself --
+    the machine, the old row's agent, generation and task, the new
+    agent, task and purpose, and every checkout's old branch and head
+    beside its new branch, base ref and exact base commit, in the
+    journal's own order -- so a caller can hold the journal to the
+    plan it recorded before it recovers anything. The whole old row
+    stays out: its caches, handoff and containing refs identify
+    nothing a caller planned, and a sidecarred row would make a
+    status read as large as the journal.
+
+    Only a journal that passes the whole shape check recovery trusts
+    (sidecars expanded, filename, schema, cross-checks against the
+    embedded row and any final row included) earns a target. Another
+    kind, an unreadable journal and a recycle that fails that check
+    all report None, so a caller that compares the plan refuses
+    instead of believing fields wrkslots itself wouldn't act on.
+    Provenance against the event copy isn't rechecked here: status's
+    journal inconsistencies already name a disagreement, and recover
+    judges it again before it mutates.
+    """
+
+    if raw.get("kind") != "recycle":
+        return None
+    try:
+        _validate_journal_shape(config, path, raw)
+        record = _as_mapping(raw["record"], "recycle journal.record")
+        return {
+            "machine": _as_str(raw["machine"], "recycle journal.machine"),
+            "previous": {
+                "agent": _as_str(record["agent"], "recycle journal.record.agent"),
+                "generation": _as_int(
+                    record["generation"],
+                    "recycle journal.record.generation",
+                    minimum=1,
+                ),
+                "task": _as_str(record["task"], "recycle journal.record.task"),
+            },
+            "new_agent": _as_str(raw["new_agent"], "recycle journal.new_agent"),
+            "task": _as_str(raw["task"], "recycle journal.task"),
+            "purpose": _as_str(raw["purpose"], "recycle journal.purpose"),
+            "checkouts": [
+                {
+                    field: _as_str(
+                        _as_mapping(item, "recycle journal checkout")[field],
+                        f"recycle journal checkout.{field}",
+                    )
+                    for field in (
+                        "name",
+                        "old_branch",
+                        "old_head",
+                        "new_branch",
+                        "base_ref",
+                        "base_sha",
+                    )
+                }
+                for item in _as_list(raw["checkouts"], "recycle journal.checkouts")
+            ],
+        }
+    except (Refusal, StateError, OSError, KeyError, TypeError, ValueError):
+        return None
 
 
 def _journal_report(
@@ -54403,7 +55021,9 @@ def _journal_report(
     Read-only: the journal is parsed and its recorded actor generation is
     checked with the start-time identity proof, never by PID existence
     alone.  A journal that cannot be parsed still reports, with the fields
-    its filename carries and ``alive`` unknown.
+    its filename carries and ``alive`` unknown. Every report carries
+    ``recycle_target``: the validated plan for a recycle journal, and
+    None for every other journal, unreadable ones included (#3137).
     """
 
     slot: str | None = None
@@ -54486,6 +55106,9 @@ def _journal_report(
             _failed_create_cleanup_command(failed_slot)
             if failed_slot is not None
             else _recover_command(slot, kind)
+        ),
+        "recycle_target": (
+            None if raw is None else _recycle_journal_target(config, path, raw)
         ),
         "reason": reason,
     }
@@ -54926,7 +55549,7 @@ def _journal_path_for_slot(config: Config, slot: str) -> Path:
                 )
             raw = pending
         _validate_journal_shape(config, path, raw)
-        if raw.get("kind") in {"create", _CREATE_EDEN_KIND, "finish"} and raw.get("slot") == slot:
+        if raw.get("kind") in {"create", _CREATE_EDEN_KIND, "finish", "recycle"} and raw.get("slot") == slot:
             matches.append(path)
     if not matches:
         raise Refusal(f"no interrupted mutation is recorded for slot {slot!r}")
@@ -55912,6 +56535,9 @@ def _instead_of_diagnosis(
         if not key.startswith("GIT_") or key.startswith("GIT_CONFIG")
     }
     env.update({"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"})
+    if _GIT_NETWORK_FORBIDDEN.get():
+        # A hook-failure diagnosis is still wrkslots' own Git.
+        env["GIT_NO_LAZY_FETCH"] = "1"
 
     def git(arguments: Sequence[str], repository: Path | None = checkout_path) -> str | None:
         command = ["git"]
@@ -56010,7 +56636,13 @@ def _run_post_provision_hooks(
     *,
     start: int = 0,
     event_writer: _EventWriter | None = None,
+    record_hook_state: Callable[[Checkout], None] | None = None,
 ) -> int:
+    # ``record_hook_state``, when given, runs just before the journal
+    # write that records a finished, failed or failed-to-start step, so
+    # the caller's snapshot of that checkout and the step's outcome
+    # reach the journal together.  A step interrupted while "running"
+    # gets no such call: nobody knows how far it got.
     slot_type = _as_str(journal.get("slot_type", "agent"), "create journal.slot_type")
     # A journal that records its hooks runs exactly those (#1436):
     # recovery resumes what was started, even when the current
@@ -56047,6 +56679,8 @@ def _run_post_provision_hooks(
             )
             journal["hook_progress"] = step + 1
             journal["hook_failure"] = None
+            if record_hook_state is not None:
+                record_hook_state(checkout)
             _write_journal(
                 config, journal, event_writer=event_writer, journal_path=journal_path
             )
@@ -56061,6 +56695,7 @@ def _run_post_provision_hooks(
         _write_journal(
             config, journal, event_writer=event_writer, journal_path=journal_path
         )
+        _interrupt_for_test("during-post-provision-hook")
         env = os.environ.copy()
         # Ambient Git location variables would retarget the hook's
         # Git at another repository (or a bare one) regardless of its
@@ -56093,6 +56728,8 @@ def _run_post_provision_hooks(
             attempt["status"] = "failed-to-start"
             attempt["detail"] = str(exc)
             journal["hook_failure"] = attempt
+            if record_hook_state is not None:
+                record_hook_state(checkout)
             _write_journal(
                 config, journal, event_writer=event_writer, journal_path=journal_path
             )
@@ -56105,6 +56742,8 @@ def _run_post_provision_hooks(
             attempt["status"] = "failed"
             attempt["returncode"] = completed.returncode
             journal["hook_failure"] = attempt
+            if record_hook_state is not None:
+                record_hook_state(checkout)
             _write_journal(
                 config, journal, event_writer=event_writer, journal_path=journal_path
             )
@@ -56132,6 +56771,8 @@ def _run_post_provision_hooks(
             )
         journal["hook_progress"] = step + 1
         journal["hook_failure"] = None
+        if record_hook_state is not None:
+            record_hook_state(checkout)
         _write_journal(
             config, journal, event_writer=event_writer, journal_path=journal_path
         )
@@ -58070,7 +58711,7 @@ def _eden_runner(
 ) -> tuple[int, str, str]:
     done = subprocess.run(
         list(argv), capture_output=True, text=True, check=False,
-        timeout=timeout, env=_spawn_env(None),
+        timeout=timeout, env=_local_git_env(_spawn_env(None)),
     )
     return done.returncode, done.stdout, done.stderr
 
@@ -63200,6 +63841,3575 @@ def _descendant_pids(root_pid: int, *, limit: int = 4096) -> list[int]:
             found.append(child)
             queue.append(child)
     return found
+
+
+# ------------------------------------------------------------------
+# Slot recycle: one slot, a new generation, its caches kept.
+#
+# A coordinator hands a slot whose owner is provably dead to a new
+# agent without paying for a fresh slot: finish's per-commit accounting
+# proves nothing is unpushed, gitignored cruft goes to a verified tar,
+# ``git clean`` spares the concrete cache directories and provisioned
+# symlinks, each checkout takes a fresh branch at its recorded landed
+# ref, the post-provision hooks run again, and the row advances to a
+# new unbound generation with no handoff. The journal carries the whole
+# plan, so recovery re-derives only what Git already shows.
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecycleCleanEntry:
+    """One collapsed ``git clean -ndx`` entry."""
+
+    path: str
+    directory: bool
+
+    def to_obj(self) -> dict[str, object]:
+        return {"path": self.path, "directory": self.directory}
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecycleCleanFile:
+    """One path a clean would remove, exact enough to notice an edit."""
+
+    path: str
+    kind: str
+    size: int
+    sha256: str | None
+
+    def to_obj(self) -> dict[str, object]:
+        return {
+            "path": self.path,
+            "kind": self.kind,
+            "bytes": self.size,
+            "sha256": self.sha256,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecycleCleanManifest:
+    """The journal's receipt for the clean manifest beside the archives."""
+
+    archive_root: str
+    path: str
+    size: int
+    sha256: str
+    count: int
+
+    def to_obj(self) -> dict[str, object]:
+        return {
+            "archive_root": self.archive_root,
+            "path": self.path,
+            "bytes": self.size,
+            "sha256": self.sha256,
+            "count": self.count,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecycleRepository:
+    """One repository inside a recycled checkout, and what its clean keeps."""
+
+    name: str
+    #: Path below the checkout; "" is the checkout itself.
+    relative: str
+    kept_caches: tuple[str, ...]
+    #: (path, target) for provisioned symlinks, relative to this repository.
+    kept_symlinks: tuple[tuple[str, str], ...]
+    #: Admission's clean list.  A journal names it through the manifest
+    #: receipt instead, so a plan parsed from a journal carries none.
+    clean_entries: tuple[_RecycleCleanEntry, ...] = ()
+    clean_files: tuple[_RecycleCleanFile, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecycleCheckoutPlan:
+    """The journaled move for one checkout."""
+
+    name: str
+    old_branch: str
+    old_head: str
+    new_branch: str
+    base_ref: str
+    base_sha: str
+    repositories: tuple[_RecycleRepository, ...]
+    #: When the local base ref last moved, and how long ago admission
+    #: saw that. Admission fills these for the manifest; a journal
+    #: doesn't carry them, because recovery acts on ``base_sha`` and
+    #: an age recorded days earlier would only mislead.
+    base_ref_updated_at: str | None = None
+    base_ref_age_seconds: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecycleJournalInputs:
+    """One validated recycle journal, parsed whole."""
+
+    phase: str
+    record: ActiveRecord
+    coordinator: ProcessIdentity
+    new_agent: str
+    task: str
+    purpose: str
+    checkouts: tuple[_RecycleCheckoutPlan, ...]
+    accounting: tuple[int, int, int]
+    ignored_archives: tuple[HandoffIgnoredArchive, ...]
+    ignored_summary: IgnoredEvidenceSummary | None
+    allowed_shell: _AllowedShell | None
+    clean_manifest: _RecycleCleanManifest
+    release: Mapping[str, object] | None
+    hooks: tuple[str, ...]
+    hook_progress: int
+    hook_failure_status: str | None
+    #: Checkout name to its journaled tree snapshot, in plan order.
+    snapshots: Mapping[str, dict[str, object]]
+    #: The checkout whose final submodule update was running, or None.
+    submodule_update_running: str | None
+    final_record: ActiveRecord | None
+
+
+@dataclasses.dataclass(frozen=True)
+class _RecyclePlan:
+    """Admission's answer, before anything is archived or journaled."""
+
+    slot_path: Path
+    checkouts: tuple[_RecycleCheckoutPlan, ...]
+    accounting: tuple[int, int, int]
+    #: (repository name, checkout, repository path, files) per repository
+    #: that holds gitignored files outside its caches.
+    ignored: tuple[tuple[str, Checkout, Path, tuple[_IgnoredFile, ...]], ...]
+    release: Mapping[str, object] | None
+    hooks: tuple[str, ...]
+    #: "live" only in a preflight, which doesn't judge owner death.
+    owner_state: str = "dead"
+
+
+def _recycle_relative_path(value: object, label: str, *, allow_empty: bool = False) -> str:
+    path = _as_str(value, label)
+    if allow_empty and path == "":
+        return path
+    parts = path.split("/")
+    if (
+        not path
+        or path.startswith("/")
+        or "\x00" in path
+        or any(part in ("", ".", "..") for part in parts)
+    ):
+        raise StateError(f"{label} is not a safe relative path: {path!r}")
+    return path
+
+
+def _path_within_relative(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(prefix.rstrip("/") + "/")
+
+
+def _allowed_shell_from_obj(value: object, label: str) -> _AllowedShell | None:
+    if value is None:
+        return None
+    entry = _as_mapping(value, label)
+    _exact_keys(
+        entry,
+        {"pid", "start_ticks", "boot_id", "executable_device", "executable_inode"},
+        set(),
+        label,
+    )
+    shell = _AllowedShell(
+        pid=_as_int(entry["pid"], f"{label}.pid", minimum=1, maximum=2147483647),
+        start_ticks=_as_int(entry["start_ticks"], f"{label}.start_ticks", minimum=1),
+        boot_id=_as_str(entry["boot_id"], f"{label}.boot_id"),
+        executable_device=_as_int(
+            entry["executable_device"], f"{label}.executable_device", minimum=1
+        ),
+        executable_inode=_as_int(
+            entry["executable_inode"], f"{label}.executable_inode", minimum=1
+        ),
+    )
+    if not _allowed_shell_values_valid(shell):
+        raise StateError(f"{label} does not name one process generation")
+    return shell
+
+
+def _recycle_clean_entries(
+    vcs: _GitVcs,
+    name: str,
+    repo_path: Path,
+    kept_caches: Sequence[str],
+    kept_symlinks: Sequence[tuple[str, str]],
+) -> tuple[_RecycleCleanEntry, ...]:
+    """Git's collapsed ``clean -ndx`` answer under the real clean's exemptions."""
+
+    entries: list[_RecycleCleanEntry] = []
+    for raw in vcs.clean_worktree_dry_run(
+        repo_path,
+        keep_directories=kept_caches,
+        keep_paths=[link for link, _target in kept_symlinks],
+    ):
+        directory = raw.endswith("/")
+        path = raw.rstrip("/") if directory else raw
+        entries.append(
+            _RecycleCleanEntry(_recycle_relative_path(path, f"clean list of {name}"), directory)
+        )
+    entries.sort(key=lambda item: item.path)
+    if len({item.path for item in entries}) != len(entries):
+        raise Refusal(f"Git clean dry run in {name} named one path twice")
+    return tuple(entries)
+
+
+def _recycle_clean_list(
+    vcs: _GitVcs,
+    name: str,
+    repo_path: Path,
+    kept_caches: Sequence[str],
+    kept_symlinks: Sequence[tuple[str, str]],
+) -> tuple[tuple[_RecycleCleanEntry, ...], tuple[_RecycleCleanFile, ...]]:
+    """Exactly what this repository's clean would remove, collapsed and expanded.
+
+    The collapsed entries are Git's own ``clean -ndx`` answer under the
+    identical exemptions the real clean uses.  They aren't enough on their
+    own, because a new file inside an already-listed ignored directory
+    doesn't change them, and an appended log changes nothing at all.  So
+    each entry is also walked without following symlinks, and every
+    directory, file and symlink under it becomes a record with its size
+    and hash.  Empty directories matter here: neither status nor
+    ``ls-files`` shows one, and ``clean -d`` removes it.
+    """
+
+    entries = list(_recycle_clean_entries(vcs, name, repo_path, kept_caches, kept_symlinks))
+
+    files: list[_RecycleCleanFile] = []
+
+    def visit(relative: str) -> None:
+        full = repo_path.joinpath(*relative.split("/"))
+        try:
+            metadata = os.lstat(full)
+        except OSError as exc:
+            raise Refusal(
+                f"cannot inspect {relative} in {name}, which a clean would "
+                f"remove: {exc}"
+            ) from exc
+        if stat.S_ISDIR(metadata.st_mode):
+            files.append(_RecycleCleanFile(relative, "directory", 0, None))
+            try:
+                children = sorted(os.listdir(full))
+            except OSError as exc:
+                raise Refusal(
+                    f"cannot list {relative} in {name}, which a clean would "
+                    f"remove: {exc}"
+                ) from exc
+            for child in children:
+                try:
+                    child.encode("utf-8")
+                except UnicodeEncodeError as exc:
+                    raise Refusal(
+                        f"checkout {name} holds a path a clean would remove "
+                        f"that is not valid UTF-8: {relative}/{child!r}; "
+                        "rename it before recycling"
+                    ) from exc
+                visit(f"{relative}/{child}")
+        elif stat.S_ISLNK(metadata.st_mode):
+            try:
+                target = os.fsencode(os.readlink(full))
+            except OSError as exc:
+                raise Refusal(
+                    f"cannot read symlink {relative} in {name}, which a clean "
+                    f"would remove: {exc}"
+                ) from exc
+            if len(target) != metadata.st_size:
+                raise Refusal(
+                    f"symlink {relative} in {name} changed while its clean "
+                    "list was read"
+                )
+            files.append(
+                _RecycleCleanFile(
+                    relative, "symlink", len(target), hashlib.sha256(target).hexdigest()
+                )
+            )
+        elif stat.S_ISREG(metadata.st_mode):
+            digest, size = _sha256_regular_file(full, "recycle clean file")
+            files.append(_RecycleCleanFile(relative, "file", size, digest))
+        else:
+            raise Refusal(
+                f"checkout {name} holds {relative}, which a clean would "
+                "remove but which is not a directory, regular file or "
+                "symlink; remove it by hand before recycling"
+            )
+
+    for entry in entries:
+        visit(entry.path)
+    files.sort(key=lambda item: item.path)
+    if len({item.path for item in files}) != len(files):
+        raise Refusal(f"the clean list of {name} names one path twice")
+    return tuple(entries), tuple(files)
+
+
+def _recycle_clean_manifest_payload(
+    record: ActiveRecord, plan: _RecyclePlan
+) -> dict[str, object]:
+    return {
+        "schema": 1,
+        "kind": "wrkslots-recycle-clean-manifest",
+        "machine": record.machine,
+        "slot": record.slot,
+        "generation": record.generation,
+        "repositories": [
+            {
+                "name": repo.name,
+                "entries": [item.to_obj() for item in repo.clean_entries],
+                "files": [item.to_obj() for item in repo.clean_files],
+            }
+            for item in plan.checkouts
+            for repo in item.repositories
+        ],
+    }
+
+
+def _write_recycle_clean_manifest(
+    config: Config, root: Path, record: ActiveRecord, plan: _RecyclePlan
+) -> _RecycleCleanManifest:
+    """Write the clean manifest beside the tars and read it back.
+
+    The list lives in a sidecar rather than the journal, because a vendor
+    tree could carry tens of thousands of files and every journal write is
+    copied into an event.  It's always written, even when the clean would
+    remove nothing, so recovery never has to tell an empty list from a
+    missing one.
+    """
+
+    checked_root = _local_salvage_archive_root(config, str(root))
+    if checked_root is None:
+        raise Refusal(f"no salvage archive root for the clean manifest: {root}")
+    directory = (
+        checked_root
+        / _LOCAL_SALVAGE_DIRECTORY
+        / record.machine
+        / record.slot
+        / str(record.generation)
+    )
+    _prepare_local_salvage_directory(checked_root, directory)
+    _ensure_no_symlink_components(checked_root, directory, "local salvage archive")
+    path = directory / "recycle-clean-manifest.json"
+    _atomic_write_json(path, _recycle_clean_manifest_payload(record, plan))
+    digest, size = _sha256_regular_file(path, "recycle clean manifest")
+    receipt = _RecycleCleanManifest(
+        archive_root=str(checked_root),
+        path=path.relative_to(checked_root).as_posix(),
+        size=size,
+        sha256=digest,
+        count=sum(
+            len(repo.clean_files)
+            for item in plan.checkouts
+            for repo in item.repositories
+        ),
+    )
+    _read_recycle_clean_manifest(
+        config,
+        receipt,
+        machine=record.machine,
+        slot=record.slot,
+        generation=record.generation,
+        repository_names=[
+            repo.name for item in plan.checkouts for repo in item.repositories
+        ],
+    )
+    return receipt
+
+
+def _read_recycle_clean_manifest(
+    config: Config,
+    receipt: _RecycleCleanManifest,
+    *,
+    machine: str,
+    slot: str,
+    generation: int,
+    repository_names: Sequence[str],
+) -> dict[str, tuple[tuple[_RecycleCleanEntry, ...], tuple[_RecycleCleanFile, ...]]]:
+    """Read a clean manifest back and verify it against its receipt and plan."""
+
+    label = "recycle clean manifest"
+    root = _local_salvage_archive_root(config, receipt.archive_root)
+    if root is None:
+        raise Refusal(f"{label} names no salvage archive root: {receipt.archive_root}")
+    _relative, path = _relative_inside(root, receipt.path, label)
+    contents = _read_bounded_regular_file(path, label, _IGNORED_MANIFEST_BYTES_LIMIT)
+    if len(contents) != receipt.size or hashlib.sha256(contents).hexdigest() != receipt.sha256:
+        raise Refusal(f"{label} changed after it was recorded: {path}")
+    document = _strict_json_object(contents, label)
+    _exact_keys(
+        document,
+        {"schema", "kind", "machine", "slot", "generation", "repositories"},
+        set(),
+        label,
+    )
+    if (
+        _as_int(document["schema"], f"{label}.schema") != 1
+        or _as_str(document["kind"], f"{label}.kind") != "wrkslots-recycle-clean-manifest"
+        or _as_str(document["machine"], f"{label}.machine") != machine
+        or _as_str(document["slot"], f"{label}.slot") != slot
+        or _as_int(document["generation"], f"{label}.generation") != generation
+    ):
+        raise Refusal(f"{label} does not name slot {slot} generation {generation}: {path}")
+    result: dict[
+        str, tuple[tuple[_RecycleCleanEntry, ...], tuple[_RecycleCleanFile, ...]]
+    ] = {}
+    names: list[str] = []
+    for index, item in enumerate(_as_list(document["repositories"], f"{label}.repositories")):
+        repo_label = f"{label}.repositories[{index}]"
+        repo = _as_mapping(item, repo_label)
+        _exact_keys(repo, {"name", "entries", "files"}, set(), repo_label)
+        name = _as_str(repo["name"], f"{repo_label}.name")
+        names.append(name)
+        entries: list[_RecycleCleanEntry] = []
+        for entry_index, raw in enumerate(_as_list(repo["entries"], f"{repo_label}.entries")):
+            entry_label = f"{repo_label}.entries[{entry_index}]"
+            entry = _as_mapping(raw, entry_label)
+            _exact_keys(entry, {"path", "directory"}, set(), entry_label)
+            if not isinstance(entry["directory"], bool):
+                raise StateError(f"{entry_label}.directory must be a boolean")
+            entries.append(
+                _RecycleCleanEntry(
+                    _recycle_relative_path(entry["path"], f"{entry_label}.path"),
+                    entry["directory"],
+                )
+            )
+        files: list[_RecycleCleanFile] = []
+        for file_index, raw in enumerate(_as_list(repo["files"], f"{repo_label}.files")):
+            file_label = f"{repo_label}.files[{file_index}]"
+            entry = _as_mapping(raw, file_label)
+            _exact_keys(entry, {"path", "kind", "bytes", "sha256"}, set(), file_label)
+            kind = _as_str(entry["kind"], f"{file_label}.kind")
+            size = _as_int(entry["bytes"], f"{file_label}.bytes")
+            digest = entry["sha256"]
+            if kind == "directory":
+                if size != 0 or digest is not None:
+                    raise StateError(f"{file_label} is not a directory record")
+            elif kind in {"file", "symlink"}:
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise StateError(f"{file_label} holds an invalid sha256: {digest!r}")
+            else:
+                raise StateError(f"{file_label} has an unknown kind {kind!r}")
+            files.append(
+                _RecycleCleanFile(
+                    _recycle_relative_path(entry["path"], f"{file_label}.path"),
+                    kind,
+                    size,
+                    digest if isinstance(digest, str) else None,
+                )
+            )
+        for paths, what in (
+            ([item.path for item in entries], "entries"),
+            ([item.path for item in files], "files"),
+        ):
+            if paths != sorted(paths) or len(set(paths)) != len(paths):
+                raise StateError(f"{repo_label}.{what} aren't sorted by path once each")
+        result[name] = (tuple(entries), tuple(files))
+    if names != list(repository_names):
+        raise Refusal(f"{label} does not cover the plan's repositories in order: {path}")
+    if sum(len(files) for _entries, files in result.values()) != receipt.count:
+        raise Refusal(f"{label} does not hold its recorded record count: {path}")
+    return result
+
+
+def _recycle_clean_difference(
+    expected_entries: Sequence[_RecycleCleanEntry],
+    expected_files: Sequence[_RecycleCleanFile],
+    current_entries: Sequence[_RecycleCleanEntry],
+    current_files: Sequence[_RecycleCleanFile],
+    *,
+    phase: str,
+) -> tuple[str, str] | None:
+    """The first path where a tree left its clean list, and how it left.
+
+    Expanded records decide first, and collapsed entries only when the
+    records agree, which keeps an empty directory's record from competing
+    with its entry.  At ``prepared`` nothing has been cleaned yet, so a
+    missing path is a difference too; once the clean may have started,
+    missing paths are what the clean itself explains, while a new or
+    changed tuple refuses under either rule.  Choosing the first path by
+    sorted order makes the refusal the same in both editions.
+    """
+
+    def difference(
+        expected: Mapping[str, object], current: Mapping[str, object]
+    ) -> tuple[str, str] | None:
+        found = [
+            (path, "appeared") for path in current if path not in expected
+        ] + [
+            (path, "changed")
+            for path in current
+            if path in expected and current[path] != expected[path]
+        ]
+        if phase == "prepared":
+            found += [(path, "disappeared") for path in expected if path not in current]
+        return min(found) if found else None
+
+    records = difference(
+        {item.path: (item.kind, item.size, item.sha256) for item in expected_files},
+        {item.path: (item.kind, item.size, item.sha256) for item in current_files},
+    )
+    if records is not None:
+        return records
+    return difference(
+        {item.path: item.directory for item in expected_entries},
+        {item.path: item.directory for item in current_entries},
+    )
+
+
+def _reconcile_recycle_clean_list(
+    checkout: Checkout,
+    checkout_path: Path,
+    repo_name: str,
+    relative: str,
+    archives: Sequence[_IgnoredFile],
+    clean_files: Sequence[_RecycleCleanFile],
+) -> None:
+    """Hold one clean list to the archive inventory admission took earlier.
+
+    Admission inventories the ignored files first and reads Git's clean
+    list later, with tree and gitlink checks in between.  Without this
+    pass a file created in that window would enter the journaled delete
+    set without entering the tar, and execute's recheck would approve
+    it precisely because the manifest records it.  Every expanded
+    record therefore needs an explanation: a file or symlink is the
+    archived tuple exactly (kind, size and hash), or it lies inside a
+    provisioned path that still matches its recorded state, and a
+    directory is an ancestor of explained records or holds no file at
+    all.  The check runs the other way too, so an archived file that
+    vanished in the window refuses rather than leaving the manifest
+    promising a tar member the tree no longer has.
+    """
+
+    def refuse(path: str, how: str) -> Refusal:
+        return Refusal(
+            f"checkout {repo_name} changed while recycle admission inventoried "
+            f"it: {path} {how}, so the clean list and the ignored-files archive "
+            "don't agree. state: REFUSED -- nothing changed. remedy: preserve "
+            "or remove the named path, then rerun recycle"
+        )
+
+    # A new file inside a provisioned directory is covered by that
+    # directory's path, so coverage alone proves nothing there.  The
+    # recorded state is the proof, rechecked at clean-list time.
+    provisioned: list[tuple[str, ProvisionedPath]] = []
+    for entry in checkout.provisioned:
+        if relative and not entry.path.startswith(relative + "/"):
+            continue
+        local = entry.path[len(relative) + 1 :] if relative else entry.path
+        provisioned.append((local, entry))
+    provisioned.sort(key=lambda item: item[0])
+    for _local, entry in provisioned:
+        if not _provisioned_unchanged(checkout_path, entry):
+            raise _provisioned_changed_refusal(checkout.name, entry)
+    tolerated = [local for local, _entry in provisioned]
+
+    archived = {
+        item.path: (
+            "symlink" if item.link_target is not None else "file",
+            item.size,
+            item.sha256,
+        )
+        for item in archives
+    }
+    clean = {item.path: item for item in clean_files}
+    unexplained: list[tuple[str, str]] = []
+    for item in clean_files:
+        if item.kind == "directory":
+            continue
+        if item.path in archived:
+            if archived[item.path] != (item.kind, item.size, item.sha256):
+                unexplained.append((item.path, "changed"))
+            continue
+        if any(_path_within_relative(item.path, entry) for entry in tolerated):
+            continue
+        unexplained.append((item.path, "appeared"))
+    for path in archived:
+        if path not in clean:
+            unexplained.append((path, "disappeared"))
+    if unexplained:
+        path, how = min(unexplained)
+        raise refuse(path, how)
+    # Directory records need no refusal of their own once the records
+    # above pass.  The expanded walk lists everything below a
+    # collapsed entry, so a directory here either holds explained
+    # files or holds no file at all, and an empty tree is exactly what
+    # the clean may remove because nothing lives there to lose.
+
+
+def _recycle_gitlink_content(path: Path) -> str | None:
+    """What an unpopulated gitlink's path holds, or None when it's empty.
+
+    Missing and empty-directory paths are what Git itself leaves for a
+    submodule nobody populated.  Anything else -- a file, a symlink, a
+    directory with entries, a dangling ``.git`` -- is content status,
+    ``ls-files`` and a clean all fail to see, because Git treats the
+    whole gitlink as one tracked entry.
+    """
+
+    if not os.path.lexists(path):
+        return None
+    if path.is_symlink() or not path.is_dir():
+        return ""
+    try:
+        entries = sorted(os.listdir(path))
+    except OSError:
+        return ""
+    return entries[0] if entries else None
+
+
+def _refuse_recycle_unpopulated_gitlink(
+    repo_name: str, link_path: str, content: str, tail: str
+) -> Refusal:
+    holds = f"{link_path}/{content}" if content else link_path
+    return Refusal(
+        f"submodule {repo_name}/{link_path} is unpopulated but its path holds "
+        f"{holds}; status and a clean can't see inside an unpopulated "
+        f"gitlink, so those contents would ride into the new lane unseen{tail}",
+        refusal_class="operator",
+    )
+
+
+def _assert_recycle_planned_gitlinks(
+    vcs: _GitVcs,
+    repo_name: str,
+    repo_path: Path,
+    head: str,
+    relative: str,
+    relatives: AbstractSet[str],
+    *,
+    tail: str,
+) -> None:
+    """Each gitlink of one planned repository is planned, or truly empty.
+
+    Admission and the pending recheck share this.  A gitlink that
+    became populated after planning carries commits nobody accounted
+    for, and one that's still unpopulated may hold only the empty
+    directory Git leaves behind.
+    """
+
+    for link_path in sorted(_recycle_gitlinks(vcs, repo_path, head)):
+        child = f"{relative}/{link_path}" if relative else link_path
+        if child in relatives:
+            continue
+        full = repo_path.joinpath(*link_path.split("/"))
+        if _submodule_worktree_populated(full):
+            raise Refusal(
+                f"submodule {repo_name}/{link_path} is populated, but it wasn't "
+                f"populated when recycle planned {repo_name}; its commits and "
+                f"contents aren't accounted for{tail}",
+                refusal_class="operator",
+            )
+        content = _recycle_gitlink_content(full)
+        if content is not None:
+            raise _refuse_recycle_unpopulated_gitlink(repo_name, link_path, content, tail)
+
+
+def _assert_recycle_unpopulated_gitlinks(
+    vcs: _GitVcs, repo_name: str, repo_path: Path, *, tail: str
+) -> None:
+    """Every unpopulated gitlink below one repository is truly empty.
+
+    Populated children are walked by their actual heads, because after
+    the switch sharing or a hook may have populated a submodule the
+    plan didn't carry, and its own gitlinks need the same judgement.
+    """
+
+    head = vcs.head(repo_path)
+    for link_path in sorted(_recycle_gitlinks(vcs, repo_path, head)):
+        full = repo_path.joinpath(*link_path.split("/"))
+        if _submodule_worktree_populated(full):
+            _assert_recycle_unpopulated_gitlinks(
+                vcs, f"{repo_name}/{link_path}", full, tail=tail
+            )
+            continue
+        content = _recycle_gitlink_content(full)
+        if content is not None:
+            raise _refuse_recycle_unpopulated_gitlink(repo_name, link_path, content, tail)
+
+
+def _recycle_snapshot_from_obj(value: object, label: str) -> dict[str, object]:
+    """One journaled tree snapshot, validated whole and rebuilt.
+
+    The rebuild is what recovery compares a fresh snapshot against, so
+    a field the validator didn't understand can't ride along and a
+    spelling it normalized can't refuse a tree that didn't change.
+    """
+
+    entry = _as_mapping(value, label)
+    _exact_keys(entry, {"checkout", "provisioned", "repositories"}, set(), label)
+    checkout = _validate_name(_as_str(entry["checkout"], f"{label}.checkout"), "checkout name")
+
+    def provisioned(raw: object, item_label: str) -> dict[str, object]:
+        parsed = _provisioned_from_obj(raw, item_label)
+        _recycle_relative_path(parsed.path, f"{item_label}.path")
+        return _provisioned_to_obj(parsed)
+
+    provisioned_paths = [
+        provisioned(item, f"{label}.provisioned[{index}]")
+        for index, item in enumerate(_as_list(entry["provisioned"], f"{label}.provisioned"))
+    ]
+    paths = [str(item["path"]) for item in provisioned_paths]
+    if paths != sorted(paths) or len(set(paths)) != len(paths):
+        raise StateError(f"{label}.provisioned aren't sorted by path once each")
+    repositories: list[dict[str, object]] = []
+    for index, item in enumerate(_as_list(entry["repositories"], f"{label}.repositories")):
+        repo_label = f"{label}.repositories[{index}]"
+        repo = _as_mapping(item, repo_label)
+        _exact_keys(
+            repo,
+            {"relative", "head", "operations", "index_flags", "tracked", "untracked"},
+            set(),
+            repo_label,
+        )
+        relative = _recycle_relative_path(
+            repo["relative"], f"{repo_label}.relative", allow_empty=True
+        )
+        head = _as_str(repo["head"], f"{repo_label}.head")
+        if not SHA_RE.fullmatch(head):
+            raise StateError(f"{repo_label}.head must be a full lowercase commit")
+        operations = [
+            _as_str(name, f"{repo_label}.operations[{name_index}]")
+            for name_index, name in enumerate(
+                _as_list(repo["operations"], f"{repo_label}.operations")
+            )
+        ]
+        if operations != sorted(set(operations)) or any(
+            name not in _GIT_OPERATION_STATE_NAMES for name in operations
+        ):
+            raise StateError(f"{repo_label}.operations aren't Git operation states once each")
+        index_flags = [
+            _as_str(line, f"{repo_label}.index_flags[{line_index}]")
+            for line_index, line in enumerate(
+                _as_list(repo["index_flags"], f"{repo_label}.index_flags")
+            )
+        ]
+        if any(len(line) < 3 or line[1] != " " or "\n" in line for line in index_flags) or len(
+            set(index_flags)
+        ) != len(index_flags):
+            raise StateError(f"{repo_label}.index_flags aren't index lines once each")
+        tracked: list[dict[str, object]] = []
+        for line_index, raw_line in enumerate(_as_list(repo["tracked"], f"{repo_label}.tracked")):
+            line_label = f"{repo_label}.tracked[{line_index}]"
+            tracked_entry = _as_mapping(raw_line, line_label)
+            _exact_keys(tracked_entry, {"line", "state"}, set(), line_label)
+            line = _as_str(tracked_entry["line"], f"{line_label}.line")
+            if not line.startswith(("1 ", "2 ", "u ")) or "\n" in line or _status_line_path(line) is None:
+                raise StateError(f"{line_label}.line is not a tracked status line")
+            state = tracked_entry["state"]
+            tracked.append(
+                {
+                    "line": line,
+                    "state": None if state is None else provisioned(state, f"{line_label}.state"),
+                }
+            )
+        lines = [str(item["line"]) for item in tracked]
+        if len(set(lines)) != len(lines):
+            raise StateError(f"{repo_label}.tracked names one status line twice")
+        untracked = [
+            provisioned(item, f"{repo_label}.untracked[{item_index}]")
+            for item_index, item in enumerate(
+                _as_list(repo["untracked"], f"{repo_label}.untracked")
+            )
+        ]
+        untracked_paths = [str(item["path"]) for item in untracked]
+        if untracked_paths != sorted(set(untracked_paths)):
+            raise StateError(f"{repo_label}.untracked aren't sorted by path once each")
+        repositories.append(
+            {
+                "relative": relative,
+                "head": head,
+                "operations": operations,
+                "index_flags": index_flags,
+                "tracked": tracked,
+                "untracked": untracked,
+            }
+        )
+    relatives = [str(item["relative"]) for item in repositories]
+    if not relatives or relatives[0] != "" or relatives != sorted(set(relatives)):
+        raise StateError(f"{label}.repositories don't start with the checkout itself, once each")
+    return {
+        "checkout": checkout,
+        "provisioned": provisioned_paths,
+        "repositories": repositories,
+    }
+
+
+def _recycle_journal_inputs(raw: Mapping[str, object]) -> _RecycleJournalInputs:
+    """Validate one recycle journal whole, without touching its tree.
+
+    The shape check and recovery share this, so a journal status can
+    read is exactly a journal recovery can act on. Cross-checks against
+    the embedded old row live here too: a plan that names other
+    checkouts, or a final row that is not the plan's own next
+    generation, is corrupt state rather than a recovery decision.
+    """
+
+    _journal_forward_compatible(raw, "recycle journal")
+    _exact_keys(raw, _RECYCLE_JOURNAL_REQUIRED, _RECYCLE_JOURNAL_OPTIONAL, "recycle journal")
+    extension = _as_mapping(raw["x"], "recycle journal.x")
+    required = _as_str(
+        extension.get("min_wrkslots_version"), "recycle journal.x.min_wrkslots_version"
+    )
+    if _version_tuple(required, "recycle journal.x.min_wrkslots_version") < _version_tuple(
+        _RECYCLE_MIN_VERSION, "recycle minimum version"
+    ):
+        raise StateError(
+            f"recycle journal requires only wrkslots {required}, below the "
+            f"{_RECYCLE_MIN_VERSION} that understands it"
+        )
+    machine = _as_str(raw["machine"], "recycle journal.machine")
+    slot = _validate_name(_as_str(raw["slot"], "recycle journal.slot"), "slot")
+    if _as_str(raw["slot_type"], "recycle journal.slot_type") != "agent":
+        raise StateError("recycle journal does not name an agent slot")
+    _parse_timestamp(_as_str(raw["recorded_at"], "recycle journal.recorded_at"), "recycle journal.recorded_at")
+    phase = _as_str(raw["phase"], "recycle journal.phase")
+    if phase not in _RECYCLE_PHASES:
+        raise StateError(f"unknown recycle phase {phase!r}")
+    if _identity_from_obj(raw["owner"], "recycle journal.owner") is None:
+        raise StateError("recycle journal records no acting process")
+    coordinator = _identity_from_obj(raw["coordinator"], "recycle journal.coordinator")
+    if coordinator is None:
+        raise StateError("recycle journal has no coordinator")
+    if raw["coordinator_authorized"] is not True:
+        raise StateError("recycle journal was not coordinator-authorized")
+    record = _record_from_obj(raw["record"], "recycle journal.record")
+    if record.machine != machine or record.slot != slot:
+        raise StateError("recycle journal record does not match its shard or slot")
+    if (
+        record.slot_type != "agent"
+        or record.owner is None
+        or record.import_source is not None
+        or not record.checkouts
+        or any(item.vcs != "git" for item in record.checkouts)
+    ):
+        raise StateError("recycle journal record is not a recyclable agent slot")
+    new_agent = _validate_name(_as_str(raw["new_agent"], "recycle journal.new_agent"), "agent")
+    _validate_agent_name(new_agent)
+    task = _as_str(raw["task"], "recycle journal.task")
+    purpose = _as_str(raw["purpose"], "recycle journal.purpose")
+    if not task.strip() or not purpose.strip():
+        raise StateError("recycle journal has an empty task or purpose")
+
+    checkouts: list[_RecycleCheckoutPlan] = []
+    repository_names: list[str] = []
+    for index, item in enumerate(_as_list(raw["checkouts"], "recycle journal.checkouts")):
+        label = f"recycle journal.checkouts[{index}]"
+        entry = _as_mapping(item, label)
+        _exact_keys(
+            entry,
+            {"name", "old_branch", "old_head", "new_branch", "base_ref", "base_sha", "repositories"},
+            set(),
+            label,
+        )
+        name = _validate_name(_as_str(entry["name"], f"{label}.name"), "checkout name")
+        old_branch = _validate_ref(_as_str(entry["old_branch"], f"{label}.old_branch"), "branch")
+        new_branch = _validate_ref(_as_str(entry["new_branch"], f"{label}.new_branch"), "branch")
+        base_ref = _validate_ref(_as_str(entry["base_ref"], f"{label}.base_ref"), "base ref")
+        old_head = _as_str(entry["old_head"], f"{label}.old_head")
+        base_sha = _as_str(entry["base_sha"], f"{label}.base_sha")
+        if not SHA_RE.fullmatch(old_head) or not SHA_RE.fullmatch(base_sha):
+            raise StateError(f"{label} does not name full lowercase Git commits")
+        if new_branch == old_branch:
+            raise StateError(f"{label} recycles onto its own old branch")
+        repositories: list[_RecycleRepository] = []
+        for repo_index, repo_item in enumerate(
+            _as_list(entry["repositories"], f"{label}.repositories")
+        ):
+            repo_label = f"{label}.repositories[{repo_index}]"
+            repo = _as_mapping(repo_item, repo_label)
+            _exact_keys(
+                repo, {"name", "relative", "kept_caches", "kept_symlinks"}, set(), repo_label
+            )
+            relative = _recycle_relative_path(
+                repo["relative"], f"{repo_label}.relative", allow_empty=True
+            )
+            repo_name = _as_str(repo["name"], f"{repo_label}.name")
+            if repo_name != (name if not relative else f"{name}/{relative}"):
+                raise StateError(f"{repo_label} does not sit inside checkout {name}")
+            caches = tuple(
+                _recycle_relative_path(value, f"{repo_label}.kept_caches[{cache_index}]")
+                for cache_index, value in enumerate(
+                    _as_list(repo["kept_caches"], f"{repo_label}.kept_caches")
+                )
+            )
+            symlinks: list[tuple[str, str]] = []
+            for link_index, link_item in enumerate(
+                _as_list(repo["kept_symlinks"], f"{repo_label}.kept_symlinks")
+            ):
+                link_label = f"{repo_label}.kept_symlinks[{link_index}]"
+                link = _as_mapping(link_item, link_label)
+                _exact_keys(link, {"path", "target"}, set(), link_label)
+                target = _as_str(link["target"], f"{link_label}.target")
+                if not target:
+                    raise StateError(f"{link_label} has an empty symlink target")
+                symlinks.append(
+                    (_recycle_relative_path(link["path"], f"{link_label}.path"), target)
+                )
+            kept = [*caches, *(path for path, _target in symlinks)]
+            if len(set(kept)) != len(kept):
+                raise StateError(f"{repo_label} keeps one path twice")
+            repositories.append(
+                _RecycleRepository(repo_name, relative, caches, tuple(symlinks))
+            )
+            repository_names.append(repo_name)
+        if not repositories or repositories[0].relative != "":
+            raise StateError(f"{label} does not start with the checkout itself")
+        relatives = [repo.relative for repo in repositories]
+        if len(set(relatives)) != len(relatives):
+            raise StateError(f"{label} names one repository twice")
+        checkouts.append(
+            _RecycleCheckoutPlan(
+                name, old_branch, old_head, new_branch, base_ref, base_sha, tuple(repositories)
+            )
+        )
+    if [item.name for item in checkouts] != [item.name for item in record.checkouts]:
+        raise StateError("recycle journal plan does not cover the record's checkouts in order")
+    for plan_item, checkout in zip(checkouts, record.checkouts, strict=True):
+        if plan_item.old_branch != checkout.branch:
+            raise StateError(
+                f"recycle journal plan for {plan_item.name} does not start on the recorded branch"
+            )
+
+    accounting_raw = _as_mapping(raw["accounting"], "recycle journal.accounting")
+    _exact_keys(accounting_raw, {"landed", "open", "unaccounted"}, set(), "recycle journal.accounting")
+    accounting = (
+        _as_int(accounting_raw["landed"], "recycle journal.accounting.landed"),
+        _as_int(accounting_raw["open"], "recycle journal.accounting.open"),
+        _as_int(accounting_raw["unaccounted"], "recycle journal.accounting.unaccounted"),
+    )
+    if accounting[2] != 0:
+        raise StateError("recycle journal records unaccounted commits")
+
+    archives: list[HandoffIgnoredArchive] = []
+    for index, item in enumerate(
+        _as_list(raw["ignored_archives"], "recycle journal.ignored_archives")
+    ):
+        label = f"recycle journal.ignored_archives[{index}]"
+        entry = _as_mapping(item, label)
+        _exact_keys(entry, {"checkout", "archive_root", "path", "bytes", "sha256"}, set(), label)
+        digest = _as_str(entry["sha256"], f"{label}.sha256")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise StateError(f"{label} holds an invalid sha256: {digest!r}")
+        archive_checkout = _as_str(entry["checkout"], f"{label}.checkout")
+        if archive_checkout not in repository_names:
+            raise StateError(f"{label} names a repository outside the plan")
+        archives.append(
+            HandoffIgnoredArchive(
+                checkout=archive_checkout,
+                archive_root=_as_str(entry["archive_root"], f"{label}.archive_root"),
+                path=_recycle_relative_path(entry["path"], f"{label}.path"),
+                size=_as_int(entry["bytes"], f"{label}.bytes"),
+                sha256=digest,
+            )
+        )
+    if len({item.checkout for item in archives}) != len(archives):
+        raise StateError("recycle journal archives one repository twice")
+    summary = (
+        None
+        if raw["ignored_summary"] is None
+        else _ignored_summary_from_obj(raw["ignored_summary"], "recycle journal.ignored_summary")
+    )
+    if bool(archives) != (summary is not None):
+        raise StateError("recycle journal ignored archives do not match their summary")
+    if summary is not None and dict(summary.dispositions) != {"archived": summary.count}:
+        raise StateError("recycle journal ignored files were not all archived")
+    allowed_shell = _allowed_shell_from_obj(raw["allowed_shell"], "recycle journal.allowed_shell")
+    manifest_raw = _as_mapping(raw["clean_manifest"], "recycle journal.clean_manifest")
+    _exact_keys(
+        manifest_raw,
+        {"archive_root", "path", "bytes", "sha256", "count"},
+        set(),
+        "recycle journal.clean_manifest",
+    )
+    manifest_digest = _as_str(manifest_raw["sha256"], "recycle journal.clean_manifest.sha256")
+    if not re.fullmatch(r"[0-9a-f]{64}", manifest_digest):
+        raise StateError(
+            f"recycle journal.clean_manifest holds an invalid sha256: {manifest_digest!r}"
+        )
+    clean_manifest = _RecycleCleanManifest(
+        archive_root=_as_str(
+            manifest_raw["archive_root"], "recycle journal.clean_manifest.archive_root"
+        ),
+        path=_recycle_relative_path(manifest_raw["path"], "recycle journal.clean_manifest.path"),
+        size=_as_int(manifest_raw["bytes"], "recycle journal.clean_manifest.bytes"),
+        sha256=manifest_digest,
+        count=_as_int(manifest_raw["count"], "recycle journal.clean_manifest.count"),
+    )
+    release = None if raw["release"] is None else _as_mapping(raw["release"], "recycle journal.release")
+
+    hooks = _string_tuple(
+        raw["post_provision_hooks"], "recycle journal.post_provision_hooks", _validate_hook, unique=False
+    )
+    hook_progress = _as_int(raw["hook_progress"], "recycle journal.hook_progress")
+    total_steps = len(checkouts) * len(hooks)
+    if hook_progress > total_steps:
+        raise StateError("recycle journal hook progress exceeds its hook plan")
+    failure_status: str | None = None
+    if raw["hook_failure"] is not None:
+        failure = _as_mapping(raw["hook_failure"], "recycle journal.hook_failure")
+        _exact_keys(
+            failure,
+            {"checkout", "hook_index", "command", "status"},
+            {"returncode", "detail"},
+            "recycle journal.hook_failure",
+        )
+        failure_status = _as_str(failure["status"], "recycle journal.hook_failure.status")
+        if failure_status not in {"running", "failed", "failed-to-start"}:
+            raise StateError("recycle journal has an unknown hook failure status")
+        if not hooks or hook_progress >= total_steps:
+            raise StateError("recycle journal records a failed hook after hook completion")
+        expected_checkout = checkouts[hook_progress // len(hooks)].name
+        expected_index = hook_progress % len(hooks)
+        if (
+            _as_str(failure["checkout"], "recycle journal.hook_failure.checkout") != expected_checkout
+            or _as_int(failure["hook_index"], "recycle journal.hook_failure.hook_index") != expected_index
+            or _as_str(failure["command"], "recycle journal.hook_failure.command") != hooks[expected_index]
+        ):
+            raise StateError("recycle journal hook failure does not match its progress")
+        if failure_status == "running":
+            if "returncode" in failure or "detail" in failure:
+                raise StateError("running recycle hook records impossible completion details")
+        elif failure_status == "failed":
+            returncode = failure.get("returncode")
+            if (
+                not isinstance(returncode, int)
+                or isinstance(returncode, bool)
+                or returncode == 0
+                or "detail" in failure
+            ):
+                raise StateError("failed recycle hook has invalid completion details")
+        elif "returncode" in failure or not _as_str(
+            failure.get("detail"), "recycle journal.hook_failure.detail"
+        ).strip():
+            raise StateError("failed-to-start recycle hook has invalid completion details")
+
+    submodule_update_running: str | None = None
+    if raw["submodule_update_running"] is not None:
+        submodule_update_running = _as_str(
+            raw["submodule_update_running"], "recycle journal.submodule_update_running"
+        )
+        if (
+            submodule_update_running not in [item.name for item in checkouts]
+            or hook_progress != total_steps
+            or failure_status is not None
+        ):
+            raise StateError(
+                "recycle journal submodule update does not match its hook progress"
+            )
+
+    final_record: ActiveRecord | None = None
+    if "final_record" in raw:
+        final_record = _record_from_obj(raw["final_record"], "recycle journal.final_record")
+        if (
+            phase != "provisioned"
+            or hook_progress != total_steps
+            or failure_status is not None
+            or submodule_update_running is not None
+        ):
+            raise StateError("recycle journal records a final row before provisioning finished")
+        if (
+            final_record.slot != slot
+            or final_record.machine != machine
+            or final_record.slot_type != "agent"
+            or final_record.agent != new_agent
+            or final_record.task != task
+            or final_record.purpose != purpose
+            or final_record.generation != record.generation + 1
+            or final_record.owner is not None
+            or final_record.task_scope is not None
+            or final_record.handoff is not None
+            or [item.name for item in final_record.checkouts] != [item.name for item in checkouts]
+        ):
+            raise StateError("recycle journal final row is not the plan's next generation")
+        for plan_item, old, new in zip(checkouts, record.checkouts, final_record.checkouts, strict=True):
+            if (
+                (new.path, new.repository, new.remote, new.remote_url_sha256, new.landed_ref, new.vcs)
+                != (old.path, old.repository, old.remote, old.remote_url_sha256, old.landed_ref, old.vcs)
+                or new.branch != plan_item.new_branch
+                or new.start_point != plan_item.base_sha
+                or new.head != plan_item.base_sha
+                or new.containing_remote_refs
+            ):
+                raise StateError(
+                    f"recycle journal final checkout {new.name} differs from its plan"
+                )
+    elif phase == "provisioned":
+        raise StateError("recycle journal reached provisioning without a final row")
+    snapshots: dict[str, dict[str, object]] = {}
+    snapshot_names: list[str] = []
+    for index, item in enumerate(
+        _as_list(raw["provisioning_snapshots"], "recycle journal.provisioning_snapshots")
+    ):
+        snapshot = _recycle_snapshot_from_obj(
+            item, f"recycle journal.provisioning_snapshots[{index}]"
+        )
+        name = str(snapshot["checkout"])
+        snapshot_names.append(name)
+        snapshots[name] = snapshot
+    # A snapshot exists exactly where a step's outcome was journaled:
+    # every checkout a step finished or failed for, and every checkout
+    # once the final row exists.  The checkout a "running" step names
+    # keeps only the snapshot of its step before, and a checkout no
+    # hook has reached keeps none, because recovery still judges that
+    # tree against what the switch left.
+    expected: list[str] = []
+    for index, plan_item in enumerate(checkouts):
+        finished = bool(hooks) and hook_progress > index * len(hooks)
+        failed = (
+            bool(hooks)
+            and failure_status in {"failed", "failed-to-start"}
+            and hook_progress // len(hooks) == index
+        )
+        if finished or failed or final_record is not None:
+            expected.append(plan_item.name)
+    # Provisioning's last submodule update snapshots each checkout
+    # before and after it runs, which is also how a recycle with no
+    # hooks at all gets snapshots to judge its final row against: a
+    # plan-order prefix, the running checkout included, since the
+    # update reaches the checkouts in that order.
+    checkout_names = [item.name for item in checkouts]
+    finished_provisioning = (
+        hook_progress == total_steps
+        and failure_status is None
+        and snapshot_names == checkout_names
+    )
+    update_snapshots = not hooks and snapshot_names == checkout_names[: len(snapshot_names)]
+    if snapshot_names != expected and not finished_provisioning and not update_snapshots:
+        raise StateError(
+            "recycle journal provisioning snapshots do not match its hook progress"
+        )
+    if submodule_update_running is not None and submodule_update_running not in snapshot_names:
+        raise StateError(
+            "recycle journal submodule update names a checkout with no snapshot"
+        )
+    if final_record is not None:
+        for new in final_record.checkouts:
+            if [_provisioned_to_obj(item) for item in new.provisioned] != snapshots[new.name][
+                "provisioned"
+            ]:
+                raise StateError(
+                    f"recycle journal final checkout {new.name} differs from its snapshot"
+                )
+    return _RecycleJournalInputs(
+        phase=phase,
+        record=record,
+        coordinator=coordinator,
+        new_agent=new_agent,
+        task=task,
+        purpose=purpose,
+        checkouts=tuple(checkouts),
+        accounting=accounting,
+        ignored_archives=tuple(archives),
+        ignored_summary=summary,
+        allowed_shell=allowed_shell,
+        clean_manifest=clean_manifest,
+        release=release,
+        hooks=hooks,
+        hook_progress=hook_progress,
+        hook_failure_status=failure_status,
+        snapshots=snapshots,
+        submodule_update_running=submodule_update_running,
+        final_record=final_record,
+    )
+
+
+def _recycle_gitlinks(vcs: _GitVcs, path: Path, commit: str) -> dict[str, str]:
+    return {
+        entry_path: oid
+        for mode, oid, entry_path in vcs.tree_entries(path, commit)
+        if mode == "160000"
+    }
+
+
+def _recycle_base_ref_age(
+    vcs: _GitVcs, path: Path, base_ref: str, base_sha: str
+) -> tuple[str | None, int | None]:
+    """When the local base ref last moved, as (UTC stamp, age seconds).
+
+    The evidence is the ref's own reflog, because that's the only
+    local record of the ref moving: a packed ref shares its file's
+    mtime with every other ref, and the base commit's date says when
+    the work was made, not when this checkout learned about it. A
+    fetch that found the ref already current writes no reflog entry,
+    so the age says when the ref last moved here, not when the caller
+    last fetched.
+
+    Anything without one usable entry naming this exact base reads
+    as unknown rather than refusing, since the age only informs the
+    manifest: a bare commit or a revision expression, a tag or a
+    repository with reflogs off, a malformed last line, or a ref that
+    moved between resolving the base and reading its log.
+    """
+
+    unknown: tuple[str | None, int | None] = (None, None)
+    symbolic = vcs._run(
+        path, ["rev-parse", "--symbolic-full-name", base_ref], check=False
+    )
+    if symbolic.returncode != 0:
+        return unknown
+    try:
+        full = _validate_full_ref(symbolic.stdout.strip(), "base ref")
+    except Refusal:
+        return unknown
+    shown = vcs._run(path, ["show-ref", "--hash", full], check=False)
+    peeled = vcs._run(
+        path, ["rev-parse", "--verify", f"{full}^{{commit}}"], check=False
+    )
+    if (
+        shown.returncode != 0
+        or peeled.returncode != 0
+        or not SHA_RE.fullmatch(shown.stdout.strip())
+        or peeled.stdout.strip() != base_sha
+    ):
+        return unknown
+    located = vcs._run(
+        path,
+        ["rev-parse", "--path-format=absolute", "--git-path", f"logs/{full}"],
+        check=False,
+    )
+    if located.returncode != 0 or not located.stdout.strip():
+        return unknown
+    try:
+        contents = Path(located.stdout.strip()).read_bytes()
+    except OSError:
+        return unknown
+    lines = contents.decode("utf-8", "replace").splitlines()
+    if not lines:
+        return unknown
+    head, _tab, _message = lines[-1].partition("\t")
+    fields = head.split(" ")
+    if (
+        len(fields) < 4
+        or not SHA_RE.fullmatch(fields[0])
+        or fields[1] != shown.stdout.strip()
+    ):
+        return unknown
+    if re.fullmatch(r"-?\d+", fields[-2]) is None:
+        return unknown
+    moved = int(fields[-2])
+    if not 0 <= moved <= 253402300799:
+        return unknown
+    stamp = dt.datetime.fromtimestamp(moved, dt.timezone.utc).isoformat(
+        timespec="seconds"
+    )
+    return stamp, max(0, int(time.time() - moved))
+
+
+def _declared_submodules_at(
+    vcs: _GitVcs, repository: Path, commit: str
+) -> list[tuple[str, str]]:
+    """``(name, path)`` pairs one commit's .gitmodules declare, in file order.
+
+    The blob, not the working tree's file: admission judges the tree
+    sharing will meet after the switch, and a base can declare its
+    submodules differently from the head the slot still sits on.
+    """
+
+    if not any(
+        path == ".gitmodules" and mode in {"100644", "100755"}
+        for mode, _oid, path in vcs.tree_entries(repository, commit)
+    ):
+        return []
+    listed = vcs._run(
+        repository,
+        ["config", "--blob", f"{commit}:.gitmodules", "-z", "--list"],
+        check=False,
+    )
+    if listed.returncode != 0:
+        return []
+    declared: dict[str, str] = {}
+    for entry in listed.stdout.split("\0"):
+        key, separator, value = entry.partition("\n")
+        if not separator or not key.startswith("submodule."):
+            continue
+        name, _dot, option = key[len("submodule.") :].rpartition(".")
+        if name and option == "path":
+            declared[name] = value
+    return list(declared.items())
+
+
+def _assert_recycle_shared_pinned_commits(
+    config: Config,
+    checkout: Checkout,
+    path: Path,
+    base_sha: str,
+    vcs: _GitVcs,
+) -> None:
+    """Every commit submodule sharing will need, proved local at admission.
+
+    A populated submodule's base commit is already checked against its
+    own object store.  An unpopulated one has no store in the slot, so
+    nothing checked it, and sharing then found the missing pinned
+    commit only after the clean and the switch -- exactly what a
+    preflight exists to predict.  This walks the same traversal sharing
+    will: the checkout at its base, a populated shared submodule at
+    the head it still sits on (the update hasn't run yet), a private
+    one left alone, and an unpopulated one at the gitlink sharing
+    would add its worktree at, nested submodules included.  A source
+    checkout with no module repository keeps the stock hook clone, so
+    it needs no commit here.
+    """
+
+    if not config.share_submodules:
+        return
+    _relative, source = _stored_repository_path(config, checkout.repository)
+
+    def visit(
+        source_repository: Path,
+        slot_repository: Path,
+        relative: str,
+        commit: str,
+        objects: Path,
+        depth: int,
+    ) -> None:
+        if depth > 8:
+            return
+        links = _recycle_gitlinks(vcs, objects, commit)
+        for _name, raw in _declared_submodules_at(vcs, objects, commit):
+            declared_path = Path(raw)
+            if declared_path.is_absolute() or not declared_path.parts or ".." in declared_path.parts:
+                continue
+            slot_sub = slot_repository / declared_path
+            source_sub = source_repository / declared_path
+            child = f"{relative}/{raw}" if relative else raw
+            if _submodule_worktree_populated(slot_sub):
+                dirs = _submodule_git_dirs(vcs, slot_sub)
+                if dirs is not None and _is_shared_submodule_gitdir(*dirs):
+                    visit(source_sub, slot_sub, child, vcs.head(slot_sub), slot_sub, depth + 1)
+                continue
+            gitlink = links.get(raw)
+            if gitlink is None:
+                continue
+            state, _detail, common = _shared_module_prep_state(vcs, source_sub)
+            if state == "no-module" or common is None:
+                continue
+            if not vcs.commit_present(source_sub, gitlink):
+                raise Refusal(
+                    f"sharing {checkout.name}/{child} needs submodule commit "
+                    f"{gitlink}, which isn't in the shared module repository "
+                    f"{common}; recycle does no network, and sharing would "
+                    "only find that after the clean and the switch. state: "
+                    "REFUSED -- nothing changed. remedy: fetch it there first "
+                    f"(git -C {source_sub} fetch <url> {gitlink}), then rerun recycle"
+                )
+            visit(source_sub, slot_sub, child, gitlink, source_sub, depth + 1)
+
+    visit(source, path, "", base_sha, path, 0)
+
+
+def _recycle_admission(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    new_agent: str,
+    bases: Mapping[str, str],
+    branches: Mapping[str, str],
+    vcs: _GitVcs,
+    preflight: bool = False,
+    allowed_shell: _AllowedShell | None = None,
+) -> _RecyclePlan:
+    """Prove a slot may be recycled, and name exactly what would move.
+
+    Finish's accounting carries the commit proof, but it can't be the
+    whole judge: it tolerates allowlisted paths whatever their state,
+    its ignored collector skips handoffs and repository contents, and
+    the caches it excludes from the archive aren't quite the directories
+    a clean can keep. Each repository therefore gets its own status,
+    handoff, repository and cache judgement below, submodules included.
+    Nothing here writes registry state or a checkout, and nothing here
+    reaches the network: the caller fetches first, so the accounting
+    classifies against the local remote-tracking refs exactly as they
+    stand and the base resolves from those same refs. Finish keeps its
+    own fetch, because a handoff is a claim about the remote now;
+    recycle only needs a base the caller chose, and the old branch
+    stays put whatever the local refs say. The manifest names the base
+    commit and when its ref last moved, so a stale base is visible
+    before anything is cleaned.
+
+    A preflight judges everything except owner death and slot use, so a
+    coordinator can learn about a dirty tree or a gate while the lane is
+    still running rather than after it has exited.  An unbound owner and
+    an indeterminate one still refuse, because exiting a harness fixes
+    neither.  The lane can of course dirty the tree between a preflight
+    and the exit, which is why the real run's admission stays the judge.
+    """
+
+    _assert_writer_level(config, 3, "slot recycle")
+    slot_path = _assert_slot_contents(config, record)
+    _assert_not_held(config, record)
+    if record.owner is None:
+        raise Refusal(
+            f"slot {record.slot} has no bound owner process; recycle only replaces "
+            "an owner that is provably dead. state: REFUSED -- nothing changed. "
+            "remedy: adopt the slot for its lane first, or remove and recreate it",
+            refusal_class="owner",
+        )
+    owner_state, owner_detail = _process_state(record.owner)
+    if owner_state != "dead" and not (preflight and owner_state == "live"):
+        raise Refusal(
+            f"slot {record.slot} owner is {owner_state}: {owner_detail}; recycle "
+            "only replaces an owner that is provably dead. state: REFUSED -- "
+            "nothing changed. remedy: stop the lane, then rerun recycle",
+            refusal_class="owner",
+        )
+    events = _load_events(config, record.machine)
+    # A release in effect doesn't block a recycle, because the generation
+    # advances past it either way; it rides along as evidence. The
+    # heartbeat TTL and the registered liveness command aren't imported
+    # from removal either, since they'd make an immediate replace
+    # impossible for a lane the coordinator just stopped.
+    released, void_reason = _owner_release_state(config, record, events)
+    release = None if released is None else _owner_release_obj(released, void_reason)
+    if allowed_shell is not None and not _allowed_shell_is_live(allowed_shell):
+        raise Refusal(
+            f"the allowed pane shell (pid {allowed_shell.pid}) is not the live "
+            "shell generation the caller recorded; state: REFUSED -- nothing "
+            "changed. remedy: capture the pane shell identity again, then "
+            "rerun recycle",
+            refusal_class="owner",
+        )
+    _assert_no_gate_in_slot(record.slot, slot_path)
+    if not preflight:
+        # Host-wide on purpose: the scoped cgroup census can't see a
+        # coordinator shell sitting in the slot, and it reads neither
+        # mappings nor mount tables for the members it does see.
+        _assert_slot_unused(
+            slot_path, record, host_wide=True, allowed_shell=allowed_shell
+        )
+    state_home = _slot_state_home(config, record.slot_type, record.slot)
+    if os.path.lexists(state_home) and (
+        state_home.is_symlink() or not state_home.is_dir() or any(state_home.iterdir())
+    ):
+        raise Refusal(
+            f"slot {record.slot} still holds its old agent's private state home "
+            f"{state_home}; recycle won't hand that to a new agent. state: REFUSED "
+            "-- nothing changed. remedy: preserve or reclaim the state home first"
+        )
+
+    accounting_sink: list[dict[str, object]] = []
+    # No refresh here, where finish asks for one: the caller fetches
+    # first, and _no_git_network would refuse the fetch
+    # and its ls-remote if this ever asked for one again.
+    slot_path, final_checkouts = _handoff_preconditions(
+        config,
+        record,
+        vcs,
+        refresh_remote=False,
+        accounting=True,
+        accounting_sink=accounting_sink,
+        ignored_mode="archive",
+        ignored_sink={},
+    )
+    nested = [
+        _as_str(entry.get("checkout"), "accounting checkout")
+        for entry in accounting_sink
+        if "+nested:" in _as_str(entry.get("checkout"), "accounting checkout")
+    ]
+    if nested:
+        raise Refusal(
+            f"slot {record.slot} holds a nested linked worktree ({nested[0]}); "
+            "a clean would silently leave it for the next agent. state: REFUSED "
+            "-- nothing changed. remedy: remove the nested worktree first"
+        )
+    landed_count, open_count, unaccounted = _accounting_totals(accounting_sink)
+    if unaccounted:
+        message = _accounting_refusal(record.slot, accounting_sink)
+        bad_heads = {sha for sha, _subject in unaccounted}
+        for final in final_checkouts:
+            if final.head in bad_heads:
+                message += "\n" + _unpushed_refusal(
+                    final, _stored_path(config, final.path, "checkout path"), final.head, vcs
+                )
+        raise Refusal(
+            message
+            + "\nstate: REFUSED -- nothing changed, and recycle has no discard "
+            "option. Recycle judges the local remote-tracking refs and does "
+            "no network of its own. remedy: land or publish the named "
+            "commits, fetch the recorded remote, then rerun recycle"
+        )
+    _assert_no_uncommitted_handoffs(config, record, slot_path, vcs)
+    _assert_handoff_read(config, record, slot_path, events=events)
+    root_handoff = slot_path / "HANDOFF.md"
+    if os.path.lexists(root_handoff) and not _slot_legacy_handoff_is_committed_project_file(
+        slot_path
+    ):
+        raise Refusal(
+            f"slot {record.slot} still holds a slot-root HANDOFF.md; recycle "
+            "won't delete it or hand it to the next agent. state: REFUSED -- "
+            "nothing changed. remedy: read it with 'wrkslots read-handoff', move "
+            "it outside the slot, then rerun recycle"
+        )
+
+    # Every repository of every checkout, with the caches a clean could
+    # keep. clean-caches expands the top checkouts and finds nested cargo
+    # targets; a submodule needs its own glob and default-target pass,
+    # because the archive collector excludes both there.
+    top_caches = [
+        item.path
+        for item in _cache_slot_directories(
+            config,
+            CacheSlot(
+                record.slot,
+                record.machine,
+                record.checkouts,
+                slot_path=_record_slot_directory(config, record),
+            ),
+            vcs=vcs,
+        )
+    ]
+    checkout_repositories: list[tuple[Checkout, Path, list[tuple[Checkout, Path, str]]]] = []
+    cache_directories: list[Path] = list(top_caches)
+    for item in final_checkouts:
+        path = _stored_path(config, item.path, "checkout path")
+        unlisted = _unlisted_submodule_checkouts(config, item, vcs, path)
+        if unlisted:
+            raise Refusal(
+                f"checkout {item.name} holds populated submodule {unlisted[0][0].name} "
+                "that its index no longer lists; a clean can't remove an embedded "
+                "repository, so it would linger for the next agent. state: REFUSED "
+                "-- nothing changed. remedy: preserve or remove it by hand first"
+            )
+        repositories: list[tuple[Checkout, Path, str]] = [(item, path, "")]
+        for submodule, submodule_path in _submodule_salvage_checkouts(config, item, vcs):
+            relative = submodule.name[len(item.name) + 1 :]
+            repositories.append((submodule, submodule_path, relative))
+            cache_directories.extend(
+                cache.path
+                for cache in _cache_directories_for_path(
+                    config,
+                    submodule_path,
+                    submodule.name,
+                    vcs,
+                    _cache_globs_for(config, submodule.name),
+                )
+            )
+            target = submodule_path / "target"
+            if (
+                not config.repo_cache_globs
+                and target.is_dir()
+                and not target.is_symlink()
+            ):
+                cache_directories.append(target)
+        checkout_repositories.append((item, path, repositories))
+    kept_directories: list[Path] = []
+    for candidate in sorted(
+        set(cache_directories), key=lambda value: (len(value.parts), str(value))
+    ):
+        if not any(_path_is_within(candidate, parent) for parent in kept_directories):
+            kept_directories.append(candidate)
+
+    plans: list[_RecycleCheckoutPlan] = []
+    planned_branches: set[tuple[str, str]] = set()
+    ignored: list[tuple[str, Checkout, Path, tuple[_IgnoredFile, ...]]] = []
+    for item, path, repositories in checkout_repositories:
+        base_ref = bases.get(item.name, item.landed_ref)
+        base_sha = vcs.verify_ref(path, base_ref, f"base for checkout {item.name}")
+        base_ref_updated_at, base_ref_age_seconds = _recycle_base_ref_age(
+            vcs, path, base_ref, base_sha
+        )
+        new_branch = branches.get(
+            item.name,
+            f"{new_agent}/{record.slot}-g{record.generation + 1}"
+            + (f"-{item.name}" if len(record.checkouts) > 1 else ""),
+        )
+        if (item.repository, new_branch) in planned_branches:
+            raise Refusal(
+                f"two checkouts of {item.repository} would both take branch "
+                f"{new_branch}; the second checkout would fail halfway. "
+                "state: REFUSED -- nothing changed. remedy: pass a distinct "
+                "--branch for each checkout"
+            )
+        planned_branches.add((item.repository, new_branch))
+        vcs.check_branch_name(path, new_branch)
+        if vcs.branch_exists(path, new_branch):
+            raise Refusal(
+                f"checkout {item.name} already has a local branch {new_branch}; "
+                "recycle starts a fresh branch and won't reuse one. state: REFUSED "
+                "-- nothing changed. remedy: pass another --branch, or delete that "
+                "branch once its work is accounted for"
+            )
+        targets: dict[str, str] = {"": base_sha}
+        repository_plans: list[_RecycleRepository] = []
+        for repo_checkout, repo_path, relative in repositories:
+            if relative:
+                operations = vcs.operation_paths(repo_path)
+                if operations:
+                    raise Refusal(
+                        f"submodule {repo_checkout.name} has an unfinished Git "
+                        f"operation: {operations[0]}"
+                    )
+                vcs.assert_ordinary_index(repo_path)
+            head = vcs.head(repo_path)
+            tolerated = [
+                entry.path[len(relative) + 1 :] if relative else entry.path
+                for entry in item.provisioned
+                if not relative or entry.path.startswith(relative + "/")
+            ]
+            status = _status_outside_provisioned(
+                vcs.status(repo_path, _cache_globs_for(config, repo_checkout.name)),
+                tolerated,
+                (),
+            )
+            blocking = [
+                line for line in status.splitlines() if line and not line.startswith("! ")
+            ]
+            if blocking:
+                raise Refusal(
+                    f"checkout {repo_checkout.name} is dirty or has untracked files "
+                    f"({blocking[0]}); recycle archives gitignored files only. "
+                    "state: REFUSED -- nothing changed. remedy: commit and publish "
+                    "intended work, or remove the named paths, then rerun recycle"
+                )
+            # The caches this repository's own clean keeps: the deepest
+            # repository containing a directory owns it, since a
+            # superproject's clean never enters a submodule.
+            deeper = [
+                other_path
+                for _other, other_path, other_relative in repositories
+                if other_relative != relative and _path_is_within(other_path, repo_path)
+            ]
+            kept = sorted(
+                cache.relative_to(repo_path).as_posix()
+                for cache in kept_directories
+                if _path_is_within(cache, repo_path)
+                and cache != repo_path
+                and not any(_path_is_within(cache, other) for other in deeper)
+            )
+            for cache in kept:
+                if any(
+                    _path_is_within(other, repo_path.joinpath(*cache.split("/")))
+                    for other in deeper
+                ):
+                    raise Refusal(
+                        f"kept cache {cache} in {repo_checkout.name} contains a "
+                        "submodule; recycle can't keep one inside the other"
+                    )
+            raw_ignored = [
+                name
+                for name in vcs._run(
+                    repo_path,
+                    ["ls-files", "--others", "--ignored", "--exclude-standard", "-z", "--", "."],
+                ).stdout.split("\x00")
+                if name
+            ]
+            for name in raw_ignored:
+                clean_name = name.rstrip("/")
+                if clean_name.rsplit("/", 1)[-1].startswith("HANDOFF"):
+                    raise Refusal(
+                        f"checkout {repo_checkout.name} holds gitignored handoff "
+                        f"{clean_name}; recycle won't archive or delete a handoff. "
+                        "state: REFUSED -- nothing changed. remedy: move it into the "
+                        "generation-bound handoff or outside the slot first"
+                    )
+                if (
+                    name.endswith("/")
+                    or _ignored_ancestor_is_repository(repo_path, clean_name, {})
+                ) and not any(
+                    _path_within_relative(clean_name, entry) for entry in kept
+                ):
+                    raise Refusal(
+                        f"checkout {repo_checkout.name} holds an embedded or bare "
+                        f"repository at {clean_name}; its commits aren't accounted "
+                        "for and a clean would leave or delete it unseen. state: "
+                        "REFUSED -- nothing changed. remedy: preserve it elsewhere first"
+                    )
+            archives = _finish_ignored_subset(
+                _ignored_files_outside_caches(config, repo_checkout, repo_path, vcs),
+                tolerated,
+                (),
+                (),
+            )
+            if archives:
+                ignored.append((repo_checkout.name, repo_checkout, repo_path, archives))
+            archive_paths = {entry.path for entry in archives}
+            cargo_targets: dict[str, bool] = {}
+            for name in raw_ignored:
+                clean_name = name.rstrip("/")
+                if (
+                    clean_name in archive_paths
+                    or any(_path_within_relative(clean_name, entry) for entry in tolerated)
+                    or any(_path_within_relative(clean_name, entry) for entry in kept)
+                ):
+                    continue
+                # A marker-proven cargo target the depth-bounded walk
+                # missed is still a cache to keep, not cruft to lose.
+                parts = clean_name.split("/")
+                discovered = next(
+                    (
+                        "/".join(parts[:end])
+                        for end in range(1, len(parts))
+                        if _is_cargo_target_dir(repo_path.joinpath(*parts[:end]))
+                    ),
+                    None,
+                )
+                if discovered is not None and _ignored_path_is_cache(
+                    config, repo_checkout, repo_path, clean_name, cargo_targets
+                ):
+                    kept.append(discovered)
+                    kept.sort()
+                    continue
+                raise Refusal(
+                    f"gitignored path {clean_name} in {repo_checkout.name} is "
+                    "neither archived, provisioned, nor inside a kept cache "
+                    "directory (a cache glob or target that's a file or symlink "
+                    "reads this way); a clean would delete it unarchived. state: "
+                    "REFUSED -- nothing changed. remedy: preserve or remove it, "
+                    "or fix the cache policy, then rerun recycle"
+                )
+            symlinks: list[tuple[str, str]] = []
+            for entry in item.provisioned:
+                if entry.kind != "symlink":
+                    continue
+                owner = max(
+                    (other for _o, _p, other in repositories
+                     if not other or entry.path.startswith(other + "/")),
+                    key=len,
+                )
+                if owner != relative:
+                    continue
+                link_path = entry.path[len(relative) + 1 :] if relative else entry.path
+                full = repo_path.joinpath(*link_path.split("/"))
+                if not full.is_symlink():
+                    raise Refusal(
+                        f"provisioned symlink {link_path} in {repo_checkout.name} "
+                        "is no longer a symlink; preserve the slot for inspection"
+                    )
+                symlinks.append((link_path, os.readlink(full)))
+            target_commit = targets.get(relative)
+            if target_commit is None:
+                raise Refusal(
+                    f"checkout {repo_checkout.name} has no gitlink in the recycle "
+                    "base of its superproject; recycle can't judge where it would "
+                    "move. state: REFUSED -- nothing changed. remedy: remove and "
+                    "recreate this slot"
+                )
+            if not vcs.commit_present(repo_path, target_commit):
+                # The hooks might fetch this commit later, but later is
+                # after the clean.  Refusing here is what lets a
+                # preflight predict it, and it's the only point where
+                # the submodule set and the kept-path collisions below
+                # can still be judged against an untouched tree.
+                raise Refusal(
+                    f"the recycle base of {repo_checkout.name} names submodule "
+                    f"commit {target_commit}, which isn't in that submodule's "
+                    "local object store; recycle does no network, so it can't "
+                    "judge the submodule set or kept-path collisions before the "
+                    "clean. state: REFUSED -- nothing changed. remedy: fetch the "
+                    f"submodules first (git -C {repo_path} fetch --all), then "
+                    "rerun recycle"
+                )
+            old_links = _recycle_gitlinks(vcs, repo_path, head)
+            new_links = _recycle_gitlinks(vcs, repo_path, target_commit)
+            if set(old_links) != set(new_links):
+                changed = sorted(set(old_links) ^ set(new_links))
+                raise Refusal(
+                    f"the submodule set of {repo_checkout.name} changes between "
+                    f"its head and the recycle base ({', '.join(changed)}); a "
+                    "removed submodule would linger as an embedded repository. "
+                    "state: REFUSED -- nothing changed. remedy: remove and "
+                    "recreate this slot, or recycle onto a base with the same "
+                    "submodules"
+                )
+            for link_path, oid in new_links.items():
+                targets[f"{relative}/{link_path}" if relative else link_path] = oid
+            tracked = [
+                entry_path
+                for _mode, _oid, entry_path in vcs.tree_entries(repo_path, target_commit)
+            ]
+            for keep in [*kept, *(link for link, _t in symlinks)]:
+                conflict = next(
+                    (
+                        entry_path
+                        for entry_path in tracked
+                        if _path_within_relative(entry_path, keep)
+                        or _path_within_relative(keep, entry_path)
+                    ),
+                    None,
+                )
+                if conflict is not None:
+                    raise Refusal(
+                        f"the recycle base of {repo_checkout.name} tracks "
+                        f"{conflict}, which collides with kept path {keep}; the "
+                        "checkout would fail halfway. state: REFUSED -- nothing "
+                        "changed. remedy: clean that cache or choose another base"
+                    )
+            # Last for this repository, with its caches and symlinks final,
+            # and before anything is archived: this is the delete set the
+            # journal will hold the clean to.
+            clean_entries, clean_files = _recycle_clean_list(
+                vcs, repo_checkout.name, repo_path, kept, symlinks
+            )
+            _reconcile_recycle_clean_list(
+                item, path, repo_checkout.name, relative, archives, clean_files
+            )
+            _assert_recycle_planned_gitlinks(
+                vcs,
+                repo_checkout.name,
+                repo_path,
+                head,
+                relative,
+                {entry[2] for entry in repositories},
+                tail=(
+                    ". state: REFUSED -- nothing changed. remedy: preserve or "
+                    "remove those contents, then rerun recycle"
+                ),
+            )
+            repository_plans.append(
+                _RecycleRepository(
+                    repo_checkout.name,
+                    relative,
+                    tuple(kept),
+                    tuple(symlinks),
+                    clean_entries,
+                    clean_files,
+                )
+            )
+        # A moved submodule head can hide behind provisioned output in
+        # the superproject's status, so compare each one with its gitlink.
+        for repo_checkout, repo_path, relative in repositories:
+            links = _recycle_gitlinks(vcs, repo_path, vcs.head(repo_path))
+            for link_path, oid in links.items():
+                child = f"{relative}/{link_path}" if relative else link_path
+                populated = next(
+                    (entry for entry in repositories if entry[2] == child), None
+                )
+                if populated is not None and vcs.head(populated[1]) != oid:
+                    raise Refusal(
+                        f"submodule {populated[0].name} sits at "
+                        f"{vcs.head(populated[1])}, not its recorded gitlink {oid}; "
+                        "its commits aren't accounted for. state: REFUSED -- "
+                        "nothing changed. remedy: land or publish that work and "
+                        "update the gitlink, or restore the submodule first"
+                    )
+        _assert_recycle_shared_pinned_commits(config, item, path, base_sha, vcs)
+        plans.append(
+            _RecycleCheckoutPlan(
+                item.name,
+                item.branch,
+                item.head,
+                new_branch,
+                base_ref,
+                base_sha,
+                tuple(repository_plans),
+                base_ref_updated_at=base_ref_updated_at,
+                base_ref_age_seconds=base_ref_age_seconds,
+            )
+        )
+    total_ignored = sum(
+        entry.size for _name, _checkout, _path, files in ignored for entry in files
+    )
+    if total_ignored > _IGNORED_ARCHIVE_LIMIT_BYTES:
+        raise Refusal(
+            f"gitignored files outside the known regenerable caches total "
+            f"{total_ignored} bytes, above the {_IGNORED_ARCHIVE_LIMIT_BYTES}-byte "
+            "archive limit. state: REFUSED -- nothing changed. remedy: preserve "
+            "or remove the large ignored files by hand, then rerun recycle"
+        )
+    return _RecyclePlan(
+        slot_path=slot_path,
+        checkouts=tuple(plans),
+        accounting=(landed_count, open_count, 0),
+        ignored=tuple(ignored),
+        release=release,
+        hooks=_post_provision_hooks_for(config, "agent"),
+        owner_state=owner_state,
+    )
+
+
+def _recycle_journal_payload(
+    record: ActiveRecord,
+    plan: _RecyclePlan,
+    *,
+    new_agent: str,
+    task: str,
+    purpose: str,
+    coordinator: ProcessIdentity,
+    archives: Sequence[HandoffIgnoredArchive],
+    summary: IgnoredEvidenceSummary | None,
+    allowed_shell: _AllowedShell | None,
+    clean_manifest: _RecycleCleanManifest,
+) -> dict[str, object]:
+    return {
+        "schema": SCHEMA,
+        "kind": "recycle",
+        "machine": record.machine,
+        "slot": record.slot,
+        "slot_type": "agent",
+        "recorded_at": _utc_now(),
+        "phase": "prepared",
+        "owner": _identity_to_obj(_read_process_identity(os.getpid())),
+        "coordinator": _identity_to_obj(coordinator),
+        "coordinator_authorized": True,
+        "record": _record_to_obj(record),
+        "new_agent": new_agent,
+        "task": task,
+        "purpose": purpose,
+        "checkouts": [
+            {
+                "name": item.name,
+                "old_branch": item.old_branch,
+                "old_head": item.old_head,
+                "new_branch": item.new_branch,
+                "base_ref": item.base_ref,
+                "base_sha": item.base_sha,
+                "repositories": [
+                    {
+                        "name": repo.name,
+                        "relative": repo.relative,
+                        "kept_caches": list(repo.kept_caches),
+                        "kept_symlinks": [
+                            {"path": link, "target": target}
+                            for link, target in repo.kept_symlinks
+                        ],
+                    }
+                    for repo in item.repositories
+                ],
+            }
+            for item in plan.checkouts
+        ],
+        "accounting": {
+            "landed": plan.accounting[0],
+            "open": plan.accounting[1],
+            "unaccounted": plan.accounting[2],
+        },
+        "ignored_archives": [
+            {
+                "checkout": item.checkout,
+                "archive_root": item.archive_root,
+                "path": item.path,
+                "bytes": item.size,
+                "sha256": item.sha256,
+            }
+            for item in archives
+        ],
+        "ignored_summary": None if summary is None else _ignored_summary_obj(summary),
+        "allowed_shell": None if allowed_shell is None else allowed_shell.to_obj(),
+        "clean_manifest": clean_manifest.to_obj(),
+        "release": None if plan.release is None else dict(plan.release),
+        "post_provision_hooks": list(plan.hooks),
+        "hook_progress": 0,
+        "hook_failure": None,
+        "provisioning_snapshots": [],
+        "submodule_update_running": None,
+        "x": {"min_wrkslots_version": _RECYCLE_MIN_VERSION},
+    }
+
+
+def _verify_recycle_archives(config: Config, inputs: _RecycleJournalInputs) -> None:
+    """Read the manifest and every tar receipt back before a clean relies on them."""
+
+    if inputs.ignored_summary is not None:
+        _read_ignored_manifest(config, inputs.ignored_summary, "recycle ignored manifest")
+    for archive in inputs.ignored_archives:
+        _relative, path = _relative_inside(
+            Path(archive.archive_root), archive.path, "recycle ignored archive"
+        )
+        digest, size = _sha256_regular_file(path, "recycle ignored archive")
+        if digest != archive.sha256 or size != archive.size:
+            raise Refusal(
+                f"ignored-files archive for {archive.checkout} no longer matches "
+                f"its receipt: {path}; the recycle journal is preserved and no "
+                "checkout was cleaned by this run"
+            )
+
+
+def _recycle_snapshot_provisioned(
+    checkout: Checkout, path: Path, vcs: _GitVcs, plan: _RecycleCheckoutPlan
+) -> tuple[ProvisionedPath, ...]:
+    """What provisioning made, minus everything a kept cache explains.
+
+    An unfiltered snapshot would record a kept ``target`` as provisioned
+    output, and the next finish would refuse it as changed. An entry
+    that's an ancestor of a cache goes too: status collapses an ignored
+    parent directory into one line, so recording it would fingerprint
+    the cache inside it.
+    """
+
+    caches = [
+        f"{repo.relative}/{cache}" if repo.relative else cache
+        for repo in plan.repositories
+        for cache in repo.kept_caches
+    ]
+    return tuple(
+        entry
+        for entry in _snapshot_provisioned(checkout, path, vcs)
+        if not any(
+            _path_within_relative(entry.path, cache)
+            or _path_within_relative(cache, entry.path)
+            for cache in caches
+        )
+    )
+
+
+def _recycle_describe(name: str, base: Path, relative: str) -> dict[str, object]:
+    try:
+        entry = _describe_provisioned(base, relative)
+    except OSError as exc:
+        raise Refusal(
+            f"cannot inspect {relative} in {name} for its provisioning snapshot: {exc}"
+        ) from exc
+    if entry.sha256 == "other":
+        raise Refusal(
+            f"checkout {name} holds {relative}, which is not a directory, regular "
+            "file or symlink; remove it by hand before recycling continues"
+        )
+    return _provisioned_to_obj(entry)
+
+
+def _recycle_tree_snapshot(
+    checkout: Checkout, path: Path, vcs: _GitVcs, plan: _RecycleCheckoutPlan
+) -> dict[str, object]:
+    """One switched checkout as provisioning left it.
+
+    This is the judgement a hook used to erase.  Before a hook runs the
+    expected tree is the switch's, but a hook may write anything, so
+    each finished or failed step journals the tree it actually left in
+    the same write as its outcome, and recovery compares the whole
+    thing instead of trusting that whatever it finds is hook output.
+
+    Per repository -- the checkout and every populated submodule, the
+    ones a hook populated included -- that's the head, any unfinished
+    operation, index lines that aren't ordinary, every tracked status
+    line with a hash of what sits there now, and every untracked or
+    ignored path outside a kept cache.  The untracked set is the union
+    of Git's clean entries and its status lines, because neither sees
+    the whole tree alone: status misses an empty directory and
+    collapses a cache's ignored parent over the files beside the
+    cache, while a clean silently skips an embedded repository.  A
+    directory hashes its recursive manifest as a provisioned path
+    does, so a vendor tree costs one entry rather than the tens of
+    thousands an expanded clean list would copy into every event.
+    That hash has the provisioned path's own limit, though: a
+    directory past 512 files or 16 MiB carries its file count, total
+    bytes and latest mtime rather than a manifest, so an edit that
+    preserves all three won't show here.
+    Kept caches stay out, as they are before the hooks, and contents
+    inside an unpopulated gitlink aren't here either: no status line
+    names them, so that judgement runs beside this one.
+    """
+
+    planned = {repo.relative: repo for repo in plan.repositories}
+    repositories: list[dict[str, object]] = []
+    for relative in sorted({"", *vcs.initialized_submodules(path)}):
+        repo_path = path / relative if relative else path
+        name = f"{plan.name}/{relative}" if relative else plan.name
+        repo = planned.get(relative)
+        kept_caches = repo.kept_caches if repo is not None else ()
+        kept_symlinks = repo.kept_symlinks if repo is not None else ()
+        head = vcs.head(repo_path)
+        links = _recycle_gitlinks(vcs, repo_path, head)
+        status = vcs.status(repo_path, ())
+        tracked: list[dict[str, object]] = []
+        untracked_paths = {
+            entry.path
+            for entry in _recycle_clean_entries(
+                vcs, name, repo_path, kept_caches, kept_symlinks
+            )
+        }
+        for line in status.splitlines():
+            found = _status_line_path(line)
+            if not found:
+                continue
+            if line.startswith(("? ", "! ")):
+                candidate = found.rstrip("/")
+                if candidate and not any(
+                    _path_within_relative(candidate, cache)
+                    or _path_within_relative(cache, candidate)
+                    for cache in kept_caches
+                ):
+                    untracked_paths.add(candidate)
+                continue
+            if not line.startswith(("1 ", "2 ", "u ")):
+                continue
+            full = repo_path.joinpath(*found.split("/"))
+            state = (
+                None
+                if found in links
+                or not os.path.lexists(full)
+                or _submodule_worktree_populated(full)
+                else _recycle_describe(name, repo_path, found)
+            )
+            tracked.append({"line": line, "state": state})
+        repositories.append(
+            {
+                "relative": relative,
+                "head": head,
+                "operations": sorted(
+                    item.name for item in vcs.operation_paths(repo_path)
+                ),
+                "index_flags": [
+                    line
+                    for line in vcs._run(repo_path, ["ls-files", "-v"]).stdout.splitlines()
+                    if line and not line.startswith("H ")
+                ],
+                "tracked": tracked,
+                "untracked": [
+                    _recycle_describe(name, repo_path, candidate)
+                    for candidate in sorted(untracked_paths)
+                ],
+            }
+        )
+    return {
+        "checkout": plan.name,
+        "provisioned": [
+            _provisioned_to_obj(entry)
+            for entry in _recycle_snapshot_provisioned(checkout, path, vcs, plan)
+        ],
+        "repositories": repositories,
+    }
+
+
+def _recycle_snapshot_difference(
+    expected: Mapping[str, object],
+    current: Mapping[str, object],
+    *,
+    resume: bool = False,
+    submodule_update_running: bool = False,
+) -> str | None:
+    """The first place, by path, where a tree left its journaled snapshot.
+
+    Final verification takes the snapshot whole.  A resume -- the
+    judgement before anything provisions again, while no final row
+    exists -- accepts the differences provisioning itself will
+    settle, and only those.  A journaled tracked change that's gone
+    is the operator's restore, which final verification asked for
+    when a hook rewrote a lockfile; clean is the one tracked state
+    recycle may publish, and the index lines beside it still refuse
+    a change hidden with skip-worktree.  The checkout whose final
+    submodule update was running may also hold that update's own
+    work: submodule heads and tracked state inside a submodule or
+    on a gitlink, which the rerun update and final verification hold
+    to the gitlinks and a clean tree, and untracked or provisioned
+    paths inside a submodule that disappeared, as an ignored file
+    does when the commit checking out tracks it.  Work that arrived
+    still refuses, because nothing here accepts a path that appeared
+    or changed outside those tracked lines.
+    """
+
+    found: list[tuple[str, str]] = []
+
+    def compare_paths(
+        prefix: str,
+        before: Sequence[Mapping[str, object]],
+        after: Sequence[Mapping[str, object]],
+        *,
+        what: str = "",
+        accept_disappeared: Callable[[str], bool] | None = None,
+    ) -> None:
+        old = {str(item["path"]): item for item in before}
+        new = {str(item["path"]): item for item in after}
+        for candidate in sorted(set(old) | set(new)):
+            shown = f"{prefix}/{candidate}" if prefix else candidate
+            if candidate not in old:
+                found.append((shown, f"{shown}{what} appeared"))
+            elif candidate not in new:
+                if accept_disappeared is None or not accept_disappeared(candidate):
+                    found.append((shown, f"{shown}{what} disappeared"))
+            elif old[candidate] != new[candidate]:
+                found.append((shown, f"{shown}{what} changed"))
+
+    def mappings(value: object) -> list[Mapping[str, object]]:
+        return [item for item in cast(list[object], value) if isinstance(item, Mapping)]
+
+    old_repos = {str(item["relative"]): item for item in mappings(expected["repositories"])}
+    compare_paths(
+        "",
+        mappings(expected["provisioned"]),
+        mappings(current["provisioned"]),
+        accept_disappeared=(
+            (
+                lambda candidate: any(
+                    relative and _path_within_relative(candidate, relative)
+                    for relative in old_repos
+                )
+            )
+            if submodule_update_running
+            else None
+        ),
+    )
+    new_repos = {str(item["relative"]): item for item in mappings(current["repositories"])}
+    for relative in sorted(set(old_repos) | set(new_repos)):
+        shown_repo = relative or "the checkout"
+        if relative not in old_repos:
+            found.append((relative, f"repository {shown_repo} appeared"))
+            continue
+        if relative not in new_repos:
+            found.append((relative, f"repository {shown_repo} disappeared"))
+            continue
+        before, after = old_repos[relative], new_repos[relative]
+        if before["head"] != after["head"] and not (submodule_update_running and relative):
+            found.append(
+                (
+                    relative,
+                    f"{shown_repo} sits at {after['head']}, not its journaled "
+                    f"{before['head']}",
+                )
+            )
+        for field, noun in (("operations", "Git operation"), ("index_flags", "index line")):
+            old_lines = set(cast(list[str], before[field]))
+            new_lines = set(cast(list[str], after[field]))
+            for line in sorted(new_lines - old_lines):
+                found.append((relative, f"{noun} {line} appeared in {shown_repo}"))
+            for line in sorted(old_lines - new_lines):
+                found.append((relative, f"{noun} {line} disappeared in {shown_repo}"))
+
+        def tracked_by_path(
+            repo: Mapping[str, object],
+        ) -> dict[str, list[Mapping[str, object]]]:
+            grouped: dict[str, list[Mapping[str, object]]] = {}
+            for item in mappings(repo["tracked"]):
+                grouped.setdefault(_status_line_path(str(item["line"])) or "", []).append(item)
+            return grouped
+
+        def gitlink(items: Sequence[Mapping[str, object]]) -> bool:
+            # Porcelain v2 names the submodule state third, on an
+            # ordinary, renamed or unmerged line alike.
+            return any(
+                len(fields := str(item["line"]).split(" ")) > 2 and fields[2].startswith("S")
+                for item in items
+            )
+
+        old_tracked, new_tracked = tracked_by_path(before), tracked_by_path(after)
+        for candidate in sorted(set(old_tracked) | set(new_tracked)):
+            shown = f"{relative}/{candidate}" if relative else candidate
+            if submodule_update_running and (
+                relative
+                or gitlink(old_tracked.get(candidate, ()))
+                or gitlink(new_tracked.get(candidate, ()))
+            ):
+                continue
+            if candidate not in old_tracked:
+                found.append((shown, f"{shown} has a tracked change"))
+            elif candidate not in new_tracked:
+                if not resume:
+                    found.append((shown, f"{shown} lost its journaled tracked change"))
+            elif old_tracked[candidate] != new_tracked[candidate]:
+                found.append((shown, f"{shown} tracked state changed"))
+        compare_paths(
+            relative,
+            mappings(before["untracked"]),
+            mappings(after["untracked"]),
+            accept_disappeared=(
+                (lambda _candidate: True) if submodule_update_running and relative else None
+            ),
+        )
+    return min(found)[1] if found else None
+
+
+def _assert_recycle_snapshot(
+    checkout: Checkout,
+    path: Path,
+    vcs: _GitVcs,
+    plan: _RecycleCheckoutPlan,
+    expected: Mapping[str, object],
+    *,
+    resume: bool = False,
+    submodule_update_running: bool = False,
+) -> dict[str, object]:
+    """Hold one checkout to its journaled snapshot, touching nothing."""
+
+    _assert_recycle_unpopulated_gitlinks(
+        vcs,
+        plan.name,
+        path,
+        tail=(
+            "; the recycle journal is preserved. remedy: preserve or "
+            "remove those contents, then run 'wrkslots recover'"
+        ),
+    )
+    for repo in plan.repositories:
+        repo_path = path / repo.relative if repo.relative else path
+        if repo.relative and not _submodule_worktree_populated(repo_path):
+            raise Refusal(
+                f"submodule {repo.name} is no longer populated after its "
+                "provisioning was journaled; the recycle journal is preserved "
+                "and nothing was cleaned or provisioned by this run",
+                refusal_class="operator",
+            )
+        _assert_recycle_kept_paths(repo, repo_path)
+    current = _recycle_tree_snapshot(checkout, path, vcs, plan)
+    difference = _recycle_snapshot_difference(
+        expected,
+        current,
+        resume=resume,
+        submodule_update_running=submodule_update_running,
+    )
+    if difference is not None:
+        raise Refusal(
+            f"checkout {plan.name} changed after its provisioning was journaled: "
+            f"{difference}; recovery won't snapshot or publish work it didn't "
+            "provision; the recycle journal is preserved and nothing was cleaned "
+            "or provisioned by this run. remedy: preserve or remove the named "
+            "path, or restore it exactly, then run 'wrkslots recover'",
+            refusal_class="operator",
+        )
+    return current
+
+
+def _verify_recycled_checkouts(
+    config: Config,
+    record: ActiveRecord,
+    vcs: _GitVcs,
+    plans: Sequence[_RecycleCheckoutPlan],
+    snapshots: Mapping[str, dict[str, object]],
+) -> None:
+    """The journaled tree, clean of tracked changes, submodules on gitlinks.
+
+    The snapshot comes first, so a file that arrived after the hooks
+    finished -- after the final row reached the journal, or after
+    ACTIVE itself -- refuses instead of riding in as provisioning
+    output nobody recorded.  The final row's own provisioned paths get
+    compared by name too, rather than untracked status lines simply
+    being dropped.  What remains is the hooks' own work: a tracked
+    change there is still not provisioning, and recycle never resets
+    one away, because the operator should see it.  Contents inside an
+    unpopulated gitlink aren't in the snapshot either, since no status
+    line names them, so the snapshot judgement checks them beside it.
+    """
+
+    for checkout, plan in zip(record.checkouts, plans, strict=True):
+        path = _stored_path(config, checkout.path, "checkout path")
+        current = _assert_recycle_snapshot(
+            checkout, path, vcs, plan, snapshots[checkout.name]
+        )
+        if current["provisioned"] != [
+            _provisioned_to_obj(entry) for entry in checkout.provisioned
+        ]:
+            raise Refusal(
+                f"checkout {checkout.name} no longer holds the provisioned "
+                "paths its final row records; the recycle journal is preserved. "
+                "remedy: preserve or remove the work that arrived, then run "
+                "'wrkslots recover'",
+                refusal_class="operator",
+            )
+        repositories = [(checkout.name, path, "")] + [
+            (f"{checkout.name}/{relative}", path / relative, relative)
+            for relative in vcs.initialized_submodules(path)
+        ]
+        untracked_only: set[str] = set()
+        for name, repo_path, relative in sorted(
+            repositories, key=lambda entry: len(entry[1].parts), reverse=True
+        ):
+            links = _recycle_gitlinks(vcs, repo_path, vcs.head(repo_path))
+            for link_path, oid in links.items():
+                child = f"{relative}/{link_path}" if relative else link_path
+                populated = next((e for e in repositories if e[2] == child), None)
+                if populated is not None and vcs.head(populated[1]) != oid:
+                    raise Refusal(
+                        f"submodule {populated[0]} sits at {vcs.head(populated[1])} "
+                        f"after recycling, not its recorded gitlink {oid}; the "
+                        "recycle journal is preserved. remedy: fetch the missing "
+                        "submodule commits or fix the post-provision hooks, then "
+                        "run 'wrkslots recover'"
+                    )
+            status = vcs.status(
+                repo_path, _cache_globs_for(config, name), include_ignored=False
+            )
+            lines = [
+                line
+                for line in status.splitlines()
+                if line and not line.startswith("? ")
+            ]
+            if not lines:
+                if relative:
+                    parts = relative.split("/")
+                    for start in range(len(parts)):
+                        untracked_only.add("/".join(parts[start:]))
+                continue
+            lines = [line for line in lines if _status_line_path(line) not in untracked_only]
+            if lines:
+                raise Refusal(
+                    f"checkout {name} is not clean after recycling ({lines[0]}); "
+                    "the recycle journal is preserved and nothing was reset, "
+                    "because a post-provision hook made this change. remedy: "
+                    "inspect it, restore the tracked change and fix the hook "
+                    "for next time, then run 'wrkslots recover', which accepts "
+                    "a journaled tracked change that's gone"
+                )
+
+
+def _recycle_evidence(
+    inputs: _RecycleJournalInputs, recovery_actor: ProcessIdentity | None
+) -> dict[str, object]:
+    evidence: dict[str, object] = {
+        "slot_type": "agent",
+        "coordinator_authorized": True,
+        "coordinator": _identity_to_obj(inputs.coordinator),
+        "previous_agent": inputs.record.agent,
+        "previous_generation": inputs.record.generation,
+        "previous_owner": _identity_to_obj(inputs.record.owner),
+        "previous_owner_state": "dead",
+        "release": None if inputs.release is None else dict(inputs.release),
+        "accounting": {
+            "landed": inputs.accounting[0],
+            "open": inputs.accounting[1],
+            "unaccounted": inputs.accounting[2],
+        },
+        "checkouts": [
+            {
+                "name": item.name,
+                "old_branch": item.old_branch,
+                "old_head": item.old_head,
+                "new_branch": item.new_branch,
+                "base_ref": item.base_ref,
+                "base_sha": item.base_sha,
+                "kept_caches": [
+                    f"{repo.relative}/{cache}" if repo.relative else cache
+                    for repo in item.repositories
+                    for cache in repo.kept_caches
+                ],
+            }
+            for item in inputs.checkouts
+        ],
+        "ignored_archives": [
+            {
+                "checkout": item.checkout,
+                "archive_root": item.archive_root,
+                "path": item.path,
+                "bytes": item.size,
+                "sha256": item.sha256,
+            }
+            for item in inputs.ignored_archives
+        ],
+        "ignored_summary": (
+            None if inputs.ignored_summary is None else _ignored_summary_obj(inputs.ignored_summary)
+        ),
+    }
+    if recovery_actor is not None:
+        evidence["recovery_actor"] = _identity_to_obj(recovery_actor)
+    return evidence
+
+
+def _assert_recycle_kept_paths(repo: _RecycleRepository, repo_path: Path) -> None:
+    for cache in repo.kept_caches:
+        full = repo_path.joinpath(*cache.split("/"))
+        if full.is_symlink() or not full.is_dir():
+            raise Refusal(
+                f"kept cache {cache} in {repo.name} is no longer a real "
+                "directory; the recycle journal is preserved"
+            )
+    for link, target in repo.kept_symlinks:
+        full = repo_path.joinpath(*link.split("/"))
+        if not full.is_symlink() or os.readlink(full) != target:
+            raise Refusal(
+                f"provisioned symlink {link} in {repo.name} changed; "
+                "the recycle journal is preserved"
+            )
+
+
+def _recycle_hook_running(inputs: _RecycleJournalInputs, index: int) -> bool:
+    """Whether the standing step was running in this checkout when it stopped.
+
+    That's the one tree no snapshot can judge, since nobody knows how
+    far the hook got.  Recovery has already required the operator's
+    ``--retry-running-hook`` by the time execute runs, so the operator
+    inspected exactly this checkout; every other one still answers to
+    its snapshot or to the switch.
+    """
+
+    count = len(inputs.hooks)
+    return bool(
+        count
+        and inputs.hook_failure_status == "running"
+        and inputs.hook_progress // count == index
+    )
+
+
+def _assert_recycle_switched_tree(
+    config: Config,
+    checkout: Checkout,
+    plan: _RecycleCheckoutPlan,
+    path: Path,
+    vcs: _GitVcs,
+    *,
+    snapshot: Mapping[str, object] | None,
+    running: bool,
+    update_running: bool = False,
+) -> None:
+    """Judge a checkout that already switched, before anything resumes.
+
+    The pending recheck only sees checkouts still on their old branch,
+    so without this pass a file left in a switched tree after a crash
+    would be snapshotted as provisioning output.  Before a hook ran
+    for this checkout the expected tree is exact, though: the clean
+    removed everything except tracked files, kept caches and kept
+    symlinks, sharing may have populated a submodule at its gitlink,
+    and the best-effort submodule update may have moved a planned
+    submodule from its old gitlink to the recycle one.  Each
+    repository therefore has an empty clean list under its own
+    exemptions, no tracked change outside its gitlinks, no unfinished
+    operation, and no contents inside an unpopulated gitlink.
+
+    A hook doesn't end the judgement, it moves it.  Every finished or
+    failed step journaled the tree it left, so a checkout whose hooks
+    completed, and one whose hook failed and will retry on its own,
+    must still hold that tree, apart from what this resume will
+    settle itself: a journaled tracked change the operator restored,
+    and, for the checkout whose final submodule update was running,
+    that update's own work.  Work that arrived in between still
+    refuses by path instead of becoming provisioning output.  The one
+    hook exception is a step left running, whose effects nobody recorded:
+    recovery required ``--retry-running-hook`` for that checkout alone,
+    and it keeps the gitlink and kept-path judgements, because no hook
+    output is recordable inside an unpopulated gitlink and a kept cache
+    isn't the hook's to remove.
+    """
+
+    tail = (
+        "; the recycle journal is preserved and nothing was cleaned or "
+        "provisioned by this run. remedy: preserve or remove the named "
+        "path, then run 'wrkslots recover'"
+    )
+    if snapshot is not None and not running:
+        _assert_recycle_snapshot(
+            checkout,
+            path,
+            vcs,
+            plan,
+            snapshot,
+            resume=True,
+            submodule_update_running=update_running,
+        )
+        return
+    if running:
+        _assert_recycle_unpopulated_gitlinks(
+            vcs,
+            plan.name,
+            path,
+            tail=(
+                "; the recycle journal is preserved and nothing was cleaned "
+                "or provisioned by this run. remedy: preserve or remove "
+                "those contents, then run 'wrkslots recover'"
+            ),
+        )
+        for repo in plan.repositories:
+            _assert_recycle_kept_paths(
+                repo, path / repo.relative if repo.relative else path
+            )
+        return
+    planned = {repo.relative: repo for repo in plan.repositories}
+
+    def visit(
+        name: str,
+        repo_path: Path,
+        relative: str,
+        allowed: tuple[str, ...],
+        old_head: str | None,
+        new_head: str,
+    ) -> None:
+        head = vcs.head(repo_path)
+        if head not in allowed:
+            expected = " or ".join(allowed)
+            raise Refusal(
+                f"checkout {name} sits at {head} after the recycle switch, "
+                f"not {expected}, before any post-provision hook ran for "
+                f"it{tail}",
+                refusal_class="operator",
+            )
+        operations = vcs.operation_paths(repo_path)
+        if operations:
+            raise Refusal(
+                f"checkout {name} has an unfinished Git operation: "
+                f"{operations[0]}; the recycle journal is preserved and "
+                "nothing was cleaned or provisioned by this run"
+            )
+        vcs.assert_ordinary_index(repo_path)
+        repo = planned.get(relative)
+        kept_caches = repo.kept_caches if repo is not None else ()
+        kept_symlinks = repo.kept_symlinks if repo is not None else ()
+        if repo is not None:
+            _assert_recycle_kept_paths(repo, repo_path)
+        _entries, files = _recycle_clean_list(
+            vcs, name, repo_path, kept_caches, kept_symlinks
+        )
+        if files:
+            named = next(
+                (item.path for item in files if item.kind != "directory"),
+                files[0].path,
+            )
+            raise Refusal(
+                f"checkout {name} holds {named} after the recycle switch, "
+                "before any post-provision hook ran for it; recovery won't "
+                f"snapshot work it didn't provision{tail}",
+                refusal_class="operator",
+            )
+        links = _recycle_gitlinks(vcs, repo_path, head)
+        status = vcs.status(
+            repo_path, _cache_globs_for(config, name), include_ignored=False
+        )
+        tracked = [
+            line
+            for line in status.splitlines()
+            if line
+            and not line.startswith("? ")
+            and _status_line_path(line) not in links
+        ]
+        if tracked:
+            raise Refusal(
+                f"checkout {name} has a tracked change after the recycle "
+                f"switch ({tracked[0]}), before any post-provision hook "
+                f"ran for it{tail}",
+                refusal_class="operator",
+            )
+        old_links = (
+            _recycle_gitlinks(vcs, repo_path, old_head)
+            if old_head is not None and vcs.commit_present(repo_path, old_head)
+            else {}
+        )
+        new_links = (
+            _recycle_gitlinks(vcs, repo_path, new_head)
+            if vcs.commit_present(repo_path, new_head)
+            else {}
+        )
+        for link_path in sorted(links):
+            child = f"{relative}/{link_path}" if relative else link_path
+            full = repo_path.joinpath(*link_path.split("/"))
+            if not _submodule_worktree_populated(full):
+                if child in planned:
+                    raise Refusal(
+                        f"submodule {name}/{link_path} is no longer populated "
+                        "after the recycle switch, before any post-provision "
+                        f"hook ran for it{tail}",
+                        refusal_class="operator",
+                    )
+                content = _recycle_gitlink_content(full)
+                if content is not None:
+                    raise _refuse_recycle_unpopulated_gitlink(
+                        name,
+                        link_path,
+                        content,
+                        "; the recycle journal is preserved and nothing was "
+                        "cleaned or provisioned by this run. remedy: preserve "
+                        "or remove those contents, then run 'wrkslots recover'",
+                    )
+                continue
+            child_new = new_links.get(link_path, links[link_path])
+            child_old = old_links.get(link_path) if child in planned else None
+            child_allowed = (
+                (child_new,)
+                if child_old is None or child_old == child_new
+                else (child_old, child_new)
+            )
+            visit(
+                f"{name}/{link_path}",
+                full,
+                child,
+                child_allowed,
+                child_old,
+                child_new,
+            )
+
+    visit(plan.name, path, "", (plan.base_sha,), plan.old_head, plan.base_sha)
+
+
+def _assert_recycle_pending_unchanged(
+    config: Config,
+    inputs: _RecycleJournalInputs,
+    pending: Sequence[_RecycleCheckoutPlan],
+    paths: Mapping[str, Path],
+    vcs: _GitVcs,
+) -> None:
+    """Hold every pending repository to admission's clean list, touching nothing.
+
+    This runs before any repository is cleaned, so a bad second repository
+    can't be found after the first one is already gone.  At ``prepared``
+    the tree must equal the manifest exactly, because no clean has started
+    and anything missing left some other way.  Once the journal says the
+    clean may have started, what's present must be a subset of exact
+    tuples, which is what lets a crash during the clean recover while a
+    new file, an appended log or a new empty directory still refuses.
+    Tracked status, Git operations, the ordinary index, kept caches and
+    kept symlinks are judged in the same pass, with the same status call
+    and tolerated provisioned paths admission used.  There's still a
+    window between this pass and the clean, since no path fence exists
+    here; the census immediately before it is what makes that window
+    small, and the clean isn't atomic.
+    """
+
+    record = inputs.record
+    manifest = _read_recycle_clean_manifest(
+        config,
+        inputs.clean_manifest,
+        machine=record.machine,
+        slot=record.slot,
+        generation=record.generation,
+        repository_names=[
+            repo.name for item in inputs.checkouts for repo in item.repositories
+        ],
+    )
+    checkouts = {item.name: item for item in record.checkouts}
+    for plan_item in pending:
+        path = paths[plan_item.name]
+        checkout = checkouts[plan_item.name]
+        for repo in plan_item.repositories:
+            repo_path = path / repo.relative if repo.relative else path
+            expected_entries, expected_files = manifest[repo.name]
+            current_entries, current_files = _recycle_clean_list(
+                vcs, repo.name, repo_path, repo.kept_caches, repo.kept_symlinks
+            )
+            difference = _recycle_clean_difference(
+                expected_entries,
+                expected_files,
+                current_entries,
+                current_files,
+                phase=inputs.phase,
+            )
+            if difference is not None:
+                changed, how = difference
+                raise Refusal(
+                    f"checkout {repo.name} changed after recycle admission: "
+                    f"{changed} {how}; the recycle journal is preserved and "
+                    "nothing was cleaned by this run. remedy: preserve or "
+                    "remove the named path, then run 'wrkslots recover'",
+                    refusal_class="operator",
+                )
+            tolerated = [
+                entry.path[len(repo.relative) + 1 :] if repo.relative else entry.path
+                for entry in checkout.provisioned
+                if not repo.relative or entry.path.startswith(repo.relative + "/")
+            ]
+            status = _status_outside_provisioned(
+                vcs.status(repo_path, _cache_globs_for(config, repo.name)),
+                tolerated,
+                (),
+            )
+            blocking = [
+                line for line in status.splitlines() if line and not line.startswith("! ")
+            ]
+            if blocking:
+                raise Refusal(
+                    f"checkout {repo.name} changed after recycle admission: "
+                    f"{blocking[0]}; the recycle journal is preserved and "
+                    "nothing was cleaned by this run. remedy: restore the "
+                    "checkout, then run 'wrkslots recover'",
+                    refusal_class="operator",
+                )
+            operations = vcs.operation_paths(repo_path)
+            if operations:
+                raise Refusal(
+                    f"checkout {repo.name} has an unfinished Git operation: "
+                    f"{operations[0]}; the recycle journal is preserved and "
+                    "nothing was cleaned by this run"
+                )
+            vcs.assert_ordinary_index(repo_path)
+            _assert_recycle_kept_paths(repo, repo_path)
+            _assert_recycle_planned_gitlinks(
+                vcs,
+                repo.name,
+                repo_path,
+                vcs.head(repo_path),
+                repo.relative,
+                {entry.relative for entry in plan_item.repositories},
+                tail=(
+                    "; the recycle journal is preserved and nothing was "
+                    "cleaned by this run. remedy: preserve or remove those "
+                    "contents, then run 'wrkslots recover'"
+                ),
+            )
+
+
+def _recycle_execute(
+    config: Config,
+    journal: dict[str, object],
+    state: ActiveState,
+    *,
+    vcs: _GitVcs,
+    event_writer: _EventWriter,
+    action: str,
+    recovery_actor: ProcessIdentity | None,
+) -> ActiveRecord:
+    """Clean, switch, provision and publish one journaled recycle.
+
+    Shared by the command and its recovery, because Git already shows
+    how far the work got: a checkout still on the old branch at the old
+    head hasn't switched, one on the new branch at the base has, and
+    anything else refuses. Before a clean, gates and live processes are
+    judged again, every switched checkout is held to the tree the
+    switch left or to the snapshot its last finished or failed hook
+    journaled, and every pending repository is held to admission's
+    clean list, because the admission and archive window of a fresh run
+    and the days before a recovery are both long enough for new work to
+    appear. The journaled final row gets the same snapshot judgement
+    before it publishes, since a file can arrive after the last hook
+    just as easily as before the first.
+    """
+
+    _require_worktrees_image_mounted(config, "recycle a slot")
+    inputs = _recycle_journal_inputs(journal)
+    record = inputs.record
+    journal_path = _journal_path(config, record.machine)
+    _verify_recycle_archives(config, inputs)
+    _assert_record_paths(config, record)
+    slot_path = _assert_slot_contents(config, record)
+    _assert_not_held(config, record)
+    paths = {
+        item.name: _stored_path(config, item.path, "checkout path")
+        for item in record.checkouts
+    }
+    pending: list[_RecycleCheckoutPlan] = []
+    for plan_item in inputs.checkouts:
+        path = paths[plan_item.name]
+        branch = vcs.branch(path)
+        head = vcs.head(path)
+        if branch == plan_item.old_branch and head == plan_item.old_head:
+            if vcs.local_branch_head(path, f"refs/heads/{plan_item.new_branch}") is not None:
+                raise Refusal(
+                    f"checkout {plan_item.name} already has branch "
+                    f"{plan_item.new_branch} while it still sits on its old branch; "
+                    "the recycle journal is preserved for inspection"
+                )
+            pending.append(plan_item)
+        elif branch != plan_item.new_branch or head != plan_item.base_sha:
+            raise Refusal(
+                f"checkout {plan_item.name} sits on {branch} at {head}, which is "
+                f"neither its old branch {plan_item.old_branch} at {plan_item.old_head} "
+                f"nor its recycle branch {plan_item.new_branch} at {plan_item.base_sha}; "
+                "the recycle journal is preserved for inspection"
+            )
+    if pending and (
+        inputs.hook_progress
+        or inputs.hook_failure_status is not None
+        or inputs.snapshots
+        or inputs.submodule_update_running is not None
+    ):
+        raise StateError(
+            "recycle journal ran hooks before every checkout switched branches"
+        )
+    if inputs.final_record is not None and pending:
+        raise StateError("recycle journal records a final row over an unswitched checkout")
+
+    if inputs.final_record is None:
+        _assert_no_gate_in_slot(record.slot, slot_path, context="execute")
+        _assert_slot_unused(
+            slot_path, record, host_wide=True, allowed_shell=inputs.allowed_shell
+        )
+        # Switched trees first, so work left in one can't be found
+        # after a pending checkout is already clean.
+        for index, (checkout, plan_item) in enumerate(
+            zip(record.checkouts, inputs.checkouts, strict=True)
+        ):
+            if plan_item not in pending:
+                _assert_recycle_switched_tree(
+                    config,
+                    checkout,
+                    plan_item,
+                    paths[plan_item.name],
+                    vcs,
+                    snapshot=inputs.snapshots.get(plan_item.name),
+                    running=_recycle_hook_running(inputs, index),
+                    update_running=inputs.submodule_update_running == plan_item.name,
+                )
+        if pending:
+            _assert_recycle_pending_unchanged(config, inputs, pending, paths, vcs)
+            if inputs.phase == "prepared":
+                # From here a missing path may be the clean's own work, so
+                # recovery judges a subset rather than equality.
+                journal["phase"] = "cleaning"
+                _write_journal(
+                    config, journal, event_writer=event_writer, journal_path=journal_path
+                )
+            for plan_item in pending:
+                path = paths[plan_item.name]
+                for repo in sorted(
+                    plan_item.repositories,
+                    key=lambda entry: len(entry.relative),
+                    reverse=True,
+                ):
+                    repo_path = path / repo.relative if repo.relative else path
+                    vcs.clean_worktree(
+                        repo_path,
+                        keep_directories=repo.kept_caches,
+                        keep_paths=[link for link, _t in repo.kept_symlinks],
+                    )
+                    _interrupt_for_test("after-recycle-clean-one")
+            journal["phase"] = "cleaned"
+            _write_journal(config, journal, event_writer=event_writer, journal_path=journal_path)
+            _interrupt_for_test("after-recycle-clean")
+            for plan_item in pending:
+                vcs.checkout_new_branch(
+                    paths[plan_item.name], plan_item.new_branch, plan_item.base_sha
+                )
+                _interrupt_for_test("after-recycle-switch-one")
+            journal["phase"] = "switched"
+            _write_journal(config, journal, event_writer=event_writer, journal_path=journal_path)
+            _interrupt_for_test("after-recycle-switch")
+
+        tentative = [
+            dataclasses.replace(
+                checkout,
+                branch=plan_item.new_branch,
+                start_point=plan_item.base_sha,
+                head=plan_item.base_sha,
+                containing_remote_refs=(),
+                provisioned=(),
+            )
+            for checkout, plan_item in zip(record.checkouts, inputs.checkouts, strict=True)
+        ]
+        snapshots = dict(inputs.snapshots)
+
+        def record_snapshot(item: Checkout) -> None:
+            plan_item = next(entry for entry in inputs.checkouts if entry.name == item.name)
+            snapshots[item.name] = _recycle_tree_snapshot(
+                item, paths[item.name], vcs, plan_item
+            )
+            journal["provisioning_snapshots"] = [
+                snapshots[entry.name]
+                for entry in inputs.checkouts
+                if entry.name in snapshots
+            ]
+
+        if not snapshots and not inputs.hook_progress and inputs.hook_failure_status is None:
+            # Sharing and the best-effort update run before the first
+            # hook only, from the objects admission already proved are
+            # here.  A recovery that repeated them would move a tree it
+            # just held to its snapshot, and then refuse its own work
+            # if it stopped again before the next hook journaled.
+            _share_created_submodules(config, tentative, vcs, fetch_pinned=False)
+            for item in tentative:
+                vcs.update_submodules(paths[item.name])
+        _run_post_provision_hooks(
+            config,
+            tentative,
+            journal_path,
+            journal,
+            start=inputs.hook_progress,
+            event_writer=event_writer,
+            record_hook_state=record_snapshot,
+        )
+        _interrupt_for_test("after-recycle-hooks")
+        # The final update journals itself per checkout, the way a
+        # hook does.  Each checkout snapshots the tree the update
+        # starts from in the same write that names it running, then
+        # snapshots the result in the write that clears it, so a crash
+        # inside Git leaves recovery a named step to judge and rerun
+        # rather than a head nobody recorded.  Every execute reruns
+        # every update, because a tree the operator just fixed -- a
+        # restored tracked file that was blocking a checkout, a
+        # fetched submodule commit -- is exactly what a completed
+        # update couldn't move last time.
+        for item in tentative:
+            record_snapshot(item)
+            journal["submodule_update_running"] = item.name
+            _write_journal(
+                config, journal, event_writer=event_writer, journal_path=journal_path
+            )
+            vcs.update_submodules(paths[item.name])
+            _interrupt_for_test("during-recycle-submodule-update")
+            record_snapshot(item)
+            journal["submodule_update_running"] = None
+            _write_journal(
+                config, journal, event_writer=event_writer, journal_path=journal_path
+            )
+        _interrupt_for_test("after-recycle-provisioning-snapshots")
+        _apply_slot_git_identity(config, tentative, journal_path)
+        created = [
+            dataclasses.replace(
+                item,
+                provisioned=tuple(
+                    _provisioned_from_obj(entry, "recycle provisioning snapshot")
+                    for entry in cast(list[object], snapshots[item.name]["provisioned"])
+                ),
+            )
+            for item in tentative
+        ]
+        for item in created:
+            _assert_checkout_identity_unchanged(config, item, vcs)
+        final_record = dataclasses.replace(
+            record,
+            agent=inputs.new_agent,
+            task=inputs.task,
+            purpose=inputs.purpose,
+            generation=record.generation + 1,
+            heartbeat_at=_utc_now(),
+            owner=None,
+            coordinator_recovery_note=None,
+            handoff=None,
+            checkouts=tuple(created),
+            task_scope=None,
+        )
+        _verify_recycled_checkouts(config, final_record, vcs, inputs.checkouts, snapshots)
+        # The final row reaches the journal before ACTIVE, so a crash
+        # after the active write is recognized as this recycle's own.
+        journal["phase"] = "provisioned"
+        journal["final_record"] = _record_to_obj(final_record)
+        _write_journal(config, journal, event_writer=event_writer, journal_path=journal_path)
+        _interrupt_for_test("after-recycle-final-record")
+    else:
+        final_record = inputs.final_record
+        for item in final_record.checkouts:
+            _assert_checkout_identity_unchanged(config, item, vcs)
+        _verify_recycled_checkouts(
+            config, final_record, vcs, inputs.checkouts, inputs.snapshots
+        )
+
+    _write_active_state(
+        config,
+        _replace_record(state, final_record),
+        action=action,
+        slot=final_record.slot,
+        evidence=_recycle_evidence(inputs, recovery_actor),
+        event_writer=event_writer,
+    )
+    _interrupt_for_test("after-recycle-active-write")
+    _clear_journal(config, journal, event_writer=event_writer, journal_path=journal_path)
+    return final_record
+
+
+def _recover_recycle(
+    config: Config,
+    path: Path,
+    raw: Mapping[str, object],
+    state: ActiveState,
+    recovery_actor: ProcessIdentity,
+    *,
+    retry_running_hook: bool = False,
+) -> None:
+    # Recovery keeps recycle's boundary: the journal names the base
+    # commit, so finishing the move needs no remote.
+    with _no_git_network():
+        _recover_recycle_local(
+            config,
+            path,
+            raw,
+            state,
+            recovery_actor,
+            retry_running_hook=retry_running_hook,
+        )
+
+
+def _recover_recycle_local(
+    config: Config,
+    path: Path,
+    raw: Mapping[str, object],
+    state: ActiveState,
+    recovery_actor: ProcessIdentity,
+    *,
+    retry_running_hook: bool = False,
+) -> None:
+    """Finish one interrupted recycle from its journal.
+
+    Recovery re-judges what's cheap and still meaningful -- the hold,
+    the slot contents, each branch and head against the plan, the
+    archive receipts -- but never reruns admission, because the tree
+    is legitimately mid-recycle. The row has to be exactly the old one
+    or exactly the journaled final one; anything else means somebody
+    else wrote it.
+    """
+
+    _journal_forward_compatible(raw, "recycle journal")
+    _exact_keys(raw, _RECYCLE_JOURNAL_REQUIRED, _RECYCLE_JOURNAL_OPTIONAL, "recycle journal")
+    machine = _as_str(raw["machine"], "recycle journal.machine")
+    if machine != config.machine or path != _journal_path(config, machine):
+        raise StateError(f"recycle journal filename does not match machine {config.machine}")
+    inputs = _recycle_journal_inputs(raw)
+    record = inputs.record
+    existing = next((item for item in state.slots if item.slot == record.slot), None)
+    if existing is None:
+        raise StateError(f"recycle journal for slot {record.slot} has no ACTIVE row")
+    if (
+        inputs.final_record is not None
+        and _record_to_obj(existing) == _record_to_obj(inputs.final_record)
+    ):
+        _verify_recycle_archives(config, inputs)
+        vcs = _GitVcs()
+        for item in existing.checkouts:
+            _assert_checkout_identity_unchanged(config, item, vcs)
+        # ACTIVE landing isn't the end of the judgement: work can arrive
+        # between that write and this recovery just as it can before it,
+        # and clearing the journal is what would make it the new lane's.
+        _verify_recycled_checkouts(config, existing, vcs, inputs.checkouts, inputs.snapshots)
+        _clear_journal(config, raw)
+        print(
+            f"recovered recycle: active state was durable; cleared journal for {record.slot}"
+        )
+        return
+    if _record_to_obj(existing) != _record_to_obj(record):
+        raise StateError(
+            f"recycle journal for slot {record.slot} does not match its durable ACTIVE row"
+        )
+    if inputs.hook_failure_status == "running" and not retry_running_hook:
+        raise Refusal(
+            "the recycle journal records a hook that was running when provisioning "
+            "stopped; it may already have completed. Inspect its effects, then rerun "
+            "recover with --retry-running-hook to authorize another execution"
+        )
+    # The acting process is this recovery now (#1121): a classifier that
+    # saw the dead original would call a live recovery interrupted.
+    journal = dict(raw)
+    journal["owner"] = _identity_to_obj(_read_process_identity(os.getpid()))
+    event_writer = _event_writer(config, config.machine)
+    _write_journal(config, journal, event_writer=event_writer, journal_path=path)
+    final_record = _recycle_execute(
+        config,
+        journal,
+        state,
+        vcs=_GitVcs(),
+        event_writer=event_writer,
+        action="slot-recycled-by-recovery",
+        recovery_actor=recovery_actor,
+    )
+    print(
+        f"recovered recycle: slot={final_record.slot} agent={final_record.agent} "
+        f"generation={final_record.generation} owner=unbound"
+    )
+
+
+def _recycle_output(
+    record: ActiveRecord,
+    plan: _RecyclePlan,
+    *,
+    new_agent: str,
+    task: str,
+    purpose: str,
+    dry_run: bool,
+    archives: Sequence[HandoffIgnoredArchive],
+    summary: IgnoredEvidenceSummary | None,
+    preflight: bool = False,
+) -> dict[str, object]:
+    files = [
+        {
+            "checkout": name,
+            "path": entry.path,
+            "bytes": entry.size,
+            "sha256": entry.sha256,
+        }
+        for name, _checkout, _path, entries in plan.ignored
+        for entry in entries
+    ]
+    return {
+        "schema": 1,
+        "status": "preflight" if preflight else "dry-run" if dry_run else "recycled",
+        "dry_run": dry_run or preflight,
+        "preflight": preflight,
+        "owner_state": plan.owner_state,
+        "skipped_checks": ["owner-death", "slot-use"] if preflight else [],
+        "slot": record.slot,
+        "machine": record.machine,
+        "slot_path": str(plan.slot_path),
+        "previous": {
+            "agent": record.agent,
+            "generation": record.generation,
+            "task": record.task,
+        },
+        "agent": new_agent,
+        "generation": record.generation + 1,
+        "task": task,
+        "purpose": purpose,
+        "owner_process": "unbound",
+        "handoff": None,
+        "accounting": {
+            "landed": plan.accounting[0],
+            "open": plan.accounting[1],
+            "unaccounted": plan.accounting[2],
+        },
+        "checkouts": [
+            {
+                "name": item.name,
+                "old_branch": item.old_branch,
+                "old_head": item.old_head,
+                "branch": item.new_branch,
+                "base_ref": item.base_ref,
+                "base_sha": item.base_sha,
+                "base_ref_updated_at": item.base_ref_updated_at,
+                "base_ref_age_seconds": item.base_ref_age_seconds,
+                "repositories": [
+                    {
+                        "name": repo.name,
+                        "relative": repo.relative,
+                        "kept_caches": list(repo.kept_caches),
+                        "kept_symlinks": [
+                            {"path": link, "target": target}
+                            for link, target in repo.kept_symlinks
+                        ],
+                        "clean_list": [entry.to_obj() for entry in repo.clean_entries],
+                        "clean_files": [entry.to_obj() for entry in repo.clean_files],
+                    }
+                    for repo in item.repositories
+                ],
+            }
+            for item in plan.checkouts
+        ],
+        "ignored": {
+            "count": len(files),
+            "total_bytes": sum(
+                entry.size for _n, _c, _p, entries in plan.ignored for entry in entries
+            ),
+            "files": files,
+            "archives": [
+                {
+                    "checkout": item.checkout,
+                    "archive_root": item.archive_root,
+                    "path": item.path,
+                    "bytes": item.size,
+                    "sha256": item.sha256,
+                }
+                for item in archives
+            ],
+            "summary": None if summary is None else _ignored_summary_obj(summary),
+        },
+        "post_provision_hooks": list(plan.hooks),
+        "release": None if plan.release is None else dict(plan.release),
+    }
+
+
+def _allowed_shell_from_args(args: argparse.Namespace) -> _AllowedShell | None:
+    """The one pane shell the five ``--allow-shell-*`` flags name, or None."""
+
+    values = (
+        getattr(args, "allow_shell_pid", None),
+        getattr(args, "allow_shell_start_ticks", None),
+        getattr(args, "allow_shell_boot_id", None),
+        getattr(args, "allow_shell_executable_device", None),
+        getattr(args, "allow_shell_executable_inode", None),
+    )
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise Refusal(
+            "the --allow-shell-* flags name one pane shell and must be given "
+            "together: --allow-shell-pid, --allow-shell-start-ticks, "
+            "--allow-shell-boot-id, --allow-shell-executable-device and "
+            "--allow-shell-executable-inode"
+        )
+    pid, start_ticks, boot_id, device, inode = values
+    assert (
+        isinstance(pid, int)
+        and isinstance(start_ticks, int)
+        and isinstance(boot_id, str)
+        and isinstance(device, int)
+        and isinstance(inode, int)
+    )
+    shell = _AllowedShell(
+        pid=pid,
+        start_ticks=start_ticks,
+        boot_id=boot_id,
+        executable_device=device,
+        executable_inode=inode,
+    )
+    if not _allowed_shell_values_valid(shell):
+        raise Refusal(
+            "--allow-shell-* does not name one process generation: pid, "
+            "start ticks, executable device and inode must be positive and "
+            "the boot id a canonical UUID"
+        )
+    return shell
+
+
+def _cmd_recycle(args: argparse.Namespace) -> int:
+    # The caller fetches first; wrkslots' own Git stays local for the
+    # whole command, hooks aside (see _no_git_network).
+    with _no_git_network():
+        return _cmd_recycle_local(args)
+
+
+def _cmd_recycle_local(args: argparse.Namespace) -> int:
+    """Recycle one dead agent's slot for a new agent, keeping its caches.
+
+    The slot, its checkouts and every concrete cache directory stay
+    where they are. What changes is the generation: gitignored cruft
+    goes to a verified tar, each checkout is cleaned around the caches
+    and provisioned symlinks and takes a fresh branch at its recorded
+    landed ref, the post-provision hooks run again, and the row comes
+    back unbound with no handoff, ready for the next lane to adopt. The
+    original coordinator lease stays, as it does for a reopen, and the
+    invoking coordinator is recorded in the journal and the event.
+
+    Admission holds the mutation locks throughout, as create does for
+    its hooks, though recycle itself fetches nothing. A dry run shares
+    the whole plan and stops before the archives, so its manifest is
+    the real one's.
+    """
+
+    args.format = "json" if getattr(args, "json", False) else "human"
+    _reset_dead_mount_findings()
+    preflight = bool(getattr(args, "preflight", False))
+    if preflight and args.dry_run:
+        raise Refusal(
+            "--preflight and --dry-run cannot be combined; --preflight "
+            "already changes nothing"
+        )
+    allowed_shell = _allowed_shell_from_args(args)
+    _require_coordinator_authorized(args, "slot recycle")
+    config = _load_config(args.project_root, args.machine)
+    # An unmounted worktrees image leaves bare mount points where the
+    # slots should be.  No judgement here means anything there, a
+    # preflight included, and a clean would write under the mount.
+    _require_worktrees_image_mounted(config, "recycle a slot")
+    _validate_name(args.slot, "slot")
+    _validate_name(args.agent, "agent")
+    _validate_agent_name(args.agent)
+    _validate_name(args.to_agent, "agent")
+    _validate_agent_name(args.to_agent)
+    if not args.task.strip() or not args.purpose.strip():
+        raise Refusal("recycle requires a non-empty --task and --purpose")
+    bases = _assignments(args.base, "base")
+    branches = _assignments(args.branch, "branch")
+    coordinator = _capture_caller_process(args.coordinator_pid, "coordinator")
+    vcs = _GitVcs()
+    output: dict[str, object]
+    final_record: ActiveRecord | None = None
+    with _mutation_locks(config, args.wait_lock):
+        # No seal allowance: a recycle beside a validation seal couldn't be
+        # recovered at all, because recovery insists the seal goes first.
+        _refuse_partial_state(config)
+        states, archives = _validate_global_state(config)
+        state = _load_active(config)
+        record = _find_record(state, args.slot)
+        _register_foreign_commons(config, record, _GitVcs())
+        _assert_record_actable(record, "recycle")
+        _report_dead_for_record(config, states, record)
+        _expected_generation(record, args.expected_generation)
+        if record.agent != args.agent:
+            raise Refusal(
+                f"ownership mismatch for slot {args.slot}: expected {record.agent}, "
+                f"got {args.agent}",
+                refusal_class="owner",
+            )
+        if record.slot_type != "agent":
+            raise Refusal(
+                f"slot {record.slot} is a {record.slot_type} slot; recycle applies "
+                "to agent slots only, because a validation slot's evidence lives "
+                "outside it and its row exists to be removed. state: REFUSED -- "
+                "nothing changed"
+            )
+        if any(item.vcs != "git" for item in record.checkouts):
+            raise Refusal(
+                f"slot {record.slot} holds an Eden checkout; recycle cleans and "
+                "rebranches Git worktrees only. state: REFUSED -- nothing changed. "
+                "remedy: remove and recreate this slot"
+            )
+        if record.import_source is not None:
+            raise Refusal(
+                f"slot {record.slot} was imported from a historical row, whose "
+                "loader requires its exact owner; recycle can't advance it. "
+                "state: REFUSED -- nothing changed"
+            )
+        if not record.checkouts:
+            raise Refusal(f"slot {record.slot} records no checkouts to recycle")
+        checkout_names = {item.name for item in record.checkouts}
+        for mapping, label in ((bases, "base"), (branches, "branch")):
+            unknown = sorted(set(mapping) - checkout_names)
+            if unknown:
+                raise Refusal(
+                    f"{label} supplied for unknown checkout: {', '.join(unknown)}; "
+                    f"slot {record.slot} holds {', '.join(sorted(checkout_names))}"
+                )
+        for other_state in states:
+            for other in other_state.slots:
+                if (
+                    other.slot != record.slot
+                    and other.agent == args.to_agent
+                    and other.slot_type == "agent"
+                    and other.import_source is None
+                ):
+                    raise Refusal(
+                        f"agent {args.to_agent} already owns slot {other.slot} on "
+                        f"{other.machine}; recycle won't give one agent two slots. "
+                        "state: REFUSED -- nothing changed",
+                        refusal_class="owner",
+                    )
+        _assert_validate_batch_seals_disjoint_from_record(config, record, action="recycle")
+        _assert_validate_cleanup_journals_disjoint_from_record(
+            config,
+            states,
+            archives,
+            record,
+            action="recycle",
+            writes_finish_journal=True,
+        )
+        # No tolerating target Git registrations here, unlike finish: a
+        # nested linked worktree has to refuse, because a clean would
+        # silently leave it for the next agent.
+        _assert_command_registry_storage(config, states, args)
+        before = _global_rows(states, archives)
+        plan = _recycle_admission(
+            config,
+            record,
+            new_agent=args.to_agent,
+            bases=bases,
+            branches=branches,
+            vcs=vcs,
+            preflight=preflight,
+            allowed_shell=allowed_shell,
+        )
+        if args.dry_run or preflight:
+            output = _recycle_output(
+                record,
+                plan,
+                new_agent=args.to_agent,
+                task=args.task,
+                purpose=args.purpose,
+                dry_run=True,
+                archives=(),
+                summary=None,
+                preflight=preflight,
+            )
+        else:
+            # Archives before the journal: each tar is deterministic and
+            # read back, so a crash here leaves nothing to recover.
+            root = _default_salvage_archive_root(config)
+            archive_entries: list[HandoffIgnoredArchive] = []
+            for name, checkout, repo_path, files in sorted(plan.ignored, key=lambda entry: entry[0]):
+                archived = _archive_ignored_files(
+                    config,
+                    root,
+                    record.machine,
+                    record.slot,
+                    record.generation,
+                    checkout,
+                    repo_path,
+                    files,
+                )
+                archive_entries.append(
+                    HandoffIgnoredArchive(
+                        checkout=name,
+                        archive_root=_as_str(archived["archive_root"], "ignored archive root"),
+                        path=_as_str(archived["path"], "ignored archive path"),
+                        size=_as_int(archived["bytes"], "ignored archive bytes"),
+                        sha256=_as_str(archived["sha256"], "ignored archive sha256"),
+                    )
+                )
+            summary = None
+            if plan.ignored:
+                # A recycle journal is a new kind older readers refuse
+                # anyway, so the per-file list always lives in the
+                # manifest rather than the journal that's copied into
+                # every progress event.
+                summary = _write_ignored_manifest(
+                    config,
+                    root,
+                    record.machine,
+                    record.slot,
+                    record.generation,
+                    "recycle",
+                    [
+                        {
+                            "checkout": name,
+                            "path": entry.path,
+                            "bytes": entry.size,
+                            "sha256": entry.sha256,
+                            "disposition": "archived",
+                        }
+                        for name, _checkout, _path, files in plan.ignored
+                        for entry in files
+                    ],
+                )
+            clean_manifest = _write_recycle_clean_manifest(config, root, record, plan)
+            journal = _recycle_journal_payload(
+                record,
+                plan,
+                new_agent=args.to_agent,
+                task=args.task,
+                purpose=args.purpose,
+                coordinator=coordinator,
+                archives=archive_entries,
+                summary=summary,
+                allowed_shell=allowed_shell,
+                clean_manifest=clean_manifest,
+            )
+            event_writer = _event_writer(config, config.machine)
+            _write_journal(config, journal, event_writer=event_writer)
+            _interrupt_for_test("after-recycle-journal")
+            final_record = _recycle_execute(
+                config,
+                journal,
+                state,
+                vcs=vcs,
+                event_writer=event_writer,
+                action="slot-recycled",
+                recovery_actor=None,
+            )
+            after_states, after_archives = _validate_global_state(config)
+            _assert_only_slot_changed(
+                before, _global_rows(after_states, after_archives), args.slot
+            )
+            output = _recycle_output(
+                record,
+                plan,
+                new_agent=args.to_agent,
+                task=args.task,
+                purpose=args.purpose,
+                dry_run=False,
+                archives=archive_entries,
+                summary=summary,
+            )
+    if final_record is not None:
+        # Outside the locks and non-fatal, as at create: a recycled slot
+        # usually already has its hooks, and the installer says so.
+        checked, results = _run_setup_hook_installers(config, final_record.checkouts)
+        output["setup_hooks"] = {
+            "script": SETUP_HOOKS_SCRIPT,
+            "repositories_checked": checked,
+            "results": [result.to_obj() for result in results],
+        }
+        for result in results:
+            if result.status not in (
+                "ran",
+                "not-run-shared-git-config",
+                "not-run-hooks-already-configured",
+            ):
+                print(
+                    f"hooks: WARNING {result.path} {result.status} ({result.detail}); "
+                    "the slot was recycled without these Git hooks",
+                    file=sys.stderr,
+                )
+    if args.format == "json":
+        print(json.dumps(output, indent=2, sort_keys=True))
+        return 0
+    ignored = _as_mapping(output["ignored"], "recycle ignored")
+    opening = (
+        "preflight: would recycle"
+        if preflight
+        else "dry-run: would recycle"
+        if args.dry_run
+        else "recycled"
+    )
+    print(
+        f"{opening} "
+        f"slot={output['slot']} agent={output['agent']} "
+        f"generation={output['generation']} owner=unbound "
+        f"checkouts={len(_as_list(output['checkouts'], 'recycle checkouts'))}"
+    )
+    for item in _as_list(output["checkouts"], "recycle checkouts"):
+        entry = _as_mapping(item, "recycle checkout")
+        caches = [
+            cache
+            for repo in _as_list(entry["repositories"], "recycle repositories")
+            for cache in _as_list(_as_mapping(repo, "recycle repository")["kept_caches"], "caches")
+        ]
+        ref_age = (
+            f"ref updated {entry['base_ref_updated_at']}, "
+            f"age {entry['base_ref_age_seconds']}s"
+            if entry["base_ref_updated_at"] is not None
+            else "ref age unknown"
+        )
+        print(
+            f"  {entry['name']}: {entry['old_branch']}@{str(entry['old_head'])[:12]} -> "
+            f"{entry['branch']}@{entry['base_sha']} ({entry['base_ref']}, {ref_age})"
+            + (f" keeping {', '.join(str(cache) for cache in caches)}" if caches else "")
+        )
+    print(
+        f"  ignored: {ignored['count']} file(s), {ignored['total_bytes']} bytes"
+        + (" to archive" if args.dry_run or preflight else " archived")
+    )
+    if args.dry_run or preflight:
+        for item in _as_list(ignored["files"], "recycle ignored files"):
+            entry = _as_mapping(item, "recycle ignored file")
+            print(f"    {entry['checkout']}/{entry['path']} {entry['bytes']} bytes")
+        for item in _as_list(output["checkouts"], "recycle checkouts"):
+            entry = _as_mapping(item, "recycle checkout")
+            for raw_repo in _as_list(entry["repositories"], "recycle repositories"):
+                repo = _as_mapping(raw_repo, "recycle repository")
+                for raw_clean in _as_list(repo["clean_list"], "recycle clean list"):
+                    clean = _as_mapping(raw_clean, "recycle clean entry")
+                    print(
+                        f"    clean {repo['name']}/{clean['path']}"
+                        + ("/" if clean["directory"] else "")
+                    )
+        print(
+            "preflight: owner death and slot use were not judged; no archive, "
+            "journal, branch or row was written"
+            if preflight
+            else "dry-run: no archive, journal, branch or row was written"
+        )
+    return 0
 
 
 def _cmd_supersede_handoff(args: argparse.Namespace) -> int:
@@ -68984,7 +73194,7 @@ def _validated_cache_journal(
         _as_str(raw.get("slot"), "cache recovery journal.slot"), "slot"
     )
     kind = _as_str(raw.get("kind"), "cache recovery journal.kind")
-    if kind not in {"create", "import-existing", "finish", "ownerless-agent-remove"}:
+    if kind not in {"create", "import-existing", "finish", "recycle", "ownerless-agent-remove"}:
         raise StateError(f"unsupported cache recovery journal kind {kind!r}")
     return _ValidatedCacheJournal(path, raw, machine, slot)
 
@@ -69012,7 +73222,10 @@ def _cache_slot_for_validated_journal(
         slot_path, _derived_root = _require_create_journal_slot(
             config, slot, slot_type, _raw_create_planned(raw)
         )
-    elif kind in {"import-existing", "finish"}:
+    elif kind in {"import-existing", "finish", "recycle"}:
+        # A recycle's old row names the same checkouts the tree still
+        # holds, and this inspection compares paths and registrations,
+        # never the branch a switched checkout sits on.
         record = _record_from_obj(raw.get("record"), "cache recovery journal.record")
         slot_type = record.slot_type
         if record.slot != slot or record.machine != selected_machine:
@@ -69066,7 +73279,7 @@ def _cache_slot_for_validated_journal(
         raise StateError(f"unsupported cache recovery journal kind {kind!r}")
     journal_layout = (
         _record_layout(config, record)
-        if kind in {"import-existing", "finish"}
+        if kind in {"import-existing", "finish", "recycle"}
         else config.layout
     )
     if journal_layout == "flat" and len(checkouts) > 1:
@@ -74019,6 +78232,117 @@ def _gates_running_in_slots(
     return gates
 
 
+def _assert_no_gate_in_slot(
+    slot: str,
+    slot_path: Path,
+    *,
+    context: str = "admission",
+    proc_root: Path = Path("/proc"),
+) -> None:
+    """Refuse when a gate ticket names ``slot``, or a ticket can't be judged.
+
+    Recycle's gate check, where clean-caches keeps the fail-open scan
+    above: a clean under a gate costs whatever the gate was writing, so
+    an unreadable, malformed or wrongly shaped ticket is indeterminate
+    rather than absent, deferred tickets count beside running and queued
+    ones, and a live ticket counts when its recorded working directory
+    or the process's live one is inside the slot.  A ticket whose process
+    is gone is ignored, and a recorded directory is trusted when the live
+    one can't be read.  There's no process-token scan here: the host-wide
+    census sees any process sitting in the slot, whatever it's called,
+    and a preflight, which skips the census, relies on these tickets
+    alone.  ``context`` picks the refusal's account of what changed,
+    because an execute-time gate may stand over a tree an earlier run
+    already cleaned.
+    """
+
+    if context not in {"admission", "execute"}:
+        raise StateError(f"unknown gate check context {context!r}")
+
+    def indeterminate(path: Path) -> Refusal:
+        if context == "execute":
+            return Refusal(
+                f"a gate admission ticket cannot be read ({path}), so recycle "
+                f"cannot prove no gate uses slot {slot}; the recycle journal "
+                "is preserved and nothing was cleaned by this run. remedy: "
+                "wait for the gate to finish or clear the ticket, then run "
+                "'wrkslots recover'",
+                refusal_class="busy",
+            )
+        return Refusal(
+            f"a gate admission ticket cannot be read ({path}), so recycle "
+            f"cannot prove no gate uses slot {slot}; state: REFUSED -- "
+            "nothing changed. remedy: wait for the gate to finish or clear "
+            "the ticket, then rerun recycle",
+            refusal_class="busy",
+        )
+
+    roots = {slot_path, slot_path.resolve()}
+    base = _gate_admission_dir()
+    for state, folder in (
+        ("running", "runs"),
+        ("queued", "queue"),
+        ("deferred", "deferred"),
+    ):
+        directory = base / folder
+        try:
+            names = sorted(os.listdir(directory))
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise indeterminate(directory) from exc
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = directory / name
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise indeterminate(path) from exc
+            if not isinstance(data, dict):
+                raise indeterminate(path)
+            pid = data.get("pid")
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+                raise indeterminate(path)
+            recorded = data.get("cwd")
+            if "cwd" in data and not isinstance(recorded, str):
+                raise indeterminate(path)
+            if not os.path.lexists(proc_root / str(pid)):
+                continue
+            try:
+                live: Path | None = Path(os.readlink(proc_root / str(pid) / "cwd"))
+            except OSError:
+                live = None
+            if live is None and recorded is None:
+                raise indeterminate(path)
+            candidates = [
+                candidate
+                for candidate in (Path(recorded) if recorded is not None else None, live)
+                if candidate is not None
+            ]
+            if not any(
+                _path_is_within(candidate, root)
+                for candidate in candidates
+                for root in roots
+            ):
+                continue
+            if context == "execute":
+                raise Refusal(
+                    f"slot {slot} has a gate {state} (pid {pid}); the recycle "
+                    "journal is preserved and nothing was cleaned by this "
+                    "run. remedy: wait for the gate to finish, then run "
+                    "'wrkslots recover'",
+                    refusal_class="busy",
+                )
+            raise Refusal(
+                f"slot {slot} has a gate {state} (pid {pid}); recycle "
+                "would clean the tree under it. state: REFUSED -- nothing "
+                "changed. remedy: wait for the gate to finish, then rerun "
+                "recycle",
+                refusal_class="busy",
+            )
+
+
 def _clean_caches_skip_reason(config: Config, cache: CacheDirectory) -> str | None:
     """Why ``clean-caches`` keeps a directory its cache globs selected, if it does.
 
@@ -77580,7 +81904,7 @@ def _effective_git_setting(path: Path, key: str) -> tuple[str, str] | str | None
     try:
         completed = subprocess.run(
             ["git", "-C", str(path), "config", "--show-origin", "--get", key],
-            env=env,
+            env=_local_git_env(env),
             capture_output=True,
             text=True,
             timeout=_IDENTITY_DRIFT_GIT_SECONDS,
@@ -78781,8 +83105,21 @@ def _cmd_status(args: argparse.Namespace) -> int:
     # it on a phased-read retry. The memory limit is restored here, so an
     # in-process caller keeps its own.
     restore_memory_limit = _apply_scan_memory_limit(args)
+    # A slot-scoped read is what a caller judges a recycle from, so
+    # it keeps recycle's boundary (#3137): the whole command, the
+    # configuration load, an unproven scoped index's ordinary
+    # fallback and the storage census included, runs wrkslots' Git
+    # with lazy fetching off and network commands refused. A full
+    # status keeps the Git it always ran.
+    scoped = (
+        getattr(args, "slot", None) is not None
+        and not getattr(args, "all_machines", False)
+    )
+    boundary: contextlib.AbstractContextManager[None] = (
+        _no_git_network("status --slot") if scoped else contextlib.nullcontext()
+    )
     try:
-        with _tearing_down_pidns_scope(
+        with boundary, _tearing_down_pidns_scope(
             verbose=bool(getattr(args, "verbose", False))
         ):
             return contextvars.copy_context().run(_cmd_status_in_context, args)
@@ -79422,19 +83759,26 @@ def _expand_containing_refs_sidecar(
 
 
 def _expand_finish_sidecars(config: Config, journal: Mapping[str, object]) -> None:
-    """Restore every sidecarred inventory in one finish journal (#1757)."""
+    """Restore every sidecarred inventory in one finish or recycle journal (#1757).
 
-    if not isinstance(journal, dict) or journal.get("kind") != "finish":
+    A recycle embeds the old row and later its final one, so it needs the
+    same treatment: an unexpanded sidecar key would load as an unknown
+    checkout field beside a truncated ref list.
+    """
+
+    if not isinstance(journal, dict) or journal.get("kind") not in {"finish", "recycle"}:
         return
-    record_map = journal.get("record")
-    if isinstance(record_map, dict):
-        checkouts = record_map.get("checkouts")
-        if isinstance(checkouts, list):
-            for checkout_obj in checkouts:
-                if isinstance(checkout_obj, dict):
-                    _expand_containing_refs_sidecar(
-                        config, checkout_obj, "finish journal.record checkout"
-                    )
+    kind = journal.get("kind")
+    for record_key in ("record", "final_record"):
+        record_map = journal.get(record_key)
+        if isinstance(record_map, dict):
+            checkouts = record_map.get("checkouts")
+            if isinstance(checkouts, list):
+                for checkout_obj in checkouts:
+                    if isinstance(checkout_obj, dict):
+                        _expand_containing_refs_sidecar(
+                            config, checkout_obj, f"{kind} journal.{record_key} checkout"
+                        )
     salvage_list = journal.get("salvage")
     if isinstance(salvage_list, list):
         for salvage_entry in salvage_list:
@@ -79467,18 +83811,19 @@ def _finish_journals_equal(
 def _shrink_finish_journal(
     config: Config, payload: Mapping[str, object]
 ) -> dict[str, object]:
-    """The on-disk form of one finish journal (#1757): side files first."""
+    """The on-disk form of one finish or recycle journal (#1757): side files first."""
 
-    if payload.get("kind") != "finish":
+    if payload.get("kind") not in {"finish", "recycle"}:
         return dict(payload)
     shrunk: dict[str, object] = json.loads(json.dumps(payload))
-    record_obj = shrunk.get("record")
-    if isinstance(record_obj, dict):
-        checkouts_obj = record_obj.get("checkouts")
-        if isinstance(checkouts_obj, list):
-            for checkout_obj in checkouts_obj:
-                if isinstance(checkout_obj, dict):
-                    _sidecar_containing_refs(config, checkout_obj)
+    for record_key in ("record", "final_record"):
+        record_obj = shrunk.get(record_key)
+        if isinstance(record_obj, dict):
+            checkouts_obj = record_obj.get("checkouts")
+            if isinstance(checkouts_obj, list):
+                for checkout_obj in checkouts_obj:
+                    if isinstance(checkout_obj, dict):
+                        _sidecar_containing_refs(config, checkout_obj)
     salvage_obj = shrunk.get("salvage")
     if isinstance(salvage_obj, list):
         for salvage_entry in salvage_obj:
@@ -80315,18 +84660,20 @@ def _declared_initialized_submodules(checkout: Path) -> tuple[Path, ...]:
                 text=True,
                 capture_output=True,
                 check=False,
-                env={
-                    key: value
-                    for key, value in os.environ.items()
-                    if not key.startswith("GIT_")
-                }
-                | {
-                    "LC_ALL": "C",
-                    "GIT_CONFIG_NOSYSTEM": "1",
-                    "GIT_CONFIG_GLOBAL": "/dev/null",
-                    "GIT_CONFIG_SYSTEM": "/dev/null",
-                    "GIT_NO_REPLACE_OBJECTS": "1",
-                },
+                env=_local_git_env(
+                    {
+                        key: value
+                        for key, value in os.environ.items()
+                        if not key.startswith("GIT_")
+                    }
+                    | {
+                        "LC_ALL": "C",
+                        "GIT_CONFIG_NOSYSTEM": "1",
+                        "GIT_CONFIG_GLOBAL": "/dev/null",
+                        "GIT_CONFIG_SYSTEM": "/dev/null",
+                        "GIT_NO_REPLACE_OBJECTS": "1",
+                    }
+                ),
             )
         except OSError as exc:
             raise Refusal(
@@ -81206,11 +85553,17 @@ def _assert_validate_cleanup_journals_disjoint_from_record(
     action: str,
     recover_dead_actors: bool = True,
     tolerate_foreign_scoped: bool = False,
+    writes_finish_journal: bool = False,
 ) -> None:
     """Allow a slot-local action beside only an exact disjoint cleanup.
 
     A lock-free caller passes ``recover_dead_actors=False`` (#2352): see
-    ``_assert_no_journal``.
+    ``_assert_no_journal``.  A caller that writes this machine's one
+    ACTIVE journal itself passes ``writes_finish_journal=True``, as
+    removal does: recycle writes that singleton too, so a dead finish
+    standing there must refuse it rather than be stepped past,
+    overwritten and then cleared (#1598).  Recycle refuses any seal
+    before it gets here, so the seal branch below never serves it.
     """
 
     loaded = _load_validate_batch_seal_journal(config)
@@ -81220,6 +85573,7 @@ def _assert_validate_cleanup_journals_disjoint_from_record(
             target_slot=record.slot,
             recover_dead_actors=recover_dead_actors,
             tolerate_foreign_scoped=tolerate_foreign_scoped,
+            writes_finish_journal=writes_finish_journal,
         )
         return
     _seal_path, _seal_raw, targets = loaded
@@ -121731,6 +126085,21 @@ def _cmd_recover(
                 coordinator,
                 abort_import=args.abort_import,
             )
+        elif kind == "recycle":
+            if args.abort_create:
+                raise Refusal(
+                    "--abort-create applies only to create journals; a recycle "
+                    "resumes, because its clean can't be undone"
+                )
+            _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
+            _recover_recycle(
+                config,
+                path,
+                raw,
+                state,
+                coordinator,
+                retry_running_hook=args.retry_running_hook,
+            )
         elif kind == "finish":
             if args.retry_running_hook or args.abort_create:
                 raise Refusal(
@@ -122472,7 +126841,7 @@ def _build_parser() -> argparse.ArgumentParser:
 Read-only: status, doctor, audit, import-existing without --apply, and
 clean-caches without --only or --yes. unpushed refreshes remote-tracking refs
 but does not mutate registry state.
-Mutating: init, create, register, import-existing --apply, adopt, transfer-owner,
+Mutating: init, create, register, import-existing --apply, adopt, transfer-owner, recycle,
 supersede-handoff, recover-unbound-owner, relocate-repository --apply, heartbeat, hold, unhold,
 clean-caches deletion, finish,
 write-handoff, release, read-handoff, retire-pending, remove,
@@ -122837,7 +127206,14 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "journal is listed with its slot, kind, schema, actor PID, liveness (start-time "
             "identity proof) and exact recover command; a live actor reads IN-PROGRESS, a dead "
             "one INTERRUPTED. The JSON form carries them under interrupted_journals, the "
-            "documented warning field watchers alert on; the exit stays 0 for a readable "
+            "documented warning field watchers alert on, and every report carries "
+            "recycle_target: a validated recycle journal's machine, previous agent, "
+            "generation and task, new agent, task and purpose, and each checkout's old "
+            "branch and head beside its new branch, base ref and exact base commit, so "
+            "a caller can prove the journal is its own before recovering it; every "
+            "other journal reports null there, an unreadable one with a null slot and "
+            "kind as well (#3137). A --slot read does no network of its own, lazy Git "
+            "fetching included. The exit stays 0 for a readable "
             "roster (2 for a partial scan). A live-owned slot's present nested registrations "
             "are nested_worktrees rows, not inconsistencies, and an ENOENT one is "
             "nested-registration-absent (#2790). A diagnosis never authorizes deletion."
@@ -123841,6 +128217,128 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "(required with --reopen)",
     )
     transfer.set_defaults(handler=_cmd_transfer_owner)
+
+    recycle = subparsers.add_parser(
+        "recycle",
+        help="hand a dead agent's slot to a new agent, keeping its caches",
+        description=(
+            "Start a new generation in the slot a dead agent left, without paying for a "
+            "fresh one. The recorded owner must be bound and provably dead, and the slot "
+            "must be an agent slot with Git checkouts, no hold, no gate running or queued "
+            "in it, nothing using it, no nested or unlisted worktree, and no handoff left "
+            "in the tree. Recycle does no network of its own, so fetch the recorded "
+            "remote and its submodules first, because a submodule whose base "
+            "commit isn't local refuses at admission, an unpopulated one sharing "
+            "would fill included: finish's per-commit accounting "
+            "then classifies every commit "
+            "against the local remote-tracking refs exactly as they stand, and a commit "
+            "those refs don't account for refuses with no discard option. Dirty or "
+            "untracked work in any checkout or submodule refuses too. Gitignored files "
+            "outside the caches go to a verified tar with a manifest, each repository is "
+            "cleaned around its concrete cache directories and provisioned symlinks "
+            "(symlinks are never followed), and each checkout takes a fresh branch at its "
+            "recorded landed ref. The post-provision hooks run again, and the row comes "
+            "back unbound with no handoff, ready to adopt. A crash leaves a recycle "
+            "journal that 'wrkslots recover' resumes; the clean can't be undone, so "
+            "there's no abort. --dry-run runs the whole plan and stops before the "
+            "archives, printing the manifest the real run would write: the exact base "
+            "commit each checkout would take, when its local ref last moved and how old "
+            "that move is, and the clean list. --preflight judges everything except "
+            "owner death and slot use, so it can run while the lane is still alive; it "
+            "writes no archive, journal, branch or row and refreshes no refs, and the "
+            "real run's admission stays the judge because "
+            "the lane can dirty the tree in between. The --allow-shell-* flags name the "
+            "one pane shell generation the caller recorded, whose working directory and "
+            "mount-table references the host-wide census then doesn't count as slot use."
+        ),
+        epilog=(
+            "Examples:\n"
+            "  wrkslots recycle slot01 --agent codex-1 --to-agent muse-2 --task task-456 \\\n"
+            "    --purpose 'fix the parser again' --expected-generation 1 \\\n"
+            "    --coordinator-authorized --coordinator-pid PID --dry-run --json\n"
+            "  wrkslots recycle slot01 --agent codex-1 --to-agent muse-2 --task task-456 \\\n"
+            "    --purpose 'fix the parser again' --expected-generation 1 \\\n"
+            "    --coordinator-authorized --coordinator-pid PID \\\n"
+            "    --base product=refs/remotes/origin/main --branch product=muse-2/parser"
+        ),
+        formatter_class=_HelpFormatter,
+    )
+    recycle.add_argument("slot", help="active agent slot whose owner died")
+    recycle.add_argument(
+        "--agent", required=True, metavar="AGENT", help="agent name already recorded on the slot"
+    )
+    recycle.add_argument(
+        "--to-agent", required=True, metavar="AGENT",
+        help="agent the new generation belongs to; it must own no other active agent slot",
+    )
+    recycle.add_argument("--task", required=True, metavar="TASK", help="task of the new generation")
+    recycle.add_argument(
+        "--purpose", required=True, metavar="TEXT", help="what the new generation is for"
+    )
+    recycle.add_argument(
+        "--expected-generation", type=int, required=True, metavar="N",
+        help="current slot generation; refuses stale callers",
+    )
+    recycle.add_argument(
+        "--coordinator-authorized", action="store_true",
+        help="record that the coordinator authorized this recycle (required)",
+    )
+    recycle.add_argument(
+        "--coordinator-pid", type=int, required=True, metavar="PID",
+        help="live invoking coordinator PID, recorded in the journal and the event; the "
+        "slot's original coordinator lease stays",
+    )
+    recycle.add_argument(
+        "--base", action="append", metavar="CHECKOUT=REF",
+        help="start ref for one checkout, resolved from the local refs as they stand "
+        "(repeatable; default: the checkout's recorded landed ref; fetch first if it "
+        "should move)",
+    )
+    recycle.add_argument(
+        "--branch", action="append", metavar="CHECKOUT=BRANCH",
+        help="fresh local branch for one checkout, which must not exist (repeatable; "
+        "default: <to-agent>/<slot>-g<new generation>, with the checkout name appended when a slot holds several)",
+    )
+    recycle.add_argument(
+        "--dry-run", action="store_true",
+        help="prove the whole plan and print its manifest, the exact base commit, its "
+        "local ref's last move and age, and the clean list included; write no archive, "
+        "journal, branch or row, and fetch nothing",
+    )
+    recycle.add_argument(
+        "--preflight", action="store_true",
+        help="judge everything except owner death and slot use, so it can run while the "
+        "lane is still alive; write no archive, journal, branch or row, and fetch "
+        "nothing. An unbound or indeterminate owner still "
+        "refuses, and it can't be combined with --dry-run",
+    )
+    recycle.add_argument(
+        "--allow-shell-pid", type=int, metavar="PID",
+        help="pid of the recorded pane shell; the five --allow-shell-* flags name one "
+        "shell generation together, and the census then doesn't count that "
+        "generation's working directory or mount-table references as slot use",
+    )
+    recycle.add_argument(
+        "--allow-shell-start-ticks", type=int, metavar="N",
+        help="start ticks of the recorded pane shell generation (see --allow-shell-pid)",
+    )
+    recycle.add_argument(
+        "--allow-shell-boot-id", metavar="UUID",
+        help="boot id of the recorded pane shell generation (see --allow-shell-pid)",
+    )
+    recycle.add_argument(
+        "--allow-shell-executable-device", type=int, metavar="N",
+        help="device of the recorded pane shell's executable (see --allow-shell-pid)",
+    )
+    recycle.add_argument(
+        "--allow-shell-executable-inode", type=int, metavar="N",
+        help="inode of the recorded pane shell's executable (see --allow-shell-pid)",
+    )
+    recycle.add_argument(
+        "--json", action="store_true",
+        help="print the plan or the result as JSON on stdout, refusals included",
+    )
+    recycle.set_defaults(handler=_cmd_recycle)
 
     supersede = subparsers.add_parser(
         "supersede-handoff",
@@ -126099,7 +130597,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--slot",
         metavar="SLOT",
         help=(
-            "select one exact interrupted create or finish when multiple scoped "
+            "select one exact interrupted create, finish or recycle when multiple scoped "
             "journals exist; other recovery kinds remain selected by their singleton journal"
         ),
     )
@@ -126219,7 +130717,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
     create_recovery.add_argument(
         "--retry-running-hook",
         action="store_true",
-        help="after inspection, rerun a hook whose journal status is ambiguously 'running'",
+        help="after inspection, rerun a create or recycle hook whose journal status is ambiguously 'running'",
     )
     create_recovery.add_argument(
         "--abort-create",
@@ -126466,9 +130964,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         # A whole-command abort of the absent-validation-row recovery
         # before its handler could emit rows (config or input refused)
-        # still owes a JSON consumer its typed refusal (#2104).
+        # still owes a JSON consumer its typed refusal (#2104), and so
+        # does a refused recycle, whose caller branches on the class.
         if (
-            getattr(args, "command", None) == "recover-absent-validate-rows"
+            getattr(args, "command", None) in {"recover-absent-validate-rows", "recycle"}
             and getattr(args, "format", None) == "json"
             and not exc.absent_rows_emitted
             and not isinstance(exc, (_JournalBusy, _LockBusy))

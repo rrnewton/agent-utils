@@ -217,7 +217,7 @@ fn branch_of(checkout: &Path) -> Result<String> {
     Ok(branch)
 }
 
-fn remote_url_sha256(checkout: &Path, remote: &str) -> Result<String> {
+pub(crate) fn remote_url_sha256(checkout: &Path, remote: &str) -> Result<String> {
     validate_remote(remote)?;
     let (code, stdout, _stderr) = git_raw(
         checkout,

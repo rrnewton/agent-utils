@@ -21,7 +21,7 @@
 //! (`kind: generation`) has a `relation` to the one before it: `start`, `adopt`, `resume`
 //! (revived on the same session), `fresh` (revived on another or no session), `revived` (a named
 //! revive brought an absent name back, with no predecessor proved), `rebound` (the record's
-//! session changed in place), `turnover`, `fresh-after-restore`, `session-transferred`,
+//! session changed in place), `turnover`, `replaced` (a new task in a fresh session, which begins a new line), `fresh-after-restore`, `session-transferred`,
 //! `takeover` or `handback`. A `line` groups the generations of one continuous piece of work;
 //! `start` begins a new one, so a reused name does not run two unrelated agents together, and
 //! the current line is the last usable entry of the name's own file in append order, never the
@@ -412,6 +412,8 @@ pub enum Action {
     Bind(String),
     /// `retire-stale-registration NAME`: the record is archived without stopping anything.
     Retire(String),
+    /// `replace NAME`: the session ends and a fresh one starts a new task (#3137).
+    Replace(String, Option<String>),
 }
 
 impl Action {
@@ -427,6 +429,9 @@ impl Action {
             | Self::Retire(name)
             | Self::Revive(Some(name)) => Some(vec![name.clone()]),
             Self::Rename(from, to) => Some(vec![from.clone(), to.clone()]),
+            Self::Replace(name, new) => {
+                Some(std::iter::once(name.clone()).chain(new.clone()).collect())
+            }
             Self::Revive(None) | Self::Restore => None,
         }
     }
@@ -636,6 +641,25 @@ impl Observation {
         if self.before.problem.is_some() || after.problem.is_some() {
             return Vec::new();
         }
+        if let Action::Replace(from, Some(to)) = &self.action {
+            return match (
+                self.before.states.get(from),
+                after.states.get(from),
+                after.states.get(to),
+            ) {
+                (
+                    Some(RecordState::Present(old)),
+                    Some(RecordState::Absent),
+                    Some(RecordState::Present(new)),
+                ) if old.token != new.token => {
+                    vec![
+                        ended_entry(from, old, "replaced"),
+                        generation_entry(to, new, "replaced", Some(old)),
+                    ]
+                }
+                _ => Vec::new(),
+            };
+        }
         if let Action::Rename(from, to) = &self.action {
             return match (
                 self.before.states.get(from),
@@ -726,6 +750,14 @@ impl Observation {
                     RecordState::Present(old),
                     RecordState::Present(new),
                 ) => revive(&mut planned, old, new),
+                (Action::Replace(_, _), RecordState::Present(old), RecordState::Present(new))
+                    if old.token != new.token =>
+                {
+                    // The old session was ended on purpose, not lost, and
+                    // the new one is another task rather than a revival.
+                    planned.push(ended_entry(name, old, "replaced"));
+                    planned.push(generation_entry(name, new, "replaced", Some(old)));
+                }
                 _ => {}
             }
         }
@@ -925,7 +957,9 @@ fn line_for(
         }
     }
     match (kind, relation) {
-        ("generation", "start") => new_line(),
+        // A replaced lane is working on something else, so its history
+        // must not run the two tasks together (#3137).
+        ("generation", "start" | "replaced") => new_line(),
         ("generation", "adopt") => {
             let last_session = entries
                 .iter()

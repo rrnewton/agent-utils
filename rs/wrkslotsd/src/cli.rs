@@ -1327,7 +1327,7 @@ pub(crate) enum Lifecycle {
         /// With --coordinator-pid and --slot: resume that slot's finish journal as its assigned owner (owner in the invoking ancestry and equal to the recorded owner; the coordinator is recorded by identity, mirroring create's self-binding rule)
         #[arg(long, value_name = "PID")]
         owner_pid: Option<i64>,
-        /// Select one exact interrupted create or finish
+        /// Select one exact interrupted create, finish or recycle when multiple scoped journals exist; other recovery kinds remain selected by their singleton journal
         #[arg(long, value_name = "SLOT")]
         slot: Option<String>,
         /// Required when starting ownerless validation cleanup
@@ -1339,7 +1339,13 @@ pub(crate) enum Lifecycle {
         /// Discard a stale image copy of an interrupted image-backed removal
         #[arg(long)]
         discard_stale_image_copy: bool,
-        /// Discard an interrupted import-existing journal
+        /// After inspection, rerun a create or recycle hook whose journal status is ambiguously 'running'
+        #[arg(long, conflicts_with_all = ["abort_create", "abort_import"])]
+        retry_running_hook: bool,
+        /// After inspection, remove an incomplete create's unchanged worktrees and branches
+        #[arg(long, conflicts_with = "abort_import")]
+        abort_create: bool,
+        /// Discard an interrupted import-existing journal whose ACTIVE row was never published; no files are changed
         #[arg(long)]
         abort_import: bool,
         /// Compatibility spelling for an ownerless validate-fresh worktree
@@ -1540,6 +1546,68 @@ pub(crate) enum Lifecycle {
         /// Record gitignored files outside the caches as discarded (#1686)
         #[arg(long)]
         discard_ignored: bool,
+        /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Machine shard override (else WRKSLOTS_MACHINE, else the configured machine)
+        #[arg(long, value_name = "NAME")]
+        machine: Option<String>,
+    },
+    /// Hand a dead agent's slot to a new agent, keeping its caches (writer; fixture registries only until cutover)
+    Recycle {
+        /// Active agent slot whose owner died
+        slot: String,
+        /// Agent name already recorded on the slot
+        #[arg(long, value_name = "AGENT")]
+        agent: String,
+        /// Agent the new generation belongs to; it must own no other active agent slot
+        #[arg(long, value_name = "AGENT")]
+        to_agent: String,
+        /// Task of the new generation
+        #[arg(long, value_name = "TASK")]
+        task: String,
+        /// What the new generation is for
+        #[arg(long, value_name = "TEXT")]
+        purpose: String,
+        /// Current slot generation; refuses stale callers
+        #[arg(long, value_name = "N")]
+        expected_generation: i64,
+        /// Record that the coordinator authorized this recycle (required)
+        #[arg(long)]
+        coordinator_authorized: bool,
+        /// Live invoking coordinator PID, recorded in the journal and the event; the slot's original coordinator lease stays
+        #[arg(long, value_name = "PID")]
+        coordinator_pid: i64,
+        /// Start ref for one checkout, resolved from the local refs as they stand (repeatable; default: the checkout's recorded landed ref; recycle fetches nothing, so fetch the remote and its submodules first if it should move)
+        #[arg(long, value_name = "CHECKOUT=REF")]
+        base: Vec<String>,
+        /// Fresh local branch for one checkout, which must not exist (repeatable; default: <to-agent>/<slot>-g<new generation>, with the checkout name appended when a slot holds several)
+        #[arg(long, value_name = "CHECKOUT=BRANCH")]
+        branch: Vec<String>,
+        /// Prove the whole plan and print its manifest, the exact base commit and its local ref's last move and age included; write no archive, journal, branch or row, and fetch nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Judge everything except owner death and slot use, so a coordinator hears the refusals while the old lane still runs; write no archive, journal, branch or row, and fetch nothing
+        #[arg(long)]
+        preflight: bool,
+        /// The pane shell that may sit in the slot: its process id (the five --allow-shell-* flags name one shell and go together)
+        #[arg(long, value_name = "PID", allow_negative_numbers = true)]
+        allow_shell_pid: Option<i64>,
+        /// The allowed pane shell's start time in clock ticks after boot
+        #[arg(long, value_name = "N", allow_negative_numbers = true)]
+        allow_shell_start_ticks: Option<i64>,
+        /// The boot the allowed pane shell started in
+        #[arg(long, value_name = "UUID")]
+        allow_shell_boot_id: Option<String>,
+        /// The filesystem device of the allowed pane shell's running executable image
+        #[arg(long, value_name = "N", allow_negative_numbers = true)]
+        allow_shell_executable_device: Option<i64>,
+        /// The inode of the allowed pane shell's running executable image
+        #[arg(long, value_name = "N", allow_negative_numbers = true)]
+        allow_shell_executable_inode: Option<i64>,
+        /// Print the plan or the result as JSON on stdout, refusals included
+        #[arg(long)]
+        json: bool,
         /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
         #[arg(long, value_name = "DIR")]
         root: Option<PathBuf>,
@@ -1865,6 +1933,7 @@ const PY_IDENTITY: &[&str] = &[
     "recover-ownerless-agent-clone",
     "recover-ownerless-agent-worktree",
     "recover-unbound-owner",
+    "recycle",
     "register",
     "release",
     "remove",
@@ -2296,7 +2365,9 @@ pub(crate) fn parse_relay_command(raw_arguments: &[String]) -> Result<Command, S
 /// `rebuild` writes only the disposable observer index named on its
 /// command line, from an explicit events directory, and loads no
 /// project configuration. Report-only forms (`freeze status`,
-/// reap/reclaim without `--apply`) stay readers.
+/// reap/reclaim without `--apply`, `recycle --dry-run`/`--preflight`) stay readers:
+/// a dry run fetches under the mutation locks, as `unpushed` does, but
+/// it writes no registry state.
 pub(crate) fn reservation_writer_verb(command: &Command) -> Option<&'static str> {
     match command {
         Command::Writers(Writers::ImageSetDefault { .. }) => Some("image-set-default"),
@@ -2395,6 +2466,9 @@ pub(crate) fn reservation_writer_verb(command: &Command) -> Option<&'static str>
         Command::Lifecycle(Lifecycle::Create { .. }) => Some("create"),
         Command::Lifecycle(Lifecycle::CreateText { .. }) => Some("create-text"),
         Command::Lifecycle(Lifecycle::Finish { .. }) => Some("finish"),
+        Command::Lifecycle(Lifecycle::Recycle {
+            dry_run, preflight, ..
+        }) => (!*dry_run && !*preflight).then_some("recycle"),
         Command::Lifecycle(Lifecycle::EnsureStates { .. }) => Some("ensure-states"),
         Command::Lifecycle(Lifecycle::Register { .. }) => Some("register"),
         Command::Lifecycle(Lifecycle::SupersedeHandoff { .. }) => Some("supersede-handoff"),
@@ -4332,6 +4406,8 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 coordinator_authorized,
                 discard_partial,
                 discard_stale_image_copy,
+                retry_running_hook,
+                abort_create,
                 abort_import,
                 legacy_validate_checkout,
                 ownerless_validate_checkout,
@@ -4353,6 +4429,8 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                     coordinator_authorized,
                     discard_partial,
                     discard_stale_image_copy,
+                    retry_running_hook,
+                    abort_create,
                     abort_import,
                     legacy_validate_checkout.as_deref(),
                     ownerless_validate_checkout.as_deref(),
@@ -4533,6 +4611,62 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                         return 1;
                     }
                 }
+            }
+            Lifecycle::Recycle {
+                slot,
+                agent,
+                to_agent,
+                task,
+                purpose,
+                expected_generation,
+                coordinator_authorized,
+                coordinator_pid,
+                base,
+                branch,
+                dry_run,
+                preflight,
+                allow_shell_pid,
+                allow_shell_start_ticks,
+                allow_shell_boot_id,
+                allow_shell_executable_device,
+                allow_shell_executable_inode,
+                json,
+                root,
+                machine,
+            } => {
+                // recycle_command renders the whole Python outcome --
+                // typed refusals, busy shapes and exit codes (0/3/75)
+                // included -- with each stream already newline-ended,
+                // so this arm prints both streams exactly, with no
+                // `wrkslotsd:` prefix and no added newline. main.rs
+                // has restored SIGPIPE, as for create-text.
+                let outcome = crate::recycle_write::recycle_command(
+                    root.as_deref(),
+                    machine.as_deref(),
+                    crate::recycle_write::RecycleArgs {
+                        slot,
+                        agent,
+                        to_agent,
+                        task,
+                        purpose,
+                        expected_generation,
+                        coordinator_authorized,
+                        coordinator_pid,
+                        base,
+                        branch,
+                        dry_run,
+                        preflight,
+                        allow_shell_pid,
+                        allow_shell_start_ticks,
+                        allow_shell_boot_id,
+                        allow_shell_executable_device,
+                        allow_shell_executable_inode,
+                    },
+                    json,
+                );
+                print!("{}", outcome.stdout);
+                eprint!("{}", outcome.stderr);
+                return u8::try_from(outcome.exit).unwrap_or(1);
             }
             Lifecycle::EnsureStates { root, machine } => {
                 match crate::ensure_states::ensure_states(root.as_deref(), machine.as_deref()) {
