@@ -9,6 +9,12 @@
 //! express. A unit file gets a drop-in that replaces `ExecStart=` (and sets `AGENTCTL_HOME`),
 //! followed by a daemon reload and a restart.
 //!
+//! A bridge's outbound helper stays in its own `bridge.json`, and only a caller that plans an
+//! [`OutboundMove`] — a team pin, for a helper the snapshots own — changes it (#3109). That write
+//! rides the unit's own transaction: backed up before the unit changes, made after a transient
+//! bridge stops or just before a unit-file bridge restarts, proved by the new bridge starting, and
+//! put back before the old unit starts again when anything fails.
+//!
 //! Unless `allow_reload` (#2441) nothing runs a user-manager daemon-reload. systemd applies a changed
 //! drop-in to a loaded unit only after a reload (systemd.unit(5)), and an active service is
 //! always loaded, so a unit-file service whose drop-in must change, or for which systemd already
@@ -72,6 +78,32 @@ pub type PinCheck =
 pub type DeferCheck =
     std::sync::Arc<dyn Fn(&dyn Host, &Service) -> Result<Option<String>, String> + Send + Sync>;
 
+/// One bridge's outbound helper, moved with its unit (#3109).
+///
+/// Only `services team-pin` plans these, and only for a helper the
+/// services snapshots own. A plain refresh and a turnover leave
+/// `bridge.json` alone, as they always have. The bridge runtime
+/// seals its helper at startup and refuses a path that is not
+/// canonical as written, so `new` and `rollback` are canonical
+/// real snapshot files, never a team's `current` link; `old` is
+/// the spelling `bridge.json` held at the census, which may itself
+/// be that link, and the rollback therefore names the real file
+/// the old spelling resolved to rather than restoring a path the
+/// old bridge could not start from.
+#[derive(Clone, Debug)]
+pub struct OutboundMove {
+    /// The bridge's state directory, holding `bridge.json`.
+    pub bridge_state: PathBuf,
+    /// The executable `bridge.json` named at the census.
+    pub old: PathBuf,
+    /// The pinned snapshot's helper, canonical and proved.
+    pub new: PathBuf,
+    /// What a rollback names: the old helper's canonical real file
+    /// when it still proves, else `new`, because an old bridge on a
+    /// newer helper beats a bridge that cannot start.
+    pub rollback: PathBuf,
+}
+
 /// What `services refresh` was asked to do.
 #[derive(Clone)]
 pub struct RefreshOptions {
@@ -112,6 +144,12 @@ pub struct RefreshOptions {
     /// default: no path reloads, not even a rollback, and such a unit is skipped unchanged and
     /// named (fail closed).
     pub allow_reload: bool,
+    /// Bridge outbound helpers to move with their units, by unit
+    /// name (#3109). Empty for a plain refresh and a turnover. A
+    /// bridge named here restarts even when its binary and plugin
+    /// home already run the snapshot, because the running bridge
+    /// sealed the old helper and only a restart loads the new one.
+    pub outbound_moves: BTreeMap<String, OutboundMove>,
 }
 
 /// How long a restarted service must stay up and healthy before it counts as refreshed.
@@ -1350,6 +1388,14 @@ pub fn refresh(
     let mut notify_details: BTreeMap<String, NotifyDetails> = BTreeMap::new();
     for service in ordered {
         let mut entry = row(service, snapshot, host);
+        if let Some(outbound) = options.outbound_moves.get(&service.unit) {
+            entry["outbound_helper"] = json!({
+                "bridge_state": outbound.bridge_state,
+                "old": outbound.old,
+                "new": outbound.new,
+                "rollback": outbound.rollback,
+            });
+        }
         let label = format!("{} ({})", service.unit, service.kind.label());
         let old = format!(
             "{} {}",
@@ -1470,7 +1516,11 @@ pub fn refresh(
                         Some(Err(error)) => Some(error.clone()),
                         _ => None,
                     };
-                    if current && executable_current && plugin_error.is_some() {
+                    if current
+                        && executable_current
+                        && plugin_error.is_some()
+                        && !options.outbound_moves.contains_key(&service.unit)
+                    {
                         let error = plugin_error.as_deref().expect("checked above");
                         planned = Err(format!("{error}, so it cannot count as current").into());
                     } else {
@@ -1483,8 +1533,14 @@ pub fn refresh(
                                 .run_plugin_home()
                                 .is_some_and(|definition| same_file(home, &definition))
                         });
-                        if current && executable_current && !plugin_drift {
-                            if options.force {
+                        if current && executable_current && !plugin_drift && plugin_error.is_none()
+                        {
+                            // A helper move restarts a current bridge
+                            // too (#3109): the running process sealed
+                            // the old helper, so rewriting bridge.json
+                            // without a restart would claim a helper
+                            // nothing loads.
+                            if options.force || options.outbound_moves.contains_key(&service.unit) {
                                 planned = plan(
                                     service,
                                     snapshot,
@@ -1603,9 +1659,10 @@ pub fn refresh(
         entry["reload"] = json!(if reload { "daemon-reload" } else { "none" });
         if options.dry_run {
             entry["action"] = json!("would-refresh");
-            entry["commands"] = json!(plan_commands(&plan, reload));
+            let commands = plan_commands(&plan, reload, options.outbound_moves.get(&service.unit));
+            entry["commands"] = json!(commands);
             text.push_str(&format!("{label}: {old} -> {new} (dry run)\n"));
-            for command in plan_commands(&plan, reload) {
+            for command in commands {
                 text.push_str(&format!("    {command}\n"));
             }
             rows.push(entry);
@@ -1822,20 +1879,33 @@ fn wait_for_idle_headless(host: &dyn Host, service: &Service, wait: Duration) ->
     }
 }
 
-/// The shell commands a plan runs, for a dry run.
-fn plan_commands(plan: &Plan, reload: bool) -> Vec<String> {
+/// The shell commands a plan runs, for a dry run. A helper move
+/// shows where it really lands (#3109): after a transient bridge
+/// stops, and just before a unit-file bridge restarts.
+fn plan_commands(plan: &Plan, reload: bool, outbound: Option<&OutboundMove>) -> Vec<String> {
     let unit = &plan.service.unit;
+    let helper = outbound.map(|outbound| {
+        format!(
+            "point {} outbound helper at {}",
+            outbound.bridge_state.join("bridge.json").display(),
+            outbound.new.display()
+        )
+    });
     match &plan.method {
-        Method::Transient { forward, check, .. } => vec![
-            format!("systemd-run --user {}", shell_line(check)),
-            format!(
-                "systemctl --user stop {}",
-                shell_quote(&check_unit_name(unit))
-            ),
-            format!("systemctl --user stop {}", shell_quote(unit)),
-            format!("systemctl --user reset-failed {}", shell_quote(unit)),
-            format!("systemd-run --user {}", shell_line(forward)),
-        ],
+        Method::Transient { forward, check, .. } => {
+            let mut commands = vec![
+                format!("systemd-run --user {}", shell_line(check)),
+                format!(
+                    "systemctl --user stop {}",
+                    shell_quote(&check_unit_name(unit))
+                ),
+                format!("systemctl --user stop {}", shell_quote(unit)),
+                format!("systemctl --user reset-failed {}", shell_quote(unit)),
+            ];
+            commands.extend(helper);
+            commands.push(format!("systemd-run --user {}", shell_line(forward)));
+            commands
+        }
         Method::DropIn {
             path,
             content,
@@ -1868,6 +1938,7 @@ fn plan_commands(plan: &Plan, reload: bool) -> Vec<String> {
             if reload {
                 commands.push("systemctl --user daemon-reload".to_owned());
             }
+            commands.extend(helper);
             commands.push(format!("systemctl --user restart {}", shell_quote(unit)));
             commands
         }
@@ -1900,22 +1971,201 @@ struct Failure {
     changed: bool,
 }
 
+/// The bridge's own state lock, held only while `bridge.json` is
+/// read and rewritten (#3109). The running bridge and the chat
+/// commands that amend its configuration take the same lock for
+/// the same instant, so a grant landing during a deploy either
+/// lands before the read and survives whole, or after the write.
+/// Holding it across the restart would block the bridge that has
+/// to prove itself, so nothing here does.
+fn bridge_state_lock(outbound: &OutboundMove) -> Result<agent_queue::fsio::HeldLock, String> {
+    let lock = crate::agent::open_private_lock(
+        &outbound.bridge_state.join(".state.lock"),
+        "chat state lock",
+    )
+    .map_err(|error| error.to_string())?;
+    fs2::FileExt::lock_exclusive(&lock)
+        .map_err(|error| format!("{}: {error}", outbound.bridge_state.display()))?;
+    Ok(agent_queue::fsio::HeldLock::new(lock))
+}
+
+fn read_bridge_json(outbound: &OutboundMove) -> Result<(Vec<u8>, Value), String> {
+    let path = outbound.bridge_state.join("bridge.json");
+    let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let document: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("{} is not JSON: {error}", path.display()))?;
+    Ok((bytes, document))
+}
+
+fn bridge_helper(document: &Value) -> Option<&str> {
+    document["config"]["outbound_command"]["executable"].as_str()
+}
+
+fn set_bridge_helper(
+    document: &mut Value,
+    outbound: &OutboundMove,
+    helper: &Path,
+) -> Result<(), String> {
+    let path = outbound.bridge_state.join("bridge.json");
+    if bridge_helper(document).is_none() {
+        return Err(format!(
+            "{} no longer configures an outbound helper; nothing was rewritten",
+            path.display()
+        ));
+    }
+    // One string changes. The arguments, the environment names,
+    // the deadlines, and every key a newer build added stay as the
+    // document held them, because this deploy owns the helper's
+    // commit and nothing else about the bridge.
+    document["config"]["outbound_command"]["executable"] = json!(helper);
+    crate::agent::atomic_json(&path, document).map_err(|error| error.to_string())
+}
+
+/// Prove the helper about to be written still is the canonical
+/// real file the census proved, read now: a snapshot pruned or replaced during
+/// an earlier unit's refresh must not be written into a bridge.
+fn reprove_helper(helper: &Path) -> Result<(), String> {
+    let canonical = super::canonical_outbound_helper(helper)?;
+    if canonical != helper {
+        return Err(format!(
+            "the outbound helper {} now resolves to {}, so it is no longer the canonical file the census proved",
+            helper.display(),
+            canonical.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Back `bridge.json` up before its unit changes (#3109): the exact
+/// bytes as `UNIT.bridge.json.before`, and the same document
+/// naming the rollback helper as `UNIT.bridge.json.rollback`,
+/// which is what `ROLLBACK.sh` copies back. The two differ exactly
+/// when the old spelling could not start a bridge, a team's
+/// `current` link above all. A helper that changed since the
+/// census refuses here, before the unit is touched, because the
+/// census is the only proof of what this deploy owns.
+fn record_outbound(
+    outbound: &OutboundMove,
+    unit: &str,
+    directory: &RunDirectory,
+) -> Result<(), String> {
+    reprove_helper(&outbound.new)?;
+    // Authority can be approved while earlier units move, so the
+    // census's answer is checked again before the first write.
+    match crate::chat_runtime::BridgeState::configuration_authority(&outbound.bridge_state) {
+        Ok(None) => {}
+        Ok(Some(authority)) => {
+            return Err(format!(
+                "{authority} pins bridge.json by digest, so its outbound helper was not moved; resolve it, then run the deploy again"
+            ));
+        }
+        Err(error) => {
+            return Err(format!(
+                "whether bridge.json is pinned by digest cannot be proved: {error}; the helper was not moved"
+            ));
+        }
+    }
+    let _lock = bridge_state_lock(outbound)?;
+    let (bytes, mut document) = read_bridge_json(outbound)?;
+    if bridge_helper(&document) != outbound.old.to_str() {
+        return Err(format!(
+            "{} names outbound helper {} now, not the {} the census proved; the bridge was left alone, so run the deploy again",
+            outbound.bridge_state.join("bridge.json").display(),
+            bridge_helper(&document).unwrap_or("(none)"),
+            outbound.old.display()
+        ));
+    }
+    directory.write(&format!("{unit}.bridge.json.before"), &bytes)?;
+    document["config"]["outbound_command"]["executable"] = json!(outbound.rollback);
+    let mut rollback = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    rollback.push(b'\n');
+    directory.write(&format!("{unit}.bridge.json.rollback"), &rollback)
+}
+
+/// Point `bridge.json` at the pinned helper. The helper is checked
+/// again under the state lock, so an edit since the backup stops
+/// the move instead of being overwritten.
+fn move_outbound(outbound: &OutboundMove) -> Result<(), String> {
+    reprove_helper(&outbound.new)?;
+    let _lock = bridge_state_lock(outbound)?;
+    let (_, mut document) = read_bridge_json(outbound)?;
+    match bridge_helper(&document) {
+        Some(helper) if Some(helper) == outbound.new.to_str() => Ok(()),
+        Some(helper) if Some(helper) == outbound.old.to_str() => {
+            set_bridge_helper(&mut document, outbound, &outbound.new)
+        }
+        other => Err(format!(
+            "{} names outbound helper {} now, not the {} the census proved",
+            outbound.bridge_state.join("bridge.json").display(),
+            other.unwrap_or("(none)"),
+            outbound.old.display()
+        )),
+    }
+}
+
+/// Put the rollback helper back before the old unit starts again.
+/// Only the spellings this deploy knows — the census's, the pin's,
+/// and the rollback's own — may be replaced; a third one is
+/// somebody else's edit during the refresh, and clobbering it to
+/// complete a rollback would lose it silently, so the rollback
+/// fails by name and `ROLLBACK.sh` stays the operator's path. The
+/// rest of the document is read fresh, so an edit that landed
+/// during a long health check survives the rollback.
+fn restore_outbound(outbound: &OutboundMove) -> Result<(), String> {
+    reprove_helper(&outbound.rollback)?;
+    let _lock = bridge_state_lock(outbound)?;
+    let (_, mut document) = read_bridge_json(outbound)?;
+    let known = [
+        outbound.old.to_str(),
+        outbound.new.to_str(),
+        outbound.rollback.to_str(),
+    ];
+    if !known.contains(&bridge_helper(&document)) {
+        return Err(format!(
+            "{} names outbound helper {} now, which this deploy never wrote; it was left as it stands",
+            outbound.bridge_state.join("bridge.json").display(),
+            bridge_helper(&document).unwrap_or("(none)")
+        ));
+    }
+    if bridge_helper(&document) == outbound.rollback.to_str() {
+        return Ok(());
+    }
+    set_bridge_helper(&mut document, outbound, &outbound.rollback)
+}
+
 /// The rollback commands for one service. `restart` is false for an inactive oneshot.
+/// A helper move's prepared `bridge.json` goes back before the old
+/// unit starts or restarts (#3109), so the emergency path never
+/// starts a bridge on a helper spelling its runtime refuses.
 fn rollback_block(
     plan: &Plan,
     directory: &RunDirectory,
     reload: bool,
     restart: bool,
+    outbound: Option<&OutboundMove>,
 ) -> Result<String, String> {
     let unit = &plan.service.unit;
     let mut block = format!("\n# {unit}: back to {}\n", plan.service.binary.display());
+    let helper = outbound.map(|outbound| {
+        format!(
+            "cp {} {}\n",
+            shell_quote(
+                &directory
+                    .path()
+                    .join(format!("{unit}.bridge.json.rollback"))
+                    .to_string_lossy()
+            ),
+            shell_quote(&outbound.bridge_state.join("bridge.json").to_string_lossy())
+        )
+    });
     match &plan.method {
         Method::Transient { rollback, .. } => {
             block.push_str(&format!(
-                "systemctl --user stop {unit}\nsystemctl --user reset-failed {unit} || true\nsystemd-run --user {}\n",
-                shell_line(rollback),
+                "systemctl --user stop {unit}\nsystemctl --user reset-failed {unit} || true\n",
                 unit = shell_quote(unit)
             ));
+            block.push_str(helper.as_deref().unwrap_or(""));
+            block.push_str(&format!("systemd-run --user {}\n", shell_line(rollback)));
         }
         Method::DropIn {
             path,
@@ -1955,6 +2205,7 @@ fn rollback_block(
             } else {
                 block.push_str("# no daemon-reload: the drop-in was not changed\n");
             }
+            block.push_str(helper.as_deref().unwrap_or(""));
             if restart {
                 block.push_str(&format!("systemctl --user restart {}\n", shell_quote(unit)));
             }
@@ -2002,7 +2253,7 @@ fn apply_inactive(
     directory.write(&format!("{}.before", service.unit), service.text.as_bytes())?;
     directory.append(
         "ROLLBACK.sh",
-        &rollback_block(plan, directory, reload, false)?,
+        &rollback_block(plan, directory, reload, false, None)?,
     )?;
     let changed = (|| -> Result<(), ReportedError> {
         if write {
@@ -2193,18 +2444,43 @@ fn apply(
         }
         Err(error) => return Err(early(error.into())),
     }
+    let outbound = options.outbound_moves.get(&service.unit);
     // Back up and write the rollback commands just before the first change.
+    // A helper that changed since the census refuses in the backup,
+    // before the unit is touched (#3109).
     let record = || -> Result<(), String> {
+        if let Some(outbound) = outbound {
+            record_outbound(outbound, &service.unit, directory)?;
+        }
         directory.write(&format!("{}.before", service.unit), service.text.as_bytes())?;
         directory.append(
             "ROLLBACK.sh",
-            &rollback_block(plan, directory, reload, true)?,
+            &rollback_block(plan, directory, reload, true, outbound)?,
         )
     };
+    // One rollback for the unit and its helper: the helper goes back
+    // first, so the old bridge never starts on a spelling its
+    // runtime refuses, and the unit is still restored when the
+    // helper cannot be, with both outcomes named.
+    let rollback_with_helper =
+        |restore_unit: &dyn Fn() -> Result<String, ReportedError>| -> Result<String, ReportedError> {
+            let helper = outbound.map(restore_outbound).transpose();
+            let unit = restore_unit();
+            match (helper, unit) {
+                (Ok(_), unit) => unit,
+                (Err(helper), Ok(detail)) => Err(format!(
+                    "the unit was restored ({detail}), but its outbound helper was not: {helper}"
+                )
+                .into()),
+                (Err(helper), Err(unit)) => Err(unit.map_both(|unit| {
+                    format!("{unit}; its outbound helper was not restored either: {helper}")
+                })),
+            }
+        };
     let timeout = health_timeout(service, options);
     let new_environment = check_environment(service, &plan.environment);
     let old_environment = service.environment.clone();
-    match &plan.method {
+    let outcome = match &plan.method {
         Method::Transient {
             forward,
             rollback,
@@ -2215,23 +2491,37 @@ fn apply(
             check_replay(host, &service.unit, check, expected, &new_exec_argv(plan))
                 .map_err(early)?;
             record().map_err(|error| early(error.into()))?;
+            let restore = || {
+                rollback_with_helper(&|| {
+                    restore_transient(
+                        host,
+                        service,
+                        rollback,
+                        original,
+                        &options.snapshot.agentctl(),
+                        &old_environment,
+                        timeout,
+                    )
+                })
+            };
             let began = host.now();
             host.stop(&service.unit).map_err(|error| Failure {
-                rollback: restore_transient(
-                    host,
-                    service,
-                    rollback,
-                    original,
-                    &options.snapshot.agentctl(),
-                    &old_environment,
-                    timeout,
-                ),
+                rollback: restore(),
                 error: format!("stopping the old unit failed: {error}").into(),
                 changed: true,
             })?;
             host.reset_failed(&service.unit);
+            // The bridge is stopped, so its helper moves now and the
+            // new process seals the pinned file at startup (#3109).
             let outcome = wait_unloaded(host, &service.unit)
                 .map_err(ReportedError::from)
+                .and_then(|()| {
+                    outbound
+                        .map(move_outbound)
+                        .transpose()
+                        .map(|_| ())
+                        .map_err(ReportedError::from)
+                })
                 .and_then(|()| {
                     host.systemd_run(forward).map_err(|error| {
                         systemd_run_failed(error, "systemd-run failed to start the refreshed unit")
@@ -2263,15 +2553,7 @@ fn apply(
                     .map_err(ReportedError::from)
                 });
             outcome.map_err(|error| Failure {
-                rollback: restore_transient(
-                    host,
-                    service,
-                    rollback,
-                    original,
-                    &options.snapshot.agentctl(),
-                    &old_environment,
-                    timeout,
-                ),
+                rollback: restore(),
                 error,
                 changed: true,
             })
@@ -2286,18 +2568,20 @@ fn apply(
         } => {
             let write = writes_drop_in(plan, reload);
             let restore = || {
-                restore_drop_in(
-                    host,
-                    service,
-                    path,
-                    previous.as_deref(),
-                    link,
-                    write,
-                    reload,
-                    &options.snapshot.agentctl(),
-                    &old_environment,
-                    timeout,
-                )
+                rollback_with_helper(&|| {
+                    restore_drop_in(
+                        host,
+                        service,
+                        path,
+                        previous.as_deref(),
+                        link,
+                        write,
+                        reload,
+                        &options.snapshot.agentctl(),
+                        &old_environment,
+                        timeout,
+                    )
+                })
             };
             if !reload {
                 // #2441: checked at planning; checked again now, before the first change.
@@ -2326,7 +2610,21 @@ fn apply(
             } else {
                 loaded_exec_is(host, &service.unit, expected_exec, "the loaded")
             };
+            // The helper moves last, just before the restart (#3109):
+            // a failed drop-in, link swap, reload, or loaded check
+            // leaves bridge.json exactly as it stood, and the running
+            // bridge sealed its old helper, so the instant between
+            // this write and the restart is the whole exposure. The
+            // new process then seals the pinned file, which is what
+            // the health check below proves by the bridge starting.
             let outcome = configured
+                .and_then(|()| {
+                    outbound
+                        .map(move_outbound)
+                        .transpose()
+                        .map(|_| ())
+                        .map_err(ReportedError::from)
+                })
                 .and_then(|()| host.restart(&service.unit).map_err(ReportedError::from))
                 .and_then(|()| {
                     health_after_stop(
@@ -2357,7 +2655,11 @@ fn apply(
                 changed: true,
             })
         }
-    }
+    };
+    outcome.map(|detail| match outbound {
+        Some(outbound) => format!("{detail}; outbound helper {}", outbound.new.display()),
+        None => detail,
+    })
 }
 
 /// The intended command of a plan, as the words a manager runs.

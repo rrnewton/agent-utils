@@ -152,8 +152,10 @@ the first failure stops the run: later services are reported as not attempted.
 which points at the snapshot's plugin home so the bridge starts the matching
 Slack plugin. Every other argument, environment variable, working directory,
 restart policy, and log redirection stays as it was. The outbound helper is
-part of the bridge's own configuration (`bridge.json`, with checksums of its
-own), so refresh leaves it; `list` reports when it differs from the snapshot's.
+part of the bridge's own configuration (`bridge.json`), so a plain refresh
+and a turnover leave it; `list` reports when it differs from the snapshot's.
+`services team-pin` is the one exception, for a helper the snapshots own,
+as its section describes.
 
 That contract cuts both ways for `--herdr-bin` (#3094 bridge-herdr-path). A
 bridge installed with the absolute flag keeps it through a unit-file refresh,
@@ -348,6 +350,11 @@ needs. Discovery is host-wide, like turnover. A snapshot is kept when:
 - a services link `ROOT/links/UNIT` points at it, whether its unit is
   live or not (an inactive restore oneshot runs through its link at the
   next boot), and a link-form unit's snapshot is found through its link;
+- a bridge's `bridge.json` names its outbound helper, whether that bridge
+  is up or not and whatever its binary runs (#3109), because the helper is
+  a real snapshot path rather than a link that follows a flip, and the
+  bridge's next start seals that file. A `bridge.json` prune can't read
+  blocks the run on the same terms as every other keep source;
 - a team's `current` or `previous` link points at it, the unit's
   registry carries a team-pin marker, or a live process still runs it
   behind a definition that already moved (#3109), because the cache is
@@ -798,11 +805,10 @@ or whose teams can't be proved, never moves for one team and blocks by name,
 since one team shouldn't choose the binary that restores every team.
 Turnover holds the same unit when any listed team carries a marker or pin,
 refresh refuses it as a backstop, and prune blocks when the file can't be
-read. Inactive or unreadable units, a bridge whose outbound helper is
-neither the pinned snapshot's nor the team's `current` link (an unreadable
-`bridge.json` included, since that isn't a bridge with no helper), and any
-other service whose `ExecStart` names this registry and agentctl are
-uncovered. Scheduled turnover and team-pin oneshots, a
+read. Inactive or unreadable units, a bridge whose outbound helper the
+snapshots don't own (an unreadable `bridge.json` included, since that
+isn't a bridge with no helper), and any other service whose `ExecStart`
+names this registry and agentctl are uncovered. Scheduled turnover and team-pin oneshots, a
 shepherd, and tick delivery all land in that last group. Each uncovered unit
 blocks an apply by name until `--allow-uncovered UNIT` names it, so a deploy
 can't succeed by ignoring a daemon it didn't recognise. The census reads unit
@@ -829,6 +835,54 @@ no process, so its definition is still the whole proof. One limit is worth knowi
 the definition already moved, a rollback can only restore the definition the run found, so a
 snapshot that crashes on arrival there needs a pin revert or the emergency
 path below, and the run says so with exit 4 rather than claiming a rollback.
+
+A bridge's outbound helper counts too, and only in one spelling: the
+pinned snapshot's canonical `bin/agentctl-slack-outbound`, exactly as
+`bridge.json` writes it. That strictness belongs to the bridge, which
+seals its helper at startup and refuses a path with a symlink anywhere
+in it. The team's `current` link therefore can't stand in `bridge.json`,
+however exactly it resolves to the pinned file today, and `current`
+flips after the bridge restarts in any case, so the link would load the
+old helper even where the runtime allowed it. An earlier census accepted
+that link and the guide recommended it, which called a bridge converged
+that couldn't restart; status now reports it as drift the apply will
+repair.
+
+The apply repairs it because the helper rides the bridge's own
+transaction. A snapshot under this root, this team's `current` or
+`previous`, this unit's services link, or any spelling that resolves to
+a snapshot helper is the snapshots' to move, pruned old snapshots
+included. The run backs `bridge.json` up before the unit changes, checks
+that the helper still stands as the census found it, and changes that one
+string under the bridge's state lock — after a transient bridge stops, or
+just before a unit-file bridge restarts, once its drop-in, link, and
+reload have all proved. The arguments, which name channels and never reach
+a report, the environment names, the deadlines, and keys a newer build
+added stay as they were. The new bridge seals the pinned file at startup,
+so its health check is the proof, and a bridge whose binary already runs
+the pin restarts for the helper alone. A skip writes nothing, because
+nothing would restart to load it. When anything fails, the helper goes
+back before the old unit starts again, naming the real file the old
+spelling resolved to at the census rather than a link the old bridge
+couldn't start from; `ROLLBACK.sh` copies a prepared
+`UNIT.bridge.json.rollback` on the same terms, beside the exact
+`UNIT.bridge.json.before`. An edit somebody else made during the run
+isn't overwritten in either direction, and a final census that still
+finds drift holds `current` where it was.
+
+Two states block the move by name. A pinned helper the runtime would
+refuse — group or world writable, hard-linked, or resolving outside this
+root's snapshots — is a snapshot to rebuild, not a bridge to restart.
+Standing authority that pins `bridge.json` by digest, an approved gap
+retry or a boundary acceptance, must be resolved first, because no
+rollback could give those bytes back. A helper the snapshots don't own,
+a content-addressed copy or another team's link included, stays
+uncovered: the census names the canonical path to point `bridge.json` at
+in a bridge window, and later pins carry it from there. A warm worker is
+its own unit running the same executable, and no refresh kind owns it.
+The census names the socket the arguments carry and leaves the worker
+outside the pin, so move that unit by hand; a new helper falls back to
+its own client run where the worker's protocol differs.
 
 Refresh keeps its backups, health checks, stop on failure, and automatic
 rollback. The team directory and both links are preflighted before any unit
@@ -875,12 +929,19 @@ dagrun, farmd, and vibe-talk as uncovered, and it calls out a unit that sets
 4. **Resolve the census by name.** Run status and fix or name every uncovered
    unit. The scheduled turnover oneshot usually earns a deliberate
    `--allow-uncovered agentctl-scheduled-turnover.service` until its timer
-   retires. If a bridge's outbound helper has drifted, build first, then
-   either point `bridge.json` at the built snapshot or name that bridge for
-   the first deploy. Don't point it at a `current` link that doesn't exist
-   yet. Once `current` stands, move the helper to
-   `ROOT/teams/KEY/current/bin/agentctl-slack-outbound` in a reviewed bridge
-   window, and later pins carry it.
+   retires. A bridge whose helper already stands in a services snapshot,
+   or behind this team's `current`, needs nothing here: the apply moves
+   it with the bridge's restart. If the helper is a copy the snapshots
+   don't own, build first and run the census again, because it then names
+   the pinned snapshot's canonical file. Point `bridge.json` at that real
+   path in a reviewed bridge window — stop the bridge, change the one
+   executable string, start it, and probe a reply — or name that bridge
+   uncovered for the first deploy and do it before the timer starts.
+   Never point `bridge.json` at `current`, `previous`, or a services
+   link: the bridge refuses a helper path with a symlink in it, so that
+   bridge wouldn't restart, and `current` flips after the restart anyway.
+   Move a warm worker's unit to the same real file in that window, since
+   the pin doesn't carry it.
 5. **Apply in a window.** A unit file that still needs a daemon-reload needs
    `--allow-reload`, with `services transients --save` before it and
    `--check` after it, because the reload is host-wide even when the deploy
@@ -986,9 +1047,11 @@ permanent failing finding.
 Rollback is a pin deploy in the other direction, not a hand-edited link.
 Revert the gitlink commit in the harness repository, or commit the gitlink at
 the commit `previous` names, then run the same `--apply`. The deployer moves
-services with the same health gates and flips `current` last, and `previous`
-then holds the commit you came from. Refresh's own `ROLLBACK.sh` in the run
-directory is the emergency path when a rollback itself fails.
+services and their outbound helpers with the same health gates and flips
+`current` last, and `previous` then holds the commit you came from.
+Refresh's own `ROLLBACK.sh` in the run directory is the emergency path when
+a rollback itself fails, and it restores `bridge.json` before it starts the
+bridge.
 
 Keep at least `current` and `previous`, and don't prune during a migration.
 Prune already keeps both, but a snapshot cache is cheaper than discovering

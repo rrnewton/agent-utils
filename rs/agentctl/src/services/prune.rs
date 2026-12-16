@@ -5,8 +5,12 @@
 //! `report.json`, a `UNIT.before`, or `ROLLBACK.sh`: rolling back must
 //! find the old binary still there), when a turnover pin protects the
 //! unit that runs it (turnover will never move that unit, so its build
-//! stays), when a services link under `ROOT/links/` points at it, or
-//! when it is among the newest `--keep` snapshots. Everything else is
+//! stays), when a services link under `ROOT/links/` points at it, when
+//! a bridge's `bridge.json` names its outbound helper (#3109: the
+//! helper is a real snapshot path now, never a link that follows a
+//! flip, so deleting its snapshot would leave a bridge that cannot
+//! restart), or when it is among the newest `--keep` snapshots.
+//! Everything else is
 //! deleted. The default is a dry run that names each deletion and the
 //! reason each kept snapshot is kept; `--apply` deletes.
 //!
@@ -32,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::discover::{self, OptionTables, Service};
+use super::discover::{self, Kind, OptionTables, Service};
 use super::host::Host;
 use super::snapshot::{self, Snapshot};
 
@@ -284,8 +288,13 @@ fn rollback_references(
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         for (index, snapshot) in snapshots.iter().enumerate() {
+            // A helper move records canonical paths (#3109), which a
+            // root reached through a symlink spells differently.
+            let canonical =
+                fs::canonicalize(&snapshot.path).map(|path| path.to_string_lossy().into_owned());
             if text.contains(&snapshot.commit)
                 || text.contains(&snapshot.path.to_string_lossy().into_owned())
+                || canonical.is_ok_and(|path| text.contains(&path))
             {
                 referenced
                     .entry(index)
@@ -509,6 +518,29 @@ pub fn prune(
                 }
                 Ok(_) => {}
                 Err(error) => problems.push(format!("{}: {error}", service.unit)),
+            }
+        }
+        // #3109: a bridge's helper keeps its snapshot whatever the
+        // bridge's binary runs and whether the bridge is up, because
+        // its next start seals that file. An unreadable bridge.json
+        // blocks the run, as every other keep source does: prune
+        // cannot tell which snapshot it protects.
+        if service.kind == Kind::Bridge {
+            match super::outbound_state(host, service) {
+                super::Outbound::Helper(command) => {
+                    for (index, snapshot) in snapshots.iter().enumerate() {
+                        if super::refresh::same_file(
+                            &command.executable,
+                            &snapshot.path.join(snapshot::OUTBOUND),
+                        ) {
+                            keep(index, format!("outbound helper of {}", service.unit));
+                        }
+                    }
+                }
+                super::Outbound::Absent => {}
+                super::Outbound::Unreadable(error) => {
+                    problems.push(format!("{}: {error}", service.unit));
+                }
             }
         }
         if indices.is_empty() {

@@ -21,6 +21,13 @@
 //! not know the marker, which is why the migration in the services
 //! guide moves the turnover executor first, or disables its timer.
 //!
+//! A bridge's outbound helper is the pinned snapshot's canonical
+//! file, never the team's `current` link: the runtime seals its
+//! helper at startup and refuses a symlink spelling, and `current`
+//! flips after the restart in any case. The census judges only that
+//! spelling on the pin, and refresh moves a helper the snapshots
+//! own inside the bridge's own transaction.
+//!
 //! The slice is deliberately narrow about what a snapshot carries:
 //! agentctl, its Slack plugin, and the Slack outbound helper. The
 //! census names units and overrides outside that boundary instead
@@ -676,6 +683,15 @@ struct Census {
     uncovered: Vec<Value>,
     blockers: Vec<String>,
     notes: Vec<String>,
+    /// In-scope bridges whose snapshot-owned helper an apply moves,
+    /// by unit name. Empty when the snapshot is not built yet,
+    /// because no canonical target stands there to prove.
+    outbound_moves: BTreeMap<String, refresh::OutboundMove>,
+    /// In-scope bridges whose helper is the snapshots' to move and
+    /// is not the pinned file yet. Convergence waits for these even
+    /// when every unit runs the pin, because the running bridge
+    /// sealed whatever helper it started from.
+    outbound_drift: Vec<String>,
 }
 
 impl Census {
@@ -708,6 +724,230 @@ impl Census {
     }
 }
 
+/// Whether a helper spelling is the services snapshots' to move
+/// (#3109): a snapshot's own helper under this root, this team's
+/// `current` or `previous` link, this unit's services link, or any
+/// spelling that resolves to a snapshot helper. The census reads
+/// the spelling as well as the resolution, because a pruned old
+/// snapshot resolves to nothing and its bridge still needs its
+/// helper repaired before it can restart. Another team's link, a
+/// content-addressed copy, and an operator's own helper are not
+/// this deploy's, and an apply never rewrites them.
+fn managed_outbound(root: &Path, team: &Path, unit: &str, helper: &Path) -> bool {
+    let mut bases = vec![discover::normalize(root)];
+    if let Ok(canonical) = fs::canonicalize(root) {
+        if !bases.contains(&canonical) {
+            bases.push(canonical);
+        }
+    }
+    let mut candidates = vec![discover::normalize(helper)];
+    if let Ok(canonical) = fs::canonicalize(helper) {
+        if !candidates.contains(&canonical) {
+            candidates.push(canonical);
+        }
+    }
+    let key = team.file_name().and_then(|name| name.to_str());
+    for base in &bases {
+        for candidate in &candidates {
+            let Ok(relative) = candidate.strip_prefix(base) else {
+                continue;
+            };
+            let parts: Vec<&str> = relative
+                .components()
+                .filter_map(|component| match component {
+                    Component::Normal(part) => part.to_str(),
+                    _ => None,
+                })
+                .collect();
+            if parts.len() != relative.components().count() {
+                continue;
+            }
+            let managed = match parts.as_slice() {
+                ["snapshots", commit, "bin", "agentctl-slack-outbound"] => {
+                    commit.len() == 12 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }
+                ["teams", owner, "current" | "previous", "bin", "agentctl-slack-outbound"] => {
+                    Some(*owner) == key
+                }
+                ["links", name, "bin", "agentctl-slack-outbound"] => *name == unit,
+                _ => false,
+            };
+            if managed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The pinned snapshot's helper as `bridge.json` must spell it:
+/// canonical, a real file the bridge runtime accepts, and really
+/// under this root's snapshots. A root reached through a symlink
+/// still yields the canonical spelling, while a snapshot directory
+/// linked elsewhere blocks by name instead of handing a bridge a
+/// helper prune does not own.
+fn pinned_outbound(root: &Path, pin: &Pin) -> Result<PathBuf, String> {
+    let expected = snapshot::snapshots_dir(root)
+        .join(&pin.commit[..12])
+        .join(snapshot::OUTBOUND);
+    let canonical = super::canonical_outbound_helper(&expected)?;
+    let own = fs::canonicalize(root)
+        .map_err(|error| format!("services root {}: {error}", root.display()))?
+        .join("snapshots")
+        .join(&pin.commit[..12])
+        .join(snapshot::OUTBOUND);
+    if canonical != own {
+        return Err(format!(
+            "the pinned snapshot's outbound helper {} resolves to {}, outside this root's snapshots; rebuild the snapshot as a real directory",
+            expected.display(),
+            canonical.display()
+        ));
+    }
+    if canonical.to_str().is_none() {
+        return Err(format!(
+            "the pinned snapshot's outbound helper {} is not valid UTF-8, so bridge.json cannot name it",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// One bridge's helper, judged against the pin.
+#[derive(Default)]
+struct OutboundJudgement {
+    /// `None` when the bridge configures no helper.
+    on_pin: Option<bool>,
+    /// The snapshots own it and it is not the pinned file yet.
+    managed_drift: bool,
+    /// The move an apply makes, when the target stands proved.
+    planned: Option<refresh::OutboundMove>,
+    /// The canonical pinned helper, when the snapshot proves one.
+    target: Option<PathBuf>,
+    /// Drift the operator must fix or accept by name.
+    uncovered: Option<String>,
+    /// A pinned helper that cannot be proved: no flag accepts it.
+    blocker: Option<String>,
+}
+
+/// Judge one helper (#3109). Only the canonical pinned file, spelled
+/// exactly, is on the pin. That strictness is the runtime's, not a
+/// taste: `chat run` seals its helper at startup and refuses a path
+/// with a symlink anywhere in it, so a census that accepted the
+/// team's `current` link called a bridge converged that could not
+/// restart, and `current` flips after the bridge restarts in any
+/// case, so the link would have loaded the old helper even where the
+/// runtime allowed it. A snapshot-owned spelling is drift an apply
+/// repairs with the bridge's own restart; anything else stays the
+/// operator's and blocks by name.
+fn judge_outbound(
+    options: &TeamPinOptions,
+    team: &Path,
+    service: &Service,
+    pin: &Pin,
+    snapshot: Option<&Snapshot>,
+    command: Option<&super::OutboundCommand>,
+    error: Option<&str>,
+) -> OutboundJudgement {
+    if let Some(error) = error {
+        return OutboundJudgement {
+            on_pin: Some(false),
+            uncovered: Some(format!(
+                "its outbound helper cannot be proved: {error}; fix bridge.json, because an unreadable one is not a bridge with no outbound helper"
+            )),
+            ..OutboundJudgement::default()
+        };
+    }
+    let Some(command) = command else {
+        return OutboundJudgement::default();
+    };
+    let helper = &command.executable;
+    // No snapshot, or one that did not prove: the census already
+    // names that, and no canonical target stands there to write.
+    let target = snapshot.map(|_| pinned_outbound(&options.root, pin));
+    let proved = match &target {
+        Some(Ok(target)) => Some(target.clone()),
+        _ => None,
+    };
+    if proved.as_deref() == Some(helper.as_path()) {
+        return OutboundJudgement {
+            on_pin: Some(true),
+            target: proved,
+            ..OutboundJudgement::default()
+        };
+    }
+    if managed_outbound(&options.root, team, &service.unit, helper) {
+        let mut judgement = OutboundJudgement {
+            on_pin: Some(false),
+            managed_drift: true,
+            target: proved.clone(),
+            ..OutboundJudgement::default()
+        };
+        match (target, service.bridge_state.clone()) {
+            (Some(Ok(new)), Some(bridge_state)) => {
+                // A standing gap retry or boundary acceptance pins
+                // bridge.json by digest. Rewriting the helper would
+                // break that authority, and no rollback could give
+                // the bytes back, so the operator resolves it first.
+                match crate::chat_runtime::BridgeState::configuration_authority(&bridge_state) {
+                    Ok(None) => {}
+                    Ok(Some(authority)) => {
+                        judgement.blocker = Some(format!(
+                            "{authority} pins bridge.json by digest, so this deploy will not rewrite its outbound helper; resolve it, then run the deploy again"
+                        ));
+                        return judgement;
+                    }
+                    Err(error) => {
+                        judgement.blocker = Some(format!(
+                            "whether bridge.json is pinned by digest cannot be proved: {error}; the helper was not moved"
+                        ));
+                        return judgement;
+                    }
+                }
+                judgement.planned = Some(refresh::OutboundMove {
+                    bridge_state,
+                    old: helper.clone(),
+                    // The old spelling may be the current link or a
+                    // pruned snapshot. A rollback names the real
+                    // file it resolved to at the census, before any
+                    // link swaps, and keeps the pinned helper when
+                    // nothing old still proves.
+                    rollback: super::canonical_outbound_helper(helper)
+                        .ok()
+                        .filter(|path| path.to_str().is_some())
+                        .unwrap_or_else(|| new.clone()),
+                    new,
+                });
+            }
+            (Some(Err(error)), _) => judgement.blocker = Some(error),
+            (Some(Ok(_)), None) => {
+                judgement.blocker = Some(
+                    "its outbound helper cannot be moved, because its bridge state is unknown"
+                        .to_owned(),
+                );
+            }
+            (None, _) => {}
+        }
+        return judgement;
+    }
+    let fix = match &target {
+        Some(Ok(target)) => format!(
+            "point bridge.json at {} in a bridge window, and later pins carry it from there",
+            target.display()
+        ),
+        Some(Err(error)) => format!("the pinned helper cannot be proved either: {error}"),
+        None => "build the pinned snapshot first, then run the census again for the canonical path to point bridge.json at".to_owned(),
+    };
+    OutboundJudgement {
+        on_pin: Some(false),
+        target: proved,
+        uncovered: Some(format!(
+            "its outbound helper is {}, which the services snapshots do not own, so this deploy will not rewrite it; {fix}",
+            helper.display()
+        )),
+        ..OutboundJudgement::default()
+    }
+}
+
 /// Discover and classify this registry's units on this host.
 ///
 /// Discovery is host-wide, because the standard `restore-teams`
@@ -721,11 +961,15 @@ impl Census {
 /// or whose teams cannot be proved, is never in scope and blocks
 /// by name, since one team must not choose the binary that
 /// restores every team. Inactive long-running units, unreadable
-/// units, a bridge whose outbound helper is neither the
-/// snapshot's nor the team's `current` (an unreadable
-/// `bridge.json` included), and any other service whose
-/// `ExecStart` names this registry and agentctl are uncovered:
-/// blockers until the operator names each one. Every candidate is
+/// units, a bridge whose outbound helper the snapshots do not own
+/// (an unreadable `bridge.json` included), and any other service
+/// whose `ExecStart` names this registry and agentctl are
+/// uncovered: blockers until the operator names each one. A helper
+/// the snapshots do own is neither: only the pinned snapshot's
+/// canonical file counts as on the pin, and an apply moves any
+/// other snapshot-owned spelling with the bridge's own restart, so
+/// status reports it as drift the apply will repair rather than
+/// calling a `current` link converged. Every candidate is
 /// host-judged first, known, unknown, and unreadable alike, so
 /// another host's unit neither moves here nor blocks here, and an
 /// unjudgeable one blocks explicitly. That last census reads unit
@@ -753,7 +997,6 @@ fn census(
         .collect();
     let team = team_dir(&options.root, &options.registry);
     let mut census = Census::default();
-    let current = team.join("current");
     census
         .blockers
         .extend(team_directory_blockers(host, options, &team));
@@ -783,25 +1026,25 @@ fn census(
         let (conditions, asserts) = host_lines(&service.parsed);
         let (outbound, outbound_error) = if service.kind == Kind::Bridge {
             match super::outbound_state(host, &service) {
-                super::Outbound::Helper(helper) => (Some(helper), None),
+                super::Outbound::Helper(command) => (Some(command), None),
                 super::Outbound::Absent => (None, None),
                 super::Outbound::Unreadable(error) => (None, Some(error)),
             }
         } else {
             (None, None)
         };
-        let expected = snapshot::snapshots_dir(&options.root)
-            .join(&pin.commit[..12])
-            .join(snapshot::OUTBOUND);
-        let via_current = current.join(snapshot::OUTBOUND);
-        let outbound_ok = if outbound_error.is_some() {
-            Some(false)
-        } else {
-            outbound.as_ref().map(|helper| {
-                refresh::same_file(helper, &expected)
-                    || discover::normalize(helper) == discover::normalize(&via_current)
-            })
-        };
+        let judgement = judge_outbound(
+            options,
+            &team,
+            &service,
+            pin,
+            snapshot,
+            outbound.as_ref(),
+            outbound_error.as_deref(),
+        );
+        let warm_socket = outbound
+            .as_ref()
+            .and_then(|command| command.warm_socket().map(str::to_owned));
         let definition_home = service.run_plugin_home();
         let definition_on_pin = snapshot.is_some_and(|snapshot| {
             refresh::same_file(&service.run_binary(), &snapshot.agentctl())
@@ -866,6 +1109,9 @@ fn census(
                     !definition_on_pin
                         || exe.to_string_lossy().ends_with(" (deleted)")
                         || !refresh::same_file(exe, &snapshot.agentctl())
+                        // A helper move restarts the bridge too, so
+                        // it is a move already due on the same terms.
+                        || judgement.planned.is_some()
                 }
                 _ => false,
             });
@@ -898,9 +1144,12 @@ fn census(
             "on_pin": on_pin,
             "condition_host": conditions,
             "assert_host": asserts,
-            "outbound_helper": outbound.clone(),
+            "outbound_helper": outbound.as_ref().map(|command| command.executable.clone()),
             "outbound_error": outbound_error.clone(),
-            "outbound_on_pin_or_current": outbound_ok,
+            "outbound_on_pin": judgement.on_pin,
+            "outbound_managed_drift": judgement.managed_drift,
+            "outbound_target": judgement.target.clone(),
+            "outbound_warm_socket": warm_socket.clone(),
             "wrkslots_bin": wrkslots,
             "restore_teams": restore_teams.as_ref().map(|proved| match proved {
                 Ok(registries) => json!({"registries": registries, "error": Value::Null}),
@@ -951,18 +1200,46 @@ fn census(
             );
             continue;
         }
-        if outbound_ok == Some(false) {
-            let detail = match &outbound_error {
-                Some(error) => format!(
-                    "its outbound helper cannot be proved: {error}; fix bridge.json, because an unreadable one is not a bridge with no outbound helper"
+        if let Some(detail) = judgement.uncovered {
+            census.uncover(&allowed, &service.unit, "outbound-drift", detail);
+        }
+        if let Some(blocker) = judgement.blocker {
+            census.blockers.push(format!("{}: {blocker}", service.unit));
+        }
+        if judgement.managed_drift {
+            census.outbound_drift.push(service.unit.clone());
+            census.notes.push(match &judgement.target {
+                Some(target) => format!(
+                    "{} outbound helper {} is not the pinned {}; an apply moves it with the bridge's restart, because the bridge seals its helper at startup and refuses a symlink spelling",
+                    service.unit,
+                    outbound
+                        .as_ref()
+                        .map_or_else(String::new, |command| command.executable.display().to_string()),
+                    target.display()
                 ),
                 None => format!(
-                    "its outbound helper is {}, neither the pinned snapshot's nor the team's current link; point bridge.json at {} once, and later pins carry it",
-                    outbound.as_ref().map_or_else(String::new, |path| path.display().to_string()),
-                    via_current.display()
+                    "{} outbound helper {} is the snapshots' to move, and the pinned snapshot is not built yet; an apply builds it, then moves the helper with the bridge's restart",
+                    service.unit,
+                    outbound
+                        .as_ref()
+                        .map_or_else(String::new, |command| command.executable.display().to_string())
                 ),
-            };
-            census.uncover(&allowed, &service.unit, "outbound-drift", detail);
+            });
+            if let Some(planned) = judgement.planned {
+                census.outbound_moves.insert(service.unit.clone(), planned);
+            }
+        }
+        if let Some(socket) = &warm_socket {
+            // The worker is its own unit running the same executable
+            // with --role=warm-worker. No refresh kind owns it, so
+            // naming it is the whole honesty available here: a new
+            // helper falls back to its own client run where the
+            // worker's protocol differs, and the worker stays on
+            // whatever commit its unit names.
+            census.notes.push(format!(
+                "{} names warm socket {socket}; the warm worker behind it is its own unit and stays outside the pin, so move it to the pinned helper by hand",
+                service.unit
+            ));
         }
         if needs_process && process_on_pin.is_none() && !plugin_move_due {
             census.blockers.push(format!(
@@ -1257,6 +1534,7 @@ fn base_document(
         "units": [],
         "other_host_units": [],
         "uncovered": [],
+        "outbound_drift": [],
         "blockers": [],
         "notes": if pin.branch.is_none() {
             vec!["the superproject head is detached; a detached or unpushed head still deploys its committed gitlink, because publishing the pin first is the team's workflow rule, not something this command enforces"]
@@ -1279,6 +1557,7 @@ fn fill_census(document: &mut Value, census: &Census) {
     document["units"] = json!(census.units);
     document["other_host_units"] = json!(census.other_host);
     document["uncovered"] = json!(census.uncovered);
+    document["outbound_drift"] = json!(census.outbound_drift);
     let mut blockers = document["blockers"].as_array().cloned().unwrap_or_default();
     blockers.extend(census.blockers.iter().map(|blocker| json!(blocker)));
     document["blockers"] = Value::Array(blockers);
@@ -1295,6 +1574,7 @@ fn census_document(census: &Census) -> Value {
         "units": census.units,
         "other_host_units": census.other_host,
         "uncovered": census.uncovered,
+        "outbound_drift": census.outbound_drift,
         "blockers": census.blockers,
         "notes": census.notes,
     })
@@ -1552,7 +1832,8 @@ pub fn team_pin(
                 && document["marker"]["matches"] == true
                 && snapshot.is_some()
                 && document["current"]["commit"].as_str() == Some(pin.commit.as_str())
-                && census.services_on_pin == census.services.len();
+                && census.services_on_pin == census.services.len()
+                && census.outbound_drift.is_empty();
             document["converged"] = json!(converged);
             return Ok(finish(document, "", if converged { 0 } else { 74 }));
         }
@@ -1698,6 +1979,7 @@ pub fn team_pin(
                 pin_check: None,
                 defer_check: None,
                 allow_reload: options.allow_reload,
+                outbound_moves: census.outbound_moves.clone(),
             },
         )?;
         exit_code = report.exit_code;
@@ -1747,6 +2029,21 @@ pub fn team_pin(
                         "{unit}: it entered this registry's scope during the apply and was not moved, so current did not flip past it; run the apply again"
                     ));
                     }
+                }
+                for unit in &last.outbound_drift {
+                    // The refresh moved the helper with the bridge, so
+                    // drift here means bridge.json changed under the
+                    // run or the restart never loaded the pin. Either
+                    // way current must not flip past it (#3109).
+                    let helper = last
+                        .units
+                        .iter()
+                        .find(|row| row["unit"].as_str() == Some(unit.as_str()))
+                        .and_then(|row| row["outbound_helper"].as_str())
+                        .unwrap_or("(none)");
+                    final_blockers.push(format!(
+                        "{unit}: its outbound helper is {helper} after the refresh, not the pinned snapshot's canonical file, so current did not flip past it; run the apply again"
+                    ));
                 }
                 for row in &last.units {
                     if row["on_pin"] != true && after.contains(&row["unit"].as_str().unwrap_or(""))
@@ -1906,6 +2203,44 @@ mod tests {
         assert!(!names_path(
             "--registry /elsewhere/team/.agentctl watch",
             "/team/.agentctl"
+        ));
+    }
+
+    #[test]
+    fn only_this_teams_snapshot_helpers_are_managed() {
+        // #3109: the spelling decides even where nothing stands
+        // there any more, and another team's pointers are no more
+        // this deploy's than an operator's own copy is.
+        let root = Path::new("/state/agentctl/services");
+        let team = root.join("teams/0123456789abcdef");
+        let managed =
+            |helper: &str| managed_outbound(root, &team, "bridge.service", Path::new(helper));
+        assert!(managed(
+            "/state/agentctl/services/snapshots/0123456789ab/bin/agentctl-slack-outbound"
+        ));
+        assert!(managed(
+            "/state/agentctl/services/teams/0123456789abcdef/current/bin/agentctl-slack-outbound"
+        ));
+        assert!(managed(
+            "/state/agentctl/services/teams/0123456789abcdef/previous/bin/agentctl-slack-outbound"
+        ));
+        assert!(managed(
+            "/state/agentctl/services/links/bridge.service/bin/agentctl-slack-outbound"
+        ));
+        assert!(!managed(
+            "/state/agentctl/services/teams/fedcba9876543210/current/bin/agentctl-slack-outbound"
+        ));
+        assert!(!managed(
+            "/state/agentctl/services/links/other.service/bin/agentctl-slack-outbound"
+        ));
+        assert!(!managed(
+            "/state/agentctl/services/snapshots/not-a-commit/bin/agentctl-slack-outbound"
+        ));
+        assert!(!managed(
+            "/home/u/.local/libexec/agentctl-slack-outbound-abc/helper"
+        ));
+        assert!(!managed(
+            "/state/agentctl/services/snapshots/0123456789ab/bin/agentctl"
         ));
     }
 }

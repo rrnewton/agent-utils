@@ -1013,6 +1013,7 @@ fn options(world: &World) -> RefreshOptions {
         defer_check: None,
         // Tests of a normal move; the CLI default (no reload) is tested on its own.
         allow_reload: true,
+        outbound_moves: std::collections::BTreeMap::new(),
     }
 }
 
@@ -6092,6 +6093,86 @@ fn scrub_plugin_home(fake: &Fake, pid: u32) {
         .retain(|(name, _)| name != "AGENTCTL_HOME" && name != "HOME");
 }
 
+/// A bridge state naming `helper`, with the keys a deploy must not
+/// touch: arguments that name a channel, a deadline, and unknown
+/// keys at every level a newer build might have added.
+fn write_bridge_json(state: &Path, helper: &Path, arguments: &[String]) {
+    fs::create_dir_all(state).unwrap();
+    let document = json!({
+        "version": 1,
+        "newer_top_level": {"kept": true},
+        "config": {
+            "agent_name": "coordinator",
+            "newer_config": [1, 2, 3],
+            "outbound_command": {
+                "executable": helper,
+                "arguments": arguments,
+                "environment": ["SLACK_TOKEN"],
+                "timeout_millis": 25_000,
+                "newer_command": "kept",
+            },
+        },
+    });
+    let path = state.join("bridge.json");
+    fs::write(&path, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn bridge_document(state: &Path) -> Value {
+    serde_json::from_slice(&fs::read(state.join("bridge.json")).unwrap()).unwrap()
+}
+
+fn bridge_executable(state: &Path) -> String {
+    bridge_document(state)["config"]["outbound_command"]["executable"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// Replace the fixture bridge, whose state stands nowhere, with one
+/// that has a real `bridge.json` (#3109).
+fn add_pinned_bridge(world: &World, state: &Path, transient: bool) {
+    world.fake.units.borrow_mut().remove("bridge.service");
+    let registry = world.registry.display().to_string();
+    if transient {
+        world
+            .fake
+            .systemd_run(&transient_args(
+                "bridge.service",
+                "chat bridge for the team",
+                &[
+                    "Restart=on-failure",
+                    &format!(
+                        "Environment=\"AGENTCTL_HOME=/state/home-old\" \"HOME={}\"",
+                        world._temporary.0.display()
+                    ),
+                ],
+                &[
+                    "/bin/sh",
+                    "-c",
+                    &format!(
+                        "exec /state/bin/agentctl-old --registry {registry} chat run --bridge-state {} 2>>/state/logs/bridge.log",
+                        state.display()
+                    ),
+                ],
+            ))
+            .unwrap();
+    } else {
+        world.fake.add_unit_file(
+            "bridge.service",
+            &format!(
+                "[Service]\nEnvironment=\"AGENTCTL_HOME=/state/home-old\" \"HOME={}\"\nExecStart=/state/bin/agentctl-old --registry {registry} chat run --bridge-state {}\nRestart=on-failure\n",
+                world._temporary.0.display(),
+                state.display()
+            ),
+        );
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap()
+}
+
 fn other_marker(registry: &Path) -> Hook {
     let path = registry.join("team-pin.json");
     Box::new(move || {
@@ -6706,7 +6787,7 @@ fn host_lines_cover_asserts_unknowns_and_unreadable_units() {
 
 #[test]
 fn inactive_unreadable_and_outbound_drift_block_by_name() {
-    let (world, checkout, _old, _new, superproject, _d) = pinned_world();
+    let (world, checkout, _old, _new, superproject, destination) = pinned_world();
     let registry = world.registry.display().to_string();
     world.fake.add_unit_file("idle-watch.service", &format!("[Service]\nExecStart=/state/bin/agentctl-old --registry {registry} watch-agents --state-dir /state/idle\n"));
     set_unit_state(&world.fake, "idle-watch.service", "inactive");
@@ -6749,6 +6830,28 @@ fn inactive_unreadable_and_outbound_drift_block_by_name() {
     )
     .unwrap();
     assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    // #3109: a helper the snapshots do not own is never rewritten,
+    // and the hint names the pinned snapshot's canonical file. It
+    // used to name the team's current link, which the bridge
+    // runtime refuses at startup.
+    assert!(
+        status.text.contains(
+            &canonical(&destination.join(snapshot::OUTBOUND))
+                .display()
+                .to_string()
+        ),
+        "{}",
+        status.text
+    );
+    assert!(
+        !status.text.contains("current/bin/agentctl-slack-outbound"),
+        "{}",
+        status.text
+    );
+    assert_eq!(
+        bridge_executable(&state),
+        "/elsewhere/agentctl-slack-outbound"
+    );
     // An unreadable bridge.json is drift, not no helper.
     fs::write(state.join("bridge.json"), "not json\n").unwrap();
     let status = team_pin(
@@ -6762,6 +6865,459 @@ fn inactive_unreadable_and_outbound_drift_block_by_name() {
         "{}",
         status.text
     );
+}
+
+#[test]
+fn a_pin_moves_the_outbound_helper_with_the_bridge() {
+    // #3109: the census and the guide used to point bridge.json at
+    // the team's current link once, on the theory that later pins
+    // would carry it. The bridge runtime seals its helper at
+    // startup and refuses a path with a symlink in it, and current
+    // flips after the bridge restarts anyway, so that bridge read
+    // converged and could not restart. The helper is the pinned
+    // snapshot's canonical file, and the deploy moves it.
+    let (world, checkout, old, _new, superproject, destination) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    let arguments = vec![
+        "--channel=C0TESTONLY".to_owned(),
+        format!("--warm-socket={}", state.join("warm.sock").display()),
+    ];
+    write_bridge_json(
+        &state,
+        &canonical(&old_destination.join(snapshot::OUTBOUND)),
+        &arguments,
+    );
+    add_pinned_bridge(&world, &state, false);
+    let pinned = canonical(&destination.join(snapshot::OUTBOUND));
+
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    assert_eq!(status.document["outbound_drift"], json!(["bridge.service"]));
+    assert!(
+        !status.document["uncovered"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["category"] == "outbound-drift"),
+        "snapshot-owned drift is the apply's work, not the operator's: {}",
+        status.text
+    );
+    assert!(status.text.contains("warm worker"), "{}", status.text);
+    assert!(
+        !status.text.contains("C0TESTONLY") && !status.document.to_string().contains("C0TESTONLY"),
+        "helper arguments name channels and stay out of reports"
+    );
+
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    assert_eq!(bridge_executable(&state), pinned.display().to_string());
+    let document = bridge_document(&state);
+    assert_eq!(document["newer_top_level"]["kept"], true);
+    assert_eq!(document["config"]["newer_config"], json!([1, 2, 3]));
+    assert_eq!(
+        document["config"]["outbound_command"]["arguments"],
+        json!(arguments)
+    );
+    assert_eq!(
+        document["config"]["outbound_command"]["newer_command"],
+        "kept"
+    );
+    assert_eq!(
+        document["config"]["outbound_command"]["timeout_millis"],
+        25_000
+    );
+    let row = applied.document["refresh"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap()
+        .clone();
+    assert_eq!(row["action"], "refreshed", "{row}");
+    assert_eq!(row["outbound_helper"]["new"], json!(pinned));
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 0, "{}", status.text);
+
+    // The defect itself: bridge.json names the current link, which
+    // resolves to exactly the pinned helper. Same file, wrong
+    // spelling, and the runtime refuses it, so the census must not
+    // call it converged. A scrubbed plugin home rides along,
+    // because the helper move is a restart already due.
+    let team = team_dir(&world.root, &world.registry);
+    let before_pid = world.fake.pid("bridge.service").unwrap();
+    scrub_plugin_home(&world.fake, before_pid);
+    write_bridge_json(
+        &state,
+        &team.join("current").join(snapshot::OUTBOUND),
+        &arguments,
+    );
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Status,
+        ),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 74, "{}", status.text);
+    assert_eq!(status.document["converged"], false);
+    let row = status.document["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(row["outbound_on_pin"], false, "{row}");
+    assert_eq!(row["outbound_managed_drift"], true, "{row}");
+    assert_eq!(row["outbound_target"], json!(pinned), "{row}");
+
+    let applied = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(applied.exit_code, 0, "{}", applied.text);
+    assert_eq!(bridge_executable(&state), pinned.display().to_string());
+    assert_ne!(
+        world.fake.pid("bridge.service"),
+        Some(before_pid),
+        "a helper-only move restarts the bridge that sealed the old one"
+    );
+    // The run kept the exact bytes and a rollback document naming a
+    // file a bridge can start from, not the link it found.
+    let run = PathBuf::from(
+        applied.document["refresh"]["run_directory"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(
+        fs::read_to_string(run.join("bridge.service.bridge.json.before"))
+            .unwrap()
+            .contains("current/bin/agentctl-slack-outbound")
+    );
+    let rollback: Value =
+        serde_json::from_slice(&fs::read(run.join("bridge.service.bridge.json.rollback")).unwrap())
+            .unwrap();
+    assert_eq!(
+        rollback["config"]["outbound_command"]["executable"],
+        json!(pinned)
+    );
+    assert!(fs::read_to_string(run.join("ROLLBACK.sh"))
+        .unwrap()
+        .contains("bridge.service.bridge.json.rollback"));
+
+    // A committed revert is a deploy in the other direction, helper
+    // included: this is what lets a timer carry the helper at all.
+    team_git(
+        &superproject,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{old},tools/agent-utils"),
+        ],
+    );
+    team_git(&superproject, &["commit", "-q", "-m", "revert pin"]);
+    let reverted = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(reverted.exit_code, 0, "{}", reverted.text);
+    assert_eq!(
+        bridge_executable(&state),
+        canonical(&old_destination.join(snapshot::OUTBOUND))
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        fs::read_link(team.join("current")).unwrap(),
+        old_destination
+    );
+    assert_eq!(fs::read_link(team.join("previous")).unwrap(), destination);
+    let status = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Status),
+    )
+    .unwrap();
+    assert_eq!(status.exit_code, 0, "{}", status.text);
+}
+
+#[test]
+fn a_failed_bridge_rolls_its_helper_back_to_a_real_file() {
+    // #3109, the transient path: the bridge stands on the current
+    // link the old census recommended, and the pinned binary
+    // crashes. Rolling bridge.json back to the spelling the run
+    // found would leave a bridge that cannot start, so the rollback
+    // names the real file that link resolved to at the census.
+    let (world, checkout, old, _new, superproject, destination) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    world.fake.units.borrow_mut().remove("watch.service");
+    let team = team_dir(&world.root, &world.registry);
+    fs::create_dir_all(&team).unwrap();
+    std::os::unix::fs::symlink(&old_destination, team.join("current")).unwrap();
+    let state = world._temporary.0.join("bridge-state");
+    write_bridge_json(&state, &team.join("current").join(snapshot::OUTBOUND), &[]);
+    add_pinned_bridge(&world, &state, true);
+    *world.fake.crashing.borrow_mut() = Some(destination.join(snapshot::AGENTCTL));
+
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(
+            &world,
+            superproject.clone(),
+            checkout.clone(),
+            TeamPinMode::Apply,
+        ),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    let row = report.document["refresh"]["services"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(row["action"], "rolled-back", "{row}");
+    assert_eq!(
+        bridge_executable(&state),
+        canonical(&old_destination.join(snapshot::OUTBOUND))
+            .display()
+            .to_string()
+    );
+    assert_eq!(
+        fs::read_link(team.join("current")).unwrap(),
+        old_destination
+    );
+    assert!(
+        world.fake.pid("bridge.service").is_some(),
+        "the old bridge runs again"
+    );
+    let run = PathBuf::from(
+        report.document["refresh"]["run_directory"]
+            .as_str()
+            .unwrap(),
+    );
+    let script = fs::read_to_string(run.join("ROLLBACK.sh")).unwrap();
+    assert!(
+        script.find("bridge.json.rollback").unwrap() < script.rfind("systemd-run").unwrap(),
+        "the emergency path restores the helper before it starts the bridge: {script}"
+    );
+
+    // A root reached through a symlink still yields the canonical
+    // spelling, because that is the only one the runtime accepts.
+    let linked_root = world._temporary.0.join("root-link");
+    std::os::unix::fs::symlink(&world.root, &linked_root).unwrap();
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Status);
+    options.root = linked_root;
+    let status = team_pin(&world.fake, &Tables, &options).unwrap();
+    let row = status.document["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["unit"] == "bridge.service")
+        .unwrap();
+    assert_eq!(
+        row["outbound_target"],
+        json!(canonical(&destination.join(snapshot::OUTBOUND))),
+        "{row}"
+    );
+}
+
+#[test]
+fn a_helper_move_waits_for_its_bridge_and_its_census() {
+    // A needs-reload skip leaves bridge.json exactly as it stood:
+    // the helper rides the unit's transaction, so nothing writes a
+    // helper for a restart that never happens (#3109).
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    let old_helper = canonical(&old_destination.join(snapshot::OUTBOUND));
+    write_bridge_json(&state, &old_helper, &[]);
+    add_pinned_bridge(&world, &state, false);
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Apply);
+    options.allow_reload = false;
+    let report = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("needs-daemon-reload"),
+        "{}",
+        report.text
+    );
+    assert_eq!(bridge_executable(&state), old_helper.display().to_string());
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+
+    // An edit between the census and the bridge's turn stops the
+    // bridge untouched. The census is the only proof of what this
+    // deploy owns, and a newer helper is somebody else's decision.
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    write_bridge_json(
+        &state,
+        &canonical(&old_destination.join(snapshot::OUTBOUND)),
+        &[],
+    );
+    add_pinned_bridge(&world, &state, false);
+    let bridge_pid = world.fake.pid("bridge.service");
+    let edited = state.clone();
+    *world.fake.stop_hook.borrow_mut() = Some(Box::new(move || {
+        write_bridge_json(
+            &edited,
+            Path::new("/elsewhere/agentctl-slack-outbound"),
+            &[],
+        );
+    }));
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(report.text.contains("left alone"), "{}", report.text);
+    assert_eq!(
+        bridge_executable(&state),
+        "/elsewhere/agentctl-slack-outbound"
+    );
+    assert_eq!(world.fake.pid("bridge.service"), bridge_pid);
+    assert!(!team_dir(&world.root, &world.registry)
+        .join("current")
+        .exists());
+
+    // A pinned helper the runtime would refuse blocks before any
+    // unit moves, and no --allow-uncovered accepts it.
+    let (world, checkout, old, _new, superproject, destination) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    let old_helper = canonical(&old_destination.join(snapshot::OUTBOUND));
+    write_bridge_json(&state, &old_helper, &[]);
+    add_pinned_bridge(&world, &state, false);
+    fs::set_permissions(
+        destination.join(snapshot::OUTBOUND),
+        fs::Permissions::from_mode(0o520),
+    )
+    .unwrap();
+    let mut options = team_pin_options(&world, superproject, checkout, TeamPinMode::Apply);
+    options.allow_uncovered = vec!["bridge.service".to_owned()];
+    let report = team_pin(&world.fake, &Tables, &options).unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(
+        report.text.contains("group or world writable"),
+        "{}",
+        report.text
+    );
+    assert_eq!(bridge_executable(&state), old_helper.display().to_string());
+
+    // Standing authority pins bridge.json by digest, so a state
+    // holding gap-retry records this census cannot judge blocks
+    // the move instead of rewriting on a guess. The runtime's own
+    // test proves which records count.
+    let (world, checkout, old, _new, superproject, _d) = pinned_world();
+    let old_destination = fabricate_candidate_snapshot(&world, &old);
+    let state = world._temporary.0.join("bridge-state");
+    let old_helper = canonical(&old_destination.join(snapshot::OUTBOUND));
+    write_bridge_json(&state, &old_helper, &[]);
+    fs::create_dir(state.join("gap-retries")).unwrap();
+    add_pinned_bridge(&world, &state, false);
+    let report = team_pin(
+        &world.fake,
+        &Tables,
+        &team_pin_options(&world, superproject, checkout, TeamPinMode::Apply),
+    )
+    .unwrap();
+    assert_eq!(report.exit_code, 1, "{}", report.text);
+    assert!(report.text.contains("pinned by digest"), "{}", report.text);
+    assert_eq!(bridge_executable(&state), old_helper.display().to_string());
+}
+
+#[test]
+fn prune_keeps_the_snapshot_a_bridge_helper_names() {
+    // #3109: the helper is a real snapshot path, so prune has to
+    // read bridge.json. The bridge's binary stands outside the
+    // snapshots and the bridge is the only evidence for this one.
+    let world = prune_world();
+    let base = world._temporary.0.clone();
+    let registry = base.join("team/.agentctl");
+    let state = base.join("bridge-state");
+    write_bridge_json(
+        &state,
+        &world.directories["stale"].join(snapshot::OUTBOUND),
+        &[],
+    );
+    world.fake.add_unit_file(
+        "bridge.service",
+        &format!(
+            "[Service]\nEnvironment=\"HOME={}\"\nExecStart=/state/bin/agentctl-old --registry {} chat run --bridge-state {}\n",
+            base.display(),
+            registry.display(),
+            state.display()
+        ),
+    );
+    let report = prune(&world.fake, &Tables, &prune_options(&world, true)).unwrap();
+    assert_eq!(report.exit_code, 0, "{}", report.text);
+    assert!(world.directories["stale"].exists(), "{}", report.text);
+    assert!(
+        report.text.contains("outbound helper of bridge.service"),
+        "{}",
+        report.text
+    );
+
+    // An unreadable bridge.json blocks the run instead of deleting
+    // on evidence nobody read.
+    fs::write(state.join("bridge.json"), "not json\n").unwrap();
+    let blocked = prune(&world.fake, &Tables, &prune_options(&world, true)).unwrap();
+    assert_eq!(blocked.exit_code, 1, "{}", blocked.text);
+    assert!(world.directories["stale"].exists());
 }
 
 #[test]

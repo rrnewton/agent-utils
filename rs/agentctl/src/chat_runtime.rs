@@ -9547,6 +9547,43 @@ impl BridgeState {
         Ok(summary(&record, false))
     }
 
+    /// The standing authority that pins `bridge.json` by its digest, when one is active
+    /// (#3109): an approved gap retry, whose replay refuses a changed configuration, or a
+    /// boundary acceptance, which simply stops applying. A deploy that rewrites the outbound
+    /// helper asks first, because even restoring the old spelling cannot restore the bytes a
+    /// digest was taken over once a document has been re-encoded. Resolved records stay in
+    /// their directories for audit, so only the checkpoint's own records count, and a state
+    /// with neither directory is not inspected at all.
+    pub(crate) fn configuration_authority(
+        root: &Path,
+    ) -> std::result::Result<Option<&'static str>, String> {
+        let present = |name: &str| fs::symlink_metadata(root.join(name)).is_ok();
+        if !present("gap-retries") && !present(BOUNDARY_ACCEPTANCE_DIRECTORY) {
+            return Ok(None);
+        }
+        let judged = (|| -> Result<Option<&'static str>> {
+            let state = Self::inspect(root)?;
+            let _snapshot = state.lock_state_snapshot()?;
+            let checkpoint = state.read_checkpoint()?;
+            if let Some(gap) = state
+                .gap_diagnostic()?
+                .filter(|gap| gap.phase == GapPhase::Unresolved)
+            {
+                if state
+                    .active_checkpoint_gap_retry(&gap, &checkpoint)?
+                    .is_some()
+                {
+                    return Ok(Some("an approved gap retry"));
+                }
+            }
+            if state.active_boundary_acceptance(&checkpoint)?.is_some() {
+                return Ok(Some("a boundary acceptance"));
+            }
+            Ok(None)
+        })();
+        judged.map_err(|error| error.to_string())
+    }
+
     fn boundary_acceptance_path(&self, checkpoint: &Checkpoint) -> Result<PathBuf> {
         let fingerprint = checkpoint
             .boundary_batch_fingerprint
@@ -38650,6 +38687,45 @@ fi"#
 
     fn approve_exact_gap(state: &BridgeState) -> Result<Value> {
         approve_fixture_gap_kind(state, None, GapRetryBoundary::ExactCommitted)
+    }
+
+    #[test]
+    fn configuration_authority_names_only_the_checkpoints_own_records() {
+        // #3109: a deploy asks before it rewrites the outbound
+        // helper, because both records pin bridge.json by digest.
+        let state = exact_gap_fixture("authority-gap");
+        assert_eq!(
+            BridgeState::configuration_authority(&state.root).unwrap(),
+            None,
+            "an unapproved gap pins nothing"
+        );
+        approve_exact_gap(&state).unwrap();
+        assert_eq!(
+            BridgeState::configuration_authority(&state.root).unwrap(),
+            Some("an approved gap retry")
+        );
+        fs::remove_dir_all(&state.root).unwrap();
+
+        let state = message_boundary_fixture("authority-boundary", true);
+        assert!(state
+            .admit_batch(&checkpoint_delivery(3, "cursor-safe"))
+            .is_err());
+        accept_boundary(&state, "cursor-safe").unwrap();
+        assert_eq!(
+            BridgeState::configuration_authority(&state.root).unwrap(),
+            Some("a boundary acceptance")
+        );
+        // The accepted checkpoint moves the boundary on, and the
+        // audit record it leaves behind pins nothing.
+        let admission = state
+            .admit_batch(&checkpoint_delivery(5, "cursor-safe"))
+            .unwrap();
+        state.confirm_batch_commit(&admission).unwrap();
+        assert_eq!(
+            BridgeState::configuration_authority(&state.root).unwrap(),
+            None
+        );
+        fs::remove_dir_all(&state.root).unwrap();
     }
 
     #[test]

@@ -2065,7 +2065,8 @@ Harness-neutral services code with no per-harness branch
 `rs/agentctl/src/services/turnover.rs`, team links in
 `rs/agentctl/src/services/prune.rs`). `services team-pin` deploys one
 registry from its committed submodule gitlink, refreshes only that
-registry's units on this host, and flips the team's `current` link
+registry's units on this host with their outbound helpers, and flips
+the team's `current` link
 last; host-wide turnover leaves a marked registry alone. Every cell
 is partial for the same reason: the snapshot carries agentctl, the
 Slack plugin, and the Slack outbound helper, while wrkslots and the

@@ -2070,6 +2070,9 @@ pub fn turnover(
                     pin_check: Some(pin_check),
                     defer_check,
                     allow_reload: options.allow_reload,
+                    // Turnover leaves bridge.json alone; only a team
+                    // pin moves a helper it owns (#3109).
+                    outbound_moves: std::collections::BTreeMap::new(),
                 };
                 let report =
                     super::refresh(host, tables, registry, &options.root, &refresh_options)?;

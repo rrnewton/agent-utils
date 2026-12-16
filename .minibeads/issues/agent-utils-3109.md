@@ -69,7 +69,7 @@ rollback is a committed gitlink revert deployed the same way.
   `restore-teams` unit names no registry: its teams are proved from its
   teams file, a unit listing this team never moves for one team, turnover
   holds it under any listed team's marker, and an unprovable file blocks by
-  name. Inactive or unreadable units, outbound-helper drift, and other
+  name. Inactive or unreadable units, a helper the snapshots don't own, and other
   agentctl units naming the registry block an apply by name until
   `--allow-uncovered UNIT` names each one. Refresh keeps its backups, health
   checks, stop on failure, and automatic rollback; a needs-reload or
@@ -103,8 +103,20 @@ timers, and running agents move.
 Snapshot v2 should carry the tools a team uses together: chat plugins beyond
 Slack, agent-teams, tick-hub, herdr-run, dagrun, and Python-primary wrkslots
 source with a stable launcher, each reporting its commit. Until then the
-census names those tools uncovered, and a bridge's outbound helper should
-point at the team's `current` link once so later pins carry it.
+census names those tools uncovered.
+
+The outbound helper needed a follow-up before any window could use the
+first slice, and the window waits for it to land. The census accepted the
+team's `current` link in `bridge.json` and the guide told operators to
+point it there once, but the bridge seals its helper at startup and refuses
+a path with a symlink in it, so that bridge read converged and couldn't
+restart; `current` flips after the restart in any case. Only the pinned
+snapshot's canonical file counts now, and the apply moves a helper the
+snapshots own inside the bridge's own transaction, with skips writing
+nothing and failures restoring a real old helper before the old unit
+starts. Digest-pinned gap or boundary authority blocks the move, a warm
+worker is named outside the pin, and prune keeps the snapshot a helper
+names. No live bridge has taken this path yet.
 
 Unit names need a registry key, and base units should own their arguments and
 team link. Refresh drop-ins shouldn't keep copying an effective `ExecStart`,

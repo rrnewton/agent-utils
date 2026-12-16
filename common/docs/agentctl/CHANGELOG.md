@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.0] - 2026-12-15
+
+### Fixed
+
+- `services team-pin` moves a bridge's outbound helper with the bridge,
+  and only the pinned snapshot's canonical file counts as on the pin
+  (#3109 team-pinned-agentctl). The census used to accept the team's
+  `current` link and the guide told operators to point `bridge.json` at
+  it once, but the bridge seals its helper at startup and refuses a path
+  with a symlink in it, so that bridge read converged and couldn't
+  restart; `current` flips after the restart in any case. A helper the
+  snapshots own — a snapshot, this team's links, this unit's services
+  link, a pruned old snapshot included — is now drift the apply repairs
+  inside the bridge's transaction, backed up and checked against the
+  census, changed under the state lock after a transient bridge stops or
+  just before a unit-file bridge restarts, proved by the new bridge
+  starting, and put back as a real file before the old unit starts when
+  anything fails. A current bridge restarts for the helper alone, a skip
+  writes nothing, and drift after the refresh holds `current`. Helpers
+  the snapshots don't own stay uncovered with the canonical path named, a
+  warm worker is named outside the pin, standing authority that pins
+  `bridge.json` by digest blocks the move, and prune keeps the snapshot a
+  helper names. **Breaking:** the team-pin report replaces
+  `outbound_on_pin_or_current` with `outbound_on_pin`,
+  `outbound_managed_drift`, `outbound_target`, `outbound_warm_socket`,
+  and a top-level `outbound_drift`; helper arguments still never reach a
+  report. No harness cell moves.
+
 ## [0.27.0] - 2026-12-15
 
 ### Added

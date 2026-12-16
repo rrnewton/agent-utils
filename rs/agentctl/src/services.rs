@@ -35,7 +35,7 @@ mod tests;
 
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
@@ -157,10 +157,76 @@ fn short(commit: &str) -> &str {
 pub(crate) enum Outbound {
     /// No `bridge.json`, or one that configures no outbound command.
     Absent,
-    /// `config.outbound_command.executable`.
-    Helper(PathBuf),
+    /// `config.outbound_command`, as written.
+    Helper(OutboundCommand),
     /// The file is there and cannot be proved.
     Unreadable(String),
+}
+
+/// One configured outbound command. The arguments stay here and out
+/// of every report, because a Slack helper's arguments name its
+/// app and channels; a census may name only the warm socket it
+/// finds in them.
+pub(crate) struct OutboundCommand {
+    /// `config.outbound_command.executable`, exactly as written.
+    pub executable: PathBuf,
+    /// `config.outbound_command.arguments`, empty when absent.
+    pub arguments: Vec<String>,
+}
+
+impl OutboundCommand {
+    /// The warm worker's socket, when the arguments name one. The
+    /// helper takes `--name=value` arguments only, so that is the
+    /// one spelling to find.
+    pub(crate) fn warm_socket(&self) -> Option<&str> {
+        self.arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix("--warm-socket="))
+            .filter(|socket| !socket.is_empty())
+    }
+}
+
+/// The canonical spelling of a helper the bridge runtime would
+/// accept, or why it would not (#3109).
+///
+/// `chat run` seals its helper at startup and refuses any path
+/// that is not absolute and canonical as written, a symlink among
+/// its directories included, which is why a team's `current` link
+/// can never stand in `bridge.json` however converged a census
+/// calls it. It also wants a regular file this user owns,
+/// single-linked, owner-executable, not group or world writable,
+/// and nonempty within its size bound. A deploy that writes a
+/// helper path owes the same proof, on the canonical spelling it
+/// returns, before a bridge is restarted onto it.
+pub(crate) fn canonical_outbound_helper(path: &Path) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(path).map_err(|error| {
+        format!(
+            "the outbound helper {} cannot be resolved: {error}",
+            path.display()
+        )
+    })?;
+    let metadata = fs::symlink_metadata(&canonical).map_err(|error| {
+        format!(
+            "the outbound helper {} cannot be read: {error}",
+            canonical.display()
+        )
+    })?;
+    let mode = metadata.permissions().mode();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    if !metadata.file_type().is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.nlink() != 1
+        || mode & 0o100 == 0
+        || mode & 0o022 != 0
+        || metadata.len() == 0
+        || metadata.len() > 64 * 1_024 * 1_024
+    {
+        return Err(format!(
+            "the outbound helper {} is not a nonempty, single-linked, owner-executable regular file of at most 64 MiB owned by this user and not group or world writable, so the bridge would refuse it at startup",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
 }
 
 pub(crate) fn outbound_state(host: &dyn Host, service: &Service) -> Outbound {
@@ -195,15 +261,44 @@ pub(crate) fn outbound_state(host: &dyn Host, service: &Service) -> Outbound {
     }
     match config.get("outbound_command") {
         None | Some(Value::Null) => Outbound::Absent,
-        Some(command) => match command.get("executable").and_then(Value::as_str) {
-            Some(executable) if !executable.is_empty() => {
-                Outbound::Helper(PathBuf::from(executable))
-            }
-            _ => Outbound::Unreadable(format!(
-                "{} configures an outbound command with no executable",
-                path.display()
-            )),
-        },
+        Some(command) => {
+            let Some(executable) = command
+                .get("executable")
+                .and_then(Value::as_str)
+                .filter(|executable| !executable.is_empty())
+            else {
+                return Outbound::Unreadable(format!(
+                    "{} configures an outbound command with no executable",
+                    path.display()
+                ));
+            };
+            let arguments = match command.get("arguments") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(values)) => {
+                    let mut arguments = Vec::new();
+                    for value in values {
+                        let Some(value) = value.as_str() else {
+                            return Outbound::Unreadable(format!(
+                                "{} configures outbound arguments that are not strings",
+                                path.display()
+                            ));
+                        };
+                        arguments.push(value.to_owned());
+                    }
+                    arguments
+                }
+                Some(_) => {
+                    return Outbound::Unreadable(format!(
+                        "{} configures outbound arguments that are not a list",
+                        path.display()
+                    ));
+                }
+            };
+            Outbound::Helper(OutboundCommand {
+                executable: PathBuf::from(executable),
+                arguments,
+            })
+        }
     }
 }
 
@@ -211,7 +306,7 @@ pub(crate) fn outbound_state(host: &dyn Host, service: &Service) -> Outbound {
 /// `bridge.json`).
 pub(crate) fn outbound_helper(host: &dyn Host, service: &Service) -> Option<PathBuf> {
     match outbound_state(host, service) {
-        Outbound::Helper(helper) => Some(helper),
+        Outbound::Helper(command) => Some(command.executable),
         Outbound::Absent | Outbound::Unreadable(_) => None,
     }
 }
