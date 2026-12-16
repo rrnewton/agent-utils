@@ -2592,3 +2592,75 @@ fn direct_report_a_set_and_a_repair_take_binding_before_designation() {
         });
     }
 }
+
+#[test]
+fn direct_report_a_live_alias_beside_a_lane_does_not_hang_the_rewire() {
+    // A sorted lock set over records must lock exact names (#3129,
+    // #3135). Here lane-a is both a live record and a live alias of
+    // lane-b, so the alias-resolving lock would take lane-b's flock
+    // for lane-a and then wait on itself at lane-b, with no timeout
+    // anywhere in the flock. The snapshot read records, never old
+    // names, and the rewire locks the records it read. The thread
+    // is detached and the receive is bounded, because a scoped join
+    // would turn the hang back into a hung suite.
+    let template = template();
+    for repair in [false, true] {
+        let fixture = Arc::new(Fixture::new());
+        for name in ["coord-old", "coord-new", "lane-a", "lane-b"] {
+            put(&fixture, &template, name);
+        }
+        managed(&fixture, "lane-a", "coord-old");
+        managed(&fixture, "lane-b", "coord-old");
+        let manager = fixture.manager();
+        manager
+            .coordinator_set_in("coord-old", &fixture.root.join("none"))
+            .unwrap();
+        if repair {
+            strand(&fixture, "lane-a", "coord-old");
+            strand(&fixture, "lane-b", "coord-old");
+        }
+        let aliases = registry(&fixture).join("aliases");
+        fs::create_dir_all(&aliases).unwrap();
+        agent::atomic_json(
+            &aliases.join("lane-a.json"),
+            &json!({"schema": "agentctl-alias/v1", "old": "lane-a", "new": "lane-b",
+                    "token": "lane-b-generation", "created": 1.0, "expires": 9_999_999_999.0}),
+        )
+        .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let waiting = Arc::clone(&fixture);
+        std::thread::spawn(move || {
+            let result = if repair {
+                waiting.manager().coordinator_repair_reports(None, true)
+            } else {
+                waiting
+                    .manager()
+                    .coordinator_set_in("coord-new", &waiting.root.join("none"))
+            };
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        });
+        let done = receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| panic!("repair {repair}: the rewire hung on its own alias"))
+            .unwrap_or_else(|error| panic!("repair {repair}: the rewire refused: {error}"));
+        let rewired = if repair {
+            &done["rewired"]
+        } else {
+            &done["direct_reports"]["rewired"]
+        };
+        assert_eq!(
+            rewired,
+            &json!(["lane-a", "lane-b"]),
+            "repair {repair}: {done}"
+        );
+        let target = if repair { "coord-old" } else { "coord-new" };
+        for name in ["lane-a", "lane-b"] {
+            assert_eq!(
+                document(&fixture, name)["managed_by"]["agent"],
+                target,
+                "repair {repair}: {name}"
+            );
+        }
+        assert!(aliases.join("lane-a.json").exists(), "repair {repair}");
+    }
+}

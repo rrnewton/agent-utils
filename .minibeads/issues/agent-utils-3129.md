@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-16T18:53:58Z
-updated_at: 2026-12-16T20:15:23Z
+updated_at: 2026-12-16T21:00:44Z
 closed_at: 2026-12-16T19:35:06Z
 ---
 
@@ -211,8 +211,11 @@ lifecycle, identity where a path takes it, then the cap leaf — and the queue
 crate, the chat-binding lock, and the guide all carry the proof. The rewire
 stays in `coordinator_set_in`: a shared designation half that a tree move
 calls directly must not inherit it, because rewiring the old coordinator's
-reports there would defeat that command, and the assembly owes a test that
-an org root move leaves those reports where its plan put them. No harness support changes, so the
+reports there would defeat that command. The assembled tree proves both
+halves: the live-shape org test leaves those reports where its plan put
+them, a live alias beside its target no longer hangs the exact-name
+rewire locks, and a real set and root move take turns in both orders
+inside a 30-second bound. No harness support changes, so the
 matrix needs no cell. The live counts above came from the supported
 read-only list and tree; no private configuration was read, so the
 configured cap of that registry is not claimed here, only that its counted

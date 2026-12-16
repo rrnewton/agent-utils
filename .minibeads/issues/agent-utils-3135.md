@@ -7,7 +7,7 @@ labels:
 - agentctl
 - agent-teams
 created_at: 2026-12-16T19:21:51Z
-updated_at: 2026-12-16T20:33:40Z
+updated_at: 2026-12-16T21:00:44Z
 ---
 
 # Description
@@ -85,12 +85,21 @@ never there, with the live-shape test proving the old coordinator's
 explicit reports stay during assembly. The guides state the same-user
 trust model and the returning-grant behavior plainly.
 
-What remains is assembly and the joint proof: a real agentctl grant
+The cap and org halves are assembled in one tree. The rewire stayed in
+the set rather than the shared designation write, so a root move leaves
+the old coordinator's explicit reports where its plan put them and can't
+wait on its own lifecycle and cap flocks. Sorted record locks are exact
+names, because a live alias beside its target otherwise hung the rewire
+on itself, and org warnings carry the cap's fitted split and wider tree.
+A real set and a real root move met in one registry in both orders, each
+first writer stopped part way through its lock set and each result read
+at a 30-second bound, so the second re-planned or read the designation on
+the tree the first one left.
+
+What remains is the joint proof: a real agentctl grant
 feeding real agent-teams send, reply, revocation, chunked late parts, and
 cloud delivery, plus one signed speaker message through a mesh hub hop
-when #3115 mesh-relay-auth is in the same tree. A concurrent set against
-an org move also belongs in that assembled tree, where both commands
-exist; each branch pins its own half of the lock order meanwhile. One
+when #3115 mesh-relay-auth is in the same tree. One
 minor gap stays named rather than faked: a repeat after the designation
 landed can't redo declaration fixes that needed the old coordinator's
 name, because the record no longer says who that was, so the flagged
