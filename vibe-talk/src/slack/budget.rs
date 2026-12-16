@@ -302,7 +302,13 @@ impl Priority {
     pub fn share(self, ceiling: usize) -> usize {
         match self {
             Self::Write | Self::Interactive | Self::Viewed | Self::Live => ceiling,
-            Self::Background | Self::Refresh => (ceiling * 3 / 4).max(1),
+            // `#3226`: refresh keeps half, not three quarters. Measured
+            // 2026-12-16, refresh spent 14-15 of 20 history calls a minute
+            // while eight channels' poller backed off together and a reply
+            // took 56s, with others at 186s and 210s. The poller is what
+            // delivers everything push doesn't, so it keeps the other half.
+            Self::Refresh => (ceiling / 2).max(1),
+            Self::Background => (ceiling * 3 / 4).max(1),
             Self::Page | Self::Crawl => (ceiling / 2).max(1),
         }
     }

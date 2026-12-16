@@ -199,6 +199,9 @@ pub async fn ingest(
     // anything while it was away: its channels' hot walks read what it did not carry.
     // `#708 vt-live-push`: a bridge's own record says nothing of whether the stream is alive, and
     // counted as one it would hide the stream's silence.
+    if record.from_bridge() {
+        state.live.note_bridge_record(now_ms);
+    }
     if !record.from_bridge() && state.live.note_stream_record(now_ms) {
         let channels = channels_of(state, None);
         for (channel, _) in &channels {

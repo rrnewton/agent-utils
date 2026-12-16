@@ -988,6 +988,12 @@ export interface ClientConfigResponse {
    */
   providers?: ProviderDescription[];
   /**
+   * `#3226`: push delivery as it stands, both halves. The page shows a red
+   * banner whenever it isn't whole, because polling minutes late isn't a
+   * state to run in quietly.
+   */
+  push_delivery?: PushDelivery | null;
+  /**
    * Selected read-aloud backend and the playback interface the browser should use.
    */
   read_aloud: Description;
@@ -3007,6 +3013,32 @@ export interface ProviderDescription {
    * Whether this provider exposes a write-through read cursor.
    */
   upstream_read_mark_supported: boolean;
+}
+
+/**
+ * `#3226`: whether push delivery is whole, and what each half is doing.
+ */
+export interface PushDelivery {
+  /**
+   * When a chat bridge's sink last delivered, if one has since the start.
+   */
+  last_bridge_record_ms: number | null;
+  /**
+   * When the stream last delivered a record, if it has since the start.
+   */
+  last_stream_record_ms: number | null;
+  /**
+   * Seconds between polls, which is how stale a message may be degraded.
+   */
+  poll_seconds: number;
+  /**
+   * Whether a tail command is configured at all.
+   */
+  tail_configured: boolean;
+  /**
+   * Whether the tail child is running now.
+   */
+  tail_running: boolean;
 }
 
 /**

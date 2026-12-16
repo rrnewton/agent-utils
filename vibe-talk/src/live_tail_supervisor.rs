@@ -552,6 +552,7 @@ async fn run_stream(
     if let Ok(mut held) = child_pid.lock() {
         *held = child.id();
     }
+    state.live.set_tail_running(true);
     if restart.load(Ordering::SeqCst) {
         clean_child(&mut child).await;
         return (StreamEnd::Restart, false);
@@ -609,6 +610,7 @@ async fn run_stream(
             applied = true;
         }
     };
+    state.live.set_tail_running(false);
     clean_child(&mut child).await;
     // The drainer ends when the dead child's stderr closes; only then is the overflow flag
     // final, so it is read after cleanup, never raced against it.

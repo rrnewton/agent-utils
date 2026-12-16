@@ -298,6 +298,13 @@ fn client_config(
         coding_agents_named_only: full,
         live_poll_seconds: 5,
         live_delivery,
+        push_delivery: full.then_some(vibe_talk::contract::PushDelivery {
+            tail_configured: true,
+            tail_running: true,
+            last_stream_record_ms: Some(1_700_000_000_000),
+            last_bridge_record_ms: None,
+            poll_seconds: 120,
+        }),
         channel_registration_supported: full,
         channel_discovery_supported: full,
         upstream_read_mark_supported: full,

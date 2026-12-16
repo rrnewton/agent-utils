@@ -31,6 +31,9 @@ export interface ClientConfigLike {
   broadcast_supported?: boolean;
   live_poll_seconds?: unknown;
   live_delivery?: unknown;
+  push_delivery?: { tail_configured?: boolean; tail_running?: boolean;
+    last_stream_record_ms?: number | null; last_bridge_record_ms?: number | null;
+    poll_seconds?: number } | null;
   upstream_read_mark_supported?: unknown;
   thread_names_supported?: boolean;
   discuss_available?: boolean;
@@ -142,6 +145,7 @@ export interface ClientConfig {
   apply(config: ClientConfigLike): void;
   /** Apply one summaries-health warning on its own (`#2722`): the live push's half of `apply`. */
   applySummarizerWarning(warning: string): void;
+  renderPushDelivery(config: ClientConfigLike): void;
   /** Apply the posting account on its own (`#2723`): the banner and Settings halves. */
   applyPostingIdentity(identity: ClientConfigLike["posting_identity"]): void;
 }
@@ -163,6 +167,25 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
       summariesWarning,
       postingShort ? { short: postingShort, detail: postingDetail } : null,
     );
+  }
+
+  // `#3226`: the red banner, from both halves of push. A running tail with no
+  // bridge sink still reads as degraded, because a stream tailed as a person
+  // carries none of the bridges' replies.
+  function renderPushDelivery(config: ClientConfigLike): void {
+    const banner = deps.el("push-delivery-banner");
+    const detail = deps.el("push-delivery-detail");
+    const push = config.push_delivery;
+    if (!push) { banner.hidden = true; return; }
+    const missing: string[] = [];
+    if (!push.tail_configured) missing.push("no event stream is configured");
+    else if (!push.tail_running) missing.push("the event stream isn't running");
+    if (!push.last_bridge_record_ms) missing.push("no chat bridge sink has delivered");
+    if (!missing.length) { banner.hidden = true; return; }
+    const poll = Number(push.poll_seconds) || 0;
+    const stale = poll ? ` Messages arrive by polling every ${poll} seconds, and later than that under a rate limit.` : "";
+    detail.textContent = `Push delivery is down: ${missing.join(", and ")}.${stale} Fix push delivery; this isn't a state to run in.`;
+    banner.hidden = false;
   }
 
   function applySummarizerWarning(warning: string): void {
@@ -314,6 +337,7 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // `#1564` + `#2720 vibe-talk-summaries-banner-dismiss`: one health banner naming the
     // model in use. Only the server clears the failure; the owner may dismiss the one
     // standing failure (its class and kind) until a new one arrives or it recovers.
+    renderPushDelivery(config);
     applySummarizerWarning(
       typeof config.summarizer_warning === "string" ? config.summarizer_warning : "");
     applyPostingIdentity(config.posting_identity ?? null);
@@ -377,5 +401,5 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     }
   }
 
-  return { apply: applyClientConfig, applySummarizerWarning, applyPostingIdentity };
+  return { apply: applyClientConfig, applySummarizerWarning, applyPostingIdentity, renderPushDelivery };
 }

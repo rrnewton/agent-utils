@@ -239,6 +239,14 @@
             <span id="connection-detail" class="muted"></span>
             <button id="dismiss-banner" class="chip" type="button">Dismiss</button>
           </div>
+          <!-- `#3226`: push delivery isn't a preference. While either half is
+               missing — the event stream, or a bridge's own sink — messages
+               arrive by polling, minutes late under a rate limit, and this
+               banner stands red at the top with no way to dismiss it into
+               silence. Degraded exists to get push repaired. -->
+          <div id="push-delivery-banner" role="alert" hidden>
+            <span id="push-delivery-detail"></span>
+          </div>
           <div id="summarizer-health-banner" class="panel banner" role="alert" hidden>
             <span id="summarizer-health-detail"></span>
             <details id="summarizer-health-full" hidden>

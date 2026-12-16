@@ -1447,3 +1447,14 @@
 .theme-preview-sample-hover { background: var(--row-hover); }
 .theme-preview-sample-status, .theme-preview-sample-marks, .theme-preview-sample-accent { text-align: center; font-weight: 600; }
 .theme-preview-sample-marks { border: 1px solid var(--pin-edge); }
+
+/* `#3226`: push delivery down, full red at the top of the main screen. No
+ * dismissal: the condition is the notice, and only the server clears it. */
+#push-delivery-banner {
+  background: #8f1d14;
+  color: #fff;
+  font-weight: 600;
+  padding: 0.65rem 0.9rem;
+  border-radius: 0.75rem;
+  margin: 0.5rem;
+}

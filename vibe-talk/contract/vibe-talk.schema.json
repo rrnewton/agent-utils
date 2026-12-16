@@ -1320,6 +1320,17 @@
           },
           "type": "array"
         },
+        "push_delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PushDelivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`#3226`: push delivery as it stands, both halves. The page shows a red\nbanner whenever it isn't whole, because polling minutes late isn't a\nstate to run in quietly."
+        },
         "read_aloud": {
           "$ref": "#/$defs/Description",
           "description": "Selected read-aloud backend and the playback interface the browser should use."
@@ -3771,6 +3782,49 @@
         "live_poll_seconds",
         "self_author_id",
         "owner_author_id"
+      ],
+      "type": "object"
+    },
+    "PushDelivery": {
+      "description": "`#3226`: whether push delivery is whole, and what each half is doing.",
+      "properties": {
+        "last_bridge_record_ms": {
+          "description": "When a chat bridge's sink last delivered, if one has since the start.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_stream_record_ms": {
+          "description": "When the stream last delivered a record, if it has since the start.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "poll_seconds": {
+          "description": "Seconds between polls, which is how stale a message may be degraded.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tail_configured": {
+          "description": "Whether a tail command is configured at all.",
+          "type": "boolean"
+        },
+        "tail_running": {
+          "description": "Whether the tail child is running now.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "tail_configured",
+        "tail_running",
+        "last_stream_record_ms",
+        "last_bridge_record_ms",
+        "poll_seconds"
       ],
       "type": "object"
     },

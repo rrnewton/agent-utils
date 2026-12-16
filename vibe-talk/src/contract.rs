@@ -204,6 +204,11 @@ pub struct ClientConfigResponse {
     pub live_poll_seconds: u64,
     /// How changes reach the SSE hub.
     pub live_delivery: LiveDelivery,
+    /// `#3226`: push delivery as it stands, both halves. The page shows a red
+    /// banner whenever it isn't whole, because polling minutes late isn't a
+    /// state to run in quietly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_delivery: Option<PushDelivery>,
     /// Whether the selected provider accepts channel links or references and manages registration.
     pub channel_registration_supported: bool,
     /// Whether the selected provider can list its channels for browsing. `#19 channel-browser`.
@@ -1833,6 +1838,21 @@ pub struct ProviderDescription {
     /// Sent only when true.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub coding_agents_named_only: bool,
+}
+
+/// `#3226`: whether push delivery is whole, and what each half is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct PushDelivery {
+    /// Whether a tail command is configured at all.
+    pub tail_configured: bool,
+    /// Whether the tail child is running now.
+    pub tail_running: bool,
+    /// When the stream last delivered a record, if it has since the start.
+    pub last_stream_record_ms: Option<i64>,
+    /// When a chat bridge's sink last delivered, if one has since the start.
+    pub last_bridge_record_ms: Option<i64>,
+    /// Seconds between polls, which is how stale a message may be degraded.
+    pub poll_seconds: u64,
 }
 
 /// How channel changes reach the live stream.

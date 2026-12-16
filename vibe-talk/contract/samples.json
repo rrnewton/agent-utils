@@ -652,6 +652,13 @@
           "upstream_read_mark_supported": false
         }
       ],
+      "push_delivery": {
+        "last_bridge_record_ms": null,
+        "last_stream_record_ms": 1700000000000,
+        "poll_seconds": 120,
+        "tail_configured": true,
+        "tail_running": true
+      },
       "read_aloud": {
         "backend": "browser",
         "label": "This device",

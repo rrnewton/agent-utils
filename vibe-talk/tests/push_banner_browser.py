@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""No push delivery is a red banner (`#3226`).
+
+Both halves in turn: nothing configured, a running tail whose stream
+carries none of the bridges' replies, and delivery whole. The banner has
+no dismissal, and only the server clears it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import browser_waits
+import offline_cache_browser as fixture
+import page_sources
+from offline_cache_browser import TOKEN, FakeApi, Json, check, handler_for
+from two_column_browser import Desk
+
+if TYPE_CHECKING:
+    from playwright.sync_api import BrowserType, Page
+
+
+SIZES = (("phone-412-dark", 412, 915, "dark", True), ("phone-412-light", 412, 915, "light", True),
+         ("desk-1280-dark", 1280, 800, "dark", False), ("desk-1280-light", 1280, 800, "light", False))
+
+
+class BannerApi(FakeApi):
+    """Delivery as the walk sets it, so each half can be missing in turn."""
+
+    push: dict[str, object] = {}
+
+    def client_config(self, scope: str) -> Json:
+        return {**super().client_config(scope), "push_delivery": dict(self.push)}
+
+
+def banner_walk(desk: Desk, api: BannerApi) -> None:
+    page = desk.page
+    api.push = {"tail_configured": False, "tail_running": False,
+                "last_stream_record_ms": None, "last_bridge_record_ms": None,
+                "poll_seconds": 120}
+    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
+    banner = page.locator("#push-delivery-banner")
+    desk.wait_for("() => !document.getElementById('push-delivery-banner').hidden",
+                  "no banner where nothing pushes")
+    words = banner.inner_text()
+    desk.check("no event stream is configured" in words and "120 seconds" in words,
+               f"the banner doesn't name the state or the staleness: {words!r}")
+    desk.check(banner.locator("button").count() == 0, "the banner can be dismissed into silence")
+    colour = page.evaluate("() => getComputedStyle(document.getElementById('push-delivery-banner')).backgroundColor")
+    desk.check(colour == "rgb(143, 29, 20)", f"the banner isn't red: {colour}")
+    desk.shot("1-push-down")
+    # A running tail alone is still degraded: bridge replies aren't in it.
+    api.push = {"tail_configured": True, "tail_running": True,
+                "last_stream_record_ms": 1, "last_bridge_record_ms": None, "poll_seconds": 120}
+    page.reload(wait_until="load")
+    desk.wait_for("() => !document.getElementById('push-delivery-banner').hidden",
+                  "a live tail with no sink read as healthy")
+    desk.check("no chat bridge sink" in banner.inner_text(),
+               f"the banner doesn't name the missing sink: {banner.inner_text()!r}")
+    desk.shot("2-sink-missing")
+    api.push = {"tail_configured": True, "tail_running": True,
+                "last_stream_record_ms": 1, "last_bridge_record_ms": 1, "poll_seconds": 120}
+    page.reload(wait_until="load")
+    desk.wait_for("() => document.getElementById('push-delivery-banner').hidden",
+                  "the banner outlived the repair")
+    desk.notes.append("red at the top with nothing pushing, still red with a tail "
+                      "and no sink, gone where both halves deliver")
+
+
+def arguments() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--browser-executable", default=os.environ.get("VIBE_TALK_CHROMIUM"))
+    parser.add_argument("--web-root", type=Path, default=fixture.WEB_ROOT)
+    parser.add_argument("--screenshots", type=Path)
+    return parser.parse_args()
+
+
+def links(page: "Page") -> list[dict[str, object]]:
+    found = page.evaluate("""() => [...document.querySelectorAll('#discuss-answer a[href*="&m="]')].map((a) => {
+      const style = getComputedStyle(a);
+      return {href: a.getAttribute('href'), text: a.textContent, className: a.className,
+              line: style.textDecorationLine, color: style.color}; })""")
+    assert isinstance(found, list)
+    return found
+
+
+def link_for(page: "Page", target: str) -> dict[str, object]:
+    for one in links(page):
+        if f":{target}:" in str(one["href"]):
+            return one
+    raise AssertionError(f"no summary link to {target}: {links(page)}")
+
+
+def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: int, height: int,
+         scheme: str, touch: bool) -> str:
+    api = BannerApi()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-thread-links-") as profile:
+            context = chromium.launch_persistent_context(
+                profile, headless=True, executable_path=args.browser_executable,
+                viewport={"width": width, "height": height},
+                color_scheme="light" if scheme == "light" else "dark",
+                device_scale_factor=2.625 if touch else 1, is_mobile=touch, has_touch=touch)
+            browser_waits.hot_host_timeouts(context)
+            version = context.browser.version if context.browser else "Chromium"
+            page = context.pages[0]
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+
+            desk = Desk(page, args.screenshots, label, width, height)
+            page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
+            banner_walk(desk, api)
+            check(not errors, f"{label}: the page threw: {errors}")
+            context.close()
+            return f"{version} at {width}x{height}, {label}: " + "; ".join(desk.notes)
+    finally:
+        api.stopping.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def main() -> int:
+    args = arguments()
+    from playwright.sync_api import sync_playwright
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
+    fixture.WEB_ROOT = page_sources.served(args.web_root)
+    report = []
+    with sync_playwright() as playwright:
+        for label, width, height, scheme, touch in SIZES:
+            report.append(walk(playwright.chromium, args, label, width, height, scheme, touch))
+    for line in report:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

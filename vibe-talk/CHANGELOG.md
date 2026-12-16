@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.0 — 2026-12-16
+
+Push delivery down is now a full red banner at the top, naming which half is missing and how stale messages may be, with no way to dismiss it into silence. Degraded polling targets the channels you're watching and reads the rest every fourth pass, and refresh keeps half the rate ceiling instead of three quarters (#3226 vibe-talk-push-delivery-banner).
+
 ## 0.8.2 — 2026-12-16
 
 A !who tree keeps every level of its hierarchy. The bridge writes its third level with a variation selector after the bullet, and the renderer wanted a space there, so everything below the second level collapsed into a paragraph (#3223 vibe-talk-who-nested-bullets).

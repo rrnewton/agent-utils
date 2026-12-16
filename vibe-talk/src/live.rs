@@ -450,6 +450,13 @@ pub struct LiveHub {
     /// When the last stream record of any kind arrived, local time: what tells a stream that came
     /// back after a silence ([`LiveHub::note_stream_record`]).
     last_stream_record_ms: Mutex<Option<i64>>,
+    /// `#3226`: when a chat bridge's sink last delivered a record, and whether
+    /// this server's own tail child is running. Push delivery has two halves —
+    /// a stream tailed as a person carries that person's own messages, and
+    /// bridge replies arrive only through each bridge's sink — so one live
+    /// half must never read as healthy delivery.
+    last_bridge_record_ms: Mutex<Option<i64>>,
+    tail_running: std::sync::atomic::AtomicBool,
     /// Since when each channel may be missing messages nobody has read yet, and why. `#708
     /// vt-live-push`; see [`LiveHub::note_unreconciled`].
     unreconciled: Mutex<BTreeMap<ChannelId, Unreconciled>>,
@@ -588,6 +595,8 @@ impl LiveHub {
             relist_wanted: Mutex::new(BTreeSet::new()),
             rewalk_wanted: Mutex::new(BTreeSet::new()),
             last_stream_record_ms: Mutex::new(None),
+            last_bridge_record_ms: Mutex::new(None),
+            tail_running: std::sync::atomic::AtomicBool::new(false),
             unreconciled: Mutex::new(BTreeMap::new()),
             reconciled_ms: Mutex::new(BTreeMap::new()),
             relist_running: std::sync::atomic::AtomicBool::new(false),
@@ -1389,6 +1398,48 @@ impl LiveHub {
     #[must_use]
     pub fn last_stream_record_ms(&self) -> Option<i64> {
         *lock(&self.last_stream_record_ms)
+    }
+
+    /// Note a chat bridge's sink record (`#3226`).
+    pub fn note_bridge_record(&self, now_ms: i64) {
+        *lock(&self.last_bridge_record_ms) = Some(now_ms);
+    }
+
+    /// When a bridge sink last delivered, if one has since the server started.
+    #[must_use]
+    pub fn last_bridge_record_ms(&self) -> Option<i64> {
+        *lock(&self.last_bridge_record_ms)
+    }
+
+    /// Say whether this server's tail child is running (`#3226`).
+    pub fn set_tail_running(&self, running: bool) {
+        self.tail_running
+            .store(running, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the tail child is running now.
+    #[must_use]
+    pub fn tail_running(&self) -> bool {
+        self.tail_running.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Whether push delivery is whole (`#3226`): the tail child running and a
+    /// bridge sink having delivered. Either half alone is degraded, because a
+    /// stream tailed as a person carries none of the bridges' replies.
+    #[must_use]
+    pub fn push_live(&self) -> bool {
+        self.tail_running() && self.last_bridge_record_ms().is_some()
+    }
+
+    /// The channels a page is watching now (`#3226`): what degraded polling
+    /// spends its budget on first.
+    #[must_use]
+    pub fn watched_channels(&self) -> BTreeSet<ChannelId> {
+        lock(&self.feeds)
+            .iter()
+            .filter(|(_, feed)| feed.sender.receiver_count() > 0)
+            .map(|(channel, _)| channel.clone())
+            .collect()
     }
 
     /// Now, on the clock that dates the message cache's copies, when one is attached; otherwise
@@ -3391,6 +3442,7 @@ async fn poll_loop_with_channels(
     // The first hint is latency-sensitive and may run immediately. Once it does, subsequent
     // hint-driven reads respect the same five-second floor as configured polling.
     let mut next_hint_read = tokio::time::Instant::now();
+    let mut full_passes: u64 = 0;
     loop {
         // Choose the next pass, waiting until one is due. The allowlist is re-read at every
         // wake, so removal discards a channel's state before any pass could read it again.
@@ -3479,6 +3531,38 @@ async fn poll_loop_with_channels(
             }
         };
         let full_reconciliation = matches!(pass, PollPass::Full);
+        // `#3226 vibe-talk-push-delivery-banner`: degraded polling targets what
+        // the reader is looking at. While push isn't whole, a full pass reads
+        // the watched channels every time and the rest every fourth pass, so
+        // eight channels don't spend the whole history allowance evenly and
+        // back off together — measured 2026-12-16, that left a reply 56s late
+        // and others at 186s and 210s. Watched channels also go first, since a
+        // pass that runs out of budget should run out on a channel nobody has
+        // open. With push live the poller is only reconciliation, and every
+        // channel keeps its interval.
+        let channels = if full_reconciliation {
+            full_passes += 1;
+            if hub.push_live() {
+                channels
+            } else {
+                let watched = hub.watched_channels();
+                let mut first: Vec<_> = channels
+                    .iter()
+                    .filter(|channel| watched.contains(*channel))
+                    .cloned()
+                    .collect();
+                if watched.is_empty() || full_passes % 4 == 0 {
+                    first.extend(
+                        channels
+                            .into_iter()
+                            .filter(|channel| !watched.contains(channel)),
+                    );
+                }
+                first
+            }
+        } else {
+            channels
+        };
         // remote-ops-audit W12 `#287 bulk-reads`. Only on a full pass: a hinted read was asked for
         // because something changed, so it reads.
         let quiet = if full_reconciliation {
