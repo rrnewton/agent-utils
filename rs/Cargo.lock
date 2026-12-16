@@ -1966,7 +1966,7 @@ dependencies = [
 
 [[package]]
 name = "wrkviz"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "agent-harness",
  "base64",

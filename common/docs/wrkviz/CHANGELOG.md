@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.1.4] - 2026-12-15
+
+### Fixed
+
+- A Rust combined export stopped by SIGTERM or SIGINT removes its own render directory and exits with the signal's status, instead of leaving the cleanup to the next run (#2140 wrkviz-export-temp-dirs-leak).
+
 ## [0.1.3] - 2026-12-15
 
 ### Fixed

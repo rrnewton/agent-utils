@@ -879,12 +879,66 @@ fn read_json_stored(path: &Path) -> Result<Value, String> {
     Ok(value)
 }
 
-struct TempRoot(PathBuf);
+struct TempRoot {
+    path: PathBuf,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    signals: Vec<signal_hook::SigId>,
+}
+
+impl TempRoot {
+    /// A render directory a signal can't strand (#2140). SIGTERM and
+    /// SIGINT set a flag, and a watcher thread removes this run's
+    /// directory and exits with the signal's status, so no unsafe
+    /// handler touches the filesystem. Work in flight is abandoned,
+    /// as it would be by the default action; SIGKILL leftovers still
+    /// wait for the next run's sweep.
+    fn new(path: PathBuf) -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let signal = Arc::new(AtomicUsize::new(0));
+        let mut signals = Vec::new();
+        for signum in [libc::SIGTERM, libc::SIGINT] {
+            if let Ok(id) =
+                signal_hook::flag::register_usize(signum, Arc::clone(&signal), signum as usize)
+            {
+                signals.push(id);
+            }
+        }
+        let done = Arc::new(AtomicBool::new(false));
+        if !signals.is_empty() {
+            let watched = path.clone();
+            let finished = Arc::clone(&done);
+            std::thread::spawn(move || loop {
+                if finished.load(Ordering::SeqCst) {
+                    return;
+                }
+                let signum = signal.load(Ordering::SeqCst);
+                if signum != 0 {
+                    let _ = std::fs::remove_dir_all(&watched);
+                    if let Some(parent) = watched.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                    std::process::exit(128 + signum as i32);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            });
+        }
+        Self {
+            path,
+            done,
+            signals,
+        }
+    }
+}
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-        if let Some(parent) = self.0.parent() {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        for id in self.signals.drain(..) {
+            let _ = signal_hook::low_level::unregister(id);
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+        if let Some(parent) = self.path.parent() {
             let _ = std::fs::remove_dir(parent);
         }
     }
@@ -1002,7 +1056,7 @@ fn temp_root(output: &Path) -> Result<(TempRoot, i64), String> {
         match std::fs::DirBuilder::new().mode(0o700).create(&path) {
             Ok(()) => {
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-                return Ok((TempRoot(path), reclaimed));
+                return Ok((TempRoot::new(path), reclaimed));
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(os_error(&error, &path)),
@@ -1061,7 +1115,7 @@ fn build_combined_archive_locked(
     let ignore_changed = i64::from(crate::ingest::ensure_bulk_content_ignored(output)?);
 
     let (temp, temporary_bytes_reclaimed) = temp_root(output)?;
-    let temporary_root = temp.0.clone();
+    let temporary_root = temp.path.clone();
     let mut rendered_teams: Vec<RenderedTeam> = Vec::new();
     for team_slug in &ordered_slugs {
         let team = crate::pipeline::load_archived_team(archive, team_slug)?;
@@ -1518,6 +1572,43 @@ mod render_temp_tests {
         assert_eq!(sweep_stale_renders(&state).unwrap(), 123);
         assert!(!stale.exists());
         assert_eq!(std::fs::read_dir(&state).unwrap().count(), 7);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sigterm_mid_render_leaves_no_directory() {
+        // The child runs this same test with the output named, holds a
+        // render directory open, and signals itself. The watcher must
+        // remove it and exit with the signal's status.
+        if let Ok(output) = std::env::var("WRKVIZ_RENDER_SIGNAL_CHILD") {
+            let (temp, _) = temp_root(Path::new(&output)).unwrap();
+            std::fs::write(temp.path.join("big.json"), vec![b'x'; 1000]).unwrap();
+            std::fs::write(Path::new(&output).join("ready"), "").unwrap();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let root = scratch("signal");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "multi_team::render_temp_tests::sigterm_mid_render_leaves_no_directory",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("WRKVIZ_RENDER_SIGNAL_CHILD", &root)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !root.join("ready").exists() {
+            assert!(std::time::Instant::now() < deadline, "child never rendered");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(root.join(".wrkviz-render").is_dir());
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+        assert!(!root.join(".wrkviz-render").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

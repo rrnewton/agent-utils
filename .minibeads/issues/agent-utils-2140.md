@@ -33,3 +33,5 @@ Reported by a consuming team running the archive rebuild under disk watchers; fi
 Combined export in both editions renders under `output/.wrkviz-render/render-<pid>-...`, sweeps dead owners at start (live, reused, foreign, and symlink entries kept), and reports `temporary_bytes_reclaimed`. Python SIGTERM and SIGINT become cleanup exceptions. Still open: Rust signal-time cleanup (its leftovers are swept next run) and the Orc decompressed temporary root, which has no run state directory at its call site.
 
 Review fold: render root is gitignored before creation and held in GC, symlink roots refuse, one pid grammar, apparent bytes only after proven removal, Rust unit and seeded twin export tests. Acceptance is not met by the Python signal unit test alone; SIGTERM mid-export and Rust signal-time remain unproven.
+
+Rust signal-time cleanup now matches Python's outcome through a watcher thread: SIGTERM or SIGINT removes the run's own render directory and exits with 128 plus the signal. A subprocess test holds a render open, signals it, and finds no directory. Still open: a full export stopped mid-render in either edition, and the Orc decompressed temporary root.
