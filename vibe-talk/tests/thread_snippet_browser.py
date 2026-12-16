@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The Main thread snippet uses its whole box (`#3222`).
 
-The owner saw "herdr-chat-bridge: [devbig449 hermit …" in a rounded box that
+The owner saw "chat-bridge: [host-a worker …" in a rounded box that
 was mostly whitespace, because the code cut the string at 38 characters while
 the CSS stood ready to ellipsize at the box's real edge. This walk puts his
 shape in Main — his own roots, an agent reply opening with a speaker tag, a
@@ -52,7 +52,7 @@ class SnippetApi(FakeApi):
              "thread": thread(AGENT_THREAD, "200")},
             {**said(1, "[opus 5] Still going; the cache is warming.", "coder"),
              "thread": thread(AGENT_THREAD, "200", False)},
-            {**said(2, f"[devbig449 hermit] {LONG}", "coder"),
+            {**said(2, f"[host-a worker] {LONG}", "coder"),
              "thread": thread(AGENT_THREAD, "200", False)},
             {**said(3, "Who owns the queue dashboard now?", "me"),
              "thread": thread(HUMAN_THREAD, "203")},
@@ -101,7 +101,7 @@ def snippet_walk(desk: Desk, api: SnippetApi) -> None:
     human = page.evaluate(VISIBLE_JS, "203")
     desk.check(str(agent["text"]).startswith("The migration finished"),
                f"the agent snippet doesn't start with the message: {agent['text']!r}")
-    desk.check("ci-bot" not in str(agent["text"]) and "hermit" not in str(agent["text"]),
+    desk.check("ci-bot" not in str(agent["text"]) and "worker" not in str(agent["text"]),
                f"the speaker or the tag survived: {agent['text']!r}")
     desk.check("ci-bot" in str(agent["label"]), "the label lost who is speaking")
     desk.check(str(human["text"]).startswith("alice: "),
@@ -114,7 +114,7 @@ def snippet_walk(desk: Desk, api: SnippetApi) -> None:
     desk.shot("1-main-snippets")
     desk.notes.append(f"the agent snippet shows {agent['seen']} characters of the message in a "
                       f"{agent['width']}px box, where the old cap left {old} including "
-                      f"'ci-bot: [devbig449 hermit] '; a person's name stays")
+                      f"'ci-bot: [host-a worker] '; a person's name stays")
 
 
 def arguments() -> argparse.Namespace:

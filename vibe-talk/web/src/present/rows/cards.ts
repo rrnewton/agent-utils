@@ -155,7 +155,7 @@ const foldedCardText = (text: unknown): string =>
 /**
  * `#3222 vibe-talk-thread-snippet-full-width`: `line` without a leading
  * "[who am i]" tag. Agents open with one by convention — "[opus 5]",
- * "[devbig449 hermit]", "[from x via agentctl · reply: …]" — and a snippet
+ * "[host-a worker]", "[from x via agentctl · reply: …]" — and a snippet
  * has one line to spend, so the tag is the worst of it: the page already
  * knows who is speaking from its identity mapping. At most two tags go, each
  * short enough to be a tag rather than a sentence in brackets, and only

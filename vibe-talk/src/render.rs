@@ -2674,9 +2674,18 @@ fn soft_rule_lines(text: &str, options: &Options, markup: Markup) -> Option<Stri
         let lead = line.len() - line.trim_start_matches(['>', ' ', '\t']).len();
         let mut rest = line[lead..].chars();
         let glyph = rest.next().filter(|glyph| READ_BULLETS.contains(glyph))?;
-        let after = &line[lead + glyph.len_utf8()..];
-        (after.starts_with([' ', '\t']) && !after.trim().is_empty())
-            .then_some((lead, glyph.len_utf8()))
+        // `#3223 vibe-talk-who-nested-bullets`: a bullet may wear a variation
+        // selector (U+FE0E/U+FE0F). The chat bridge writes its third level
+        // "▪︎", so the space this check wants stood one character further on
+        // and every line below the second level stayed a line of a paragraph,
+        // its indent and all — the hierarchy the owner saw in Slack collapsed
+        // here. The selector goes with the glyph it dresses.
+        let mut width = glyph.len_utf8();
+        if let Some(selector) = rest.next().filter(|c| matches!(c, '\u{fe0e}' | '\u{fe0f}')) {
+            width += selector.len_utf8();
+        }
+        let after = &line[lead + width..];
+        (after.starts_with([' ', '\t']) && !after.trim().is_empty()).then_some((lead, width))
     };
     let file_line = |line: &str| line.starts_with(FILE_MARK);
     let lines: Vec<&str> = text.split('\n').collect();
@@ -6839,6 +6848,39 @@ mod single_newline_tests {
             to_html_as("• one\n• two", Markup::Slack, SingleNewline::Hard),
             "<p>• one<br>\n• two</p>\n"
         );
+    }
+
+    #[test]
+    fn a_who_tree_keeps_every_level_of_its_hierarchy() {
+        // `#3223 vibe-talk-who-nested-bullets`: the bridge's !who, in the shape
+        // the cache holds it (2026-12-16, names neutralised). Four levels, four
+        // spaces a level, and the third level's bullet wears U+FE0E — which is
+        // where the hierarchy used to stop, everything below it a paragraph.
+        let text = "[chat bridge] NOTICE: _Sub-agents of coord-a (host-a) — 44 agent(s)_\n\
+                    • _coord-a (41 reports) — claude/unknown — unverified · pinned_\n    \
+                    ◦ _lead-a (14 reports) — claude/unknown — unverified · pinned_\n        \
+                    ▪︎ _caching — claude/unknown — idle_\n        \
+                    ▪︎ repos (8 reports) — muse/preview — idle · pinned\n            \
+                    • debs — muse/preview — idle\n            \
+                    • kernel — muse/preview — idle\n    \
+                    ◦ _seats (8 reports) — claude/unknown — unverified · pinned_\n        \
+                    ▪︎ fold2 — muse/preview — idle";
+        let html = soft(text, Markup::Slack);
+        // Every agent is an item, and the nesting is the tree's: debs sits three
+        // lists deep under repos, seats back at the second level.
+        assert_eq!(html.matches("<li>").count(), 8, "{html}");
+        assert_eq!(html.matches("<ul>").count(), 5, "{html}");
+        let depth = |name: &str| {
+            let at = html.find(name).expect(name);
+            html[..at].matches("<ul>").count() - html[..at].matches("</ul>").count()
+        };
+        assert_eq!(depth("coord-a (41"), 1, "{html}");
+        assert_eq!(depth("lead-a"), 2, "{html}");
+        assert_eq!(depth("repos"), 3, "{html}");
+        assert_eq!(depth("debs"), 4, "{html}");
+        assert_eq!(depth("seats"), 2, "{html}");
+        assert_eq!(depth("fold2"), 3, "{html}");
+        assert!(!html.contains('▪'), "a typed bullet survived into the words: {html}");
     }
 
     #[test]

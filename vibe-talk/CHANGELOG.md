@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.8.2 — 2026-12-16
+
+A !who tree keeps every level of its hierarchy. The bridge writes its third level with a variation selector after the bullet, and the renderer wanted a space there, so everything below the second level collapsed into a paragraph (#3223 vibe-talk-who-nested-bullets).
+
 ## 0.8.1 — 2026-12-16
 
 The Main thread box shows its whole line of the newest message, cut where the box truly ends rather than at 38 characters in code. The agent's name and a leading speaker tag don't spend that line any more, since the page already knows who is speaking; a person's name stays, and thread card titles lose the tag too (#3222 vibe-talk-thread-snippet-full-width).

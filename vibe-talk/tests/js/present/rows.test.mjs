@@ -187,10 +187,10 @@ test("`#624 voice-page-modularity`: a card's lines by the server's proxy, and a 
   assert.equal(titleLineOf("Plain title\n> quoted later"), "Plain title");
   assert.equal(titleLineOf("\n \n"), "");
   // `#3222`: a snippet's line whole, with the speaker tag gone. The owner's
-  // example was "herdr-chat-bridge: [devbig449 hermit …" in a box mostly
+  // example was "chat-bridge: [host-a worker …" in a box mostly
   // whitespace, cut at 38 characters in code.
   const long = "The migration finished and every worker kept its place, so the queue drained by morning without a restart.";
-  assert.equal(snippetLineOf(`[devbig449 hermit] ${long}\nsecond line`), long);
+  assert.equal(snippetLineOf(`[host-a worker] ${long}\nsecond line`), long);
   assert.equal(snippetLineOf(`[from au030-coord via agentctl · reply: agentctl send x] [opus 5] ${long}`), long);
   assert.equal(snippetLineOf(`> quoted ask\n[galaxy] ${long}`), long);
   assert.equal(snippetLineOf("[not a tag because nothing follows it]"), "[not a tag because nothing follows it]");

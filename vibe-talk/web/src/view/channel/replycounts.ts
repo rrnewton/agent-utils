@@ -586,7 +586,7 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
     // `#3222 vibe-talk-thread-snippet-full-width`: the message itself, whole, and
     // the box decides where the line ends. The coding agent's name doesn't lead
     // it — the identity mapping already says who is speaking, and
-    // "herdr-chat-bridge: [devbig449 hermit …" was all the owner got of a
+    // "chat-bridge: [host-a worker …" was all the owner got of a
     // message — while a person's or an unclassified bot's name is the only
     // thing that says who they are, so theirs stays. The label keeps the name
     // either way, since a screen reader has no colour to go by.

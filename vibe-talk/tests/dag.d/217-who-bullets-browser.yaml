@@ -1,0 +1,17 @@
+steps:
+  # `#3223 vibe-talk-who-nested-bullets` against the real server binary.
+  - group: check
+    job: who-bullets-browser
+    desc: a !who tree keeps four levels of nested bullets, measured as drawn indents in Chromium at a phone and a desk in both schemes
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/who_bullets_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
