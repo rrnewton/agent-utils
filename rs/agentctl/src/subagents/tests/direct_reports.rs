@@ -312,8 +312,16 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
         .start_headless("sixth", &fixture.root, headless(None))
         .unwrap();
     let warnings = manager.take_direct_report_warnings();
+    // The warning before the cap carries the fitted split (#3128),
+    // named from counted reports only: "sixth" counted for its own
+    // check, records no edge, and cannot be taken.
     assert!(
-        warnings.iter().any(|w| w.contains("now has 6 effective")),
+        warnings.iter().any(|w| w.contains("now has 6 effective")
+            && w.contains(
+                "start SUB --cwd DIR --profile PROFILE --managed-by coord \
+                 --file BRIEF_FILE --takes-reports lane-a,lane-b"
+            )
+            && !w.contains("sixth")),
         "{warnings:?}"
     );
     managed(&fixture, "sixth", "coord");
@@ -367,14 +375,30 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
         "manager \"coord\" has 8 effective direct reports",
         "this start would make 9, over direct_report_cap 8",
         "settings.json",
-        "stop lane-a",
+        // Creating the sub-coordinator comes first (#3128): delegate
+        // alone assumes one already exists, which a full coordinator
+        // often has not got, and a plain start of one refuses too.
+        "create a sub-coordinator that takes a subset in one start",
+        "start SUB --cwd DIR --profile PROFILE --managed-by coord --file BRIEF_FILE \
+         --takes-reports lane-a,lane-b",
+        "an existing live sub-coordinator with room",
         "delegate --to SUB lane-a lane-b --brief-file BRIEF_FILE",
+        // Or no new span at all: a matching lane goes wide, with only
+        // the ultra switch agentctl actually has (#2924 is open).
+        "widen an existing lane (LANE)",
+        "set-effort LANE ultra",
+        "Claude Code has no agentctl ultra or ultracode switch yet",
+        "send LANE --file LANE_BRIEF_FILE",
+        "its own internal subagents or dynamic workflows and report one summary",
+        "stop lane-a",
         "deliberately change direct_report_cap",
     ] {
         assert!(text.contains(needle), "{needle} in {text}");
     }
     assert!(
-        !text.contains("finished") && !text.contains("idle"),
+        !text.contains("finished")
+            && !text.contains("idle")
+            && !text.contains("set-effort LANE ultracode"),
         "{text}"
     );
     assert!(!directory(&fixture, "ninth").exists(), "no record");
@@ -635,6 +659,13 @@ fn direct_report_manage_cap_clear_and_no_increase() {
         .manage("outsider", ManageAction::By("sub".to_owned()))
         .unwrap_err();
     assert_eq!(error.exit_code(), 1, "{error}");
+    // The split names the full destination, not the caller (#3128).
+    assert!(
+        error
+            .to_string()
+            .contains("--managed-by sub --file BRIEF_FILE --takes-reports lane-a,lane-b"),
+        "{error}"
+    );
     assert!(document(&fixture, "outsider").get("managed_by").is_none());
     // No increase: the same manager again, a stopped lane, and pin.
     manager
@@ -990,6 +1021,12 @@ fn direct_report_delegate_cycle_cap_and_stopped_lane() {
         )
         .unwrap_err();
     assert_eq!(error.exit_code(), 1, "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("--managed-by sub --file BRIEF_FILE --takes-reports lane-a,lane-b"),
+        "{error}"
+    );
     // A stopped lane adds no counted load and may move.
     edit(&fixture, "extra", |d| d["lifecycle"] = json!("stopped"));
     manager
@@ -1208,9 +1245,24 @@ fn direct_report_takes_refusal_names_before_and_the_impossible_case() {
             2,
             vec![
                 "manager \"coord\" has 12 effective direct reports (lane-a",
-                "take more reports",
+                // The attempted names kept, corrected to the nearest
+                // count that fits (#3128), on the caller's own start.
+                "take more reports (a subset that fits is --takes-reports \
+                 lane-a,lane-b,lane-c,lane-d,lane-e on the same start command)",
                 "stop lane-a",
-                "delegate --to SUB lane-a lane-b --brief-file BRIEF_FILE",
+                "delegate --to SUB lane-a lane-b lane-c lane-d lane-e \
+                 --brief-file BRIEF_FILE",
+            ],
+        ),
+        (
+            10,
+            9,
+            vec![
+                "manager \"coord\" has 10 effective direct reports (lane-a",
+                "take fewer reports (a subset that fits is --takes-reports \
+                 lane-a,lane-b,lane-c,lane-d,lane-e,lane-f,lane-g,lane-h on the \
+                 same start command)",
+                "stop lane-a",
             ],
         ),
         (
@@ -1221,7 +1273,8 @@ fn direct_report_takes_refusal_names_before_and_the_impossible_case() {
                 "no single start can satisfy both managers",
                 "delegate to an existing agent first",
                 "stop lane-a",
-                "delegate --to SUB lane-a lane-b --brief-file BRIEF_FILE",
+                "delegate --to SUB lane-a lane-b lane-c lane-d lane-e lane-f \
+                 lane-g lane-h --brief-file BRIEF_FILE",
             ],
         ),
     ] {
@@ -1439,4 +1492,94 @@ fn direct_report_unowned_lanes_neither_fill_the_cap_nor_qualify_to_take() {
     assert_eq!(error.exit_code(), 1, "{error}");
     assert!(error.to_string().contains("not a counted"), "{error}");
     assert!(!directory(&fixture, "sub").exists());
+}
+
+#[test]
+fn direct_report_refusal_split_fits_or_says_no_single_start_can() {
+    let template = template();
+    // Twelve at a cap of 8: taking two leaves the source over, so the
+    // refusal names six, which leaves a slot for the refused start.
+    // Sixteen plus the sub-coordinator cannot fit two caps, and a cap
+    // of 1 cannot take the two reports a split start requires; both
+    // say so rather than print a start the cap would refuse again.
+    for (count, cap, needles, absent) in [
+        (
+            12,
+            8,
+            vec![
+                "--takes-reports lane-a,lane-b,lane-c,lane-d,lane-e,lane-f",
+                "delegate --to SUB lane-a lane-b lane-c lane-d lane-e lane-f \
+                 --brief-file BRIEF_FILE",
+            ],
+            "no single sub-coordinator start",
+        ),
+        (
+            16,
+            8,
+            vec![
+                "no single sub-coordinator start can leave both managers inside \
+                 direct_report_cap 8",
+                "delegate --to SUB lane-a lane-b lane-c lane-d lane-e lane-f \
+                 lane-g lane-h --brief-file BRIEF_FILE",
+            ],
+            "start SUB",
+        ),
+        (
+            1,
+            1,
+            vec![
+                "no single sub-coordinator start can leave both managers inside \
+                 direct_report_cap 1",
+                "delegate --to SUB lane-a --brief-file BRIEF_FILE",
+            ],
+            "start SUB",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        put(&fixture, &template, "coord");
+        lanes(&fixture, &template, "lane", count.min(8));
+        if count > 8 {
+            lanes(&fixture, &template, "more", count - 8);
+        }
+        settings(&fixture, &format!("{{\"direct_report_cap\": {cap}}}"));
+        let manager = fixture.manager();
+        manager.coordinator_set("coord").unwrap();
+        let text = manager
+            .start_headless("new-lane", &fixture.root, headless(None))
+            .unwrap_err()
+            .to_string();
+        for needle in needles {
+            assert!(text.contains(needle), "{needle} in {text}");
+        }
+        assert!(!text.contains(absent), "{absent} in {text}");
+        assert!(!directory(&fixture, "new-lane").exists());
+    }
+
+    // A delegate into an empty destination has no counted report of
+    // that destination to take, so the subset comes from the lanes
+    // the delegate would have moved.
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    put(&fixture, &template, "sub");
+    managed(&fixture, "sub", "coord");
+    let mut names = lanes(&fixture, &template, "lane", 8);
+    names.extend(lanes(&fixture, &template, "more", 1));
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    let brief = fixture.root.join("brief.md");
+    fs::write(&brief, "Take it.\n").unwrap();
+    let text = manager
+        .delegate("sub", &names, "Take it.\n", &brief, &sender(), false)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        text.contains("manager \"sub\" has 0 effective direct reports")
+            && text.contains("no single sub-coordinator start")
+            && text.contains(
+                "delegate --to SUB lane-a lane-b lane-c lane-d lane-e lane-f \
+                 lane-g lane-h --brief-file BRIEF_FILE"
+            )
+            && !text.contains("start SUB"),
+        "{text}"
+    );
 }

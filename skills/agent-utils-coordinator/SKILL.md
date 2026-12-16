@@ -126,14 +126,26 @@ forces anything.
   at 8, with its own digest and its own tick config, state directory, and recipient. Move an
   existing subset with the Rust `agentctl delegate --to SUB NAME... --brief-file PATH`
   (`--dry-run` first), or, while full, `agentctl start SUB --file PATH --takes-reports A,B,C`
-  with at least two counted live reports. The top reads sub-coordinator summaries, not lane
+  with at least two counted live reports. You do not have to size that subset yourself: the
+  warning at 6 and every cap refusal print both commands with the registry, manager and a
+  fitted counted subset filled in, and say so where no single start can fit both managers.
+  Swap in one area's reports at the same count. The top reads sub-coordinator summaries, not lane
   traffic. Workers send to their direct manager; skip-level sends stay marked and rare.
-- **Wider before more.** Before adding a lane, widen one whose context matches: bundle related
-  issues in one workstream into one lane brief, let a lane use its own harness subagents for
-  read-only fan-out, queue same-workstream follow-ups to the warm lane, give one reviewer a
-  stack where independence allows, and batch validation. Width must not merge unrelated
-  contexts. Fresh context stays the rule for unrelated work and for an independent review, and
-  a long-term lane is still not diverted to interrupt work.
+- **Wider before more.** Before adding a lane, turn an existing subagent whose context matches
+  into a wide lane. For a Muse or Codex lane that's `agentctl set-effort LANE ultra` — `ultra`
+  stays reserved for real parallel work, and the change is recorded rather than forced mid-turn,
+  so it lands at a safe point, on restart, or at the next wrapper launch. Claude Code has no
+  agentctl `ultra` level and no agentctl ultracode switch yet (#2924, open), so don't print one:
+  `max` is the highest level there, and a Claude lane already running ultracode takes the same
+  brief. Then send one brief bundling the related issues, telling the lane to use its own
+  internal subagents or dynamic workflows, integrate the results itself, and report one summary.
+  The cap warning and refusal print both commands. Its internal subagents aren't registry
+  records, so your span doesn't grow, but the brief still names every write destination, with
+  separate worktrees for parallel writers and a shared checkout only for read-only fan-out.
+  Queue same-workstream follow-ups to the warm lane, give one reviewer a stack where
+  independence allows, and batch validation. Width must not merge unrelated contexts. Fresh
+  context stays the rule for unrelated work and for an independent review, and a long-term lane
+  is still not diverted to interrupt work.
 
 ## Tab gardening
 

@@ -5,6 +5,35 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.1] - 2026-12-16
+
+### Fixed
+
+- The direct-report cap tells a full coordinator how to create the
+  sub-coordinator that fixes the shape (#3128
+  direct-report-cap-guidance). A refusal used to print only a
+  `delegate --to SUB` command with the first one or two reports, yet no
+  such agent need exist and a plain start of one refuses for the same
+  reason, so the one command that could work was the one left out. Every
+  cap refusal and the warning at 6, in both editions and on every path
+  that warns, now print one start that creates a sub-coordinator taking
+  a fitted counted subset, beside the same subset delegated to an
+  existing live sub-coordinator with room. The start names its manager
+  explicitly and leaves the launch choices to the operator, the subset
+  is sized to leave both managers inside the cap and room for what was
+  refused where one start can, and where no single start can fit it says
+  so instead of printing another refusal. A refused
+  `start --takes-reports` keeps the caller's names and corrects them to
+  the nearest count that fits. The same text names the other way out,
+  widening an existing lane whose context matches: `set-effort LANE
+  ultra` for a Muse or Codex lane, then one bundled brief telling it to
+  use its own internal subagents or dynamic workflows and report one
+  summary, with no Claude Code ultracode switch printed while #2924 is
+  open. Cap arithmetic does not change: unowned
+  and stale-token lanes still count for nobody, and the issue records
+  what that leaves uncounted after a coordinator is replaced. No harness
+  cell moves.
+
 ## [0.28.0] - 2026-12-15
 
 ### Fixed

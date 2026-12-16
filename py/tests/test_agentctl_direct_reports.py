@@ -87,6 +87,29 @@ def _reports(registry: Path, count: int) -> list[str]:
     return names
 
 
+def _split(registry: Path, names: list[str]) -> str:
+    """The fitted sub-coordinator guidance (#3128), spelled whole."""
+    return (
+        "create a sub-coordinator that takes a subset in one start "
+        f"('agentctl --registry {registry} start SUB --cwd DIR --profile PROFILE "
+        f"--managed-by coord --file BRIEF_FILE --takes-reports {','.join(names)}', "
+        "choosing SUB, DIR, an existing PROFILE and a nonempty BRIEF_FILE), or "
+        "delegate that subset to an existing live sub-coordinator with room "
+        f"('agentctl --registry {registry} delegate --to SUB {' '.join(names)} "
+        "--brief-file BRIEF_FILE'); the names are a counted subset that fits, "
+        "so swap in one area's reports at the same count"
+        "; or widen an existing lane (LANE) where its context matches, "
+        "rather than adding load to this span, with "
+        f"('agentctl --registry {registry} set-effort LANE ultra') for a "
+        "Muse or Codex lane (Claude Code has no agentctl ultra or "
+        "ultracode switch yet, and the change is recorded, not forced "
+        "mid-turn), then "
+        f"('agentctl --registry {registry} send LANE --file "
+        "LANE_BRIEF_FILE') bundling the related work and telling it to "
+        "use its own internal subagents or dynamic workflows and report "
+        "one summary")
+
+
 @pytest.mark.parametrize("text,expected", [
     (None, (8, None)),
     ("{}", (8, None)),
@@ -376,7 +399,8 @@ def test_fixed_warning_at_six_and_custom_cap(
     _settings(registry, '{"direct_report_cap": 20}')
     assert manager._check_direct_report_cap("new-one") == [
         'direct reports: manager "coord" now has 6 effective direct reports '
-        "(direct_report_cap 20); plan a sub-coordinator split before the cap forces one"]
+        "(direct_report_cap 20); plan a sub-coordinator split before the cap "
+        f"forces one: {_split(registry, ['report-a', 'report-b'])}"]
     _settings(registry, '{"direct_report_cap": 5}')
     with pytest.raises(AgentRefused, match="would make 6, over direct_report_cap 5"):
         manager._check_direct_report_cap("new-one")
@@ -389,8 +413,11 @@ def test_eighth_report_starts_with_warning_in_result_and_stderr(
     manager, fake = setup(tmp_path, monkeypatch)
     _reports(manager.registry, 7)
     result = manager.start("eighth", cwd=str(tmp_path), harness="codex", brief="work")
+    # The subject counts for its own check but records no edge, so the
+    # fitted subset names counted reports only (#3128).
     warning = ('direct reports: manager "coord" now has 8 effective direct reports '
-               "(direct_report_cap 8); plan a sub-coordinator split before the cap forces one")
+               "(direct_report_cap 8); plan a sub-coordinator split before the cap "
+               f"forces one: {_split(manager.registry, ['report-a', 'report-b'])}")
     assert result["direct_report_warnings"] == [warning]
     assert f"agentctl: warning: {warning}" in capsys.readouterr().err
     assert fake.submitted == ["work"]
@@ -416,9 +443,8 @@ def test_ninth_refuses_before_slot_pane_record_or_brief(
     assert 'direct-report cap refused start of "ninth": manager "coord" has 8' in message
     assert f"({', '.join(names)}); this start would make 9, over direct_report_cap 8" in message
     assert str(registry / "settings.json") in message
+    assert f"Split the span: {_split(registry, names[:2])}." in message
     assert f"'agentctl --registry {registry} stop report-a'" in message
-    assert (f"'agentctl --registry {registry} delegate --to SUB report-a report-b "
-            "--brief-file BRIEF_FILE'") in message
     assert "deliberately change direct_report_cap" in message
     assert "Python records no manager edge, so this start counts at the designated" in message
     assert f"agentctl --registry {registry} manage ninth --by MANAGER" in message
@@ -427,6 +453,38 @@ def test_ninth_refuses_before_slot_pane_record_or_brief(
     assert not log.exists(), "the slot shell-command query ran"
     assert fake.presentations == [] and fake.launched == [] and fake.submitted == []
     assert not (registry / "agents" / "ninth").exists()
+
+
+@pytest.mark.parametrize("count,cap,takes", [
+    # Twelve at a cap of 8: taking two leaves the source over, so the
+    # refusal names six, which leaves a slot for the refused start.
+    (12, 8, 6),
+    # Sixteen plus the sub-coordinator cannot fit two caps of 8, and a
+    # cap of 1 cannot take the two reports a split start requires.
+    (16, 8, None),
+    (1, 1, None),
+])
+def test_refusal_split_fits_or_says_no_single_start_can(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    count: int, cap: int, takes: int | None,
+) -> None:
+    manager, _fake = setup(tmp_path, monkeypatch)
+    names = _reports(manager.registry, count)
+    _settings(manager.registry, f'{{"direct_report_cap": {cap}}}')
+    with pytest.raises(AgentRefused) as raised:
+        manager._check_direct_report_cap("new-one")
+    message = str(raised.value)
+    if takes is not None:
+        assert _split(manager.registry, names[:takes]) in message
+    else:
+        assert "start SUB" not in message
+        subset = names[:cap]
+        assert (
+            "no single sub-coordinator start can leave both managers inside "
+            f"direct_report_cap {cap}, so delegate a subset to an existing live "
+            "sub-coordinator with room "
+            f"('agentctl --registry {manager.registry} delegate --to SUB "
+            f"{' '.join(subset)} --brief-file BRIEF_FILE') first") in message
 
 
 def test_existing_and_unreadable_names_keep_already_registered_error(
@@ -510,8 +568,8 @@ def test_adopt_warns_only_on_success_and_never_refuses(
     warnings = cast(list[str], result["direct_report_warnings"])
     assert warnings == [
         'direct reports: adopt leaves manager "coord" with 9 effective direct '
-        "reports, over direct_report_cap 8; plan a sub-coordinator split "
-        "before the cap forces one"]
+        "reports, over direct_report_cap 8; split the span now: "
+        f"{_split(sessions.registry, ['report-a', 'report-b'])}"]
     assert warnings[0] in capsys.readouterr().err
     # A smaller cap warns even below the fixed six.
     small, small_fake = setup(tmp_path / "small", monkeypatch)

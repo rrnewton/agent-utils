@@ -4631,28 +4631,91 @@ class ManagedAgents:
                 "to count under")
         return warnings
 
-    @classmethod
+    def _direct_report_split_guidance(
+            self, manager: str, counted: tuple[str, ...], cap: int) -> str:
+        """The split a warning or refusal prints (#3128), as the Rust
+        edition spells it. A ``--takes-reports`` start adds the
+        sub-coordinator to the manager it relieves, so taking k of n
+        counted reports leaves n - k + 1 and k, with k at least two;
+        the count named here also leaves a slot when one start can,
+        because guidance that only returns a full manager to exactly
+        the cap sends the refused start back to the same refusal. The
+        commands are the Rust edition's, which is the edition that
+        offers them, and the start names its manager explicitly so it
+        works from any caller. Launch choices only the operator can
+        make stay placeholders, because agentctl invents no profile.
+        Where no single start can fit both managers it says so instead
+        of printing one the cap would refuse again. Widening an
+        existing lane rides beside the split, because related work
+        whose context already matches a lane needs no new span at all;
+        only Muse and Codex have an agentctl ``ultra`` level, so no
+        Claude Code ultracode switch is printed while #2924 is open."""
+        if not counted:
+            return ("record a manager for the live lanes first, because no "
+                    "counted report can move yet")
+        registry = shlex.quote(str(self.registry))
+        least = max(2, len(counted) + 1 - cap)
+        most = min(cap, len(counted))
+        if least > most:
+            subset = counted[:cap]
+            split = (
+                "no single sub-coordinator start can leave both managers "
+                f"inside direct_report_cap {cap}, so delegate a subset to an "
+                "existing live sub-coordinator with room "
+                f"('agentctl --registry {registry} delegate --to SUB "
+                f"{' '.join(subset)} --brief-file BRIEF_FILE') first")
+        else:
+            wanted = max(2, len(counted) + 2 - cap)
+            subset = counted[:min(wanted, most)]
+            split = (
+                "create a sub-coordinator that takes a subset in one start "
+                f"('agentctl --registry {registry} start SUB --cwd DIR "
+                f"--profile PROFILE --managed-by {manager} --file BRIEF_FILE "
+                f"--takes-reports {','.join(subset)}', choosing SUB, DIR, an "
+                "existing PROFILE and a nonempty BRIEF_FILE), or delegate that "
+                "subset to an existing live sub-coordinator with room "
+                f"('agentctl --registry {registry} delegate --to SUB "
+                f"{' '.join(subset)} --brief-file BRIEF_FILE'); the names are a "
+                "counted subset that fits, so swap in one area's reports at "
+                "the same count")
+        return (
+            f"{split}; or widen an existing lane (LANE) where its context "
+            "matches, rather than adding load to this span, with "
+            f"('agentctl --registry {registry} set-effort LANE ultra') for a "
+            "Muse or Codex lane (Claude Code has no agentctl ultra or "
+            "ultracode switch yet, and the change is recorded, not forced "
+            "mid-turn), then "
+            f"('agentctl --registry {registry} send LANE --file "
+            "LANE_BRIEF_FILE') bundling the related work and telling it to "
+            "use its own internal subagents or dynamic workflows and report "
+            "one summary")
+
     def _direct_report_warnings(
-            cls, assessment: _DirectReportAssessment, after: int | None,
+            self, assessment: _DirectReportAssessment, after: int | None,
             *, adopt: bool = False) -> list[str]:
         """Snapshot warnings plus the span warning (#3015): at six or
         more effective direct reports after the change, whatever enabled
         cap is configured, and for an adopt also when it leaves the
-        manager over a smaller cap."""
-        warnings = cls._direct_report_snapshot_warnings(assessment)
+        manager over a smaller cap. Both carry the fitted split
+        (#3128), named from counted reports only, because a subject
+        that counted for its own check records no edge here and cannot
+        be taken."""
+        warnings = self._direct_report_snapshot_warnings(assessment)
         if assessment.cap == 0 or assessment.root is None or after is None:
             return warnings
+        counted = assessment.reports.get(assessment.root, ())
         if adopt and after > assessment.cap:
             warnings.append(
                 f'direct reports: adopt leaves manager "{assessment.root}" '
                 f"with {after} effective direct reports, over "
-                f"direct_report_cap {assessment.cap}; plan a sub-coordinator "
-                "split before the cap forces one")
+                f"direct_report_cap {assessment.cap}; split the span now: "
+                f"{self._direct_report_split_guidance(assessment.root, counted, assessment.cap)}")
         elif after >= DIRECT_REPORT_WARNING_AT:
             warnings.append(
                 f'direct reports: manager "{assessment.root}" now has {after} '
                 f"effective direct reports (direct_report_cap {assessment.cap}); "
-                "plan a sub-coordinator split before the cap forces one")
+                "plan a sub-coordinator split before the cap forces one: "
+                f"{self._direct_report_split_guidance(assessment.root, counted, assessment.cap)}")
         return warnings
 
     def _check_direct_report_cap(self, name: str) -> list[str]:
@@ -4676,17 +4739,17 @@ class ManagedAgents:
             return self._direct_report_warnings(assessment, after)
         settings = self.registry / "settings.json"
         registry = shlex.quote(str(self.registry))
-        subset = " ".join(reports[:2])
+        guidance = self._direct_report_split_guidance(
+            assessment.root, reports, assessment.cap)
         refusal = (
             f'direct-report cap refused start of "{name}": manager '
             f'"{assessment.root}" has {len(reports)} effective direct reports '
             f"({', '.join(reports)}); this start would make {after}, over "
-            f"direct_report_cap {assessment.cap} in {settings}. Retire a report "
-            f"that is no longer needed ('agentctl --registry {registry} stop "
-            f"{reports[0]}', or another name above), delegate a subset "
-            f"('agentctl --registry {registry} delegate --to SUB {subset} "
-            f"--brief-file BRIEF_FILE'), or deliberately change "
-            f"direct_report_cap in {settings}. Python records no manager "
+            f"direct_report_cap {assessment.cap} in {settings}. Split the "
+            f"span: {guidance}. Retire a report that is no longer needed "
+            f"('agentctl --registry {registry} stop {reports[0]}', or another "
+            "name above), or deliberately change direct_report_cap in "
+            f"{settings}. Python records no manager "
             "edge, so this start counts at the designated coordinator; a "
             f"manager is recorded with the Rust 'agentctl --registry "
             f"{registry} manage {name} --by MANAGER'."
