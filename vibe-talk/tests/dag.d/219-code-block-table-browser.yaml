@@ -1,0 +1,17 @@
+steps:
+  # `#3227 vibe-talk-code-block-table` against the real server binary.
+  - group: check
+    job: code-block-table-browser
+    desc: a table flattened into a code block with a phantom-width column draws as a table that scrolls inside its row, in Chromium at a phone and a desk in both schemes
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/code_block_table_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.2 — 2026-12-16
+
+A table a bridge flattened into a code block draws as a table again. The bridge sizes each column before stripping the links from its cells, so the owner's table arrived with its second column at character 540, and a folded code block wraps, which turned the padding into screens of blank lines. The renderer now recognises an unlabelled block whose lines are plainly aligned columns and writes it back as a table, so it scrolls inside its row and reads aloud by row; labelled fences, indented code, and code that only looks aligned stay code (#3227 vibe-talk-code-block-table).
+
 ## 0.9.1 — 2026-12-16
 
 The push banner only speaks where push is expected, so a server with no ingest token stays quiet, and its refresh timer no longer breaks a page shell without timers (#3226).

@@ -21,8 +21,9 @@
 //! 1. The provider's own link syntax becomes Markdown, and where the provider ends a list at an
 //!    unindented line, so does the text ([`Markup::prepare`]).
 //!    Under the soft single-newline rule, a line typed as a `•` bullet is made a Markdown item
-//!    ([`soft_rule_lines`]), and a table whose line breaks were lost before it got here is put
-//!    back on its lines ([`repair_glued_tables`]).
+//!    ([`soft_rule_lines`]), a table whose line breaks were lost before it got here is put
+//!    back on its lines ([`repair_glued_tables`]), and a table a bridge flattened into an
+//!    unlabelled code block becomes a table again ([`repair_fenced_tables`]).
 //! 2. comrak parses GFM — tables, strikethrough, task lists, bare-URL autolinks. A blank line
 //!    separates paragraphs; a single newline is a space or a line break, as `[render]
 //!    single_newline` says ([`SingleNewline`]; soft, a space, since 2026-10-26).
@@ -330,7 +331,9 @@ impl SearchText {
     /// carry the `Opens here` title, and only bridge-canonical numbers are
     /// references (`#1796 vibe-talk-bare-short-refs-render`); the slug is a
     /// page label, never indexed, as a PR name is (`render-5`).
-    pub const VERSION: &'static str = "render-11";
+    /// `render-12`: a table flattened into an unlabelled code block is a
+    /// table again (`#3227 vibe-talk-code-block-table`).
+    pub const VERSION: &'static str = "render-12";
 
     /// The rendering for every provider `config` names, each with its own markup.
     #[must_use]
@@ -1379,6 +1382,11 @@ fn render_visiting_as<T>(
         }
     }
     if tables {
+        if let Some(repaired) = repair_fenced_tables(&source, &options) {
+            if table_cells_bound(&repaired) <= MAX_TABLE_CELLS {
+                source = Cow::Owned(repaired);
+            }
+        }
         if let Some(repaired) = repair_glued_tables(&source, &options) {
             if table_cells_bound(&repaired) <= MAX_TABLE_CELLS {
                 source = Cow::Owned(repaired);
@@ -2988,6 +2996,173 @@ fn repair_glued_tables(text: &str, options: &Options) -> Option<String> {
     .then_some(repaired)
 }
 
+// --- a table flattened into a code block: `#3227 vibe-talk-code-block-table` ------------------
+//
+// A bridge that can't post a Markdown table to Slack flattens it into a fenced block of
+// space-aligned columns. It sizes each column before it strips the links out of the cells, so
+// the owner's five-row table arrived with its second column at character 540 and every line
+// 650 characters long. Slack scrolls that sideways. This page folds long messages, and a
+// folded code block wraps (11-message-text.css), so the padding became screens of blank
+// wrapped lines with the cells stranded in it.
+//
+// An unlabelled fenced block at the top level whose lines are plainly aligned columns is
+// therefore written back as the pipe table it was, before the parse that draws it. That way
+// the block model and read-aloud see a table too, rather than a table's picture over a code
+// block's source. Plainly means all of: three or more contiguous lines and no tabs, columns
+// separated by gutters at least two spaces wide that every line leaves empty, three or more
+// columns, and every cell filled. Common gutters rather than common starts, because a
+// right-aligned column of numbers starts at a different place on every line. Anything less
+// stays code: a labelled fence, indented code, two aligned columns of assignments and their
+// comments, a block with a blank line or an empty cell in it, and a fence nested in a quote
+// or a list, whose lines this can't rewrite without guessing at their prefixes. The source
+// beside the drawn body isn't touched, so Copy text still copies the fence as written.
+
+/// The cells of `literal` where it is an aligned table by the rule above, row by row.
+fn aligned_table(literal: &str) -> Option<Vec<Vec<String>>> {
+    let lines: Vec<Vec<char>> = literal
+        .trim_end_matches('\n')
+        .split('\n')
+        .map(|line| line.trim_end().chars().collect())
+        .collect();
+    if lines.len() < 3
+        || lines
+            .iter()
+            .any(|line| line.is_empty() || line.contains(&'\t'))
+    {
+        return None;
+    }
+    let width = lines.iter().map(Vec::len).max()?;
+    // A gutter is a run of at least two columns every line leaves empty, with words on both
+    // sides of it. A line that has ended leaves the rest empty, which is how the last column
+    // may be shorter than the header's.
+    let empty = |at: usize| {
+        lines
+            .iter()
+            .all(|line| line.get(at).is_none_or(|c| *c == ' '))
+    };
+    let mut bounds = vec![0];
+    let mut at = 0;
+    while at < width {
+        if !empty(at) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < width && empty(at) {
+            at += 1;
+        }
+        if at - start >= 2 && start > 0 && at < width {
+            bounds.push(start);
+            bounds.push(at);
+        }
+    }
+    bounds.push(width);
+    let columns: Vec<(usize, usize)> = bounds
+        .chunks(2)
+        .filter_map(|pair| match pair {
+            [from, to] if from < to => Some((*from, *to)),
+            _ => None,
+        })
+        .collect();
+    if columns.len() < 3 {
+        return None;
+    }
+    let rows: Vec<Vec<String>> = lines
+        .iter()
+        .map(|line| {
+            columns
+                .iter()
+                .map(|(from, to)| {
+                    let to = (*to).min(line.len());
+                    let from = (*from).min(to);
+                    line[from..to].iter().collect::<String>().trim().to_owned()
+                })
+                .collect()
+        })
+        .collect();
+    rows.iter()
+        .flatten()
+        .all(|cell| !cell.is_empty())
+        .then_some(rows)
+}
+
+/// One cell as Markdown that draws it as it was written: code showed every character, so the
+/// characters Markdown would read as markup are escaped rather than obeyed.
+fn table_cell(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    for c in cell.chars() {
+        if "\\`*_[]<>|~&".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `text` with each top-level unlabelled fence that holds an aligned table written as a pipe
+/// table, or `None` when there is none. See the section note.
+fn repair_fenced_tables(text: &str, options: &Options) -> Option<String> {
+    if !text.contains("```") && !text.contains("~~~") {
+        return None;
+    }
+    let arena = Arena::new();
+    let root = comrak::parse_document(&arena, text, options);
+    let lines: Vec<&str> = text.split('\n').collect();
+    // Per line the fence starts on: the lines that replace the whole fence, and how many of
+    // the original's it stands for.
+    let mut replaced: HashMap<usize, (usize, Vec<String>)> = HashMap::new();
+    for node in root.children() {
+        let ast = node.data.borrow();
+        let NodeValue::CodeBlock(block) = &ast.value else {
+            continue;
+        };
+        if !block.fenced || !block.info.trim().is_empty() {
+            continue;
+        }
+        let Some(rows) = aligned_table(&block.literal) else {
+            continue;
+        };
+        let (start, end) = (ast.sourcepos.start.line, ast.sourcepos.end.line);
+        if start == 0 || end > lines.len() || end < start {
+            continue;
+        }
+        let width = rows[0].len();
+        let mut table = vec![String::new()];
+        for (index, row) in rows.iter().enumerate() {
+            table.push(format!(
+                "| {} |",
+                row.iter()
+                    .map(|cell| table_cell(cell))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+            if index == 0 {
+                table.push(format!("|{}", "---|".repeat(width)));
+            }
+        }
+        table.push(String::new());
+        replaced.insert(start - 1, (end - start + 1, table));
+    }
+    if replaced.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut at = 0;
+    while at < lines.len() {
+        match replaced.get(&at) {
+            Some((held, table)) => {
+                out.extend(table.iter().cloned());
+                at += held;
+            }
+            None => {
+                out.push(lines[at].to_owned());
+                at += 1;
+            }
+        }
+    }
+    Some(out.join("\n"))
+}
+
 /// The only elements the page is ever sent.
 pub const TAGS: [&str; 26] = [
     "a",
@@ -4493,6 +4668,125 @@ mod tests {
 
     fn html(text: &str) -> String {
         to_html(text, Markup::Discord)
+    }
+
+    /// The owner's block, its column starts exact and its names scrubbed: a bridge sized the
+    /// first column before stripping the links from those cells, so the second column starts
+    /// at 540 and the header runs 665 characters (`#3227`).
+    fn flattened_table() -> String {
+        let starts = [0, 540, 566, 592, 608, 626, 649];
+        let rows = [
+            [
+                "Repo",
+                "Commit",
+                "Pipeline files",
+                "Step fragments",
+                ".steps manifests",
+                "Other YAML",
+                "Hosted workflows",
+            ],
+            [
+                "widgets",
+                "74d3feb5 (PR 48551 head)",
+                "17",
+                "168",
+                "23",
+                "1",
+                "not counted",
+            ],
+            ["image", "e941f817", "3", "30", "3", "0", "0"],
+            ["browser-image", "bc859d6c", "0", "0", "0", "1", "0"],
+            ["stage0", "2186e0bf", "0", "0", "0", "6", "0"],
+        ];
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let mut line = String::new();
+                for (at, cell) in starts.iter().zip(row) {
+                    line.push_str(&" ".repeat(at - line.chars().count()));
+                    line.push_str(cell);
+                }
+                line
+            })
+            .collect();
+        format!("```\n{}\n```", lines.join("\n"))
+    }
+
+    #[test]
+    fn a_table_flattened_into_a_code_block_draws_as_a_table() {
+        let text = flattened_table();
+        assert_eq!(text.lines().nth(1).unwrap().chars().count(), 665);
+        for markup in [Markup::Slack, Markup::Discord, Markup::GoogleChat] {
+            let drawn = to_html(&text, markup);
+            assert!(
+                drawn.contains("<table>") && !drawn.contains("<pre>"),
+                "{markup:?}: {drawn}"
+            );
+            assert_eq!(drawn.matches("<th>").count(), 7, "{markup:?}: {drawn}");
+            assert_eq!(drawn.matches("<td>").count(), 28, "{markup:?}: {drawn}");
+            assert!(
+                drawn.contains("<td>not counted</td>"),
+                "{markup:?}: {drawn}"
+            );
+            assert!(
+                !drawn.contains("          "),
+                "{markup:?} kept the padding: {drawn}"
+            );
+        }
+        // Words around it keep their paragraphs, on either side and glued by one newline.
+        let drawn = to_html(
+            &format!("Counts per repo:\n{text}\nThat is all."),
+            Markup::Slack,
+        );
+        assert!(drawn.contains("<p>Counts per repo:</p>"), "{drawn}");
+        assert!(drawn.contains("<p>That is all.</p>"), "{drawn}");
+        assert!(drawn.contains("<table>"), "{drawn}");
+        // A normally padded table and right-aligned numbers are the same shape, and a cell's
+        // markup characters are shown rather than obeyed.
+        for text in [
+            "```\nname    runs  note\nunit    412   clean\nsoak    3     flat\n```",
+            "```\nname      runs  note\nunit       412  clean\nsoak         3  flat\n```",
+            "```\nname    mark     note\na|b     *x*      [y](z)\nc       &copy;   plain\n```",
+        ] {
+            let drawn = html(text);
+            assert!(drawn.contains("<table>"), "{text:?}: {drawn}");
+        }
+        let drawn = html(
+            "```\nname    mark     note\na|b     *x*      [y](z)\nc       &copy;   plain\n```",
+        );
+        assert!(
+            drawn.contains("<td>a|b</td>") && drawn.contains("<td>*x*</td>"),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains("[y](z)") && drawn.contains("&amp;copy;"),
+            "{drawn}"
+        );
+    }
+
+    #[test]
+    fn code_that_only_looks_aligned_stays_code() {
+        for text in [
+            // Labelled: the writer said what it is.
+            "```text\nname    runs  note\nunit    412   clean\nsoak    3     flat\n```",
+            // Indented code, two columns, and fewer than three lines.
+            "    name    runs  note\n    unit    412   clean\n    soak    3     flat",
+            "```\nlet a = 1;     // first\nlet bb = 22;   // second\nlet c = 333;   // third\n```",
+            "```\nname    runs  note\nunit    412   clean\n```",
+            // A blank line, tabs, an empty cell, and columns that don't line up.
+            "```\nname    runs  note\n\nunit    412   clean\nsoak    3     flat\n```",
+            "```\nname\truns\tnote\nunit\t412\tclean\nsoak\t3\tflat\n```",
+            "```\nname    runs  note\nunit          clean\nsoak    3     flat\n```",
+            "```\ndef f(a,  b):\n    return a +  b\nprint(f(1,   2))\n```",
+            // Nested: its lines carry prefixes this repair won't guess at.
+            "> ```\n> name    runs  note\n> unit    412   clean\n> soak    3     flat\n> ```",
+        ] {
+            let drawn = html(text);
+            assert!(
+                drawn.contains("<pre>") && !drawn.contains("<table>"),
+                "{text:?}: {drawn}"
+            );
+        }
     }
 
     #[test]
@@ -6403,6 +6697,7 @@ mod search_text_tests {
         ("Release notes 10:52 PM ET\nsecond line", false),
         ("__init__.py and snake_case_name", false),
         ("emoji 🎉 and non-breaking\u{a0}space", false),
+        ("```\nname    runs  note\nunit    412   clean\nsoak    3     flat\n```", false),
     ];
 
     /// Each `SearchText::VERSION` there has ever been, and the digest of the corpus under it. A
@@ -6452,6 +6747,10 @@ mod search_text_tests {
         (
             "render-11",
             "0380ec298f8053549b6d60cb5338b9516226c992700a82d8fa781910810b704c",
+        ),
+        (
+            "render-12",
+            "08f0e2381926771e70e8c8e6a3430b13c330b1d5e84618ceb50ec91ff15da796",
         ),
     ];
 
