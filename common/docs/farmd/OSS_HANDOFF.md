@@ -178,8 +178,9 @@ experiment permanently wedged that job record. The wedge is fixed in
 both fixes are fake-schedd tested, not live re-proven, and
 HTCONDOR.md gap 6 names the residuals. Collector identity is
 self-asserted there, so farmd claims no node authentication, cached-
-image advertisement, readiness, or HTCondor retries; retries are not
-product code.
+image advertisement, or readiness. Setup retries are product code
+since 0.8.0 (#3068 htcondor-setup-retry), fake-schedd tested only, so
+a live pool run is still owed before anyone calls them proven.
 The bundled demo is a local host-profile check: one loopback server, two
 workers, and eight synthetic jobs. Its split and wall time are scheduling
 outcomes on that machine, not container, SSH, governor, or scale evidence. One real
