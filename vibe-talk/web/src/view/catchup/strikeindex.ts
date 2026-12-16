@@ -25,6 +25,10 @@ import {
 
 /** A citation link whose message was deleted upstream. */
 export const DELETED_CITE_CLASS = "discuss-cite-deleted";
+/** `#3225`: a citation link whose target is read, wherever the link stands. */
+export const READ_CITE_CLASS = "discuss-cite-read";
+/** `#3225`: a citation to the owner's own message, which a summary must never make. */
+export const OWNER_CITE_CLASS = "discuss-cite-own";
 
 /** The element shape the index holds; `isConnected` as the DOM says it. */
 export interface StrikeIndexElement extends StrikeElement {
@@ -38,6 +42,8 @@ export interface StrikeFacts {
   read(id: string): boolean;
   /** Deleted upstream, as far as this page was told. */
   deleted(id: string): boolean;
+  /** `#3225`: the owner's own, where the page holds the message (a saved summary's fallback). */
+  own?(id: string): boolean;
 }
 
 /** How a pass went: entries (bullets, sections, links) restyled and bullets now struck. */
@@ -84,6 +90,8 @@ interface Link {
   readonly el: StrikeIndexElement;
   readonly id: string;
   readonly group: string;
+  /** The server flagged this citation as the owner's own (`who=owner`). */
+  readonly own: boolean;
 }
 
 interface Slot {
@@ -97,8 +105,8 @@ interface Group {
   readonly fresh: ReadonlySet<string>;
 }
 
-/** One id's state for change detection: open, read, or deleted upstream. */
-type IdState = 0 | 1 | 2;
+/** One id's state for change detection: open, read, deleted, and either again as the owner's. */
+type IdState = number;
 
 const NO_FRESH: ReadonlySet<string> = new Set();
 
@@ -108,7 +116,8 @@ export function createStrikeIndex(): StrikeIndex {
   /** Each indexed id's state as last styled; the change detector. */
   const styled = new Map<string, IdState>();
 
-  const stateOf = (facts: StrikeFacts, id: string): IdState => (facts.deleted(id) ? 2 : facts.read(id) ? 1 : 0);
+  const stateOf = (facts: StrikeFacts, id: string): IdState =>
+    (facts.deleted(id) ? 2 : facts.read(id) ? 1 : 0) + (facts.own?.(id) ? 4 : 0);
   const done = (facts: StrikeFacts, id: string): boolean => facts.deleted(id) || facts.read(id);
 
   function slotOf(id: string): Slot {
@@ -163,7 +172,14 @@ export function createStrikeIndex(): StrikeIndex {
       dropLink(link);
       return;
     }
+    // `#3225 vibe-talk-discuss-summary-links`: the link itself, always. A bullet
+    // strikes only where everything it cites is done, and a citation in a
+    // heading's prose stands in no bullet at all, so neither said whether this
+    // target was read. The owner's own is crossed out in red whether it's read
+    // or not, because the summary shouldn't have linked it.
     setWord(link.el, DELETED_CITE_CLASS, facts.deleted(link.id));
+    setWord(link.el, READ_CITE_CLASS, facts.read(link.id) || facts.deleted(link.id));
+    setWord(link.el, OWNER_CITE_CLASS, link.own || facts.own?.(link.id) === true);
     tally.restyled += 1;
   }
 
@@ -204,7 +220,9 @@ export function createStrikeIndex(): StrikeIndex {
         const own = citedIdOfAnchor(node);
         if (own !== null) {
           ids.add(own);
-          const link: Link = { el: node, id: own, group };
+          const href = node.getAttribute?.("href") ?? "";
+          const link: Link = { el: node, id: own, group,
+            own: new URLSearchParams(href.slice(href.indexOf("?") + 1)).get("who") === "owner" };
           held.links.add(link);
           slotOf(own).links.add(link);
         }

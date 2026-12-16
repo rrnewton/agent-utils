@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.8.0 — 2026-12-16
+
+A summary link inside a thread jumps inside that thread again, with the summary standing as the index you're working from; the jump had fallen through to the root-message branch and opened All. Summaries now cite unread messages only, never a read one or your own, and a heading's prose runs one to five sentences instead of one sentence a link. The page doesn't take that on trust: a link whose target is read shows crossed out wherever it stands, and a link to your own message shows crossed out in red (#3225 vibe-talk-discuss-summary-links).
+
 ## 0.7.1 — 2026-12-16
 
 The composer keeper prices its whole move before it writes, so a row change while you type can't move the list and then move it back within the same frame. The rest of this release is the browser walks learning the wider rows of 0.7.0: a classified test cast, fixtures that count rows rather than pixels, and tolerances that say what the browser's own scroll quantization allows (#3224 vibe-talk-full-width-gate-fallout).

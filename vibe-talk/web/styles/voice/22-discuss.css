@@ -1369,6 +1369,23 @@ stay its owner's (#1524). The pane itself already ends above the
   text-decoration: none;
 }
 
+/* `#3225 vibe-talk-discuss-summary-links`: the (HH:MM) link itself says whether
+ * its target still needs the reader. Read is crossed out wherever the link
+ * stands, a heading's prose included, since a bullet strikes only where
+ * everything it cites is done. The owner's own is crossed out in red instead of
+ * blue: a summary cites unread messages only, so that link is an error and
+ * should look like one. */
+#discuss-answer a.discuss-cite-read,
+#discuss-timeline .discuss-old-body a.discuss-cite-read {
+  text-decoration: line-through;
+}
+
+#discuss-answer a.discuss-cite-own,
+#discuss-timeline .discuss-old-body a.discuss-cite-own {
+  color: var(--danger);
+  text-decoration: line-through;
+}
+
 #discuss-answer li.discuss-fresh {
   background: color-mix(in srgb, var(--discuss-ok-bg) 22%, transparent);
   border-radius: 4px;

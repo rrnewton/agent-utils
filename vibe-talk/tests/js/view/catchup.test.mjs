@@ -24,7 +24,7 @@ const {
   DISCUSS_BINDING_RULES, WIDEN_OR_SIDEWAYS_ACTION, discussScopeKey, isSameDiscussScope,
   linkDecision, normalizeDiscussScope, viewChangeDecision,
   applyStrikes, citationIdsOf, hasWord, STRUCK_BULLET_CLASS, STRUCK_SECTION_CLASS, FRESH_CLASS,
-  createStrikeIndex, DELETED_CITE_CLASS,
+  createStrikeIndex, DELETED_CITE_CLASS, OWNER_CITE_CLASS, READ_CITE_CLASS,
   hoursSinceStart, countForHours, boundForHours, hoursFloor1, formatHoursFloor1, summaryTimeLabel, withoutTimestampCitations, uncoveredInScope,
   summarySearchWords, summarySearchMatches, summarySearchRows, summarySearchHits,
   splitLatestPair, timelineEntryKey, releasedTimeline, timelineKeyAct, timelineNewHint, createTimelineSplit,
@@ -2847,7 +2847,7 @@ test("catchup update: the banner's Update is one delta call; new parts green unt
 function strikeTree(spec) {
   const make = (node) => {
     const el = { tagName: node.tag.toUpperCase(), className: node.className ?? "", children: [], attributes: {} };
-    if (node.cite !== undefined) el.attributes.href = `?c=C9&v=all&m=discord:C9:${node.cite}`;
+    if (node.cite !== undefined) el.attributes.href = `?c=C9&v=all&m=discord:C9:${node.cite}${node.own ? "&who=owner" : ""}`;
     el.getAttribute = (name) => (name in el.attributes ? el.attributes[name] : null);
     el.isConnected = true;
     for (const kid of node.kids ?? []) el.children.push(make(kid));
@@ -2971,6 +2971,39 @@ test("strike index: a deleted cited message counts as done and its links are mar
   index.strikeIds(["m2"], facts);
   assert.equal(hasWord(linkM2, DELETED_CITE_CLASS), false, "the deleted mark outlived the removal");
   assert.equal(hasWord(pair, STRUCK_BULLET_CLASS), false, "an undeleted unread citation left its bullet struck");
+});
+
+test("strike index: the (HH:MM) link itself is crossed out when read, and red-crossed where it's the owner's (#3225)", () => {
+  // The owner's real summary shape: a heading's prose citing his own ask, and
+  // bullets whose citations mix read and unread. A bullet strikes only where
+  // everything it cites is done, and the prose citation stands in no bullet,
+  // so neither used to say whether a target was read or whose it was.
+  const read = new Set(["m-read"]);
+  const facts = { read: (id) => read.has(id), deleted: () => false, own: (id) => id === "m-held-own" };
+  const index = createStrikeIndex();
+  const root = strikeTree({ tag: "div", kids: [
+    { tag: "details", kids: [{ tag: "summary" },
+      { tag: "p", kids: [{ tag: "a", cite: "m-own", own: true }, { tag: "a", cite: "m-held-own" }] },
+      { tag: "ul", kids: [citeLi("m-read", "m-unread"), citeLi("m-unread")] }] },
+  ] });
+  index.replace("answer", root);
+  index.strikeGroup("answer", facts);
+  const [own, heldOwn, readLink, unreadLink] = allTagged(root, "a");
+  assert.equal(hasWord(readLink, READ_CITE_CLASS), true, "a read target's link wasn't crossed out beside an unread one");
+  assert.equal(hasWord(unreadLink, READ_CITE_CLASS) || hasWord(unreadLink, OWNER_CITE_CLASS), false,
+    "an unread target's link was marked");
+  assert.equal(hasWord(own, OWNER_CITE_CLASS), true, "the server-flagged owner citation in prose wasn't marked");
+  assert.equal(hasWord(heldOwn, OWNER_CITE_CLASS), true, "a saved summary's owner citation wasn't marked from the store");
+  // Live: marking the unread one Done crosses its links out at once, and
+  // putting the read one back clears only its own.
+  read.add("m-unread");
+  index.strikeIds(["m-unread"], facts);
+  assert.equal(allTagged(root, "a").filter((a) => hasWord(a, READ_CITE_CLASS)).length, 3,
+    "a Done didn't cross out every link to that message");
+  read.delete("m-read");
+  index.strikeIds(["m-read"], facts);
+  assert.equal(hasWord(readLink, READ_CITE_CLASS), false, "a put back left the link crossed out");
+  assert.equal(hasWord(own, OWNER_CITE_CLASS), true, "the owner's link stopped being an error");
 });
 
 test("catchup strike: a Done strikes the current AND the earlier summary's bullet; put back clears both; deleted stays struck and marked (#2265)", async () => {

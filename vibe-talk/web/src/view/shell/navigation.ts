@@ -1198,6 +1198,22 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   }
 
   /**
+   * Whether a seek has to open All before it can find `target` (`#3225
+   * vibe-talk-discuss-summary-links`). A link that names the thread on screen is
+   * never answered elsewhere, however little of that thread the page holds: the
+   * owner's summary covered 53 messages, the thread held a window of them, and
+   * a citation older than the window counted as held nowhere, so the seek opened
+   * All and Discuss re-scoped away from the summary he was using as an index.
+   * The island read doesn't apply in a thread (the server reads `around` in Main
+   * or All alone), so the thread's own walk back is what finds it, in place.
+   */
+  function seekOpensAll(target: string, linkThread: string | null): boolean {
+    const selection = deps.selection();
+    if (linkThread && selection.view === "thread" && String(linkThread) === String(selection.threadId ?? "")) return false;
+    return deps.threading() && selection.view !== "flat" && deps.answeredElsewhere(target);
+  }
+
+  /**
    * Open where the link says, once: its channel over the restored one, its view over the channel's
    * chosen one, its message landed on by the reply arrow's walk. Best-effort in every part, said in
    * the status line where it cannot be done: an unreadable part never breaks the open.
@@ -1295,7 +1311,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         return;
       }
       await deps.seekMessage(target, () => landOnDeepLink(target),
-        () => deps.threading() && deps.selection().view !== "flat" && deps.answeredElsewhere(target));
+        () => seekOpensAll(target, thread));
       if (!deps.rowHolding(target)) {
         deepLinks.setFocus(null);
         syncDeepLinkAddress();
@@ -1931,7 +1947,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         place = { screen: "main", channel, layout: "one", view: "thread", thread: ref.thread, origin, side: null };
       } else if (want === "main") {
         place = { screen: "main", channel, layout: "one", view: "main", thread: null, origin: null, side: null };
-      } else if (ref.message && now && (now.layout === "list" || (now.layout === "one" && now.view === "thread"))) {
+      } else if (ref.message && !stayHere && now && (now.layout === "list" || (now.layout === "one" && now.view === "thread"))) {
+        // `#3225`: never where the stay rule already answered. A thread's own
+        // message is excluded from the thread branch above *because* the jump
+        // stays, and without this guard it fell through to here and opened the
+        // view the thread was opened from — All, with the summary re-scoped away.
         // A root message is on the channel's own timeline: the view a thread was opened from, or the
         // channel's own, where the thread list or a thread cannot show it.
         const view = now.layout === "one" && (now.origin === "main" || now.origin === "flat") ? now.origin : deps.defaultChannelView();
@@ -1961,7 +1981,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         if (ok) landed = true;
         return ok;
       },
-        () => linkJumps.current(ticket) && deps.threading() && deps.selection().view !== "flat" && deps.answeredElsewhere(target));
+        () => linkJumps.current(ticket) && seekOpensAll(target, ref.thread));
       if (linkJumps.current(ticket) && !deps.rowHolding(target)) deepLinks.setFocus(null);
       // `#2080` landed-or-reason: no bubble landed, so say why, persistently.
       if (linkJumps.current(ticket) && !landed && !deps.rowHolding(target)) showLinkFailure(target);

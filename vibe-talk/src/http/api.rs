@@ -5338,7 +5338,7 @@ pub async fn catchup(
                 id,
                 message.thread.as_ref().map(|thread| thread.id.as_str()),
             );
-            return Some((cite_time(message), address, true));
+            return Some((cite_time(message), crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), true));
         }
         let message = cached.get(id.as_str())?;
         // The link opens the target where it lives: its thread, else Main.
@@ -5358,7 +5358,7 @@ pub async fn catchup(
             ),
             None => crate::catchup::message_link(&provider, &channel_id, "main", None, id, None),
         };
-        Some((cite_time(message), address, false))
+        Some((cite_time(message), crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), false))
     };
     let (mut text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
     // `#1761`: a chunked summary states its whole-thread coverage up front,
@@ -5813,7 +5813,7 @@ pub async fn catchup_update(
                 id,
                 message.thread.as_ref().map(|thread| thread.id.as_str()),
             );
-            return Some((cite_time(message), address, true));
+            return Some((cite_time(message), crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), true));
         }
         let message = cached.get(id.as_str())?;
         let target_thread = message
@@ -5832,7 +5832,7 @@ pub async fn catchup_update(
             ),
             None => crate::catchup::message_link(&provider, &channel_id, "main", None, id, None),
         };
-        Some((cite_time(message), address, false))
+        Some((cite_time(message), crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), false))
     };
     let (delta_text, delta_cited) = crate::catchup::shape_answer(&raw, &allowed, cite);
     let trusted: std::collections::HashSet<String> = delta_cited
@@ -6121,7 +6121,7 @@ pub async fn catchup_new_summary(
                 id,
                 message.thread.as_ref().map(|thread| thread.id.as_str()),
             );
-            return Some((cite_time(message), address, true));
+            return Some((cite_time(message), crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), true));
         }
         let message = cached.get(id.as_str())?;
         let target_thread = message
@@ -6140,7 +6140,7 @@ pub async fn catchup_new_summary(
             ),
             None => crate::catchup::message_link(&provider, &channel_id, "main", None, id, None),
         };
-        Some((cite_time(message), address, false))
+        Some((cite_time(message), crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), false))
     };
     let (text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
     // The model found no news in the new messages: keep the standing
@@ -6512,7 +6512,7 @@ pub async fn catchup_followup(
             id,
             message.thread.as_ref().map(|thread| thread.id.as_str()),
         );
-        Some((time, address, true))
+        Some((time, crate::catchup::cite_address(address, owner.is_owner(message.author_id.as_str())), true))
     };
     let (text, cited_ids) = crate::catchup::shape_answer(&raw, &sent, cite);
     // As the summary's render (`#1392`): the citation addresses this answer

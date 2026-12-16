@@ -73,8 +73,8 @@ function makeNavigation(state) {
     defaultChannelView: () => "main", threadsOfChannel: () => [], threadIdOf: (thread) => thread.id,
     token: () => "tok", channels: () => [{ id: "C1" }], chooseChannel: () => {},
     viewKey: () => "main", viewsHas: () => true, readsBusy: () => false, readsStarted: () => 1,
-    seekMessage: async (target, land) => { calls.push(["seek", target]); if (state.landSeek) land(); },
-    rowHolding: () => state.row ?? null, answeredElsewhere: () => false,
+    seekMessage: async (target, land, openAll) => { calls.push(["seek", target]); state.seekOpensAll = openAll ? openAll() : null; if (state.landSeek) land(); },
+    rowHolding: () => state.row ?? null, answeredElsewhere: () => state.elsewhere === true,
     readerActive: () => state.readerActive === true,
     startReadingMessage: (id) => calls.push(["startReading", id]),
     noteReadJump: (info) => calls.push(["readJumpTiming", info]),
@@ -354,6 +354,24 @@ test("`#2080 vibe-talk-summary-link-stays-in-view`: an in-place jump to a thread
     "the reply was not sought in place");
   assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "oneColumn"), [],
     "the jump opened a thread over All");
+});
+
+test("`#3225 vibe-talk-discuss-summary-links`: an unheld message of the open thread is sought in the thread, never by opening All", async () => {
+  const state = freshState();
+  state.selection = { view: "thread", threadId: "T1", origin: "flat" };
+  // The owner's case: the summary covers 53 messages, the thread on screen holds a
+  // window of them, and the cited one stands older than that window — held nowhere,
+  // which answeredElsewhere calls elsewhere. The link itself says which thread it
+  // is in, and it's this one.
+  state.elsewhere = true;
+  state.landSeek = false;
+  state.row = null;
+  const { nav, calls } = makeNavigation(state);
+  await nav.jumpToMessageInPlace({ service: "slack", channel: "C1", message: "m42", thread: "T1" });
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "seek"), [["seek", "m42"]]);
+  assert.equal(state.seekOpensAll, false, "the seek was told to open All for this thread's own message");
+  assert.deepStrictEqual(calls.filter((call) => Array.isArray(call) && call[0] === "oneColumn"), [],
+    "the jump changed the place");
 });
 
 test("`#2261 vibe-talk-summary-link-back-race`: Back ends the undone jump's landing in its own task, before it puts the reader back", async () => {

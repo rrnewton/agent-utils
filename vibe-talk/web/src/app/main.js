@@ -1633,6 +1633,13 @@ const discussView = createDiscussView({
   isReadNow: (id) => doneState().archived.has(String(id)) || channelStore.current().dismissed.has(String(id)),
   // `#2265`: a cited message deleted upstream counts as done, its link marked deleted.
   isDeletedNow: (id) => removedUpstream(String(id)),
+  // `#3225`: the owner's own, where the store holds it. A fresh summary's links
+  // carry the server's own flag, which covers a target this page never loaded;
+  // this is what a summary saved before that flag can still be judged by.
+  isOwnNow: (id) => {
+    const held = heldMessage(String(id));
+    return Boolean(held) && whoIsWho.bucketFor(held.author_id, held.author_is_bot, String(selectedChannelId() ?? "")) === "me";
+  },
   showError: (text) => showError(text),
   setStatus: (text) => setStatus(text),
   // `#1344 discuss-panel-resize`. The panel's kept layout, on this device as the

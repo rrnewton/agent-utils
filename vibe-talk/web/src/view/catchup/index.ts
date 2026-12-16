@@ -8,7 +8,7 @@
 export { DISCUSS_DOCUMENTS_HINT, DISCUSS_GATEWAY_HINT, DISCUSS_REFUSED_HINT, DISCUSS_UNAVAILABLE_HINT, DISCUSS_UNREACHABLE_HINT, DISCUSS_UNUSABLE_HINT, HOUR_MS, asCatchupAnswer, asCatchupPreview, asCatchupRecord, boundForCount, boundForHours, countForHours, countSince, createDiscussPanel, discussRefusal, uncoveredInScope, discussReadKey, discussTitle, formatHoursFloor1, formatStampLine, hhmm, hoursFloor1, hoursSinceStart, isDiscussUnavailable, summarySearchHits, summarySearchMatches, summarySearchRows, summarySearchWords, summaryTimeLabel, withoutTimestampCitations } from "./panel.ts";
 export { FRESH_CLASS, STRUCK_BULLET_CLASS, STRUCK_SECTION_CLASS, applyStrikes, citationIdsOf, hasWord } from "./strikes.ts";
 export type { StrikeElement } from "./strikes.ts";
-export { DELETED_CITE_CLASS, createStrikeIndex } from "./strikeindex.ts";
+export { DELETED_CITE_CLASS, OWNER_CITE_CLASS, READ_CITE_CLASS, createStrikeIndex } from "./strikeindex.ts";
 export type { StrikeFacts, StrikeIndex, StrikeIndexElement, StrikeTally } from "./strikeindex.ts";
 export { TIMELINE_COLLAPSE_BELOW_PX, TIMELINE_MIN_PX, TIMELINE_STEP_PX, createTimelineSplit, releasedTimeline, splitLatestPair, timelineEntryKey, timelineKeyAct, timelineNewHint } from "./split.ts";
 export type { SplitEntry, TimelineSplit, TimelineSplitDependencies } from "./split.ts";
@@ -122,6 +122,8 @@ export interface DiscussViewDependencies {
   isReadNow?(id: string): boolean;
   /** `#2265`. Whether a message was deleted upstream, as far as the page was told; counts as done. */
   isDeletedNow?(id: string): boolean;
+  /** `#3225`. Whether a held message is the owner's own. */
+  isOwnNow?(id: string): boolean;
   /** Whether a bare Enter sends, handed to the panel's composer keys. */
   enterSends?(): boolean;
   /** `#1840`: the follow-up box's words as typed, for cross-device sync. */
@@ -538,6 +540,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     },
     isReadNow: (id: string) => deps.isReadNow?.(id) ?? false,
     isDeletedNow: (id: string) => deps.isDeletedNow?.(id) ?? false,
+    isOwnNow: (id: string) => deps.isOwnNow?.(id) ?? false,
     enterSends: () => deps.enterSends?.() ?? true,
     onFollowupTyped: (text, scope) => deps.onFollowupTyped?.(text, scope),
     onFollowupCleared: (scope) => deps.onFollowupCleared?.(scope),

@@ -134,6 +134,8 @@ export interface DiscussPanelDependencies {
    * for the strike, and its citation links are marked deleted.
    */
   isDeletedNow?(id: string): boolean;
+  /** `#3225`. Whether a held message is the owner's own. */
+  isOwnNow?(id: string): boolean;
   /** Whether a bare Enter sends (the reader's "Enter to send"), for the composer keys. */
   enterSends?(): boolean;
   /** `#1840`: the follow-up box's words as typed, for cross-device sync. */
@@ -1592,6 +1594,13 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       deleted: (id) => {
         try {
           return deps.isDeletedNow?.(id) === true;
+        } catch {
+          return false;
+        }
+      },
+      own: (id) => {
+        try {
+          return deps.isOwnNow?.(id) === true;
         } catch {
           return false;
         }

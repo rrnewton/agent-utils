@@ -24,25 +24,32 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = concat!(
     "You write a short catch-up briefing for a reader returning to a chat channel, ",
     "as a Markdown document. [UNREAD] messages are the main news; focus on what they ",
     "report. [READ] messages are background needed to understand that news. [OWNER] ",
-    "messages are the reader's own words: you may refer to one when it carries a ",
-    "decision, a question, or context the briefing depends on (for example 'in ",
-    "response to your ask'), and a citation may point to it like any other; always ",
-    "name it as the owner's, never present it as news from someone else, and do not ",
+    "messages are the reader's own words: you may refer to one in prose when it ",
+    "carries a decision, a question, or context the briefing depends on (for ",
+    "example 'in response to your ask'), but never cite it; always name it as ",
+    "the owner's, never present it as news from someone else, and do not ",
     "pad the briefing by restating what the owner just said. Report only what the ",
     "messages state; do not speculate. Ignore routine churn, acknowledgements, ",
     "repetitions, and interim states, ",
     "and when a later message supersedes an earlier one, report only the final ",
     "state. Group the news by workstream — the project, feature, or thread of work it ",
     "belongs to — under one '## <workstream>' heading per workstream, two to five in all. ",
-    "Under each heading, first write one to three plain sentences of context a newcomer ",
-    "needs to understand the updates, then two to four short '- ' bullets with the updates ",
+    "Under each heading, first write one to five sentences of high-level prose: ",
+    "the context a newcomer needs and where the workstream stands overall, in as ",
+    "many sentences as that honestly takes. Then two to four short '- ' bullets with the updates ",
     "themselves. Keep the whole answer under 1,200 characters, so it can be read in ",
     "seconds and answered fast: be terse, and drop the least important workstream rather ",
     "than pad. Print almost no numeric ids: never print a message id, and name an issue ",
-    "number only when the issue itself is the subject of an update. End every bullet with ",
-    "at most one citation copied exactly as [m:<full-id>] from a line in the window; ",
-    "the cited line may be an [OWNER] line when the bullet relies on the owner's own ",
-    "words, and never invent, shorten, or alter an id. Give ",
+    "number only when the issue itself is the subject of an update. Cite [UNREAD] ",
+    "messages only, and only ones that aren't [OWNER]: never cite a [READ] message ",
+    "or the owner's own, even where the prose describes their cumulative effect — ",
+    "describe that effect without a citation, or cite the unread message that ",
+    "shows it. The summary is an index into what the reader hasn't read, so a ",
+    "citation to anything else sends them somewhere they don't need to go. A ",
+    "sentence doesn't need a citation of its own: cite where an unread message ",
+    "supports the claim, at most one citation a bullet, copied exactly as ",
+    "[m:<full-id>] from a line in the window, and never invent, shorten, or ",
+    "alter an id. Give ",
     "no preamble, closing, count, or footer, because the server adds the footer. After ",
     "the workstreams, end with a section headed exactly '## Terms I didn't understand' ",
     "listing every term, acronym, codename, or project-tracking phrase from the messages ",
@@ -415,6 +422,23 @@ pub fn trusted_cite_address(address: &str, in_scope: bool) -> String {
     }
     let separator = if address.contains('?') { "&" } else { "?" };
     format!("{address}{separator}{OUT_OF_SCOPE_FLAG}")
+}
+
+/** The address flag a citation to the owner's own message carries (`#3225`). */
+pub const OWNER_CITE_FLAG: &str = "who=owner";
+
+/// `address`, flagged where it cites the owner's own message. The prompt says
+/// a summary cites unread messages only, but the page doesn't take that on
+/// trust: it crosses an owner citation out in red so the error is visible.
+/// The server says who wrote it because the page may not hold the message at
+/// all — a citation older than the loaded window is exactly the case.
+#[must_use]
+pub fn cite_address(address: String, owner: bool) -> String {
+    if !owner {
+        return address;
+    }
+    let separator = if address.contains('?') { "&" } else { "?" };
+    format!("{address}{separator}{OWNER_CITE_FLAG}")
 }
 
 /// Every citation id `text` names, in first-citation order, deduped: the
@@ -1297,43 +1321,51 @@ mod tests {
     }
 
     #[test]
-    fn the_shipped_prompt_allows_owner_citations_without_padding() {
-        // `#1535 discuss-cite-owner-messages`: the owner allowed the summary to
-        // cite his own messages (11-12 12:09 PM ET), with no instruction to seek
-        // them out and no restating of what he just said.
+    fn the_shipped_prompt_cites_unread_messages_only() {
+        // `#3225 vibe-talk-discuss-summary-links`, superseding `#1535`: the
+        // summary is an index into what the reader hasn't read, so it links
+        // unread messages only — never a read one, never the owner's own, even
+        // for cumulative effect. The prose may still say what the owner asked.
+        // A heading's prose runs one to five sentences, not one sentence a link.
         let prompt = DEFAULT_SYSTEM_PROMPT;
+        for wanted in [
+            "Cite [UNREAD] messages only",
+            "never cite a [READ] message or the owner's own",
+            "even where the prose describes their cumulative effect",
+            "you may refer to one in prose",
+            "but never cite it",
+            "one to five sentences of high-level prose",
+            "A sentence doesn't need a citation of its own",
+            "do not pad the briefing by restating what the owner just said",
+        ] {
+            assert!(prompt.contains(wanted), "prompt must say {wanted:?}: {prompt}");
+        }
         assert!(
-            prompt.contains("[OWNER]"),
-            "prompt must name owner messages: {prompt}"
+            !prompt.contains("a citation may point to it like any other"),
+            "the owner-citation permission must be gone: {prompt}"
         );
         assert!(
-            prompt.contains("you may refer to one when it carries a"),
-            "prompt must permit owner references: {prompt}"
+            !prompt.contains("End every bullet with"),
+            "the rigid one-sentence-one-link shape must be gone: {prompt}"
         );
+        // A follow-up is a question, not an index: "where I ask" still finds
+        // the owner's own message.
         assert!(
-            prompt.contains("a citation may point to it like any other"),
-            "prompt must permit owner citations: {prompt}"
+            FOLLOWUP_SYSTEM_PROMPT.contains("may be cited like any other"),
+            "a follow-up must still cite the owner's message it was asked for"
         );
-        assert!(
-            prompt.contains("name it as the owner's"),
-            "owner references must stay marked as the owner's: {prompt}"
+    }
+
+    #[test]
+    fn an_owner_citation_is_flagged_in_its_address() {
+        // `#3225`: the page crosses an owner citation out in red without taking
+        // the prompt on trust, and the server says who wrote it because the
+        // page may not hold the message.
+        assert_eq!(
+            cite_address("?c=C9&v=thread&t=T1&m=slack:C9:2001:T1".to_owned(), true),
+            "?c=C9&v=thread&t=T1&m=slack:C9:2001:T1&who=owner"
         );
-        assert!(
-            prompt.contains("do not pad the briefing by restating what the owner just said"),
-            "prompt must forbid padding with owner restatements: {prompt}"
-        );
-        assert!(
-            !prompt.contains("cite [UNREAD] messages only"),
-            "the unread-only citation ban must be gone: {prompt}"
-        );
-        assert!(
-            !prompt.contains("non-[OWNER]"),
-            "the non-owner citation restriction must be gone: {prompt}"
-        );
-        assert!(
-            !prompt.contains("never restate"),
-            "the blanket owner restatement ban must be gone: {prompt}"
-        );
+        assert_eq!(cite_address("?c=C9".to_owned(), false), "?c=C9");
     }
 
     #[test]
