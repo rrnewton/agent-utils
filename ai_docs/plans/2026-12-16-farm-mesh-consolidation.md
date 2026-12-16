@@ -36,7 +36,8 @@ winner among them.
 | Caching filesystem | One central btrfs filesystem per host | Per-system cache trees |
 | Cache directories | Each owner: slots/agents, kache's coordinator, farmd leases | Shared retention or credit |
 | Compiler cache | kache, in the long-lived coordinator's directory | A farm-only store |
-| Placement | `rs/farmd/src/scheduler.rs` across hosts, dagrun inside a graph | Admission, which the box decides |
+| Scheduling | HTCondor across hosts, dagrun inside a graph, reference locally | Admission, which the box decides |
+| Data tier | Classification in bilateral matchmaking, before transfer | Trust in Condor, which isn't the boundary |
 | Messages and presence | `rs/agent-teams/` | Bulk bytes in messages |
 | Display | `health.rs` decides, `dashboard.rs` and `tray.rs` draw | A second poll or vocabulary |
 | Static binary | `.github/workflows/farmd-static.yml` | Release shell scripts |
@@ -147,18 +148,29 @@ plain target, never a silent mode flip over the old one.
 These runs are intentionally non-hermetic. The sandbox pokes holes for
 exactly the named directories — the old target, optionally kache, and the
 checkout they belong with — and the performance is worth it. `RunMode` in
-`rs/farmd/src/manifest.rs` consequently loses two rules in the wiring
-slice: it stops requiring both halves, since either hole is useful
-alone, and it stops refusing credit wholesale through
-`ResultCredit::DevOnly`. The attempt and ledger row record the actual
-mode explicitly instead, with its provenance: which holes were poked,
-where the target came from and under which lease, the logical kache store
-and the identity basis that proved it, or the named reason kache wasn't
-used. That record belongs in the result row itself, not in a ledger
-annotation that can't move derived state, and not in `ResultManifest`,
-whose hash replicas vote on and which should keep naming output content
-only. A warm run can then count wherever a deployment's policy accepts
-non-hermetic validation, without ever masquerading as anything else.
+`rs/farmd/src/manifest.rs` has lost the two rules this paragraph first
+named for it: the mode is `cached` rather than `cached-dev`, it allows
+either half alone with every check each half had beside the other, and
+`ResultCredit::DevOnly` is gone. Ordinary CI credit and reproducibility
+are separate questions now. `earns_full_ci_credit` counts a warm run
+exactly as it counts a hermetic one, while `credit` keeps naming it
+`NonHermeticCached`, because relabelling it reproducible would let the
+action cache and the quorum inherit a claim nobody made.
+
+The receipt is what the credit costs. `CacheReceipt`
+(`farmd/cache-receipt/v1`) rides in the attempt and ledger row itself,
+not in a ledger annotation that can't move derived state, and not in
+`ResultManifest`, whose hash replicas vote on and which keeps naming
+output content only. It records the actual mode and holes, where the
+target came from and who owned it before and during the job under which
+lease, the logical kache store with the doctor's identity basis and the
+same-filesystem basis, or the closed reason kache wasn't used, plus the
+cargo, kache, and rustc versions and the flags and allowlisted
+environment that changed what was computed. A cached run without a valid
+receipt refuses credit by name rather than counting quietly. A wrapped target whose store is down pokes neither hole, so that attempt records `plain-fallback` with both closed reasons and still counts; labelling it cached, or refusing it, would punish the only honest fallback cargo has. The
+contract is tested and nothing is wired yet: no executor mounts a cache
+directory, no lease hands one over, and no ledger row carries a receipt
+today, so the wiring slice still owes all three.
 
 Hermetic receipts still exist where the claim itself needs them:
 
@@ -187,16 +199,27 @@ anyone claims its speed.
 
 ## Two backends, one vocabulary, and no fourth admission domain
 
-The reference backend is the executable specification, and HTCondor brings
-CCB, IDTOKENS, and matchmaking the reference shouldn't grow. Priority and
-affinity therefore get one vocabulary in the job record first, with each
-backend translating it. A backend-only Rank knob would make the CLI lie
-about which backend you have. Warm affinity also waits on its gates:
-collector identity is self-asserted, caches are trusted-only while
-HTCondor execute boxes aren't, and no intended-network run exists. What
-affinity would advertise, once those gates pass, isn't a flag but a fact
-about the central filesystem: this host holds the handed-off directories,
-or a proved kache store on the same filesystem as a target it can offer.
+The owner has since settled this one, and
+`ai_docs/plans/2026-12-16-farm-ci-htcondor-replan.md` is the governing
+note. Cooperation is assumed, so HTCondor in Podman containers — server
+and clients both — owns the network, the queue, ranking, and dispatch
+for the live pool, while farmd keeps profiles, the executor, and the
+records. Workers split into two tiers by what data they may receive,
+with classification judged in bilateral matchmaking before anything
+transfers, and warm state feeds Rank as a preference rather than a
+requirement. The reference backend stays as the executable specification
+and the local fallback that needs no external system, which is
+justification enough to keep it and none to grow it across a network.
+
+Two gates this paragraph used to name are gone with the trust framing:
+self-asserted collector identity doesn't block warm affinity among our
+own machines, and HTCondor execute boxes aren't the untrusted tier any
+more. The third gate stands exactly where it was. No intended-network
+run exists, executor grants are unproven in the wrapper rather than
+forbidden by tier, and each one earns its way in with a live proof.
+What affinity advertises is still a fact about the central filesystem
+rather than a flag: this host holds the handed-off directories, or a
+proved kache store on the same filesystem as a target it can offer.
 
 Merge-queue donors stay live and separate, because the queue owns
 candidate state and landing. They are, though, where a shared store earns
@@ -263,17 +286,18 @@ shape, so none of those is dead.
 
 ## Owner calls that still block wiring
 
-Cache credit isn't one of them any more. The owner settled the principle
-above — poke the holes, record the non-hermetic mode and its provenance,
-and reserve hermetic receipts for the claims that need them — so what
-remains is per-consumer policy, not a decision the wiring waits on.
+Cache credit and the pool aren't among them any more. The owner settled
+both on 2026-12-16: warm runs earn the same CI credit as hermetic ones
+with their assumptions in the receipt, and cooperation is assumed, so
+HTCondor schedules the live network with two worker tiers split by data
+sensitivity. The replan beside this note governs the second call. What
+remains open is narrower, and none of it blocks the cache or pool wiring.
 
-1. Is a trusted HTCondor pool tier wanted, or does warm cross-host work
-   stay on reference pull workers?
-2. Is a trusted-LAN tier wanted with presence disclosure included, and
+1. Is a trusted-LAN tier wanted with presence disclosure included, and
    which presence tier is the default?
-3. Who owns an internal object-store bucket, its budget, and its data
+2. Who owns an internal object-store bucket, its budget, and its data
    classification?
-4. Which tray dependency serves Linux, and does Windows get WSL2 or a
+3. Which tray dependency serves Linux, and does Windows get WSL2 or a
    native worker?
-5. Does farmd ever pull images?
+4. Does farmd ever pull images, or does the pool's image seeding stay
+   an operator step with cached digests advertised for Rank?

@@ -723,8 +723,9 @@ fn wrapper_rechecks_the_box_not_the_ad() {
 
 #[test]
 fn device_profile_refuses_in_attrs_and_wrapper() {
-    // #3066 farmd-device-profiles: HTCondor is the untrusted tier,
-    // so the grant refuses by name on both surfaces, explicitly.
+    // #3066 farmd-device-profiles: cooperation is assumed, but no
+    // device grant is proven in this backend, so it refuses by name
+    // on both surfaces, explicitly.
     let f = Farm::new("device");
     f.submit("kvm");
     let mut cfg: Value =
@@ -741,7 +742,7 @@ fn device_profile_refuses_in_attrs_and_wrapper() {
     f.run_wrapper("job-000001", 0);
     assert!(
         !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
-        "device profile ran on the untrusted tier"
+        "device profile ran where no device grant is proven"
     );
     f.schedd("job-000001", 4, 1);
     let st = f.ok(&["status", "--job", "job-000001"]);
@@ -840,7 +841,7 @@ fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
         f.run_wrapper("job-000001", 0);
         assert!(
             !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
-            "{name} ran on the untrusted tier"
+            "{name} ran where that grant is not proven"
         );
         f.schedd("job-000001", 4, 1);
         let st = f.ok(&["status", "--job", "job-000001"]);

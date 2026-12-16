@@ -15,6 +15,17 @@ what it does and doesn't show.
 Two defects the loopback runs found are named below with what fixed them
 and what remains.
 
+The destination is settled, though, and it isn't this cut grown wider.
+Cooperation is assumed among our own machines, so
+[`2026-12-16-farm-ci-htcondor-replan.md`](../../ai_docs/plans/2026-12-16-farm-ci-htcondor-replan.md)
+puts the HTCondor server and clients in Podman containers, gives Condor
+the network, the queue, ranking, and dispatch, and keeps farmd on
+profiles, the executor, and the records. Workers split by what data they
+may receive, with classification judged before anything transfers, warm
+state feeds Rank, and the reference backend stays local. Nothing in that
+design is built yet, and the gaps below still describe the code that
+exists.
+
 ## Demo: one real container job, WAN-shaped
 
 ```bash
@@ -199,7 +210,7 @@ judged from the wrapper result — no valid result is
 `condor_rm` plus the reference tombstone shape. Terminal records never
 re-query; `leave_in_queue` keeps the schedd copy for the operator.
 
-Outputs are the untrusted one-upload shape, simplest form. The wrapper
+Outputs are the quarantined one-upload shape, simplest form. The wrapper
 packs declared outputs into one bundle (one format byte, then contents in
 sorted path order; the declaration's sizes and hashes define the slicing)
 and HTCondor's authenticated transfer streams that file, the result, and
@@ -343,17 +354,22 @@ own, and `queue` carries the name meanwhile.
    expression distribution, and rotation are operator work. Suspend
    through the container wrapper, plugin credentials, second-machine
    cancel timing, and schedd backup/HA are unproven.
-6. **Trust is unchanged.** Quarantine bounds one attempt's bytes; it does
-   not prove an untrusted box computed honestly. Result trust (quorum,
-   Sybil) is a separate problem, and worker capacity in `queue` is ad
-   claims collapsed per node, an operator view, not matchmaking's input.
-   Collector identity is self-asserted on the pinned HTCondor (a spoofed
-   ad accepted, observed), so the inventory and `ambiguous_nodes` are a
-   filter, not authentication, and node authentication is not claimed:
-   an extra inflated ad under the real root (`slot9@` the real host)
-   still wins the view, untested live, and root-checking cannot see it;
-   a copied exact `Name` is a collector-key question nobody has asked
-   yet; and a real startd claiming a listed node — also untested —
-   would have a claim id and could take work its wrapper config allows.
-   Expected capacity or host in the inventory would be theatre until
-   identity exists.
+6. **Cooperation is assumed, and node authentication still isn't
+   claimed.** These are our machines, so a worker lying about capacity
+   isn't the current worry and self-asserted collector identity doesn't
+   block warm Rank. The observations don't change, though. Collector
+   identity is self-asserted on the pinned HTCondor (a spoofed ad
+   accepted, observed), so the inventory and `ambiguous_nodes` are a
+   filter, not authentication: an extra inflated ad under the real root
+   (`slot9@` the real host) still wins the view, untested live, and
+   root-checking cannot see it; a copied exact `Name` is a collector-key
+   question nobody has asked yet; and a real startd claiming a listed
+   node — also untested — would have a claim id and could take work its
+   wrapper config allows. Quarantine bounds one attempt's bytes, which
+   is worth keeping for accidents alone, and worker capacity in `queue`
+   is ad claims collapsed per node, an operator view rather than
+   matchmaking's input. What the replan adds is the boundary that does
+   matter: two worker tiers by data sensitivity, with classification in
+   bilateral matchmaking before any byte transfers. That gate doesn't
+   exist in this cut, so don't run internal work on a pool whose clients
+   you wouldn't send it to by hand.

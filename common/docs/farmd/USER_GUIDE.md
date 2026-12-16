@@ -356,7 +356,7 @@ the governed device cgroup is unprobed), `CONTAINER_HOST`
 every poll, so no label is advertised and admission refuses a device
 job without consuming an attempt, and `plan` and `doctor` refuse it
 too; plain profiles are not refused at admission over it), and
-HTCondor, the untrusted tier (`device-scheduler-unproven` in `attrs`
+HTCondor, where no device grant is proven yet (`device-scheduler-unproven` in `attrs`
 and the wrapper), each refuse by name, with no host fallback.
 Unknown, relative, wildcard, unlisted, duplicate, or wrong-access
 grants refuse at config load, as does a typed `dev-kvm` label
@@ -1558,6 +1558,40 @@ program's argv, where every user on the machine could read it.
 
 PROOF_NOTE
 
+## Warm caches and credit (contract, not yet wired)
+
+The manifest contract has a `cached` run mode, and no worker
+configuration may claim it today: the executor mounts no cache
+directory, nothing leases a target, and no ledger row carries a receipt
+yet. What's settled and tested is how such a run will count once the
+wiring lands, since that's the part a later slice shouldn't relitigate.
+
+A profile may allow a shared kache store, a persistent cargo target on
+the host's central caching filesystem, or both. Permission isn't use,
+because the worker decides the attempt's actual mode when it claims the
+job — kache only where the doctor's identity proof shows the custody unit
+serving that store on the same filesystem as the target, plain with a
+named reason where the store is absent or inactive, and a refusal by name
+where custody contradicts itself. A warm run then earns the same ordinary
+CI and ledger credit as a hermetic one. Hermetic runs stay available for
+the claims that need them, such as an action-cache entry another job
+could be served, a verification quorum, a release receipt, or a consumer
+that explicitly demands a clean run; ordinary validation isn't required
+to pay for one.
+
+The receipt is what the credit costs, so it isn't optional. Each cached
+attempt records `farmd/cache-receipt/v1` in its own row: which holes were
+poked, where the target came from and who owned it before and during the
+job under which lease, the logical kache store and how its identity was
+proved (or the closed reason kache didn't run), cargo, kache, and rustc
+versions, and the flags and allowlisted environment that changed what was
+computed. Host paths and secret-shaped values can't ride in it, and a
+cached run without a valid receipt refuses credit rather than counting
+quietly. An attempt that ended up poking neither hole — a wrapped target
+whose store is down is the ordinary case — records `plain-fallback` with
+both reasons and counts on the same terms. The design and the wiring order are in
+ai_docs/plans/2026-12-16-farm-mesh-consolidation.md.
+
 ## HTCondor backend
 
 `submit/status/queue/cancel/wait/collect` take either the reference
@@ -1585,6 +1619,18 @@ no execute box writes the store. Governor, cpuset, exclusive jobs, and
 non-safe-id labels refuse by name in this cut. Wiring, the loopback
 demo, and every gap are in common/docs/farmd/HTCONDOR.md.
 
+That cut isn't the destination. Cooperation is assumed among our own
+machines, so the live design puts HTCondor server and clients in Podman
+containers and lets Condor own the network, the queue, ranking, and
+dispatch, while farmd keeps profiles, the executor, and the records.
+Workers split into internal and approved-only tiers by what data they may
+receive, with classification judged before anything transfers, warm state
+feeds Rank, and the reference backend stays local. None of that is built:
+there's no live pool, no launcher socket, and no tier in the submit body
+yet, and executor grants still refuse in the wrapper until each one has a
+live proof. The replan, including a migration that keeps the live
+reference farm running through every step, is in
+ai_docs/plans/2026-12-16-farm-ci-htcondor-replan.md.
 ## Cache custody
 
 `farmd accept-cache --journal FILE --slot DIR --store DIR` proves one

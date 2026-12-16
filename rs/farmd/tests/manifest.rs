@@ -857,7 +857,7 @@ fn cached_profile() -> ProfileManifest {
         });
     }
     p.mode = RunMode {
-        kind: "cached-dev".into(),
+        kind: "cached".into(),
         kache: Some(KacheStore {
             id: "shared-a".into(),
             mount: "/cache/kache".into(),
@@ -870,6 +870,102 @@ fn cached_profile() -> ProfileManifest {
         gateway: None,
     };
     p
+}
+
+fn target_only_profile() -> ProfileManifest {
+    let mut p = cached_profile();
+    p.mode.kache = None;
+    p.env
+        .retain(|e| !e.key.starts_with("KACHE_") && e.key != "RUSTC_WRAPPER");
+    p
+}
+
+fn kache_only_profile() -> ProfileManifest {
+    let mut p = cached_profile();
+    p.mode.target = None;
+    p.env
+        .iter_mut()
+        .find(|e| e.key == "CARGO_TARGET_DIR")
+        .unwrap()
+        .value = "/work/target".into();
+    p
+}
+
+fn receipt_env(kache: bool, target_dir: &str) -> Vec<EnvVar> {
+    let mut env = vec![
+        ("CARGO_TARGET_DIR", target_dir),
+        ("CARGO_INCREMENTAL", "0"),
+        ("RUSTFLAGS", "-C debuginfo=2"),
+    ];
+    if kache {
+        env.extend([
+            ("RUSTC_WRAPPER", "/usr/bin/kache"),
+            ("KACHE_CACHE_DIR", "/cache/kache"),
+            ("KACHE_CONFIG", "/cache/kache/kache.toml"),
+            ("KACHE_RUNTIME_DIR", "/cache/kache/run"),
+            ("KACHE_RUSTC_PATH_NORMALIZE", "0"),
+            ("KACHE_CC_PATH_NORMALIZE", "0"),
+            ("KACHE_BUILD_SCRIPT_CACHE", "0"),
+        ]);
+    }
+    env.into_iter()
+        .map(|(key, value)| EnvVar {
+            key: key.into(),
+            value: value.into(),
+        })
+        .collect()
+}
+
+fn warm_receipt() -> CacheReceipt {
+    CacheReceipt {
+        schema: CACHE_RECEIPT_SCHEMA.into(),
+        mode: "cached".into(),
+        target: Some(TargetProvenance {
+            id: "slot-a-target".into(),
+            origin: "slot".into(),
+            owner_before: "slot-a".into(),
+            job_owner: "worker-1".into(),
+            lease_id: "lease-7".into(),
+            handoff: "quiesced".into(),
+            marker_mode: "kache".into(),
+        }),
+        target_unused_reason: None,
+        kache: Some(KacheProvenance {
+            store_id: "shared-a".into(),
+            daemon_unit: "kache-engine.service".into(),
+            identity_basis: "fd+env".into(),
+            same_filesystem_basis: "mount-source".into(),
+        }),
+        kache_unused_reason: None,
+        cargo_version: "cargo 1.97.1".into(),
+        rustc_version: "rustc 1.97.1".into(),
+        kache_version: Some("kache 0.4.0".into()),
+        flags: vec![
+            "--locked".into(),
+            "--offline".into(),
+            "-p".into(),
+            "farmd".into(),
+        ],
+        env: receipt_env(true, "/cache/target"),
+    }
+}
+
+fn target_only_receipt() -> CacheReceipt {
+    let mut r = warm_receipt();
+    r.kache = None;
+    r.kache_version = None;
+    r.kache_unused_reason = Some("profile-target-only".into());
+    r.target.as_mut().unwrap().marker_mode = "plain".into();
+    r.env = receipt_env(false, "/cache/target");
+    r
+}
+
+fn kache_only_receipt() -> CacheReceipt {
+    let mut r = warm_receipt();
+    r.target = None;
+    r.target_unused_reason = Some("profile-kache-only".into());
+    r.env = receipt_env(true, "/work/target");
+    r
 }
 
 fn buck_profile() -> ProfileManifest {
@@ -897,31 +993,243 @@ fn mode_job(p: &ProfileManifest) -> JobManifest {
 }
 
 #[test]
-fn cached_dev_is_dev_only_however_many_replicas_agree() {
+fn warm_caches_earn_full_ci_credit_without_claiming_reproducibility() {
+    // Both halves, and either half alone, count exactly as the
+    // hermetic run does. Hermetic isn't required for ordinary CI.
+    for (p, r, holes) in [
+        (cached_profile(), warm_receipt(), vec!["target", "kache"]),
+        (target_only_profile(), target_only_receipt(), vec!["target"]),
+        (kache_only_profile(), kache_only_receipt(), vec!["kache"]),
+    ] {
+        let j = mode_job(&p);
+        assert_eq!(r.holes(), holes);
+        r.check_profile(&p).unwrap();
+        assert_eq!(
+            j.earns_full_ci_credit(Some(&r)).unwrap(),
+            job().earns_full_ci_credit(None).unwrap(),
+            "{holes:?} counts as the hermetic run does"
+        );
+        assert!(j.earns_full_ci_credit(Some(&r)).unwrap());
+        assert_eq!(j.credit().unwrap(), ResultCredit::NonHermeticCached);
+        // The receipt isn't optional decoration on the way to credit.
+        assert!(j
+            .earns_full_ci_credit(None)
+            .unwrap_err()
+            .starts_with("cache-receipt-missing"));
+        assert!(!j.cacheable(), "a warm result is never served onward");
+    }
     let j = mode_job(&cached_profile());
     assert_ne!(j.hash().unwrap(), job().hash().unwrap(), "mode is keyed");
-    assert_eq!(j.credit().unwrap(), ResultCredit::DevOnly);
-    assert!(
-        !j.cacheable(),
-        "network none does not rescue a mutable store"
-    );
     let mut e = entry(vec![ev("w1", "h1"), ev("w2", "h2")]);
     e.action_sha256 = j.hash().unwrap();
     assert!(cache_hit(&j, "alice", &policy(2, 2), &e, 0)
         .unwrap_err()
-        .starts_with("cache-cached-dev"));
-    // Agreement through one shared store is one answer, not verification.
+        .starts_with("cache-cached"));
+    // Agreement through one shared store is one answer, not
+    // verification. That bounds what replicas prove, not the green.
     let seen = [obs("w1", "h1", Some("aa")), obs("w2", "h2", Some("aa"))];
     assert!(assess_quorum(&j, &policy(2, 2), &seen)
         .unwrap_err()
         .starts_with("quorum-not-reproducible"));
+    // A plain fallback under a both-halves profile still counts, with
+    // the named reason, because actual use may be narrower than
+    // permission.
+    let mut r = target_only_receipt();
+    r.kache_unused_reason = Some("daemon-inactive".into());
+    r.check_profile(&cached_profile()).unwrap();
+    assert!(j.earns_full_ci_credit(Some(&r)).unwrap());
+    // A wrapped target whose store is down pokes neither hole. That's
+    // a plain run under a cached profile, it says so, and it counts:
+    // refusing it would punish the only honest fallback cargo has.
+    let mut r = target_only_receipt();
+    r.mode = "plain-fallback".into();
+    r.target = None;
+    r.target_unused_reason = Some("wrapped-target-store-down".into());
+    r.kache_unused_reason = Some("daemon-inactive".into());
+    r.env = receipt_env(false, "/work/target");
+    assert!(r.holes().is_empty());
+    r.check_profile(&cached_profile()).unwrap();
+    assert!(j.earns_full_ci_credit(Some(&r)).unwrap());
+    let mut bad = r.clone();
+    bad.mode = "cached".into();
+    assert!(bad
+        .validate(&j)
+        .unwrap_err()
+        .starts_with("cache-receipt-mode"));
     assert_eq!(job().credit().unwrap(), ResultCredit::Reproducible);
+    assert!(job()
+        .earns_full_ci_credit(Some(&warm_receipt()))
+        .unwrap_err()
+        .starts_with("cache-receipt-unexpected"));
     let mut j = job();
     j.network = "egress".into();
     assert_eq!(j.credit().unwrap(), ResultCredit::UndeclaredNetwork);
+    assert!(!j.earns_full_ci_credit(None).unwrap());
     assert!(assess_quorum(&j, &policy(1, 1), &seen[..1])
         .unwrap_err()
         .starts_with("quorum-not-reproducible"));
+}
+
+#[test]
+fn cache_receipt_carries_the_assumptions_and_refuses_the_rest() {
+    let j = mode_job(&cached_profile());
+    let r = warm_receipt();
+    // The ledger row keeps every assumption the credit was granted
+    // under, under its own schema. ResultManifest doesn't grow the
+    // field, so nothing here can move a hash replicas vote on.
+    let wire = serde_json::to_value(&r).unwrap();
+    assert_eq!(wire["schema"], CACHE_RECEIPT_SCHEMA);
+    assert_eq!(wire["mode"], "cached");
+    assert_eq!(wire["target"]["id"], "slot-a-target");
+    assert_eq!(wire["target"]["owner_before"], "slot-a");
+    assert_eq!(wire["target"]["job_owner"], "worker-1");
+    assert_eq!(wire["target"]["lease_id"], "lease-7");
+    assert_eq!(wire["kache"]["store_id"], "shared-a");
+    assert_eq!(wire["kache"]["identity_basis"], "fd+env");
+    assert_eq!(wire["cargo_version"], "cargo 1.97.1");
+    assert_eq!(wire["kache_version"], "kache 0.4.0");
+    assert_eq!(wire["rustc_version"], "rustc 1.97.1");
+    assert_eq!(wire["flags"][0], "--locked");
+    assert!(wire["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["key"] == "CARGO_TARGET_DIR" && e["value"] == "/cache/target"));
+    assert_eq!(serde_json::from_value::<CacheReceipt>(wire).unwrap(), r);
+    let mut wire = serde_json::to_value(&r).unwrap();
+    wire["host_path"] = "/home/someone/kache".into();
+    assert!(
+        serde_json::from_value::<CacheReceipt>(wire).is_err(),
+        "no field can smuggle a host path into the row"
+    );
+
+    let err = |r: &CacheReceipt| r.validate(&j).unwrap_err();
+    // Neither hole has to be labelled plain, and each absent half
+    // still owes its closed reason.
+    let mut bad = warm_receipt();
+    bad.target = None;
+    bad.kache = None;
+    bad.kache_version = None;
+    bad.kache_unused_reason = Some("not-configured".into());
+    assert!(err(&bad).starts_with("cache-receipt-mode"));
+    bad.mode = "plain-fallback".into();
+    assert!(err(&bad).starts_with("cache-receipt-target"));
+    let mut bad = kache_only_receipt();
+    bad.target_unused_reason = Some("wrapped-target-store-down".into());
+    assert!(
+        err(&bad).starts_with("cache-receipt-target"),
+        "the store can't be both down and answering"
+    );
+    // Versions for exactly the tools that ran, and a closed reason
+    // where kache didn't.
+    for f in [
+        (|r: &mut CacheReceipt| r.kache_version = None) as fn(&mut CacheReceipt),
+        |r| r.cargo_version.clear(),
+        |r| r.rustc_version = "rustc\n1.97".into(),
+        |r| r.kache_unused_reason = Some("daemon-inactive".into()),
+    ] {
+        let mut bad = warm_receipt();
+        f(&mut bad);
+        assert!(err(&bad).starts_with("cache-receipt-toolchain"));
+    }
+    let mut bad = target_only_receipt();
+    bad.kache_unused_reason = Some("custody-mismatch-but-we-ran-anyway".into());
+    assert!(err(&bad).starts_with("cache-receipt-toolchain"));
+    // A prefix rule would admit the registry token; the allowlist
+    // doesn't, and neither do secret-shaped flags.
+    let mut bad = warm_receipt();
+    bad.env.push(EnvVar {
+        key: "CARGO_REGISTRY_TOKEN".into(),
+        value: "hunter2".into(),
+    });
+    assert!(err(&bad).starts_with("cache-receipt-env"));
+    let mut bad = warm_receipt();
+    bad.flags.push("--registry-token=hunter2".into());
+    assert!(err(&bad).starts_with("cache-receipt-env"));
+    // The one control character a real value holds still passes.
+    let mut good = warm_receipt();
+    good.env.push(EnvVar {
+        key: "CARGO_ENCODED_RUSTFLAGS".into(),
+        value: "-C\u{1f}debuginfo=2".into(),
+    });
+    good.validate(&j).unwrap();
+    // Marker disagreements are stale answers in both directions.
+    let mut bad = warm_receipt();
+    bad.target.as_mut().unwrap().marker_mode = "plain".into();
+    assert!(err(&bad).starts_with("cache-receipt-marker"));
+    let mut bad = target_only_receipt();
+    bad.target.as_mut().unwrap().marker_mode = "kache".into();
+    assert!(err(&bad).starts_with("cache-receipt-marker"));
+    // Provenance stays logical and leased, and identity stays the
+    // doctor's vocabulary rather than a self-asserted yes.
+    for (name, f) in [
+        (
+            "cache-receipt-target",
+            (|r: &mut CacheReceipt| r.target.as_mut().unwrap().lease_id.clear())
+                as fn(&mut CacheReceipt),
+        ),
+        ("cache-receipt-target", |r| {
+            r.target.as_mut().unwrap().id = "/home/someone/target".into()
+        }),
+        ("cache-receipt-target", |r| {
+            r.target.as_mut().unwrap().handoff = "farmd-root".into()
+        }),
+        ("cache-receipt-kache", |r| {
+            r.kache.as_mut().unwrap().identity_basis = "profile-says-so".into()
+        }),
+        ("cache-receipt-kache", |r| {
+            r.kache.as_mut().unwrap().same_filesystem_basis = "st-dev".into()
+        }),
+        ("cache-receipt-env", |r| {
+            r.env
+                .iter_mut()
+                .find(|e| e.key == "KACHE_BUILD_SCRIPT_CACHE")
+                .unwrap()
+                .value = "1".into()
+        }),
+        ("cache-receipt-env", |r| {
+            r.env
+                .iter_mut()
+                .find(|e| e.key == "RUSTC_WRAPPER")
+                .unwrap()
+                .value = "/cache/kache/kache".into()
+        }),
+    ] {
+        let mut bad = warm_receipt();
+        f(&mut bad);
+        assert!(err(&bad).starts_with(name), "{name}");
+    }
+    // A plain fallback can't keep the wrapper, and a fresh target
+    // can't quietly persist under /cache.
+    let mut bad = target_only_receipt();
+    bad.env.push(EnvVar {
+        key: "RUSTC_WRAPPER".into(),
+        value: "/usr/bin/kache".into(),
+    });
+    assert!(err(&bad).starts_with("cache-receipt-env"));
+    let mut bad = kache_only_receipt();
+    bad.env
+        .iter_mut()
+        .find(|e| e.key == "CARGO_TARGET_DIR")
+        .unwrap()
+        .value = "/cache/target".into();
+    assert!(err(&bad).starts_with("cache-receipt-target-dir"));
+    // The worker's half: use may be narrower than permission, never
+    // wider, and the store named is the store the profile named.
+    assert!(warm_receipt()
+        .check_profile(&target_only_profile())
+        .unwrap_err()
+        .starts_with("cache-receipt-profile"));
+    assert!(warm_receipt()
+        .check_profile(&kache_only_profile())
+        .unwrap_err()
+        .starts_with("cache-receipt-profile"));
+    let mut bad = warm_receipt();
+    bad.kache.as_mut().unwrap().store_id = "shared-b".into();
+    assert!(bad
+        .check_profile(&cached_profile())
+        .unwrap_err()
+        .starts_with("cache-receipt-profile"));
 }
 
 #[test]
@@ -941,7 +1249,6 @@ fn kache_store_rules_refuse_by_name() {
         ("KACHE_SURPRISE", "1"),
         ("KACHE_CACHE_DIR", "/root/.cache/kache"), // the default store
         ("KACHE_CONFIG", "/cache/other.toml"),
-        ("CARGO_TARGET_DIR", "/work/target"),
         ("RUSTC_WRAPPER", "sccache"),
         // The wrapper is image code, never a PATH lookup or a binary a
         // submitter or an earlier job could have planted.
@@ -972,14 +1279,56 @@ fn kache_store_rules_refuse_by_name() {
     }
     let mut p = cached_profile();
     p.mode.target.as_mut().unwrap().max_bytes = 0;
-    assert!(err(&p).starts_with("mode-target"));
+    assert!(err(&p).starts_with("mode-target:"));
+    let mut p = cached_profile();
+    p.env
+        .iter_mut()
+        .find(|e| e.key == "CARGO_TARGET_DIR")
+        .unwrap()
+        .value = "/work/target".into();
+    assert!(err(&p).starts_with("mode-target-env"));
+    // Either half alone validates, and each half keeps the checks it
+    // had beside the other: the target ceiling and its environment,
+    // kache's wrapper and off switches.
+    assert!(target_only_profile().fingerprint().is_ok());
+    assert!(kache_only_profile().fingerprint().is_ok());
+    let mut p = target_only_profile();
+    p.mode.target.as_mut().unwrap().max_bytes = 0;
+    assert!(err(&p).starts_with("mode-target:"));
+    let mut p = target_only_profile();
+    p.env.retain(|e| e.key != "CARGO_TARGET_DIR");
+    assert!(err(&p).starts_with("mode-target-env"));
+    let mut p = target_only_profile();
+    p.env.push(EnvVar {
+        key: "RUSTC_WRAPPER".into(),
+        value: "/usr/bin/kache".into(),
+    });
+    assert!(err(&p).starts_with("mode-ambient-cache"));
+    // A kache-only profile can't leave a persistent target under
+    // /cache without declaring it, which was the shape an early
+    // either-half draft let through.
+    let mut p = kache_only_profile();
+    p.env
+        .iter_mut()
+        .find(|e| e.key == "CARGO_TARGET_DIR")
+        .unwrap()
+        .value = "/cache/target".into();
+    assert!(err(&p).starts_with("mode-target-env"));
+    let mut p = kache_only_profile();
+    p.env.retain(|e| e.key != "CARGO_TARGET_DIR");
+    assert!(p.fingerprint().is_ok(), "the attempt's default is fine");
     let mut p = cached_profile();
     p.mode.target = None;
+    p.mode.kache = None;
     assert!(err(&p).starts_with("mode-payload"));
     let mut p = cached_profile();
     p.network = "egress".into();
     assert!(err(&p).starts_with("mode-network"));
-    // A compiler cache smuggled into hermetic env is cached-dev unsaid.
+    // The old spelling refuses rather than hashing beside the new one.
+    let mut p = cached_profile();
+    p.mode.kind = "cached-dev".into();
+    assert!(err(&p).starts_with("mode-unknown"));
+    // A compiler cache smuggled into hermetic env is cached unsaid.
     let mut p = profile();
     p.env.push(EnvVar {
         key: "RUSTC_WRAPPER".into(),

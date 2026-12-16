@@ -18,8 +18,11 @@
 //! *stored* as JSON; they are validated, then re-encoded to be hashed.
 //!
 //! Run modes ([`RunMode`]) say what shared state a profile may touch —
-//! none, a kache store and target root, or a Buck RE gateway — and
-//! therefore what its result may be credited as.
+//! none, a kache store or a persistent target or both, or a Buck RE
+//! gateway. Ordinary CI credit and reproducibility are separate
+//! questions about the result: a warm run counts in full beside a
+//! [`CacheReceipt`], and only a hermetic one can be action-cached or
+//! replica-verified.
 //!
 //! Nothing here is wired into scheduling yet. This module is the pure
 //! contract — encoding, validation, cache-hit and quorum decisions — so
@@ -98,10 +101,68 @@ pub const RESULT_SCHEMA: &str = "farmd/result-manifest/v1";
 /// yet, so no worker configuration can claim that mode today.
 pub const MANIFEST_NETWORKS: [&str; 4] = [NETWORKS[0], NETWORKS[1], NETWORKS[2], "re-gateway"];
 
-/// Run modes a profile may name (see [`RunMode`]).
-pub const RUN_MODES: [&str; 3] = ["hermetic", "cached-dev", "buck-re"];
+/// Run modes a profile may name (see [`RunMode`]). The cached mode was
+/// `cached-dev` while nothing was wired and its results were capped at
+/// developer credit; it now earns ordinary CI credit with a
+/// [`CacheReceipt`], so the name no longer carries the old cap. No
+/// stored record names the old spelling — this contract has no wiring
+/// yet — and an old spelling refuses as an unknown mode rather than
+/// hashing beside the new one.
+pub const RUN_MODES: [&str; 3] = ["hermetic", "cached", "buck-re"];
+/// Non-hermetic cache receipt schema (see [`CacheReceipt`]). It rides
+/// in the attempt and ledger row, never in [`ResultManifest`], whose
+/// hash replicas vote on and which keeps naming output content only.
+pub const CACHE_RECEIPT_SCHEMA: &str = "farmd/cache-receipt/v1";
+/// Environment keys a cache receipt may record: the ones that change
+/// what cargo, rustc, kache, or a C compiler computes, named exactly.
+/// A prefix rule would admit `CARGO_REGISTRY_TOKEN` and its kin into a
+/// ledger row, and a receipt exists for forensics, not for carrying a
+/// credential further than the job did.
+pub const CACHE_RECEIPT_ENV_KEYS: [&str; 18] = [
+    "CARGO_BUILD_TARGET",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_INCREMENTAL",
+    "CARGO_TARGET_DIR",
+    "CC",
+    "CFLAGS",
+    "CXX",
+    "CXXFLAGS",
+    "KACHE_BUILD_SCRIPT_CACHE",
+    "KACHE_CACHE_DIR",
+    "KACHE_CC_PATH_NORMALIZE",
+    "KACHE_CONFIG",
+    "KACHE_RUNTIME_DIR",
+    "KACHE_RUSTC_PATH_NORMALIZE",
+    "LDFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTFLAGS",
+    "SOURCE_DATE_EPOCH",
+];
+/// Why a cached attempt didn't use kache, closed so a receipt can't
+/// hide broken custody behind free text. Contradictory custody isn't
+/// here on purpose: an active unit whose store is missing or whose
+/// identity doesn't match refuses the attempt by name, and only an
+/// absent, inactive, or differently-placed store falls back plain.
+pub const KACHE_UNUSED_REASONS: [&str; 5] = [
+    "daemon-inactive",
+    "different-filesystem",
+    "image-lacks-kache",
+    "not-configured",
+    "profile-target-only",
+];
+/// Why a cached attempt built in its own work instead of a persistent
+/// target, closed on the same terms. `wrapped-target-store-down` is
+/// the case cargo can't see for itself: the target's marker says
+/// kache, the store isn't answering, and the honest run is a fresh
+/// plain target rather than a wrapper toggle over the old one.
+pub const TARGET_UNUSED_REASONS: [&str; 4] = [
+    "lease-unavailable",
+    "profile-kache-only",
+    "target-unavailable",
+    "wrapped-target-store-down",
+];
 
-/// The three kache switches a `cached-dev` profile must pin to `0`, the
+/// The three kache switches a `cached` profile must pin to `0`, the
 /// settled shared-store rule (#2946 slot-build-cache-roots): no rustc or
 /// C path normalisation, and no build-script cache. Normalisation would
 /// let the store answer for a path the job did not run at, and a cached
@@ -196,15 +257,20 @@ pub struct EnvVar {
     pub value: String,
 }
 
-/// The shared kache compiler store of a `cached-dev` profile. Logical
+/// The shared kache compiler store a `cached` profile allows. Logical
 /// identity only: the host path is worker configuration and never travels
 /// or hashes (it differs per box and leaks layout), while `id` is the
 /// administrator's name for one store per filesystem. The store is the
-/// daemon's custody, never farmd's: its custody setup creates the store,
-/// farmd never starts, creates, prunes, or repairs it, and wiring must
-/// refuse the claim — not degrade — when the unit is inactive or the
-/// store is missing, because building plain over a target root built
-/// wrapped is exactly the silent stale answer cargo cannot detect.
+/// long-lived coordinator's custody, never farmd's: its custody setup
+/// creates the store, and farmd never starts, creates, prunes, or
+/// repairs it. Permission here isn't use. Wiring uses kache only when
+/// the doctor's identity proof shows the unit serving this store on
+/// the same filesystem as the target, records a named reason when an
+/// absent or inactive store means running plain, and refuses
+/// contradictory custody by name. Building plain over a target root
+/// built wrapped is exactly the silent stale answer cargo can't
+/// detect, so a wrapped target whose store is down means a fresh
+/// plain target, never a mode flip over the old one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KacheStore {
@@ -217,11 +283,15 @@ pub struct KacheStore {
     pub daemon_unit: String,
 }
 
-/// The persistent cargo target root of a `cached-dev` profile. Worker
-/// wiring derives the host directory from worker slot, profile fingerprint, and the
-/// submitter *credential* — never a payload — so one submitter's target
-/// is never another's and no two live attempts share a root. It is the
-/// one cache farmd may bound and clear, because it made it.
+/// The persistent cargo target a `cached` profile allows, on the
+/// host's central caching filesystem. The directory has one owner at
+/// a time: a slot or agent hands it to farmd under an exclusive lease
+/// for the job (the checkout quiesced beside it, or a reflinked
+/// snapshot the job owns outright), and farmd may also keep roots of
+/// its own. Wiring derives which directory from worker configuration,
+/// the profile fingerprint, and the submitter *credential* — never a
+/// payload — so there's never a second live writer, and the job still
+/// verifies the exact commit, tree, and cleanliness it was handed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetCache {
@@ -256,13 +326,19 @@ pub struct BuckReGateway {
 /// - `hermetic`: pinned image, no shared mutable state. Network stays a
 ///   separate axis (`none|egress|host`), and only `none` earns farm
 ///   cache or reproducible credit.
-/// - `cached-dev`: shared kache store plus a persistent target root,
-///   network `none`. Cache *contents* are undeclared mutable inputs a
-///   hash of the store's name cannot pin, so this is a developer
-///   iteration speed-up for trusted submitters only, never a
-///   reproducible result: no farm cache entry, no verification replica,
-///   no ledger credit, however many replicas agree (one poisoned or
-///   stale store can make them all agree).
+/// - `cached`: a shared kache store, a persistent cargo target, or
+///   both, network `none`. Either hole in the sandbox is useful
+///   alone, and the profile only gives permission; the worker decides
+///   the attempt's actual mode when it claims the job. Cache
+///   *contents* are mutable inputs a hash of the store's name can't
+///   pin, so the run is intentionally non-hermetic and says so in a
+///   [`CacheReceipt`]. With that receipt it earns the same ordinary
+///   CI and ledger credit as a hermetic run, because correct cargo
+///   and kache produce the plain run's outputs and cooperation is
+///   assumed among the machines that share the store. What it still
+///   doesn't earn is a reproducibility claim: no farm action-cache
+///   entry another job could be served, and no verification quorum,
+///   however many replicas agree through one store.
 /// - `buck-re`: no local caches, network `re-gateway` only. Buck's RE
 ///   keeps its own content-addressed cache; farmd does not cache the
 ///   answer again, and credits it as remote execution, not as a farm
@@ -275,10 +351,11 @@ pub struct BuckReGateway {
 pub struct RunMode {
     /// One of [`RUN_MODES`].
     pub kind: String,
-    /// Shared kache store; `cached-dev` only, and required there.
+    /// Shared kache store the profile allows; `cached` only, and at
+    /// least one of this and `target` is required there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kache: Option<KacheStore>,
-    /// Persistent target root; `cached-dev` only, and required there.
+    /// Persistent target the profile allows; `cached` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<TargetCache>,
     /// RE gateway; `buck-re` only, and required there.
@@ -298,19 +375,35 @@ impl RunMode {
     }
 }
 
-/// What a job's result may be credited as. Deliberately not a boolean:
-/// `buck-re` is real evidence of a different kind, and collapsing it
-/// either way overclaims a reproduction or discards the run.
+/// What kind of evidence a job's result is. Deliberately not a
+/// boolean, and deliberately not the CI question either:
+/// [`JobManifest::earns_full_ci_credit`] says whether ordinary CI may
+/// count the run, while this says what the run can prove. Collapsing
+/// the two either overclaimed a reproduction for every warm build or
+/// discarded a perfectly good green, which is the cap this enum used
+/// to carry.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ResultCredit {
     /// Hermetic, network `none`: farm-cacheable, replica-verifiable.
     Reproducible,
-    /// `cached-dev`: a fast developer answer, never reproducible credit.
-    DevOnly,
+    /// `cached`: non-hermetic by design, with full ordinary CI credit
+    /// beside a [`CacheReceipt`] and no reproducibility claim.
+    NonHermeticCached,
     /// `buck-re`: RE computed or cache-answered it; farmd did neither.
     RemoteExecution,
     /// Hermetic image, undeclared network inputs.
     UndeclaredNetwork,
+}
+
+/// Whether `s` names a systemd `*.service` custody unit.
+fn service_unit_ok(s: &str) -> bool {
+    s.len() <= 128
+        && s.strip_suffix(".service").is_some_and(|u| {
+            !u.is_empty()
+                && !u.starts_with('.')
+                && u.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c))
+        })
 }
 
 fn check_mode_network(kind: &str, network: &str) -> Result<(), String> {
@@ -318,7 +411,7 @@ fn check_mode_network(kind: &str, network: &str) -> Result<(), String> {
         return Err(format!("mode-unknown: {kind:?}, want one of {RUN_MODES:?}"));
     }
     let ok = match kind {
-        "cached-dev" => network == "none",
+        "cached" => network == "none",
         "buck-re" => network == "re-gateway",
         _ => network != "re-gateway",
     };
@@ -327,7 +420,7 @@ fn check_mode_network(kind: &str, network: &str) -> Result<(), String> {
     } else {
         Err(format!(
             "mode-network: {kind} may not run on network {network:?} \
-             (cached-dev is none, buck-re is re-gateway only, re-gateway is buck-re only)"
+             (cached is none, buck-re is re-gateway only, re-gateway is buck-re only)"
         ))
     }
 }
@@ -360,66 +453,107 @@ fn exact_destination(s: &str) -> bool {
     !port.starts_with('0') && port.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
+/// The wrapper is code every later job runs, so it lives in the
+/// digest-pinned image: an absolute path (never a PATH lookup a
+/// profile can point into an input) outside every mutable or
+/// submitter tree — the writable caches, the input mounts, work, and
+/// tmp. Profile and receipt validation share this one rule.
+fn kache_wrapper_ok(w: &str) -> bool {
+    safe_mount(w)
+        && w.ends_with("/kache")
+        && !matches!(
+            w[1..].split('/').next(),
+            Some("cache" | "checkout" | "inputs" | "work" | "tmp")
+        )
+}
+
 impl RunMode {
     /// Payload, mount, environment, and gateway rules, each refusal
     /// named. The profile environment is checked, not trusted to agree:
-    /// a `cached-dev` profile whose env omits an off switch or points
+    /// a `cached` profile whose env omits an off switch or points
     /// kache elsewhere is a different cache than its fingerprint says.
     /// Wiring must likewise drop every inherited `RUSTC_WRAPPER`/`KACHE_*`
-    /// before setting exactly this env, so inheritance cannot widen it.
+    /// before setting exactly the attempt's env, so inheritance can't
+    /// widen it and a plain fallback can't keep a wrapper by accident.
     fn validate(&self, network: &str, env: &[EnvVar]) -> Result<(), String> {
         check_mode_network(&self.kind, network)?;
         let get = |k: &str| env.iter().find(|e| e.key == k).map(|e| e.value.as_str());
         let cache_mount = |m: &str| safe_mount(m) && m.starts_with("/cache/");
         match self.kind.as_str() {
-            "cached-dev" => {
-                let (Some(k), Some(t), None) = (&self.kache, &self.target, &self.gateway) else {
+            "cached" => {
+                // Either half alone is a valid permission, and each
+                // half keeps every check it had beside the other. A
+                // target-only profile that skipped the ceiling or a
+                // kache-only one that left CARGO_TARGET_DIR under
+                // /cache would be an undeclared persistent root with
+                // a nicer name.
+                if self.gateway.is_some() || (self.kache.is_none() && self.target.is_none()) {
                     return Err(
-                        "mode-payload: cached-dev requires kache and target, no gateway".into(),
+                        "mode-payload: cached allows kache, a persistent target, or both, no gateway"
+                            .into(),
                     );
-                };
-                if !safe_id(&k.id)
-                    || !(k.daemon_unit.len() <= 128
-                        && k.daemon_unit.strip_suffix(".service").is_some_and(|u| {
-                            !u.is_empty()
-                                && !u.starts_with('.')
-                                && u.chars()
-                                    .all(|c| c.is_ascii_alphanumeric() || "._@-".contains(c))
-                        }))
-                {
-                    return Err(format!(
-                        "mode-kache-daemon: store {:?} unit {:?} (a *.service custody unit, never farmd-started)",
-                        k.id, k.daemon_unit
-                    ));
                 }
-                if !cache_mount(&k.mount)
-                    || !cache_mount(&t.mount)
-                    || k.mount == t.mount
-                    || t.mount.starts_with(&format!("{}/", k.mount))
-                    || k.mount.starts_with(&format!("{}/", t.mount))
+                let (k, t) = (self.kache.as_ref(), self.target.as_ref());
+                if let Some(k) = k {
+                    if !safe_id(&k.id) || !service_unit_ok(&k.daemon_unit) {
+                        return Err(format!(
+                            "mode-kache-daemon: store {:?} unit {:?} (a *.service custody unit, never farmd-started)",
+                            k.id, k.daemon_unit
+                        ));
+                    }
+                }
+                if k.is_some_and(|k| !cache_mount(&k.mount))
+                    || t.is_some_and(|t| !cache_mount(&t.mount))
+                    || matches!((k, t), (Some(k), Some(t))
+                        if k.mount == t.mount
+                            || t.mount.starts_with(&format!("{}/", k.mount))
+                            || k.mount.starts_with(&format!("{}/", t.mount)))
                 {
                     return Err(format!(
                         "mode-cache-mount: kache {:?} target {:?} (disjoint, under /cache/)",
-                        k.mount, t.mount
+                        k.map(|k| &k.mount),
+                        t.map(|t| &t.mount)
                     ));
                 }
-                if t.max_bytes == 0 || t.max_bytes > 1 << 55 {
+                if let Some(t) = t {
+                    if t.max_bytes == 0 || t.max_bytes > 1 << 55 {
+                        return Err(format!(
+                            "mode-target: max_bytes {} (a persistent root with no ceiling is a disk leak)",
+                            t.max_bytes
+                        ));
+                    }
+                    if get("CARGO_TARGET_DIR") != Some(t.mount.as_str()) {
+                        return Err(format!(
+                            "mode-target-env: CARGO_TARGET_DIR {:?}, want the declared target {:?}",
+                            get("CARGO_TARGET_DIR"),
+                            t.mount
+                        ));
+                    }
+                } else if get("CARGO_TARGET_DIR")
+                    .is_some_and(|d| !safe_mount(d) || !d.starts_with("/work/"))
+                {
+                    // No persistent target was allowed, so cargo's
+                    // target is the attempt's own work or the job's
+                    // default there. Under /cache it would persist
+                    // beside the store without a ceiling or a lease.
                     return Err(format!(
-                        "mode-target: max_bytes {} (a persistent root with no ceiling is a disk leak)",
-                        t.max_bytes
+                        "mode-target-env: CARGO_TARGET_DIR {:?} with no persistent target (absent, or under /work/)",
+                        get("CARGO_TARGET_DIR")
                     ));
                 }
+                let Some(k) = k else {
+                    return check_no_ambient_cache("cached target-only", env);
+                };
                 let want = [
                     ("KACHE_CACHE_DIR", k.mount.clone()),
                     ("KACHE_CONFIG", format!("{}/kache.toml", k.mount)),
                     ("KACHE_RUNTIME_DIR", format!("{}/run", k.mount)),
-                    ("CARGO_TARGET_DIR", t.mount.clone()),
                 ];
                 let off_bad = KACHE_OFF_VARS.iter().find(|v| get(v) != Some("0"));
                 let stray = env.iter().find(|e| {
                     e.key.starts_with("KACHE_")
                         && !KACHE_OFF_VARS.contains(&e.key.as_str())
-                        && !want[..3].iter().any(|(w, _)| *w == e.key)
+                        && !want.iter().any(|(w, _)| *w == e.key)
                 });
                 if let Some(v) = off_bad {
                     return Err(format!(
@@ -433,20 +567,7 @@ impl RunMode {
                         e.key
                     ));
                 }
-                // The wrapper is code every later job runs, so it lives
-                // in the digest-pinned image: an absolute path (never a
-                // PATH lookup a profile can point into an input) outside
-                // every mutable or submitter tree — the writable caches,
-                // the input mounts, work, and tmp.
-                let wrapper_ok = |w: &str| {
-                    safe_mount(w)
-                        && w.ends_with("/kache")
-                        && !matches!(
-                            w[1..].split('/').next(),
-                            Some("cache" | "checkout" | "inputs" | "work" | "tmp")
-                        )
-                };
-                if !get("RUSTC_WRAPPER").is_some_and(wrapper_ok)
+                if !get("RUSTC_WRAPPER").is_some_and(kache_wrapper_ok)
                     || want.iter().any(|(k, v)| get(k) != Some(v))
                 {
                     return Err(format!(
@@ -526,7 +647,7 @@ fn check_no_ambient_cache(kind: &str, env: &[EnvVar]) -> Result<(), String> {
         .find(|e| e.key == "RUSTC_WRAPPER" || e.key.starts_with("KACHE_"))
     {
         Some(e) => Err(format!(
-            "mode-ambient-cache: {kind} profile sets {}; a compiler cache is cached-dev, said out loud",
+            "mode-ambient-cache: {kind} profile sets {}; a compiler cache is cached, said out loud",
             e.key
         )),
         None => Ok(()),
@@ -663,7 +784,7 @@ pub struct ProfileManifest {
     pub systempaths_unconfined: bool,
     /// Delegated payload cgroup, required.
     pub delegated_cgroup: bool,
-    /// Hermetic, cached-dev, or buck-re, with the worker-only payload.
+    /// Hermetic, cached, or buck-re, with the worker-only payload.
     pub mode: RunMode,
 }
 
@@ -1071,26 +1192,64 @@ impl JobManifest {
         Ok(())
     }
 
-    /// Whether a result for this manifest may ever be cached or served
-    /// by the farm. Hermetic network-off only — cached-dev contents are
-    /// undeclared and buck-re already has RE's cache; everything else
-    /// about a hit (verification, expiry, who asks) is [`cache_hit`]'s.
+    /// Whether a result for this manifest may ever enter the farm
+    /// action cache or be served to another job. Hermetic network-off
+    /// only, and that isn't a credit cap: the action key can't pin
+    /// mutable cache contents, so serving one job's warm result to
+    /// another would launder them, while buck-re already has RE's
+    /// cache. Everything else about a hit (verification, expiry, who
+    /// asks) is [`cache_hit`]'s.
     pub fn cacheable(&self) -> bool {
         self.mode == "hermetic" && self.network == "none"
     }
 
-    /// What this job's result may be credited as, validating first so an
-    /// unmodelled combination has no credit to be trusted by accident.
-    /// Ledger, cache, and replica wiring all ask here, never the class:
-    /// a `ci`-class cached-dev job is still [`ResultCredit::DevOnly`].
+    /// What kind of evidence this job's result is, validating first so
+    /// an unmodelled combination has no credit to be trusted by
+    /// accident. Cache and replica wiring ask here, never the class.
     pub fn credit(&self) -> Result<ResultCredit, String> {
         self.validate()?;
         Ok(match self.mode.as_str() {
-            "cached-dev" => ResultCredit::DevOnly,
+            "cached" => ResultCredit::NonHermeticCached,
             "buck-re" => ResultCredit::RemoteExecution,
             _ if self.network == "none" => ResultCredit::Reproducible,
             _ => ResultCredit::UndeclaredNetwork,
         })
+    }
+
+    /// Whether ordinary CI and the ledger may count this run in full.
+    ///
+    /// A warm kache or cargo run counts exactly as a hermetic one
+    /// does. Hermetic runs stay available for the claims that need
+    /// them — an action-cache entry, a verification quorum, a release
+    /// or reproducible-artifact receipt, or a consumer that explicitly
+    /// demands a clean run — and ordinary validation isn't required
+    /// to pay for one. The receipt is what keeps the trade honest, so
+    /// it isn't optional decoration: a cached run without a valid
+    /// [`CacheReceipt`] refuses by name here rather than counting
+    /// quietly, and a run that poked no holes refuses a receipt that
+    /// says it did.
+    ///
+    /// `false` leaves the other modes where [`Self::credit`] put them.
+    /// This method answers the warm-versus-plain question; it doesn't
+    /// demote remote execution or promote an undeclared network.
+    pub fn earns_full_ci_credit(&self, receipt: Option<&CacheReceipt>) -> Result<bool, String> {
+        let credit = self.credit()?;
+        if credit != ResultCredit::NonHermeticCached {
+            if receipt.is_some() {
+                return Err(format!(
+                    "cache-receipt-unexpected: mode {:?} network {:?} poked no cache holes",
+                    self.mode, self.network
+                ));
+            }
+            return Ok(credit == ResultCredit::Reproducible);
+        }
+        let receipt = receipt.ok_or_else(|| {
+            "cache-receipt-missing: a cached run counts in full only beside the \
+             non-hermetic assumptions it ran under"
+                .to_string()
+        })?;
+        receipt.validate(self)?;
+        Ok(true)
     }
 
     /// The action key: SHA-256 of the canonical encoding.
@@ -1266,6 +1425,371 @@ impl ResultManifest {
     }
 }
 
+/// Where a persistent target came from, and who owned it while the
+/// job ran. Logical identities only: a host path would leak one box's
+/// layout into every ledger that copies the row, and it isn't stable
+/// enough to mean anything a month later anyway.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetProvenance {
+    /// Logical directory identity on the caching filesystem.
+    pub id: String,
+    /// `slot`, `agent`, `farmd`, or `coordinator`: whose directory
+    /// this was before the job.
+    pub origin: String,
+    /// Owner before the handoff.
+    pub owner_before: String,
+    /// Owner for the duration of the job, ordinarily the worker.
+    pub job_owner: String,
+    /// The exclusive lease the job held. A target with no lease isn't
+    /// a handoff, it's a shared writable tree.
+    pub lease_id: String,
+    /// `quiesced` (the origin stopped writing), `reflink-snapshot`
+    /// (the job owned its own copy outright), or `farmd-root`.
+    pub handoff: String,
+    /// `kache` or `plain`: the mode the target's marker records.
+    /// Cargo doesn't rebuild when the wrapper toggles, so a receipt
+    /// whose marker disagrees with what ran refuses.
+    pub marker_mode: String,
+}
+
+/// Which kache store answered, and on what evidence the worker
+/// believed it. The identity basis is the doctor's own vocabulary
+/// (`py/wrkslots/kachedoctor.py`), not a boolean a profile could
+/// assert about itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KacheProvenance {
+    /// Logical store identity, as the profile named it.
+    pub store_id: String,
+    /// The custody unit serving that store.
+    pub daemon_unit: String,
+    /// `fd`, `fd+env`, or `env`: how the doctor proved the unit
+    /// serves this store. Anything weaker isn't proof, and wiring
+    /// runs plain or refuses instead of recording it here.
+    pub identity_basis: String,
+    /// `mount-source` or `filesystem-id`: how the store and the
+    /// target were shown to share a filesystem, which is what makes
+    /// reflinks possible. A btrfs subvolume's `st_dev` can't answer
+    /// that question, so it isn't a basis.
+    pub same_filesystem_basis: String,
+}
+
+/// The non-hermetic assumptions one cached attempt ran under.
+///
+/// This is the price of full CI credit, and it's paid in the attempt
+/// and ledger row itself. A ledger annotation can't move derived
+/// state, and [`ResultManifest`] shouldn't carry it either, since
+/// replicas vote on that hash and it keeps naming output content
+/// only. Someone reading a green row later can see exactly which
+/// holes were poked, whose target it was and under which lease, which
+/// kache store answered and how that was proved, and which toolchain
+/// and flags produced the result — or why kache wasn't used at all.
+///
+/// What it doesn't do is pin cache contents. Nothing here hashes a
+/// store, because a store that changed between two jobs is the whole
+/// point of having one. Equality with a plain run is measured by
+/// shadow comparisons, not asserted by this record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheReceipt {
+    /// [`CACHE_RECEIPT_SCHEMA`].
+    pub schema: String,
+    /// The attempt's actual mode: `cached` where it poked at least
+    /// one hole, `plain-fallback` where it poked neither. The profile
+    /// gives permission; this says what the worker actually did, and a
+    /// wrapped target whose store is down is the ordinary way to end
+    /// up plain under a cached profile.
+    pub mode: String,
+    /// The persistent target, where one was mounted. Absent means
+    /// cargo built in the attempt's own work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<TargetProvenance>,
+    /// One of [`TARGET_UNUSED_REASONS`], exactly where no persistent
+    /// target was mounted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_unused_reason: Option<String>,
+    /// The kache store, where one answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kache: Option<KacheProvenance>,
+    /// One of [`KACHE_UNUSED_REASONS`], exactly where kache didn't
+    /// run. A fallback nobody recorded is how a broken store stays
+    /// hidden behind slow builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kache_unused_reason: Option<String>,
+    /// Cargo version the job ran, one line as cargo reports it.
+    pub cargo_version: String,
+    /// Rustc version the job ran.
+    pub rustc_version: String,
+    /// Kache version, exactly where kache ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kache_version: Option<String>,
+    /// Build flags that change what was computed, in order. Bounded,
+    /// and a secret-shaped flag refuses: this row gets copied.
+    pub flags: Vec<String>,
+    /// Environment that changes what was computed, from
+    /// [`CACHE_RECEIPT_ENV_KEYS`] only, with `CARGO_TARGET_DIR`
+    /// always present so the row names where cargo actually built.
+    pub env: Vec<EnvVar>,
+}
+
+fn receipt_line(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+impl CacheReceipt {
+    /// Which holes this attempt poked, `target` before `kache`.
+    pub fn holes(&self) -> Vec<&'static str> {
+        let mut holes = Vec::new();
+        if self.target.is_some() {
+            holes.push("target");
+        }
+        if self.kache.is_some() {
+            holes.push("kache");
+        }
+        holes
+    }
+
+    fn env_value(&self, key: &str) -> Option<&str> {
+        self.env
+            .iter()
+            .find(|e| e.key == key)
+            .map(|e| e.value.as_str())
+    }
+
+    /// Whether this receipt can stand beside `job` in a ledger row.
+    ///
+    /// The coordinator never sees the profile manifest, so this check
+    /// works from the job and the receipt alone: an actual mode that
+    /// agrees with the holes, closed vocabularies, versions for
+    /// exactly the tools that ran, an allowlisted environment, and a
+    /// marker that agrees with the wrapper. [`Self::check_profile`]
+    /// is the worker's own half, where the profile is.
+    pub fn validate(&self, job: &JobManifest) -> Result<(), String> {
+        job.validate()?;
+        let actual = if self.holes().is_empty() {
+            "plain-fallback"
+        } else {
+            "cached"
+        };
+        if job.mode != "cached" || self.schema != CACHE_RECEIPT_SCHEMA || self.mode != actual {
+            return Err(format!(
+                "cache-receipt-mode: job {:?} receipt schema {:?} mode {:?} holes {:?} (want {actual:?})",
+                job.mode,
+                self.schema,
+                self.mode,
+                self.holes()
+            ));
+        }
+        if self.target.is_some() == self.target_unused_reason.is_some()
+            || self
+                .target_unused_reason
+                .as_deref()
+                .is_some_and(|r| !TARGET_UNUSED_REASONS.contains(&r))
+            || (self.target_unused_reason.as_deref() == Some("wrapped-target-store-down")
+                && self.kache.is_some())
+        {
+            return Err(format!(
+                "cache-receipt-target: persistent target {} unused {:?} \
+                 (one closed reason where cargo built in the attempt's work)",
+                self.target.is_some(),
+                self.target_unused_reason
+            ));
+        }
+        if !receipt_line(&self.cargo_version, 128)
+            || !receipt_line(&self.rustc_version, 128)
+            || self.kache.is_some() != self.kache_version.is_some()
+            || self
+                .kache_version
+                .as_deref()
+                .is_some_and(|v| !receipt_line(v, 128))
+            || self.kache.is_some() == self.kache_unused_reason.is_some()
+            || self
+                .kache_unused_reason
+                .as_deref()
+                .is_some_and(|r| !KACHE_UNUSED_REASONS.contains(&r))
+        {
+            return Err(format!(
+                "cache-receipt-toolchain: cargo {:?} rustc {:?} kache {:?} unused {:?} \
+                 (versions for exactly the tools that ran, one closed reason where kache didn't)",
+                self.cargo_version,
+                self.rustc_version,
+                self.kache_version,
+                self.kache_unused_reason
+            ));
+        }
+        let secret_shaped = |f: &str| {
+            let f = f.to_ascii_lowercase();
+            [
+                "token",
+                "secret",
+                "password",
+                "credential",
+                "api-key",
+                "apikey",
+            ]
+            .iter()
+            .any(|w| f.contains(w))
+        };
+        if self.flags.len() > 64
+            || self
+                .flags
+                .iter()
+                .any(|f| !receipt_line(f, 512) || secret_shaped(f))
+            || self.env.len() > CACHE_RECEIPT_ENV_KEYS.len()
+            || !distinct(&self.env.iter().map(|e| &e.key).collect::<Vec<_>>())
+            || self.env.iter().any(|e| {
+                !CACHE_RECEIPT_ENV_KEYS.contains(&e.key.as_str())
+                    || e.value.len() > 4096
+                    || e.value.chars().any(|c| {
+                        // CARGO_ENCODED_RUSTFLAGS joins its flags with
+                        // 0x1f, and that's the one control character
+                        // a real value here can hold.
+                        c.is_control() && !(e.key == "CARGO_ENCODED_RUSTFLAGS" && c == '\u{1f}')
+                    })
+            })
+        {
+            return Err(
+                "cache-receipt-env: flags and environment stay bounded, single-line, \
+                 allowlisted, and free of anything secret-shaped"
+                    .into(),
+            );
+        }
+        let target_dir = self.env_value("CARGO_TARGET_DIR").unwrap_or("");
+        let target_ok = safe_mount(target_dir)
+            && if self.target.is_some() {
+                target_dir.starts_with("/cache/")
+            } else {
+                target_dir.starts_with("/work/")
+            };
+        if !target_ok {
+            return Err(format!(
+                "cache-receipt-target-dir: CARGO_TARGET_DIR {target_dir:?} with {} persistent target",
+                if self.target.is_some() { "a" } else { "no" }
+            ));
+        }
+        if let Some(t) = &self.target {
+            if !safe_id(&t.id)
+                || !safe_id(&t.owner_before)
+                || !safe_id(&t.job_owner)
+                || !safe_id(&t.lease_id)
+                || !["slot", "agent", "farmd", "coordinator"].contains(&t.origin.as_str())
+                || !["quiesced", "reflink-snapshot", "farmd-root"].contains(&t.handoff.as_str())
+                || (t.handoff == "farmd-root" && t.origin != "farmd")
+                || !["kache", "plain"].contains(&t.marker_mode.as_str())
+            {
+                return Err(format!(
+                    "cache-receipt-target: id {:?} origin {:?} owners {:?}->{:?} lease {:?} handoff {:?} marker {:?}",
+                    t.id, t.origin, t.owner_before, t.job_owner, t.lease_id, t.handoff, t.marker_mode
+                ));
+            }
+            // Cargo can't see a wrapper toggle over a populated
+            // target, so either disagreement is a stale answer, not
+            // a receipt worth crediting.
+            if (t.marker_mode == "kache") != self.kache.is_some() {
+                return Err(format!(
+                    "cache-receipt-marker: target marker {:?} but kache {} run",
+                    t.marker_mode,
+                    if self.kache.is_some() {
+                        "did"
+                    } else {
+                        "didn't"
+                    }
+                ));
+            }
+        }
+        match &self.kache {
+            None => {
+                if self
+                    .env
+                    .iter()
+                    .any(|e| e.key == "RUSTC_WRAPPER" || e.key.starts_with("KACHE_"))
+                {
+                    return Err(
+                        "cache-receipt-env: kache didn't run, so no wrapper or KACHE_* \
+                         variable survived the plain fallback"
+                            .into(),
+                    );
+                }
+            }
+            Some(k) => {
+                let store = self.env_value("KACHE_CACHE_DIR").unwrap_or("");
+                if !safe_id(&k.store_id)
+                    || !service_unit_ok(&k.daemon_unit)
+                    || !["fd", "fd+env", "env"].contains(&k.identity_basis.as_str())
+                    || !["mount-source", "filesystem-id"]
+                        .contains(&k.same_filesystem_basis.as_str())
+                {
+                    return Err(format!(
+                        "cache-receipt-kache: store {:?} unit {:?} identity {:?} same-filesystem {:?}",
+                        k.store_id, k.daemon_unit, k.identity_basis, k.same_filesystem_basis
+                    ));
+                }
+                if !self
+                    .env_value("RUSTC_WRAPPER")
+                    .is_some_and(kache_wrapper_ok)
+                    || !safe_mount(store)
+                    || !store.starts_with("/cache/")
+                    || self.env_value("KACHE_CONFIG")
+                        != Some(format!("{store}/kache.toml").as_str())
+                    || self.env_value("KACHE_RUNTIME_DIR") != Some(format!("{store}/run").as_str())
+                    || KACHE_OFF_VARS
+                        .iter()
+                        .any(|v| self.env_value(v) != Some("0"))
+                    || (self.target.is_some()
+                        && (store == target_dir
+                            || target_dir.starts_with(&format!("{store}/"))
+                            || store.starts_with(&format!("{target_dir}/"))))
+                {
+                    return Err(format!(
+                        "cache-receipt-env: wrapper {:?} store {store:?} target {target_dir:?} \
+                         (image wrapper, disjoint /cache mounts, {KACHE_OFF_VARS:?} all \"0\")",
+                        self.env_value("RUSTC_WRAPPER")
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The worker's half of the check, before the receipt leaves the
+    /// box: the attempt used only what `profile` allowed, and the
+    /// store it names is the store the profile named. Actual use may
+    /// be narrower than permission, never wider.
+    pub fn check_profile(&self, profile: &ProfileManifest) -> Result<(), String> {
+        profile.validate()?;
+        let mode = &profile.mode;
+        if mode.kind != "cached"
+            || (self.target.is_some() && mode.target.is_none())
+            || (self.kache.is_some() && mode.kache.is_none())
+            || matches!((&self.target, &mode.target), (Some(_), Some(t))
+                if self.env_value("CARGO_TARGET_DIR") != Some(t.mount.as_str()))
+            || matches!((&self.kache, &mode.kache), (Some(r), Some(k))
+                if r.store_id != k.id
+                    || r.daemon_unit != k.daemon_unit
+                    || self.env_value("KACHE_CACHE_DIR") != Some(k.mount.as_str()))
+            || (mode.kache.is_none()
+                && self.kache_unused_reason.as_deref() != Some("profile-target-only"))
+            || (mode.kache.is_some()
+                && self.kache_unused_reason.as_deref() == Some("profile-target-only"))
+            || (mode.target.is_none()
+                && self.target_unused_reason.as_deref() != Some("profile-kache-only"))
+            || (mode.target.is_some()
+                && self.target_unused_reason.as_deref() == Some("profile-kache-only"))
+        {
+            return Err(format!(
+                "cache-receipt-profile: profile allows target {} kache {}, receipt used {:?} (target {:?}, kache {:?})",
+                mode.target.is_some(),
+                mode.kache.is_some(),
+                self.holes(),
+                self.target_unused_reason,
+                self.kache_unused_reason
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// How much agreement a request wants. Policy is never in the action key:
 /// one computation, several standards of proof, and an entry records the
 /// proof it actually has so a stricter request can top it up instead of
@@ -1373,7 +1897,10 @@ pub enum Quorum {
 
 /// Decide quorum for a reproducible job; any other credit refuses by
 /// name before a vote is counted, so agreement can never launder a
-/// cached-dev store or an RE answer into farm verification. Workers are
+/// shared cache store or an RE answer into farm verification. That's
+/// a statement about what agreement proves, not about CI credit: a
+/// warm run counts in full, and replicas sharing a store still share
+/// its failures. Workers are
 /// trusted, so this is a determinism check,
 /// not a Byzantine vote: any completed dissent blocks caching however
 /// large the majority, because a majority of a nondeterministic job is
@@ -1475,8 +2002,8 @@ pub fn cache_hit(
     let action = job.hash()?;
     if !job.cacheable() {
         return Err(match job.mode.as_str() {
-            "cached-dev" => {
-                "cache-cached-dev: cache contents are undeclared; dev-only, never farm-cached"
+            "cached" => {
+                "cache-cached: the action key can't pin mutable cache contents, so a warm result is never served to another job"
                     .into()
             }
             "buck-re" => "cache-buck-re: RE keeps its own cache; farmd never re-caches it".into(),

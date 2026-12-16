@@ -126,11 +126,15 @@ the Rust output. A mode encodes as its kind, then each payload as an
 option in declaration order — kache id, mount, daemon unit; target mount
 and ceiling; gateway id, destinations sorted, CA digest raw.
 
-## Run modes: hermetic, cached-dev, buck-re
+## Run modes: hermetic, cached, buck-re
 
 Owner-decided modes, typed in `manifest.rs` (`RunMode`, `KacheStore`,
-`TargetCache`, `BuckReGateway`, `ResultCredit`) and, like the rest of
-this contract, not yet wired into a worker configuration. What has
+`TargetCache`, `BuckReGateway`, `ResultCredit`, `CacheReceipt`) and,
+like the rest of this contract, not yet wired into a worker
+configuration. The cached mode was `cached-dev` in this note's first
+version, with both halves required and its results capped at developer
+credit. The owner settled the opposite on 2026-12-16, and the paragraphs
+below say what the code does now. What has
 landed under it is exact: the executor's `none|egress|host` (egress
 pinned podman/pasta only, refused for docker in the manifest too),
 millicore quota with per-job thread-cap environment (a profile may not
@@ -146,21 +150,35 @@ profile — never a store, a target, a destination, or a mode of its own.
 | Mode | Network | Shared state | Credit |
 |---|---|---|---|
 | `hermetic` | `none/egress/host` | none | reproducible only on `none` |
-| `cached-dev` | `none` | kache store + target root | dev-only, always |
+| `cached` | `none` | kache store, target, or both | full CI credit with a receipt |
 | `buck-re` | `re-gateway` | RE's own cache | remote execution |
 
-**Cached-dev is speed, never proof.** Cache contents are undeclared
-mutable inputs — hashing a store's name pins nothing in it — so a
-cached-dev result gets no farm cache entry, no verification replicas,
-and no ledger or reproducible credit, in any class and however many
-replicas agree: replicas reading one stale or poisoned store are one
-answer repeated. `cache_hit` and `assess_quorum` refuse by name
-(`cache-cached-dev`, `quorum-not-reproducible`) rather than trusting
-callers to check, and ledger wiring asks `credit()`, never the class.
-A green cached-dev run says "worth running hermetically", nothing more.
-Trusted submitters only, never untrusted capacity: a writable shared
-compiler store is a poisoning channel, and upload quarantine does not
-see what a job wrote into it.
+**A warm run counts, and its receipt says what it assumed.** Ordinary
+CI credit and reproducibility turned out to be two questions that this
+note first collapsed into one. `earns_full_ci_credit` counts a warm
+kache or cargo run exactly as it counts a hermetic one, because correct
+cargo and kache produce the plain run's outputs and the machines sharing
+a store are cooperating. `credit()` still names the evidence
+`NonHermeticCached`, since cache contents are mutable inputs and hashing
+a store's name pins nothing in it. A warm result therefore gets no farm
+action-cache entry and no verification quorum, however many replicas
+agree through one store: `cache_hit` and `assess_quorum` refuse by name
+(`cache-cached`, `quorum-not-reproducible`) rather than trusting callers
+to check. Hermetic runs stay available for those claims, for release
+receipts, and for a consumer that explicitly demands a clean run.
+Ordinary validation isn't required to pay for one.
+
+The receipt isn't optional. `CacheReceipt` (`farmd/cache-receipt/v1`)
+rides in the attempt and ledger row, never in `ResultManifest`, and a
+cached run without a valid one refuses credit by name. It records the
+actual holes, target provenance and ownership under its lease, the
+logical kache store with the doctor's identity basis or the closed
+reason kache didn't run, cargo, kache, and rustc versions, and the flags
+and allowlisted environment that mattered. The environment is an exact
+allowlist rather than a prefix rule, because `CARGO_REGISTRY_TOKEN`
+shouldn't reach a row that gets copied. Equality with a plain run stays a
+measurement — shadow comparisons against plain controls — rather than
+something the receipt asserts.
 
 Its kache rules are the settled shared-store rules of #2946
 slot-build-cache-roots, checked against the profile environment rather
@@ -180,19 +198,27 @@ manifest environment. The store is the daemon's custody, never farmd's:
 one logical store per filesystem (the host path is worker configuration,
 subject to #2946's ancestor refusals, and never travels or hashes), its
 custody unit created and owned outside farmd, farmd never starting,
-creating, pruning, or repairing it. Where wrkslots may fall back
-uncached, the farm may not: an inactive unit or a missing store refuses
-the claim, because building plain over a target root built wrapped is
-the silent stale answer cargo cannot detect. Whether the daemon's
-runtime socket works across the container mount under the runtime's uid
-mapping is a wiring-spike proof, not an assumption here.
+creating, pruning, or repairing it. Detection is opportunistic, since
+the profile only gives permission. The worker uses kache when the
+doctor's identity proof shows the unit serving that store on the same
+filesystem as the target, runs plain with a named reason when the store
+is absent, inactive, or differently placed, and refuses contradictory
+custody by name rather than hiding broken setup behind a slow build. A
+wrapped target whose store is down means a fresh plain target, because
+building plain over the old one is the silent stale answer cargo can't
+detect. Whether the daemon's runtime socket works across the container
+mount under the runtime's uid mapping is a wiring-spike proof, not an
+assumption here.
 
-The target root is the opposite custody: farmd made it, so farmd bounds
-and clears it. The host directory is derived at wiring from worker slot,
-profile fingerprint, and the submitter credential — never a payload —
-so no two live attempts share a root, one submitter's target is never
-another's, and a wrapper or environment change is a new fingerprint and
-a fresh root instead of a marker argument. `max_bytes` is required and
+The target lives on the host's central caching filesystem, under one
+owner at a time. A slot or agent hands its directory to farmd under an
+exclusive lease — the checkout quiesced beside it, or a reflinked
+snapshot the job owns outright — and farmd may keep roots of its own
+beside them. Which directory a job gets is derived at wiring from worker
+configuration, the profile fingerprint, and the submitter credential,
+never a payload, so there's never a second live writer and the job still
+verifies the exact commit, tree, and cleanliness it was handed.
+`max_bytes` is required and
 enforced between attempts (a persistent root with no ceiling is a disk
 leak; whether enforcement is a hard quota or a between-attempts trim is
 wiring — the landed hard quota is the governed host's ext4 image and
@@ -230,8 +256,8 @@ RE access is itself a capability a job can spend).
 
 Only hermetic `network: none` may be cached or served. With egress or
 host networking the real inputs include whatever answered, undeclared,
-and no hash of the declared part fixes that; cached-dev is `none` and
-still undeclared, for the reasons above. Cacheability is also opt-in per
+and no hash of the declared part fixes that; `cached` is `none` and its
+contents still aren't pinned, for the reasons above. Cacheability is also opt-in per
 profile (a `deterministic` administrator assertion, wiring slice): the
 manifest proves the inputs are pinned, not that the program ignores the
 clock, and only the profile's owner can assert the second.
@@ -351,11 +377,13 @@ per-submitter indexing keeps that to the submitter's own history.
 5. CAS inputs and large outputs on the chunked store, content-keyed;
    canonical stripped checkout if same-tree dedup is worth its own
    sandbox version.
-6. Cached-dev wiring: daemon-activity and store-presence claim refusal,
-   cache mounts and environment, fingerprint-keyed target roots with
-   ceilings and clearing, dev-only labelling in the job record and
-   `queue --explain`. Acceptance: a second run is fast and still earns
-   no entry or credit; an inactive daemon refuses instead of degrading.
+6. Cached wiring: doctor identity and same-filesystem detection at claim
+   time, cache mounts and environment, leased target handoffs with
+   ceilings, and a `CacheReceipt` in the attempt, the ledger row, and
+   `queue --explain`. Acceptance: a second run is fast, earns full CI
+   credit beside its receipt, and still earns no action-cache entry or
+   quorum; an inactive daemon runs plain with the reason recorded, while
+   contradictory custody refuses by name.
 7. Buck-re gateway spike, then wiring only on its proofs: RE through a
    re-originating gateway, credentials outside the container, and a
    job that can reach the named destinations and nothing else (no DNS,

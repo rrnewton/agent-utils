@@ -859,7 +859,7 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
         return Err(format!("bad-id: node {node:?} must be a safe id"));
     }
     let cfg = worker::load_config(worker_config)?;
-    // The untrusted tier refuses devices whole, by name, on the
+    // This backend refuses devices whole, by name, on the
     // print-only surface too: silent omission would hide a device
     // profile from the operator. A mixed box keeps a separate config.
     if let Some((name, _)) = cfg
@@ -868,7 +868,7 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
         .find(|(_, p)| !p.executor.devices.is_empty())
     {
         return Err(format!(
-            "device-scheduler-unproven: profile {name} grants a device; HTCondor is the untrusted tier and no device grant is proven there"
+            "device-scheduler-unproven: profile {name} grants a device; cooperation is assumed, but no device grant is proven there"
         ));
     }
     if let Some((name, _)) = cfg
@@ -877,7 +877,7 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
         .find(|(_, p)| p.executor.identity.is_some() || p.executor.build_mount)
     {
         return Err(format!(
-            "identity-scheduler-unproven: profile {name} names a subordinate identity or a writable /build; HTCondor is the untrusted tier and neither is proven in its wrapper"
+            "identity-scheduler-unproven: profile {name} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper"
         ));
     }
     if let Some((name, _)) = cfg
@@ -886,7 +886,7 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
         .find(|(_, p)| !p.executor.empty_mounts.is_empty())
     {
         return Err(format!(
-            "empty-mount-scheduler-unproven: profile {name} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in its wrapper"
+            "empty-mount-scheduler-unproven: profile {name} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in its wrapper"
         ));
     }
     // Delegation first, because a valid delegated profile always
@@ -898,24 +898,24 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
         .iter()
         .find(|(_, p)| p.executor.delegated_cgroup)
     {
-        return Err(format!("delegated-cgroup-scheduler-unproven: profile {name} names a delegated payload cgroup; HTCondor is the untrusted tier, it hasn't got the governed job root delegation needs, and nested cgroups aren't proven there"));
+        return Err(format!("delegated-cgroup-scheduler-unproven: profile {name} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven there"));
     }
     if let Some((name, _)) = cfg
         .profiles
         .iter()
         .find(|(_, p)| p.executor.seccomp == "unconfined")
     {
-        return Err(format!("seccomp-scheduler-unproven: profile {name} names unconfined seccomp; HTCondor is the untrusted tier and dropping a syscall filter isn't proven there"));
+        return Err(format!("seccomp-scheduler-unproven: profile {name} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven there"));
     }
     if let Some((name, _)) = cfg.profiles.iter().find(|(_, p)| p.executor.unmask_proc) {
-        return Err(format!("unmask-scheduler-unproven: profile {name} names unmasked /proc; HTCondor is the untrusted tier and unmasking /proc isn't proven there"));
+        return Err(format!("unmask-scheduler-unproven: profile {name} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven there"));
     }
     if let Some((name, _)) = cfg
         .profiles
         .iter()
         .find(|(_, p)| p.executor.systempaths_unconfined)
     {
-        return Err(format!("systempaths-scheduler-unproven: profile {name} names unconfined system paths; HTCondor is the untrusted tier and that isn't proven there"));
+        return Err(format!("systempaths-scheduler-unproven: profile {name} names unconfined system paths; cooperation is assumed, but that isn't proven there"));
     }
     if cfg.labels.iter().any(|l| !safe_id(l)) {
         return Err(format!(
@@ -2456,34 +2456,34 @@ fn wrapper_run(
     })?;
     if !profile.executor.devices.is_empty() {
         return Err(format!(
-            "device-scheduler-unproven: profile {} grants a device; HTCondor is the untrusted tier and no device grant is proven there",
+            "device-scheduler-unproven: profile {} grants a device; cooperation is assumed, but no device grant is proven there",
             job.spec.profile
         ));
     }
     if profile.executor.identity.is_some() || profile.executor.build_mount {
         return Err(format!(
-            "identity-scheduler-unproven: profile {} names a subordinate identity or a writable /build; HTCondor is the untrusted tier and neither is proven in its wrapper",
+            "identity-scheduler-unproven: profile {} names a subordinate identity or a writable /build; cooperation is assumed, but neither is proven in its wrapper",
             job.spec.profile
         ));
     }
     if !profile.executor.empty_mounts.is_empty() {
         return Err(format!(
-            "empty-mount-scheduler-unproven: profile {} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in this wrapper",
+            "empty-mount-scheduler-unproven: profile {} names an empty mount; cooperation is assumed, but an empty tmpfs isn't proven in this wrapper",
             job.spec.profile
         ));
     }
     // Before seccomp, as in the attributes: delegation requires it.
     if profile.executor.delegated_cgroup {
-        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; HTCondor is the untrusted tier, it hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile));
+        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; cooperation is assumed, but this backend hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile));
     }
     if profile.executor.seccomp == "unconfined" {
-        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; HTCondor is the untrusted tier and dropping a syscall filter isn't proven in this wrapper", job.spec.profile));
+        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; cooperation is assumed, but dropping a syscall filter isn't proven in this wrapper", job.spec.profile));
     }
     if profile.executor.unmask_proc {
-        return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; HTCondor is the untrusted tier and unmasking /proc isn't proven in this wrapper", job.spec.profile));
+        return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; cooperation is assumed, but unmasking /proc isn't proven in this wrapper", job.spec.profile));
     }
     if profile.executor.systempaths_unconfined {
-        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; HTCondor is the untrusted tier", job.spec.profile));
+        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; cooperation is assumed, but that is not proven in this wrapper", job.spec.profile));
     }
     // After the profile's own refusals, deliberately: an identity
     // requires a governor, so checking the governor first would make

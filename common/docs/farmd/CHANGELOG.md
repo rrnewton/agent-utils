@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.0] - 2026-12-16
+
+### Changed
+
+- Warm kache and cargo runs earn the same ordinary CI credit as hermetic
+  ones (#3008 job-farm-prototype, #410 farm-ci-local-cross-host). The
+  manifest mode is `cached` rather than `cached-dev`, a profile may allow
+  either half alone, and `ResultCredit::DevOnly` is gone; breaking for the
+  unwired manifest contract, where no stored record names the old
+  spelling and it now refuses as an unknown mode.
+  `earns_full_ci_credit` requires a valid `farmd/cache-receipt/v1` beside
+  the run, recording the actual holes, target provenance and ownership
+  under its lease, the logical kache store and the identity basis that
+  proved it or the closed reason kache didn't run, cargo, kache, and
+  rustc versions, and the flags and allowlisted environment that mattered.
+  Hermetic runs stay available for action-cache entries, verification
+  quorum, and release receipts, and ordinary validation isn't required to
+  pay for one. HTCondor refusal text no longer calls the backend the
+  untrusted tier, since cooperation is assumed and the grants it refuses
+  are unproven rather than forbidden. Nothing is wired yet: no executor
+  mounts a cache directory, no lease hands one over, and there's no live
+  pool, which the replan beside the consolidation note sequences.
 ## [0.27.0] - 2026-12-16
 
 ### Added
