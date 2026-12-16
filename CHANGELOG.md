@@ -60,6 +60,9 @@ Older changes are in the git history. If your team went down, start with the
 - vibe-talk 0.7.1: the composer keeper makes one measured scroll write instead of a restore and a correction, and the browser walks learn 0.7.0's wider rows (#3224 vibe-talk-full-width-gate-fallout).
 - vibe-talk 0.7.0: only your own messages and a deliberately chosen other bot show narrower on a phone, while the agent, a person, and an unclassified bot run edge to edge in All and in a thread with tighter inner room; a person's name wears a pill, and an unclassified bot carries a warning banner that opens Who is who for that account (#3221 vibe-talk-full-width-messages).
 
+**local-ci-hub**
+- local-ci-hub 0.2.0 adds the policy half of bulk transfer in Rust — validated manifests for exact digest-addressed bytes, and route selection among an internal object store, a direct pull and private external staging, where classification goes before availability so a broken bucket can't carry internal content external and every skipped route keeps its refusal; no connector or live route exists, and the CLI doesn't move (#3119 store-transfer-routes).
+
 **docs**
 - A dreaming and wiki plan, [`ai_docs/plans/2026-12-14-dreaming-wiki.md`](ai_docs/plans/2026-12-14-dreaming-wiki.md), proposes four memory layers, markdown in git with owned FTS5 paragraph/section/article search, archived/ with the sliding window as an index, stable plus capped mutable AGENTS.md, and an eval before any claim it helps (#3101 dreaming-wiki).
 

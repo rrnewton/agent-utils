@@ -11,3 +11,10 @@ configure `local-ci-hub.toml`, `doctor`, `run start`, then
 
 The CLI help is the primary operator documentation; every
 subcommand accepts `--json`.
+
+## Bulk transfer policy
+
+[`store-transfer-routes.md`](store-transfer-routes.md) covers the
+immutable manifest and classification-gated route selection in the Rust
+library. No connector consumes them yet, so the hub still moves no bulk
+bytes through a new store.

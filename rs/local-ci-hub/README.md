@@ -22,6 +22,14 @@ rs/bin/local-ci-hub --help
 LOCAL_CI_HUB_ENGINE=rust local-ci-hub receipt verify HEAD
 ```
 
+The `transfer` module adds the policy half of bulk transfer: validated
+manifests for exact, digest-addressed bytes, and route selection among a
+managed internal object store, a direct pull and private external staging,
+with classification judged before availability and every skipped route's
+refusal kept on the record. No connector consumes it, so it moves no bytes
+and the CLI doesn't change; see
+`common/docs/local-ci-hub/store-transfer-routes.md`.
+
 See `common/docs/local-ci-hub/` for operator documentation and the wire
 contract.
 
