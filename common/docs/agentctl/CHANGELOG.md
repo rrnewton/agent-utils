@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.1] - 2026-12-16
+
+### Fixed
+
+- `org move` no longer leaves a raw cycle the effective tree hides
+  (#3135 org-move-team-speaker). Making the tree's own picture explicit
+  could close a cycle through the coordinator's ignored manager while
+  every effective parent already looked right, so the read-back passed
+  and `manage`, `delegate`, and `--takes-reports` then refused the split
+  the warnings print. Planning now stops only when the effective parents
+  match and no requested or written chain reaches a cycle, pinning the
+  wrong edge as `coordinator-edge` or `raw-cycle`; a reshaped cycle, a
+  lane attached under one, and a repeat over the current root all come
+  out normalized, while a disconnected cycle stays untouched. The
+  read-back compares recorded managers and rejects a touched cycle
+  directly, so a planner bug can't pass on the effective picture alone.
+  Org writes also take the one global lock order — binding, designation,
+  sorted lifecycle, identity, then the cap leaf — so a tree move can't
+  deadlock against a coordinator replacement or report repair, and the
+  shared designation write states that report rewiring belongs in a set,
+  never there. The speaker guides now say plainly that the grant gate
+  isn't a boundary against same-user processes, and that a stale grant
+  becomes current again if the granting root generation returns. No
+  harness cell moves.
+
 ## [0.30.0] - 2026-12-16
 
 ### Added

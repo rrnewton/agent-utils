@@ -497,9 +497,11 @@ takes the chat-binding lock a rename holds, re-canonicalises its target and
 lanes under it, then takes the sorted lifecycle locks and this leaf, so a
 rename's aliases cannot reorder the lifecycle locks part way. A real
 `org move` or speaker grant or revoke (#3135) takes the chat-binding lock,
-every record's lifecycle lock sorted by exact name, identity, the
-designation lock, and then this leaf, so the designation lock sits just
-above it; a bare designation change still takes that lock alone. It is dropped
+the designation lock, every record's lifecycle lock sorted by exact name,
+identity, and then this leaf. That is the one global order — binding,
+designation, sorted lifecycle, identity where a path takes it, then the
+cap — so a coordinator replacement or report repair can't deadlock
+against a tree move; clearing a designation still takes that lock alone. It is dropped
 before any launch, brief delivery, or delegate send, and no path holds it
 under a queue delivery, binding, or pane lock. A drain's delivery yield and
 pane retake, a countermand's second pane, per-item claim tries, and layout
@@ -2652,6 +2654,17 @@ because that agent has a real manager elsewhere; clear it or move that
 agent deliberately first. Stale, malformed, self, and cycle-cut reports
 are pinned instead, each named with its reason, including the quieter
 case where moving one cycle member would let the cut node follow it.
+An effective match isn't enough to stop planning, because the tree can
+hide a raw cycle through the coordinator's ignored manager while every
+parent already looks right. The planner therefore pins that cycle's
+wrong edge too (`coordinator-edge` or `raw-cycle`), whether the move
+created it, reshaped it, attached a lane under it, or merely repeated
+the current root over it; a disconnected cycle stays untouched. That
+matters beyond tidiness, since `manage`, `delegate`, and
+`--takes-reports` walk the raw chain and would refuse the split the
+warnings print. The read-back compares recorded managers as well as
+effective parents, and it rejects a raw cycle through any chain the
+move asked for or wrote.
 
 The cap treats the two forms differently, on purpose. `--under` follows
 `manage`, so a destination the asked move would increase past
@@ -2679,11 +2692,20 @@ is not a lieutenant; eligibility is judged then only, so the grant
 does not flicker as reports move. The grant lives on the speaker's
 record and names the root generation that made it, so a revive keeps
 it, while a new root or the speaker becoming coordinator makes it not
-current. `org speaker list` prints `agentctl-team-speakers/v1` with no
-raw token, and `tree` shows a current speaker in text and JSON and a
-stale grant as stale with its reason. Revocation stops new sends and
-speaker delivery of new arrivals. It does not recall mail already in
-an outbox, because the pump re-proves nobody.
+current. If that same root generation later becomes coordinator again,
+the grant becomes current again with it, without anyone re-granting it;
+revoke it first when that isn't wanted. `org speaker list` prints
+`agentctl-team-speakers/v1` with no raw token, and `tree` shows a
+current speaker in text and JSON and a stale grant as stale with its
+reason. Revocation stops new sends and speaker delivery of new
+arrivals. It does not recall mail already in an outbox, because the
+pump re-proves nobody.
+
+The grant gate isn't a security boundary against same-user processes.
+`org move` and `coordinator set` take no caller proof at all, so a
+local process that can run agentctl can designate itself and then
+grant; the gate guards against accidents and confused lanes, inside
+the same-user trust model the rest of the registry already lives under.
 
 Until a team has this build deployed, the supported interim route is a
 local handoff. The lieutenant sends the exact text to the root with

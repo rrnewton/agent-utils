@@ -3507,6 +3507,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// lock set, where calling [`Self::coordinator_set_in`] would
     /// wait on its own designation flock, and `record` is the exact
     /// generation its snapshot read rather than a reread by name.
+    /// Report rewiring doesn't belong in here: a coordinator
+    /// replacement (#3129) rewires in `coordinator_set_in` first,
+    /// while an org move has just pinned every report where it must
+    /// stay, and rewiring them to the new root in this shared half
+    /// would defeat the command.
     pub(super) fn designate_locked(
         &self,
         record: &AgentRecord,

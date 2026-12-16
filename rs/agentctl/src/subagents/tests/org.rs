@@ -326,6 +326,12 @@ fn a_new_root_keeps_every_report_the_old_coordinator_only_looked_like_it_had() {
     }
     assert!(document(&fixture, "liaison").get("managed_by").is_none());
     assert_eq!(document(&fixture, "old")["managed_by"]["agent"], "liaison");
+    // Assembly guard (#3129): a coordinator replacement rewires the
+    // old generation's explicit reports to the new root, and this
+    // tree is one where that rewire would move them. Org reaches
+    // the shared designation write only, so they stay with old.
+    assert_eq!(document(&fixture, "explicit")["managed_by"]["agent"], "old");
+    assert_eq!(document(&fixture, "stopped")["managed_by"]["agent"], "old");
     // The declaration fix and host index `coordinator set` makes,
     // both isolated in the fixture.
     assert_eq!(
@@ -418,6 +424,113 @@ fn a_coordinators_own_manager_does_not_close_a_cycle_through_a_move() {
         "{done}"
     );
     assert!(document(&fixture, "b").get("managed_by").is_none());
+}
+
+#[test]
+fn a_move_never_leaves_a_raw_cycle_the_effective_tree_hides() {
+    // The review's first shape (#3135): b was managed by a, then b
+    // became coordinator without clearing that edge. Making the
+    // tree's own picture explicit used to close a raw a-b cycle that
+    // changed no effective parent, so the read-back passed and the
+    // strict split checks refused every later split.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["a", "b", "sub"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "b", "a");
+    managed(&fixture, "sub", "b");
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "b");
+    let done = move_under(&fixture, &manager, "a", "b", false).unwrap();
+    assert!(
+        writes(&done).contains(&("pin".into(), "b".into(), "coordinator-edge".into())),
+        "{done}"
+    );
+    assert!(document(&fixture, "b").get("managed_by").is_none());
+    assert_eq!(document(&fixture, "a")["managed_by"]["agent"], "b");
+    manager
+        .manage("a", ManageAction::By("sub".to_owned()))
+        .unwrap();
+    assert_eq!(document(&fixture, "a")["managed_by"]["agent"], "sub");
+
+    // The second shape reshapes a standing cycle instead: a and b
+    // name each other, c and d hang under a, and moving b under c
+    // used to leave a-b-c-a. A disconnected cycle stays untouched,
+    // because preserving it is what the move was asked to do.
+    let fixture = Fixture::new();
+    for name in ["a", "b", "c", "d", "x", "y"] {
+        put(&fixture, &template, name);
+    }
+    for (name, manager_name) in [
+        ("a", "b"),
+        ("b", "a"),
+        ("c", "a"),
+        ("d", "a"),
+        ("x", "y"),
+        ("y", "x"),
+    ] {
+        managed(&fixture, name, manager_name);
+    }
+    let manager = fixture.manager();
+    let done = move_under(&fixture, &manager, "b", "c", false).unwrap();
+    assert!(
+        writes(&done).contains(&("pin".into(), "a".into(), "raw-cycle".into())),
+        "{done}"
+    );
+    assert!(document(&fixture, "a").get("managed_by").is_none());
+    assert_eq!(document(&fixture, "b")["managed_by"]["agent"], "c");
+    assert_eq!(document(&fixture, "x")["managed_by"]["agent"], "y");
+    assert_eq!(document(&fixture, "y")["managed_by"]["agent"], "x");
+    manager
+        .manage("b", ManageAction::By("d".to_owned()))
+        .unwrap();
+    assert_eq!(document(&fixture, "b")["managed_by"]["agent"], "d");
+
+    // Attaching a lane under a cycle touches that cycle too. The
+    // lane itself sits on no cycle, but its chain reaches one, and
+    // that is the chain the strict checks walk.
+    let fixture = Fixture::new();
+    for name in ["a", "b", "coord", "lane"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "a", "b");
+    managed(&fixture, "b", "a");
+    managed(&fixture, "lane", "coord");
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    let done = move_under(&fixture, &manager, "lane", "b", false).unwrap();
+    assert!(
+        writes(&done).contains(&("pin".into(), "a".into(), "raw-cycle".into())),
+        "{done}"
+    );
+    assert_eq!(document(&fixture, "a")["managed_by"]["agent"], "coord");
+    manager
+        .manage("lane", ManageAction::By("a".to_owned()))
+        .unwrap();
+
+    // A repeat is judged too. Naming the current root moves no
+    // designation, but it must not bless a cycle through that root
+    // as a no-op.
+    let fixture = Fixture::new();
+    for name in ["a", "b"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "a", "b");
+    managed(&fixture, "b", "a");
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "b");
+    let done = move_root(&fixture, &manager, "b", false).unwrap();
+    assert_eq!(
+        writes(&done),
+        vec![("pin".into(), "b".into(), "coordinator-edge".into())],
+        "{done}"
+    );
+    assert!(document(&fixture, "b").get("managed_by").is_none());
+    assert!(
+        !done["warnings"].to_string().contains("writes nothing"),
+        "{done}"
+    );
 }
 
 #[test]
@@ -699,6 +812,37 @@ fn a_partial_write_and_a_read_back_mismatch_are_named_seventy_fives() {
         "{error}"
     );
     assert!(error.to_string().contains("lane"), "{error}");
+
+    // A raw edge the effective tree ignores counts too. The tree
+    // forces coord to no parent either way, so only a raw comparison
+    // can see its recorded manager change behind the locks.
+    let fixture = Fixture::new();
+    for name in ["coord", "lane", "x", "y"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "coord", "x");
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    let root = fixture.root.clone();
+    let y_edge = edge(&fixture, "y");
+    let error = manager
+        .org_move_with_hook(
+            &org::OrgMoveRequest::Under {
+                agent: "lane".to_owned(),
+                parent: "coord".to_owned(),
+            },
+            false,
+            &fixture.root.join("teams-state"),
+            &|| {
+                let path = root.join("registry/agents/coord/agent.json");
+                let mut value = agent::read_private_json(&path).unwrap();
+                value["managed_by"] = y_edge.clone();
+                agent::atomic_json(&path, &value).unwrap();
+            },
+        )
+        .unwrap_err();
+    assert_eq!(error.exit_code(), 75, "{error}");
+    assert!(error.to_string().contains("records a manager"), "{error}");
 }
 
 #[test]
@@ -966,5 +1110,50 @@ fn a_name_set_that_changed_while_the_locks_were_taken_refuses_with_a_repeat() {
         assert_eq!(error.exit_code(), 75, "{error}");
         assert!(error.to_string().contains("z-new"), "{error}");
         assert!(error.to_string().contains("repeat the command"), "{error}");
+    });
+}
+
+#[test]
+fn org_writes_take_designation_before_the_lifecycle_locks() {
+    // #3129's replacement and repair paths take binding, then
+    // designation, then their lifecycle locks. Org must meet them
+    // in that one global order: holding lane's lifecycle lock here,
+    // the waiting move has to be holding designation already, or a
+    // set could hold designation and wait for a lane while this
+    // move held the lane and waited for designation. Move and
+    // speaker writes share `org_locks`, so this one path pins the set.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "lane"] {
+        put(&fixture, &template, name);
+    }
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    let holder = manager.lock_exact("lane").unwrap();
+    std::thread::scope(|scope| {
+        let waiting =
+            scope.spawn(|| move_under(&fixture, &fixture.manager(), "lane", "coord", false));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut designation_held = false;
+        while std::time::Instant::now() < deadline {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(registry(&fixture).join(".coordinator.lock"))
+                .unwrap();
+            if FileExt::try_lock_exclusive(&file).is_err() {
+                designation_held = true;
+                break;
+            }
+            drop(file);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(holder);
+        let done = waiting.join().unwrap().unwrap();
+        assert!(
+            designation_held,
+            "org waited for a lifecycle lock without holding designation first"
+        );
+        assert_eq!(done["read_back"]["ok"], true, "{done}");
     });
 }

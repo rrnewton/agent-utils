@@ -133,12 +133,12 @@
 //! for or tries a lifecycle, identity, queue, pane, chat-binding, or designation lock
 //! (only registry file reads and record saves), and it is dropped before any launch,
 //! brief, delegate send, or drain. Org move and a team-speaker grant or revoke (#3135)
-//! put the designation lock just above that leaf: chat-binding first, every record's
-//! lifecycle lock sorted by exact name, identity, designation, then the leaf, with
-//! registry reads, record saves, the designation's own declaration and host-index
-//! side effects, and a read-back inside, and no queue, pane, or bridge lock waited for
-//! or tried. A bare designation change still takes the designation lock alone and waits
-//! for no lock inside it, so that edge cannot cycle either. A drain's delivery yield and pane retake, a
+//! take the one global order a coordinator replacement and a report repair (#3129)
+//! also take: chat-binding, designation, every record's lifecycle lock sorted by
+//! exact name, identity, then the leaf, with registry reads, record saves, the
+//! designation's own declaration and host-index side effects, and a read-back inside,
+//! and no queue, pane, or bridge lock waited for or tried. The designation paths that
+//! take that lock alone wait for no lock inside it, so that edge cannot cycle either. A drain's delivery yield and pane retake, a
 //! countermand's second pane, and the nonblocking tries above therefore add no edge
 //! to or from it — layout migration tries only lock files inside an agent directory,
 //! and the cap lock is a fixed registry file — so a cap waiter waits only on a holder

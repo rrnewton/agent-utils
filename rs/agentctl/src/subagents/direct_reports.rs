@@ -13,8 +13,9 @@
 //! `.direct_reports.lock` is a leaf lock: taken only after lifecycle
 //! lock(s), identity where identity is already held, and the
 //! designation lock where org move or a speaker grant or revoke
-//! holds it (#3135: chat-binding, every lifecycle lock sorted,
-//! identity, designation, then this leaf), with no lifecycle,
+//! holds it (the one global order, #3129 and #3135: chat-binding,
+//! designation, every lifecycle lock sorted, identity where a path
+//! takes it, then this leaf), with no lifecycle,
 //! identity, queue, pane, or designation lock taken inside it, and
 //! dropped after the first record save (start), before the brief
 //! send (delegate), or after org move's read-back. A real delegate first takes the
