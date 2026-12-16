@@ -1329,6 +1329,7 @@ fn the_route_is_admissions_own_answer_on_a_complete_registry() {
             pane_id: None,
             created_at: None,
             managed_by: None,
+            managed_by_malformed: false,
             created_by: None,
             former_tokens: agent.former_tokens.clone(),
             pinned: false,

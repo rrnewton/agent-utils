@@ -1,13 +1,19 @@
 //! Scoped org-chart rendering for `!who` (#2841 chat-who-subteam-chart).
 //!
-//! The chart is built and truncated before any live probe runs, so the
-//! injected probe is asked only for registered agents whose lines will
+//! Placement, scope, ancestors, report and collapse counts, and the
+//! detail view all read one display-parent map (#3127
+//! chat-who-effective-tree): the designated coordinator roots the
+//! chart and agents with no usable edge hang under it, while a
+//! disconnected cycle keeps its header and back-edge leaf. Only
+//! sibling order still reads the raw ordering facts. The chart is
+//! built and truncated before any live probe runs, so the injected
+//! probe is asked only for registered agents whose lines will
 //! actually be posted. Record lifecycle is never rendered as live status.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
-use super::bang::{near_matches, BangAgent, BangSnapshot};
+use super::bang::{display_parents, near_matches, BangAgent, BangSnapshot};
 
 /// Whether verified working status may be shown as `running`.
 ///
@@ -127,17 +133,34 @@ impl Node {
 struct Chart<'a> {
     snapshot: &'a BangSnapshot,
     by_name: BTreeMap<&'a str, &'a BangAgent>,
+    /// Display parents (#3127): every placement and count below.
+    parents: BTreeMap<String, String>,
     children: BTreeMap<String, Vec<String>>,
+    /// Report counts of the display tree, as printed.
     counts: BTreeMap<String, crate::tab_order::ReportCounts>,
+    /// Report counts of the raw resolved edges, for sibling order
+    /// alone (#2950), so display placement ranks nobody.
+    order_counts: BTreeMap<String, crate::tab_order::ReportCounts>,
     cycle_members: BTreeSet<String>,
 }
 
 impl<'a> Chart<'a> {
     fn new(snapshot: &'a BangSnapshot) -> Self {
-        let counts = snapshot.facts.counts();
+        let names: Vec<String> = snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.name.clone())
+            .collect();
+        let parents = display_parents(
+            snapshot.coordinator.as_deref(),
+            &names,
+            &snapshot.facts.parents,
+        );
+        let counts = crate::tab_order::report_counts(&parents);
+        let order_counts = snapshot.facts.counts();
         let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for agent in &snapshot.agents {
-            if let Some(parent) = snapshot.facts.parents.get(&agent.name) {
+            if let Some(parent) = parents.get(&agent.name) {
                 children
                     .entry(parent.clone())
                     .or_default()
@@ -148,8 +171,8 @@ impl<'a> Chart<'a> {
             list.sort_by(|left, right| {
                 snapshot
                     .facts
-                    .key_for(left, &counts)
-                    .cmp(&snapshot.facts.key_for(right, &counts))
+                    .key_for(left, &order_counts)
+                    .cmp(&snapshot.facts.key_for(right, &order_counts))
             });
         }
         let mut cycle_members = BTreeSet::new();
@@ -162,7 +185,7 @@ impl<'a> Chart<'a> {
                     break;
                 }
                 path.push(current.clone());
-                match snapshot.facts.parents.get(&current) {
+                match parents.get(&current) {
                     Some(parent) => current = parent.clone(),
                     None => break,
                 }
@@ -175,8 +198,10 @@ impl<'a> Chart<'a> {
                 .iter()
                 .map(|agent| (agent.name.as_str(), agent))
                 .collect(),
+            parents,
             children,
             counts,
+            order_counts,
             cycle_members,
         }
     }
@@ -185,8 +210,8 @@ impl<'a> Chart<'a> {
         names.sort_by(|left, right| {
             self.snapshot
                 .facts
-                .key_for(left, &self.counts)
-                .cmp(&self.snapshot.facts.key_for(right, &self.counts))
+                .key_for(left, &self.order_counts)
+                .cmp(&self.snapshot.facts.key_for(right, &self.order_counts))
         });
     }
 
@@ -565,8 +590,7 @@ impl Chart<'_> {
             .agents
             .iter()
             .filter(|agent| {
-                !reached.contains(&agent.name)
-                    && !self.snapshot.facts.parents.contains_key(&agent.name)
+                !reached.contains(&agent.name) && !self.parents.contains_key(&agent.name)
             })
             .map(|agent| agent.name.clone())
             .collect();
@@ -598,7 +622,7 @@ impl Chart<'_> {
                     break path[index..].to_vec();
                 }
                 path.push(current.clone());
-                match self.snapshot.facts.parents.get(&current) {
+                match self.parents.get(&current) {
                     Some(parent) if !reached.contains(parent) => current = parent.clone(),
                     _ => break vec![current],
                 }
@@ -614,8 +638,8 @@ impl Chart<'_> {
         cycles.sort_by(|left, right| {
             self.snapshot
                 .facts
-                .key_for(&left.0, &self.counts)
-                .cmp(&self.snapshot.facts.key_for(&right.0, &self.counts))
+                .key_for(&left.0, &self.order_counts)
+                .cmp(&self.snapshot.facts.key_for(&right.0, &self.order_counts))
         });
         forest
             .children
@@ -634,7 +658,7 @@ impl Chart<'_> {
         let mut current = root_name.to_owned();
         let mut cycle_above = false;
         let mut root_in_cycle = false;
-        while let Some(parent) = self.snapshot.facts.parents.get(&current) {
+        while let Some(parent) = self.parents.get(&current) {
             if !seen.insert(parent.clone()) {
                 root_in_cycle = parent == root_name;
                 cycle_above = !root_in_cycle;
@@ -696,6 +720,131 @@ impl Chart<'_> {
         let mut forest = Node::new(NodeKind::Forest);
         forest.children.push(node);
         (forest, count, protected)
+    }
+
+    /// The registered designated coordinator, when one roots the chart.
+    fn coordinator(&self) -> Option<&str> {
+        self.snapshot
+            .coordinator
+            .as_deref()
+            .filter(|name| self.by_name.contains_key(name))
+    }
+
+    /// Why a recorded edge gave `agent` no usable parent (#3127).
+    /// A token and a foreign registry's path never print, and a
+    /// same-name record is named as a different generation rather
+    /// than treated as proof the edge meant it.
+    fn unusable_edge(&self, agent: &BangAgent) -> Option<String> {
+        if agent.managed_by_malformed {
+            return Some(
+                "the recorded managed_by edge is malformed or missing its proof, \
+                 so it does not count"
+                    .to_owned(),
+            );
+        }
+        let (manager, token, registry) = agent.managed_by.as_ref()?;
+        if std::path::Path::new(registry) != self.snapshot.registry {
+            return Some(format!(
+                "the recorded managed_by names {manager} in another registry"
+            ));
+        }
+        if agent.token == *token || agent.former_tokens.contains(token) {
+            return Some("the recorded managed_by names this agent itself".to_owned());
+        }
+        if self.coordinator().is_none() {
+            if let Some((designated, designated_token)) = &self.snapshot.designation {
+                if designated_token == token {
+                    return Some(format!(
+                        "the recorded managed_by names {designated}, the designated \
+                         coordinator, who is not registered here"
+                    ));
+                }
+            }
+        }
+        if self.by_name.contains_key(manager.as_str()) {
+            return Some(format!(
+                "the recorded managed_by names {manager} in this registry, but no \
+                 record answers to its token; the {manager} registered here is a \
+                 different generation"
+            ));
+        }
+        Some(format!(
+            "the recorded managed_by names {manager} in this registry, but no \
+             registered record answers to its token"
+        ))
+    }
+
+    /// The detail view's `managed by` line, from the display map
+    /// the chart itself uses (#3127). A resolved parent prints as
+    /// itself, the coordinator prints as the root whatever its edge
+    /// says, and a fallback names both the reason and where the
+    /// chart shows the agent instead.
+    fn managed_by_line(&self, agent: &BangAgent) -> String {
+        let resolved = self
+            .snapshot
+            .facts
+            .parents
+            .get(&agent.name)
+            .filter(|parent| *parent != &agent.name && self.by_name.contains_key(parent.as_str()));
+        if self.coordinator() == Some(agent.name.as_str()) {
+            return match (resolved, self.unusable_edge(agent)) {
+                (Some(parent), _) => format!(
+                    "- managed by: (none — the designated coordinator roots the \
+                     chart; its recorded managed_by resolves to {parent})\n"
+                ),
+                (None, Some(reason)) => format!(
+                    "- managed by: (none usable — {reason}; the designated \
+                     coordinator roots the chart in any case)\n"
+                ),
+                (None, None) => "- managed by: (none recorded — the designated \
+                                  coordinator roots the chart)\n"
+                    .to_owned(),
+            };
+        }
+        if let Some(parent) =
+            resolved.filter(|parent| self.parents.get(&agent.name) == Some(parent))
+        {
+            let mut notes: Vec<&str> = Vec::new();
+            if self.cycle_members.contains(&agent.name) {
+                notes.push("managed_by cycle");
+            }
+            match self.by_name[parent.as_str()].lifecycle.as_str() {
+                "stopping" | "stopped" => notes.push("stopped; its record is still registered"),
+                "launch_failed" | "adopt_failed" => {
+                    notes.push("failed; its record is still registered")
+                }
+                _ => {}
+            }
+            if notes.is_empty() {
+                return format!("- managed by: {parent}\n");
+            }
+            return format!("- managed by: {parent} ({})\n", notes.join("; "));
+        }
+        let placement = if let Some(parent) = self.parents.get(&agent.name) {
+            format!("; shown under {parent}, the designated coordinator")
+        } else if self.coordinator().is_none()
+            && self
+                .snapshot
+                .designation
+                .as_ref()
+                .is_some_and(|(_, token)| {
+                    agent
+                        .managed_by
+                        .as_ref()
+                        .is_some_and(|(_, edge_token, registry)| {
+                            edge_token == token
+                                && std::path::Path::new(registry) == self.snapshot.registry
+                        })
+                })
+        {
+            "; the channel chart nests it under that missing coordinator".to_owned()
+        } else {
+            "; shown at the top level".to_owned()
+        };
+        match self.unusable_edge(agent) {
+            Some(reason) => format!("- managed by: (none usable — {reason}{placement})\n"),
+            None => format!("- managed by: (none recorded{placement})\n"),
+        }
     }
 
     fn probe(
@@ -877,12 +1026,9 @@ fn render_who_budget(
         &protected,
     );
     let facts = chart.probe(&forest, None, probe);
-    chart.finish(
-        format!("{header}Legend: · pinned = persistent lane\n"),
-        &forest,
-        &facts,
-        true,
-    )
+    // No legend: `· pinned` on a lane already says what it means,
+    // and the line only pushed the chart down in every answer.
+    chart.finish(header, &forest, &facts, true)
 }
 
 /// Render `!who NAME`, with a scoped chart for unknown names.
@@ -938,10 +1084,15 @@ pub(crate) fn render_who_one(
         }
     }
     out.push_str(&format!("**{}**", agent.name));
-    let reports = chart
-        .counts
-        .get(&agent.name)
-        .map_or(0, |count| count.transitive);
+    // The chart's count, cycle members uncounted there and here.
+    let reports = if chart.cycle_members.contains(&agent.name) {
+        0
+    } else {
+        chart
+            .counts
+            .get(&agent.name)
+            .map_or(0, |count| count.transitive)
+    };
     if reports > 0 {
         out.push_str(&format!(
             " ({reports} report{})",
@@ -961,15 +1112,7 @@ pub(crate) fn render_who_one(
         if agent.pinned { "yes" } else { "no" },
         agent.pinned_source
     ));
-    if let Some(parent) = snapshot.facts.parents.get(&agent.name) {
-        out.push_str(&format!("- managed by: {parent}\n"));
-    } else if let Some((manager, _, _)) = &agent.managed_by {
-        out.push_str(&format!(
-            "- managed by: {manager} outside this registry or stopped\n"
-        ));
-    } else {
-        out.push_str("- managed by: (none recorded)\n");
-    }
+    out.push_str(&chart.managed_by_line(agent));
     if let Some(error) = own.and_then(|facts| facts.turn_error.as_ref()) {
         let detail: String = error.detail.chars().take(200).collect();
         out.push_str(&format!("- turn error: {detail}\n"));
@@ -999,7 +1142,7 @@ pub(crate) fn render_who_one(
         out.push_str(&format!("- created_at: {created}\n"));
     }
     out.push_str(&format!("- host: {}\n", snapshot.host));
-    out.push_str("Sub-team:\nLegend: · pinned = persistent lane\n");
+    out.push_str("Sub-team:\n");
     let mut out = chart.finish(out, &forest, &facts, false);
     out.push_str(&format!(
         "Inspect: agentctl read {} · agentctl status {}",
@@ -1033,6 +1176,7 @@ mod tests {
                     "/registry".to_owned(),
                 )
             }),
+            managed_by_malformed: false,
             created_by: None,
             former_tokens: Vec::new(),
             pinned: false,
@@ -1367,17 +1511,40 @@ mod tests {
 
     #[test]
     fn missing_designated_coordinator_keeps_its_agents_nested() {
-        let mut snap = snapshot(vec![agent("child", Some("coord")), agent("other", None)]);
+        let mut snap = snapshot(vec![
+            agent("child", Some("coord")),
+            agent("other", None),
+            agent("a", Some("b")),
+            agent("b", Some("a")),
+        ]);
         snap.coordinator = None;
         snap.facts.designated = None;
-        snap.facts.parents.clear();
+        snap.facts.parents.remove("child");
         let who = render_who(&snap, None, None);
         assert!(
             who.contains("- coord — designated coordinator (not registered)\n  - child"),
             "{who}"
         );
         assert!(who.contains("\n- other"), "{who}");
+        assert!(who.contains("- (managed_by cycle)"), "{who}");
+        assert!(who.contains("(cycle: already shown above)"), "{who}");
         assert!(!who.contains("managed by coord"), "{who}");
+        // With no registered coordinator the display map hangs
+        // nobody anywhere new (#3127), and detail says which of
+        // the two placements each lane got.
+        let child = render_who_one(&snap, "child", None, None);
+        assert!(
+            child.contains(
+                "names coord, the designated coordinator, who is not registered \
+                 here; the channel chart nests it under that missing coordinator"
+            ),
+            "{child}"
+        );
+        let other = render_who_one(&snap, "other", None, None);
+        assert!(
+            other.contains("- managed by: (none recorded; shown at the top level)"),
+            "{other}"
+        );
     }
 
     #[test]
@@ -1483,5 +1650,112 @@ mod tests {
         let called = &calls.lock().unwrap()[0];
         assert!(!called.contains(&"child".to_owned()), "{called:?}");
         assert!(!called.contains(&"grandchild".to_owned()), "{called:?}");
+    }
+
+    #[test]
+    fn coordinator_ancestors_keep_their_chain_below_the_root() {
+        // #3127: rooting the coordinator drops only its own edge.
+        // The chain that used to sit above it hangs below it in the
+        // same order, and the same drop is what breaks a cycle that
+        // runs through the coordinator.
+        let snap = snapshot(vec![
+            agent("coord", Some("liaison")),
+            agent("liaison", Some("grand")),
+            agent("grand", None),
+            agent("lane", Some("coord")),
+        ]);
+        let who = render_who(&snap, None, None);
+        assert!(who.contains("- coord (3 reports)"), "{who}");
+        assert!(who.contains("\n  - grand (1 report)"), "{who}");
+        assert!(who.contains("\n    - liaison —"), "{who}");
+        assert!(who.contains("\n  - lane —"), "{who}");
+        assert_eq!(
+            who.lines()
+                .filter(|line| line.contains(" — muse/preview —"))
+                .count(),
+            4,
+            "{who}"
+        );
+
+        let snap = snapshot(vec![
+            agent("coord", Some("a")),
+            agent("a", Some("b")),
+            agent("b", Some("coord")),
+        ]);
+        let who = render_who(&snap, None, None);
+        assert!(who.contains("- coord (2 reports)"), "{who}");
+        assert!(who.contains("\n  - b (1 report)"), "{who}");
+        assert!(who.contains("\n    - a —"), "{who}");
+        assert!(!who.contains("cycle"), "{who}");
+        let bound = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "a".to_owned(),
+                token: "t-a".to_owned(),
+            }),
+            None,
+        );
+        assert!(bound.contains("— 1 agent(s)"), "{bound}");
+        assert!(bound.contains("- coord —"), "{bound}");
+        assert!(bound.contains("  - b —"), "{bound}");
+        assert!(!bound.contains("cycle"), "{bound}");
+
+        // A coordinator whose own edge went stale roots the chart
+        // just the same, and detail says both things.
+        let mut snap = snapshot(vec![agent("coord", None), agent("lane", None)]);
+        snap.agents[0].managed_by = Some((
+            "gone".to_owned(),
+            "t-gone".to_owned(),
+            "/registry".to_owned(),
+        ));
+        let who = render_who(&snap, None, None);
+        assert!(who.contains("- coord (1 report)"), "{who}");
+        let coord = render_who_one(&snap, "coord", None, None);
+        assert!(
+            coord.contains(
+                "no registered record answers to its token; the designated \
+                 coordinator roots the chart in any case"
+            ),
+            "{coord}"
+        );
+    }
+
+    #[test]
+    fn fallback_lanes_collapse_under_the_coordinator() {
+        // #3127: collapse counts read the display tree too, so a
+        // coordinator whose reports all arrive by fallback collapses
+        // per subtree instead of spilling flat roots past the budget.
+        let mut agents = vec![agent("coord", None)];
+        for index in 0..60 {
+            agents.push(agent(&format!("lane-{index:02}"), None));
+        }
+        let snap = snapshot(agents);
+        let who = render_who(&snap, None, None);
+        assert!(who.lines().count() <= 50, "{who}");
+        assert!(who.contains("— 61 agent(s)"), "{who}");
+        assert!(who.contains("- coord (60 reports)"), "{who}");
+        assert!(who.contains("more under coord"), "{who}");
+        assert!(!who.contains("at top level"), "{who}");
+        let shown = who
+            .lines()
+            .filter(|line| line.contains(" — muse/preview —"))
+            .count();
+        let hidden: usize = who
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- +"))
+            .filter_map(|rest| rest.split_whitespace().next())
+            .filter_map(|count| count.parse::<usize>().ok())
+            .sum();
+        assert_eq!(shown + hidden, 61, "{who}");
+        let bound = render_who(
+            &snap,
+            Some(&WhoScope {
+                name: "coord".to_owned(),
+                token: "t-coord".to_owned(),
+            }),
+            None,
+        );
+        assert!(bound.contains("— 61 agent(s)"), "{bound}");
+        assert!(bound.contains("more under coord"), "{bound}");
     }
 }

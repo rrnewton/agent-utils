@@ -255,9 +255,17 @@ there is no way to answer, so `!` text is admitted normally instead.)
 - `!who` posts one nested org chart. In a bound thread it shows the
   ancestor chain above the bound agent, then only that agent's roll-up
   and sub-team; in the channel or an unbound thread it shows everyone.
-  Managers carry transitive report counts, persistent lanes carry
-  `· pinned`, and disconnected `managed_by` cycles stay nested with a
-  back-edge leaf. Status comes from a bounded live probe of only the
+  Placement follows the control tree, so the designated coordinator
+  roots the chart whatever its own manager edge says, and a lane with
+  no usable edge — none recorded, a proof-less or foreign one, or a
+  token nobody answers to — hangs under the coordinator instead of
+  going flat or dropping out of the coordinator's thread. Managers
+  carry transitive report counts for the tree actually shown,
+  persistent lanes carry `· pinned` with no legend line above them,
+  and disconnected `managed_by` cycles keep their own header and a
+  back-edge leaf rather than becoming ordinary coordinator children.
+  A stopped manager whose record is still registered keeps its
+  reports. Status comes from a bounded live probe of only the
   agents shown: running, idle, staged, stalled, failed, stopped, or unverified.
   Record lifecycle is never presented as running. While verified working
   status is untrusted, working lanes read unverified; a transcript turn
@@ -265,9 +273,14 @@ there is no way to answer, so `!` text is admitted normally instead.)
   lists per subtree rather than truncating the whole team flat.
   `!who NAME` posts one agent in detail with its sub-team, notes when it
   is outside the bound thread's team, and expands a collapsed manager.
+  Its `managed by` line names the actual cause when an edge didn't
+  count, including a same-name coordinator who is a different
+  generation from the one the edge names; a name match is never
+  treated as proof, no token prints, and `!who` repairs nothing.
   An unknown name answers with registry-wide near matches plus the same
   scoped chart. Persistent `· pinned` is distinct from thread-pinned
-  ordering: siblings retain the shared agent ordering policy.
+  ordering: siblings retain the shared agent ordering policy, which
+  still ranks only resolved edges.
 - `!@NAME <message>` opens a new thread bound to NAME and sends it
   `<message>`. Later owner messages in that thread are requests for NAME,
   delivered to its pane or queue with the usual admission and receipt

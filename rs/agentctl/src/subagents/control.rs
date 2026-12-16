@@ -1019,13 +1019,27 @@ impl AgentRecord {
     /// The edge stored under `key`, from the flat record or a nested row's extensions. A value
     /// that is not a well-formed edge reads as absent.
     pub(super) fn edge(&self, key: &str) -> Option<Edge> {
-        let value = match &self.nested {
-            Some(nested) => nested.extensions().get(key),
-            None => self.extra.get(key),
-        }?;
+        let value = self.edge_value(key)?;
         serde_json::from_value::<Edge>(value.clone())
             .ok()
             .filter(|edge| name(&edge.agent).is_ok() && !edge.token.is_empty())
+    }
+
+    /// The raw value stored under `key`, before edge validation.
+    fn edge_value(&self, key: &str) -> Option<&Value> {
+        match &self.nested {
+            Some(nested) => nested.extensions().get(key),
+            None => self.extra.get(key),
+        }
+    }
+
+    /// Whether `key` records something that is not a well-formed
+    /// edge, a proof-less edge included (#3127). Such a value orders
+    /// and manages nobody, exactly as an absent edge does, but a
+    /// detail view can say a recorded edge did not count instead of
+    /// claiming none was recorded.
+    pub(super) fn edge_malformed(&self, key: &str) -> bool {
+        self.edge_value(key).is_some() && self.edge(key).is_none()
     }
 
     /// Store `edge` under `key`, or remove it.
@@ -1455,6 +1469,9 @@ pub(crate) struct ReadableAgent {
     pub(crate) created_at: f64,
     /// The well-formed `managed_by` edge, when one is recorded.
     pub(crate) managed_by: Option<Edge>,
+    /// Whether a `managed_by` value is recorded but is not a
+    /// well-formed edge, a proof-less one included (#3127).
+    pub(crate) managed_by_malformed: bool,
     /// The `created_by` edge's agent, when one is recorded.
     pub(crate) created_by: Option<String>,
     /// The explicit pinned flag, when the record carries one.
@@ -1522,6 +1539,7 @@ pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
             pane_id: record.pane_id.clone(),
             created_at: record.created_at,
             managed_by: record.edge(MANAGED_BY),
+            managed_by_malformed: record.edge_malformed(MANAGED_BY),
             created_by: record.edge(CREATED_BY).map(|edge| edge.agent),
             pinned_explicit: record.pinned_explicit(),
             purpose: record.purpose(),

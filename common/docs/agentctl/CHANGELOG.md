@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.2] - 2026-12-16
+
+### Fixed
+
+- `!who` places every lane by the control tree, so a manager edge
+  that doesn't resolve no longer flattens the channel chart, empties
+  the coordinator's own thread, or duplicates a coordinator who has
+  a parent (#3127 chat-who-effective-tree). One display-parent map
+  now feeds roots, bound scope and ancestors, report and collapse
+  counts, team membership, and detail: the designated coordinator
+  roots the chart, a lane with no usable edge hangs under it, and
+  its former ancestors keep their chain below it. A disconnected
+  `managed_by` cycle keeps its header and back-edge leaf and stays
+  outside the coordinator's sub-team, a stopped manager whose
+  record is still registered keeps its reports, and sibling order
+  still ranks only resolved edges. `!who NAME` names the actual
+  cause when an edge didn't count, a same-name different generation
+  included, instead of claiming the manager is outside this
+  registry or stopped; it prints no token and repairs nothing. The
+  `· pinned` legend line is gone, since the marker says what it
+  means. Pinned classification reads the display tree too,
+  so a liaison whose only raw report is the coordinator no longer carries
+  the manager marker; that's deliberate, since the marker describes the
+  tree shown. Rust-only, as `!who` already was, and no harness cell moves.
+
 ## [0.28.1] - 2026-12-16
 
 ### Fixed
