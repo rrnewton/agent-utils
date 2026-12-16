@@ -11,10 +11,13 @@
 //! move a cycle cut and other lanes with it.
 //!
 //! `.direct_reports.lock` is a leaf lock: taken only after lifecycle
-//! lock(s) and identity where identity is already held, with no
-//! lifecycle, identity, queue, pane, or designation lock taken inside
-//! it, and dropped after the first record save (start) or before the
-//! brief send (delegate). A real delegate first takes the
+//! lock(s), identity where identity is already held, and the
+//! designation lock where org move or a speaker grant or revoke
+//! holds it (#3135: chat-binding, every lifecycle lock sorted,
+//! identity, designation, then this leaf), with no lifecycle,
+//! identity, queue, pane, or designation lock taken inside it, and
+//! dropped after the first record save (start), before the brief
+//! send (delegate), or after org move's read-back. A real delegate first takes the
 //! chat-binding lock a rename holds and re-canonicalises its target
 //! and lanes under it, so alias resolution cannot reorder the sorted
 //! lifecycle locks that follow; it drops every lock before the send,
@@ -25,8 +28,8 @@
 //! migration's tries inside an agent directory add no edge to or from
 //! it (the queue crate's lock order carries the proof). The cap lock
 //! serialises cap participants
-//! only; stop, rename (outside that delegate window), designation
-//! changes, adopt, and restore can still move the tree, and adopt and
+//! only; stop, rename (outside that delegate and org window), a bare
+//! designation change, adopt, and restore can still move the tree, and adopt and
 //! restore may exceed the cap by design.
 
 use super::control::{
@@ -122,7 +125,11 @@ impl Snapshot {
 
 /// Live owned direct reports of `manager`, in name order (#3103):
 /// unmanaged and manager-not-here records count for nobody.
-fn live_reports(nodes: &[ControlNode], tree: &EffectiveTree, manager: &str) -> Vec<String> {
+pub(super) fn live_reports(
+    nodes: &[ControlNode],
+    tree: &EffectiveTree,
+    manager: &str,
+) -> Vec<String> {
     let mut reports: Vec<String> = nodes
         .iter()
         .filter(|node| node.reachable && node.name != manager)
@@ -210,7 +217,7 @@ fn fitted_takes(names: &[String], counted: &[String], cap: usize) -> Option<Vec<
     })
 }
 
-fn assigned_edge(registry: &str, agent: &str, token: &str) -> Edge {
+pub(super) fn assigned_edge(registry: &str, agent: &str, token: &str) -> Edge {
     Edge {
         unknown: Default::default(),
         agent: agent.to_owned(),
@@ -221,7 +228,7 @@ fn assigned_edge(registry: &str, agent: &str, token: &str) -> Edge {
 }
 
 /// `a, b`, or `none` for an empty set, for refusal text.
-fn names_text(names: &[String]) -> String {
+pub(super) fn names_text(names: &[String]) -> String {
     if names.is_empty() {
         "none".to_owned()
     } else {
@@ -355,7 +362,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// lane needs no new span at all; only Muse and Codex have an
     /// agentctl `ultra` level, so no Claude Code ultracode switch is
     /// printed while #2924 is open.
-    fn split_guidance(
+    pub(super) fn split_guidance(
         &self,
         manager: &str,
         counted: &[String],
@@ -416,7 +423,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// before the cap forces one. `counted` excludes a subject that
     /// counted only for its own check, because an unowned lane cannot
     /// be taken.
-    fn span_warning(
+    pub(super) fn span_warning(
         &self,
         manager: &str,
         counted: &[String],
@@ -439,7 +446,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// claims no lane is finished or idle: a record alone does not
     /// prove that.
     #[allow(clippy::too_many_arguments)]
-    fn cap_refusal(
+    pub(super) fn cap_refusal(
         &self,
         action: &str,
         subject: &str,
@@ -1040,9 +1047,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// Refuse an expired alias in `requested`'s chain without pruning
-    /// it: the dry run's read-only form of `resolve_alias`'s expiry
-    /// refusal, walked as far as that walk goes.
-    fn refuse_expired_alias_readonly(&self, requested: &str) -> Result<()> {
+    /// it, for the dry run `what` names: the read-only form of
+    /// `resolve_alias`'s expiry refusal, walked as far as that walk
+    /// goes. Delegate and org move share it, because a dry run that
+    /// pruned an alias would not be one.
+    pub(super) fn refuse_expired_alias_readonly(&self, requested: &str, what: &str) -> Result<()> {
         if name(requested).is_err() {
             return Ok(());
         }
@@ -1054,7 +1063,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             if alias.expired(now) {
                 return Err(refused(format!(
-                    "delegate refused: '{requested}' was an alias of '{}' until {}; the alias \
+                    "{what} refused: '{requested}' was an alias of '{}' until {}; the alias \
                      has expired — use {}; a dry run prunes nothing",
                     alias.new,
                     format_et(alias.expires),
@@ -1081,9 +1090,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // in a requested name's chain refuses read-only before
             // `load` could delete it, so a dry run creates no lock
             // file, writes nothing, and sends nothing.
-            self.refuse_expired_alias_readonly(&call.to)?;
+            self.refuse_expired_alias_readonly(&call.to, "delegate")?;
             for name in &call.names {
-                self.refuse_expired_alias_readonly(name)?;
+                self.refuse_expired_alias_readonly(name, "delegate")?;
             }
             let (to, names) = self.canonical_delegate(call)?;
             let plan = self.plan_delegate(call, &to, &names)?;

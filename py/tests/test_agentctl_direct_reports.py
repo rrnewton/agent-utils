@@ -3,7 +3,7 @@
 Synthetic registries carry the tree cases; fake Herdr and worker
 fixtures carry the create, adopt, and exempt paths. This edition
 records no manager edge, so every start counts at the designated
-coordinator, and delegate, --takes-reports, and manage refuse by name.
+coordinator, and delegate, --takes-reports, manage, and org (#3135) refuse by name.
 """
 from __future__ import annotations
 
@@ -656,6 +656,14 @@ def test_rust_only_delegate_manage_and_takes_reports_by_name(
           "--brief-file", "brief.md"], "delegate is implemented only by the Rust"),
         (["--registry", str(registry), "manage", "a", "--by", "sub"],
          "manage is implemented only by the Rust"),
+        (["--registry", str(registry), "org", "move", "--root", "liaison", "--dry-run"],
+         "org is implemented only by the Rust"),
+        (["--registry", str(registry), "org", "move", "a", "--under", "sub"],
+         "org is implemented only by the Rust"),
+        (["--registry", str(registry), "org", "speaker", "grant", "sub"],
+         "org is implemented only by the Rust"),
+        (["--registry", str(registry), "org", "speaker", "list"],
+         "org is implemented only by the Rust"),
         (["--registry", str(registry), "start", "new-one",
           "--takes-reports", "a,b"], "--takes-reports is implemented only by the Rust"),
     ]
@@ -679,6 +687,9 @@ def test_help_states_cap_and_rust_only_syntax(
                    "default 8", "no-increase"],
         "delegate": ["delegate --to SUB NAME... --brief-file PATH [--dry-run]",
                      "direct_report_cap", "default 8", "roster", "JSON"],
+        "org": ["org move --root NAME [--dry-run] [--json]",
+                "org move NAME --under PARENT", "agentctl-org-move/v1",
+                "agentctl-team-speakers/v1", "org speaker list", "exit 1", "75"],
     }
     for command, needles in expected.items():
         with pytest.raises(SystemExit) as raised:

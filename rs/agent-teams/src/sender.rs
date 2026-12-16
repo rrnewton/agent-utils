@@ -25,8 +25,20 @@ pub fn read_outbox(state: &Path, id: &str) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-/// Find the outbox entry for a (sender, addressed-to, key) triple, if any.
-pub fn find_by_key(state: &Path, addressed_to: &str, key: &str) -> Option<Value> {
+/// Find the outbox entry for one message identity: sender, the
+/// agents involved, addressed-to and key. The agents matter as much
+/// as the team (#3135 org-move-team-speaker) — a lieutenant's
+/// identical message is not a retry of the coordinator's, and the
+/// sender itself belongs in the match for the same reason another
+/// local team's key was never this team's retry.
+pub fn find_by_key(
+    state: &Path,
+    sender: &str,
+    addressed_to: &str,
+    key: &str,
+    from_agent: Option<&str>,
+    to_agent: Option<&str>,
+) -> Option<Value> {
     let dir = outbox_dir(state);
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -39,8 +51,12 @@ pub fn find_by_key(state: &Path, addressed_to: &str, key: &str) -> Option<Value>
         let Ok(value) = serde_json::from_str::<Value>(&text) else {
             continue;
         };
+        let envelope = &value["envelope"];
         if value.get("addressed_to").and_then(Value::as_str) == Some(addressed_to)
-            && value["envelope"].get("key").and_then(Value::as_str) == Some(key)
+            && envelope.get("key").and_then(Value::as_str) == Some(key)
+            && crate::envelope::envelope_sender(envelope) == sender
+            && crate::envelope::from_agent(envelope) == from_agent
+            && crate::envelope::to_agent(envelope) == to_agent
         {
             return Some(value);
         }

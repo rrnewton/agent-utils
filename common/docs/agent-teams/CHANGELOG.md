@@ -5,6 +5,11 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.6.0] - 2026-12-16
+
+### Added
+
+- Team speakers (#3135 org-move-team-speaker): a lieutenant the root granted a revocable right through `agentctl org speaker` now sends and receives team mail as themselves, on registry teams with an agentctl queue. `send --to-agent NAME` addresses one agent, `reply ID` answers the speaker who sent the original, and a reply link carries replies from builds with no agent fields at all. The wire stays `agent-teams-message/v1` with additive agent fields under `relay.sig4`, plain sends keep their exact shape and IDs, a recorded ledger target outranks every other routing rule, and a revoked, unknown or unverifiable speaker address reaches the coordinator with a warning. Sender proof resolves to the nearest registered agent first, so a nested lieutenant is never mistaken for their coordinator.
 ## [0.5.0] - 2026-12-16
 
 ### Changed

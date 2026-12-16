@@ -609,11 +609,30 @@ def parser() -> argparse.ArgumentParser:
                      "Output is one JSON document either way.",
          "agentctl delegate --to lieutenant worker-1 worker-2 --brief-file brief.md\n"
          "  agentctl delegate --to lieutenant worker-1 worker-2 --brief-file brief.md --dry-run"),
+        ("org", "Move the control tree without losing who reports to whom, or name a team "
+                "speaker (Rust edition only; this edition refuses): `agentctl org move --root "
+                "NAME [--dry-run] [--json]` inserts a new root above the current coordinator, "
+                "which keeps every implicit and explicit report, and `agentctl org move NAME "
+                "--under PARENT [--dry-run] [--json]` moves one agent and its subtree. Text is "
+                "the default, with before and after trees; --json prints schema "
+                "agentctl-org-move/v1. --dry-run (default: off) takes no locks and writes "
+                "nothing, a real run reads the registry back under its locks, ambiguous cases "
+                "refuse by name with exit 1, and a partial write or read-back mismatch is exit "
+                "75 with the repeat command. The --under form refuses a destination it would "
+                "increase past direct_report_cap, while pins and --root only warn. `agentctl org "
+                "speaker grant NAME`, `revoke NAME`, and `list` manage the root-granted team "
+                "speaker: the proved coordinator or the owner console grants and revokes, list "
+                "prints schema agentctl-team-speakers/v1 with no raw token, and a new root "
+                "makes a grant not current.",
+         "agentctl org move --root liaison --dry-run\n"
+         "  agentctl org move lane-a --under lieutenant\n"
+         "  agentctl org speaker grant lieutenant\n"
+         "  agentctl org speaker list"),
         ("set", "Change a registered agent's durable settings, such as whether it is a standing agent (Rust "
          "edition only; this edition refuses).", "agentctl set reviewer-1 --standing"),
         ("purpose", "Show, set, or clear the one-line purpose recorded for an agent (Rust edition only; this "
          "edition refuses).", "agentctl purpose reviewer-1 'Review the parser change'"),
-        ("tree", "Print the control tree of coordinator, managers, and workers (Rust edition only; this "
+        ("tree", "Print the control tree of coordinator, managers, and workers, team speakers included (Rust edition only; this "
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
@@ -749,7 +768,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
-_RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "set",
+_RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "org", "set",
               "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a

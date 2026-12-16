@@ -329,7 +329,7 @@ fn the_designation_follows_a_revived_generation_through_its_former_tokens() {
 
 /// One flat record in the canonical nested v2 shape, as the nested
 /// tests encode it, carrying `extensions`.
-fn nested_v2_record(flat: &Value, extensions: Value) -> Value {
+pub(super) fn nested_v2_record(flat: &Value, extensions: Value) -> Value {
     let mut argv = vec![flat["harness"].clone()];
     argv.extend(flat["arguments"].as_array().unwrap().iter().cloned());
     json!({

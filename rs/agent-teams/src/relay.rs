@@ -21,7 +21,7 @@ pub use parts::{
     BODY_PART_SCHEMA, MAX_CHUNKED_BODY_BYTES,
 };
 
-use crate::deliver::deliverer_for;
+use crate::deliver::{deliverer_for, deliverer_for_envelope};
 use crate::envelope::{check_envelope, sha256_hex, team_tag};
 use crate::jsonfile::{write_json_atomic, DataError, DataResult};
 use crate::ledger::{accept, AcceptContext, PeerAuth};
@@ -976,6 +976,24 @@ fn envelope_material_parts(envelope: &Value) -> Option<String> {
     Some(material)
 }
 
+/// The v4 signed material (#3135 org-move-team-speaker): the v2
+/// material, then the speaker fields length-prefixed like v2 —
+/// `from.agent`, `from.role`, `to.agent`, `reply_to.agent`. The
+/// v1/v2/v3 material is frozen, so the agent fields get their own
+/// signature beside them instead of being folded into v2, and an
+/// envelope with no agent field carries no `sig4` at all. `None`
+/// when a covered field has the wrong JSON type.
+fn envelope_material_agents(envelope: &Value) -> Option<String> {
+    Some(format!(
+        "agent-teams-envelope/v4-agents\n{}\n{}\n{}\n{}\n{}",
+        envelope_material_v2(envelope)?,
+        encode_v2_field(v2_string(envelope, &["from", "agent"])?.as_deref()),
+        encode_v2_field(v2_string(envelope, &["from", "role"])?.as_deref()),
+        encode_v2_field(v2_string(envelope, &["to", "agent"])?.as_deref()),
+        encode_v2_field(v2_string(envelope, &["reply_to", "agent"])?.as_deref()),
+    ))
+}
+
 /// Add `relay.sig3`, the signature over a chunked envelope's parts list (see
 /// [`envelope_material_parts`]), with the sender team@host's key.
 pub fn sign_envelope_parts(state: &Path, envelope: &mut Value) -> DataResult<()> {
@@ -1042,6 +1060,17 @@ pub fn sign_envelope(state: &Path, envelope: &mut Value) -> DataResult<()> {
         "sig": bytes_hex(&signature.to_bytes()),
         "sig2": bytes_hex(&signature_v2.to_bytes()),
     });
+    // Speaker fields, only when one is present (#3135): a plain
+    // envelope's relay object stays exactly what it was.
+    if crate::envelope::has_agent_fields(envelope) {
+        let Some(material) = envelope_material_agents(envelope) else {
+            return Err(DataError::new(
+                "envelope",
+                "a sig4-covered field (from.agent, from.role, to.agent, reply_to.agent) has the wrong JSON type",
+            ));
+        };
+        envelope["relay"]["sig4"] = json!(bytes_hex(&signing.sign(material.as_bytes()).to_bytes()));
+    }
     Ok(())
 }
 
@@ -1077,20 +1106,65 @@ fn envelope_has_sig2(envelope: &Value) -> bool {
         .is_some()
 }
 
+/// Whether an envelope carries a speaker signature at all.
+fn envelope_has_sig4(envelope: &Value) -> bool {
+    envelope
+        .get("relay")
+        .and_then(|relay| relay.get("sig4"))
+        .is_some()
+}
+
+/// Whether an envelope claims a signature: a key or any signature
+/// field. A malformed claim still counts, so it cannot pass as the
+/// unsigned mail a route trusts by its peer.
+fn envelope_is_signed(envelope: &Value) -> bool {
+    envelope.get("relay").is_some_and(|relay| {
+        ["pubkey", "sig", "sig2", "sig3", "sig4"]
+            .iter()
+            .any(|field| relay.get(field).is_some_and(|value| !value.is_null()))
+    })
+}
+
 /// Verify an envelope's signature against its embedded public key.
 /// An envelope carrying `sig2` must verify under the v2 material —
 /// there is no fallback to the v1 signature, so stripping or forging
 /// v2 cannot be laundered through v1. An envelope without `sig2`
-/// verifies under v1 exactly as before (#800).
+/// verifies under v1 exactly as before (#800). A `sig4`, when one
+/// exists, must verify too (#3135): tampering with a speaker field
+/// fails the whole envelope, while stripping `sig4` only costs the
+/// agent fields their authority (see [`agent_fields_trusted`]).
 pub fn verify_envelope(envelope: &Value) -> bool {
-    if envelope_has_sig2(envelope) {
+    let base = if envelope_has_sig2(envelope) {
         match envelope_material_v2(envelope) {
             Some(material) => verify_signature(envelope, "sig2", material.as_bytes()),
             None => false,
         }
     } else {
         verify_signature(envelope, "sig", envelope_material(envelope).as_bytes())
-    }
+    };
+    base && (!envelope_has_sig4(envelope)
+        || envelope_material_agents(envelope)
+            .is_some_and(|material| verify_signature(envelope, "sig4", material.as_bytes())))
+}
+
+/// Whether this envelope's speaker fields may steer mail or name a
+/// speaker (#3135). Unsigned mail is trusted as the route already
+/// trusts its peer. A signed envelope needs a valid `sig4` over the
+/// agent fields: without one — an older signer, a stripped
+/// signature, a field added in transit — the message itself still
+/// delivers, but those fields decide nothing.
+pub fn agent_fields_trusted(envelope: &Value) -> bool {
+    !envelope_is_signed(envelope) || (envelope_has_sig4(envelope) && verify_envelope(envelope))
+}
+
+/// Whether `reply_to.in_reply_to` may route a reply to the speaker
+/// who sent the original (#3135). Unsigned mail is peer-trusted, as
+/// above. On signed mail the link itself must be signed, which only
+/// v2 does, so a v1-only or unverifiable envelope cannot steer mail
+/// by naming a known message ID; a signed reply whose agent fields
+/// lost their `sig4` still routes by this link.
+pub fn reply_link_trusted(envelope: &Value) -> bool {
+    !envelope_is_signed(envelope) || (envelope_has_sig2(envelope) && verify_envelope(envelope))
 }
 
 fn receipt_material(id: &str, state_name: &str, team: &str, host: &str) -> String {
@@ -2630,7 +2704,8 @@ fn relay_deliver(
         &declaration.team,
         &crate::envelope::delivered_id(envelope),
     );
-    let deliverer = deliverer_for(declaration, &team_dir, &ledger_path)?;
+    let (deliverer, routing_warning) =
+        deliverer_for_envelope(state, declaration, &team_dir, &ledger_path, envelope)?;
     let proof_note =
         format!("asserted by {from_team}'s bridge (sender {peer_sender}) in channel {channel}");
     let ctx = AcceptContext {
@@ -2642,6 +2717,7 @@ fn relay_deliver(
         peer_host: "",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: true,
+        routing_warning,
     };
     let answer = if let Some(head) = chunk_head {
         let under = (!warnings.is_empty()).then(|| warnings.join("; "));
@@ -4530,7 +4606,9 @@ pub fn drain_quarantine(state: &Path, this_host: &str) -> DataResult<DrainOutcom
                 .to_string();
             let team_dir = state.join("teams.d").join(&declaration.team);
             let ledger_path = crate::ledger::entry_path(state, &declaration.team, &id);
-            let Ok(deliverer) = deliverer_for(declaration, &team_dir, &ledger_path) else {
+            let Ok((deliverer, routing_warning)) =
+                deliverer_for_envelope(state, declaration, &team_dir, &ledger_path, &envelope)
+            else {
                 break 'deliver false;
             };
             let proof_note = format!("asserted by {from_team}'s bridge (sender {peer_sender}); delivered from quarantine after confirmation");
@@ -4543,6 +4621,7 @@ pub fn drain_quarantine(state: &Path, this_host: &str) -> DataResult<DrainOutcom
                 peer_host: "",
                 peer_auth: PeerAuth::Asserted,
                 via_chat_relay: true,
+                routing_warning,
             };
             match accept(&ctx, &envelope, deliverer.as_ref()) {
                 // Only accepted/known count as delivered. A terminal
@@ -5017,6 +5096,121 @@ mod tests {
         let mut forged = first.clone();
         forged["part_sha256"][1] = json!("0".repeat(64));
         assert!(!verify_envelope_parts(&forged), "a changed list fails sig3");
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn sig4_covers_the_agent_fields_and_only_when_they_exist() {
+        // #3135 org-move-team-speaker: v1/v2/v3 material is frozen, so
+        // the speaker fields carry their own signature. Tampering
+        // fails the envelope, stripping costs the fields their
+        // authority and nothing more, and the post's tag never moves.
+        let state =
+            std::env::temp_dir().join(format!("at-sig4-{}-{}", std::process::id(), now_unix_ms()));
+        let _ = std::fs::remove_dir_all(&state);
+        let plain = || {
+            crate::envelope::build_envelope(
+                "tm-sim-0123456789abcdef",
+                "k",
+                "sim",
+                "host-b",
+                1,
+                "team-speaker",
+                "tools",
+                "host-a",
+                "reply",
+                None,
+                &[],
+                false,
+                0,
+                4_102_444_800_000,
+                Some("tm-tools-0123456789abcdef"),
+                "body",
+            )
+        };
+        let mut signed_plain = plain();
+        sign_envelope(&state, &mut signed_plain).expect("sign plain");
+        assert!(
+            signed_plain["relay"].get("sig4").is_none(),
+            "no agent field, no sig4: {signed_plain}"
+        );
+        assert!(verify_envelope(&signed_plain));
+
+        let mut envelope = plain();
+        crate::envelope::stamp_agent_fields(&mut envelope, Some("lt"), Some("other-lt"));
+        sign_envelope(&state, &mut envelope).expect("sign");
+        assert!(envelope["relay"]["sig4"]
+            .as_str()
+            .is_some_and(|s| s.len() == 128));
+        assert!(verify_envelope(&envelope));
+        assert!(agent_fields_trusted(&envelope));
+        assert!(reply_link_trusted(&envelope));
+        // The signed post's tag still matches what a receiver derives,
+        // because no agent name is in it.
+        let post = render_post(&envelope);
+        assert!(tag_matches(&post, &envelope), "{post}");
+        assert_eq!(post_tag_line(&post), team_tag(&plain()));
+
+        for (section, field, value) in [
+            ("from", "agent", "someone-else"),
+            ("from", "role", "coordinator"),
+            ("to", "agent", "someone-else"),
+            ("reply_to", "agent", "someone-else"),
+        ] {
+            let mut tampered = envelope.clone();
+            tampered[section][field] = json!(value);
+            assert!(
+                !verify_envelope(&tampered),
+                "{section}.{field} is covered by sig4"
+            );
+            assert!(!agent_fields_trusted(&tampered));
+            assert!(!reply_link_trusted(&tampered));
+        }
+        let mut removed = envelope.clone();
+        removed["to"].as_object_mut().unwrap().remove("agent");
+        assert!(!verify_envelope(&removed), "removing a field fails too");
+
+        // Stripped sig4 (or an older signer): the message verifies
+        // under v2 and its signed reply link still routes, but the
+        // agent fields steer nothing.
+        let mut stripped = envelope.clone();
+        stripped["relay"].as_object_mut().unwrap().remove("sig4");
+        assert!(verify_envelope(&stripped), "v2 still verifies");
+        assert!(!agent_fields_trusted(&stripped));
+        assert!(reply_link_trusted(&stripped));
+        // Fields added to a signed plain envelope are the same case.
+        let mut added = signed_plain.clone();
+        crate::envelope::stamp_agent_fields(&mut added, Some("lt"), Some("other-lt"));
+        assert!(verify_envelope(&added));
+        assert!(!agent_fields_trusted(&added));
+        // A v1-only signature covers neither the fields nor the link.
+        let mut v1 = stripped.clone();
+        let relay = v1["relay"].as_object_mut().unwrap();
+        relay.remove("sig2");
+        relay.remove("v");
+        assert!(verify_envelope(&v1));
+        assert!(!agent_fields_trusted(&v1));
+        assert!(!reply_link_trusted(&v1));
+        // Unsigned mail is trusted as its route trusts the peer, and a
+        // malformed signature claim does not pass as unsigned.
+        let mut unsigned = plain();
+        crate::envelope::stamp_agent_fields(&mut unsigned, Some("lt"), None);
+        assert!(agent_fields_trusted(&unsigned) && reply_link_trusted(&unsigned));
+        unsigned["relay"] = json!({"pubkey": 7});
+        assert!(!agent_fields_trusted(&unsigned) && !reply_link_trusted(&unsigned));
+        // A chunked speaker envelope keeps sig4 beside sig3.
+        let body: String = (0..400).map(|n| format!("line {n}\n")).collect();
+        let mut chunked = envelope.clone();
+        chunked["body"] = json!(body);
+        chunked["body_sha256"] = json!(sha256_hex(body.as_bytes()));
+        sign_envelope(&state, &mut chunked).expect("sign chunked");
+        let posts = chunked_posts(&state, &chunked, DEFAULT_MAX_POST_BYTES).expect("parts");
+        let Ok(RelayPost::Envelope(first)) = parse_post(&posts[0]) else {
+            panic!("the first post is an envelope");
+        };
+        assert!(first["relay"]["sig4"].is_string() && first["relay"]["sig3"].is_string());
+        assert!(verify_envelope(&first) && verify_envelope_parts(&first));
+        assert!(agent_fields_trusted(&first));
         let _ = std::fs::remove_dir_all(&state);
     }
 

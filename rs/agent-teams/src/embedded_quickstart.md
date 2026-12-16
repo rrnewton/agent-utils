@@ -5,8 +5,9 @@ coordinator. Reaching another team's coordinator today means knowing by hand
 which host it is on and how to type into it, and that knowledge goes stale. A
 retry after an unclear outcome then delivers the same message twice.
 
-**What agent-teams does.** A team's coordinator (or a registered service)
-sends a message to another team's coordinator with one command. The message
+**What agent-teams does.** A team's coordinator, a lieutenant it granted a
+team-speaker right, or a registered service sends a message to another team
+with one command. The message
 carries one ID on every route; the receiving host's own `agent-teams accept`
 claims that ID in the team's ledger before handing it to a local deliverer,
 so a second route or a retry can never deliver it twice. Nothing drives a
@@ -19,7 +20,7 @@ the `@` is the fleet and the whole address names one team.
 **Dependencies.** One Rust binary per host. No Herdr, no agentctl and no chat
 bridge are required: with the `hook-inbox` deliverer a harness hook prints
 messages at the next turn boundary. With agentctl, the `agentctl-queue`
-deliverer enqueues into the coordinator's queue and wakes idle agents.
+deliverer enqueues into the recipient's queue and wakes idle agents.
 
 ## Install
 
@@ -64,8 +65,15 @@ agent-teams reply tm-sim-... --text "Holding; say when clear."
 
 Workers never send: a worker that needs another team asks its coordinator.
 A lieutenant (an agent that manages others but is not the registry's
-designated coordinator) also asks its coordinator; only the root coordinator
-and registered services send cross-team.
+designated coordinator) does the same, unless the root granted that
+lieutenant a revocable team-speaker right with `agentctl org speaker grant
+NAME`. A granted speaker on a registry team with an agentctl queue then
+sends as themselves, `send --to-agent NAME` addresses one agent at the
+other end, and replies reach the lieutenant without a flag. Policy, tags
+and team identity don't move, and an old receiver still delivers the mail
+to its coordinator. Until this is deployed the route is local handoff: the
+lieutenant sends exact text to the root with `agentctl send`, the root sends
+it through agent-teams, and the root forwards replies and receipts back.
 
 See `agent-teams userguide` for routes (ssh, managed links, the star
 topology), exits, and the exactly-once rules.

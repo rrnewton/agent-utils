@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.0] - 2026-12-16
+
+### Added
+
+- `agentctl org` moves the control tree without losing who reports to
+  whom, and it names team speakers (#3135 org-move-team-speaker).
+  `org move --root NAME` inserts a new root above the current
+  coordinator, which keeps every implicit and explicit report, while
+  `org move NAME --under PARENT` moves one subtree; `--dry-run` prints
+  the before and after trees and writes nothing at all, and a real run
+  re-plans under its locks, writes pins first and the designation last,
+  and reads the complete registry back before it calls the move done.
+  Ambiguous cases refuse by name, a report the plan would pin over a
+  manager in another registry is never pinned, and stale, malformed,
+  self, and cycle-cut reports are pinned with their reason. The
+  `--under` form follows manage on the direct-report cap, while pins
+  and `--root` only warn because counted spans jump without the
+  effective team growing; restore.json, chat bridges, and watcher units
+  are warnings rather than edits. `org speaker grant|revoke|list` is the
+  explicit, revocable, root-granted lieutenant who may speak for the
+  team, shown in `tree` in text and JSON with stale grants marked stale.
+  The grant names the root generation that made it, so a revive keeps it
+  and a new root makes it not current, and the list agent-teams shells
+  carries no raw token. Revocation does not recall mail already in an
+  outbox. The Python edition refuses `org` by name, and MCP gains no
+  control command. No harness cell moves: org reads and writes registry
+  records without driving any harness, so every harness and mode takes
+  the same path.
 ## [0.28.3] - 2026-12-16
 
 ### Fixed

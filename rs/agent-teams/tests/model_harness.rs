@@ -385,6 +385,7 @@ fn claimed_entry_recovers_once() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     // Simulate the crash: write the claim but never hand over.
     let claim = json!({
@@ -658,6 +659,7 @@ fn a_claim_whose_not_after_passed_is_recovered_late_not_expired() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let claim = json!({
         "id": id, "state": "claimed", "body_sha256": envelope["body_sha256"],
@@ -1257,6 +1259,7 @@ fn reconcile_folds_queue_terminal_state_into_the_ledger() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
     let deliver = |id: &str, seq: i64| {
@@ -1452,6 +1455,7 @@ fn reconcile_covers_drain_gaps_a_to_d() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
     let deliver = |id: &str, seq: i64| {
@@ -1593,6 +1597,7 @@ fn per_sender_rate_limit_warns_beyond_the_hour_and_paces_a_runaway() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let fake = FakeDeliverer::default();
     let now_ms = agent_teams::timeutil::now_unix_ms();
@@ -1734,6 +1739,7 @@ fn host_scoped_accepts_from_pins_the_sending_host() {
             peer_host: "host-b",
             peer_auth: PeerAuth::Asserted,
             via_chat_relay: false,
+            routing_warning: None,
         };
         let fake = FakeDeliverer::default();
         let envelope = build_envelope(
@@ -2131,6 +2137,7 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
             peer_host: "host-a",
             peer_auth: PeerAuth::Asserted,
             via_chat_relay: false,
+            routing_warning: None,
         };
         let fake = FakeDeliverer::default();
         let envelope = build_envelope(
@@ -2233,6 +2240,7 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
         peer_host: "hub-host",
         peer_auth: PeerAuth::Key,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let fake = FakeDeliverer::default();
     let mut envelope = build_envelope(
@@ -2336,6 +2344,7 @@ fn accept_to_missing_target_is_undeliverable_and_claims_nothing() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
     let envelope = build_envelope(
@@ -2675,6 +2684,7 @@ fn a_second_delivery_of_a_huge_body_gets_its_own_file_and_never_overwrites_the_f
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let answer = accept(&ctx, &envelope, &fake).expect("accept");
     assert_eq!(answer.state.as_deref(), Some("accepted"), "{answer:?}");
@@ -2744,6 +2754,7 @@ fn hostile_peer_ids_are_delivered_under_a_safe_local_id() {
             peer_host: "host-a",
             peer_auth: PeerAuth::Asserted,
             via_chat_relay: false,
+            routing_warning: None,
         };
         let answer = accept(&ctx, &envelope, &fake).expect("accept");
         assert_eq!(
@@ -2830,6 +2841,7 @@ fn hostile_not_after_payload_is_delivered_without_raw_controls() {
         peer_host: "host-a",
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning: None,
     };
     let answer = accept(&ctx, &envelope, &fake).expect("accept");
     assert_eq!(answer.outcome, "accepted", "delivered, not refused");

@@ -19,6 +19,7 @@ struct World {
     config: PathBuf,
     state: PathBuf,
     channel_file: PathBuf,
+    agentctl: PathBuf,
 }
 
 impl World {
@@ -90,6 +91,7 @@ impl World {
             config: config_root,
             state,
             channel_file,
+            agentctl: PathBuf::from("/bin/false"),
         }
     }
 
@@ -105,7 +107,7 @@ impl World {
             .env("AGENT_TEAMS_STATE_DIR", &self.state)
             .env("AGENT_TEAMS_HOST", "host-a")
             // Designations are read from fixture files; never ask a real agentctl.
-            .env("AGENT_TEAMS_AGENTCTL", "/bin/false")
+            .env("AGENT_TEAMS_AGENTCTL", &self.agentctl)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -969,6 +971,121 @@ fn sticky_v2_sender_has_stripped_sig2_refused_after_first_v2() {
         "downgrade integrity alarm: {:?}",
         agent_teams::relay::alarms(&world.state)
     );
+}
+
+/// #3135 org-move-team-speaker over the relay: a signed speaker post
+/// keeps the team's tag exactly (admission compares it), carries its
+/// agent fields under `relay.sig4`, and lands in the addressed
+/// lieutenant's queue with the speaker named on the meta line.
+#[test]
+fn a_signed_speaker_post_keeps_its_tag_and_reaches_the_speaker() {
+    const SHARED: &str = "USHAREDBOT";
+    let mut world = World::new();
+    world.init_tools(&format!("relay-coord:{CHAN}:{SHARED}=sim@host-b"));
+    // The receiving team delivers through a registry with a granted
+    // lieutenant; a fake agentctl answers for that registry alone.
+    let registry = world.root.join("registry");
+    for (name, parent) in [("coord", None), ("lt", Some("coord"))] {
+        let dir = registry.join("agents").join(name);
+        std::fs::create_dir_all(&dir).expect("agent dir");
+        std::fs::write(
+            dir.join("agent.json"),
+            serde_json::json!({"name": name, "harness_identity": null,
+                "managed_by": parent.map(|agent| serde_json::json!({"agent": agent}))})
+            .to_string(),
+        )
+        .expect("record");
+    }
+    std::fs::write(registry.join("coordinator.json"), r#"{"name":"coord"}"#).expect("designation");
+    std::fs::write(
+        registry.join("speakers.json"),
+        serde_json::json!({
+            "schema": "agentctl-team-speakers/v1",
+            "registry": registry.to_string_lossy(),
+            "coordinator": {"name": "coord"},
+            "speakers": [{"name": "lt", "grant_id": "0123456789abcdef0123456789abcdef",
+                          "granted_by": "coord", "granted_at": 1_700_000_000,
+                          "current": true, "reason": null}],
+        })
+        .to_string(),
+    )
+    .expect("speakers");
+    let agentctl = world.root.join("agentctl");
+    std::fs::write(
+        &agentctl,
+        "#!/bin/sh\nreg=$2\ncase \"$3 $4 $5\" in\n'coordinator show ') printf '{\"designated\":true,\"name\":\"coord\"}\\n' ;;\n'org speaker list') cat \"$reg/speakers.json\" ;;\n*) exit 1 ;;\nesac\n",
+    )
+    .expect("fake agentctl");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&agentctl, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    world.agentctl = agentctl;
+    let path = world.state.join("teams.d/tools/declaration.json");
+    let mut declaration: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("declaration")).expect("json");
+    declaration["deliverer"] = serde_json::json!({"kind": "agentctl-queue",
+        "registry": registry.to_string_lossy(), "auto_drain": false});
+    declaration["coordinator"] = serde_json::json!({"designation": "registry"});
+    std::fs::write(&path, serde_json::to_string_pretty(&declaration).unwrap()).expect("write");
+
+    let (_, sim_public) =
+        agent_teams::relay::ensure_signing_key(&world.state, "sim", "host-b").expect("sim key");
+    agent_teams::relay::trust_key(&world.state, "sim", "host-b", &sim_public, "test")
+        .expect("trust sim");
+    let mut envelope = agent_teams::envelope::build_envelope(
+        "tm-sim-3135000000000001",
+        "relay-speaker-1",
+        "sim",
+        "host-b",
+        1,
+        "team-speaker",
+        "tools",
+        "host-a",
+        "request",
+        None,
+        &[],
+        false,
+        agent_teams::timeutil::now_unix_ms(),
+        agent_teams::timeutil::now_unix_ms() + 7_200_000,
+        None,
+        "For lt, over the relay.",
+    );
+    agent_teams::envelope::stamp_agent_fields(&mut envelope, Some("sim-lt"), Some("lt"));
+    agent_teams::relay::sign_envelope(&world.state, &mut envelope).expect("sign");
+    assert!(envelope["relay"]["sig4"].is_string());
+    let post = agent_teams::relay::render_post(&envelope);
+    // The visible tag is the team's own, with no agent in it.
+    assert_eq!(
+        post.lines().next(),
+        Some("[from sim@host-b via agent-teams · to: tools@host-a · id: tm-sim-3135000000000001]")
+    );
+
+    let outcome = world.relay_in(SHARED, &post);
+    assert_eq!(outcome["outcome"], "accepted", "{outcome}");
+    let item = registry.join("agents/lt/queue/inbox.v2/tm-sim-3135000000000001.json");
+    let queued: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&item).expect("lt queue item"))
+            .expect("json");
+    let text = queued["text"].as_str().unwrap_or_default();
+    assert!(text.contains("team speaker sim-lt;"), "{text}");
+    assert!(
+        !text.contains("own tag differs"),
+        "the tag matched at admission: {text}"
+    );
+    assert!(!registry
+        .join("agents/coord/queue/inbox.v2/tm-sim-3135000000000001.json")
+        .exists());
+    // The same post again is known, never a second copy anywhere.
+    let outcome = world.relay_in(SHARED, &post);
+    assert_eq!(outcome["outcome"], "known", "{outcome}");
+
+    // Tampering with the addressed agent breaks sig4, so the post no
+    // longer verifies as that team's at all.
+    let mut tampered = envelope.clone();
+    tampered["id"] = serde_json::json!("tm-sim-3135000000000002");
+    agent_teams::relay::sign_envelope(&world.state, &mut tampered).expect("sign");
+    tampered["to"].as_object_mut().unwrap().remove("agent");
+    let outcome = world.relay_in(SHARED, &agent_teams::relay::render_post(&tampered));
+    assert_eq!(outcome["outcome"], "stranger-quarantined", "{outcome}");
 }
 
 #[test]

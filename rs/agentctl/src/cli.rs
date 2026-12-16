@@ -137,6 +137,11 @@ enum Commands {
         after_help = "Examples:\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md\n  agentctl delegate --to lieutenant lane-a lane-b --brief-file brief.md --dry-run\n\nEvery name is validated before any write: the target is a live, sendable agent of this registry; reports not already under it share one effective parent (a free-floating lane's is the designated coordinator), are not the root or the target, make no cycle, and the target does not increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off; warning at 6 or more effective direct reports). Stopped lanes may move. One bad name refuses the whole command, exit 1, and moves nothing. Edges are written in name order with proof assigned; created_by never changes. A write failure part way reports who moved and who did not, and repeating the command accepts lanes already under the target. One sender-stamped message is queued to the target only: your brief, a generated roster (name, purpose when recorded, lifecycle, slot or directory), and what the sub-coordinator owns (digests, questions, retirement, a summary to its manager). Its message id derives from target, report names, and raw brief, so a retry briefs nobody twice; moved lanes get no prompt. --dry-run prints the validated move, counts, and roster and writes and sends nothing. Output is one JSON document either way. Exit 1 for a cap or bad-subset refusal, 75 for a write or send failure after validation."
     )]
     Delegate(Delegate),
+    /// Move the control tree without losing who reports to whom, or name a team speaker: insert a new root above the current coordinator, move one agent to a new parent, and grant or revoke a lieutenant who may speak for the team
+    #[command(
+        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org speaker grant lieutenant\n  agentctl org speaker list\n  agentctl org speaker revoke lieutenant\n\nThe tree hangs every parentless agent under the designated coordinator, so moving the designation alone would drag unmanaged, stale-token, and cycle-cut reports along. `org move` keeps every effective parent it was not asked to change and pins the explicit edges that make it real; run --dry-run first and read the before and after trees. A team speaker is an explicit grant the root or the owner makes. It is never an ancestry trick, and a new root makes it stale. See `agentctl org move --help` and `agentctl org speaker --help`."
+    )]
+    Org(Org),
     /// Change a registered agent's durable settings: whether it is a standing agent, or which tab views it
     #[command(
         after_help = "Examples:\n  agentctl set reviewer-1 --standing\n  agentctl set reviewer-1 --no-standing\n  agentctl set coordinator --viewer-tab w1:t2\n  agentctl set coordinator --no-viewer-tab\n\nA standing agent rests idle between requests by design, such as a standing reviewer. watch-agents\nsends no idle-without-verdict notice about it; it still reports an approval or permission prompt, a\nguardrail refusal, a dead harness, a stall while working, input queued behind a turn, and owner\nrequests left undelivered. The setting is kept in the agent's record, so it follows the agent through\nrename, restore and revive; list and status show `standing: true`, and a watch-agents pass lists\nstanding agents under \"standing\". Prints the agent, the new setting and the previous one as JSON.\n\n--viewer-tab names the Herdr tab viewing a headless agent (its tail --follow or console tab):\nthe watch tab hygiene ranks that tab with the agent under the owner ordering, so a designated\ncoordinator's or liaison's viewer stays at the front and a worker's viewer ranks as that worker,\nwhere an unnamed viewer tab\nwould sort last as unmanaged. It names a tab only; no pane id is read or changed. tail --follow or\nconsole run inside Herdr records its own tab this way; --no-viewer-tab clears the name."
@@ -149,7 +154,7 @@ enum Commands {
     Purpose(PurposeArgs),
     /// Print the control tree: the designated coordinator at the root and every agent under the agent that manages it, at any depth
     #[command(
-        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator, while a stopped readable manager keeps its children. The direct-report cap counts only resolved in-registry edges in this tree (#3103; #3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6; running or starting records only). created_by is shown\nwhere it differs from managed_by. --json adds token markers (exact values with --show-tokens), edges and each agent's pinned harness process."
+        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator, while a stopped readable manager keeps its children. The direct-report cap counts only resolved in-registry edges in this tree (#3103; #3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6; running or starting records only). created_by is shown\nwhere it differs from managed_by. A current team speaker (#3135, `agentctl org speaker list`) is marked as one, and a stale grant shows as stale with its reason. --json adds token markers (exact values with --show-tokens), edges, each agent's team_speaker row or null, and each agent's pinned harness process."
     )]
     Tree(Tree),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
@@ -610,6 +615,71 @@ struct Delegate {
     /// Print the validated move, counts before and after for both managers, and the roster as one JSON document; write and send nothing, lock files included
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Args)]
+struct Org {
+    #[command(subcommand)]
+    command: OrgCommand,
+}
+
+#[derive(Subcommand)]
+enum OrgCommand {
+    /// Insert a new root above the current coordinator, or move one agent and its subtree to a new parent, keeping every implicit and explicit report
+    #[command(
+        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org move lane-a --under lieutenant --json\n\nText is the default: a summary, the Before and After trees, every write with its reason, warnings, and the read-back line. --json prints one schema agentctl-org-move/v1 document instead, with dry_run, operation, the names involved, before and after tree documents plus parent maps, writes, warnings, the designation before and after, and read_back. Token markers follow --show-tokens.\n\n--dry-run takes no locks and writes nothing at all, lock files, alias pruning, layout migration, the host index, team declarations, and tabs included. A real run re-plans in full under the locks, writes pins first and the designation last, and reads the complete registry back before it lets the locks go. Ambiguous cases refuse by name and change nothing: an unreadable record, a pending rename or revive journal, an unresolved designation, two records answering to a named token, a name that is both a live alias and a live record, a launch-failed new root, and any report the plan would pin over a manager in another registry. Moving that agent itself is explicit and allowed. Stale, malformed, self, and cycle-cut reports are pinned and named with their reason.\n\nThe direct-report cap follows manage for --under, so a destination the move would increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) refuses. Pins and --root only warn, because the old coordinator's effective team did not grow even though its counted span jumps once implicit reports become explicit. restore.json, chat bridges, and watcher units are not changed; restore problems are warnings. Handover is a different command, because it stops the old coordinator. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a partial write failure or a read-back mismatch, each naming the repeat command."
+    )]
+    Move(OrgMove),
+    /// Grant, revoke, or list the lieutenants the root has named to speak for the team
+    #[command(
+        after_help = "Examples:\n  agentctl org speaker grant lieutenant\n  agentctl org speaker list\n  agentctl org speaker revoke lieutenant\n\nGrant and revoke need the proved designated coordinator or the owner console, and they print JSON. A grant names the root generation that made it, so a new root, or the speaker becoming coordinator, makes it not current; the list says why. Eligibility is judged at grant time only. `agentctl tree` shows a current speaker, and a stale grant as stale. Revocation stops new sends and speaker delivery of new arrivals; it does not recall mail already in an outbox."
+    )]
+    Speaker(OrgSpeaker),
+}
+
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("move-form").required(true).args(["root", "name"])))]
+struct OrgMove {
+    /// Agent to move, by name or kept alias, with its whole subtree; needs --under, and the designated coordinator itself moves only through --root
+    #[arg(value_name = "NAME", conflicts_with = "root", requires = "under")]
+    name: Option<String>,
+    /// Insert this registered agent above the current coordinator, which keeps every report it has and then reports to the new root; naming the current coordinator writes nothing
+    #[arg(long, value_name = "NAME", conflicts_with = "under")]
+    root: Option<String>,
+    /// New parent for NAME; a self-move and a descendant at any depth refuse, because either would make a cycle
+    #[arg(long, value_name = "PARENT", requires = "name")]
+    under: Option<String>,
+    /// Print the before and after trees and every write the move would make, taking no locks and writing nothing (default: make the move, then read it back)
+    #[arg(long)]
+    dry_run: bool,
+    /// Print one agentctl-org-move/v1 JSON document instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct OrgSpeaker {
+    #[command(subcommand)]
+    command: OrgSpeakerCommand,
+}
+
+#[derive(Subcommand)]
+enum OrgSpeakerCommand {
+    /// Name a lieutenant who may speak for the team: the proved designated coordinator or the owner console grants it, and the speaker needs a live effective direct report at grant time
+    #[command(
+        after_help = "Example: agentctl org speaker grant lieutenant\n\nThe root itself, a launch-failed record, an agent with no live effective direct reports, and an unresolved or unreadable registry refuse by name, exit 1. A grant that is already current stands as it is, grant id included. Prints the speaker row as JSON, with the previous grant where there was one."
+    )]
+    Grant(Named),
+    /// Take a team-speaker grant away, as the proved designated coordinator or the owner console; mail already in an outbox is not recalled
+    #[command(
+        after_help = "Example: agentctl org speaker revoke lieutenant\n\nRevoking an agent with no grant writes nothing and reports revoked false. The owner may still revoke when no coordinator resolves, because a grant whose root is gone must not be stuck. Prints JSON with the previous row."
+    )]
+    Revoke(Named),
+    /// Print schema agentctl-team-speakers/v1 as JSON: the registry, the coordinator, and every speaker with its grant and whether it is current, with no raw token anywhere
+    #[command(
+        after_help = "Example: agentctl org speaker list\n\nThis is the resolved view agent-teams shells, in the spirit of `coordinator show`, so it takes no locks and writes nothing. No designation lists every grant as not current rather than erroring. An incomplete registry refuses instead of answering for the records it happened to read."
+    )]
+    List,
 }
 
 #[derive(Args)]
@@ -6016,6 +6086,12 @@ fn writes_registry(command: &Commands) -> bool {
         }
         Commands::Revive(value) => !value.dry_run,
         Commands::Delegate(value) => !value.dry_run,
+        // A dry-run move and the speaker list write nothing, layout
+        // migration included; a real move and grant or revoke write.
+        Commands::Org(value) => match &value.command {
+            OrgCommand::Move(value) => !value.dry_run,
+            OrgCommand::Speaker(value) => !matches!(value.command, OrgSpeakerCommand::List),
+        },
         Commands::RetireStaleRegistration(value) => !value.dry_run,
         // prune-index is host-wide, like services prune: preview or apply,
         // it must not auto-migrate the caller's registry as a side effect.
@@ -8471,6 +8547,44 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             print_direct_report_warnings(&result, "warnings");
             result
         }
+        Commands::Org(value) => match value.command {
+            OrgCommand::Move(value) => {
+                let request = match (value.root, value.name, value.under) {
+                    (Some(root), _, _) => crate::subagents::OrgMoveRequest::Root(root),
+                    (_, Some(agent), Some(parent)) => {
+                        crate::subagents::OrgMoveRequest::Under { agent, parent }
+                    }
+                    _ => unreachable!("the parser requires one move form"),
+                };
+                let result = manager.org_move(&request, value.dry_run)?;
+                if !value.dry_run {
+                    if let Some(root) = result["root"].as_str().filter(|_| {
+                        result["operation"] == "root"
+                            && result["root"] != result["previous_coordinator"]
+                    }) {
+                        // As `coordinator set` does, after the locks and
+                        // the read-back: a tab move is best-effort and
+                        // never part of the registry decision.
+                        manager.bring_coordinator_tab_forward(root, tab_socket);
+                    }
+                }
+                if value.json {
+                    write_json(&result).map_err(Failure::Output)?;
+                } else {
+                    print!("{}", crate::subagents::render_org_move(&result));
+                }
+                return Ok(0);
+            }
+            OrgCommand::Speaker(value) => match value.command {
+                OrgSpeakerCommand::Grant(agent) => {
+                    manager.org_speaker_grant(&agent.name, crate::console::authenticate())?
+                }
+                OrgSpeakerCommand::Revoke(agent) => {
+                    manager.org_speaker_revoke(&agent.name, crate::console::authenticate())?
+                }
+                OrgSpeakerCommand::List => manager.org_speaker_list()?,
+            },
+        },
         Commands::Tree(value) => {
             let tree = manager.tree()?;
             if value.json {
@@ -15651,6 +15765,116 @@ fn coordinator_prune_index_parses_writes_no_registry_and_documents_its_proof() {
         let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
         for needle in needles {
             assert!(flat.contains(needle), "help lacks {needle}: {flat}");
+        }
+    }
+}
+
+#[test]
+fn org_move_and_speaker_parse_write_the_right_things_and_document_themselves() {
+    let root =
+        Cli::try_parse_from(["agentctl", "org", "move", "--root", "liaison", "--dry-run"]).unwrap();
+    assert!(matches!(
+        root.command,
+        Some(Commands::Org(Org {
+            command: OrgCommand::Move(OrgMove { dry_run: true, .. })
+        }))
+    ));
+    assert!(Cli::try_parse_from([
+        "agentctl",
+        "org",
+        "move",
+        "lane-a",
+        "--under",
+        "lieutenant",
+        "--json"
+    ])
+    .is_ok());
+    for verb in ["grant", "revoke"] {
+        assert!(Cli::try_parse_from(["agentctl", "org", "speaker", verb, "lieutenant"]).is_ok());
+    }
+    assert!(Cli::try_parse_from(["agentctl", "org", "speaker", "list"]).is_ok());
+    for bad in [
+        vec!["agentctl", "org", "move"],
+        vec!["agentctl", "org", "move", "lane-a"],
+        vec!["agentctl", "org", "move", "lane-a", "--root", "liaison"],
+        vec![
+            "agentctl", "org", "move", "--root", "liaison", "--under", "coord",
+        ],
+        vec!["agentctl", "org", "speaker", "list", "lieutenant"],
+    ] {
+        assert!(Cli::try_parse_from(bad.clone()).is_err(), "{bad:?}");
+    }
+    fn org(command: OrgCommand) -> Commands {
+        Commands::Org(Org { command })
+    }
+    let mv = |dry_run| {
+        org(OrgCommand::Move(OrgMove {
+            name: None,
+            root: Some("liaison".to_owned()),
+            under: None,
+            dry_run,
+            json: false,
+        }))
+    };
+    assert!(!writes_registry(&mv(true)), "a dry run must not migrate");
+    assert!(writes_registry(&mv(false)));
+    for command in [
+        OrgSpeakerCommand::Grant(Named {
+            name: "lieutenant".to_owned(),
+        }),
+        OrgSpeakerCommand::Revoke(Named {
+            name: "lieutenant".to_owned(),
+        }),
+    ] {
+        assert!(writes_registry(&org(OrgCommand::Speaker(OrgSpeaker {
+            command
+        }))));
+    }
+    assert!(!writes_registry(&org(OrgCommand::Speaker(OrgSpeaker {
+        command: OrgSpeakerCommand::List,
+    }))));
+    for (arguments, needles) in [
+        (
+            &["agentctl", "org", "--help"][..],
+            &[
+                "org move --root liaison --dry-run",
+                "never an ancestry trick",
+            ][..],
+        ),
+        (
+            &["agentctl", "org", "move", "--help"][..],
+            &[
+                "agentctl-org-move/v1",
+                "--dry-run takes no locks and writes nothing at all",
+                "direct_report_cap",
+                "restore.json, chat bridges, and watcher units are not changed",
+                "75 for a partial write failure",
+                "Text is the default",
+            ][..],
+        ),
+        (
+            &["agentctl", "org", "speaker", "--help"][..],
+            &[
+                "does not recall mail already in an outbox",
+                "grant time only",
+            ][..],
+        ),
+        (
+            &["agentctl", "org", "speaker", "list", "--help"][..],
+            &["agentctl-team-speakers/v1", "no raw token"][..],
+        ),
+        (&["agentctl", "tree", "--help"][..], &["team speaker"][..]),
+    ] {
+        let help = Cli::try_parse_from(arguments.iter().copied())
+            .err()
+            .unwrap()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+            assert!(
+                flat.contains(needle),
+                "{arguments:?} help lacks {needle}: {flat}"
+            );
         }
     }
 }

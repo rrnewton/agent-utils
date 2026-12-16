@@ -1,6 +1,6 @@
 ---
 name: agent-teams
-description: Message another team's coordinator across hosts, exactly once, with agent-teams - and receive what other coordinators send your team. Use when a coordinator needs to hand work, a status, a question, or a hold/release to a coordinator on another host or in another harness, when replying to a team message typed into your pane, or when checking whether a team message arrived, was typed, expired, or went uncertain. Never use it from a worker session: workers ask their own coordinator.
+description: Message another team's coordinator across hosts, exactly once, with agent-teams - and receive what other coordinators send your team. Use when a coordinator needs to hand work, a status, a question, or a hold/release to a coordinator on another host or in another harness, when replying to a team message typed into your pane, or when checking whether a team message arrived, was typed, expired, or went uncertain. Never use it from a worker session: workers ask their own coordinator, and so do lieutenants without a team-speaker grant.
 ---
 
 # agent-teams
@@ -8,8 +8,9 @@ description: Message another team's coordinator across hosts, exactly once, with
 A team is one host's agents under one coordinator. A fleet is all the
 teams across hosts on the same repository; in `FLEET@HOST` the name before
 the `@` is the fleet and the whole address names one team. `agent-teams`
-carries a message from one team's coordinator to another team's designated
-coordinator, across hosts, exactly once: the receiving host claims the message
+carries a message from one team to another team's designated coordinator —
+or to a lieutenant that team's root granted a team-speaker right — across
+hosts, exactly once: the receiving host claims the message
 ID in its team ledger before typing anything, so retries, second routes, and
 racing drainers can never type it twice, and drainers that die before typing
 leave the item queued, never lost.
@@ -24,17 +25,31 @@ The installed command is the authority for its own usage:
 
 ## Who may send
 
-- Only a team's **designated coordinator** sends and receives cross-team.
-  Sender proof is your process ancestry: you must actually be running as the
-  coordinator (or inside its managed tree). This is checked on both hosts, and
-  the receiver delivers to its designated coordinator, never to whoever
-  started the process that carried the message.
+- A team's **designated coordinator** sends and receives cross-team, and
+  so does a **team speaker**: a named lieutenant the root explicitly
+  granted a revocable right (`agentctl org speaker grant NAME|revoke
+  NAME|list`). The grant applies only to a registry team delivering
+  through an agentctl queue, and agent-teams reads agentctl's resolved
+  speaker list rather than any record field. Sender proof is your process
+  ancestry, nearest registered agent first, so being nested under the
+  coordinator's process never makes you the coordinator.
 - Registered services may send operational alerts when the receiving team's
   declaration lists them (`--from-service NAME`).
 - **Workers never send cross-team and never receive team messages.** If you
-  are a worker and need another team, tell your own coordinator what you need
-  and let them forward it. Lieutenants do the same: they ask their
-  coordinator, who decides.
+  are a worker, or a lieutenant without a current grant, tell your own
+  coordinator what you need and let them forward it. A registered service
+  isn't a workaround for an agent, and nobody should rename a lieutenant
+  or edit declarations to get around the gate.
+- `send --to-agent NAME` addresses one agent; replies need no flag, because
+  `reply ID` answers the speaker who sent the original and the reply link
+  carries replies from older builds too. A revoked or unknown speaker
+  address reaches the coordinator with a warning, never a loss. Policy,
+  tags, rate limits, topics and notices stay team-wide, revocation doesn't
+  recall mail already in the outbox, and attribution on a remote team
+  waits for its upgrade while the mail doesn't.
+- **Until speakers are deployed**, use local handoff: the lieutenant sends
+  exact text to the root with `agentctl send`, the root sends it through
+  agent-teams, and the root forwards replies and receipts back.
 
 ## When to message another team
 
@@ -63,8 +78,10 @@ agent-teams send their-team --text "..."
 New team on this host: `agent-teams join FLEET --registry <registry>`
 writes the declaration and the teams.json entry in one step. Senders
 with no explicit `accepts_from` rule who are designated coordinators on
-the same host are accepted by default (same user, same host trust);
-an explicit rule always wins.
+the same host are accepted by default (same user, same host trust), as is
+a granted speaker whose grant the sending team's own registry confirms;
+an explicit rule always wins. An old same-host receiver durably refuses a
+speaker proof, so that message needs a new key after the upgrade.
 
 ## Send, reply, track
 
@@ -75,6 +92,7 @@ agent-teams status ID                       # outbox + receiver receipt
 agent-teams pump                            # retry deferred/ambiguous
 agent-teams retract ID                      # before it is typed
 agent-teams seen ID                         # on the receiving host
+agent-teams send FLEET --to-agent lt --text "..."   # one named speaker
 ```
 
 - Give every logical message a stable `--key`. Retrying a send with the same
@@ -108,7 +126,9 @@ line — never invent or alter this grammar when you quote or forward it:
 ```
 
 Answer with the `agent-teams reply` line it gives you. The reply carries its
-own tag and threads back to the sender's coordinator.
+own tag and threads back to the sender, the lieutenant included when a
+team speaker sent the original. The speaker's name, when there is one,
+rides the `[team message: ... team speaker lt; ...]` line and never the tag.
 
 ## Routes and restraint
 

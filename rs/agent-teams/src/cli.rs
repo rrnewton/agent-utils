@@ -1,7 +1,7 @@
 //! Command-line entry point: argument parsing, help, and dispatch.
 
-use crate::deliver::deliverer_for;
-use crate::envelope::{build_envelope, derived_key, message_id, team_tag};
+use crate::deliver::deliverer_for_envelope;
+use crate::envelope::{build_envelope, derived_key, message_id_with_agents, team_tag};
 use crate::jsonfile::{read_json, write_json_atomic, DataError};
 use crate::ledger::{
     accept, fence, list_entries, read_entry, receipt, retract, AcceptContext, PeerAuth,
@@ -34,9 +34,13 @@ agent-teams: message another team's coordinator, across hosts, exactly once
 A team is one host's agents under one coordinator. A fleet is all the
 teams across hosts on the same repository; in `FLEET@HOST` the name before
 the `@` is the fleet and the whole address names one team. Only a team's
-coordinator (proved by process ancestry) or a registered service may send, and
-only to another team's coordinator. Every route ends at the receiving host's
-own `agent-teams accept`, which claims the message ID in that team's ledger
+coordinator, a lieutenant the root granted a revocable team-speaker right
+(`agentctl org speaker grant NAME`, registry teams with an agentctl queue
+only), or a registered service may send; all of them are proved from the
+process ancestry, nearest registered agent first. Mail goes to the other
+team's coordinator, or to a current team speaker when it names one. Every
+route ends at the receiving host's own `agent-teams accept`, which claims
+the message ID in that team's ledger
 before handing it to a local deliverer, so retries and second routes cannot
 deliver twice. Command/flag names, teams.json keys, teams.d paths and
 JSON team fields keep their historical names.
@@ -77,7 +81,14 @@ MESSAGING
   send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
       [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
       [--kind info|request|hold|resume] [--private] [--from-service NAME]
-      [--from-team FLEET] [--queue-anyway] [--json]
+      [--from-team FLEET] [--to-agent NAME] [--queue-anyway] [--json]
+                                       --to-agent NAME addresses one agent at
+                                       the destination; the receiver delivers
+                                       to that person only when they are a
+                                       current team speaker, and otherwise to
+                                       the coordinator with a warning line.
+                                       Example: agent-teams send sim
+                                       --to-agent lt --text 'Can sim land?'
                                        The sender team's declaration may allow-list
                                        destinations (may_send_to: fleet or fleet@host);
                                        refused destinations name the allowed front door.
@@ -86,8 +97,12 @@ MESSAGING
                                        outbox messages or one over 15 minutes old;
                                        --queue-anyway overrides it. A same-key
                                        retry is answered before this check.
-  reply ID (--file FILE | --text TEXT) [--key KEY] [--queue-anyway] [--json]
-  retract ID [--json]
+  reply ID (--file FILE | --text TEXT) [--key KEY] [--to-agent NAME]
+      [--queue-anyway] [--json]
+                                       Answers the sender's team, and the team
+                                       speaker who sent the original when one
+                                       did; --to-agent only overrules that.
+  retract ID [--json]                  Tombstones the recorded recipient queue.
   status ID [--json]                   One message, from the outbox and receipts;
                                        delivery_outcome is pending, delivered,
                                        possibly_submitted or failed.
@@ -380,6 +395,7 @@ fn positional(args: &[String]) -> Vec<String> {
         "--kind",
         "--from-service",
         "--from-team",
+        "--to-agent",
         "--wait",
         "--team",
         "--registry",
@@ -1555,13 +1571,27 @@ fn service_team(
         })
 }
 
-/// Prove the sender for `send`/`reply`: the root coordinator of a declared
-/// team on this host, or a registered service. Lieutenants are refused.
+/// Who proved themselves for one send: the team, and the person
+/// beside it when a team speaker sent (#3135 org-move-team-speaker).
+struct ProvedSender {
+    /// The sending team, or `service:NAME`.
+    sender: String,
+    /// Proof string for the envelope.
+    proof_kind: String,
+    /// The sending team's declaration.
+    own: Declaration,
+    /// `(agent, grant_id)` for a team speaker; nobody else has one.
+    speaker: Option<(String, String)>,
+}
+
+/// Prove the sender for `send`/`reply`: the root coordinator of a
+/// declared team on this host, a lieutenant that root granted a
+/// current team-speaker right, or a registered service.
 fn prove_sender(
     globals: &Globals,
     teams: &TeamsFile,
     args: &[String],
-) -> Result<(String, String, Declaration), DataError> {
+) -> Result<ProvedSender, DataError> {
     if let Some(service) = flag_value(args, "--from-service") {
         let host = teams.hosts.get(&globals.host);
         let entry = host.and_then(|h| h.services.get(&service)).ok_or_else(|| {
@@ -1626,11 +1656,12 @@ fn prove_sender(
                     ),
                 )
             })?;
-        return Ok((
-            format!("service:{service}"),
-            "service-unit".to_string(),
+        return Ok(ProvedSender {
+            sender: format!("service:{service}"),
+            proof_kind: "service-unit".to_string(),
             own,
-        ));
+            speaker: None,
+        });
     }
     let wanted = flag_value(args, "--from-team");
     let declarations = load_declarations(&globals.state)?;
@@ -1639,20 +1670,33 @@ fn prove_sender(
         if wanted.as_deref().is_some_and(|w| w != team) {
             continue;
         }
-        let registry = declaration
-            .deliverer
-            .get("registry")
-            .and_then(Value::as_str)
-            .map(crate::jsonfile::expand_home);
-        match sender_standing(&declaration.designation, registry.as_deref()) {
+        let registry = crate::proof::declaration_registry(&declaration);
+        match sender_standing(&declaration, registry.as_deref()) {
             SenderStanding::Coordinator => {
-                return Ok((team, "harness-ancestry".to_string(), declaration));
+                return Ok(ProvedSender {
+                    sender: team,
+                    proof_kind: "harness-ancestry".to_string(),
+                    own: declaration,
+                    speaker: None,
+                });
             }
-            SenderStanding::NotCoordinator { agent, lieutenant } => {
-                refused = Some(format!(
-                    "refused: sender-not-coordinator (you are {agent}{}; ask your coordinator)",
-                    if lieutenant { ", a lieutenant" } else { "" }
-                ));
+            SenderStanding::Speaker { agent, grant_id } => {
+                return Ok(ProvedSender {
+                    sender: team,
+                    // Direct routes print the proof, so even an old
+                    // receiver's coordinator can see a speaker sent it.
+                    proof_kind: "team-speaker".to_string(),
+                    own: declaration,
+                    speaker: Some((agent, grant_id)),
+                });
+            }
+            SenderStanding::NotCoordinator { reason, .. }
+            | SenderStanding::Ambiguous { reason } => {
+                // Another declared team may still prove this caller;
+                // the first real refusal is the one worth keeping.
+                if refused.is_none() {
+                    refused = Some(format!("refused: sender-not-coordinator ({reason})"));
+                }
             }
             SenderStanding::Unknown => {}
         }
@@ -1660,7 +1704,11 @@ fn prove_sender(
     Err(err(
         "refused",
         refused.unwrap_or_else(|| {
-            "refused: sender-not-coordinator (no declared team's coordinator is in this process ancestry; ask your coordinator)".to_string()
+            "refused: sender-not-coordinator (no declared team's coordinator or granted \
+             team speaker is in this process ancestry; a team-speaker grant is consulted \
+             only for a registry designation with an agentctl-queue deliverer; ask your \
+             coordinator)"
+                .to_string()
         }),
     ))
 }
@@ -2054,7 +2102,27 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let body = read_body(args)?;
     let teams = globals.load_teams()?;
     let routes = globals.load_routes()?;
-    let (sender, proof_kind, own) = prove_sender(globals, &teams, args)?;
+    let ProvedSender {
+        sender,
+        proof_kind,
+        own,
+        speaker,
+    } = prove_sender(globals, &teams, args)?;
+    let from_agent = speaker.as_ref().map(|(agent, _)| agent.as_str());
+    // One named agent at the destination, when asked for. The name is
+    // only shaped here; whether that person is a current team speaker
+    // is the receiving host's judgement, made against its own registry.
+    let to_agent = match flag_value(args, "--to-agent") {
+        Some(name)
+            if name.is_empty() || name.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            return Err(err(
+                "usage",
+                "--to-agent needs one agent name, with no spaces or controls",
+            ));
+        }
+        other => other,
+    };
     let from_team = sender
         .strip_prefix("service:")
         .map(|name| format!("svc.{name}"))
@@ -2105,9 +2173,25 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     if has_flag(args, "--again") {
         key = format!("{key}~{}", now_unix());
     }
-    let id = message_id(&sender, &globals.host, &addressed_to, &key);
-    // Same key, same body is a retry; different body is a conflict.
-    if let Some(existing) = find_by_key(&globals.state, &addressed_to, &key) {
+    let id = message_id_with_agents(
+        &sender,
+        &globals.host,
+        &addressed_to,
+        &key,
+        from_agent,
+        to_agent.as_deref(),
+    );
+    // Same identity and key, same body is a retry; different body is a
+    // conflict. The agents involved are part of the identity, so a
+    // lieutenant's identical message is never the coordinator's retry.
+    if let Some(existing) = find_by_key(
+        &globals.state,
+        &sender,
+        &addressed_to,
+        &key,
+        from_agent,
+        to_agent.as_deref(),
+    ) {
         let existing_body = existing["envelope"]["body"].as_str().unwrap_or_default();
         if existing_body != body {
             return Err(err(
@@ -2200,6 +2284,9 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     // stays in `from`.
     let declared = sender.starts_with("service:").then_some(own.team.as_str());
     envelope["reply_to"]["team"] = json!(crate::envelope::reply_team(&from_team, declared));
+    // Speaker fields are additive and absent otherwise (#3135), and
+    // they are stamped before signing so `relay.sig4` covers them.
+    crate::envelope::stamp_agent_fields(&mut envelope, from_agent, to_agent.as_deref());
     // Signed identity is the default once this team@host has a key
     // (created by `relay keygen` or `relay announce`): envelopes then
     // carry its signature, and the seed never leaves this host's state.
@@ -2208,15 +2295,25 @@ fn cmd_send(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     if crate::relay::own_public_key(&globals.state, &from_team, &globals.host).is_some() {
         let _ = crate::relay::sign_envelope(&globals.state, &mut envelope);
     }
-    let proof = json!({
+    let mut proof = json!({
         "sender": sender, "proof": proof_kind, "host": globals.host,
         "pid": std::process::id(), "at": format_rfc3339_ms(now_ms),
     });
+    if let Some((agent, grant_id)) = &speaker {
+        // The local record reply routing trusts (#3135): this host
+        // proved this person under this grant, whatever a later
+        // envelope claims about itself.
+        proof["agent"] = json!(agent);
+        proof["grant_id"] = json!(grant_id);
+    }
     let mut outbox_entry = write_outbox(&globals.state, &envelope, &addressed_to, &proof)?;
     // Local undeliverable pre-flight (#721): never walk a route to a local
     // declaration whose delivery target is missing or archived; say so
     // loudly and keep the message in the outbox for retry after the fix.
-    if entry.host == globals.host {
+    // The health it reads is the coordinator's, so mail addressed to one
+    // agent skips it: the receiver checks the queue it actually routes
+    // to, and a missing coordinator must not strand a lieutenant.
+    if entry.host == globals.host && to_agent.is_none() {
         if let Ok(declarations) = load_declarations(&globals.state) {
             if let Some((_, _, declaration)) = declarations.iter().find(|(t, _, _)| t == &to_team) {
                 let health = crate::health::evaluate(declaration);
@@ -2352,6 +2449,24 @@ fn cmd_reply(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     send_args.extend(["--kind".into(), "reply".into()]);
     let key = flag_value(args, "--key").unwrap_or_else(|| format!("reply:{id}"));
     send_args.extend(["--key".into(), key, "--in-reply-to".into(), id.clone()]);
+    // A speaker's message is answered to the speaker (#3135), while
+    // `in_reply_to` above keeps carrying the link an older build's
+    // reply would be routed by. Agent fields a valid sig4 does not
+    // prove steer nothing here either. An explicit --to-agent wins.
+    let original_speaker = crate::relay::agent_fields_trusted(&original)
+        .then(|| {
+            crate::envelope::reply_to_agent(&original)
+                .or_else(|| {
+                    (original["from"]["role"].as_str() == Some("team-speaker"))
+                        .then(|| crate::envelope::from_agent(&original))
+                        .flatten()
+                })
+                .map(str::to_string)
+        })
+        .flatten();
+    if let Some(agent) = flag_value(args, "--to-agent").or(original_speaker) {
+        send_args.extend(["--to-agent".into(), agent]);
+    }
     if let Some(from_team) = flag_value(args, "--from-team") {
         send_args.extend(["--from-team".into(), from_team]);
     }
@@ -2384,10 +2499,15 @@ fn cmd_retract(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
             .find(|(t, _, _)| t == to_team)
             .ok_or_else(|| err("unknown", format!("no declaration for team {to_team}")))?;
         let ledger_path = crate::ledger::entry_path(&globals.state, to_team, &id);
-        let deliverer = deliverer_for(
+        // The recorded target, so the tombstone lands in the queue
+        // that holds the message — a speaker's as readily as the
+        // coordinator's (#3135).
+        let (deliverer, _warning) = deliverer_for_envelope(
+            &globals.state,
             declaration,
             &globals.state.join("teams.d").join(to_team),
             &ledger_path,
+            envelope,
         )?;
         let answer = retract(&globals.state, to_team, &id, deliverer.as_ref())?;
         println!("{id}: {}", answer["outcome"].as_str().unwrap_or("?"));
@@ -3438,10 +3558,12 @@ fn cmd_accept(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         &team_name,
         &crate::envelope::delivered_id(&envelope),
     );
-    let deliverer = deliverer_for(
+    let (deliverer, routing_warning) = deliverer_for_envelope(
+        &globals.state,
         declaration,
         &globals.state.join("teams.d").join(&team_name),
         &ledger_path,
+        &envelope,
     )?;
     let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");
     let ctx = AcceptContext {
@@ -3453,6 +3575,7 @@ fn cmd_accept(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         peer_host: &globals.host,
         peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
+        routing_warning,
     };
     let answer = accept(&ctx, &envelope, deliverer.as_ref())?;
     println!("{}", serde_json::to_string_pretty(&answer.to_json())?);

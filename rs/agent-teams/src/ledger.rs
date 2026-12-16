@@ -176,6 +176,12 @@ pub struct AcceptContext<'a> {
     /// applies, because a relay peer's asserted `from.host` must not turn
     /// it into a local coordinator.
     pub via_chat_relay: bool,
+    /// Why this envelope was not delivered to the speaker it named
+    /// (#3135 org-move-team-speaker), from the envelope-aware
+    /// deliverer constructor. Rendered as a warning line under the
+    /// tag, so a revoked, unknown or unverifiable speaker address
+    /// reaches the coordinator loudly rather than being lost.
+    pub routing_warning: Option<String>,
 }
 
 /// The answer `accept` gives.
@@ -292,9 +298,13 @@ struct DeliveryWarnings {
 }
 
 impl DeliveryWarnings {
-    fn from_body_warning(body_warning: Option<&str>) -> Self {
+    fn from_body_warning(routing_warning: Option<&str>, body_warning: Option<&str>) -> Self {
+        // The routing warning leads: who this was meant for matters
+        // before anything about its body (#3135).
+        let mut under: Vec<String> = routing_warning.map(str::to_string).into_iter().collect();
+        under.extend(body_warning.map(str::to_string));
         DeliveryWarnings {
-            under: body_warning.map(str::to_string).into_iter().collect(),
+            under,
             ..Default::default()
         }
     }
@@ -701,6 +711,43 @@ fn accepts_from_refusal(
     )
 }
 
+/// Whether a `team-speaker` proof from this host is one the sending
+/// team's own registry still grants (#3135 org-move-team-speaker).
+///
+/// The proof string alone proves nothing here, and it does not have
+/// to: the sending team's declaration on this host names its
+/// registry, so agentctl can be asked for that registry's resolved
+/// speakers and the named person checked against the answer. The
+/// agent fields must also be trustworthy in themselves, since a
+/// signed envelope with its `sig4` stripped could name anyone. Any
+/// failure — no declaration, a team without speaker queues, an
+/// agentctl too old to answer, a grant since revoked — simply leaves
+/// the same-host default closed, as it was for every speaker before.
+fn same_host_speaker(ctx: &AcceptContext<'_>, envelope: &Value, sender: &str) -> bool {
+    if envelope["from"]["proof"].as_str() != Some("team-speaker")
+        || envelope["from"]["role"].as_str() != Some("team-speaker")
+        || !crate::relay::agent_fields_trusted(envelope)
+    {
+        return false;
+    }
+    let Some(agent) = crate::envelope::from_agent(envelope) else {
+        return false;
+    };
+    let Ok(declarations) = crate::proof::load_declarations(ctx.state) else {
+        return false;
+    };
+    let Some((_, _, declaration)) = declarations.iter().find(|(team, _, _)| team == sender) else {
+        return false;
+    };
+    if !crate::proof::speaker_eligible(declaration) {
+        return false;
+    }
+    let Some(registry) = crate::proof::declaration_registry(declaration) else {
+        return false;
+    };
+    crate::proof::team_speakers(&registry).is_ok_and(|speakers| speakers.current(agent).is_some())
+}
+
 /// Accept one envelope on this host. Claims the ID in the ledger before any
 /// hand-over; a second arrival returns the recorded state.
 pub fn accept(
@@ -996,6 +1043,24 @@ fn accept_checked_with(
                 findings: Vec::new(),
             });
         }
+        // The recorded target outranks the deliverer this arrival was
+        // routed with (#3135). Every caller already routes through
+        // `deliverer_for_envelope`, which honours the ledger first;
+        // rebuilding here too closes the race where another arrival
+        // claimed the ID between that routing and this lock, so
+        // recovery and nudges can never reach a different queue.
+        let recorded = crate::deliver::recorded_deliverer(
+            ctx.state,
+            ctx.declaration,
+            &ctx.state.join("teams.d").join(team),
+            &entry_path(ctx.state, team, &id),
+            envelope,
+        )
+        .filter(|(rebuilt, _)| rebuilt.target() != deliverer.target());
+        let (deliverer, routing_warning) = match &recorded {
+            Some((rebuilt, warning)) => (rebuilt.as_ref(), warning.as_deref()),
+            None => (deliverer, ctx.routing_warning.as_deref()),
+        };
         // A crashed claim is recovered here (and in drain), never in receipt.
         // While the claimer is still alive this is a concurrent hand-over,
         // not a crash: report `claimed` and let the owner finish it.
@@ -1023,7 +1088,7 @@ fn accept_checked_with(
             // A claim whose not_after passed before its recovery was set `expired` and never
             // delivered (#2420 R4): it is recovered late, with the late warning first. Its
             // ledger entry exists, so a replay is ruled out whatever the age.
-            let mut warnings = DeliveryWarnings::from_body_warning(body_warning);
+            let mut warnings = DeliveryWarnings::from_body_warning(routing_warning, body_warning);
             warnings.proof_note = relay_proof.clone();
             if let Some(warning) = &peer_id_warning {
                 warnings.head.push(warning.clone());
@@ -1122,7 +1187,10 @@ fn accept_checked_with(
     if !ctx.declaration.accepts(&sender, from_host, kind) {
         // Same-host default: a sender with no explicit rule is accepted
         // when it is another team's designated coordinator on THIS host,
-        // proved by harness ancestry, at its own registered address.
+        // proved by harness ancestry, at its own registered address —
+        // or, since #3135, a lieutenant of such a team whose grant the
+        // sending team's own registry still confirms (see
+        // `same_host_speaker`; the proof string alone never suffices).
         // Trust model: same user, same host - such a coordinator could
         // already type into this pane by hand; the ledger still claims
         // the ID and every other policy (size, ttl, rate) still applies.
@@ -1131,13 +1199,14 @@ fn accept_checked_with(
         // one whose host is malformed (#779): a typo'd host fails closed
         // instead of reopening this default.
         let explicit = ctx.declaration.has_accept_rule_for(&sender);
-        let same_host_coordinator = !explicit
+        let same_host_default = !explicit
             && relay.is_none()
             && !ctx.via_chat_relay
-            && envelope["from"]["proof"].as_str() == Some("harness-ancestry")
             && envelope["from"]["host"].as_str() == Some(ctx.this_host)
-            && crate::hostindex::live_coordinator_for_team(&sender).is_some();
-        if !same_host_coordinator {
+            && crate::hostindex::live_coordinator_for_team(&sender).is_some()
+            && (envelope["from"]["proof"].as_str() == Some("harness-ancestry")
+                || same_host_speaker(ctx, envelope, &sender));
+        if !same_host_default {
             return refuse(
                 "refused",
                 accepts_from_refusal(ctx.declaration, &sender, from_host, kind, team),
@@ -1148,7 +1217,8 @@ fn accept_checked_with(
     // Policy and freshness checks past this point never refuse the message (#2420
     // relay-never-lossy, owner decision 2026-11-27: a warning at most, never a lossy
     // transport); each failed check is one short warning on the delivered text.
-    let mut warnings = DeliveryWarnings::from_body_warning(body_warning);
+    let mut warnings =
+        DeliveryWarnings::from_body_warning(ctx.routing_warning.as_deref(), body_warning);
     warnings.proof_note = relay_proof;
     if let Some(warning) = &peer_id_warning {
         warnings.head.push(warning.clone());
@@ -1265,7 +1335,13 @@ fn accept_checked_with(
             "kind": target.kind,
             "queue_dir": target.queue_dir.map(|p| p.to_string_lossy().into_owned()),
             "inbox_dir": target.inbox_dir.map(|p| p.to_string_lossy().into_owned()),
+            // The agent beside the queue (#3135): recovery, nudges,
+            // late parts and retract rebuild this target, so a claim
+            // can never be retyped into another agent's queue after a
+            // revocation or a coordinator handover.
+            "agent": target.agent,
         },
+        "routing_warning": ctx.routing_warning,
         "recorded_at": format_rfc3339_ms(now_ms),
         "envelope": envelope,
     });
@@ -1859,7 +1935,7 @@ pub fn reconcile_queue_delivery(state: &Path, team: &str, id: &str) -> Option<St
             if confirmed {
                 (
                     "delivered",
-                    "typed into the coordinator's pane (queue item processed)".to_string(),
+                    "typed into the recipient pane (queue item processed)".to_string(),
                 )
             } else {
                 // No confirmation: never call it delivered. An item that
@@ -1942,11 +2018,11 @@ pub fn reconcile_queue_delivery(state: &Path, team: &str, id: &str) -> Option<St
         }
         Some((queue_dir, MessageState::Pending)) if in_archive(&queue_dir) => (
             "stranded",
-            "stranded: item left pending in an archived coordinator queue; never typed".to_string(),
+            "stranded: item left pending in an archived recipient queue; never typed".to_string(),
         ),
         Some((queue_dir, MessageState::Inflight)) if in_archive(&queue_dir) => (
             "stranded",
-            "stranded: item left inflight in an archived coordinator queue; never confirmed typed"
+            "stranded: item left inflight in an archived recipient queue; never confirmed typed"
                 .to_string(),
         ),
         Some(_) => {
@@ -1963,7 +2039,7 @@ pub fn reconcile_queue_delivery(state: &Path, team: &str, id: &str) -> Option<St
             }
             (
                 "stranded",
-                "stranded: recorded coordinator queue is gone and no current or archived queue holds the item"
+                "stranded: recorded recipient queue is gone and no current or archived queue holds the item"
                     .to_string(),
             )
         }
@@ -2295,6 +2371,7 @@ mod tests {
                 kind: self.kind().to_string(),
                 queue_dir: Some(self.0.clone()),
                 inbox_dir: None,
+                agent: None,
             }
         }
         fn handover(&self, _id: &str, _envelope: &Value, _rendered: &str) -> Handover {

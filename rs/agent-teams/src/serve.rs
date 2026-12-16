@@ -2,7 +2,7 @@
 //! (design sections 7, 8.3 and 10.2). Verification happens here, on the
 //! receiving host, at delivery time.
 
-use crate::deliver::deliverer_for;
+use crate::deliver::deliverer_for_envelope;
 use crate::jsonfile::DataResult;
 use crate::ledger::{accept, receipt, AcceptContext, PeerAuth};
 use crate::proof::{coordinator_liveness, load_declarations, CoordinatorLiveness};
@@ -164,7 +164,8 @@ fn handle_accept(
     let ledger_path =
         crate::ledger::entry_path(state, to_team, &crate::envelope::delivered_id(envelope));
     let team_state_dir = state.join("teams.d").join(to_team);
-    let deliverer = deliverer_for(declaration, &team_state_dir, &ledger_path)?;
+    let (deliverer, routing_warning) =
+        deliverer_for_envelope(state, declaration, &team_state_dir, &ledger_path, envelope)?;
     let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");
     let proof_note = format!("sender proved on {peer} ({proof})");
     // The ledger reads the whole relay trace (#3115); serve only says
@@ -178,6 +179,7 @@ fn handle_accept(
         peer_host: peer,
         peer_auth,
         via_chat_relay: false,
+        routing_warning,
     };
     let answer = accept(&ctx, envelope, deliverer.as_ref())?;
     Ok(answer.to_json())
