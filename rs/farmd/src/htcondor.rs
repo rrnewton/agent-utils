@@ -882,6 +882,13 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
             "empty-mount-scheduler-unproven: profile {name} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in its wrapper"
         ));
     }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| p.executor.seccomp == "unconfined")
+    {
+        return Err(format!("seccomp-scheduler-unproven: profile {name} names unconfined seccomp; HTCondor is the untrusted tier and dropping a syscall filter isn't proven there"));
+    }
     if cfg.labels.iter().any(|l| !safe_id(l)) {
         return Err(format!(
             "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
@@ -2031,6 +2038,9 @@ fn wrapper_run(
             "empty-mount-scheduler-unproven: profile {} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in this wrapper",
             job.spec.profile
         ));
+    }
+    if profile.executor.seccomp == "unconfined" {
+        return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; HTCondor is the untrusted tier and dropping a syscall filter isn't proven in this wrapper", job.spec.profile));
     }
     // After the profile's own refusals, deliberately: an identity
     // requires a governor, so checking the governor first would make

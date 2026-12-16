@@ -119,7 +119,7 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v3 / sandbox 5, recomputed by the independent encoder (checked
+    // v3 / sandbox 6 (#3113 seccomp policy; sandbox 5 vectors reproduced exactly first), recomputed by the independent encoder (checked
     // against the v2 vectors, the v3 vectors the empty mounts
     // superseded before v3 landed, and the sandbox 3 and 4 vectors,
     // each reproduced exactly before the next was taken): `/build`
@@ -129,10 +129,10 @@ fn golden_vectors_match_independent_encoder() {
     // either put it. The default encodes no identity, three falses,
     // and a zero empty-mount count, and its argv didn't move for 4 or
     // 5, but the version is in the encoding, so its fingerprint did.
-    assert_eq!(SANDBOX_VERSION, 5);
+    assert_eq!(SANDBOX_VERSION, 6);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "af064e9681de7607cc285f7d482a5524b45e25c7c870f35c580340013390726f"
+        "b020a6203c6c2ef8af058907bc75187afcb203b786c89185cd7ad0471a60b461"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -141,7 +141,7 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "18d184879d8af6909ffa0ddd541b5999e255233e037b391338dc3f09642af644",
+        "0c0e023a5596d9be02b8dc7be7b7804832de8447dbed7fce3a3845970eb04f9e",
         "a device job can never inherit a non-device result"
     );
     let mut p = profile();
@@ -156,19 +156,29 @@ fn golden_vectors_match_independent_encoder() {
     p.governed = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "ef7e6a4756d2f9602c8411c8ac42098dcb1f5753e12b6654128c33c27c8102cf",
+        "932657138122ee867ba3026594ba0498607dd7b14ce02f15e88f376a49d10fa9",
         "an identity job can never inherit a keep-id result"
     );
     let mut p = profile();
     p.empty_mounts = vec!["/test".into()];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "360bff77ced9fd9c39abd1a65ec1fd3691be5c37cd839386640f27771c25470d",
+        "ae3af5f7151a632bc7340264e6ece8d019455af51114a1e4162a4362ef581282",
         "a job with /test can never inherit a result run without it"
+    );
+    let mut p = profile();
+    p.seccomp = SeccompPolicy {
+        kind: "unconfined".into(),
+        sha256: None,
+    };
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "aee21522c5ce77262a508086aa3a389a6a0ab7135e9facc66750ced19b8fc1bf",
+        "an unconfined job can never inherit a filtered result"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "cdf331189a380327d470bde5a04e1559a585c1affd0d41a2525d2ccb83a0beef"
+        "5dab940cecef403f3b318666edcb49b4c5c26a23a64138f80eae874237350365"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -408,12 +418,36 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
         ),
         (
             |p| {
+                p.executor = "docker".into();
                 p.seccomp = SeccompPolicy {
                     kind: "unconfined".into(),
                     sha256: None,
-                }
+                };
             },
-            "seccomp-unproven",
+            "seccomp-executor-unproven",
+        ),
+        (
+            |p| {
+                p.network = "egress".into();
+                p.seccomp = SeccompPolicy {
+                    kind: "unconfined".into(),
+                    sha256: None,
+                };
+            },
+            "seccomp-network-unproven",
+        ),
+        (
+            |p| {
+                p.devices = vec![farmd::executor::DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rw".into(),
+                }];
+                p.seccomp = SeccompPolicy {
+                    kind: "unconfined".into(),
+                    sha256: None,
+                };
+            },
+            "seccomp-device-unproven",
         ),
         (
             |p| {
@@ -428,7 +462,8 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
         (|p| p.sandbox_version = 2, "bad-manifest"),
         (|p| p.sandbox_version = 3, "bad-manifest"),
         (|p| p.sandbox_version = 4, "bad-manifest"),
-        (|p| p.sandbox_version = 6, "bad-manifest"),
+        (|p| p.sandbox_version = 5, "bad-manifest"),
+        (|p| p.sandbox_version = 7, "bad-manifest"),
         (
             |p| p.schema = "farmd/profile-manifest/v2".into(),
             "bad-manifest",

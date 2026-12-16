@@ -725,6 +725,14 @@ fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
                     "empty_mounts": ["/test"]}),
             "empty-mount-scheduler-unproven",
         ),
+        (
+            "seccomp",
+            false,
+            json!({"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+                    "seccomp": "unconfined"}),
+            "seccomp-scheduler-unproven",
+        ),
     ] {
         let f = Farm::new(name);
         f.submit(name);

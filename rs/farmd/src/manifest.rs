@@ -36,7 +36,9 @@ use std::collections::BTreeSet;
 /// empty mounts folded in before v3 landed and before anything was
 /// wired to a cache, so the version didn't move again for them.
 pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
-/// The one containment recipe this farmd runs. 5 is 4 with the
+/// The one containment recipe this farmd runs. 6 is 5 with a syscall
+/// policy a profile can name (#3113 farmd-seccomp-field: runtime-default
+/// or unconfined, default argv unmoved). 5 is 4 with the
 /// `/build` tmpfs capped below the payload memory by a heap-and-init
 /// reserve, below. 4 was 3 with `/build`
 /// on kernel tmpfs instead of a bind of the FUSE `/work/build`, and
@@ -71,7 +73,7 @@ pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
 /// for 4 or 5, but validation requires the version exactly, so its
 /// fingerprint did both times. Nothing is wired to a cache yet, so
 /// no live result was invalidated by any of these bumps.
-pub const SANDBOX_VERSION: u64 = 5;
+pub const SANDBOX_VERSION: u64 = 6;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -527,19 +529,21 @@ fn check_no_ambient_cache(kind: &str, env: &[EnvVar]) -> Result<(), String> {
 /// pinned profile is `{kind: "profile", sha256: <content hash>}` with
 /// no encoding change; that knob, when a workload names one, must hash
 /// profile *content* and hand the runtime those bytes, never a path
-/// re-read at spawn. Today only `runtime-default` with no hash
-/// validates — the settled runtime's default, ambient per box and
-/// said as such, not a pinned builtin.
+/// re-read at spawn. Today `runtime-default` and the trusted
+/// network-none Podman `unconfined` shape validate, both with no
+/// hash (#3113 farmd-seccomp-field); the default is the settled
+/// runtime's own, ambient per box and said as such, not a pinned
+/// builtin.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeccompPolicy {
-    /// `runtime-default` today.
+    /// `runtime-default` or `unconfined` today.
     pub kind: String,
     /// Content SHA-256 of a pinned profile; `None` today.
     pub sha256: Option<String>,
 }
 impl SeccompPolicy {
-    /// The one policy this farmd runs.
+    /// The default policy, where settled containers.conf owns the filter.
     pub fn runtime_default() -> Self {
         Self {
             kind: "runtime-default".into(),
@@ -751,11 +755,18 @@ impl ProfileManifest {
                 return Err(e);
             }
         }
-        if self.seccomp != SeccompPolicy::runtime_default() {
-            return Err(format!(
-                "seccomp-unproven: kind {:?} sha256 {:?} (only runtime-default, no hash, runs today)",
-                self.seccomp.kind, self.seccomp.sha256
-            ));
+        if self.seccomp.sha256.is_some() {
+            return Err(format!("seccomp-unproven: kind {:?} sha256 {:?} (a pinned custom profile must hash content and hand the runtime those bytes; not yet)", self.seccomp.kind, self.seccomp.sha256));
+        }
+        if let Some(e) = executor::seccomp_shape_error(
+            &self.seccomp.kind,
+            &self.devices,
+            &self.executor,
+            &self.network,
+            self.governed,
+            false,
+        ) {
+            return Err(e);
         }
         // Thread caps are the landed executor's, derived per job
         // from keyed millicores (`cpuset::thread_env`, set over the

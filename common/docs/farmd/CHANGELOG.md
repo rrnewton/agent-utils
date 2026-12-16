@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.19.0] - 2026-12-16
+
+### Added
+
+- A trusted network-none Podman profile may name `"seccomp":
+  "unconfined"`, #3113 farmd-seccomp-field. The default doesn't move:
+  no flag, settled containers.conf owning the filter, and a
+  byte-identical record. Sandbox 6 separates the policies in every
+  fingerprint, and the disposable proof still owes both directions.
+
 ## [0.18.0] - 2026-12-16
 
 ### Changed

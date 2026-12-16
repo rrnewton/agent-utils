@@ -49,7 +49,7 @@ fn pids_default() -> u64 {
 /// farmd-device-profiles). The operator selects from a closed in-code
 /// allowlist, never invents a path: today exactly `/dev/kvm` with
 /// access `rw`. Default empty everywhere; there is no privileged,
-/// seccomp, or group field beside it, and the capability list a
+/// group field beside it, and the capability list a
 /// subordinate identity may name (#3112 farmd-executor-idmap) never
 /// rides with a device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +502,38 @@ pub fn validate_empty_mounts(mounts: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// The settled runtime filter, and the default.
+pub const SECCOMP_DEFAULT: &str = "runtime-default";
+fn seccomp_default() -> String {
+    SECCOMP_DEFAULT.into()
+}
+fn seccomp_is_default(v: &String) -> bool {
+    v == SECCOMP_DEFAULT
+}
+
+/// Why a seccomp policy refuses in this shape (#3113). Two values, no
+/// path or content from config: an inherited filter can't be allowlisted
+/// around, since stacked seccomp gives ERRNO precedence over TRACE.
+pub fn seccomp_shape_error(
+    value: &str,
+    devices: &[DeviceGrant],
+    kind: &str,
+    network: &str,
+    _governed: bool,
+    container_host: bool,
+) -> Option<String> {
+    match value {
+        SECCOMP_DEFAULT => None,
+        "unconfined" => {
+            if kind != "podman" { return Some(format!("seccomp-executor-unproven: {kind} (unconfined is rootless podman only; no host fallback)")); }
+            if network != "none" { return Some(format!("seccomp-network-unproven: network {network:?} (only network none may drop the filter)")); }
+            if !devices.is_empty() { return Some("seccomp-device-unproven: a device grant wasn't probed without a syscall filter".into()); }
+            container_host.then(|| "seccomp-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could apply a filter the argv says isn't there; unset it".to_string())
+        }
+        _ => Some(format!("seccomp-not-allowlisted: {value:?} (runtime-default or unconfined; a pinned custom profile is future work)")),
+    }
+}
+
 /// Why an empty mount refuses in this shape, if so. Podman only: a
 /// host grant would mean mounting over the host's own `/test`, and
 /// Docker and the OCI runner haven't proven the shape. Network, the
@@ -837,6 +869,13 @@ pub struct Executor {
     /// declaration, which doctor says in words.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writable_rootfs: bool,
+    /// Syscall policy (#3113): `runtime-default` (settled containers.conf
+    /// owns it, no flag emitted) or `unconfined`. Skipped at the default.
+    #[serde(
+        default = "seccomp_default",
+        skip_serializing_if = "seccomp_is_default"
+    )]
+    pub seccomp: String,
 }
 
 impl Default for Executor {
@@ -853,6 +892,7 @@ impl Default for Executor {
             build_mount: false,
             empty_mounts: vec![],
             writable_rootfs: false,
+            seccomp: seccomp_default(),
         }
     }
 }
@@ -1070,7 +1110,7 @@ fn podman_pin() -> Result<i32, String> {
         // shipped containers.conf says an empty list means the engine
         // defaults get added, so a pin line for it would claim work
         // `--cap-drop=ALL` is the one doing. Seccomp stays the settled
-        // runtime default, said as such: no override value here is
+        // runtime default in this pin, said as such: no override value here is
         // proven to mean the builtin.
         f.write_all(
             b"[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n",
@@ -1167,6 +1207,16 @@ impl Executor {
             return bad(e);
         }
         if let Some(e) = empty_mount_shape_error(&self.empty_mounts, &self.kind) {
+            return bad(e);
+        }
+        if let Some(e) = seccomp_shape_error(
+            &self.seccomp,
+            &self.devices,
+            &self.kind,
+            "none",
+            false,
+            false,
+        ) {
             return bad(e);
         }
         Ok(())
@@ -1828,6 +1878,12 @@ impl Executor {
                 mounts.join(",")
             ));
         }
+        match seccomp_shape_error(&self.seccomp, &self.devices, &self.kind, network, governed, container_host) {
+            Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
+            None if self.seccomp == "unconfined" => lines.push("  seccomp unconfined: farmd names --security-opt seccomp=unconfined, trusted submitters at network none only; doctor starts no container".into()),
+            None if self.kind == "podman" => lines.push("  seccomp runtime-default: settled containers.conf owns the filter, and farmd emits no seccomp flag".into()),
+            None => {}
+        }
         // The host probe admission and each attempt share, ranges and
         // temp directory ancestry alike: doctor starts no container,
         // so the mapping inside one is the recorded acceptance probe
@@ -2163,6 +2219,7 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 && build_mount_shape_error(r.executor.build_mount, &r.executor.kind).is_none()
                 && empty_mount_shape_error(&r.executor.empty_mounts, &r.executor.kind).is_none()
                 && (r.executor.identity.is_none() || r.executor.devices.is_empty())
+                && seccomp_shape_error(&r.executor.seccomp, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -2227,8 +2284,9 @@ fn network_capability(network: &str) -> &'static str {
 
 /// Podman arguments that name a job's namespaces, limits, and
 /// environment rather than leaving them to settled containers.conf.
-/// Seccomp isn't named here, so it stays the operator's settled
-/// runtime default. Every Podman job
+/// Seccomp isn't named here: it stays the operator's settled
+/// runtime default unless the profile itself names `unconfined`,
+/// which `plan` spells beside `no-new-privileges` (#3113). Every Podman job
 /// gets them, not just a subordinate identity: a planted host PID
 /// namespace was never an identity-only hole, and root with
 /// capabilities is only where it stopped being theoretical (#3112
@@ -2363,6 +2421,16 @@ pub fn plan(
         return Err(e);
     }
     if let Some(e) = empty_mount_shape_error(&ex.empty_mounts, &ex.kind) {
+        return Err(e);
+    }
+    if let Some(e) = seccomp_shape_error(
+        &ex.seccomp,
+        &ex.devices,
+        &ex.kind,
+        network,
+        governed.is_some(),
+        container_host_set(),
+    ) {
         return Err(e);
     }
     if ex.kind == "host" {
@@ -2513,6 +2581,9 @@ pub fn plan(
         args.push(format!("--cap-add={c}"));
     }
     args.extend(["--security-opt".into(), "no-new-privileges".into()]);
+    if ex.seccomp == "unconfined" {
+        args.extend(["--security-opt".into(), "seccomp=unconfined".into()]);
+    }
     args.push(network_arg);
     args.extend(podman_isolation_args(
         &ex.kind,
@@ -2978,9 +3049,9 @@ mod tests {
         assert!(validate_devices(&vec![kvm.clone(); 5])
             .unwrap_err()
             .starts_with("device-too-many"));
-        // No privileged/seccomp/group field exists, and
+        // No privileged or group field exists, and
         // the serde error names the one that was typed.
-        for field in ["privileged", "seccomp", "group_add"] {
+        for field in ["privileged", "group_add"] {
             let e =
                 serde_json::from_str::<Executor>(&format!(r#"{{"kind":"podman","{field}":true}}"#))
                     .unwrap_err()
@@ -3102,8 +3173,8 @@ mod tests {
             let e = validate_identity(i.as_ref(), &c).unwrap_err();
             assert!(e.starts_with(why), "{why}: {e}");
         }
-        // No privileged, seccomp, group, or raw mapping field exists.
-        for field in ["privileged", "seccomp", "group_add", "uidmap", "userns"] {
+        // No privileged, group, or raw mapping field exists.
+        for field in ["privileged", "group_add", "uidmap", "userns"] {
             let e =
                 serde_json::from_str::<Executor>(&format!(r#"{{"kind":"podman","{field}":true}}"#))
                     .unwrap_err()
@@ -3417,6 +3488,97 @@ mod tests {
             serde_json::to_string(&r).unwrap(),
             r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
         );
+    }
+
+    #[test]
+    fn seccomp_shape_refusals_and_record() {
+        let dev = vec![DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }];
+        assert!(
+            seccomp_shape_error("runtime-default", &dev, "host", "host", false, true).is_none()
+        );
+        assert!(seccomp_shape_error("unconfined", &[], "podman", "none", true, false).is_none());
+        assert!(seccomp_shape_error("unconfined", &[], "podman", "none", false, false).is_none());
+        for (v, d, k, n, h, why) in [
+            (
+                "profile.json",
+                &[][..],
+                "podman",
+                "none",
+                false,
+                "seccomp-not-allowlisted",
+            ),
+            (
+                "unconfined",
+                &[][..],
+                "host",
+                "none",
+                false,
+                "seccomp-executor-unproven",
+            ),
+            (
+                "unconfined",
+                &[][..],
+                "docker",
+                "none",
+                false,
+                "seccomp-executor-unproven",
+            ),
+            (
+                "unconfined",
+                &[][..],
+                "oci-runner",
+                "none",
+                false,
+                "seccomp-executor-unproven",
+            ),
+            (
+                "unconfined",
+                &[][..],
+                "podman",
+                "egress",
+                false,
+                "seccomp-network-unproven",
+            ),
+            (
+                "unconfined",
+                &[][..],
+                "podman",
+                "host",
+                false,
+                "seccomp-network-unproven",
+            ),
+            (
+                "unconfined",
+                &dev[..],
+                "podman",
+                "none",
+                false,
+                "seccomp-device-unproven",
+            ),
+            (
+                "unconfined",
+                &[][..],
+                "podman",
+                "none",
+                true,
+                "seccomp-runtime-service-unproven",
+            ),
+        ] {
+            let e = seccomp_shape_error(v, d, k, n, false, h).unwrap();
+            assert!(e.starts_with(why), "{why}: {e}");
+        }
+        let mut r: Recorded = serde_json::from_str(r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
+        r.executor.seccomp = "unconfined".into();
+        assert!(serde_json::to_string(&r)
+            .unwrap()
+            .contains(r#""seccomp":"unconfined""#));
     }
 
     #[test]

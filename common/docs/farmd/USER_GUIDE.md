@@ -318,7 +318,7 @@ A worker administrator may grant one explicit device, default empty:
 `"devices": [{"path": "/dev/kvm", "access": "rw"}]` in a profile's
 `executor`. That is the whole closed in-code allowlist today — exact
 string, `rw` only (`m` is never offered) — and a job still names a
-profile, never a device. There is no privileged, seccomp, or group
+profile, never a device. There is no privileged or group
 field: `privileged` refuses by name as an unknown field, and
 the run differs from a default profile by exactly
 `--device=/dev/kvm:/dev/kvm:rw`, with `--cap-drop=ALL`,
@@ -331,9 +331,11 @@ because a settled list carrying `{append=true}` keeps its entries
 through a later `[]`. There is no `default_capabilities` line: an
 empty list there means the engine defaults get added, so
 `--cap-drop=ALL` does that work and the pin doesn't claim it. Seccomp
-stays the settled runtime default, ambient per box, not a pinned
-builtin — a box that settles `seccomp_profile="unconfined"` really runs
-every job unconfined, root setup included — and settled `shm_size` and
+stays the settled runtime default in this pin, ambient per box, not a
+pinned builtin, unless a trusted network-none profile names
+`unconfined` itself (below) — a box that settles
+`seccomp_profile="unconfined"` really runs every default job
+unconfined, root setup included — and settled `shm_size` and
 `default_sysctls` are honoured too, with the memory cgroup still
 bounding what shm can spend and the sysctls namespaced, and a plain
 profile under a Podman service still trusts that
@@ -388,16 +390,29 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v3, `SANDBOX_VERSION` 5) carries
+field. The profile manifest (schema v3, `SANDBOX_VERSION` 6) carries
 devices, capabilities, the identity, the writable root and `/build`, the
-empty mounts, whether the profile is governed, and `runtime-default` seccomp
+empty mounts, whether the profile is governed, and the seccomp policy
 unconditionally, so a device profile fingerprints apart from a
-non-device one; sandbox 3, 4, and 5 each changed every default fingerprint,
+non-device one; sandbox 3, 4, 5, and 6 each changed every default fingerprint,
 and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
 An old farmd retains a device `container.json` as unparsable rather
 than mis-reaping it.
+
+A profile may also name `"seccomp": "unconfined"` (#3113
+farmd-seccomp-field), because a tracing workload can't work under an
+inherited filter and no allowlist fixes stacked seccomp. It's rootless
+Podman at network none for named trusted submitters only, never beside a
+device, a service, or HTCondor, and config carries no path or profile
+content. The default stays `runtime-default`, emits no flag, and leaves
+settled containers.conf owning the filter, which doctor says in words.
+
+Governed isn't required for that policy, and an identity may stay beside
+it, since the filter isn't a host byte or a mapping. The shape is unproven
+live until the disposable probe runs both ways: the default must fail the
+inherited-filter check, and unconfined must pass it.
 
 ### Subordinate identity profiles
 
@@ -714,8 +729,9 @@ profile's argv and `container.json` didn't move at all.
 The profile manifest carries the field unconditionally, empty
 included, and schema v3 absorbed it in sandbox 3 because it folded in
 before that landed. `/build` moving to kernel tmpfs came after, and its
-reserve after that, which is why the recipe is sandbox 5 now even
-though the encoding didn't move for either.
+reserve after that, and a named seccomp policy after that, which is
+why the recipe is sandbox 6 now even though the encoding didn't move
+for any of them.
 Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a

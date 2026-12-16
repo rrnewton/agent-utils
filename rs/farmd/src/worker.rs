@@ -469,6 +469,16 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ) {
             return Err(format!("{e} (profile {name})"));
         }
+        if let Some(e) = executor::seccomp_shape_error(
+            &p.executor.seccomp,
+            &p.executor.devices,
+            &p.executor.kind,
+            &p.network,
+            cfg.governor.is_some(),
+            false,
+        ) {
+            return Err(format!("{e} (profile {name})"));
+        }
         // An opt-in nothing can honour refuses the config, never a
         // silently unpinned job: an ungoverned host profile has no
         // cgroup to pin, and an oci-runner's limits are unenforced.
@@ -507,6 +517,14 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             return Err(format!(
                 "identity-trusted-submitters-required: profile {name} names a subordinate identity but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
             ));
+        }
+        if let Some(name) = cfg
+            .profiles
+            .iter()
+            .find(|(_, p)| p.executor.seccomp == "unconfined")
+            .map(|(name, _)| name)
+        {
+            return Err(format!("seccomp-trusted-submitters-required: profile {name} names unconfined seccomp but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
         }
     }
     if let Some(g) = &cfg.governor {
@@ -874,6 +892,18 @@ fn admit(
     // and no NSS lookup happens under this lock or in front of the
     // veto below.
     let identity = profile.and_then(|p| identity_refusal(p, gov.is_some(), probes));
+    // A service is known before a claim, so a plain unconfined
+    // profile refuses here too rather than plan burning an attempt.
+    let seccomp = profile.and_then(|p| {
+        executor::seccomp_shape_error(
+            &p.executor.seccomp,
+            &p.executor.devices,
+            &p.executor.kind,
+            &p.network,
+            gov.is_some(),
+            probes.container_host,
+        )
+    });
     // A payload the heap-and-init reserve would swallow is known
     // before the claim too, from the profile and the declaration
     // alone, and it isn't the same answer on every worker: a governed
@@ -922,6 +952,8 @@ fn admit(
         device
     } else if identity.is_some() {
         identity
+    } else if seccomp.is_some() {
+        seccomp
     } else if build.is_some() {
         build
     } else if !job
@@ -3582,6 +3614,53 @@ mod tests {
             tmpdir: PathBuf::from("/tmp"),
         }));
         assert!(identity_refusal(&cfg.profiles["build"], true, &good).is_none());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn seccomp_admission_refuses_a_service_without_accounting() {
+        let state = cache_state("seccomp-admission");
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let cfg: WorkerConfig = serde_json::from_value(json!({
+            "state_dir": state.join("w"), "slots": 2, "cpus": 4,
+            "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+            "allowed_submitters": ["me"],
+            "profiles": {
+                "trace": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image, "seccomp": "unconfined"}},
+                "plain": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image}}}}))
+        .unwrap();
+        let job = |profile: &str| -> Job {
+            serde_json::from_value(json!({
+            "schema": "farmd/job/v1", "id": "j1", "sequence": 1, "submitter": "me",
+            "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+            "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+            "log_truncated": false, "artifacts": [], "missing_outputs": [],
+            "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+            "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": profile,
+                "input": {"kind": "none"},
+                "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": 67_108_864u64,
+                    "disk_bytes": 33_554_432u64, "exclusive": false},
+                "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        let service = HostProbes {
+            container_host: true,
+            ..Default::default()
+        };
+        let mut running = vec![];
+        match admit(&cfg, None, &mut running, &job("trace"), 1, &service) {
+            Admission::Refused(e) => {
+                assert!(e.starts_with("seccomp-runtime-service-unproven"), "{e}")
+            }
+            _ => panic!("admitted unconfined under a service"),
+        }
+        assert!(running.is_empty());
+        assert!(matches!(
+            admit(&cfg, None, &mut running, &job("plain"), 1, &service),
+            Admission::Admitted(_, _)
+        ));
         let _ = std::fs::remove_dir_all(&state);
     }
 

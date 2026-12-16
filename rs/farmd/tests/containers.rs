@@ -1219,6 +1219,19 @@ fn container_config_refusals() {
     edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
     let cfg = farmd::worker::load_config(&f).unwrap();
     assert_eq!(cfg.profiles["p"].executor.devices.len(), 1);
+    let f = farm.config(json!({"p": profile(vec!["/g".into()], json!({"kind":"podman","image":image,"binary":"/bin/true","seccomp":"unconfined"}))}));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(
+        e.starts_with("seccomp-trusted-submitters-required: profile p"),
+        "{e}"
+    );
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
+    assert_eq!(
+        farmd::worker::load_config(&f).unwrap().profiles["p"]
+            .executor
+            .seccomp,
+        "unconfined"
+    );
     for (name, p, why) in [
         (
             "unlisted",
@@ -2756,6 +2769,30 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
         !envs.contains("default_capabilities"),
         "the pin claims work --cap-drop=ALL is doing: {envs}"
     );
+    // #3113: unconfined is exactly one flag more, recorded, and doctor names it.
+    let unc = farmd::executor::Executor {
+        seccomp: "unconfined".into(),
+        ..ex.clone()
+    };
+    let (lines, _) = unc.doctor("u", "none", false, false);
+    assert!(lines.join("\n").contains("seccomp unconfined"), "{lines:?}");
+    let (lines, _) = ex.doctor("d", "none", false, false);
+    assert!(
+        lines.join("\n").contains("seccomp runtime-default"),
+        "{lines:?}"
+    );
+    let mut p = plan(&unc).unwrap();
+    assert!(std::fs::read_to_string(attempt.join("container.json"))
+        .unwrap()
+        .contains("unconfined"));
+    assert!(p.program.output().unwrap().status.success());
+    let mut want_u = want.clone();
+    want_u.splice(
+        6..6,
+        ["--security-opt".to_string(), "seccomp=unconfined".into()],
+    );
+    let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();
+    assert_eq!(runs[1], want_u, "unconfined argv is not one flag more");
     let grant = farmd::executor::DeviceGrant {
         path: "/dev/kvm".into(),
         access: "rw".into(),
@@ -2784,7 +2821,7 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
             want.insert(16, "--device=/dev/kvm:/dev/kvm:rw".into());
             let runs: Vec<Vec<String>> =
                 calls(&log).into_iter().filter(|c| c[0] == "run").collect();
-            assert_eq!(runs[1], want, "device argv is not one flag more");
+            assert_eq!(runs[2], want, "device argv is not one flag more");
             for banned in [
                 "--privileged=true",
                 "--cap-add",
@@ -2792,7 +2829,7 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
                 "--group-add",
                 "--device-cgroup-rule",
             ] {
-                assert!(!runs[1].join(" ").contains(banned), "{banned}");
+                assert!(!runs[2].join(" ").contains(banned), "{banned}");
             }
         }
     }

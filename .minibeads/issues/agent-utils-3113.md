@@ -1,0 +1,32 @@
+---
+title: 'farmd-seccomp-field: a trusted profile can drop the syscall filter'
+status: open
+priority: 1
+issue_type: feature
+labels:
+- farmd
+created_at: 2026-12-16T05:00:00Z
+updated_at: 2026-12-16T05:00:00Z
+---
+
+# Description
+
+A tracing workload refuses an inherited seccomp filter, and no allowlist
+fixes that: stacked seccomp gives ERRNO precedence over TRACE, so the
+container's refusal wins. A profile may therefore name
+`"seccomp": "unconfined"` beside the default `runtime-default`, with no
+path, content or options from config.
+
+Unconfined is rootless Podman at network none for named trusted submitters
+only. Host, Docker, the OCI runner, egress, host networking, a Podman
+service, devices and HTCondor each refuse by name; governed isn't required,
+and identity may stay. Default argv and records don't move, the manifest
+fingerprint separates the policies under sandbox 6, and a pinned custom
+profile stays future work.
+
+# Acceptance Criteria
+
+- [x] Shape checks at config load, plan, recorded reaping, doctor and
+  manifest validation, with every refusal named and pinned.
+- [ ] Disposable proof both ways: default fails the inherited-filter probe
+  and unconfined passes it. No standing worker changes before that.
