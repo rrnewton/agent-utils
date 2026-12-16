@@ -3361,7 +3361,7 @@ test("without the server's answer the page still recognises nobody — which is 
   ]);
 
   assert.notEqual(whoOf(page, 0), "me", "an id nobody supplied was invented");
-  assert.equal(whoOf(page, 1), "bot", "with two unidentified bots the coder guess must decline");
+  assert.equal(whoOf(page, 1), "unknown", "with two unidentified bots the coder guess must decline");
 });
 
 test("THE CODING AGENT'S MESSAGES RUN EDGE TO EDGE; THE OWNER'S KEEP THEIR INDENT", async () => {

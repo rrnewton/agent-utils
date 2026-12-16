@@ -1921,12 +1921,13 @@ test("`#299 all-thread-strip`: the stylesheet — a strip a hit area wide over t
   assert.match(root, /--strip-bar:\s*5px/);
   assert.match(CSS_CODE, /@media \(pointer: coarse\) \{\s*:root \{\s*--strip-hit: 22px;\s*--strip-bar: 6px;\s*\}\s*\}/,
     "a finger gets the desk's strip");
-  // The lane, on every row of All whether it has a strip or not, and the agent's tile keeping a notch's inset.
-  assert.match(cssBlock('#discord-log[data-view="flat"] > li.discord-message[data-who]'), /padding-left:\s*calc\(var\(--strip-hit\) \+ 0\.35rem\)/);
+  // The lane, on every row of All whether it has a strip or not, and a full-width tile keeping a
+  // notch's inset. `#3221`: priced from the bar, not the hit box, which keeps its whole width.
+  assert.match(cssBlock('#discord-log[data-view="flat"] > li.discord-message[data-who]'), /padding-left:\s*calc\(var\(--strip-bar\) \+ 0\.375rem\)/);
   assert.match(cssBlock('#discord-log[data-view="flat"] > li.discord-message[data-who="coder"]'),
-    /padding-left:\s*calc\(var\(--strip-hit\) \+ 0\.35rem \+ env\(safe-area-inset-left\)\)/);
+    /padding-left:\s*calc\(var\(--strip-bar\) \+ 0\.375rem \+ env\(safe-area-inset-left\)\)/);
   // After every rule that sets a row's own padding, so it is not undone by the speaker's or a reply's.
-  assert.ok(CSS_CODE.lastIndexOf('[data-who="coder"] {\n  padding-left: 0.4rem;') < CSS_CODE.indexOf('#discord-log[data-view="flat"] > li.discord-message[data-who] {'),
+  assert.ok(CSS_CODE.lastIndexOf('[data-who="coder"] {\n  padding-left: 0.3rem;') < CSS_CODE.indexOf('#discord-log[data-view="flat"] > li.discord-message[data-who] {'),
     "a rule after the lane takes it back on some rows");
   // The strip: over the left border, the row's full height, a hit area wide, a pointer, above the veil.
   const strip = cssBlock("#discord-log > li.discord-message > .thread-strip");

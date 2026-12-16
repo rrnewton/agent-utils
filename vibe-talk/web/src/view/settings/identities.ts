@@ -29,6 +29,7 @@ import {
   BUCKET_LABELS,
   IDENTITY_PICK_ONE,
   IDENTITY_SAVED,
+  IDENTITY_UNKNOWN,
   identityChannelWords,
   identityNobodyWords,
   identityOrder,
@@ -139,13 +140,24 @@ export function mountIdentityList(deps: IdentityListDependencies): IdentityList 
       select.setAttribute("aria-label", identityPickerLabel(who.name, id));
       // The snowflake, so a handler and the suite can both say WHICH row this is without an id.
       select.setAttribute("data-author-id", id);
-      for (const bucket of deps.who.buckets()) {
+      const bucket = deps.who.bucketFor(id, who.bot, channelId);
+      if (bucket === "unknown") {
+        // `#3221 vibe-talk-full-width-messages`. Unclassified says so, rather than showing the
+        // first bucket as if somebody had chosen it. Disabled, because unknown is the state
+        // the reader is here to leave, not a fifth category.
+        const unclassified = document.createElement("option");
+        unclassified.value = "unknown";
+        unclassified.textContent = IDENTITY_UNKNOWN;
+        unclassified.disabled = true;
+        select.append(unclassified);
+      }
+      for (const one of deps.who.buckets()) {
         const option = document.createElement("option");
-        option.value = bucket;
-        option.textContent = BUCKET_LABELS[bucket] as string;
+        option.value = one;
+        option.textContent = BUCKET_LABELS[one] as string;
         select.append(option);
       }
-      select.value = deps.who.bucketFor(id, who.bot, channelId);
+      select.value = bucket;
       // Whether the value on screen is a CHOICE or a GUESS, which is the difference between "this is
       // wrong" and "nobody has said". Without it a wrong guess is indistinguishable from a decision.
       // Always set, both ways, rather than present-or-absent: "false" and "missing" are the same

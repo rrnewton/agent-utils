@@ -9,6 +9,19 @@
  * `me` includes the voice bot, because it posts on the owner's behalf. The words are his; the
  * account that delivered them is an implementation detail of this bridge.
  */
+/* `#3221 vibe-talk-full-width-messages`. A channel row's inner room, tighter than the shared
+ * card's 0.7rem: this page exists to show a lot of verbose agent text, and the words need the
+ * width more than the box needs a margin. The full-width tiles below take less again, and
+ * All's thread-strip lane (20-desktop-regime.css) is priced from the strip's bar now, not its
+ * whole hit box. */
+#side-log li.discord-message[data-who],
+#side-cards li.discord-message[data-who],
+#discord-log li.discord-message[data-who],
+#pinned-log li.discord-message[data-who] {
+  padding-left: 0.45rem;
+  padding-right: 0.45rem;
+}
+
 #side-log li.discord-message[data-who="me"],
 #side-cards li.discord-message[data-who="me"],
 #discord-log li.discord-message[data-who="me"],
@@ -65,8 +78,8 @@
   background: var(--theirs);
   margin-left: calc(-0.75rem - env(safe-area-inset-left));
   margin-right: calc(-0.75rem - env(safe-area-inset-right));
-  padding-left: calc(0.4rem + env(safe-area-inset-left));
-  padding-right: calc(0.4rem + env(safe-area-inset-right));
+  padding-left: calc(0.3rem + env(safe-area-inset-left));
+  padding-right: calc(0.3rem + env(safe-area-inset-right));
   border-radius: 0;
 }
 
@@ -79,12 +92,8 @@
  * with other people in it needs to show at a glance that a message came from NEITHER principal,
  * and indentation alone was too quiet to do it on a phone.
  *
- * Warm rather than a third blue, so it is not read as a variant of `me`, and centred between the
- * two insets so the geometry still says "neither side of this conversation". */
-#side-log li.discord-message[data-who="human"],
-#side-cards li.discord-message[data-who="human"],
-#discord-log li.discord-message[data-who="human"],
-#pinned-log li.discord-message[data-who="human"],
+ * Warm rather than a third blue, so it is not read as a variant of `me`. `#3221` split the
+ * geometry below: a deliberate other bot stays centred, and the rest take the width. */
 #side-log li.discord-message[data-who="bot"],
 #side-cards li.discord-message[data-who="bot"],
 #discord-log li.discord-message[data-who="bot"],
@@ -92,6 +101,107 @@
   background: var(--third);
   border-color: var(--third-edge);
   margin-inline: calc(var(--speaker-inset) / 2);
+}
+
+/* `#3221 vibe-talk-full-width-messages`. ON A PHONE, A CONFIRMED PERSON AND AN UNCLASSIFIED
+ * BOT ARE TILES TOO.
+ *
+ * The owner, 2026-12-16, of a threaded agent message in All that touched neither edge: "one
+ * of the core principles of vibe talk was supposed to be that we optimized for information
+ * density... Only the message from me are supposed to be narrower." The agent had been
+ * classified as other, so the centred third-party inset above took 24px off each side of
+ * an iPhone 16's 393, in the thread as well as in All. The narrower other mode is gone on
+ * a phone. A desk keeps it for a person (the desktop block), where the reading column has
+ * room to spend on geometry; a deliberately chosen other bot keeps it everywhere, because
+ * those should stand out and be exceptional, not normal.
+ *
+ * A person keeps the warm third tint, and their name wears the pill below, so full width
+ * does not make them read as the agent. Unknown takes the agent's surface under its warning
+ * banner: the banner is the signal, and the width was never the punishment.
+ */
+#side-log li.discord-message[data-who="human"],
+#side-cards li.discord-message[data-who="human"],
+#discord-log li.discord-message[data-who="human"],
+#pinned-log li.discord-message[data-who="human"] {
+  background: var(--third);
+  border-color: var(--third-edge);
+  margin-left: calc(-0.75rem - env(safe-area-inset-left));
+  margin-right: calc(-0.75rem - env(safe-area-inset-right));
+  padding-left: calc(0.3rem + env(safe-area-inset-left));
+  padding-right: calc(0.3rem + env(safe-area-inset-right));
+  border-radius: 0;
+}
+
+#side-log li.discord-message[data-who="unknown"],
+#side-cards li.discord-message[data-who="unknown"],
+#discord-log li.discord-message[data-who="unknown"],
+#pinned-log li.discord-message[data-who="unknown"] {
+  background: var(--theirs);
+  border-color: var(--warn);
+  margin-left: calc(-0.75rem - env(safe-area-inset-left));
+  margin-right: calc(-0.75rem - env(safe-area-inset-right));
+  padding-left: calc(0.3rem + env(safe-area-inset-left));
+  padding-right: calc(0.3rem + env(safe-area-inset-right));
+  border-radius: 0;
+}
+
+/* The person's name, in a warm pill that says what they are. The agent's rows print no name
+ * at all, so this is the header decoration that sets a full-width person apart from a bot
+ * without taking any of the message's width back. Not on the reading mark, which replaces
+ * the name while the audio runs. */
+#side-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark),
+#side-cards li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark),
+#discord-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark),
+#pinned-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark) {
+  padding: 0 0.45rem;
+  border: 1px solid color-mix(in srgb, var(--warn) 65%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+#side-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark)::after,
+#side-cards li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark)::after,
+#discord-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark)::after,
+#pinned-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark)::after {
+  content: " · person";
+  font-weight: 400;
+}
+
+/* The warning banner at the top of an unclassified bot's message, the whole of it the
+ * button that opens the classification. A whole touch target tall (ui-rules R9), in the
+ * warning colour a read already uses, and short: what is wrong and what a tap does. */
+.unclassified-banner {
+  /* Over the thread strip's hit box, which stands over the row's first few pixels in All. */
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 3rem;
+  margin: 0 0 0.4rem;
+  padding: 0.4rem 0.5rem;
+  border: 1px solid var(--warn);
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, var(--warn) 28%, var(--panel));
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 650;
+  line-height: 1.25;
+  text-align: left;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.unclassified-banner[hidden] {
+  display: none;
+}
+
+.unclassified-banner:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* The percentage insets are proportionate in a capped column and absurd across a full-width one,

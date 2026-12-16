@@ -11768,8 +11768,10 @@ transcript's other speaker, full width and without its name. Which account that 
 A Slack provider makes **no guess**: a Slack workspace's channels carry system bots, such as the
 welcome bot a workspace move brings, Slackbot, and integrations, and the lone-bot guess drew a
 welcome bot as the coding agent, nameless and in its colours. In a Slack channel every bot not named
-is drawn as another bot, with its own name and `(bot)`, until the configuration or Settings names the
-coding agent. Slackbot is drawn as a bot although Slack's `users.info` says otherwise.
+is unclassified (`#3221 vibe-talk-full-width-messages`): its message still reads full width on a
+phone, under a warning banner whose tap opens Who is who for that account, until the configuration
+or Settings names it. Only your own messages and a bot you deliberately call another bot show
+narrower on a phone. Slackbot is drawn as a bot although Slack's `users.info` says otherwise.
 
 A coding agent that posts to Slack through a Slack app (a chat bridge, say) posts as that app's one
 account, whatever display name each message carries. Name it once: in Settings, Channels, Who is who,

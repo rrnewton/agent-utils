@@ -6022,6 +6022,32 @@ const identityList = mountIdentityList({
   renderChannelRows: () => renderChannelRows(),
 });
 
+/**
+ * `#3221 vibe-talk-full-width-messages`. The unclassified banner's click: Settings, straight
+ * to who-is-who for the message's channel, with that account's picker on screen and focused.
+ * The screen opens first, because showing it points Settings at the channel being read and
+ * redraws the list; only then is the box pointed at the banner's own channel, its fold opened,
+ * and the list drawn again for it, so nothing the opening did can land the reader elsewhere.
+ */
+function openClassification(channel, authorId) {
+  showScreen("settings");
+  if (channel) channelSettings.pointSettingsAt(channel);
+  settingsFolds.set("settings-channels", true);
+  channelSettings.renderChannelBox();
+  identityList.render();
+  const list = el("identity-list");
+  let picker = /** @type {HTMLElement | null} */ (null);
+  const walk = /** @type {HTMLElement[]} */ ([...list.children]);
+  while (walk.length > 0 && !picker) {
+    const node = walk.pop();
+    if (node.getAttribute && node.getAttribute("data-author-id") === String(authorId)) picker = node;
+    else if (node.children) walk.push(.../** @type {HTMLElement[]} */ ([...node.children]));
+  }
+  const target = picker || el("identity-group");
+  scrollKeeping.intoView(target, "center");
+  if (picker && typeof picker.focus === "function") picker.focus();
+}
+
 const speakers = createSpeakers({
   whoIsWho,
   renderChannelRows: () => renderChannelRows(),
@@ -6338,7 +6364,7 @@ const { insertSanitizedHtml, plainParagraphs, messageBody, styled, textBody, anc
  */
 const rowDress = createRowDress({
   outboxEntries: () => outbox.values(),
-  drawThreadChips, drawDoneFlash, drawRowPin: (row) => drawRowPin(row), whoBucket: (authorId, bot, viewing) => whoIsWho.bucketFor(authorId, bot, viewing),
+  drawThreadChips, drawDoneFlash, drawRowPin: (row) => drawRowPin(row), whoBucket: (authorId, bot, viewing) => whoIsWho.bucketFor(authorId, bot, viewing), openClassification,
   archivedIds: () => doneState().archived, isNoise, notNoiseButtonOf,
   readAloudNow: () => { const owner = readAloudOwner(); return { nowPlaying: owner.nowPlaying, pendingRead: owner.pendingRead, readingLabel: () => owner.readingLabel(), markReadingBlock: (row) => owner.markReadingBlock(row) }; },
   unpackOnScreen: () => unpackOnScreen(), inColumn, replyTally, selectedChannelId, idsOf, rowMessages, columns, leftEl,

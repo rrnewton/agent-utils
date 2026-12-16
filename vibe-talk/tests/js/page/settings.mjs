@@ -801,19 +801,19 @@ test("`#488 slack-app-agents`: who is who is chosen once for every device: anoth
     ...crowd(),
     message({ id: "1000000000000000004", author: "chat-bridge", author_id: "30", author_is_bot: true }),
   ]);
-  assert.equal(whoOf(page, 3), "bot", "the premise: with two bots, neither is guessed");
+  assert.equal(whoOf(page, 3), "unknown", "the premise: with two bots, neither is guessed");
   assert.ok(SETTINGS.SYNCED_SETTING_KEYS.includes("vibe-talk.voice.identities"), "who is who is not synced");
   // What the sync does with a choice another device made: keep it, then apply it.
   page.pure("deviceStorage()").setItem("vibe-talk.voice.identities", JSON.stringify({ 30: "coder" }));
   page.pure("applySyncedSetting")("vibe-talk.voice.identities");
   await page.settle();
   assert.equal(whoOf(page, 3), "coder", "another device's choice did not redraw the row");
-  assert.equal(whoOf(page, 1), "bot", "a choice about one account moved another");
+  assert.equal(whoOf(page, 1), "unknown", "a choice about one account moved another");
   // A value this page cannot read is no choice: every account back to its guess.
   page.pure("deviceStorage()").setItem("vibe-talk.voice.identities", "{not json");
   page.pure("applySyncedSetting")("vibe-talk.voice.identities");
   await page.settle();
-  assert.equal(whoOf(page, 3), "bot");
+  assert.equal(whoOf(page, 3), "unknown");
 });
 
 test("`#488 slack-app-agents`: the first sync merges who is who with the server's, the server's winning an account both name", async () => {
@@ -852,8 +852,8 @@ test("...and with TWO bots the guess refuses rather than picking one", async () 
     message({ id: "1000000000000000004", author: "some-other-bot", author_id: "30", author_is_bot: true }),
   ]);
 
-  assert.equal(whoOf(page, 1), "bot", "it still claims to know which bot is the coding agent");
-  assert.equal(whoOf(page, 3), "bot");
+  assert.equal(whoOf(page, 1), "unknown", "it still claims to know which bot is the coding agent");
+  assert.equal(whoOf(page, 3), "unknown");
 });
 
 // `#323 slack-system-bots`. A Slack workspace's welcome bot, alone in a channel with the owner and
@@ -867,17 +867,91 @@ function welcomed() {
 
 const authorLine = (li) => li.descendants().find((node) => node.hasClass("msg-author"));
 
-test("A SLACK SYSTEM BOT IS ANOTHER BOT, DRAWN WITH ITS NAME AND (bot), NEVER THE CODING AGENT", async () => {
+test("A SLACK SYSTEM BOT IS UNCLASSIFIED, DRAWN WITH ITS NAME AND (bot), NEVER THE CODING AGENT", async () => {
   const page = newPage();
   page.codingAgentsNamedOnly = true;
   await signIn(page);
   await showDiscord(page, welcomed());
 
-  assert.equal(whoOf(page, 0), "bot", "the lone system bot was taken to be the coding agent");
+  assert.equal(whoOf(page, 0), "unknown", "the lone system bot was taken to be the coding agent");
   const named = authorLine(row(page, 0));
   assert.equal(named.hidden, false, "the system bot's name is hidden, as the coding agent's is");
   assert.equal(named.textContent, "Welcome bot (bot)", "the system bot is not named and labelled");
   assert.equal(whoOf(page, 1), "human");
+});
+
+test("`#3221 vibe-talk-full-width-messages`: an unclassified bot carries a warning banner, and its click opens the classification", async () => {
+  // The owner's Slack agent was presented as classified "other" and drawn narrower in All and
+  // in a thread. Unknown is that case exactly: a bot nobody named coder, me, or deliberate
+  // other bot. A person needs no banner, because the provider already says they are one.
+  const page = newPage();
+  page.codingAgentIds = ["20"];
+  page.codingAgentsNamedOnly = true;
+  await signIn(page);
+  await showDiscord(page, [
+    ...welcomed(),
+    message({ id: "1000000000000000003", author: "MyDiscordBot", author_id: "20", author_is_bot: true }),
+  ]);
+  const bannerOf = (li) => li.descendants().find((node) => node.hasClass("unclassified-banner"));
+  const banner = bannerOf(row(page, 0));
+  assert.ok(banner && !banner.hidden, "the unclassified bot's message carries no banner");
+  assert.match(banner.textContent, /Unclassified bot/);
+  assert.ok(row(page, 0).children.indexOf(banner) < row(page, 0).children.findIndex((node) => node.hasClass("meta")),
+    "the banner is not at the top of the message");
+  assert.equal(bannerOf(row(page, 1)), undefined, "a person was bannered as unclassified");
+  assert.equal(bannerOf(row(page, 2)), undefined, "the coding agent was bannered as unclassified");
+
+  await banner.click();
+  await page.settle();
+  assert.equal(page.el("screen-settings").hidden, false, "the banner did not open Settings");
+  assert.equal(page.el("fold-settings-channels").getAttribute("aria-expanded"), "true",
+    "the banner left the channel box folded");
+  assert.equal(page.el("settings-channel").value, CHANNEL.id, "the banner pointed Settings elsewhere");
+  const select = page.el("identity-list").descendants()
+    .find((node) => node.getAttribute("data-author-id") === "B0WELCOME1");
+  assert.ok(select, "who is who offers no row for the unclassified bot");
+  assert.equal(select.value, "unknown", "the picker presents a bucket nobody chose");
+  assert.ok(select.children.some((option) => option.value === "unknown" && option.disabled),
+    "unclassified can be chosen as if it were a category");
+  assert.deepStrictEqual(select.children.filter((option) => !option.disabled).map((option) => option.value),
+    ["me", "coder", "human", "bot"], "the picker no longer offers the four choices");
+
+  // Classifying it settles the row: the banner goes, and the choice is the row's.
+  select.value = "coder";
+  await select.dispatch("change");
+  await page.settle();
+  assert.equal(whoOf(page, 0), "coder");
+  assert.equal(bannerOf(row(page, 0)).hidden, true, "the banner stayed after the bot was classified");
+});
+
+test("`#3221 vibe-talk-full-width-messages`: only mine and a deliberate other bot are narrower on a phone; a desk keeps its column", () => {
+  const phone = (selector) => cssRules(CSS_UNCONDITIONAL, selector).join("\n");
+  for (const who of ["coder", "human", "unknown"]) {
+    const tile = phone(`#discord-log li.discord-message[data-who="${who}"]`);
+    assert.match(tile, /margin-left:\s*calc\(-0\.75rem - env\(safe-area-inset-left\)\)/, `${who} does not touch the left edge`);
+    assert.match(tile, /margin-right:\s*calc\(-0\.75rem - env\(safe-area-inset-right\)\)/, `${who} does not touch the right edge`);
+    assert.match(tile, /border-radius:\s*0/, `${who} is a rounded card at full width`);
+    // The seam and bookmark lines reach back across the same insets the box has.
+    assert.match(tile, /--row-inset-left:\s*calc\(-0\.75rem/, `${who}'s seam still prices the old inset`);
+  }
+  assert.match(phone('#discord-log li.discord-message[data-who="me"]'), /margin-left:\s*var\(--speaker-inset\)/,
+    "the owner's messages lost their narrower row");
+  assert.match(phone('#discord-log li.discord-message[data-who="bot"]'), /margin-inline:\s*calc\(var\(--speaker-inset\) \/ 2\)/,
+    "a deliberate other bot no longer stands out");
+  // A person is set apart in the header, not by width; the banner is a whole touch target.
+  assert.match(phone('#discord-log li.discord-message[data-who="human"] > .meta > .msg-author:not(.reading-mark)::after'),
+    /content:\s*" · person"/, "a full-width person wears no header decoration");
+  assert.match(phone(".unclassified-banner"), /min-height:\s*3rem/, "the banner is not a whole touch target");
+  assert.match(phone('#discord-log li.discord-message[data-who]'), /padding-left:\s*0\.45rem/,
+    "a channel row's inner room went back to the shared card's");
+
+  // The desk: a person keeps the third-party inset the column can afford, and unknown takes
+  // the agent's frame, so it never looks like a settled third party.
+  const desk = (selector) => cssBlockIn(DESKTOP_QUERY, selector);
+  assert.match(desk('#discord-log li.discord-message[data-who="human"]'),
+    /margin-inline:\s*var\(--desk-third-inset,\s*min\(7%,\s*3rem\)\)/, "a desk lost the person's inset");
+  assert.match(desk('#discord-log li.discord-message[data-who="unknown"]'),
+    /margin-right:\s*var\(--desk-agent-inset,\s*min\(15%,\s*6rem\)\)/, "unknown does not take the agent's desk frame");
 });
 
 test("...the control: where the server allows the guess, a lone bot is still the coding agent", async () => {
@@ -901,7 +975,7 @@ test("A CONFIGURED CODING AGENT IS THE CODING AGENT BESIDE A SYSTEM BOT, AND SET
     message({ id: "1000000000000000003", author: "MyDiscordBot", author_id: "20", author_is_bot: true }),
   ]);
 
-  assert.equal(whoOf(page, 0), "bot", "the system bot was drawn as a coding agent");
+  assert.equal(whoOf(page, 0), "unknown", "the system bot was drawn as a coding agent");
   assert.equal(whoOf(page, 2), "coder", "the configured coding agent beside a second bot was not drawn as one");
 
   // The reader's own choice beats the configuration, both ways.
@@ -937,7 +1011,7 @@ test("EACH PROVIDER'S CHANNELS FOLLOW THEIR OWN PROVIDER'S CODING-AGENT RULE", a
     });
   };
   await signIn(page);
-  for (const [channel, lone] of [[team, "bot"], [space, "coder"], [team, "bot"]]) {
+  for (const [channel, lone] of [[team, "unknown"], [space, "coder"], [team, "unknown"]]) {
     if (page.el("discord-channel").value !== channel.id) {
       page.el("discord-channel").value = channel.id;
       await page.el("discord-channel").dispatch("change");

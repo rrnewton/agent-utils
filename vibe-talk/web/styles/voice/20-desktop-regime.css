@@ -707,9 +707,16 @@
   #side-log li.discord-message[data-who="coder"],
   #side-cards li.discord-message[data-who="coder"],
   #discord-log li.discord-message[data-who="coder"],
-  #pinned-log li.discord-message[data-who="coder"] {
+  #pinned-log li.discord-message[data-who="coder"],
+  #side-log li.discord-message[data-who="unknown"],
+  #side-cards li.discord-message[data-who="unknown"],
+  #discord-log li.discord-message[data-who="unknown"],
+  #pinned-log li.discord-message[data-who="unknown"] {
     /* A desk has the room, and a full-bleed tile a metre wide is the "phone layout stretched
-       sideways" the whole block exists to remove. The inset comes back. */
+       sideways" the whole block exists to remove. The inset comes back. `#3221`: an
+       unclassified bot takes the agent's frame here too, banner and all, so it never looks
+       like a settled third party; in two columns the property is nothing and it spans its
+       column. A person keeps the third-party inset below, which a desk can afford. */
     margin-left: 0;
     margin-right: var(--desk-agent-inset, min(15%, 6rem));
   }
@@ -722,6 +729,8 @@
   #discord-log li.discord-message[data-who="bot"],
   #pinned-log li.discord-message[data-who="bot"] {
     margin-inline: var(--desk-third-inset, min(7%, 3rem));
+    /* Inside the column again, so a person is a card here rather than the phone's tile. */
+    border-radius: 0.5rem;
   }
 
   /* `#2426` R3: a link's boxes take an agent's row's frame here too (12-channel-rows.css). */
@@ -763,7 +772,11 @@
   #side-log li.discord-message[data-who="coder"],
   #side-cards li.discord-message[data-who="coder"],
   #discord-log li.discord-message[data-who="coder"],
-  #pinned-log li.discord-message[data-who="coder"] {
+  #pinned-log li.discord-message[data-who="coder"],
+  #side-log li.discord-message[data-who="unknown"],
+  #side-cards li.discord-message[data-who="unknown"],
+  #discord-log li.discord-message[data-who="unknown"],
+  #pinned-log li.discord-message[data-who="unknown"] {
     --row-inset-left: 0px;
     --row-inset-right: var(--desk-agent-inset, min(15cqw, 6rem));
   }
@@ -840,7 +853,13 @@
      row's is. */
   #side-log li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
   #side-cards li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
-  #discord-log li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker {
+  #discord-log li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+  #side-log li.discord-message[data-who="human"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+  #side-cards li.discord-message[data-who="human"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+  #discord-log li.discord-message[data-who="human"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+  #side-log li.discord-message[data-who="unknown"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+  #side-cards li.discord-message[data-who="unknown"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+  #discord-log li.discord-message[data-who="unknown"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker {
     left: calc(-1px - var(--reply-marker-target) / 2);
   }
 
@@ -2405,8 +2424,14 @@ li.discord-message[data-root-continuation] .thread-replies {
  * messages that are not part of the thread but keeping us in the global view."
  *
  *   * THE LANE, kept on EVERY row of All (`data-view="flat"` on the list, written by web/voice.js), a
- *     strip or none: a strip that comes with a thread's first reply moves no word of its row. The
- *     agent's tile, which meets the screen's edge on a phone, keeps the notch's inset as well.
+ *     strip or none: a strip that comes with a thread's first reply moves no word of its row. A
+ *     full-width tile, which meets the screen's edge on a phone, keeps the notch's inset as well.
+ *     `#3221 vibe-talk-full-width-messages`: the lane is priced from the strip's BAR, not its
+ *     hit box. Keeping 22px plus 0.35rem of text lane for a 6px bar left an iPhone 16's agent
+ *     message starting 28.6px in, and the owner called the left margin bigger than needed even
+ *     once the message was full width. The button keeps its whole hit box; it simply stands
+ *     over the first few pixels of the row's own padding and text edge, as a border control
+ *     does, and the words get the difference back on every line.
  *   * THE STRIP is a button over the row's left border, the row's full height and a hit area wide
  *     (16px; 22px under a finger), drawn as a straight bar in the thread's colour, by the formula its
  *     tag and its card are edged in: five times a border (six under a finger), widening under a
@@ -2437,11 +2462,21 @@ li.discord-message[data-root-continuation] .thread-replies {
 }
 
 #discord-log[data-view="flat"] > li.discord-message[data-who] {
-  padding-left: calc(var(--strip-hit) + 0.35rem);
+  padding-left: calc(var(--strip-bar) + 0.375rem);
 }
 
-#discord-log[data-view="flat"] > li.discord-message[data-who="coder"] {
-  padding-left: calc(var(--strip-hit) + 0.35rem + env(safe-area-inset-left));
+#discord-log[data-view="flat"] > li.discord-message[data-who="coder"],
+#discord-log[data-view="flat"] > li.discord-message[data-who="human"],
+#discord-log[data-view="flat"] > li.discord-message[data-who="unknown"] {
+  padding-left: calc(var(--strip-bar) + 0.375rem + env(safe-area-inset-left));
+}
+
+/* The words take the bar's lane, but a row's own left-aligned blocks keep clear of the
+ * button's whole hit box (`#3221`): a reaction chip or the reply count under an invisible
+ * control is a tap that does the wrong thing, and neither costs a line of text. */
+#discord-log[data-view="flat"] > li.discord-message > .reactions,
+#discord-log[data-view="flat"] > li.discord-message > .thread-reply-row {
+  margin-left: calc(var(--strip-hit) - var(--strip-bar) - 0.375rem);
 }
 
 #discord-log > li.discord-message > .thread-strip {
@@ -2464,7 +2499,9 @@ li.discord-message[data-root-continuation] .thread-replies {
   -webkit-tap-highlight-color: transparent;
 }
 
-#discord-log > li.discord-message[data-who="coder"] > .thread-strip {
+#discord-log > li.discord-message[data-who="coder"] > .thread-strip,
+#discord-log > li.discord-message[data-who="human"] > .thread-strip,
+#discord-log > li.discord-message[data-who="unknown"] > .thread-strip {
   left: calc(-1px + env(safe-area-inset-left));
 }
 

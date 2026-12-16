@@ -20,7 +20,7 @@ At a 1280x800 desk with a mouse, in the dark scheme and the light, in All:
   every row of the three answered threads has a strip, and no other row: not a message in no thread,
   not the root nobody has answered -> each strip's bar at least 5px and four times the row's border,
   its hit box at least 16px wide and the row's full height, in its Thread(N)'s colour by computed
-  colour, and by its pixels — on a read row too -> every row's words right of the hit box, at the same
+  colour, and by its pixels — on a read row too -> every row's words right of the bar (`#3221`: the lane is the bar's, the hit box keeps its width), at the same
   inset whether the row has a strip or not -> a resting mouse: a pointer, and the bar wider -> the keys:
   a ring on the strip -> a click on the summarised thread's strip: nothing scrolls, no row moves by a
   pixel, still All; the rows of other threads and of none recede, their strips grey by pixels, each
@@ -542,7 +542,9 @@ def check_strips(desk: Desk, api: StripApi, found: Json, touch: bool) -> str:
         desk.check(number(hit, "height") >= number(box, "height") and number(hit, "top") <= number(box, "top"),
                    f"{row['id']}: the strip is not the row's full height: {hit} on {box}")
         desk.check(number(hit, "left") <= number(box, "left") + 0.5, f"{row['id']}: the strip is not on the row's left edge")
-        desk.check(number(meta, "left") >= number(hit, "right") - 0.5, f"{row['id']}: the words start under the strip")
+        # `#3221 vibe-talk-full-width-messages`: the lane is the bar's, not the hit box's, so the
+        # words clear the coloured bar while the button keeps its whole hit width over the edge.
+        desk.check(number(meta, "left") >= number(hit, "left") + number(strip, "bar") - 0.5, f"{row['id']}: the words start under the strip's bar")
         desk.check(row["tag"] is not None and colour(strip, "colour") == colour(row, "tag"),
                    f"{row['id']}: the bar is {strip['colour']}, its Thread(N) {row['tag']}")
         desk.check(chroma(colour(strip, "colour")) >= COLOURED, f"{row['id']}: the bar is not coloured: {strip['colour']}")

@@ -777,7 +777,7 @@ test("`#624 voice-page-modularity`: who is who has one owner: choices beat guess
   assert.deepStrictEqual([...who.buckets()], ["me", "coder", "human", "bot"]);
   assert.equal(who.buckets(), BUCKETS);
   // Nothing known until load: the bridge's own account is not yet ours.
-  assert.equal(who.bucketFor("9", true, "c1"), "bot", "before load, the census is empty and nothing is ours");
+  assert.equal(who.bucketFor("9", true, "c1"), "unknown", "before load, the census is empty and nothing is ours");
   who.load();
   assert.ok(!kept.has(LEGACY_AUTHORS_KEY), "the flat census was not shed");
   assert.deepStrictEqual(who.seenIn("broken"), {}, "a corrupt channel entry survived");
@@ -792,7 +792,7 @@ test("`#624 voice-page-modularity`: who is who has one owner: choices beat guess
   // A second bot in the channel makes it a coin toss; in another channel the first is alone again.
   assert.ok(who.noteAuthor("c1", "6", "other", true));
   assert.ok(!who.noteAuthor("c1", "6", "other", true), "the same author twice is news");
-  assert.equal(who.bucketFor("5", true, "c1"), "bot");
+  assert.equal(who.bucketFor("5", true, "c1"), "unknown");
   assert.ok(who.noteAuthor("c2", "5", "agent", true));
   assert.equal(who.bucketFor("5", true, "c2"), "coder");
   who.keepSeen();
@@ -808,7 +808,7 @@ test("`#624 voice-page-modularity`: who is who has one owner: choices beat guess
   // 4 and 5. A named coding agent, and where only named ones may be: the provider's, else the deployment's.
   who.setDeploymentCodingAgents({ coding_agent_ids: ["6"], coding_agents_named_only: true });
   assert.equal(who.bucketFor("6", true, "c1"), "coder");
-  assert.equal(who.bucketFor("5", true, "c2"), "bot");
+  assert.equal(who.bucketFor("5", true, "c2"), "unknown");
   providers.set("c2", { coding_agent_ids: [] });
   assert.equal(who.bucketFor("5", true, "c2"), "coder", "a described provider did not carry its own");
   assert.equal(who.codingAgentsOf("c2").namedOnly, false);

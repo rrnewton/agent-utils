@@ -292,8 +292,14 @@
    one. */
 #side-log li.discord-message[data-is-reply="true"][data-who="coder"],
 #side-cards li.discord-message[data-is-reply="true"][data-who="coder"],
-#discord-log li.discord-message[data-is-reply="true"][data-who="coder"] {
-  padding-left: 0.4rem;
+#discord-log li.discord-message[data-is-reply="true"][data-who="coder"],
+#side-log li.discord-message[data-is-reply="true"][data-who="human"],
+#side-cards li.discord-message[data-is-reply="true"][data-who="human"],
+#discord-log li.discord-message[data-is-reply="true"][data-who="human"],
+#side-log li.discord-message[data-is-reply="true"][data-who="unknown"],
+#side-cards li.discord-message[data-is-reply="true"][data-who="unknown"],
+#discord-log li.discord-message[data-is-reply="true"][data-who="unknown"] {
+  padding-left: 0.3rem;
 }
 
 /*
@@ -808,7 +814,8 @@
 }
 
 /*
- * THE AGENT'S TILE, ON A PHONE, has its left side at the screen's edge (its rule, above), and half a
+ * A FULL-WIDTH TILE, ON A PHONE, has its left side at the screen's edge (`#3221`: the agent, a
+ * confirmed person, and an unclassified bot), and half a
  * disc centred there would be cut off by the edge of the list. There the disc stands just inside the
  * corner instead, its left edge on the tile's — still on the row's foot, and still clear of the text,
  * whose 0.6rem of padding is under it. Not a reply of the agent's, nor one gathered under a message:
@@ -817,7 +824,13 @@
  */
 #side-log li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
 #side-cards li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
-#discord-log li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker {
+#discord-log li.discord-message[data-who="coder"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+#side-log li.discord-message[data-who="human"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+#side-cards li.discord-message[data-who="human"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+#discord-log li.discord-message[data-who="human"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+#side-log li.discord-message[data-who="unknown"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+#side-cards li.discord-message[data-who="unknown"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker,
+#discord-log li.discord-message[data-who="unknown"]:not([data-is-reply="true"]):not([data-stack-under]) > .reply-marker {
   left: calc(env(safe-area-inset-left) - 1px - (var(--reply-marker-target) - var(--reply-marker-dot)) / 2);
 }
 
@@ -920,7 +933,7 @@
 #side-log li.discord-message[data-stack-under][data-who="coder"],
 #side-cards li.discord-message[data-stack-under][data-who="coder"],
 #discord-log li.discord-message[data-stack-under][data-who="coder"] {
-  padding-left: 0.4rem;
+  padding-left: 0.3rem;
   border-left: 1px solid var(--edge);
   --reply-neutral-edge: transparent;
 }
@@ -1951,15 +1964,19 @@ body .side-card-row[data-linked="true"] {
 #side-log li.discord-message[data-who="coder"],
 #side-cards li.discord-message[data-who="coder"],
 #discord-log li.discord-message[data-who="coder"],
-#pinned-log li.discord-message[data-who="coder"] {
-  --row-inset-left: calc(-0.75rem - env(safe-area-inset-left));
-  --row-inset-right: calc(-0.75rem - env(safe-area-inset-right));
-}
-
+#pinned-log li.discord-message[data-who="coder"],
 #side-log li.discord-message[data-who="human"],
 #side-cards li.discord-message[data-who="human"],
 #discord-log li.discord-message[data-who="human"],
 #pinned-log li.discord-message[data-who="human"],
+#side-log li.discord-message[data-who="unknown"],
+#side-cards li.discord-message[data-who="unknown"],
+#discord-log li.discord-message[data-who="unknown"],
+#pinned-log li.discord-message[data-who="unknown"] {
+  --row-inset-left: calc(-0.75rem - env(safe-area-inset-left));
+  --row-inset-right: calc(-0.75rem - env(safe-area-inset-right));
+}
+
 #side-log li.discord-message[data-who="bot"],
 #side-cards li.discord-message[data-who="bot"],
 #discord-log li.discord-message[data-who="bot"],

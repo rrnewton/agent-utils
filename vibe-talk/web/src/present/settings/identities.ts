@@ -53,6 +53,10 @@ const identityChannelWords = (channel: string): string => `In ${channel}:`;
 /** What a row's picker is called to a screen reader: what the account is. */
 const identityPickerLabel = (name: string, id: string): string => `what ${name || id} is`;
 
+/** `#3221 vibe-talk-full-width-messages`. What the picker shows for a bot nobody has classified.
+ *  It is not one of the buckets and it cannot be chosen: it says the choice still needs making. */
+const IDENTITY_UNKNOWN = "Unclassified — choose below";
+
 /** The line under the list once a choice in it is saved. */
 const IDENTITY_SAVED = "Saved. This account is drawn this way from now on, in every channel it speaks in.";
 
@@ -60,6 +64,7 @@ export {
   BUCKET_LABELS,
   IDENTITY_PICK_ONE,
   IDENTITY_SAVED,
+  IDENTITY_UNKNOWN,
   identityChannelWords,
   identityNobodyWords,
   identityOrder,

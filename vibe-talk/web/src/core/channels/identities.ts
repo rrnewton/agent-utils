@@ -17,8 +17,15 @@
 //           make them somebody else's.
 //   coder   the coding agent. Drawn as `theirs`. These are the two halves of the conversation the
 //           reader is actually having, which is why they get the transcript's own idiom.
-//   human   another person.
-//   bot     another bot.
+//   human   another person. The provider says the account is not a bot, so this is confirmed,
+//           not guessed: bannering every colleague as unclassified would make the banner noise
+//           within a day (`#3221 vibe-talk-full-width-messages`).
+//   bot     another bot, and only where the reader deliberately chose it. Those should stand
+//           out and be exceptional, not normal, so the category keeps its narrower row.
+//   unknown a bot nobody has named the coding agent, the owner, or a deliberate other bot.
+//           Not a choice the picker offers, and not a settled look: this is exactly the bug
+//           case, a Slack agent presented as classified "other" while nobody had classified
+//           it, so its message carries a warning banner until the reader fixes it.
 //
 // KEYED ON THE AUTHOR SNOWFLAKE, never on the display name. `global_name` is chosen by whoever owns
 // the account and can be changed at any moment, and this whole page exists partly because an agent
@@ -278,24 +285,26 @@ export function createIdentities(deps: IdentitiesDependencies): Identities {
     }
     // 5. Where only a named account may be the coding agent — the configuration names some, or the
     //    provider is Slack, whose channels carry system bots (a workspace's welcome bot, an
-    //    integration) — every other bot is another bot, drawn with its own name and "(bot)". A
-    //    lone system bot was drawn as the coding agent: nameless, unlabelled, in the agent's colours.
+    //    integration) — every other bot is UNKNOWN (`#3221 vibe-talk-full-width-messages`). It
+    //    used to be drawn as another bot, which presented an unclassified Slack agent as
+    //    classified and gave it the narrower exceptional row in All and in a thread alike; now
+    //    it reads full width under a warning banner that opens the classification.
     if (agents.namedOnly) {
-      return "bot";
+      return "unknown";
     }
     // 6. A bot, and if it is the ONLY bot IN THIS CHANNEL that is not us then it is the coding agent
     //    — the owner's own heuristic, and true of every channel this bridge is pointed at so far.
-    //    With two or more it is a coin toss, so it stays "another bot" and Settings is where it gets
-    //    decided. Scoped to the channel: a bot that has never spoken here says nothing about who the
-    //    reader is talking to here, and counting it was how the guess went quiet in a channel that
-    //    had exactly one candidate in it.
+    //    With two or more it is a coin toss, so it is unknown, as above, and Settings is where it
+    //    gets decided. Scoped to the channel: a bot that has never spoken here says nothing about
+    //    who the reader is talking to here, and counting it was how the guess went quiet in a
+    //    channel that had exactly one candidate in it.
     const otherBots = Object.entries(seenIn(channelId)).filter(
       ([seen, who]) => who.bot && !isSelfId(seen)
     );
     if (otherBots.length === 1 && (otherBots[0] as [string, SeenAuthor])[0] === id) {
       return "coder";
     }
-    return "bot";
+    return "unknown";
   }
 
   /** `#2507`: bumped by every change to what decides "me" (`revision`). */

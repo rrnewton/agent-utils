@@ -27,6 +27,8 @@ export interface RowDressDependencies {
   drawDoneFlash(row: Element): void;
   drawRowPin(row: Element): void;
   whoBucket(authorId: string | null, bot: boolean, viewing: string): string;
+  /** `#3221 vibe-talk-full-width-messages`. Open Settings straight to who-is-who for this channel and account. */
+  openClassification(channel: string, authorId: string): void;
   archivedIds(): ReadonlySet<string>;
   isNoise(message: { noise?: unknown }): boolean;
   notNoiseButtonOf(row: Element): HTMLElement | null;
@@ -120,6 +122,7 @@ function dressChannelRow(row: HTMLElement, { tally, answered, viewing, inMain, i
   // might be incomplete — but a channel view that removed the row would leave the reader no way
   // to see what they had archived, and no way to change their mind about it.
   const who = row.getAttribute("data-who");
+  drawUnclassifiedBanner(row, who, viewing);
   // EVERY constituent, or not at all. A row half of whose messages have been archived shows as
   // UNREAD: the other reading files an unseen message away behind one the reader has dealt with,
   // and the whole point of the archive is that it says what is left.
@@ -208,6 +211,44 @@ function dressChannelRow(row: HTMLElement, { tally, answered, viewing, inMain, i
         : "Mark as dealt with here. This does not change the source chat service."
     );
   }
+}
+
+/**
+ * `#3221 vibe-talk-full-width-messages`. The warning banner an unclassified bot's message
+ * carries at its top, and nothing on any other row.
+ *
+ * Unknown must not look settled, and the banner is the signal: the message still reads full
+ * width, because the width was never the reader's punishment for missing classification.
+ * The whole banner is the button, and its click opens Settings straight to who-is-who for
+ * this channel and account, so classifying it is one tap away from the message that needs it.
+ * Kept on the row once made, as the thread strip is, so dressing a channel of settled rows
+ * walks nothing looking for a banner that isn't there.
+ */
+function drawUnclassifiedBanner(row: HTMLElement, who: string | null, viewing: string): void {
+  const held = row as HTMLElement & { unclassifiedBanner?: HTMLButtonElement & { classifyChannel?: string } };
+  if (who !== "unknown") {
+    if (held.unclassifiedBanner && !held.unclassifiedBanner.hidden) held.unclassifiedBanner.hidden = true;
+    return;
+  }
+  let banner = held.unclassifiedBanner;
+  if (!banner) {
+    banner = document.createElement("button") as NonNullable<typeof held.unclassifiedBanner>;
+    banner.className = "unclassified-banner";
+    banner.setAttribute("type", "button");
+    banner.addEventListener("click", (event) => {
+      if (event) event.stopPropagation();
+      deps.openClassification(banner?.classifyChannel || "", row.getAttribute("data-author-id") || "");
+    });
+    const meta = childByClass(row, "meta");
+    if (meta && meta.parentNode === row) row.insertBefore(banner, meta);
+    else row.insertBefore(banner, row.firstChild);
+    held.unclassifiedBanner = banner;
+  }
+  banner.classifyChannel = viewing;
+  const name = row.getAttribute("data-author") || row.getAttribute("data-author-id") || "This bot";
+  setTextIfChanged(banner, "⚠ Unclassified bot — tap to classify");
+  banner.setAttribute("aria-label", `Unclassified bot ${name}. Open Settings to classify it`);
+  if (banner.hidden) banner.hidden = false;
 }
 
 function dressUnpackedRows(): void {

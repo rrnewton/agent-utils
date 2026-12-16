@@ -63,6 +63,7 @@ export {
   BUCKET_LABELS,
   IDENTITY_PICK_ONE,
   IDENTITY_SAVED,
+  IDENTITY_UNKNOWN,
   identityChannelWords,
   identityNobodyWords,
   identityOrder,

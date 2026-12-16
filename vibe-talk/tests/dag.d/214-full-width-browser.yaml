@@ -1,0 +1,19 @@
+steps:
+  # `#3221 vibe-talk-full-width-messages` (owner direct request, ui-rules R9/R15):
+  # All, Main and the drilled-in thread measured in Chromium, then the
+  # unclassified banner tapped through to who is who. Four browser contexts
+  # against a fake API, so this is latency, not CPU.
+  - group: check
+    job: full-width-browser
+    desc: on a phone the agent, a person and an unclassified bot touch both edges with the strip on the edge and only mine and a deliberate other bot narrower, the desk keeps its column, and the banner opens who is who on the account, at iPhone 16 width by touch and 1280x800, light and dark (#3221)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/full_width_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 300
+    cpu_timeout: 60
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 20
+      classification: latency-bound
+      preferred_inner_jobs: 4
