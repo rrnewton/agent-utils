@@ -35,6 +35,7 @@ fn profile() -> ProfileManifest {
         writable_rootfs: false,
         governed: false,
         seccomp: SeccompPolicy::runtime_default(),
+        unmask_proc: false,
         mode: RunMode::hermetic(),
     }
 }
@@ -119,7 +120,7 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v3 / sandbox 6 (#3113 seccomp policy; sandbox 5 vectors reproduced exactly first), recomputed by the independent encoder (checked
+    // v4 / sandbox 7 (#3113 unmasked /proc; the sandbox 6 vectors reproduced exactly first), recomputed by the independent encoder (checked
     // against the v2 vectors, the v3 vectors the empty mounts
     // superseded before v3 landed, and the sandbox 3 and 4 vectors,
     // each reproduced exactly before the next was taken): `/build`
@@ -129,10 +130,10 @@ fn golden_vectors_match_independent_encoder() {
     // either put it. The default encodes no identity, three falses,
     // and a zero empty-mount count, and its argv didn't move for 4 or
     // 5, but the version is in the encoding, so its fingerprint did.
-    assert_eq!(SANDBOX_VERSION, 6);
+    assert_eq!(SANDBOX_VERSION, 7);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "b020a6203c6c2ef8af058907bc75187afcb203b786c89185cd7ad0471a60b461"
+        "e2595fd5bdee44dc5ef1d2bdc8f14ce2c2189b188e1b5967f09a573db3b2c4d7"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -141,7 +142,7 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "0c0e023a5596d9be02b8dc7be7b7804832de8447dbed7fce3a3845970eb04f9e",
+        "1805009eb1a65454454f629fe13ae8d393468db66d73994f15a358a075556934",
         "a device job can never inherit a non-device result"
     );
     let mut p = profile();
@@ -156,14 +157,14 @@ fn golden_vectors_match_independent_encoder() {
     p.governed = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "932657138122ee867ba3026594ba0498607dd7b14ce02f15e88f376a49d10fa9",
+        "ce40688a2fd63b8983cee408655a4e787b3f707f2ac6cee6daa0d74d2047fe40",
         "an identity job can never inherit a keep-id result"
     );
     let mut p = profile();
     p.empty_mounts = vec!["/test".into()];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "ae3af5f7151a632bc7340264e6ece8d019455af51114a1e4162a4362ef581282",
+        "d9fce60c5ad5f3673245341f54ebe425625e11a69e93fc93f7ec54a2abb07b2c",
         "a job with /test can never inherit a result run without it"
     );
     let mut p = profile();
@@ -173,12 +174,18 @@ fn golden_vectors_match_independent_encoder() {
     };
     assert_eq!(
         p.fingerprint().unwrap(),
-        "aee21522c5ce77262a508086aa3a389a6a0ab7135e9facc66750ced19b8fc1bf",
+        "b0376352547f1670020219b8a1f89138d75cc6ee923b88d935586b543cf19b6e",
         "an unconfined job can never inherit a filtered result"
+    );
+    let mut p = profile();
+    p.unmask_proc = true;
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "7997b53d44fdf9c7cdb1f6162bf9dcb64059b99669a382cbc5affc77bf457cf8"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "5dab940cecef403f3b318666edcb49b4c5c26a23a64138f80eae874237350365"
+        "0b5154a06ca14dffbad9d85b6bbd9b7fb21558fca5b1573cfa119c88f7a9b9a7"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -458,14 +465,46 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
             },
             "seccomp-unproven",
         ),
+        (
+            |p| {
+                p.executor = "docker".into();
+                p.unmask_proc = true;
+            },
+            "unmask-executor-unproven",
+        ),
+        (
+            |p| {
+                p.network = "egress".into();
+                p.unmask_proc = true;
+            },
+            "unmask-network-unproven",
+        ),
+        (
+            |p| {
+                p.network = "re-gateway".into();
+                p.unmask_proc = true;
+            },
+            "unmask-network-unproven",
+        ),
+        (
+            |p| {
+                p.devices = vec![farmd::executor::DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rw".into(),
+                }];
+                p.unmask_proc = true;
+            },
+            "unmask-device-unproven",
+        ),
         (|p| p.sandbox_version = 1, "bad-manifest"),
         (|p| p.sandbox_version = 2, "bad-manifest"),
         (|p| p.sandbox_version = 3, "bad-manifest"),
         (|p| p.sandbox_version = 4, "bad-manifest"),
         (|p| p.sandbox_version = 5, "bad-manifest"),
-        (|p| p.sandbox_version = 7, "bad-manifest"),
+        (|p| p.sandbox_version = 6, "bad-manifest"),
+        (|p| p.sandbox_version = 8, "bad-manifest"),
         (
-            |p| p.schema = "farmd/profile-manifest/v2".into(),
+            |p| p.schema = "farmd/profile-manifest/v3".into(),
             "bad-manifest",
         ),
     ] {

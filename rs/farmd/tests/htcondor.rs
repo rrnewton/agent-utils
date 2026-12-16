@@ -733,6 +733,14 @@ fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
                     "seccomp": "unconfined"}),
             "seccomp-scheduler-unproven",
         ),
+        (
+            "unmask",
+            false,
+            json!({"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+                    "unmask_proc": true}),
+            "unmask-scheduler-unproven",
+        ),
     ] {
         let f = Farm::new(name);
         f.submit(name);

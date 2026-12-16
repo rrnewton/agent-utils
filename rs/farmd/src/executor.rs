@@ -534,6 +534,39 @@ pub fn seccomp_shape_error(
     }
 }
 
+/// Why unmasking /proc refuses in this shape (#3113). Masked proc
+/// paths lock the mount, so a nested namespace can't mount fresh
+/// proc ("Mount too revealing", probed); unmask=/proc/* fixes that
+/// and nothing wider is offered.
+pub fn unmask_shape_error(
+    unmask: bool,
+    devices: &[DeviceGrant],
+    kind: &str,
+    network: &str,
+    _governed: bool,
+    container_host: bool,
+) -> Option<String> {
+    if !unmask {
+        return None;
+    }
+    if kind != "podman" {
+        return Some(format!(
+            "unmask-executor-unproven: {kind} (unmasking /proc is rootless podman only)"
+        ));
+    }
+    if network != "none" {
+        return Some(format!(
+            "unmask-network-unproven: network {network:?} (only network none may unmask /proc)"
+        ));
+    }
+    if !devices.is_empty() {
+        return Some(
+            "unmask-device-unproven: a device grant wasn't probed beside unmasked /proc".into(),
+        );
+    }
+    container_host.then(|| "unmask-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could mask what the argv unmasks; unset it".to_string())
+}
+
 /// Why an empty mount refuses in this shape, if so. Podman only: a
 /// host grant would mean mounting over the host's own `/test`, and
 /// Docker and the OCI runner haven't proven the shape. Network, the
@@ -876,6 +909,9 @@ pub struct Executor {
         skip_serializing_if = "seccomp_is_default"
     )]
     pub seccomp: String,
+    /// Unmask `/proc/*` so a nested namespace can mount fresh proc.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unmask_proc: bool,
 }
 
 impl Default for Executor {
@@ -893,6 +929,7 @@ impl Default for Executor {
             empty_mounts: vec![],
             writable_rootfs: false,
             seccomp: seccomp_default(),
+            unmask_proc: false,
         }
     }
 }
@@ -1211,6 +1248,16 @@ impl Executor {
         }
         if let Some(e) = seccomp_shape_error(
             &self.seccomp,
+            &self.devices,
+            &self.kind,
+            "none",
+            false,
+            false,
+        ) {
+            return bad(e);
+        }
+        if let Some(e) = unmask_shape_error(
+            self.unmask_proc,
             &self.devices,
             &self.kind,
             "none",
@@ -1884,6 +1931,11 @@ impl Executor {
             None if self.kind == "podman" => lines.push("  seccomp runtime-default: settled containers.conf owns the filter, and farmd emits no seccomp flag".into()),
             None => {}
         }
+        match unmask_shape_error(self.unmask_proc, &self.devices, &self.kind, network, governed, container_host) {
+            Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
+            None if self.unmask_proc => lines.push("  /proc unmasked: --security-opt unmask=/proc/*, so a nested namespace can mount fresh proc; doctor starts no container".into()),
+            None => {}
+        }
         // The host probe admission and each attempt share, ranges and
         // temp directory ancestry alike: doctor starts no container,
         // so the mapping inside one is the recorded acceptance probe
@@ -2220,6 +2272,7 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 && empty_mount_shape_error(&r.executor.empty_mounts, &r.executor.kind).is_none()
                 && (r.executor.identity.is_none() || r.executor.devices.is_empty())
                 && seccomp_shape_error(&r.executor.seccomp, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
+                && unmask_shape_error(r.executor.unmask_proc, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -2433,6 +2486,16 @@ pub fn plan(
     ) {
         return Err(e);
     }
+    if let Some(e) = unmask_shape_error(
+        ex.unmask_proc,
+        &ex.devices,
+        &ex.kind,
+        network,
+        governed.is_some(),
+        container_host_set(),
+    ) {
+        return Err(e);
+    }
     if ex.kind == "host" {
         let argv = expand(&work.to_string_lossy(), &checkout.to_string_lossy());
         let mut c = Command::new(&argv[0]);
@@ -2583,6 +2646,9 @@ pub fn plan(
     args.extend(["--security-opt".into(), "no-new-privileges".into()]);
     if ex.seccomp == "unconfined" {
         args.extend(["--security-opt".into(), "seccomp=unconfined".into()]);
+    }
+    if ex.unmask_proc {
+        args.extend(["--security-opt".into(), "unmask=/proc/*".into()]);
     }
     args.push(network_arg);
     args.extend(podman_isolation_args(
@@ -3579,6 +3645,69 @@ mod tests {
         assert!(serde_json::to_string(&r)
             .unwrap()
             .contains(r#""seccomp":"unconfined""#));
+    }
+
+    #[test]
+    fn unmask_shape_refusals_and_record() {
+        let dev = vec![DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }];
+        // The default refuses nowhere, and the grant runs governed or
+        // not: neither the filter nor the mask is a host byte.
+        assert!(unmask_shape_error(false, &dev, "host", "host", false, true).is_none());
+        assert!(unmask_shape_error(true, &[], "podman", "none", true, false).is_none());
+        assert!(unmask_shape_error(true, &[], "podman", "none", false, false).is_none());
+        for (d, k, n, h, why) in [
+            (&[][..], "host", "none", false, "unmask-executor-unproven"),
+            (&[][..], "docker", "none", false, "unmask-executor-unproven"),
+            (
+                &[][..],
+                "oci-runner",
+                "none",
+                false,
+                "unmask-executor-unproven",
+            ),
+            (
+                &[][..],
+                "podman",
+                "egress",
+                false,
+                "unmask-network-unproven",
+            ),
+            (&[][..], "podman", "host", false, "unmask-network-unproven"),
+            (
+                &[][..],
+                "podman",
+                "re-gateway",
+                false,
+                "unmask-network-unproven",
+            ),
+            (&dev[..], "podman", "none", false, "unmask-device-unproven"),
+            (
+                &[][..],
+                "podman",
+                "none",
+                true,
+                "unmask-runtime-service-unproven",
+            ),
+        ] {
+            let e = unmask_shape_error(true, d, k, n, false, h).unwrap();
+            assert!(e.starts_with(why), "{why}: {e}");
+        }
+        // An old record carries no field and round-trips byte for
+        // byte; the grant itself is recorded, or custody couldn't
+        // tell the container farmd made from one it never would.
+        let mut r: Recorded = serde_json::from_str(r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#).unwrap();
+        assert!(!r.executor.unmask_proc);
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
+        r.executor.unmask_proc = true;
+        assert!(serde_json::to_string(&r)
+            .unwrap()
+            .contains(r#""unmask_proc":true"#));
     }
 
     #[test]

@@ -22,11 +22,16 @@ only. Host, Docker, the OCI runner, egress, host networking, a Podman
 service, devices and HTCondor each refuse by name; governed isn't required,
 and identity may stay. Default argv and records don't move, the manifest
 fingerprint separates the policies under sandbox 6, and a pinned custom
-profile stays future work.
+profile stays future work. `"unmask_proc": true` rides on the same
+terms: masked `/proc` paths lock the mount, so a nested namespace
+can't mount fresh proc, and `--security-opt unmask=/proc/*` is the
+whole grant (schema v4, sandbox 7).
 
 # Acceptance Criteria
 
 - [x] Shape checks at config load, plan, recorded reaping, doctor and
   manifest validation, with every refusal named and pinned.
+- [x] `unmask_proc` on the same terms, schema v4/sandbox 7; disposable
+  container: masked proc denied nested mount, unmask=/proc/* allowed it.
 - [ ] Disposable proof both ways: default fails the inherited-filter probe
   and unconfined passes it. No standing worker changes before that.

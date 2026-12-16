@@ -28,15 +28,18 @@
 use crate::*;
 use std::collections::BTreeSet;
 
-/// Profile manifest schema, and its hash domain. v3 adds the
+/// Profile manifest schema, and its hash domain. v4 adds unmasking
+/// /proc (#3113) over v3, which adds the
 /// subordinate identity, the writable root and `/build`, the empty
 /// tmpfs mounts, and whether the profile is governed, over v2's
 /// devices, capabilities, and seccomp: same-domain encodings of two
 /// shapes is a collision argument nobody should have to make. The
 /// empty mounts folded in before v3 landed and before anything was
 /// wired to a cache, so the version didn't move again for them.
-pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
-/// The one containment recipe this farmd runs. 6 is 5 with a syscall
+pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v4";
+/// The one containment recipe this farmd runs. 7 is 6 with unmasked
+/// `/proc` a profile can name (#3113; schema v4 carries the bool).
+/// 6 is 5 with a syscall
 /// policy a profile can name (#3113 farmd-seccomp-field: runtime-default
 /// or unconfined, default argv unmoved). 5 is 4 with the
 /// `/build` tmpfs capped below the payload memory by a heap-and-init
@@ -73,7 +76,7 @@ pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
 /// for 4 or 5, but validation requires the version exactly, so its
 /// fingerprint did both times. Nothing is wired to a cache yet, so
 /// no live result was invalidated by any of these bumps.
-pub const SANDBOX_VERSION: u64 = 6;
+pub const SANDBOX_VERSION: u64 = 7;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -647,8 +650,10 @@ pub struct ProfileManifest {
     /// the filesystem a job observes differs, and because an identity
     /// only runs governed.
     pub governed: bool,
-    /// Syscall policy; `runtime-default` today.
+    /// Syscall policy; `runtime-default` or `unconfined`.
     pub seccomp: SeccompPolicy,
+    /// `/proc/*` unmasked, required in the record.
+    pub unmask_proc: bool,
     /// Hermetic, cached-dev, or buck-re, with the worker-only payload.
     pub mode: RunMode,
 }
@@ -768,6 +773,16 @@ impl ProfileManifest {
         ) {
             return Err(e);
         }
+        if let Some(e) = executor::unmask_shape_error(
+            self.unmask_proc,
+            &self.devices,
+            &self.executor,
+            &self.network,
+            self.governed,
+            false,
+        ) {
+            return Err(e);
+        }
         // Thread caps are the landed executor's, derived per job
         // from keyed millicores (`cpuset::thread_env`, set over the
         // image); a profile pinning one would fingerprint an
@@ -851,6 +866,7 @@ impl ProfileManifest {
                 e.bool(true).hash(h);
             }
         }
+        e.bool(self.unmask_proc);
         self.mode.encode(&mut e);
         Ok(sha256_hex(&e.0))
     }

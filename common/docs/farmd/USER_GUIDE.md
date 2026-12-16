@@ -390,11 +390,11 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v3, `SANDBOX_VERSION` 6) carries
+field. The profile manifest (schema v4, `SANDBOX_VERSION` 7) carries
 devices, capabilities, the identity, the writable root and `/build`, the
-empty mounts, whether the profile is governed, and the seccomp policy
-unconditionally, so a device profile fingerprints apart from a
-non-device one; sandbox 3, 4, 5, and 6 each changed every default fingerprint,
+empty mounts, whether the profile is governed, the seccomp policy,
+and whether `/proc` is unmasked unconditionally, so a device profile fingerprints apart from a
+non-device one; sandbox 3, 4, 5, 6, and 7 each changed every default fingerprint,
 and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
@@ -409,9 +409,13 @@ device, a service, or HTCondor, and config carries no path or profile
 content. The default stays `runtime-default`, emits no flag, and leaves
 settled containers.conf owning the filter, which doctor says in words.
 
-Governed isn't required for that policy, and an identity may stay beside
-it, since the filter isn't a host byte or a mapping. The shape is unproven
-live until the disposable probe runs both ways: the default must fail the
+`"unmask_proc": true` rides on the same terms and adds only
+`--security-opt unmask=/proc/*`; a disposable container proved masked
+proc denies the nested mount as too revealing while this grant allows
+it, with sysfs still denied. Governed isn't required for either grant,
+and an identity may stay beside them, since neither is a host byte or
+a mapping. The seccomp shape itself is still unproven live until its
+disposable probe runs both ways: the default must fail the
 inherited-filter check, and unconfined must pass it.
 
 ### Subordinate identity profiles
@@ -630,9 +634,8 @@ worker's own FUSE mount; farmd doesn't chown anything back. An old
 farmd retains an identity `container.json` as unparsable, the device
 record's behaviour.
 
-One nested-namespace need still has no field. A fresh procfs can't be
-mounted in a nested PID namespace under Podman's default `/proc`,
-because the masked and read-only overmounts mean the existing procfs
+A fresh procfs can't be mounted in a nested PID namespace under
+Podman's default `/proc`, because the masked and read-only overmounts mean the existing procfs
 isn't fully visible, and `subset=pid`, a different target, and
 `--mount-proc` all refused in the proof. A scratch check found that
 `--security-opt unmask=/proc/*` does fix procfs for keep-id and
@@ -643,10 +646,12 @@ kcore and timer_list stayed unreadable and sysrq and the sysctls the
 check opened for writing still refused. An outer
 `proc-opts=subset=pid` also allows a nested mount, but it takes
 cpuinfo and meminfo away from the outer job and the nested full
-procfs exposes the same keys. Farmd therefore doesn't unmask anything
-by default or behind an existing field. A validate job that needs its
-own procfs needs a closed, opt-in profile decision that names that
-exposure, not a wrapper workaround.
+procfs exposes the same keys. `"unmask_proc": true` (#3113, above) is
+therefore the closed, opt-in decision that names that exposure —
+trusted submitters at network none, never a default and never behind
+another field — rather than a wrapper workaround, and a disposable
+container has since proved the masked mount refuses where the grant
+mounts fresh proc, sysfs still denied.
 
 ### Empty mounts
 
@@ -729,9 +734,9 @@ profile's argv and `container.json` didn't move at all.
 The profile manifest carries the field unconditionally, empty
 included, and schema v3 absorbed it in sandbox 3 because it folded in
 before that landed. `/build` moving to kernel tmpfs came after, and its
-reserve after that, and a named seccomp policy after that, which is
-why the recipe is sandbox 6 now even though the encoding didn't move
-for any of them.
+reserve after that, and a named seccomp policy after that, none of
+which moved the encoding; unmasking `/proc` then did, which is why
+the schema is v4 and the recipe is sandbox 7 now.
 Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a

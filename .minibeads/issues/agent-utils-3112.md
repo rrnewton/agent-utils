@@ -35,8 +35,10 @@ payload can't reach ENOSPC — the cgroup OOM killer always arrives
 first and takes init with the build. The cap therefore sits below
 `memory.max` by a heap-and-init reserve, measured below, and a
 disposable governed run filled it to a clean ENOSPC with the evidence
-intact. A nested procfs still has no field, and no standing worker,
-image, or config has changed.
+intact. `unmask_proc` has since
+landed as the closed opt-in for a nested procfs (#3113
+farmd-seccomp-field, farmd 0.20.0), and no standing worker, image, or
+config has changed.
 
 The evidence is a governed bulk run on 2026-12-15: 31 package-build
 legs on one governed worker, 20 succeeded and 11 failed. At least five

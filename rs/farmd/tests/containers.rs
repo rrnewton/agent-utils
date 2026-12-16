@@ -1232,6 +1232,24 @@ fn container_config_refusals() {
             .seccomp,
         "unconfined"
     );
+    // Unmasked /proc keeps its own names: trusted submitters at
+    // load, and the real network where the executor alone can't see
+    // it.
+    let f = farm.config(json!({"p": profile(vec!["/g".into()], json!({"kind":"podman","image":image,"binary":"/bin/true","unmask_proc":true}))}));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(
+        e.starts_with("unmask-trusted-submitters-required: profile p"),
+        "{e}"
+    );
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
+    assert!(
+        farmd::worker::load_config(&f).unwrap().profiles["p"]
+            .executor
+            .unmask_proc
+    );
+    edit(&f, &|v| v["profiles"]["p"]["network"] = json!("egress"));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.starts_with("unmask-network-unproven"), "{e}");
     for (name, p, why) in [
         (
             "unlisted",
@@ -2769,30 +2787,40 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
         !envs.contains("default_capabilities"),
         "the pin claims work --cap-drop=ALL is doing: {envs}"
     );
-    // #3113: unconfined is exactly one flag more, recorded, and doctor names it.
+    // #3113: unconfined and unmasked /proc are exactly two flags more, both recorded, and doctor names each.
     let unc = farmd::executor::Executor {
         seccomp: "unconfined".into(),
+        unmask_proc: true,
         ..ex.clone()
     };
     let (lines, _) = unc.doctor("u", "none", false, false);
     assert!(lines.join("\n").contains("seccomp unconfined"), "{lines:?}");
+    assert!(lines.join("\n").contains("/proc unmasked"), "{lines:?}");
     let (lines, _) = ex.doctor("d", "none", false, false);
     assert!(
         lines.join("\n").contains("seccomp runtime-default"),
         "{lines:?}"
     );
     let mut p = plan(&unc).unwrap();
-    assert!(std::fs::read_to_string(attempt.join("container.json"))
-        .unwrap()
-        .contains("unconfined"));
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(record.contains("unconfined"), "{record}");
+    assert!(record.contains(r#""unmask_proc":true"#), "{record}");
     assert!(p.program.output().unwrap().status.success());
     let mut want_u = want.clone();
     want_u.splice(
         6..6,
-        ["--security-opt".to_string(), "seccomp=unconfined".into()],
+        [
+            "--security-opt".to_string(),
+            "seccomp=unconfined".into(),
+            "--security-opt".into(),
+            "unmask=/proc/*".into(),
+        ],
     );
     let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();
-    assert_eq!(runs[1], want_u, "unconfined argv is not one flag more");
+    assert_eq!(
+        runs[1], want_u,
+        "the two grants are not exactly two flags more"
+    );
     let grant = farmd::executor::DeviceGrant {
         path: "/dev/kvm".into(),
         access: "rw".into(),
