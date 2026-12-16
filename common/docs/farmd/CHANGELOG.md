@@ -5,6 +5,14 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.2] - 2026-12-16
+
+### Added
+
+- The typed machine-registration contract (#3130 account-presence):
+  strict OpenSSH Ed25519 public-key parsing, fingerprints, data tiers,
+  and rotation and revocation transitions. Nothing calls it yet, so the
+  wire, records, and every command behave exactly as they did.
 ## [0.25.1] - 2026-12-16
 
 ### Fixed

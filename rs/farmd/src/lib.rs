@@ -46,6 +46,8 @@ pub mod image_gc;
 pub mod manifest;
 /// Untrusted uploads: one quota-bounded capability per attempt, quarantined.
 pub mod quarantine;
+/// Account, machine, and worker-key registration; pure contract, unwired.
+pub mod registration;
 /// The client scheduler trait and the dumb reference backend behind it.
 pub mod scheduler;
 /// Queue server and its locked transactions.
