@@ -165,13 +165,48 @@ fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
     false
 }
 
-fn span_warning(manager: &str, after: usize, cap: Option<usize>) -> Option<String> {
-    let cap = cap?;
-    (after >= crate::profiles::DIRECT_REPORT_WARNING_AT).then(|| {
-        format!(
-            "direct reports: manager {manager:?} now has {after} effective direct reports \
-             (direct_report_cap {cap}); plan a sub-coordinator split before the cap forces one"
-        )
+/// The subset a split command names, and whether one sub-coordinator
+/// start can take it (#3128). A `--takes-reports` start adds the
+/// sub-coordinator to the manager it relieves, so taking `k` of `n`
+/// counted reports leaves `n - k + 1` and `k`, with `k` at least two;
+/// the count wanted here also leaves `room` slots when one start can,
+/// because guidance that only returns a full manager to exactly the
+/// cap sends the refused start back to the same refusal. When no `k`
+/// fits — the manager and a sub-coordinator together exceed two caps,
+/// or the cap cannot hold two — the subset is what an existing live
+/// sub-coordinator with room could take first, from `counted` where
+/// the manager has any and from `fallback` (a delegate's incoming
+/// lanes) where it has none.
+fn split_subset(
+    counted: &[String],
+    fallback: &[String],
+    cap: usize,
+    room: usize,
+) -> (Vec<String>, bool) {
+    let before = counted.len();
+    let least = 2.max((before + 1).saturating_sub(cap));
+    let most = cap.min(before);
+    if least <= most {
+        let wanted = 2.max((before + 1 + room).saturating_sub(cap));
+        return (counted[..wanted.min(most)].to_vec(), true);
+    }
+    let names = if before > 0 { counted } else { fallback };
+    (names[..cap.min(names.len())].to_vec(), false)
+}
+
+/// The attempted `--takes-reports` subset corrected to the nearest
+/// count that fits both managers (#3128), keeping the caller's own
+/// names first, or `None` where no subset fits.
+fn fitted_takes(names: &[String], counted: &[String], cap: usize) -> Option<Vec<String>> {
+    let before = counted.len();
+    let least = 2.max((before + 1).saturating_sub(cap));
+    let most = cap.min(before);
+    (least <= most).then(|| {
+        let mut subset = names.to_vec();
+        subset.extend(counted.iter().filter(|name| !names.contains(name)).cloned());
+        subset.truncate(names.len().clamp(least, most));
+        subset.sort();
+        subset
     })
 }
 
@@ -307,9 +342,102 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .to_string()
     }
 
+    /// The split a warning or refusal prints (#3128): the
+    /// sub-coordinator start that takes a fitted counted subset in one
+    /// command, beside delegating that subset to one that already
+    /// exists. The start names its manager explicitly, so it works
+    /// from any caller and past a profile that records no edges; the
+    /// launch choices only the operator can make stay placeholders,
+    /// because agentctl invents no profile. Where no single start can
+    /// fit both managers it says so instead of printing one the cap
+    /// would refuse again. Widening an existing lane rides beside the
+    /// split, because related work whose context already matches a
+    /// lane needs no new span at all; only Muse and Codex have an
+    /// agentctl `ultra` level, so no Claude Code ultracode switch is
+    /// printed while #2924 is open.
+    fn split_guidance(
+        &self,
+        manager: &str,
+        counted: &[String],
+        fallback: &[String],
+        cap: usize,
+        room: usize,
+    ) -> String {
+        let (subset, fits) = split_subset(counted, fallback, cap, room);
+        if subset.is_empty() {
+            return "record a manager for the live lanes first, because no counted \
+                    report can move yet"
+                .to_owned();
+        }
+        let delegate = self.delegate_command("SUB", &subset, Path::new("BRIEF_FILE"));
+        let split = if fits {
+            let takes = subset.join(",");
+            let start = self.agentctl_command(&[
+                "start",
+                "SUB",
+                "--cwd",
+                "DIR",
+                "--profile",
+                "PROFILE",
+                "--managed-by",
+                manager,
+                "--file",
+                "BRIEF_FILE",
+                "--takes-reports",
+                &takes,
+            ]);
+            format!(
+                "create a sub-coordinator that takes a subset in one start ('{start}', \
+                 choosing SUB, DIR, an existing PROFILE and a nonempty BRIEF_FILE), or \
+                 delegate that subset to an existing live sub-coordinator with room \
+                 ('{delegate}'); the names are a counted subset that fits, so swap in one \
+                 area's reports at the same count"
+            )
+        } else {
+            format!(
+                "no single sub-coordinator start can leave both managers inside \
+                 direct_report_cap {cap}, so delegate a subset to an existing live \
+                 sub-coordinator with room ('{delegate}') first"
+            )
+        };
+        format!(
+            "{split}; or widen an existing lane (LANE) where its context matches, rather \
+             than adding load to this span, with ('{}') for a Muse or Codex lane (Claude Code \
+             has no agentctl ultra or ultracode switch yet, and the change is recorded, not \
+             forced mid-turn), then ('{}') bundling the related work and telling it to use \
+             its own internal subagents or dynamic workflows and report one summary",
+            self.agentctl_command(&["set-effort", "LANE", "ultra"]),
+            self.agentctl_command(&["send", "LANE", "--file", "LANE_BRIEF_FILE"]),
+        )
+    }
+
+    /// The warning at six or more (#3015), carrying the same fitted
+    /// split the refusal prints (#3128), so the split can be arranged
+    /// before the cap forces one. `counted` excludes a subject that
+    /// counted only for its own check, because an unowned lane cannot
+    /// be taken.
+    fn span_warning(
+        &self,
+        manager: &str,
+        counted: &[String],
+        after: usize,
+        cap: Option<usize>,
+    ) -> Option<String> {
+        let cap = cap?;
+        (after >= crate::profiles::DIRECT_REPORT_WARNING_AT).then(|| {
+            format!(
+                "direct reports: manager {manager:?} now has {after} effective direct \
+                 reports (direct_report_cap {cap}); plan a sub-coordinator split before \
+                 the cap forces one: {}",
+                self.split_guidance(manager, counted, counted, cap, 1)
+            )
+        })
+    }
+
     /// A cap refusal naming manager, counts, cap, setting, reports,
-    /// and both exit commands with names filled in. It claims no lane
-    /// is finished or idle: a record alone does not prove that.
+    /// and the split and retire commands with names filled in. It
+    /// claims no lane is finished or idle: a record alone does not
+    /// prove that.
     #[allow(clippy::too_many_arguments)]
     fn cap_refusal(
         &self,
@@ -331,21 +459,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .first()
             .cloned()
             .unwrap_or_else(|| "NAME".to_owned());
-        let subset: Vec<&str> = example.iter().take(2).map(String::as_str).collect();
-        let mut delegate = vec!["delegate", "--to", "SUB"];
-        delegate.extend(subset);
-        delegate.extend(["--brief-file", "BRIEF_FILE"]);
+        // The split leaves room for what was refused, not merely a
+        // manager back at exactly the cap.
+        let room = after_count.saturating_sub(before.len()).max(1);
+        let guidance = self.split_guidance(manager, before, after, cap, room);
         let settings = self.settings_path();
         let mut text = format!(
             "direct-report cap refused {action}: manager {manager:?} has {} effective direct \
              reports ({}); {subject} would make {after_count}, over direct_report_cap {cap} in \
-             {settings}. Retire a report that is no longer needed ('{}', or another name \
-             above), delegate a subset ('{}'), or deliberately change direct_report_cap in \
-             {settings}",
+             {settings}. Split the span: {guidance}. Retire a report that is no longer \
+             needed ('{}', or another name above), or deliberately change \
+             direct_report_cap in {settings}",
             before.len(),
             names_text(before),
             self.agentctl_command(&["stop", &first]),
-            self.agentctl_command(&delegate),
         );
         for warning in warnings {
             text.push_str(&format!("; {warning}"));
@@ -580,10 +707,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             let current = snapshot.tree(&nodes);
             let before = live_reports(&nodes, &current, &manager);
-            let after = with_subject(
-                live_reports(&plain_nodes, &plain_tree, &manager),
-                agent_name,
-            );
+            let counted = live_reports(&plain_nodes, &plain_tree, &manager);
+            let after = with_subject(counted.clone(), agent_name);
             if let Some(cap) = cap {
                 if after.len() > cap {
                     return Err(self.cap_refusal(
@@ -598,7 +723,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ));
                 }
             }
-            warnings.extend(span_warning(&manager, after.len(), cap));
+            warnings.extend(self.span_warning(&manager, &counted, after.len(), cap));
             return Ok(warnings);
         };
         // --takes-reports.
@@ -677,8 +802,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         let current = snapshot.tree(&nodes);
         let source_before = live_reports(&nodes, &current, &source);
-        let source_after =
-            with_subject(live_reports(&after_nodes, &after_tree, &source), agent_name);
+        let source_counted = live_reports(&after_nodes, &after_tree, &source);
+        let source_after = with_subject(source_counted.clone(), agent_name);
         let target_after = live_reports(&after_nodes, &after_tree, agent_name);
         if let Some(cap) = cap {
             if source_after.len() > cap || target_after.len() > cap {
@@ -686,18 +811,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .first()
                     .cloned()
                     .unwrap_or_else(|| "NAME".to_owned());
-                let subset: Vec<String> = source_before.iter().take(2).cloned().collect();
-                // The source's reports plus the new agent must fit two
-                // caps; past that, a different subset cannot help.
-                let advice = if source_before.len() + 1 > 2 * cap {
-                    "no single start can satisfy both managers, so delegate to an existing \
-                     agent first or retire reports before starting one"
-                } else if source_after.len() <= cap {
-                    "take fewer reports"
-                } else if target_after.len() <= cap {
-                    "take more reports"
-                } else {
-                    "choose a subset that leaves both managers inside the cap"
+                // The attempted subset corrected to the nearest count
+                // that fits (#3128); where none fits, the source's
+                // reports plus the new agent exceed two caps and a
+                // different subset cannot help.
+                let fitted = fitted_takes(&names, &source_before, cap);
+                let subset = fitted
+                    .clone()
+                    .unwrap_or_else(|| split_subset(&source_before, &source_before, cap, 1).0);
+                let advice = match &fitted {
+                    None => "no single start can satisfy both managers, so delegate to \
+                             an existing agent first or retire reports before starting one"
+                        .to_owned(),
+                    Some(subset) => {
+                        let direction = if source_after.len() <= cap {
+                            "take fewer reports"
+                        } else if target_after.len() <= cap {
+                            "take more reports"
+                        } else {
+                            "choose a subset that leaves both managers inside the cap"
+                        };
+                        format!(
+                            "{direction} (a subset that fits is --takes-reports {} on the \
+                             same start command)",
+                            subset.join(",")
+                        )
+                    }
                 };
                 let mut text = format!(
                     "direct-report cap refused {what}: manager {source:?} has {} effective \
@@ -705,7 +844,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                      {agent_name:?} would have {} ({}), and both must stay inside \
                      direct_report_cap {cap} in {}; {advice}, retire a report that is no \
                      longer needed ('{}', or another name above), delegate a subset to an \
-                     existing agent ('{}'), or deliberately change direct_report_cap in {}",
+                     existing live sub-coordinator with room ('{}'), or deliberately \
+                     change direct_report_cap in {}",
                     source_before.len(),
                     names_text(&source_before),
                     source_after.len(),
@@ -738,8 +878,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 })
                 .collect(),
         });
-        warnings.extend(span_warning(&source, source_after.len(), cap));
-        warnings.extend(span_warning(agent_name, target_after.len(), cap));
+        warnings.extend(self.span_warning(&source, &source_counted, source_after.len(), cap));
+        warnings.extend(self.span_warning(agent_name, &target_after, target_after.len(), cap));
         Ok(warnings)
     }
 
@@ -753,14 +893,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let nodes = snapshot.nodes();
         let tree = snapshot.tree(&nodes);
         if let Some(manager) = tree.parents.get(&record.name).cloned().flatten() {
-            let after = with_subject(live_reports(&nodes, &tree, &manager), &record.name).len();
+            let counted = live_reports(&nodes, &tree, &manager);
+            let after = with_subject(counted.clone(), &record.name).len();
             match cap {
                 Some(cap) if after > cap => warnings.push(format!(
                     "direct reports: adopt leaves manager {manager:?} with {after} effective \
-                     direct reports, over direct_report_cap {cap}; plan a sub-coordinator \
-                     split before the cap forces one"
+                     direct reports, over direct_report_cap {cap}; split the span now: {}",
+                    self.split_guidance(&manager, &counted, &counted, cap, 1)
                 )),
-                _ => warnings.extend(span_warning(&manager, after, cap)),
+                _ => warnings.extend(self.span_warning(&manager, &counted, after, cap)),
             }
         }
         warnings
@@ -777,14 +918,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (cap, mut warnings) = self.cap_and_warnings(&snapshot, false);
         let nodes = snapshot.nodes();
         let tree = snapshot.tree(&nodes);
-        let after = live_reports(&nodes, &tree, agent_name).len();
+        let counted = live_reports(&nodes, &tree, agent_name);
+        let after = counted.len();
         match cap {
             Some(cap) if after > cap => warnings.push(format!(
                 "direct reports: manager {agent_name:?} now has {after} effective direct \
-                 reports, over direct_report_cap {cap}; plan a sub-coordinator split before \
-                 the cap forces one"
+                 reports, over direct_report_cap {cap}; split the span now: {}",
+                self.split_guidance(agent_name, &counted, &counted, cap, 1)
             )),
-            _ => warnings.extend(span_warning(agent_name, after, cap)),
+            _ => warnings.extend(self.span_warning(agent_name, &counted, after, cap)),
         }
         warnings
     }
@@ -851,7 +993,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
         }
-        warnings.extend(span_warning(&destination, after.len(), cap));
+        warnings.extend(self.span_warning(&destination, &after, after.len(), cap));
         Ok(warnings)
     }
 
@@ -1157,10 +1299,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
         }
+        let source_after = source
+            .as_ref()
+            .map(|source| live_reports(&after_nodes, &after_tree, source));
         let source_counts = source.as_ref().map(|source| {
             (
                 live_reports(&nodes, &current, source).len(),
-                live_reports(&after_nodes, &after_tree, source).len(),
+                source_after.as_ref().map_or(0, Vec::len),
             )
         });
         let roster: Vec<RosterRow> = names
@@ -1179,10 +1324,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let message_id = delegate_message_id(to, names, &call.brief);
         let text = delegate_message_text(call, to, &roster);
         self.delegate_sendable(&target, &text)?;
-        if let (Some(source), Some((_, after))) = (&source, source_counts) {
-            warnings.extend(span_warning(source, after, cap));
+        if let (Some(source), Some(counted)) = (&source, &source_after) {
+            warnings.extend(self.span_warning(source, counted, counted.len(), cap));
         }
-        warnings.extend(span_warning(to, target_after.len(), cap));
+        warnings.extend(self.span_warning(to, &target_after, target_after.len(), cap));
         Ok(DelegatePlan {
             to: to.to_owned(),
             source,

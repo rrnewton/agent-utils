@@ -5452,16 +5452,37 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         "--workspace-id", "w1", "--harness", "claude",
         "--model", "chosen-model", "--resume", "session-ninth",
         "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    def split(names: str, spaced: str) -> str:
+        return (
+            "create a sub-coordinator that takes a subset in one start "
+            "('agentctl --registry <ROOT>/registry start SUB --cwd DIR "
+            "--profile PROFILE --managed-by lead --file BRIEF_FILE "
+            f"--takes-reports {names}', choosing SUB, DIR, an existing "
+            "PROFILE and a nonempty BRIEF_FILE), or delegate that subset "
+            "to an existing live sub-coordinator with room ('agentctl "
+            f"--registry <ROOT>/registry delegate --to SUB {spaced} "
+            "--brief-file BRIEF_FILE'); the names are a counted subset "
+            "that fits, so swap in one area's reports at the same count; "
+            "or widen an existing lane (LANE) where its context matches, "
+            "rather than adding load to this span, with ('agentctl "
+            "--registry <ROOT>/registry set-effort LANE ultra') for a Muse "
+            "or Codex lane (Claude Code has no agentctl ultra or ultracode "
+            "switch yet, and the change is recorded, not forced mid-turn), "
+            "then ('agentctl --registry <ROOT>/registry send LANE --file "
+            "LANE_BRIEF_FILE') bundling the related work and telling it to "
+            "use its own internal subagents or dynamic workflows and "
+            "report one summary")
+
     core = (
         'direct-report cap refused start of "ninth": manager "lead" has 8 '
         "effective direct reports (lane-a, lane-b, lane-c, lane-d, lane-e, "
         "lane-f, lane-g, sub); this start would make 9, over "
-        "direct_report_cap 8 in <ROOT>/registry/settings.json. Retire a "
-        "report that is no longer needed ('agentctl --registry "
-        "<ROOT>/registry stop lane-a', or another name above), delegate a "
-        "subset ('agentctl --registry <ROOT>/registry delegate --to SUB "
-        "lane-a lane-b --brief-file BRIEF_FILE'), or deliberately change "
-        "direct_report_cap in <ROOT>/registry/settings.json")
+        "direct_report_cap 8 in <ROOT>/registry/settings.json. Split the "
+        f"span: {split('lane-a,lane-b', 'lane-a lane-b')}. Retire a report "
+        "that is no longer needed ('agentctl --registry "
+        "<ROOT>/registry stop lane-a', or another name above), or "
+        "deliberately change direct_report_cap in "
+        "<ROOT>/registry/settings.json")
     python_cost = (
         "Python records no manager edge, so this start counts at the "
         "designated coordinator; a manager is recorded with the Rust "
@@ -5491,9 +5512,11 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         ("delegate", "--to", "sub", "lane-a", "lane-b",
          "--brief-file", "<ROOT>/delegate-brief.md", "--dry-run", *_COMMON))
     document = _json(rust)
+    # The warning before the cap carries the same fitted split,
+    # named from what the source still counts after the move.
     warning = ('direct reports: manager "lead" now has 6 effective direct '
                "reports (direct_report_cap 8); plan a sub-coordinator split "
-               "before the cap forces one")
+               f"before the cap forces one: {split('lane-c,lane-d', 'lane-c lane-d')}")
     roster = document.get("roster") if isinstance(document, dict) else None
     report.require(
         "direct-reports/delegate-dry-run/report",

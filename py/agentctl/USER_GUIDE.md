@@ -2426,13 +2426,42 @@ check runs again under the cap lock; an over-cap start refuses with exit 1
 before any pane, record, slot claim, or brief. An already-registered name
 is no create, so that error stands instead. There is no per-start bypass
 flag. The refusal names the manager, its reports, the count now and the
-count the start would make, the cap, and the settings file, and prints a
-`stop` command with a report filled in, a `delegate` command with the
-first one or two reports filled in (`SUB` and `BRIEF_FILE` to choose), and
-the setting to change deliberately. It claims no lane is finished or idle,
-because a record alone does not prove that. Success warnings print on
-standard error and as `direct_report_warnings` in the JSON when there are
-any.
+count the start would make, the cap, and the settings file. It then prints
+the split first (#3128 direct-report-cap-guidance), because a `delegate`
+command alone assumed a sub-coordinator already existed and a full
+coordinator often has not got one, while a plain start of one refuses too.
+The first command creates that sub-coordinator in one start —
+`agentctl --registry REGISTRY start SUB --cwd DIR --profile PROFILE
+--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B,…` — and the
+second delegates the same subset to an existing live sub-coordinator with
+room. The registry, manager, and report names are filled in; `SUB`, `DIR`,
+an existing `PROFILE`, and a nonempty `BRIEF_FILE` are the operator's to
+choose, since agentctl invents no profile. Naming the manager explicitly
+makes the start work from any caller and past a profile that records no
+edges. A `--takes-reports` start adds the sub-coordinator to the manager it
+relieves, so the subset is sized to leave both managers inside the cap and,
+where one start can, room for what was refused: twelve reports at a cap of
+8 names six, not two. The names are a counted subset that fits, so one
+area's reports can be swapped in at the same count. Where no single start
+can fit both managers — the manager and a sub-coordinator together exceed
+two caps, or the cap cannot hold the two reports a split start requires —
+the refusal says so and names what an existing sub-coordinator could take
+first, rather than printing a start the cap would refuse again. A `stop`
+command with a report filled in and the setting to change deliberately
+follow. It claims no lane is finished or idle, because a record alone does
+not prove that.
+
+The warning at 6 carries the same fitted split, in both editions and on
+every path that warns — a start, a `manage` or `delegate` in the Rust
+edition, an over-cap `adopt`, and a root just designated with
+`--as-coordinator` — so the split can be arranged before the cap forces
+one. The warning names counted reports only, because a lane that counted
+for its own check and left no recorded edge cannot be taken. A refused
+`start --takes-reports` keeps the caller's own names and corrects the
+subset to the nearest count that fits, spelled as `--takes-reports …` on
+the same start command, so the launch choices already made are not
+restated. Success warnings print on standard error and as
+`direct_report_warnings` in the JSON when there are any.
 
 `adopt` warns instead of refusing, because it is often recovery of a live
 pane: at 6 or more reports, and also when it leaves the manager over a
@@ -2543,12 +2572,29 @@ or more finished direct reports are unretired; a notice digest is a work
 list, acted on, retired, or delegated line by line first. Arrange the split
 at 6 reports and add or promote a sibling sub-coordinator by area at 8,
 with its own digest and tick config, so the top reads summaries rather than
-lane traffic. Widen a lane before adding one where the context matches:
-bundle related work in one workstream, use a lane's own harness subagents
-for read-only fan-out, queue same-workstream follow-ups to the warm lane,
-give one reviewer a stack where independence allows, and batch validation.
-Fresh context stays the rule for unrelated work and an independent review,
-and a long-term lane is not diverted to interrupt work.
+lane traffic. Widen a lane before adding one where the context matches,
+and the warning and refusal print that path beside the split. For a Muse
+or Codex lane, `agentctl set-effort LANE ultra` turns an existing
+subagent into the wide lane for a bundle of related work; `ultra` is for
+real parallel work, not a default, and the change is recorded rather than
+forced mid-turn, so a TUI lane takes it at a safe point or on restart and
+a headless lane at its next wrapper launch. Then one
+`agentctl send LANE --file LANE_BRIEF_FILE` bundles the related issues and
+tells the lane to use its own internal subagents or dynamic workflows,
+integrate their results itself, and report one summary, so the coordinator
+still reads one lane. Claude Code has no agentctl `ultra` level and no
+agentctl ultracode switch yet (#2924, open), so no such command is printed
+for it: `max` is the highest level `set-effort` can record there, while a
+Claude lane already running ultracode can still take the same bundled
+brief. A wide lane's internal subagents are not registry records and the
+cap does not count them, which is the point — the span does not grow — but
+the work still costs what it costs, and the brief still names every write
+destination, with separate worktrees for writers that run in parallel and
+a shared checkout only for read-only fan-out. Queue same-workstream
+follow-ups to the warm lane, give one reviewer a stack where independence
+allows, and batch validation. Fresh context stays the rule for unrelated
+work and an independent review, and a long-term lane is not diverted to
+interrupt work.
 
 **Messaging by relationship (Rust edition only, #1904).** `agentctl send
 --to-manager [--file F | TEXT]` delivers to the calling agent's recorded

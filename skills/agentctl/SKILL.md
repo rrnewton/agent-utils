@@ -80,7 +80,9 @@ Use the installed command as the authority:
   once for its own check, #3103 direct-report-unowned). No per-start bypass. Split with
   `agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`, or while full
   `agentctl start SUB --file PATH --takes-reports A,B,C` (at least two counted live reports,
-  both managers inside the cap after the move); the guide's cap section says which edition
+  both managers inside the cap after the move). The warning at 6 and every cap refusal print
+  that split with the registry, manager and a fitted counted subset filled in, or say no single
+  start can fit both managers; the guide's cap section says which edition
   offers those split commands, and has the counting, refusals, and JSON
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
   like, so `watch-agents` can tell activity from progress)
