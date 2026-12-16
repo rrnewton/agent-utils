@@ -20,6 +20,12 @@ job-farm-prototype. Nothing here is implemented, and no slice
 below is authorised by this issue alone: each has its own go/no-go, and
 the owner decisions at the end come first.
 
+One name below has moved since this was written. The manifest mode this
+issue calls `cached-dev` is now `cached`, because a warm run earns ordinary
+CI credit beside its receipt instead of being capped at developer credit,
+and the old spelling refuses as an unknown mode. Everything the issue says
+about the contract being unwired still holds.
+
 ## Terms
 
 - **Passive worker**: a machine that only pulls and runs farm jobs. No

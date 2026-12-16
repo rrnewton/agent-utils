@@ -1110,7 +1110,7 @@ fn cache_receipt_carries_the_assumptions_and_refuses_the_rest() {
     bad.target = None;
     bad.kache = None;
     bad.kache_version = None;
-    bad.kache_unused_reason = Some("not-configured".into());
+    bad.kache_unused_reason = Some("daemon-inactive".into());
     assert!(err(&bad).starts_with("cache-receipt-mode"));
     bad.mode = "plain-fallback".into();
     assert!(err(&bad).starts_with("cache-receipt-target"));
@@ -1152,6 +1152,101 @@ fn cache_receipt_carries_the_assumptions_and_refuses_the_rest() {
         key: "CARGO_ENCODED_RUSTFLAGS".into(),
         value: "-C\u{1f}debuginfo=2".into(),
     });
+    good.validate(&j).unwrap();
+    // Values are judged as well as keys. The allowlist stops the
+    // registry token's name; these are the ways its value, or a host
+    // path, would otherwise ride into a row that gets copied under an
+    // allowed name instead.
+    for (key, value) in [
+        ("RUSTFLAGS", "--cfg token=hunter2 -L /home/someone/private"),
+        ("RUSTFLAGS", "-L /home/someone/private"),
+        ("RUSTFLAGS", "-C linker=/data/users/someone/ld"),
+        ("RUSTFLAGS", "-L $HOME/private"),
+        ("RUSTFLAGS", "-L ~/private"),
+        ("RUSTFLAGS", "-L /work/../../home/someone"),
+        ("RUSTFLAGS", "--index https://user:hunter2@example.invalid/"),
+        ("CFLAGS", "-I/home/someone/include"),
+        ("CFLAGS", "-isystem/home/someone/include"),
+        ("CFLAGS", "-DAUTH=hunter2"),
+        ("RUSTFLAGS", "-L/home/someone/private"),
+        ("RUSTFLAGS", "-C link-arg=-Wl,-rpath,/home/someone/lib"),
+        ("CARGO_ENCODED_RUSTFLAGS", "-L\u{1f}/home/someone/private"),
+        ("LDFLAGS", "-Wl,-rpath,/home/someone/lib"),
+        ("CC", "/home/someone/private/cc"),
+        ("CC", "sccache clang"),
+        ("CC", "sccache"),
+        ("CXX", "/usr/bin/ccache"),
+        ("CXX", "./g++"),
+        ("CARGO_BUILD_TARGET", "/home/someone/target.json"),
+        ("CARGO_INCREMENTAL", "maybe"),
+        ("SOURCE_DATE_EPOCH", "/home/someone"),
+        ("RUSTC_WRAPPER", "/home/someone/kache"),
+        ("RUSTC_WRAPPER", "/root/kache"),
+    ] {
+        let mut bad = warm_receipt();
+        match bad.env.iter_mut().find(|e| e.key == key) {
+            Some(e) => e.value = value.into(),
+            None => bad.env.push(EnvVar {
+                key: key.into(),
+                value: value.into(),
+            }),
+        }
+        assert!(err(&bad).starts_with("cache-receipt-env"), "{key}={value}");
+        assert!(
+            j.earns_full_ci_credit(Some(&bad)).is_err(),
+            "{key}={value} earns nothing"
+        );
+    }
+    for flag in [
+        "--sysroot=/home/someone/private",
+        "--auth=hunter2",
+        "@/home/someone/args",
+        "--manifest-path=/Users/someone/Cargo.toml",
+    ] {
+        let mut bad = warm_receipt();
+        bad.flags.push(flag.into());
+        assert!(err(&bad).starts_with("cache-receipt-env"), "{flag}");
+    }
+    for f in [
+        (|r: &mut CacheReceipt| r.cargo_version = "cargo 1.97.1 token=hunter2".into())
+            as fn(&mut CacheReceipt),
+        |r| r.rustc_version = "rustc /home/someone/rustc".into(),
+        |r| r.kache_version = Some("kache hunter2".into()),
+    ] {
+        let mut bad = warm_receipt();
+        f(&mut bad);
+        assert!(err(&bad).starts_with("cache-receipt-toolchain"));
+    }
+    // Ordinary container values still pass: image tools, the mounts a
+    // job actually gets, a relative include, and a feature that merely
+    // happens to be called auth.
+    let mut good = warm_receipt();
+    good.cargo_version = "cargo 1.97.1 (c980f4866 2026-06-30)".into();
+    good.rustc_version = "rustc 1.97.1 (8bab26f4f 2026-07-14)".into();
+    good.flags.push("--features=auth,cli".into());
+    good.env
+        .iter_mut()
+        .find(|e| e.key == "RUSTFLAGS")
+        .unwrap()
+        .value =
+        "-C debuginfo=2 -L /usr/lib -C linker=/usr/bin/ld --remap-path-prefix=/checkout=/work/src"
+            .into();
+    for (key, value) in [
+        ("CC", "/usr/bin/clang"),
+        ("CXX", "g++"),
+        (
+            "CFLAGS",
+            "-O2 -I/checkout/include -Isrc/include -isystem/usr/include",
+        ),
+        ("LDFLAGS", "-Wl,-rpath,/work/lib"),
+        ("CARGO_BUILD_TARGET", "x86_64-unknown-linux-gnu"),
+        ("SOURCE_DATE_EPOCH", "1700000000"),
+    ] {
+        good.env.push(EnvVar {
+            key: key.into(),
+            value: value.into(),
+        });
+    }
     good.validate(&j).unwrap();
     // Marker disagreements are stale answers in both directions.
     let mut bad = warm_receipt();
@@ -1230,6 +1325,29 @@ fn cache_receipt_carries_the_assumptions_and_refuses_the_rest() {
         .check_profile(&cached_profile())
         .unwrap_err()
         .starts_with("cache-receipt-profile"));
+    // The worker's half is the check before the receipt leaves the
+    // box, so it runs the internal consistency itself rather than
+    // trusting a caller to remember a second call.
+    let mut bad = warm_receipt();
+    bad.schema = "junk".into();
+    assert!(bad
+        .check_profile(&cached_profile())
+        .unwrap_err()
+        .starts_with("cache-receipt-mode"));
+    let mut bad = warm_receipt();
+    bad.mode = "plain-fallback".into();
+    bad.target_unused_reason = Some("lease-unavailable".into());
+    bad.kache_unused_reason = Some("daemon-inactive".into());
+    bad.cargo_version.clear();
+    assert!(bad.check_profile(&cached_profile()).is_err());
+    // A store the profile configures wasn't "not configured", and a
+    // target-only profile already has its own reason, so no worker
+    // could legitimately emit that one at all.
+    let mut bad = target_only_receipt();
+    bad.kache_unused_reason = Some("not-configured".into());
+    assert!(err(&bad).starts_with("cache-receipt-toolchain"));
+    assert!(bad.check_profile(&cached_profile()).is_err());
+    assert!(bad.check_profile(&target_only_profile()).is_err());
 }
 
 #[test]
@@ -1335,6 +1453,92 @@ fn kache_store_rules_refuse_by_name() {
         value: "kache".into(),
     });
     assert!(err(&p).starts_with("mode-ambient-cache"));
+    // Cargo spells the compiler, its wrappers, and the target
+    // directory several ways, and each unmodelled spelling would let
+    // a profile wrap crates or move the target while its mode and
+    // receipt say otherwise. The one declared RUSTC_WRAPPER in a
+    // cached profile is the only wrapper any profile may name.
+    for key in [
+        "RUSTC",
+        "RUSTC_WORKSPACE_WRAPPER",
+        "RUSTDOC",
+        "CARGO_BUILD_RUSTC",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        "CARGO_BUILD_RUSTDOC",
+        "CARGO_BUILD_TARGET_DIR",
+    ] {
+        let value = if key == "CARGO_BUILD_TARGET_DIR" {
+            "/cache/target"
+        } else {
+            "/usr/bin/kache"
+        };
+        for (name, mut p) in [
+            ("hermetic", profile()),
+            ("cached", cached_profile()),
+            ("target-only", target_only_profile()),
+            ("kache-only", kache_only_profile()),
+            ("buck-re", buck_profile()),
+        ] {
+            p.env.push(EnvVar {
+                key: key.into(),
+                value: value.into(),
+            });
+            assert!(
+                err(&p).starts_with("mode-unmodelled-cargo-env"),
+                "{name} {key}"
+            );
+        }
+        // Presence is the refusal, not the value: an empty spelling
+        // is still cargo configuration the profile didn't model.
+        let mut p = profile();
+        p.env.push(EnvVar {
+            key: key.into(),
+            value: String::new(),
+        });
+        assert!(err(&p).starts_with("mode-unmodelled-cargo-env"), "{key}=");
+        let mut r = warm_receipt();
+        r.env.push(EnvVar {
+            key: key.into(),
+            value: value.into(),
+        });
+        assert!(
+            r.validate(&mode_job(&cached_profile()))
+                .unwrap_err()
+                .starts_with("cache-receipt-env"),
+            "receipt {key}"
+        );
+    }
+    // A C compiler cache is a second store beside the declared one,
+    // whichever mode names it.
+    for (key, value) in [
+        ("CC", "sccache"),
+        ("CC", "sccache clang"),
+        ("CXX", "/usr/bin/ccache"),
+        ("CC", "/usr/bin/kache"),
+    ] {
+        for (name, mut p) in [
+            ("hermetic", profile()),
+            ("cached", cached_profile()),
+            ("target-only", target_only_profile()),
+            ("buck-re", buck_profile()),
+        ] {
+            p.env.push(EnvVar {
+                key: key.into(),
+                value: value.into(),
+            });
+            assert!(
+                err(&p).starts_with("mode-ambient-cache"),
+                "{name} {key}={value}"
+            );
+        }
+    }
+    let mut p = cached_profile();
+    p.env.push(EnvVar {
+        key: "CC".into(),
+        value: "/usr/bin/clang".into(),
+    });
+    assert!(p.fingerprint().is_ok(), "an ordinary compiler is fine");
     // Store, custody unit, and ceiling are identity.
     for f in [
         (|p: &mut ProfileManifest| p.mode.kache.as_mut().unwrap().id = "shared-b".into())
@@ -1353,6 +1557,13 @@ fn buck_re_gets_the_gateway_and_no_general_egress() {
     let j = mode_job(&buck_profile());
     assert_eq!(j.credit().unwrap(), ResultCredit::RemoteExecution);
     assert!(!j.cacheable());
+    // Remote execution is neither reproducible nor worthless, so the
+    // boolean question refuses it by name instead of answering false
+    // and letting a caller read that as "doesn't count".
+    assert!(j
+        .earns_full_ci_credit(None)
+        .unwrap_err()
+        .starts_with("full-ci-credit-buck-re"));
     let mut e = entry(vec![ev("w1", "h1")]);
     e.action_sha256 = j.hash().unwrap();
     assert!(cache_hit(&j, "alice", &policy(1, 1), &e, 0)

@@ -176,25 +176,46 @@ logical kache store with the doctor's identity basis or the closed
 reason kache didn't run, cargo, kache, and rustc versions, and the flags
 and allowlisted environment that mattered. The environment is an exact
 allowlist rather than a prefix rule, because `CARGO_REGISTRY_TOKEN`
-shouldn't reach a row that gets copied. Equality with a plain run stays a
+shouldn't reach a row that gets copied — and values are judged too, since
+names alone would carry that token under `RUSTFLAGS` and a host path under
+`CC`. Versions, the target triple, switches, the epoch, and the C compilers
+have shapes that can't hold either; flags and flag-like environment remain
+free text and refuse secret-shaped names, URLs, home expansions, and absolute
+paths outside the container's own roots. A bare word can still be anything,
+so the promise stops at catching an accidental leak, with the real boundary
+being that wiring builds the receipt from the worker's profile and the
+environment it set rather than from anything a job supplied. Both halves of
+the check run the receipt's own consistency, because the worker's half is
+the one before the row leaves the box. Equality with a plain run stays a
 measurement — shadow comparisons against plain controls — rather than
 something the receipt asserts.
 
 Its kache rules are the settled shared-store rules of #2946
 slot-build-cache-roots, checked against the profile environment rather
 than trusted to agree: `RUSTC_WRAPPER` is an absolute image path ending
-`/kache`, outside `/cache`, the input mounts, `/work`, and `/tmp` (never
-a PATH lookup or a binary an earlier job planted, so the wrapper is
-pinned too), `KACHE_RUSTC_PATH_NORMALIZE=0`,
+`/kache` under `/usr`, `/opt`, `/bin`, or `/sbin` (never a PATH lookup, a
+binary an earlier job planted, or a host home the receipt would then copy,
+so the wrapper is pinned too), `KACHE_RUSTC_PATH_NORMALIZE=0`,
 `KACHE_CC_PATH_NORMALIZE=0`, and `KACHE_BUILD_SCRIPT_CACHE=0` — no path
 normalisation answering for a path the job did not run at, no cached
 build script executing out of a mutable store — `KACHE_CACHE_DIR`,
 `KACHE_CONFIG`, and `KACHE_RUNTIME_DIR` derived from the mount, never
 kache's default store, and no unmodelled `KACHE_*` switch. A hermetic
 or buck-re profile setting a wrapper or `KACHE_*` refuses too
-(`mode-ambient-cache`): a compiler cache is said out loud. Wiring drops
-every inherited `RUSTC_WRAPPER`/`KACHE_*` before setting exactly the
-manifest environment. The store is the daemon's custody, never farmd's:
+(`mode-ambient-cache`): a compiler cache is said out loud. Cargo's other
+spellings for the compiler, its wrappers, and the target directory —
+`RUSTC`, `RUSTC_WORKSPACE_WRAPPER`, `RUSTDOC`, and the `CARGO_BUILD_*`
+forms of each, `CARGO_BUILD_TARGET_DIR` included — refuse in every profile
+(`mode-unmodelled-cargo-env`), since each one could wrap crates or move the
+target while the mode and the receipt said otherwise, and the receipt
+couldn't record the key even if it wanted to. The compiler is the pinned
+image's own, so several toolchains in one image would need a modelled
+field, and a compiler cache through `CC` or `CXX` refuses on the same
+terms. Wiring drops every inherited `RUSTC_WRAPPER`, `KACHE_*`, unmodelled
+cargo spelling, and `CC`/`CXX` before setting exactly the manifest
+environment, because the worker's own shell is where a stray workspace
+wrapper comes from and checking the profile alone wouldn't catch it. The
+store is the daemon's custody, never farmd's:
 one logical store per filesystem (the host path is worker configuration,
 subject to #2946's ancestor refusals, and never travels or hashes), its
 custody unit created and owned outside farmd, farmd never starting,
@@ -244,8 +265,10 @@ attempt work directory: RE's content-addressed cache is the cache, and
 farmd never caches the answer again (`cache-buck-re`). Credit is
 `RemoteExecution`, deliberately neither reproducible nor worthless —
 farmd cannot yet see RE action or platform digests, and recording those
-is what could promote it, in a new decision. Two wiring proofs gate
-this mode, and it does not ship on the type alone: that Buck's RE client
+is what could promote it, in a new decision. The full-CI-credit question
+therefore refuses buck-re by name (`full-ci-credit-buck-re`) rather than
+answering false, which every boolean caller would read as "doesn't count".
+Two wiring proofs gate this mode, and it does not ship on the type alone: that Buck's RE client
 works through a re-originating gateway at all, and that credentials can
 stay outside the container (gateway-held, or a scoped per-job capability
 if the protocol forces end-to-end auth — never the worker's standing

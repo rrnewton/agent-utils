@@ -1585,8 +1585,20 @@ poked, where the target came from and who owned it before and during the
 job under which lease, the logical kache store and how its identity was
 proved (or the closed reason kache didn't run), cargo, kache, and rustc
 versions, and the flags and allowlisted environment that changed what was
-computed. Host paths and secret-shaped values can't ride in it, and a
-cached run without a valid receipt refuses credit rather than counting
+computed. Values are judged as well as names, because an allowlist on its
+own would carry a registry token quite happily under `RUSTFLAGS`: versions,
+the target triple, switches, and the C compilers have shapes that can't hold
+a host path or an assignment, while flags refuse secret-shaped names, URLs,
+and absolute paths outside the roots a job container actually has. A bare
+word in free text can still be anything, so that check catches an accidental
+leak rather than proving there isn't one — the boundary is that the worker
+builds a receipt only from its own profile and the environment it set, never
+from anything a job supplied. Cargo's other compiler, wrapper, and target
+spellings (`RUSTC`, `RUSTC_WORKSPACE_WRAPPER`, the `CARGO_BUILD_*` forms, and
+the rest of that family) refuse in every profile for a related reason: a
+target-only receipt saying kache didn't run has to be true, and the one
+declared `RUSTC_WRAPPER` is the only wrapper a profile may name. A cached
+run without a valid receipt refuses credit rather than counting
 quietly. An attempt that ended up poking neither hole — a wrapped target
 whose store is down is the ordinary case — records `plain-fallback` with
 both reasons and counts on the same terms. The design and the wiring order are in

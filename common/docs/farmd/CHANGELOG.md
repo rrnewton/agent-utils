@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-16
+
+### Fixed
+
+- The cache receipt and the profile environment stop trusting names alone
+  (#3008 job-farm-prototype, #410 farm-ci-local-cross-host). Receipt values
+  now have the shape their key means — versions, the target triple, switches,
+  the epoch, and the C compilers can't hold a host path or an assignment,
+  while flags and flag-like environment refuse secret-shaped names, URLs,
+  home expansions, and absolute paths outside the container — because the
+  allowlist on its own carried a registry token under `RUSTFLAGS` and a host
+  home under `CC`. The guide says plainly that free text can't be proved
+  clean. Cargo's other compiler, wrapper, and target spellings (`RUSTC`,
+  `RUSTC_WORKSPACE_WRAPPER`, `RUSTDOC`, and their `CARGO_BUILD_*` forms)
+  refuse in every profile as `mode-unmodelled-cargo-env`, since a target-only
+  receipt saying kache didn't run has to be true, and wiring drops them from
+  the inherited environment beside `RUSTC_WRAPPER` and `KACHE_*`. The
+  declared wrapper must now sit under an image root. `check_profile` runs the
+  receipt's own consistency before comparing permission, `not-configured`
+  leaves the closed reasons because no worker could legitimately emit it, and
+  the full-CI-credit question refuses buck-re by name rather than answering
+  false about a decision nobody has made. Breaking for the unwired manifest
+  contract, where profiles and receipts that validated before now refuse and
+  no stored record names the removed reason; still nothing mounts a cache.
+
 ## [0.28.0] - 2026-12-16
 
 ### Changed

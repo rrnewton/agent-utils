@@ -138,16 +138,43 @@ pub const CACHE_RECEIPT_ENV_KEYS: [&str; 18] = [
     "RUSTFLAGS",
     "SOURCE_DATE_EPOCH",
 ];
+/// Cargo spellings that select the compiler, a wrapper, or the
+/// target directory outside the modelled keys, refused in every
+/// profile. Cargo honours all of these beside `RUSTC_WRAPPER` and
+/// `CARGO_TARGET_DIR`, so a profile that set one could wrap every
+/// workspace crate, swap the compiler for a cache, or move the
+/// target while its mode and its receipt said otherwise — and the
+/// receipt couldn't even record the key. A target-only receipt
+/// saying kache didn't run has to be true. The compiler is therefore
+/// the pinned image's own, and the one declared `RUSTC_WRAPPER` in
+/// a cached profile is the only wrapper any profile may name;
+/// several toolchains in one image would need a modelled field,
+/// not one of these. Wiring drops every inherited spelling here
+/// beside `RUSTC_WRAPPER` and `KACHE_*` before setting exactly the
+/// attempt's environment.
+pub const UNMODELLED_CARGO_ENV_KEYS: [&str; 8] = [
+    "CARGO_BUILD_RUSTC",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTDOC",
+    "CARGO_BUILD_TARGET_DIR",
+    "RUSTC",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUSTDOC",
+];
 /// Why a cached attempt didn't use kache, closed so a receipt can't
 /// hide broken custody behind free text. Contradictory custody isn't
 /// here on purpose: an active unit whose store is missing or whose
 /// identity doesn't match refuses the attempt by name, and only an
 /// absent, inactive, or differently-placed store falls back plain.
-pub const KACHE_UNUSED_REASONS: [&str; 5] = [
+/// "Not configured" isn't here either, because a profile either
+/// configures a store or it's `profile-target-only`, and a reason
+/// no worker could legitimately emit would only let a receipt the
+/// coordinator can't check against a profile earn credit anyway.
+pub const KACHE_UNUSED_REASONS: [&str; 4] = [
     "daemon-inactive",
     "different-filesystem",
     "image-lacks-kache",
-    "not-configured",
     "profile-target-only",
 ];
 /// Why a cached attempt built in its own work instead of a persistent
@@ -455,16 +482,38 @@ fn exact_destination(s: &str) -> bool {
 
 /// The wrapper is code every later job runs, so it lives in the
 /// digest-pinned image: an absolute path (never a PATH lookup a
-/// profile can point into an input) outside every mutable or
-/// submitter tree — the writable caches, the input mounts, work, and
-/// tmp. Profile and receipt validation share this one rule.
+/// profile can point into an input) under an image root. An
+/// allowlist rather than a list of mutable trees, because the trees
+/// to exclude kept growing — the writable caches, the input mounts,
+/// work, tmp, and then a host home or `/root`, which also put a host
+/// path in every receipt that copied the wrapper. Profile and
+/// receipt validation share this one rule.
 fn kache_wrapper_ok(w: &str) -> bool {
-    safe_mount(w)
-        && w.ends_with("/kache")
-        && !matches!(
-            w[1..].split('/').next(),
-            Some("cache" | "checkout" | "inputs" | "work" | "tmp")
+    safe_mount(w) && w.ends_with("/kache") && image_path(w)
+}
+
+/// Whether an absolute path sits where image code lives.
+fn image_path(p: &str) -> bool {
+    matches!(
+        p.strip_prefix('/').and_then(|p| p.split('/').next()),
+        Some("usr" | "opt" | "bin" | "sbin")
+    )
+}
+
+/// Whether a C compiler value names a compiler cache, alone or in
+/// front of the compiler it wraps. Kache through `RUSTC_WRAPPER` is
+/// the one declared cache, so `CC=sccache` would be a second store
+/// no mode, ceiling, or receipt hole accounts for. This knows the
+/// usual names rather than proving a program doesn't cache, which
+/// nothing here could do for an image binary; it catches the
+/// configuration an operator would actually write.
+fn compiler_cache(value: &str) -> bool {
+    value.split_whitespace().any(|w| {
+        matches!(
+            w.rsplit('/').next(),
+            Some("kache" | "sccache" | "ccache" | "buildcache" | "cachepot")
         )
+    })
 }
 
 impl RunMode {
@@ -472,11 +521,42 @@ impl RunMode {
     /// named. The profile environment is checked, not trusted to agree:
     /// a `cached` profile whose env omits an off switch or points
     /// kache elsewhere is a different cache than its fingerprint says.
-    /// Wiring must likewise drop every inherited `RUSTC_WRAPPER`/`KACHE_*`
-    /// before setting exactly the attempt's env, so inheritance can't
-    /// widen it and a plain fallback can't keep a wrapper by accident.
+    /// Wiring must likewise drop every inherited `RUSTC_WRAPPER`,
+    /// `KACHE_*`, [`UNMODELLED_CARGO_ENV_KEYS`] spelling, and
+    /// `CC`/`CXX` before
+    /// setting exactly the attempt's env, so inheritance can't widen
+    /// it and a plain fallback can't keep a wrapper by accident.
+    /// Checking the profile alone wouldn't be worth much otherwise,
+    /// since the worker's own shell is exactly where a stray
+    /// `RUSTC_WORKSPACE_WRAPPER` would come from.
     fn validate(&self, network: &str, env: &[EnvVar]) -> Result<(), String> {
         check_mode_network(&self.kind, network)?;
+        // Every mode, before the mode's own checks: in a hermetic or
+        // target-only profile these smuggle a cache in unsaid, and in
+        // a kache profile they'd sit beside the declared wrapper and
+        // compete with it for crates the receipt attributes to the
+        // store it named.
+        if let Some(e) = env
+            .iter()
+            .find(|e| UNMODELLED_CARGO_ENV_KEYS.contains(&e.key.as_str()))
+        {
+            return Err(format!(
+                "mode-unmodelled-cargo-env: {} profile sets {}; cargo's other compiler, \
+                 wrapper, and target spellings aren't modelled, so the mode and the receipt \
+                 couldn't say what actually ran",
+                self.kind, e.key
+            ));
+        }
+        if let Some(e) = env
+            .iter()
+            .find(|e| matches!(e.key.as_str(), "CC" | "CXX") && compiler_cache(&e.value))
+        {
+            return Err(format!(
+                "mode-ambient-cache: {} profile sets {} to a compiler cache; the declared \
+                 kache wrapper is the only compiler cache a mode can account for",
+                self.kind, e.key
+            ));
+        }
         let get = |k: &str| env.iter().find(|e| e.key == k).map(|e| e.value.as_str());
         let cache_mount = |m: &str| safe_mount(m) && m.starts_with("/cache/");
         match self.kind.as_str() {
@@ -571,7 +651,7 @@ impl RunMode {
                     || want.iter().any(|(k, v)| get(k) != Some(v))
                 {
                     return Err(format!(
-                        "mode-kache-env: RUSTC_WRAPPER {:?}, want an absolute image path ending /kache outside /cache, /checkout, /inputs, /work, and /tmp, with {want:?} (never kache's default store)",
+                        "mode-kache-env: RUSTC_WRAPPER {:?}, want an absolute image path ending /kache under /usr, /opt, /bin, or /sbin, with {want:?} (never kache's default store)",
                         get("RUSTC_WRAPPER")
                     ));
                 }
@@ -1229,9 +1309,14 @@ impl JobManifest {
     /// quietly, and a run that poked no holes refuses a receipt that
     /// says it did.
     ///
-    /// `false` leaves the other modes where [`Self::credit`] put them.
-    /// This method answers the warm-versus-plain question; it doesn't
-    /// demote remote execution or promote an undeclared network.
+    /// `false` means an undeclared network, and nothing else.
+    /// Remote execution refuses by name instead, because it's
+    /// neither reproducible nor worthless: farmd can't see RE action
+    /// or platform digests yet, and recording those is what could
+    /// promote it in a new decision. A `false` here would have read
+    /// as "doesn't count" to every boolean caller, whatever this
+    /// paragraph said, so wiring has to confront the open question
+    /// rather than inherit an answer nobody gave.
     pub fn earns_full_ci_credit(&self, receipt: Option<&CacheReceipt>) -> Result<bool, String> {
         let credit = self.credit()?;
         if credit != ResultCredit::NonHermeticCached {
@@ -1240,6 +1325,14 @@ impl JobManifest {
                     "cache-receipt-unexpected: mode {:?} network {:?} poked no cache holes",
                     self.mode, self.network
                 ));
+            }
+            if credit == ResultCredit::RemoteExecution {
+                return Err(
+                    "full-ci-credit-buck-re: RE computed or cache-answered this and farmd \
+                     can't see its action or platform digests yet, so ordinary CI credit \
+                     for buck-re is undecided rather than refused"
+                        .into(),
+                );
             }
             return Ok(credit == ResultCredit::Reproducible);
         }
@@ -1490,6 +1583,21 @@ pub struct KacheProvenance {
 /// store, because a store that changed between two jobs is the whole
 /// point of having one. Equality with a plain run is measured by
 /// shadow comparisons, not asserted by this record.
+///
+/// Values are judged as well as keys, since a ledger row gets copied
+/// and an allowlist of names would happily carry a registry token
+/// under `RUSTFLAGS`. Versions, the target triple, switches, the
+/// epoch, and the C compilers have shapes that can't hold a path or
+/// an assignment at all. Flags and flag-like environment stay free
+/// text, because that's what makes them worth recording, so they
+/// refuse secret-shaped names, URLs, home expansions, and absolute
+/// paths outside the roots a job container actually has. That isn't
+/// a proof that free text contains no credential — a bare word can
+/// be anything, and no denylist changes that. The boundary is that
+/// wiring builds a receipt only from the profile the worker
+/// configured and the environment it set itself, never from anything
+/// a job supplied, and this check catches the accidental leak on the
+/// way out rather than an operator determined to encode one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CacheReceipt {
@@ -1517,15 +1625,19 @@ pub struct CacheReceipt {
     /// hidden behind slow builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kache_unused_reason: Option<String>,
-    /// Cargo version the job ran, one line as cargo reports it.
+    /// Cargo version the job ran: `cargo 1.97.1`, with cargo's own
+    /// parenthetical commit and date where it reports one. Wiring
+    /// normalises anything else down to that shape rather than
+    /// copying a tool's banner into the row.
     pub cargo_version: String,
-    /// Rustc version the job ran.
+    /// Rustc version the job ran, on the same terms.
     pub rustc_version: String,
     /// Kache version, exactly where kache ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kache_version: Option<String>,
     /// Build flags that change what was computed, in order. Bounded,
-    /// and a secret-shaped flag refuses: this row gets copied.
+    /// and a secret-shaped name or a path outside the container
+    /// refuses: this row gets copied.
     pub flags: Vec<String>,
     /// Environment that changes what was computed, from
     /// [`CACHE_RECEIPT_ENV_KEYS`] only, with `CARGO_TARGET_DIR`
@@ -1535,6 +1647,208 @@ pub struct CacheReceipt {
 
 fn receipt_line(s: &str, max: usize) -> bool {
     !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+/// `tool 1.97.1`, optionally with the tool's own `(commit date)` or
+/// `(commit)`. The shape does the work here: there's nowhere in it
+/// to put a host path or an assignment, so no denylist has to guess.
+fn receipt_version_ok(s: &str, tool: &str) -> bool {
+    let Some(rest) = s
+        .strip_prefix(tool)
+        .and_then(|r| r.strip_prefix(' '))
+        .filter(|r| receipt_line(r, 96))
+    else {
+        return false;
+    };
+    let (version, tail) = match rest.split_once(' ') {
+        Some((v, t)) => (v, Some(t)),
+        None => (rest, None),
+    };
+    let mut parts = version.split('.');
+    let numbered =
+        |p: Option<&str>| p.is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()));
+    if !numbered(parts.next())
+        || !numbered(parts.next())
+        || !version
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || ".+-".contains(c))
+    {
+        return false;
+    }
+    let Some(tail) = tail else { return true };
+    let Some(inner) = tail.strip_prefix('(').and_then(|t| t.strip_suffix(')')) else {
+        return false;
+    };
+    let (commit, date) = match inner.split_once(' ') {
+        Some((c, d)) => (c, Some(d)),
+        None => (inner, None),
+    };
+    (7..=40).contains(&commit.len())
+        && commit.chars().all(|c| c.is_ascii_hexdigit())
+        && date.is_none_or(|d| {
+            d.len() == 10
+                && d.chars().enumerate().all(|(i, c)| {
+                    if i == 4 || i == 7 {
+                        c == '-'
+                    } else {
+                        c.is_ascii_digit()
+                    }
+                })
+        })
+}
+
+/// Free text a receipt may carry: build flags and the flag-like
+/// environment. Secret-shaped names refuse wherever they appear,
+/// because `--cfg token=…` in `RUSTFLAGS` is the registry token
+/// under an allowed key. A URL refuses whole, since a cached job has
+/// no network and userinfo is the classic way a credential travels.
+/// Absolute paths must sit under a root the job container actually
+/// has, which refuses `/home/…`, `/data/users/…`, and `/Users/…`
+/// without anyone having to enumerate the hosts. A relative path
+/// stays allowed, because `-Isrc/include` is ordinary and resolves
+/// inside the container anyway.
+fn receipt_free_text_ok(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    if lower.trim() == "bearer"
+        || [
+            "token",
+            "secret",
+            "password",
+            "passwd",
+            "credential",
+            "api-key",
+            "api_key",
+            "apikey",
+            "private-key",
+            "private_key",
+            "access-key",
+            "access_key",
+            "--auth",
+            "auth=",
+            "auth:",
+            "authorization=",
+            "authorization:",
+            "bearer ",
+            "-----begin",
+            "://",
+            "$home",
+            "${home}",
+            "%home%",
+            "~/",
+            ":\\",
+        ]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return false;
+    }
+    // Assignments, lists, and quoting all hide a path behind a
+    // delimiter, so `--sysroot=/home`, `-Wl,-rpath,/home`, and
+    // `--remap-path-prefix=/a=/b` have to come apart before the paths
+    // in them can be judged at all.
+    s.split(|c: char| c.is_whitespace() || c == '\u{1f}' || "=:,;\"'()[]{}<>".contains(c))
+        .all(receipt_chunk_ok)
+}
+
+fn receipt_chunk_ok(chunk: &str) -> bool {
+    if chunk == "~" {
+        return false;
+    }
+    let Some(at) = chunk.find('/') else {
+        return true;
+    };
+    // A path glued to a known path flag is still absolute, and so is
+    // an argument file. Any other prefix makes the slash someone
+    // else's business: `-Isrc/include` and `dep/feature` aren't host
+    // paths, and judging their second segment as a root would refuse
+    // ordinary builds.
+    let glued = matches!(
+        &chunk[..at],
+        "-L" | "-I"
+            | "-F"
+            | "-B"
+            | "-o"
+            | "-isystem"
+            | "-idirafter"
+            | "-imacros"
+            | "-include"
+            | "-isysroot"
+            | "-iprefix"
+            | "-iwithprefix"
+            | "-iquote"
+            | "--sysroot"
+            | "@"
+    );
+    if at > 0 && !glued {
+        return true;
+    }
+    let path = &chunk[at..];
+    if path == "/" {
+        return true;
+    }
+    !path.split('/').any(|p| p == "..")
+        && matches!(
+            path[1..].split('/').next(),
+            Some(
+                "bin"
+                    | "build"
+                    | "cache"
+                    | "checkout"
+                    | "dev"
+                    | "etc"
+                    | "inputs"
+                    | "lib"
+                    | "lib64"
+                    | "opt"
+                    | "sbin"
+                    | "test"
+                    | "tmp"
+                    | "usr"
+                    | "work"
+            )
+        )
+}
+
+/// A C compiler the receipt may name: a bare image tool or an absolute
+/// image path, never arguments. `CC="sccache clang"` is a compiler
+/// cache the mode didn't declare, and `CC=/home/…/cc` is a host path
+/// besides.
+fn receipt_program_ok(s: &str) -> bool {
+    if compiler_cache(s) {
+        return false;
+    }
+    if s.starts_with('/') {
+        safe_mount(s) && image_path(s)
+    } else {
+        !s.is_empty()
+            && s.len() <= 128
+            && !s.starts_with('.')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))
+    }
+}
+
+/// Whether an allowlisted key's value has the shape that key means.
+/// The mounts and switches aren't here, because the receipt check
+/// already pins each of those exactly — `CARGO_TARGET_DIR` under
+/// `/cache` or `/work`, the kache paths derived from the store, the
+/// off switches at `0`, the wrapper in the image — and a second,
+/// looser opinion beside those would only be somewhere for the two
+/// to disagree.
+fn receipt_env_value_ok(key: &str, value: &str) -> bool {
+    match key {
+        // A triple, never a target-specification path.
+        "CARGO_BUILD_TARGET" => safe_id(value),
+        "CARGO_INCREMENTAL" => matches!(value, "0" | "1" | "true" | "false"),
+        "SOURCE_DATE_EPOCH" => {
+            !value.is_empty() && value.len() <= 12 && value.chars().all(|c| c.is_ascii_digit())
+        }
+        "CC" | "CXX" => receipt_program_ok(value),
+        "CFLAGS" | "CXXFLAGS" | "LDFLAGS" | "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS" => {
+            receipt_free_text_ok(value)
+        }
+        _ => true,
+    }
 }
 
 impl CacheReceipt {
@@ -1567,15 +1881,31 @@ impl CacheReceipt {
     /// is the worker's own half, where the profile is.
     pub fn validate(&self, job: &JobManifest) -> Result<(), String> {
         job.validate()?;
+        if job.mode != "cached" {
+            return Err(format!(
+                "cache-receipt-mode: job {:?} receipt mode {:?} holes {:?}",
+                job.mode,
+                self.mode,
+                self.holes()
+            ));
+        }
+        self.validate_receipt()
+    }
+
+    /// Everything the receipt owes on its own, without a job or a
+    /// profile to stand beside. Both halves run it, because a worker
+    /// check that only compared holes against permission let a junk
+    /// schema, contradictory reasons, and no cargo version leave the
+    /// box looking checked.
+    fn validate_receipt(&self) -> Result<(), String> {
         let actual = if self.holes().is_empty() {
             "plain-fallback"
         } else {
             "cached"
         };
-        if job.mode != "cached" || self.schema != CACHE_RECEIPT_SCHEMA || self.mode != actual {
+        if self.schema != CACHE_RECEIPT_SCHEMA || self.mode != actual {
             return Err(format!(
-                "cache-receipt-mode: job {:?} receipt schema {:?} mode {:?} holes {:?} (want {actual:?})",
-                job.mode,
+                "cache-receipt-mode: receipt schema {:?} mode {:?} holes {:?} (want {actual:?})",
                 self.schema,
                 self.mode,
                 self.holes()
@@ -1596,13 +1926,13 @@ impl CacheReceipt {
                 self.target_unused_reason
             ));
         }
-        if !receipt_line(&self.cargo_version, 128)
-            || !receipt_line(&self.rustc_version, 128)
+        if !receipt_version_ok(&self.cargo_version, "cargo")
+            || !receipt_version_ok(&self.rustc_version, "rustc")
             || self.kache.is_some() != self.kache_version.is_some()
             || self
                 .kache_version
                 .as_deref()
-                .is_some_and(|v| !receipt_line(v, 128))
+                .is_some_and(|v| !receipt_version_ok(v, "kache"))
             || self.kache.is_some() == self.kache_unused_reason.is_some()
             || self
                 .kache_unused_reason
@@ -1618,29 +1948,17 @@ impl CacheReceipt {
                 self.kache_unused_reason
             ));
         }
-        let secret_shaped = |f: &str| {
-            let f = f.to_ascii_lowercase();
-            [
-                "token",
-                "secret",
-                "password",
-                "credential",
-                "api-key",
-                "apikey",
-            ]
-            .iter()
-            .any(|w| f.contains(w))
-        };
         if self.flags.len() > 64
             || self
                 .flags
                 .iter()
-                .any(|f| !receipt_line(f, 512) || secret_shaped(f))
+                .any(|f| !receipt_line(f, 512) || !receipt_free_text_ok(f))
             || self.env.len() > CACHE_RECEIPT_ENV_KEYS.len()
             || !distinct(&self.env.iter().map(|e| &e.key).collect::<Vec<_>>())
             || self.env.iter().any(|e| {
                 !CACHE_RECEIPT_ENV_KEYS.contains(&e.key.as_str())
                     || e.value.len() > 4096
+                    || !receipt_env_value_ok(&e.key, &e.value)
                     || e.value.chars().any(|c| {
                         // CARGO_ENCODED_RUSTFLAGS joins its flags with
                         // 0x1f, and that's the one control character
@@ -1650,8 +1968,9 @@ impl CacheReceipt {
             })
         {
             return Err(
-                "cache-receipt-env: flags and environment stay bounded, single-line, \
-                 allowlisted, and free of anything secret-shaped"
+                "cache-receipt-env: flags and environment stay bounded, single-line, and \
+                 allowlisted, with values in the shape their key means and no secret-shaped \
+                 name, URL, or path outside the container"
                     .into(),
             );
         }
@@ -1753,11 +2072,14 @@ impl CacheReceipt {
     }
 
     /// The worker's half of the check, before the receipt leaves the
-    /// box: the attempt used only what `profile` allowed, and the
-    /// store it names is the store the profile named. Actual use may
-    /// be narrower than permission, never wider.
+    /// box: the receipt is internally consistent, the attempt used
+    /// only what `profile` allowed, and the store it names is the
+    /// store the profile named. Actual use may be narrower than
+    /// permission, never wider. Callers don't owe a second
+    /// [`Self::validate`] call to make this one mean anything.
     pub fn check_profile(&self, profile: &ProfileManifest) -> Result<(), String> {
         profile.validate()?;
+        self.validate_receipt()?;
         let mode = &profile.mode;
         if mode.kind != "cached"
             || (self.target.is_some() && mode.target.is_none())
