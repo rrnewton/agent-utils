@@ -1,0 +1,37 @@
+[Unit]
+Description=farmd self-service worker registration portal
+After=network-online.target farmd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=farmd-portal
+Group=farmd-portal
+EnvironmentFile=/etc/farmd-portal/portal.env
+ExecStart=/usr/bin/python3 /opt/farmd/portal/server.py \
+  --bind 127.0.0.1 \
+  --port 8420 \
+  --portal-url https://farm.example.com \
+  --ssh-host farm-server.example.com \
+  --ssh-user farmd \
+  --ssh-host-fingerprint "${SSH_HOST_FINGERPRINT}" \
+  --ssh-known-hosts-line "${SSH_KNOWN_HOSTS_LINE}" \
+  --farmd-server-key "${FARMD_SERVER_KEY}" \
+  --farmd-bin /usr/local/bin/farmd \
+  --farmd-state-dir /var/lib/farmd/server \
+  --authorized-keys /var/lib/farmd/.ssh/authorized_keys \
+  --farmd-download /var/lib/farmd-portal/downloads/farmd \
+  --allowlist /etc/farmd-portal/allowlist.txt \
+  --cf-team-domain "${CF_ACCESS_TEAM_DOMAIN}" \
+  --cf-audience "${CF_ACCESS_AUDIENCE}"
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/farmd/.ssh /var/lib/farmd/server
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

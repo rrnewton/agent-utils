@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""Offline pytest suite for the farm.example.com registration portal & CLI installers.
+
+Zero cloud or network access required. Every guard includes a negative control.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import jwt
+import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+
+PORTAL_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(PORTAL_DIR))
+
+import auth as portal_auth  # noqa: E402
+import server as portal_server  # noqa: E402
+import validation as portal_validation  # noqa: E402
+
+SERVER_KEY = "39bec9a304f45aa9bfd9e97a55d67c3a37ab5b7764f5d2b6ba3b9646578f5090"
+SSH_FP = "SHA256:testfingerprint1234567890abcdef"
+TEAM_DOMAIN = "example.cloudflareaccess.com"
+AUDIENCE = "test-cf-access-aud-tag-0123456789"
+
+
+def _make_ed25519_pubkey(seed_byte: int = 7, comment: str = "bob@laptop") -> str:
+    """Build a syntactically and wire-format valid ssh-ed25519 public key."""
+    key_type = b"ssh-ed25519"
+    pub_bytes = bytes([(seed_byte + i) % 256 for i in range(32)])
+    wire = struct.pack(">I", len(key_type)) + key_type + struct.pack(">I", len(pub_bytes)) + pub_bytes
+    b64 = base64.b64encode(wire).decode("ascii")
+    return f"ssh-ed25519 {b64} {comment}".strip()
+
+
+def _make_rsa_jwks(tmp_path: Path, kid: str = "kid-1") -> tuple[Any, Path]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwk_dict["kid"] = kid
+    jwk_dict["use"] = "sig"
+    jwk_dict["alg"] = "RS256"
+    jwks_path = tmp_path / "jwks.json"
+    jwks_path.write_text(json.dumps({"keys": [jwk_dict]}), encoding="utf-8")
+    return private_key, jwks_path
+
+
+def _sign_cf_jwt(
+    private_key: Any,
+    *,
+    email: str,
+    kid: str = "kid-1",
+    aud: str = AUDIENCE,
+    iss: str = f"https://{TEAM_DOMAIN}",
+    exp: int = 2_000_000_000,
+    nbf: int = 1_000_000_000,
+) -> str:
+    return str(
+        jwt.encode(
+            {"email": email, "aud": [aud], "iss": iss, "exp": exp, "nbf": nbf},
+            private_key,
+            algorithm="RS256",
+            headers={"kid": kid},
+        )
+    )
+
+
+def _make_fake_farmd(tmp_path: Path, *, token: str = "tok_secret_one_time_987654321", ping_role: str = "worker") -> Path:
+    script = tmp_path / "fake-farmd"
+    script.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if len(args) >= 2 and args[0] == "token" and args[1] == "mint":
+    if "--role" not in args or args[args.index("--role") + 1] != "worker":
+        print("refused non-worker role", file=sys.stderr)
+        sys.exit(3)
+    if "--state" not in args or "--id" not in args:
+        print("missing state or id", file=sys.stderr)
+        sys.exit(4)
+    print({token!r})
+    sys.exit(0)
+if len(args) >= 1 and args[0] == "ping":
+    if "--token-file" not in args or "--server-key" not in args:
+        print("missing ping args", file=sys.stderr)
+        sys.exit(5)
+    tok_path = args[args.index("--token-file") + 1]
+    with open(tok_path, "r", encoding="utf-8") as fh:
+        tok = fh.read().strip()
+    if not tok:
+        print("empty token file", file=sys.stderr)
+        sys.exit(6)
+    print(json.dumps({{"ok": True, "role": {ping_role!r}}}))
+    sys.exit(0)
+print(f"unexpected args: {{args}}", file=sys.stderr)
+sys.exit(9)
+""",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return script
+
+
+def _http_request(
+    base_url: str,
+    path: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    json_body: dict[str, object] | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    data = None
+    req_headers = dict(headers or {})
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    req = urllib.request.Request(f"{base_url}{path}", data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
+
+
+@pytest.fixture()
+def portal_env(tmp_path: Path) -> Iterator[dict[str, Any]]:
+    allowlist_path = tmp_path / "allowlist.txt"
+    allowlist_path.write_text("# starter allowlist\nalice\nbob\n", encoding="utf-8")
+    priv_key, jwks_path = _make_rsa_jwks(tmp_path)
+    fake_farmd = _make_fake_farmd(tmp_path)
+    state_dir = tmp_path / "farmd-state"
+    state_dir.mkdir()
+    authz_path = tmp_path / "authorized_keys"
+    fake_download = tmp_path / "farmd-dist"
+    fake_download.write_bytes(b"\x7fELFfake-static-farmd-binary-payload")
+
+    fixed_now = 1_500_000_000.0
+    authenticator = portal_auth.PortalAuthenticator(
+        allowlist=portal_auth.Allowlist.from_file(allowlist_path),
+        cf_team_domain=TEAM_DOMAIN,
+        cf_audience=AUDIENCE,
+        jwks_file=jwks_path,
+        wall_clock=lambda: fixed_now,
+    )
+    config = portal_server.PortalConfig(
+        portal_url="https://farm.example.com",
+        ssh_host="farm-server.example.com",
+        ssh_user="farmd",
+        ssh_host_fingerprint=SSH_FP,
+        ssh_known_hosts_line=f"farm-server.example.com {_make_ed25519_pubkey(42, '')}",
+        farmd_server_key=SERVER_KEY,
+        farmd_bin=fake_farmd,
+        farmd_state_dir=state_dir,
+        authorized_keys_path=authz_path,
+        farmd_download_path=fake_download,
+    )
+    httpd = portal_server.FarmPortalServer(("127.0.0.1", 0), config, authenticator)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    host_raw, port_raw = httpd.server_address[:2]
+    host = host_raw.decode("ascii") if isinstance(host_raw, bytes) else str(host_raw)
+    port = int(port_raw)
+    try:
+        yield {
+            "base_url": f"http://{host}:{port}",
+            "priv_key": priv_key,
+            "authz_path": authz_path,
+            "fake_download": fake_download,
+            "allowlist_path": allowlist_path,
+            "fake_farmd": fake_farmd,
+            "state_dir": state_dir,
+        }
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_auth_refuses_to_start_without_mode(tmp_path: Path) -> None:
+    allowlist_path = tmp_path / "allowlist.txt"
+    allowlist_path.write_text("alice\n", encoding="utf-8")
+    allowlist = portal_auth.Allowlist.from_file(allowlist_path)
+    with pytest.raises(portal_auth.AuthConfigError, match="Refusing to start"):
+        portal_auth.PortalAuthenticator(allowlist=allowlist)
+
+    rc = portal_server.main(
+        [
+            "--farmd-bin",
+            str(tmp_path / "farmd"),
+            "--farmd-state-dir",
+            str(tmp_path),
+            "--authorized-keys",
+            str(tmp_path / "authorized_keys"),
+            "--allowlist",
+            str(allowlist_path),
+        ]
+    )
+    assert rc == 2
+
+
+def test_auth_rejects_empty_allowlist(tmp_path: Path) -> None:
+    empty = tmp_path / "empty.txt"
+    empty.write_text("# comment only\n\n", encoding="utf-8")
+    with pytest.raises(portal_auth.AuthConfigError, match="empty"):
+        portal_auth.Allowlist.from_file(empty)
+
+
+def test_cf_access_auth_fail_closed_and_allowlist(portal_env: dict[str, Any]) -> None:
+    base = portal_env["base_url"]
+    priv_key = portal_env["priv_key"]
+
+    # Missing headers -> 403
+    status, _, _ = _http_request(base, "/")
+    assert status == 403
+
+    # Spoofed email header without valid JWT -> 403
+    status, _, _ = _http_request(base, "/", headers={"Cf-Access-Authenticated-User-Email": "bob@example.com"})
+    assert status == 403
+
+    # Valid JWT for allowlisted user -> 200 and renders email
+    good_jwt = _sign_cf_jwt(priv_key, email="bob@example.com")
+    status, _, body = _http_request(
+        base,
+        "/",
+        headers={
+            "Cf-Access-Jwt-Assertion": good_jwt,
+            "Cf-Access-Authenticated-User-Email": "bob@example.com",
+        },
+    )
+    assert status == 200
+    assert b"bob@example.com" in body
+
+    # Valid JWT for non-allowlisted user -> 403
+    stranger_jwt = _sign_cf_jwt(priv_key, email="stranger@example.com")
+    status, _, _ = _http_request(base, "/", headers={"Cf-Access-Jwt-Assertion": stranger_jwt})
+    assert status == 403
+
+    # Expired JWT -> 403
+    expired_jwt = _sign_cf_jwt(priv_key, email="bob@example.com", exp=1_400_000_000)
+    status, _, _ = _http_request(base, "/", headers={"Cf-Access-Jwt-Assertion": expired_jwt})
+    assert status == 403
+
+    # Wrong audience -> 403
+    wrong_aud_jwt = _sign_cf_jwt(priv_key, email="bob@example.com", aud="other-app-aud")
+    status, _, _ = _http_request(base, "/", headers={"Cf-Access-Jwt-Assertion": wrong_aud_jwt})
+    assert status == 403
+
+    # Tampered signature -> 403
+    tampered = good_jwt[:-4] + ("AAAA" if not good_jwt.endswith("AAAA") else "BBBB")
+    status, _, _ = _http_request(base, "/", headers={"Cf-Access-Jwt-Assertion": tampered})
+    assert status == 403
+
+    # Mismatched Cf-Access-Authenticated-User-Email header vs JWT email -> 403
+    status, _, _ = _http_request(
+        base,
+        "/",
+        headers={
+            "Cf-Access-Jwt-Assertion": good_jwt,
+            "Cf-Access-Authenticated-User-Email": "alice@example.com",
+        },
+    )
+    assert status == 403
+
+
+@pytest.mark.parametrize(
+    "bad_key",
+    [
+        f"{_make_ed25519_pubkey(1)}\n{_make_ed25519_pubkey(2)}",
+        f"{_make_ed25519_pubkey(1)}\r{_make_ed25519_pubkey(2)}",
+        f'command="id" {_make_ed25519_pubkey(1)}',
+        f"restrict {_make_ed25519_pubkey(1)}",
+        "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ user@host",
+        "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTY= user@host",
+        f"{_make_ed25519_pubkey(1, '')} $(whoami)",
+        f"{_make_ed25519_pubkey(1, '')} user;rm",
+        "ssh-ed25519 not-valid-base64!!! user@host",
+        "ssh-ed25519 AAAA user@host",
+    ],
+)
+def test_ssh_pubkey_injection_negative_controls(portal_env: dict[str, Any], bad_key: str) -> None:
+    base = portal_env["base_url"]
+    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="bob@example.com")
+    status, _, _ = _http_request(
+        base,
+        "/api/register",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": good_jwt},
+        json_body={"worker_name": "bob-box", "ssh_public_key": bad_key},
+    )
+    assert status == 400
+    assert not portal_env["authz_path"].exists()
+
+
+@pytest.mark.parametrize("bad_name", ["../evil", "UPPER", "a", "bad name", "-leading", "a" * 33, "ok\nevil"])
+def test_worker_name_negative_controls(portal_env: dict[str, Any], bad_name: str) -> None:
+    base = portal_env["base_url"]
+    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="bob@example.com")
+    status, _, _ = _http_request(
+        base,
+        "/api/register",
+        method="POST",
+        headers={"Cf-Access-Jwt-Assertion": good_jwt},
+        json_body={"worker_name": bad_name, "ssh_public_key": _make_ed25519_pubkey(3)},
+    )
+    assert status == 400
+    assert not portal_env["authz_path"].exists()
+
+
+def test_e2e_registration_idempotent_and_never_logs_token(
+    portal_env: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    base = portal_env["base_url"]
+    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="bob@example.com")
+    pub_key = _make_ed25519_pubkey(9, "bob@workstation")
+    expected_b64 = pub_key.split()[1]
+
+    with caplog.at_level(logging.DEBUG, logger="farm_portal"):
+        status, headers, body = _http_request(
+            base,
+            "/api/register",
+            method="POST",
+            headers={"Cf-Access-Jwt-Assertion": good_jwt},
+            json_body={"worker_name": "bob-box", "ssh_public_key": pub_key},
+        )
+        assert status == 200
+        assert "no-store" in headers.get("cache-control", "")
+        data = json.loads(body.decode("utf-8"))
+        assert data["worker_name"] == "bob-box"
+        assert data["owner"] == "bob@example.com"
+        assert data["token"] == "tok_secret_one_time_987654321"
+        assert data["authorized_keys_status"] == "added"
+        assert data["ssh_host_fingerprint"] == SSH_FP
+        assert data["farmd_server_key"] == SERVER_KEY
+        # Secret token must never be embedded in copy-paste installer commands
+        assert data["token"] not in data["install_commands"]["linux"]
+        assert data["token"] not in data["install_commands"]["windows_powershell"]
+
+        lines = portal_env["authz_path"].read_text(encoding="utf-8").splitlines()
+        assert lines == [f"restrict,port-forwarding ssh-ed25519 {expected_b64} farmd-tunnel@bob-box"]
+
+        # Second registration with the same key must be idempotent
+        status2, _, body2 = _http_request(
+            base,
+            "/api/register",
+            method="POST",
+            headers={"Cf-Access-Jwt-Assertion": good_jwt},
+            json_body={"worker_name": "bob-box", "ssh_public_key": pub_key},
+        )
+        assert status2 == 200
+        assert json.loads(body2.decode("utf-8"))["authorized_keys_status"] == "already_present"
+        assert len(portal_env["authz_path"].read_text(encoding="utf-8").splitlines()) == 1
+
+    # Secret token must NEVER appear in any server log message
+    for record in caplog.records:
+        assert "tok_secret_one_time_987654321" not in record.getMessage()
+
+
+def test_download_endpoints_and_sha256_headers(portal_env: dict[str, Any]) -> None:
+    base = portal_env["base_url"]
+    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="alice@example.com")
+    for path in ("/downloads/install.sh", "/downloads/install.ps1", "/downloads/farmd"):
+        status, headers, body = _http_request(base, path, headers={"Cf-Access-Jwt-Assertion": good_jwt})
+        assert status == 200, path
+        assert headers["x-content-sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_linux_installer_piped_default_yes_mode600_and_smoke(tmp_path: Path) -> None:
+    fake_farmd = _make_fake_farmd(tmp_path, ping_role="worker")
+    farmd_sha = hashlib.sha256(fake_farmd.read_bytes()).hexdigest()
+    cfg_dir = tmp_path / "cfg"
+    state_dir = tmp_path / "state"
+    units_dir = tmp_path / "units"
+    token_file = cfg_dir / "worker-bob-box.token"
+    secret_token = "super_secret_worker_tok_xyz_999"
+
+    proc = subprocess.run(
+        [
+            "bash",
+            str(PORTAL_DIR / "install-worker.sh"),
+            "--worker-name",
+            "bob-box",
+            "--server-key",
+            SERVER_KEY,
+            "--farmd-bin",
+            str(fake_farmd),
+            "--farmd-sha256",
+            farmd_sha,
+            "--config-dir",
+            str(cfg_dir),
+            "--state-dir",
+            str(state_dir),
+            "--units-dir",
+            str(units_dir),
+            "--token-file",
+            str(token_file),
+            "--smoke-socket",
+            str(tmp_path / "fake.sock"),
+            "--skip-systemd",
+        ],
+        input=f"{secret_token}\n\n",  # token + empty Enter -> default Yes for [Y/n]
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Autostart on login: enabled" in proc.stdout
+    assert "Smoke test:         PASS" in proc.stdout
+    # Token must never be echoed to stdout or stderr
+    assert secret_token not in proc.stdout
+    assert secret_token not in proc.stderr
+    # Token file must be mode 0600 with the exact token
+    assert stat.S_IMODE(token_file.stat().st_mode) == 0o600
+    assert token_file.read_text(encoding="utf-8").strip() == secret_token
+    # Polite idle systemd units written
+    worker_unit = (units_dir / "farmd-worker.service").read_text(encoding="utf-8")
+    assert "Nice=19" in worker_unit and "CPUWeight=idle" in worker_unit
+
+
+def test_linux_installer_autostart_no_and_negative_controls(tmp_path: Path) -> None:
+    fake_farmd = _make_fake_farmd(tmp_path, ping_role="worker")
+    cfg_dir = tmp_path / "cfg"
+    units_dir = tmp_path / "units"
+
+    # User answers 'n' to [Y/n] -> autostart disabled, no units written
+    proc = subprocess.run(
+        [
+            "bash",
+            str(PORTAL_DIR / "install-worker.sh"),
+            "--worker-name",
+            "bob-box",
+            "--server-key",
+            SERVER_KEY,
+            "--farmd-bin",
+            str(fake_farmd),
+            "--config-dir",
+            str(cfg_dir),
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--units-dir",
+            str(units_dir),
+            "--smoke-socket",
+            str(tmp_path / "fake.sock"),
+            "--skip-systemd",
+        ],
+        input="tok_autostart_no\nn\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Autostart on login: disabled" in proc.stdout
+    assert not units_dir.exists()
+
+    # Negative control: SHA-256 mismatch fails before running farmd
+    bad_sha = subprocess.run(
+        [
+            "bash",
+            str(PORTAL_DIR / "install-worker.sh"),
+            "--worker-name",
+            "bob-box",
+            "--server-key",
+            SERVER_KEY,
+            "--farmd-bin",
+            str(fake_farmd),
+            "--farmd-sha256",
+            "0" * 64,
+            "--autostart=no",
+            "--skip-systemd",
+            "--skip-smoke",
+        ],
+        input="tok_any\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad_sha.returncode != 0
+    assert "SHA-256 mismatch" in bad_sha.stderr
+
+    # Negative control: non-worker role on farmd ping fails smoke test
+    bad_dir = tmp_path / "badping"
+    bad_dir.mkdir()
+    bad_ping_farmd = _make_fake_farmd(bad_dir, ping_role="submitter")
+    fail_smoke = subprocess.run(
+        [
+            "bash",
+            str(PORTAL_DIR / "install-worker.sh"),
+            "--worker-name",
+            "bob-box",
+            "--server-key",
+            SERVER_KEY,
+            "--farmd-bin",
+            str(bad_ping_farmd),
+            "--config-dir",
+            str(tmp_path / "cfg2"),
+            "--state-dir",
+            str(tmp_path / "state2"),
+            "--smoke-socket",
+            str(tmp_path / "fake.sock"),
+            "--autostart=no",
+            "--skip-systemd",
+        ],
+        input="tok_bad_role\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert fail_smoke.returncode != 0
+    assert "Smoke test:         FAIL" in fail_smoke.stdout
+
+
+def test_powershell_installer_static_and_parser_check() -> None:
+    ps1_path = PORTAL_DIR / "install-worker.ps1"
+    text = ps1_path.read_text(encoding="utf-8")
+    assert "#Requires -Version 5.1" in text
+    assert "Read-Host -AsSecureString 'Paste your farm.example.com worker token'" in text
+    assert "ZeroFreeBSTR" in text
+    assert "Start farmd worker automatically on user login? [Y/n]" in text
+    assert "New-ScheduledTaskTrigger -AtLogOn" in text
+    assert '"role"\\s*:\\s*"worker"' in text
+
+    ps_exe = shutil.which("pwsh") or (
+        "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+        if Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe").exists()
+        else None
+    )
+    if ps_exe is not None:
+        if ps_exe.endswith(".exe"):
+            win_path = subprocess.check_output(["wslpath", "-w", str(ps1_path)], text=True).strip()
+        else:
+            win_path = str(ps1_path)
+        parse_cmd = (
+            f"$errors = $null; "
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{win_path}', [ref]$null, [ref]$errors); "
+            f"if ($errors.Count -gt 0) {{ $errors | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
+        )
+        res = subprocess.run(
+            [ps_exe, "-NoProfile", "-Command", parse_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        # Inside `unshare --user --pid` (e.g. scripts/validate.py), WSL binfmt
+        # interop cannot exec Windows .exe binaries and returns EINVAL
+        # ("Invalid argument"). Static checks above still ran; skip only the
+        # Windows .exe parser check when WSL interop is unavailable.
+        if not (ps_exe.endswith(".exe") and res.returncode != 0 and "Invalid argument" in res.stderr):
+            assert res.returncode == 0, f"PowerShell syntax check failed:\n{res.stdout}\n{res.stderr}"

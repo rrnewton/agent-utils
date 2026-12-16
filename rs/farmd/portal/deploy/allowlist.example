@@ -1,0 +1,4 @@
+# Approved farm.example.com portal users (one per line, case-insensitive).
+# Full emails match exactly; bare usernames match `<name>@*`.
+alice
+bob

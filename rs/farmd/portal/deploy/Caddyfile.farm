@@ -1,0 +1,23 @@
+# Caddyfile snippet for farm.example.com
+# Include or append this site block on farm-server.example.com behind Cloudflare Access.
+#
+# Cloudflare Access forwards `Cf-Access-Jwt-Assertion` and
+# `Cf-Access-Authenticated-User-Email`, which farmd-portal verifies
+# cryptographically against Cloudflare's JWKS before serving any page or API.
+
+farm.example.com {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+	}
+
+	reverse_proxy 127.0.0.1:8420 {
+		header_up Host {host}
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Real-IP {remote_host}
+	}
+}

@@ -1,0 +1,32 @@
+# farmd Worker Registration Portal (`farm.example.com`)
+
+Self-service worker onboarding portal and interactive CLI pairing installers for the `farmd` job farm (`farmd-portal`).
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `server.py` | Dependency-minimal Python HTTP server (`127.0.0.1:8420`) serving the registration UI, `POST /api/register`, and `/downloads/*` with `X-Content-Sha256`. |
+| `auth.py` | Fail-closed Cloudflare Access RS256 JWT + JWKS verification (and optional shared-secret proxy mode / `--dev-user` test mode) + explicit allowlist. |
+| `validation.py` | Strict worker-name slug check, single-line OpenSSH `ssh-ed25519` wire-format validation, and atomic/idempotent `authorized_keys` writer. |
+| `ui.html` | Dark-mode registration page (no external CDN assets). |
+| `install-worker.sh` | Linux interactive CLI pairing installer (masked token prompt, `[Y/n]` login-autostart prompt, polite idle-priority systemd units, live smoke test). |
+| `install-worker.ps1` | Windows PowerShell interactive CLI pairing installer (masked `SecureString` prompt, `[Y/n]` logon-autostart Scheduled Task + WSL2 idle units, live smoke test). |
+| `deploy/Caddyfile.farm` | Caddy site block for `farm.example.com`. |
+| `deploy/farmd-portal.service` | Hardened systemd unit for `farm-server.example.com`. |
+| `deploy/allowlist.example` | Starter allowlist (`alice`, `bob`). |
+| `test_portal.py` | Offline pytest suite covering auth fail-closed, SSH key injection negative controls, end-to-end registration, Linux installer, and PowerShell checks. |
+
+## Operator Setup (Cloudflare Access + `farm-server.example.com`)
+
+1. In Cloudflare Zero Trust -> **Access -> Applications -> Add an application -> Self-hosted**, set Application domain to `farm.example.com`.
+2. Add an **Allow** policy naming the opted-in users (`alice` and `bob` email addresses) and copy the Application **Audience (AUD) Tag** and your **Team Domain** (`<team>.cloudflareaccess.com`).
+3. Create `/etc/farmd-portal/allowlist.txt` from `deploy/allowlist.example` (mode `0640`) and `/etc/farmd-portal/portal.env` (mode `0600`) with `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUDIENCE`, `FARMD_SERVER_KEY`, `SSH_HOST_FINGERPRINT` (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`), and `SSH_KNOWN_HOSTS_LINE`.
+4. Stage the static x86-64 Linux `farmd` binary at `/var/lib/farmd-portal/downloads/farmd`, install `deploy/Caddyfile.farm` into Caddy, and enable `deploy/farmd-portal.service` (`systemctl enable --now farmd-portal`).
+5. Verify `https://farm.example.com` prompts for Cloudflare Access login, allows `alice` and `bob`, and returns `403` for any unauthenticated or non-allowlisted request.
+
+## Local Tests
+
+```bash
+pytest -q multiagent_workspace/farm/portal/test_portal.py
+```

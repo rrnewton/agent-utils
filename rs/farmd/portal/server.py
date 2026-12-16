@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""farmd self-service worker registration portal.
+
+Dependency-minimal HTTP server designed to bind to `127.0.0.1` behind Caddy TLS
+and Cloudflare Access on `farm.example.com`.
+
+Endpoints:
+  GET  /                       Dark-mode worker registration UI (auth required)
+  POST /api/register           Validate worker + SSH key, update authorized_keys,
+                               mint one-time worker-only token (auth required)
+  GET  /downloads/install.sh   Linux interactive pairing installer (+ X-Content-Sha256)
+  GET  /downloads/install.ps1  PowerShell interactive pairing installer (+ X-Content-Sha256)
+  GET  /downloads/farmd        Configured farmd binary (+ X-Content-Sha256)
+  GET  /healthz                Loopback liveness probe (no secrets)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import html
+import json
+import logging
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional, Sequence
+from urllib.parse import urlsplit
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from auth import Allowlist, AuthConfigError, AuthError, PortalAuthenticator  # noqa: E402
+from validation import (  # noqa: E402
+    SERVER_KEY_RE,
+    ValidationError,
+    upsert_authorized_key,
+    validate_ssh_public_key,
+    validate_worker_name,
+)
+
+LOGGER = logging.getLogger("farm_portal")
+MAX_BODY_BYTES = 16 * 1024
+DEFAULT_PORTAL_URL = "https://farm.example.com"
+DEFAULT_SSH_HOST = "farm-server.example.com"
+DEFAULT_SSH_USER = "farmd"
+DEFAULT_SERVER_KEY = "39bec9a304f45aa9bfd9e97a55d67c3a37ab5b7764f5d2b6ba3b9646578f5090"
+
+
+@dataclass(frozen=True)
+class PortalConfig:
+    portal_url: str
+    ssh_host: str
+    ssh_user: str
+    ssh_host_fingerprint: str
+    ssh_known_hosts_line: str
+    farmd_server_key: str
+    farmd_bin: Path
+    farmd_state_dir: Path
+    authorized_keys_path: Path
+    farmd_download_path: Optional[Path]
+    install_sh_path: Path = HERE / "install-worker.sh"
+    install_ps1_path: Path = HERE / "install-worker.ps1"
+    ui_html_path: Path = HERE / "ui.html"
+
+    def __post_init__(self) -> None:
+        if not SERVER_KEY_RE.fullmatch(self.farmd_server_key):
+            raise ValueError("farmd_server_key must be 64 lowercase hex characters.")
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def mint_worker_token(farmd_bin: Path, state_dir: Path, worker_name: str) -> str:
+    """Mint a worker-only token via `farmd token mint --state <DIR> --id <worker> --role worker`.
+
+    Captures stdout into an atomic 0600 temp file inside a private 0700 temp directory
+    and unlinks it immediately after reading. Never logs the token.
+    """
+    validate_worker_name(worker_name)
+    cmd = [
+        str(farmd_bin),
+        "token",
+        "mint",
+        "--state",
+        str(state_dir),
+        "--id",
+        worker_name,
+        "--role",
+        "worker",
+    ]
+    tmp_dir = Path(tempfile.mkdtemp(prefix="farmd-mint-"))
+    os.chmod(tmp_dir, 0o700)
+    token_tmp = tmp_dir / "token.tmp"
+    try:
+        fd = os.open(str(token_tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as out_fh:
+                proc = subprocess.run(
+                    cmd,
+                    stdout=out_fh,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=30,
+                )
+        except BaseException:
+            token_tmp.unlink(missing_ok=True)
+            raise
+
+        if proc.returncode != 0:
+            err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
+            LOGGER.error(
+                "farmd token mint failed for worker=%s exit=%d stderr=%s",
+                worker_name,
+                proc.returncode,
+                err_msg,
+            )
+            raise RuntimeError(f"farmd token mint failed (exit {proc.returncode}).")
+
+        token = token_tmp.read_text(encoding="utf-8").strip()
+        if not token or "\n" in token or "\r" in token:
+            raise RuntimeError("farmd token mint returned an empty or malformed token.")
+        return token
+    finally:
+        token_tmp.unlink(missing_ok=True)
+        try:
+            tmp_dir.rmdir()
+        except OSError:
+            pass
+
+
+def build_install_commands(cfg: PortalConfig, worker_name: str, farmd_sha256: Optional[str]) -> dict[str, str]:
+    """Build copy-pasteable Linux and PowerShell installer commands (never containing the token)."""
+    base = cfg.portal_url.rstrip("/")
+    linux_args = [
+        "--portal-url",
+        base,
+        "--worker-name",
+        worker_name,
+        "--ssh-host",
+        cfg.ssh_host,
+        "--ssh-user",
+        cfg.ssh_user,
+        "--server-key",
+        cfg.farmd_server_key,
+    ]
+    if cfg.ssh_host_fingerprint:
+        linux_args += ["--ssh-fingerprint", cfg.ssh_host_fingerprint]
+    if farmd_sha256:
+        linux_args += ["--farmd-sha256", farmd_sha256]
+
+    linux_cmd = (
+        f"curl -fsSL {shlex.quote(base + '/downloads/install.sh')} -o /tmp/install-worker.sh "
+        f"&& bash /tmp/install-worker.sh {shlex.join(linux_args)}"
+    )
+
+    def _ps_quote(val: str) -> str:
+        return "'" + val.replace("'", "''") + "'"
+
+    ps_parts = [
+        f"Invoke-WebRequest -UseBasicParsing -Uri {_ps_quote(base + '/downloads/install.ps1')} "
+        "-OutFile \"$env:TEMP\\install-worker.ps1\";",
+        "& \"$env:TEMP\\install-worker.ps1\"",
+        f"-PortalUrl {_ps_quote(base)}",
+        f"-WorkerName {_ps_quote(worker_name)}",
+        f"-SshHost {_ps_quote(cfg.ssh_host)}",
+        f"-SshUser {_ps_quote(cfg.ssh_user)}",
+        f"-ServerKey {_ps_quote(cfg.farmd_server_key)}",
+    ]
+    if cfg.ssh_host_fingerprint:
+        ps_parts.append(f"-SshFingerprint {_ps_quote(cfg.ssh_host_fingerprint)}")
+    if farmd_sha256:
+        ps_parts.append(f"-FarmdSha256 {_ps_quote(farmd_sha256)}")
+
+    return {
+        "linux": linux_cmd,
+        "windows_powershell": " ".join(ps_parts),
+    }
+
+
+class FarmPortalServer(ThreadingHTTPServer):
+    """HTTP server holding immutable portal config and authenticator."""
+
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        config: PortalConfig,
+        authenticator: PortalAuthenticator,
+    ) -> None:
+        self.config = config
+        self.authenticator = authenticator
+        self.ui_template = config.ui_html_path.read_text(encoding="utf-8")
+        super().__init__(server_address, _PortalHandler)
+
+
+class _PortalHandler(BaseHTTPRequestHandler):
+    server: FarmPortalServer
+
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        LOGGER.info("%s - %s", self.address_string(), format % args)
+
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+            "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        )
+
+    def _send_json(self, status: int, payload: dict[str, object], *, no_store: bool = True) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self._send_security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Pragma", "no-cache")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, status: int, body_text: str) -> None:
+        body = body_text.encode("utf-8")
+        self.send_response(status)
+        self._send_security_headers()
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_file(self, path: Optional[Path], content_type: str, filename: str) -> None:
+        if path is None or not path.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Download '{filename}' is not available."})
+            return
+        resolved = path.resolve()
+        if not resolved.is_file():
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Download '{filename}' is not available."})
+            return
+        data = resolved.read_bytes()
+        sha256 = hashlib.sha256(data).hexdigest()
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Sha256", sha256)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _require_auth(self) -> Optional[str]:
+        try:
+            return self.server.authenticator.authenticate(dict(self.headers.items()))
+        except AuthError as exc:
+            LOGGER.warning("auth denied path=%s status=%d reason=%s", self.path, exc.status, exc.message)
+            self._send_json(exc.status, {"error": exc.message})
+            return None
+
+    def do_GET(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path == "/healthz":
+            self._send_json(HTTPStatus.OK, {"status": "ok"})
+            return
+
+        user_email = self._require_auth()
+        if user_email is None:
+            return
+
+        cfg = self.server.config
+        if path == "/":
+            rendered = (
+                self.server.ui_template
+                .replace("__USER_EMAIL__", html.escape(user_email, quote=True))
+                .replace("__SSH_USER__", html.escape(cfg.ssh_user, quote=True))
+                .replace("__SSH_HOST__", html.escape(cfg.ssh_host, quote=True))
+                .replace(
+                    "__SSH_HOST_FINGERPRINT__",
+                    html.escape(cfg.ssh_host_fingerprint or "(not configured)", quote=True),
+                )
+                .replace("__FARMD_SERVER_KEY__", html.escape(cfg.farmd_server_key, quote=True))
+            )
+            self._send_html(HTTPStatus.OK, rendered)
+            return
+
+        if path == "/downloads/install.sh":
+            self._send_file(cfg.install_sh_path, "text/x-shellscript; charset=utf-8", "install-worker.sh")
+            return
+        if path == "/downloads/install.ps1":
+            self._send_file(cfg.install_ps1_path, "text/plain; charset=utf-8", "install-worker.ps1")
+            return
+        if path == "/downloads/farmd":
+            self._send_file(cfg.farmd_download_path, "application/octet-stream", "farmd")
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+
+    def do_POST(self) -> None:  # noqa: N802
+        path = urlsplit(self.path).path
+        if path != "/api/register":
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Not found."})
+            return
+
+        user_email = self._require_auth()
+        if user_email is None:
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Invalid Content-Length header."})
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Request body is empty or too large."})
+            return
+
+        raw_body = self.rfile.read(length)
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Request body must be valid JSON."})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "JSON body must be an object."})
+            return
+
+        try:
+            worker_name = validate_worker_name(payload.get("worker_name", ""))
+            ssh_key = validate_ssh_public_key(payload.get("ssh_public_key", ""))
+        except ValidationError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        cfg = self.server.config
+        try:
+            authz_status = upsert_authorized_key(cfg.authorized_keys_path, ssh_key, worker_name)
+            token = mint_worker_token(cfg.farmd_bin, cfg.farmd_state_dir, worker_name)
+        except Exception as exc:
+            LOGGER.error("registration failed user=%s worker=%s error=%s", user_email, worker_name, exc)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Worker registration failed."})
+            return
+
+        farmd_sha256: Optional[str] = None
+        if cfg.farmd_download_path is not None and cfg.farmd_download_path.is_file():
+            farmd_sha256 = _sha256_file(cfg.farmd_download_path)
+
+        LOGGER.info(
+            "registered worker=%s owner=%s authorized_keys=%s",
+            worker_name,
+            user_email,
+            authz_status,
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "worker_name": worker_name,
+                "owner": user_email,
+                "token": token,
+                "authorized_keys_status": authz_status,
+                "ssh_host": cfg.ssh_host,
+                "ssh_user": cfg.ssh_user,
+                "ssh_host_fingerprint": cfg.ssh_host_fingerprint,
+                "ssh_known_hosts_line": cfg.ssh_known_hosts_line,
+                "farmd_server_key": cfg.farmd_server_key,
+                "downloads": {
+                    "install_sh": "/downloads/install.sh",
+                    "install_ps1": "/downloads/install.ps1",
+                    "farmd": "/downloads/farmd",
+                    "farmd_sha256": farmd_sha256,
+                },
+                "install_commands": build_install_commands(cfg, worker_name, farmd_sha256),
+            },
+            no_store=True,
+        )
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser(description="farmd self-service worker registration portal")
+    ap.add_argument("--bind", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
+    ap.add_argument("--port", type=int, default=8420, help="Listen port (default: 8420)")
+    ap.add_argument("--portal-url", default=DEFAULT_PORTAL_URL, help="Public portal URL")
+    ap.add_argument("--ssh-host", default=DEFAULT_SSH_HOST, help="Farm SSH host")
+    ap.add_argument("--ssh-user", default=DEFAULT_SSH_USER, help="Farm SSH tunnel user")
+    ap.add_argument("--ssh-host-fingerprint", default="", help="Pinned SHA256 SSH host fingerprint")
+    ap.add_argument("--ssh-known-hosts-line", default="", help="Pinned known_hosts line for ssh-host")
+    ap.add_argument("--farmd-server-key", default=DEFAULT_SERVER_KEY, help="64-hex farmd server key")
+    ap.add_argument("--farmd-bin", required=True, help="Path to farmd binary used for token minting")
+    ap.add_argument("--farmd-state-dir", required=True, help="Path to farmd server state directory")
+    ap.add_argument("--authorized-keys", required=True, help="Path to farmd tunnel authorized_keys")
+    ap.add_argument("--farmd-download", default="", help="Path to farmd binary served at /downloads/farmd")
+    ap.add_argument("--allowlist", required=True, help="Path to approved users allowlist file")
+
+    auth_group = ap.add_argument_group("Authentication (choose exactly one mode)")
+    auth_group.add_argument("--cf-team-domain", default="", help="Cloudflare Access team domain (<team>.cloudflareaccess.com)")
+    auth_group.add_argument("--cf-audience", default="", help="Cloudflare Access application AUD tag")
+    auth_group.add_argument("--jwks-file", default="", help="Optional local JWKS JSON file (for offline tests)")
+    auth_group.add_argument("--proxy-secret-file", default="", help="File containing shared proxy secret")
+    auth_group.add_argument("--dev-user", default="", help="Local dev/test user email ONLY (never use in prod)")
+    return ap.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    args = parse_args(argv)
+    try:
+        allowlist = Allowlist.from_file(Path(args.allowlist))
+        proxy_secret = (
+            Path(args.proxy_secret_file).read_text(encoding="utf-8").strip()
+            if args.proxy_secret_file
+            else None
+        )
+        authenticator = PortalAuthenticator(
+            allowlist=allowlist,
+            cf_team_domain=args.cf_team_domain or None,
+            cf_audience=args.cf_audience or None,
+            jwks_file=Path(args.jwks_file) if args.jwks_file else None,
+            proxy_secret=proxy_secret,
+            dev_user=args.dev_user or None,
+        )
+        config = PortalConfig(
+            portal_url=args.portal_url,
+            ssh_host=args.ssh_host,
+            ssh_user=args.ssh_user,
+            ssh_host_fingerprint=args.ssh_host_fingerprint,
+            ssh_known_hosts_line=args.ssh_known_hosts_line,
+            farmd_server_key=args.farmd_server_key,
+            farmd_bin=Path(args.farmd_bin),
+            farmd_state_dir=Path(args.farmd_state_dir),
+            authorized_keys_path=Path(args.authorized_keys),
+            farmd_download_path=Path(args.farmd_download) if args.farmd_download else None,
+        )
+    except (AuthConfigError, ValueError, OSError) as exc:
+        print(f"farm-portal configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    if authenticator.mode == "dev-user":
+        LOGGER.warning("RUNNING IN --dev-user TEST MODE (%s) — NEVER USE IN PRODUCTION", args.dev_user)
+
+    httpd = FarmPortalServer((args.bind, args.port), config, authenticator)
+    LOGGER.info("farm-portal listening on http://%s:%d (auth=%s)", args.bind, args.port, authenticator.mode)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
