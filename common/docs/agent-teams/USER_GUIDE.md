@@ -235,7 +235,13 @@ there does a lieutenant have a queue of their own. Pinned declarations,
 hook inboxes, command deliverers and workers stay coordinator-only, and
 each refusal names that rule. An agentctl too old to answer
 `org speaker list` means no speakers can be proved, and the refusal says
-so rather than blaming the lieutenant.
+so rather than blaming the lieutenant. A grant that's stale under a new
+root becomes current again if the granting root generation returns,
+without anyone re-granting it. The grant gate isn't a security boundary
+against same-user processes, though: designation itself takes no caller
+proof, so a local process that can run agentctl can make itself root and
+then grant. The gate guards against accidents and confused lanes, inside
+the same-user trust model the registry already lives under.
 
 Sender proof resolves the caller to the **nearest** registered agent in
 the process ancestry first, so a lieutenant nested under the

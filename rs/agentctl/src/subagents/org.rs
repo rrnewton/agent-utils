@@ -264,6 +264,9 @@ struct OrgPlan {
     before: EffectiveTree,
     after: EffectiveTree,
     desired: BTreeMap<String, Option<String>>,
+    /// Requested and written agents, whose raw chains the read-back
+    /// proves reach no cycle. A disconnected cycle is not in here.
+    touched: BTreeSet<String>,
     writes: Vec<OrgWrite>,
     warnings: Vec<String>,
     cap: Option<usize>,
@@ -320,16 +323,46 @@ impl OrgPlan {
     }
 }
 
-/// Every lock a real org write holds, in the order it took them:
-/// chat-binding, every record's lifecycle lock sorted, identity,
-/// designation, then the leaf direct-report lock. Nothing inside
-/// this set waits for another lock.
+/// Every lock a real org write holds, in the one global order:
+/// chat-binding, designation, every record's lifecycle lock sorted,
+/// identity, then the leaf direct-report lock. A coordinator
+/// replacement and a report repair (#3129) take binding and
+/// designation in that same order before their lifecycle set, and
+/// flocks here do not time out, so no other order is safe. Nothing
+/// inside this set waits for another lock.
 struct OrgLocks {
     _binding: agent_queue::fsio::HeldLock,
+    _designation: File,
     _lifecycle: Vec<LifecycleLock>,
     _identity: agent_queue::fsio::HeldLock,
-    _designation: File,
     _direct: agent_queue::fsio::HeldLock,
+}
+
+/// Members of every raw cycle a seed's recorded-manager chain
+/// reaches. Reach matters, not just membership: a lane attached
+/// under a cycle sits on no cycle itself, but the strict checks in
+/// `manage`, `delegate`, and `--takes-reports` walk that chain and
+/// refuse it all the same.
+fn raw_cycle_members(
+    raw: &BTreeMap<String, Option<String>>,
+    seeds: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut members = BTreeSet::new();
+    for seed in seeds {
+        let mut path: Vec<String> = Vec::new();
+        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+        let mut current = Some(seed.clone());
+        while let Some(name) = current {
+            if let Some(start) = seen.get(&name) {
+                members.extend(path[*start..].iter().cloned());
+                break;
+            }
+            seen.insert(name.clone(), path.len());
+            path.push(name.clone());
+            current = raw.get(&name).cloned().flatten();
+        }
+    }
+    members
 }
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
@@ -456,20 +489,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
-    /// Every lock a real org write takes after the chat-binding lock
-    /// the caller already holds, in order: every record's lifecycle
-    /// lock sorted by exact name, identity, designation, then the
-    /// leaf direct-report lock. A name set that changed while this
-    /// waited refuses with a repeat, because writing against the old
-    /// set would leave the new record outside every lock plan made.
-    fn org_locks(&self, what: &str, binding: agent_queue::fsio::HeldLock) -> Result<OrgLocks> {
+    /// Every lock a real org write takes, in the one global order:
+    /// chat-binding, designation, every record's lifecycle lock
+    /// sorted by exact name, identity, then the leaf direct-report
+    /// lock. `canonicalise` runs under binding and designation,
+    /// before any lifecycle lock, so an alias check cannot reorder
+    /// the sorted set; each caller canonicalises again once the
+    /// whole set stands. A name set that changed while this waited
+    /// refuses with a repeat, because writing against the old set
+    /// would leave the new record outside every lock plan made.
+    fn org_locks(&self, what: &str, canonicalise: impl FnOnce() -> Result<()>) -> Result<OrgLocks> {
+        let binding = chat_binding_lock(&self.registry)?;
+        let designation = self.designation_lock()?;
+        canonicalise()?;
         let names = registered_names_at(&self.registry)?;
         let mut lifecycle = Vec::with_capacity(names.len());
         for name in &names {
             lifecycle.push(self.lock_exact(name)?);
         }
         let identity = self.identity_lock()?;
-        let designation = self.designation_lock()?;
         let direct = self.direct_reports_lock()?;
         let now = registered_names_at(&self.registry)?;
         if now != names {
@@ -484,9 +522,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         Ok(OrgLocks {
             _binding: binding,
+            _designation: designation,
             _lifecycle: lifecycle,
             _identity: identity,
-            _designation: designation,
             _direct: direct,
         })
     }
@@ -496,11 +534,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// round simulates the whole graph under the desired designation
     /// and pins one divergent node to its desired parent, which
     /// handles implicit reports and the quieter cycle case where
-    /// moving one member would let the cut node follow it. When every
-    /// divergent node already records its desired parent, a cycle is
-    /// cutting it instead, and the cycle member whose edge is not
-    /// its desired parent is the pin; in practice that is a
-    /// designated coordinator carrying a manager the tree ignores.
+    /// moving one member would let the cut node follow it. An
+    /// effective match is not enough to stop, though: the tree hides
+    /// a raw cycle through the coordinator's ignored manager, and
+    /// it can hide one a reshaped or newly attached chain reaches
+    /// while every parent already looks right. The loop therefore
+    /// also pins the cycle member whose edge is not its desired
+    /// parent — one always exists, because the desired tree is
+    /// acyclic — until no requested or written chain reaches a
+    /// cycle. A disconnected cycle stays as it is, since preserving
+    /// it is what the move was asked to do.
     fn plan_org_move(&self, request: &CanonicalMove, snapshot: OrgSnapshot) -> Result<OrgPlan> {
         let refuse =
             |text: String| refused(format!("org move refused: {text}; nothing was changed"));
@@ -555,8 +598,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 if *root == old {
                     // Already the root: a repeat after a partial
-                    // failure past the designation must land here as a
-                    // no-op, never as a refusal to recover.
+                    // failure past the designation must land here
+                    // without moving it, never as a refusal to
+                    // recover. The pin loop still judges the root's
+                    // raw chain, so a standing cycle through it is
+                    // normalized rather than blessed as a no-op.
                     ("root", Some(root.clone()), None, None, Some(old), false)
                 } else {
                     desired.insert(root.clone(), None);
@@ -623,6 +669,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )
             }
         };
+        // The agents this move answers for, before any pin joins
+        // them. The requested names count even when their edge
+        // already says the right thing, because a no-op repeat can
+        // still stand on a hidden cycle.
+        let mut touched: BTreeSet<String> =
+            mandatory.iter().map(|(name, _, _)| name.clone()).collect();
+        touched.extend(root.iter().cloned());
+        touched.extend(agent.iter().cloned());
         // A write is needed only when the record does not already
         // say it: a resolved edge to the desired parent stands,
         // former token included, and clearing needs a field to clear.
@@ -675,7 +729,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     ),
                     (_, "coordinator-edge") => format!(
                         "clear the manager {name:?} recorded: the tree ignores a coordinator's \
-                     manager, and the move would close a cycle through it"
+                     manager, and the move would leave a raw cycle through it"
+                    ),
+                    (_, "raw-cycle") if wanted.is_some() => format!(
+                        "pin {name:?} under {under:?}: its managed_by forms a raw cycle the \
+                     effective tree hides, and the strict split checks would refuse this \
+                     team later"
+                    ),
+                    (_, "raw-cycle") => format!(
+                        "clear the manager {name:?} recorded: its managed_by forms a raw \
+                     cycle the effective tree hides, and the strict split checks would \
+                     refuse this team later"
                     ),
                     _ => format!("pin {name:?} under {under:?}"),
                 }
@@ -720,7 +784,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let pin_reason = |name: &str, cycle_other: bool| -> &'static str {
             let record = snapshot.record(name).expect("snapshot record");
             if cycle_other {
-                return "coordinator-edge";
+                return if designated_after.as_deref() == Some(name) {
+                    "coordinator-edge"
+                } else {
+                    "raw-cycle"
+                };
             }
             if before.notes.get(name).copied() == Some("cycle") {
                 return "cycle-cut";
@@ -741,7 +809,21 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut rounds = 0;
         loop {
             (after_nodes, after) = simulate(&writes);
-            if after.parents == desired {
+            let divergent: Vec<String> = desired
+                .iter()
+                .filter(|(name, wanted)| after.parents.get(*name) != Some(wanted))
+                .map(|(name, _)| name.clone())
+                .collect();
+            // The effective picture can match while a raw cycle
+            // stands underneath it, so both have to be clean. Only
+            // chains this move answers for count here.
+            let seeds: BTreeSet<String> = touched
+                .iter()
+                .cloned()
+                .chain(writes.keys().cloned())
+                .collect();
+            let cycle = raw_cycle_members(&after.raw, &seeds);
+            if divergent.is_empty() && cycle.is_empty() {
                 break;
             }
             rounds += 1;
@@ -751,52 +833,39 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                      this is a bug, and the dry run shows the tree it read",
                 ));
             }
-            let divergent: Vec<String> = desired
-                .iter()
-                .filter(|(name, wanted)| after.parents.get(*name) != Some(wanted))
-                .map(|(name, _)| name.clone())
-                .collect();
+            let cycle_pin = |members: &BTreeSet<String>| {
+                members
+                    .iter()
+                    .find(|name| after.raw.get(*name) != desired.get(*name))
+                    .cloned()
+            };
             let candidate = divergent
                 .iter()
                 .find(|name| after.raw.get(*name) != desired.get(*name))
                 .map(|name| (name.clone(), false))
                 .or_else(|| {
                     // Every divergent node records its desired
-                    // parent, so a cycle is cutting one. Pin the
-                    // cycle member whose edge is not its desired
-                    // parent, in name order.
-                    let mut members = BTreeSet::new();
-                    for start in &divergent {
-                        let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-                        let mut current = Some(start.clone());
-                        while let Some(name) = current {
-                            if seen.contains_key(&name) {
-                                let mut member = Some(name.clone());
-                                while let Some(held) = member {
-                                    if !members.insert(held.clone()) {
-                                        break;
-                                    }
-                                    member = after.raw.get(&held).cloned().flatten();
-                                    if member.as_deref() == Some(name.as_str()) {
-                                        break;
-                                    }
-                                }
-                                break;
-                            }
-                            seen.insert(name.clone(), seen.len());
-                            current = after.raw.get(&name).cloned().flatten();
-                        }
-                    }
-                    members
-                        .into_iter()
-                        .find(|name| after.raw.get(name) != desired.get(name))
+                    // parent, or none diverges at all, so a cycle is
+                    // what remains. Pin its member whose edge is not
+                    // the desired parent, in name order; the desired
+                    // tree is acyclic, so that member always exists
+                    // and was never written, since a write records
+                    // exactly the desired parent.
+                    let divergent_set: BTreeSet<String> = divergent.iter().cloned().collect();
+                    cycle_pin(&raw_cycle_members(&after.raw, &divergent_set))
+                        .or_else(|| cycle_pin(&cycle))
                         .map(|name| (name, true))
                 });
             let Some((name, cycle_other)) = candidate else {
+                let stuck: Vec<String> = if divergent.is_empty() {
+                    cycle.into_iter().collect()
+                } else {
+                    divergent
+                };
                 return Err(fail(format!(
                     "org move: no pin can make {} report as planned, so nothing was written; \
                      this is a bug",
-                    names_text(&divergent)
+                    names_text(&stuck)
                 )));
             };
             let wanted = desired.get(&name).cloned().flatten();
@@ -812,6 +881,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 },
             );
         }
+        touched.extend(writes.keys().cloned());
         // A foreign edge is a real manager elsewhere. The operator
         // may move that agent itself, deliberately, but a plan must
         // not pin over the edge to preserve a picture.
@@ -925,10 +995,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ));
         }
         if operation == "root" && !designation_write {
-            warnings.push(format!(
-                "{:?} is already the designated coordinator, so this move writes nothing",
-                root.as_deref().unwrap_or_default()
-            ));
+            warnings.push(if writes.is_empty() {
+                format!(
+                    "{:?} is already the designated coordinator, so this move writes nothing",
+                    root.as_deref().unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "{:?} is already the designated coordinator, so the designation does \
+                     not move; the pins only normalize a raw cycle the tree was hiding",
+                    root.as_deref().unwrap_or_default()
+                )
+            });
         }
         // The after records, with every planned edge.
         let mut records_after = snapshot.records.clone();
@@ -1016,6 +1094,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             before,
             after,
             desired,
+            touched,
             writes: ordered,
             warnings,
             cap,
@@ -1164,9 +1243,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 None,
             ));
         }
-        let binding = chat_binding_lock(&self.registry)?;
-        self.canonical_org_move(request, false)?;
-        let _locks = self.org_locks("org move", binding)?;
+        let _locks = self.org_locks("org move", || {
+            self.canonical_org_move(request, false).map(|_| ())
+        })?;
         // Re-canonicalise and re-plan in full under the locks. The
         // plan before the wait, if any, decides nothing here.
         let canonical = self.canonical_org_move(request, false)?;
@@ -1250,7 +1329,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             json!({
                 "checked": true,
                 "ok": true,
-                "detail": "the complete snapshot read back under the locks matches the plan: designation name and token, every record token, every parent, and every note",
+                "detail": "the complete snapshot read back under the locks matches the plan: designation name and token, every record token, every parent, every recorded manager, and every note, with no raw cycle through a requested or written chain",
             }),
             designation_report.as_ref(),
         ))
@@ -1321,6 +1400,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     plan.after.notes.get(name)
                 ));
             }
+            // Raw managers as well as effective parents: the tree
+            // ignores a coordinator's manager and cuts a cycle, so
+            // the picture alone can't prove the edges underneath.
+            if tree.raw.get(name) != plan.after.raw.get(name) {
+                mismatches.push(format!(
+                    "{name:?} records a manager of {:?}, planned {:?}",
+                    tree.raw.get(name).cloned().flatten(),
+                    plan.after.raw.get(name).cloned().flatten()
+                ));
+            }
+        }
+        // The invariant itself, not just agreement with the plan, so
+        // a planner bug can't pass by planning the cycle it wrote.
+        let cycle = raw_cycle_members(&tree.raw, &plan.touched);
+        if !cycle.is_empty() {
+            mismatches.push(format!(
+                "a raw cycle still stands through {}",
+                names_text(&cycle.into_iter().collect::<Vec<_>>())
+            ));
         }
         mismatches
     }
@@ -1338,9 +1436,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         owner_console: std::result::Result<(String, String), String>,
     ) -> Result<Value> {
         let refuse = |text: String| refused(format!("{what} refused: {text}; nothing was changed"));
-        let caller = self
-            .registered_caller(&snapshot.records)
-            .map_err(&refuse)?;
+        let caller = self.registered_caller(&snapshot.records).map_err(&refuse)?;
         let Some((name, token)) = caller else {
             return match owner_console {
                 Ok((user, _tty)) => Ok(json!({"kind": "owner-console", "user": user})),
@@ -1374,9 +1470,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ) -> Result<Value> {
         let what = "org speaker grant";
         let refuse = |text: String| refused(format!("{what} refused: {text}; nothing was changed"));
-        let binding = chat_binding_lock(&self.registry)?;
-        self.canonical_org_name(requested, what, false)?;
-        let _locks = self.org_locks(what, binding)?;
+        let _locks = self.org_locks(what, || {
+            self.canonical_org_name(requested, what, false).map(|_| ())
+        })?;
         let name = self.canonical_org_name(requested, what, false)?;
         let snapshot = self.org_snapshot(what)?;
         let Some(root_name) = snapshot.designated.clone() else {
@@ -1494,9 +1590,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         owner_console: std::result::Result<(String, String), String>,
     ) -> Result<Value> {
         let what = "org speaker revoke";
-        let binding = chat_binding_lock(&self.registry)?;
-        self.canonical_org_name(requested, what, false)?;
-        let _locks = self.org_locks(what, binding)?;
+        let _locks = self.org_locks(what, || {
+            self.canonical_org_name(requested, what, false).map(|_| ())
+        })?;
         let name = self.canonical_org_name(requested, what, false)?;
         let snapshot = self.org_snapshot(what)?;
         // No root needs to resolve here: the owner must still be able
@@ -1579,7 +1675,17 @@ pub fn render_org_move(document: &Value) -> String {
     if document["operation"] == "root" {
         let root = document["root"].as_str().unwrap_or("?");
         let old = document["previous_coordinator"].as_str().unwrap_or("?");
-        if root == old {
+        if root == old
+            && document["writes"]
+                .as_array()
+                .is_some_and(|writes| !writes.is_empty())
+        {
+            out.push_str(&format!(
+                "{} {root} is already the designated coordinator; the pins below only normalize a raw cycle the tree was hiding.{}\n",
+                if dry { "Dry run:" } else { "Kept the root:" },
+                if dry { " Nothing was written." } else { "" }
+            ));
+        } else if root == old {
             out.push_str(&format!(
                 "{root} is already the designated coordinator; nothing changes.\n"
             ));

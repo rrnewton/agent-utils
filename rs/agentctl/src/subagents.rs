@@ -1209,14 +1209,18 @@ impl RenameJournal {
 /// direct-report lock, dropping all three before its brief send; a
 /// dry run takes no lock, and no path takes this lock inside a
 /// lifecycle or direct-report lock. A real org move or speaker
-/// grant or revoke (#3135) also takes this lock first, then every
-/// record's lifecycle lock sorted by exact name, identity, the
-/// designation lock, and the leaf direct-report lock, and nothing
+/// grant or revoke (#3135) also takes this lock first, then the
+/// designation lock, every record's lifecycle lock sorted by exact
+/// name, identity, and the leaf direct-report lock, and nothing
 /// inside that set waits for a queue, pane, or bridge lock; its dry
-/// run and speaker list take none. The designation lock therefore
-/// sits between identity and the leaf, while `coordinator set`,
-/// `coordinator clear`, and a rename's designation follow still
-/// take it alone and wait for no lock inside it. Binds take
+/// run and speaker list take none. That is the one global order —
+/// binding, designation, sorted lifecycle, identity where a path
+/// takes it, then the cap leaf — so a coordinator replacement or a
+/// report repair (#3129), which takes binding and designation the
+/// same way, cannot deadlock against a tree move. Clearing a
+/// designation, and a rename following one after dropping its own
+/// locks, take the designation lock alone and wait for nothing
+/// inside it. Binds take
 /// this lock and then their bridge's state lock and no name lock;
 /// the dead-binding sweep tries the same two locks in that order and
 /// defers to a later round when either is busy, because an owner

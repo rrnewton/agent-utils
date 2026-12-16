@@ -7,7 +7,7 @@ labels:
 - agentctl
 - agent-teams
 created_at: 2026-12-16T19:21:51Z
-updated_at: 2026-12-16T20:00:36Z
+updated_at: 2026-12-16T20:33:40Z
 ---
 
 # Description
@@ -59,7 +59,7 @@ declarations to get around the gate isn't supported.
 - [x] The guides state the interim local-handoff route and what a grant
       doesn't change.
 
-# Status
+# Notes
 
 Both halves are implemented and focused-tested, and this issue stays open
 for the joint proof rather than the code. The agentctl suite covers the
@@ -70,3 +70,28 @@ What nobody has watched yet is the real agentctl meeting the real
 agent-teams, because the teams fixtures answered `org speaker list` from
 the pinned contract, and no gate or live registry has run either. The
 speaker checkbox above therefore stays unchecked until that joint run.
+
+The cold review's code findings are folded in agentctl 0.30.1. Planning
+no longer stops at an effective match while a requested or written chain
+reaches a raw cycle, so the coordinator's ignored manager, a reshaped
+cycle, a lane attached under one, and a repeat over the current root all
+come out normalized, each proved by a split the strict checks accept.
+A disconnected cycle stays untouched. The read-back compares recorded
+managers and rejects a touched cycle directly. Org writes take the one
+global lock order beside #3129 direct-report-cap-guidance — binding,
+designation, sorted lifecycle, identity, then the cap leaf — and the
+shared designation write states that report rewiring belongs in a set,
+never there, with the live-shape test proving the old coordinator's
+explicit reports stay during assembly. The guides state the same-user
+trust model and the returning-grant behavior plainly.
+
+What remains is assembly and the joint proof: a real agentctl grant
+feeding real agent-teams send, reply, revocation, chunked late parts, and
+cloud delivery, plus one signed speaker message through a mesh hub hop
+when #3115 mesh-relay-auth is in the same tree. A concurrent set against
+an org move also belongs in that assembled tree, where both commands
+exist; each branch pins its own half of the lock order meanwhile. One
+minor gap stays named rather than faked: a repeat after the designation
+landed can't redo declaration fixes that needed the old coordinator's
+name, because the record no longer says who that was, so the flagged
+declaration's own `agent-teams init` fix remains the recovery there.
