@@ -6880,7 +6880,10 @@ mod single_newline_tests {
         assert_eq!(depth("debs"), 4, "{html}");
         assert_eq!(depth("seats"), 2, "{html}");
         assert_eq!(depth("fold2"), 3, "{html}");
-        assert!(!html.contains('▪'), "a typed bullet survived into the words: {html}");
+        assert!(
+            !html.contains('▪'),
+            "a typed bullet survived into the words: {html}"
+        );
     }
 
     #[test]
