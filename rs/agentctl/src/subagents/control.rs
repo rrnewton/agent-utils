@@ -3494,13 +3494,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         None
     }
 
-    /// Designate the registered agent `agent_name` as this registry's coordinator.
+    /// Designate the registered agent `agent_name` as this registry's coordinator,
+    /// rewiring the previous generation's reports to it first (#3129).
+    /// This is the one seam every replacement reaches — a plain set, a
+    /// handover and `stop --handover-to`, health turnover's same-name
+    /// replacement, and `--as-coordinator` alike — so none of them can
+    /// zero a counted span while every lane keeps reporting here.
     pub fn coordinator_set(&self, agent_name: &str) -> Result<Value> {
         self.coordinator_set_in(agent_name, &agent_teams_state_dir())
     }
 
     /// [`Self::coordinator_set`], fixing the agent-teams declarations under `teams_state`.
     pub(crate) fn coordinator_set_in(&self, agent_name: &str, teams_state: &Path) -> Result<Value> {
+        // Binding before designation, the one global order (#3135
+        // review): binding, designation, sorted lifecycle locks, cap
+        // leaf. The binding lock stands through the rewire and the
+        // designation write, then drops before the declarations work.
+        let chat_binding = chat_binding_lock(&self.registry)?;
         let _lock = self.designation_lock()?;
         // The designated name even when its record is gone (stopped first, or retired dead),
         // so a deliverer pinned to it is still recognised as the old coordinator's.
@@ -3515,7 +3525,56 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .zip(previous.as_ref())
             .and_then(|(name, designation)| self.designated_generation_process(name, designation));
         let record = self.load(agent_name)?;
-        self.designate_locked(&record, old.as_deref(), old_identity, teams_state)
+        // Never designate a target that never started (#747): a half-failed handover
+        // would strand inter-team delivery on a launch_failed record. A running record
+        // whose harness died stays designatable: the designation follows its revive.
+        // The check stands before the rewire, so a refused target moves no report.
+        if record.lifecycle == "launch_failed" {
+            return Err(fail(format!(
+                "coordinator target {agent_name:?} is not alive (lifecycle {}); start or revive it first",
+                record.lifecycle
+            )));
+        }
+        // #3129: the old generation's reports move before the
+        // designation does, and the rewire locks stand through the
+        // designation write. A write failure therefore leaves the
+        // old coordinator designated and the same command able to
+        // finish, while no start can record a lane under the old
+        // coordinator in between. The rewire belongs here, in a set,
+        // and must never move into `designate_locked` or the write
+        // it shares: an org move (#3135) reaches that half holding
+        // every lifecycle lock and the cap leaf, where a rewire
+        // would wait on its own flocks, and it has just pinned every
+        // report where the plan put it, so rewiring the old
+        // coordinator's reports to the new root there would defeat
+        // the command even if it could take the locks.
+        let rewire = self.rewire_coordinator_reports(previous.as_ref(), &record)?;
+        let rewired = rewire
+            .as_ref()
+            .map_or_else(Vec::new, |rewire| rewire.rewired.clone());
+        let coordinator_edge_cleared = rewire
+            .as_ref()
+            .is_some_and(|rewire| rewire.coordinator_edge_cleared);
+        self.write_designation_locked(&record)?;
+        drop(rewire);
+        drop(chat_binding);
+        let mut report =
+            self.designation_report_locked(&record, old.as_deref(), old_identity, teams_state)?;
+        report["direct_reports"] = json!({
+            "previous": old,
+            "rewired": rewired,
+            "coordinator_edge_cleared": coordinator_edge_cleared,
+        });
+        // The new root's span, over the cap included, and a tree
+        // materially wider than it (#3129): a replacement is exactly
+        // when a coordinator needs to hear both. An org move carries
+        // its own warnings for every manager its plan touches, so
+        // this stays with the set rather than the shared half.
+        let warnings = self.designated_direct_report_warnings(&record.name);
+        if !warnings.is_empty() {
+            report["direct_report_warnings"] = json!(warnings);
+        }
+        Ok(report)
     }
 
     /// The designation write and its side effects, with the
@@ -3537,9 +3596,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         old_identity: Option<CustomProcessIdentity>,
         teams_state: &Path,
     ) -> Result<Value> {
-        // Never designate a target that never started (#747): a half-failed handover
-        // would strand inter-team delivery on a launch_failed record. A running record
-        // whose harness died stays designatable: the designation follows its revive.
+        self.write_designation_locked(record)?;
+        self.designation_report_locked(record, old, old_identity, teams_state)
+    }
+
+    /// `coordinator.json` alone, with the designation lock held.
+    /// The set splits this from the report below so its rewire and
+    /// chat-binding locks can drop as soon as the designation
+    /// lands, before any declarations work; an org move keeps its
+    /// whole lock set through both, because its read-back follows.
+    fn write_designation_locked(&self, record: &AgentRecord) -> Result<()> {
+        // Never designate a target that never started (#747), as the
+        // set checks before its rewire and the org planner refuses
+        // by name; this stays as the shared write's own guard.
         if record.lifecycle == "launch_failed" {
             return Err(fail(format!(
                 "coordinator target {:?} is not alive (lifecycle {}); start or revive it first",
@@ -3558,6 +3627,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &self.registry.join(DESIGNATION_FILE),
             &serde_json::to_value(&designation).map_err(|error| fail(error.to_string()))?,
         )?;
+        Ok(())
+    }
+
+    /// What a landed designation reports, with the designation lock
+    /// still held: `coordinator show`, the team-declaration fixes,
+    /// then the host index. No lock is taken inside.
+    fn designation_report_locked(
+        &self,
+        record: &AgentRecord,
+        old: Option<&str>,
+        old_identity: Option<CustomProcessIdentity>,
+        teams_state: &Path,
+    ) -> Result<Value> {
         let mut report = self.coordinator_show()?;
         report["team_declarations"] =
             self.team_declarations_handover(teams_state, old, old_identity, record);

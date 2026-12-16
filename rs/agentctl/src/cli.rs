@@ -109,7 +109,7 @@ enum Commands {
     Capabilities,
     /// Launch an interactive agent, or an agentcloud session viewed through agentterm, in its own Herdr tab
     #[command(
-        after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl.\n\nDirect reports (#3015): direct_report_cap in REGISTRY/settings.json caps effective direct reports (absent 8, 0 off, an unusable value warns and uses 8; a warning prints at 6 or more). Counted are running or starting records with a resolved in-registry managed_by edge, cycle cuts included; unowned, stale-token and other-registry lanes count for nobody (#3103), though the agent a start creates counts once for its own check; stopped and launch-failed records count nowhere and a corrupt record is named, never guessed. The effective manager is --managed-by, else the ancestry-proved caller when edges are recorded, else the designated coordinator, so --no-edges still counts at the root. A start that would exceed the cap refuses before any pane, record, slot claim, or brief, in interactive, headless, and cloud modes, exit 1, naming the manager and reports and printing the split that fits (#3128): one start that creates a sub-coordinator taking a fitted counted subset (--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing PROFILE and the brief to choose), the same subset delegated to an existing live sub-coordinator with room, then a stop command; where no single start can fit both managers it says so, the warning at 6 carries the same split, and both name widening an existing matching lane instead (set-effort LANE ultra for Muse or Codex, no Claude Code ultracode switch yet, then one bundled brief for its internal subagents or dynamic workflows). There is no per-start bypass. --takes-reports A,B,C is the exit while full: at least two counted reports of the effective manager, both managers inside the cap after the move, --file required (see --takes-reports). Adopt warns only; restore, revive, rename, stop, and attach-self are exempt."
+        after_help = "Examples:\n  agentctl start reviewer --cwd . --harness codex --brief 'Review the changes'\n  agentctl start sub-cloud-worker --harness agentcloud --cloud-harness claude-code \\\n    --provision --envspec ENVSPEC --brief 'Run hostname, then reply DONE.'\n  agentctl start sub-cloud-worker --cwd . --profile cloud-worker --brief 'Investigate the failure'\n\nWith --harness agentcloud, agentctl runs `agentcloudctl create` (title = NAME, the brief is its\ndurable --prompt), records the printed session ID, then runs `agentterm -s SESSION_ID` in the\nnew tab. Both receive the same --ws-url: --agentcloud-url, else $AGENTCLOUD_ORCHESTRATOR_URL, else\nagentcloudctl's documented production endpoint; it is recorded for every later command. --model and --reasoning-effort map to create --model and --effort; --harness-arg adds\nliteral long create options written as --option=value. `agentcloudctl create` is bounded at\n300 seconds; --startup-timeout bounds the wait for agentterm to become the tab's foreground\nprocess. --env applies to the tab only, never to agentcloudctl.\n\nDirect reports (#3015): direct_report_cap in REGISTRY/settings.json caps effective direct reports (absent 8, 0 off, an unusable value warns and uses 8; a warning prints at 6 or more). Counted are running or starting records with a resolved in-registry managed_by edge, cycle cuts included; unowned, stale-token and other-registry lanes count for nobody (#3103), though the agent a start creates counts once for its own check; stopped and launch-failed records count nowhere and a corrupt record is named, never guessed. The effective manager is --managed-by, else the ancestry-proved caller when edges are recorded, else the designated coordinator, so --no-edges still counts at the root. A start that would exceed the cap refuses before any pane, record, slot claim, or brief, in interactive, headless, and cloud modes, exit 1, naming the manager and reports and printing the split that fits (#3129): one start that creates a sub-coordinator taking a fitted counted subset (--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing PROFILE and the brief to choose), the same subset delegated to an existing live sub-coordinator with room, then a stop command; where no single start can fit both managers it says so, the warning at 6 carries the same split, and both name widening an existing matching lane instead (set-effort LANE ultra for Muse or Codex, no Claude Code ultracode switch yet, then one bundled brief for its internal subagents or dynamic workflows). A success also warns when live tree children materially exceed the counted span -- at least three lanes hanging under the manager in the tree without counting, named whole, with the stranded set's audit and repair commands where some name this coordinator and registry with a stale token (#3129) -- because the cap will not refuse for that load. There is no per-start bypass. --takes-reports A,B,C is the exit while full: at least two counted reports of the effective manager, both managers inside the cap after the move, --file required (see --takes-reports). Adopt warns only; restore, revive, rename, stop, and attach-self are exempt."
     )]
     Start(Box<Start>),
     /// List safe metadata for ignored private launch profiles
@@ -119,17 +119,17 @@ enum Commands {
     Skill(Skill),
     /// Register an existing agent in a Herdr or tmux pane without taking ownership of its runtime; Muse requires a pinned foreground process
     #[command(
-        after_help = "Examples:\n  herdr pane list\n  herdr pane get w1:p2\n  herdr workspace get w1\n  agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --registry /work/project/.agentctl status reviewer\n  tmux list-panes -a -F '#{pane_id} #{session_name} #{pane_current_path}'\n  agentctl --registry /work/project/.agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude\n\nThe first three Herdr commands are read-only discovery for an existing tab. `herdr pane list` lists every pane with its pane_id, tab_id and workspace_id; a tab can hold several panes, so --pane takes the exact agent pane's pane_id, never the tab_id or a tab or pane title. `herdr pane get w1:p2` confirms that pane and reports its workspace_id, tab_id, cwd, and agent (the harness kind) and agent_session when Herdr knows them. `herdr workspace get w1` takes that backend workspace ID and reports its label: adopt --workspace takes the label (project above), not the workspace ID (w1). Assert --cwd as pane get reports it and --harness as its agent when one is reported (the --harness help covers a pane with no recognised agent), and give --session only an ID that exact pane already reports; omit it when pane get reports no native session. For tmux, list-panes reports the exact pane_id, the session_name that is the --workspace label, and the pane path.\n\nNAME (reviewer above) is a new local registry name you choose, not a name the backend already has. Adoption renames nothing in the backend: not the tab, pane, workspace, agent or process, and it restarts nothing. Use the same --registry for adopt and every later command for the agent (status, send, goal, stop), as above, or the later command looks in another registry.\n\nDirect reports (#3015): adopt warns instead of refusing when the adopted agent leaves its manager at 6 or more effective direct reports or over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off), because adoption is often recovery of a live pane; the warnings print on standard error and as direct_report_warnings in the JSON."
+        after_help = "Examples:\n  herdr pane list\n  herdr pane get w1:p2\n  herdr workspace get w1\n  agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex\n  agentctl --registry /work/project/.agentctl status reviewer\n  tmux list-panes -a -F '#{pane_id} #{session_name} #{pane_current_path}'\n  agentctl --registry /work/project/.agentctl --term-backend tmux adopt reviewer --pane %2 --workspace project --cwd /work/project --harness claude\n\nThe first three Herdr commands are read-only discovery for an existing tab. `herdr pane list` lists every pane with its pane_id, tab_id and workspace_id; a tab can hold several panes, so --pane takes the exact agent pane's pane_id, never the tab_id or a tab or pane title. `herdr pane get w1:p2` confirms that pane and reports its workspace_id, tab_id, cwd, and agent (the harness kind) and agent_session when Herdr knows them. `herdr workspace get w1` takes that backend workspace ID and reports its label: adopt --workspace takes the label (project above), not the workspace ID (w1). Assert --cwd as pane get reports it and --harness as its agent when one is reported (the --harness help covers a pane with no recognised agent), and give --session only an ID that exact pane already reports; omit it when pane get reports no native session. For tmux, list-panes reports the exact pane_id, the session_name that is the --workspace label, and the pane path.\n\nNAME (reviewer above) is a new local registry name you choose, not a name the backend already has. Adoption renames nothing in the backend: not the tab, pane, workspace, agent or process, and it restarts nothing. Use the same --registry for adopt and every later command for the agent (status, send, goal, stop), as above, or the later command looks in another registry.\n\nDirect reports (#3015): adopt warns instead of refusing when the adopted agent leaves its manager at 6 or more effective direct reports or over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off), or with at least three live tree children the cap does not count (#3129), because adoption is often recovery of a live pane; the warnings print on standard error and as direct_report_warnings in the JSON."
     )]
     Adopt(Adopt),
-    /// Show, set, or clear this registry's designated coordinator, or prune the host coordinator index: the designation is the root of the control tree, the agent watch-agents and restore notify when no nearer manager is recorded
+    /// Show, set, or clear this registry's designated coordinator, repair reports an earlier replacement stranded, or prune the host coordinator index: the designation is the root of the control tree, the agent watch-agents and restore notify when no nearer manager is recorded
     #[command(
-        after_help = "Examples:\n  agentctl coordinator set coordinator\n  agentctl coordinator show\n  agentctl coordinator clear\n  agentctl coordinator prune-index\n\nThe designation is REGISTRY/coordinator.json (schema agentctl-coordinator/v1: name, token, set_at,\nset_by). It names one agent generation by its token, so it follows the agent through rename and revive;\nshow reports coordinator-stopped once that agent is stopped, and harness_pid, the pinned harness\nprocess a slot manager can take as the coordinator's process. adopt --as-coordinator and\nattach-self --as-coordinator set it in the same step. watch-agents and restore use it when no\nexplicit coordinator is given. prune-index is the one host-wide verb: it previews or deletes\nproved entries of this host's coordinator index whose registry no longer exists, ignores\n--registry, and needs no Herdr; see `agentctl coordinator prune-index --help`."
+        after_help = "Examples:\n  agentctl coordinator set coordinator\n  agentctl coordinator show\n  agentctl coordinator clear\n  agentctl coordinator prune-index\n  agentctl coordinator repair-reports\n  agentctl coordinator repair-reports --apply\n\nThe designation is REGISTRY/coordinator.json (schema agentctl-coordinator/v1: name, token, set_at,\nset_by). It names one agent generation by its token, so it follows the agent through rename and revive;\nshow reports coordinator-stopped once that agent is stopped, and harness_pid, the pinned harness\nprocess a slot manager can take as the coordinator's process. adopt --as-coordinator and\nattach-self --as-coordinator set it in the same step, and handover and health turnover reach the same set. A set that replaces one generation with another first rewires the reports the old generation's tokens prove -- readable records of this registry, every lifecycle, the new root, the old coordinator itself, unowned lanes, other-registry lanes and a sub-coordinator's own reports excluded -- clearing the new root's own manager edge first where the rewired edges would leave it in a raw cycle, so promoting a nested lane cannot make the split commands refuse, then writes the designation under the same locks, so the counted span survives the replacement; the report names direct_reports.rewired and direct_reports.coordinator_edge_cleared and warns about the new root's span and any tree materially wider than it (#3129). Reports an earlier replacement already stranded are repair-reports' work; see `agentctl coordinator repair-reports --help`. watch-agents and restore use it when no\nexplicit coordinator is given. prune-index is the one host-wide verb: it previews or deletes\nproved entries of this host's coordinator index whose registry no longer exists, ignores\n--registry, and needs no Herdr; see `agentctl coordinator prune-index --help`."
     )]
     Coordinator(Coordinator),
     /// Change which agent controls a registered agent: the calling agent (proved by process ancestry), a named agent, or none
     #[command(
-        after_help = "Examples:\n  agentctl manage worker-1\n  agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n\nmanaged_by decides who controls an agent: whom watch-agents tells about it, and where it sits in\n`agentctl tree`. start records the calling agent as both created_by (provenance, never changed) and\nmanaged_by; adopt records the adopting agent as managed_by. --pin and --unpin only change the\npinned flag, never managed_by. With no --by, --clear, --pin or --unpin, the calling agent\ntakes over: it must be a registered agent of this registry whose pinned harness is an\nancestor of this process. A manager that would make a cycle is refused. An agent with no manager\nanswers to the designated coordinator. Related: `agentctl send --to-manager` sends to the calling\nagent's manager without naming it, and `agentctl send --to-children` sends to every agent it manages.\n\nDirect reports (#3015): a caller or --by move that would put the destination over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) and increase it refuses, exit 1, before any write; a no-increase or stopped-lane move is allowed, --pin and --unpin are exempt, and a warning prints at 6 or more effective direct reports. Counted are running or starting records with a resolved in-registry edge; unowned lanes count for nobody (#3103), so --clear is never refused by the root. `agentctl delegate` moves a subset with one brief."
+        after_help = "Examples:\n  agentctl manage worker-1\n  agentctl manage worker-1 --by lieutenant\n  agentctl manage worker-1 --clear\n\nmanaged_by decides who controls an agent: whom watch-agents tells about it, and where it sits in\n`agentctl tree`. start records the calling agent as both created_by (provenance, never changed) and\nmanaged_by; adopt records the adopting agent as managed_by. --pin and --unpin only change the\npinned flag, never managed_by. With no --by, --clear, --pin or --unpin, the calling agent\ntakes over: it must be a registered agent of this registry whose pinned harness is an\nancestor of this process. A manager that would make a cycle is refused. An agent with no manager\nanswers to the designated coordinator. Related: `agentctl send --to-manager` sends to the calling\nagent's manager without naming it, and `agentctl send --to-children` sends to every agent it manages.\n\nDirect reports (#3015): a caller or --by move that would put the destination over direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) and increase it refuses, exit 1, before any write; a no-increase or stopped-lane move is allowed, --pin and --unpin are exempt, and a warning prints at 6 or more effective direct reports. Counted are running or starting records with a resolved in-registry edge; unowned lanes count for nobody (#3103), so --clear is never refused by the root, and a success warns when at least three live tree children hang under the destination without counting (#3129). `agentctl delegate` moves a subset with one brief."
     )]
     Manage(Manage),
     /// Delegate a subset of reports to an existing live sub-coordinator with one generated-roster brief
@@ -154,7 +154,7 @@ enum Commands {
     Purpose(PurposeArgs),
     /// Print the control tree: the designated coordinator at the root and every agent under the agent that manages it, at any depth
     #[command(
-        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator, while a stopped readable manager keeps its children. The direct-report cap counts only resolved in-registry edges in this tree (#3103; #3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6; running or starting records only). created_by is shown\nwhere it differs from managed_by. A current team speaker (#3135, `agentctl org speaker list`) is marked as one, and a stale grant shows as stale with its reason. --json adds token markers (exact values with --show-tokens), edges, each agent's team_speaker row or null, and each agent's pinned harness process."
+        after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stale token, a manager in another registry, or a cycle cut hangs under the designated coordinator, while a stopped readable manager keeps its children. The direct-report cap counts only resolved in-registry edges in this tree (#3103; #3015: direct_report_cap in REGISTRY/settings.json, absent 8, 0 off, warning at 6, and a success warns when at least three live tree children hang under a manager without counting; running or starting records only). `coordinator repair-reports` audits reports stranded on an earlier coordinator generation, and --apply rewires them (#3129). created_by is shown\nwhere it differs from managed_by. A current team speaker (#3135, `agentctl org speaker list`) is marked as one, and a stale grant shows as stale with its reason. --json adds token markers (exact values with --show-tokens), edges, each agent's team_speaker row or null, and each agent's pinned harness process."
     )]
     Tree(Tree),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
@@ -389,7 +389,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl handback coordinator\n  agentctl handback coordinator --wait 120\n\nEvery process running Claude Code on the session gets SIGTERM, and SIGKILL after half of --wait;\nhandback then waits for the holder to record the end and release the headless lock (it refuses\nwhile a takeover is still stopping the wrapper), closes the takeover tab, clears the record's takeover mark, and starts\nthe wrapper: through `systemctl --user start` when the wrapper ran under its systemd unit at\ntakeover, otherwise (or when that unit will not start) as a detached process. The wrapper resumes the session, so it sees the\ninteractive turns."
     )]
     Handback(HandbackArgs),
-    /// Atomically hand the coordinator designation from OLD to NEW: verify NEW is alive (reviving it when dead), designate NEW, then stop OLD (#747)
+    /// Atomically hand the coordinator designation from OLD to NEW: verify NEW is alive (reviving it when dead), rewire OLD's reports to NEW and designate NEW, then stop OLD (#747, #3129)
     #[command(after_help = "Example: agentctl handover coord-old coord-new")]
     Handover(HandoverArgs),
     /// Internal: the pane command of a takeover (holds the headless lock and runs the interactive Claude Code)
@@ -568,6 +568,11 @@ enum CoordinatorCommand {
     Show,
     /// Remove the designation
     Clear,
+    /// Audit or repair reports stranded on an earlier coordinator generation: records whose managed_by names that coordinator and this registry with a token no readable record here answers to. Changes nothing without --apply, and --apply refuses while a record is unreadable (#3129)
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl coordinator repair-reports\n  agentctl --registry ~/project/.agentctl coordinator repair-reports --apply\n  agentctl --registry ~/project/.agentctl coordinator repair-reports --from coord-old --apply\n\nA coordinator replacement rewires the old generation's reports itself now, but one from before that fix left every lane carrying an earlier token: the tree still hangs them under the designated coordinator, watcher notices still fall back to it, and the direct-report cap counts none of them. Without --apply this is a dry-run audit that takes no lock and writes nothing, lock files included; --apply rewires the stranded set to the designated coordinator under the chat-binding, designation, sorted lane lifecycle, and cap locks, in name order with proof assigned, and created_by never changes. The set is narrow on purpose: a stranded report names --from (default: the designated coordinator's own name) and this registry, with a token no readable record here answers to, every readable lifecycle included and the coordinator itself excluded. The name and the registry are the whole proof, not a designation history, so lanes that reported to an earlier ordinary agent of that name are in the audit for the operator to judge. --from OLD is the literal name a different-name handover's edges were written with, never an alias lookup, and OLD need not be registered any more; the warning is about OLD's set, not another one. An unowned lane, another registry's lane, a lane stranded on some other name, and a token some readable record still answers to are never claimed, so a shared registry stays safe to repair; the report still names the live tree children the cap does not count. --apply refuses while any record stands unreadable, naming it and writing nothing, because that record might answer to a token the audit calls stranded, former tokens included; make it readable again and repeat --apply. Where the repair would leave the coordinator in a raw cycle -- its recorded manager is a stranded lane, say -- its own manager edge clears first under the same locks, so the printed split stays runnable. The cap refuses nothing here: a repair that leaves the root over it warns, as an adopt does, and a record that cannot be written is named in failed while the rest still move, so repeating the command finishes what is left. Prints one JSON document (schema agentctl-coordinator-repair-reports/v1: registry, apply, coordinator, from, stranded with token markers and a proof bounded to assigned, harness-ancestry or unknown, would_rewire or rewired, would_clear_coordinator_edge or coordinator_edge_cleared, failed, unreadable, counted and uncounted names, counts before and after, warnings, and repair_command, the exact --apply command for this registry). Exit 0 when the audit or repair was carried out; 1 when no designated coordinator resolves, --from is not an agent name, --apply meets an unreadable record, or a record could not be written; 2 for a usage error; 75 when the registry or a lock cannot be read or taken, or the coordinator or its reports kept changing while they were being locked."
+    )]
+    RepairReports(RepairReports),
     /// Preview or delete proved entries of this host's coordinator index whose registry no longer exists. Host-wide: --registry is ignored and no Herdr is needed. Changes nothing without --apply
     #[command(
         after_help = "Examples:\n  agentctl coordinator prune-index\n  agentctl coordinator prune-index --apply\n\nThe index is $AGENTCTL_COORDINATOR_INDEX_DIR when set, else $XDG_STATE_HOME/agentctl/coordinators,\nelse ~/.local/state/agentctl/coordinators; an absent index is an empty report and is never created.\n`coordinator set` writes one entry per designated registry (schema agentctl-coordinator-index/v1),\nand an entry is left behind when its registry is deleted. An entry is proved only when it is a\nregular file this user owns, read without following a link, of exactly that schema, naming a\nnonempty absolute registry, under the file name that registry hashes to; it is deleted only when\nthe registry path itself is not found. Everything else is named and kept: registry-exists (a\nregistry directory, a link to one, or one whose designation is gone), unproved-registry (a file, a\nbroken link, a path under a file, or a permission error), unproved-entry (malformed, another\nschema, a wrong hash name, a relative registry, a link, a directory, or another user's file),\nentry-changed when --apply finds a different proved registry, and ignored names not ending in\nexactly .json, atomic-write temporaries included. No entry token is ever printed. --apply\nre-proves each candidate immediately before deleting it, records a failed deletion and runs the\nrest, and counts an entry already vanished as removed. Prints one JSON document (schema\nagentctl-coordinator-index-prune/v1: index, apply, would_remove or removed, kept, failed,\nignored). Exit 0 when the preview or deletion was carried out, kept rows included; 1 when a\ndeletion or the directory sync failed; 2 for a usage error; 75 when the index cannot be listed,\nso nothing is deleted."
@@ -578,6 +583,16 @@ enum CoordinatorCommand {
 #[derive(Args)]
 struct PruneIndex {
     /// Delete the proved entries whose registry no longer exists, re-proving each one first (default: only report what would be removed)
+    #[arg(long)]
+    apply: bool,
+}
+
+#[derive(Args)]
+struct RepairReports {
+    /// Coordinator name the stranded edges must carry, exactly as they were written (default: the designated coordinator's own name; name the old coordinator for a different-name handover, registered or not)
+    #[arg(long, value_name = "OLD")]
+    from: Option<String>,
+    /// Rewire the stranded reports to the designated coordinator, refusing while any record is unreadable (default: only audit them, taking no lock and writing nothing)
     #[arg(long)]
     apply: bool,
 }
@@ -627,7 +642,7 @@ struct Org {
 enum OrgCommand {
     /// Insert a new root above the current coordinator, or move one agent and its subtree to a new parent, keeping every implicit and explicit report
     #[command(
-        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org move lane-a --under lieutenant --json\n\nText is the default: a summary, the Before and After trees, every write with its reason, warnings, and the read-back line. --json prints one schema agentctl-org-move/v1 document instead, with dry_run, operation, the names involved, before and after tree documents plus parent maps, writes, warnings, the designation before and after, and read_back. Token markers follow --show-tokens.\n\n--dry-run takes no locks and writes nothing at all, lock files, alias pruning, layout migration, the host index, team declarations, and tabs included. A real run re-plans in full under the locks, writes pins first and the designation last, and reads the complete registry back before it lets the locks go. Ambiguous cases refuse by name and change nothing: an unreadable record, a pending rename or revive journal, an unresolved designation, two records answering to a named token, a name that is both a live alias and a live record, a launch-failed new root, and any report the plan would pin over a manager in another registry. Moving that agent itself is explicit and allowed. Stale, malformed, self, and cycle-cut reports are pinned and named with their reason. An effective match does not end planning: a raw cycle the tree hides, through the coordinator's ignored manager or under a chain the move reshaped or attached, is pinned too (coordinator-edge or raw-cycle), while a disconnected cycle stays untouched, and the read-back compares recorded managers and rejects a cycle through any requested or written chain.\n\nThe direct-report cap follows manage for --under, so a destination the move would increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) refuses. Pins and --root only warn, because the old coordinator's effective team did not grow even though its counted span jumps once implicit reports become explicit. restore.json, chat bridges, and watcher units are not changed; restore problems are warnings. Handover is a different command, because it stops the old coordinator. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a partial write failure or a read-back mismatch, each naming the repeat command."
+        after_help = "Examples:\n  agentctl org move --root liaison --dry-run\n  agentctl org move --root liaison\n  agentctl org move lane-a --under lieutenant --dry-run\n  agentctl org move lane-a --under lieutenant --json\n\nText is the default: a summary, the Before and After trees, every write with its reason, warnings, and the read-back line. --json prints one schema agentctl-org-move/v1 document instead, with dry_run, operation, the names involved, before and after tree documents plus parent maps, writes, warnings, the designation before and after, and read_back. Token markers follow --show-tokens.\n\n--dry-run takes no locks and writes nothing at all, lock files, alias pruning, layout migration, the host index, team declarations, and tabs included. A real run re-plans in full under the locks, writes pins first and the designation last, and reads the complete registry back before it lets the locks go. Ambiguous cases refuse by name and change nothing: an unreadable record, a pending rename or revive journal, an unresolved designation, two records answering to a named token, a name that is both a live alias and a live record, a launch-failed new root, and any report the plan would pin over a manager in another registry. Moving that agent itself is explicit and allowed. Stale, malformed, self, and cycle-cut reports are pinned and named with their reason. An effective match does not end planning: a raw cycle the tree hides, through the coordinator's ignored manager or under a chain the move reshaped or attached, is pinned too (coordinator-edge or raw-cycle), while a disconnected cycle stays untouched, and the read-back compares recorded managers and rejects a cycle through any requested or written chain.\n\nThe direct-report cap follows manage for --under, so a destination the move would increase past direct_report_cap in REGISTRY/settings.json (absent 8, 0 off) refuses. Pins and --root only warn, because the old coordinator's effective team did not grow even though its counted span jumps once implicit reports become explicit. The warnings are the cap's own ones: the warning at 6 and an over-cap span each print the fitted sub-coordinator split (#3129), and a manager with at least three live tree children the cap does not count is named with those lanes and, where some are stranded on the coordinator the move leaves designated, the repair-reports audit and --apply commands. An org root move never rewires the old coordinator's explicit reports to the new root as a coordinator set does; it pins only what would drift. restore.json, chat bridges, and watcher units are not changed; restore problems are warnings. Handover is a different command, because it stops the old coordinator. Exit 0 on success, 1 for a validation refusal, 2 for a usage error, and 75 for a partial write failure or a read-back mismatch, each naming the repeat command."
     )]
     Move(OrgMove),
     /// Grant, revoke, or list the lieutenants the root has named to speak for the team
@@ -6095,10 +6110,12 @@ fn writes_registry(command: &Commands) -> bool {
         Commands::RetireStaleRegistration(value) => !value.dry_run,
         // prune-index is host-wide, like services prune: preview or apply,
         // it must not auto-migrate the caller's registry as a side effect.
-        Commands::Coordinator(value) => matches!(
-            value.command,
-            CoordinatorCommand::Set(_) | CoordinatorCommand::Clear
-        ),
+        // A repair-reports audit writes nothing either (#3129).
+        Commands::Coordinator(value) => match &value.command {
+            CoordinatorCommand::Set(_) | CoordinatorCommand::Clear => true,
+            CoordinatorCommand::RepairReports(value) => value.apply,
+            CoordinatorCommand::Show | CoordinatorCommand::PruneIndex(_) => false,
+        },
         Commands::Alias(value) => matches!(value.command, AliasCommand::Rm(_)),
         Commands::Team(value) => !matches!(
             value.command,
@@ -6256,9 +6273,10 @@ pub(crate) fn guard_designated_coordinator_stop<A: crate::subagents::ManagedApi 
         // Designation first, so team delivery never resolves to the stopped
         // agent. It stays on NEW even if the stop fails: a failed stop may have
         // closed the old pane already, and NEW is live either way.
-        manager
+        let designation = manager
             .coordinator_set(new)
             .map_err(CoordinatorStopError::Agent)?;
+        print_direct_report_warnings(&designation, "direct_report_warnings");
         eprintln!(
             "agentctl stop: handed the coordinator designation over to {new} before stopping {name}"
         );
@@ -8381,14 +8399,16 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 manager.bring_coordinator_tab_forward(&value.agent.name, tab_socket);
                 started
             };
-            if let Some(warning) = manager.take_start_edge_warning() {
-                eprintln!("agentctl: warning: {warning}");
-                started["managed_by_warning"] = json!(warning);
-            }
+            // Cap warnings first, as the Python edition publishes them
+            // inside its start before its CLI names the unproved caller.
             let warnings = manager.take_direct_report_warnings();
             if !warnings.is_empty() {
                 started["direct_report_warnings"] = json!(warnings);
                 print_direct_report_warnings(&started, "direct_report_warnings");
+            }
+            if let Some(warning) = manager.take_start_edge_warning() {
+                eprintln!("agentctl: warning: {warning}");
+                started["managed_by_warning"] = json!(warning);
             }
             if let Some(delegation) = started.get("delegation").cloned() {
                 print_direct_report_warnings(&delegation, "warnings");
@@ -8422,8 +8442,19 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Coordinator(value) => match value.command {
             CoordinatorCommand::Set(agent) => {
                 let report = manager.coordinator_set(&agent.name)?;
+                print_direct_report_warnings(&report, "direct_report_warnings");
                 manager.bring_coordinator_tab_forward(&agent.name, tab_socket);
                 report
+            }
+            CoordinatorCommand::RepairReports(value) => {
+                let report =
+                    manager.coordinator_repair_reports(value.from.as_deref(), value.apply)?;
+                print_direct_report_warnings(&report, "warnings");
+                let failed = report["failed"]
+                    .as_array()
+                    .is_some_and(|failed| !failed.is_empty());
+                write_json(&report).map_err(Failure::Output)?;
+                return Ok(i32::from(failed));
             }
             CoordinatorCommand::Show => {
                 let shown = manager.coordinator_show()?;
@@ -9415,7 +9446,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 claude_bin: value.claude_bin.clone(),
             },
         )?,
-        Commands::Handover(value) => manager.handover(&value.old, &value.new)?,
+        Commands::Handover(value) => {
+            let report = manager.handover(&value.old, &value.new)?;
+            print_direct_report_warnings(&report["designation"], "direct_report_warnings");
+            report
+        }
         Commands::Handback(value) => {
             manager.handback_headless(&value.agent.name, Duration::from_secs(value.wait))?
         }
@@ -15699,8 +15734,9 @@ fn coordinator_prune_index_parses_writes_no_registry_and_documents_its_proof() {
     fn coordinator(command: CoordinatorCommand) -> Commands {
         Commands::Coordinator(Coordinator { command })
     }
-    // Only set and clear write the caller's registry: prune-index is
-    // host-wide, so neither mode may auto-migrate it (#724).
+    // Set, clear, and a repair apply write the caller's registry;
+    // prune-index is host-wide, so neither mode may auto-migrate it
+    // (#724), and a repair audit writes nothing (#3129).
     assert!(writes_registry(&coordinator(CoordinatorCommand::Set(
         Named {
             name: "coordinator".to_owned(),
@@ -15864,6 +15900,99 @@ fn org_move_and_speaker_parse_write_the_right_things_and_document_themselves() {
             &["agentctl-team-speakers/v1", "no raw token"][..],
         ),
         (&["agentctl", "tree", "--help"][..], &["team speaker"][..]),
+    ] {
+        let help = Cli::try_parse_from(arguments.iter().copied())
+            .err()
+            .unwrap()
+            .to_string();
+        let flat = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for needle in needles {
+            assert!(
+                flat.contains(needle),
+                "{arguments:?} help lacks {needle}: {flat}"
+            );
+        }
+    }
+}
+
+#[test]
+fn coordinator_repair_reports_parses_audits_by_default_and_documents_its_proof() {
+    fn coordinator(command: CoordinatorCommand) -> Commands {
+        Commands::Coordinator(Coordinator { command })
+    }
+    assert!(!writes_registry(&coordinator(
+        CoordinatorCommand::RepairReports(RepairReports {
+            from: None,
+            apply: false,
+        })
+    )));
+    assert!(writes_registry(&coordinator(
+        CoordinatorCommand::RepairReports(RepairReports {
+            from: Some("coord-old".to_owned()),
+            apply: true,
+        })
+    )));
+    let audit = Cli::try_parse_from(["agentctl", "coordinator", "repair-reports"]).unwrap();
+    assert!(matches!(
+        audit.command,
+        Some(Commands::Coordinator(Coordinator {
+            command: CoordinatorCommand::RepairReports(RepairReports {
+                from: None,
+                apply: false,
+            }),
+        }))
+    ));
+    let applied = Cli::try_parse_from([
+        "agentctl",
+        "coordinator",
+        "repair-reports",
+        "--from",
+        "coord-old",
+        "--apply",
+    ])
+    .unwrap();
+    assert!(matches!(
+        &applied.command,
+        Some(Commands::Coordinator(Coordinator {
+            command: CoordinatorCommand::RepairReports(RepairReports {
+                from: Some(from),
+                apply: true,
+            }),
+        })) if from == "coord-old"
+    ));
+    for (arguments, needles) in [
+        (
+            &["agentctl", "coordinator", "--help"][..],
+            &[
+                "agentctl coordinator repair-reports --apply",
+                "first rewires the reports the old generation's tokens prove",
+                "direct_reports.rewired",
+                "direct_reports.coordinator_edge_cleared",
+                "would leave it in a raw cycle",
+            ][..],
+        ),
+        (
+            &["agentctl", "coordinator", "repair-reports", "--help"][..],
+            &[
+                "agentctl --registry ~/project/.agentctl coordinator repair-reports --apply",
+                "--from coord-old --apply",
+                "dry-run audit that takes no lock and writes nothing",
+                "default: the designated coordinator's own name",
+                "never an alias lookup",
+                "never claimed",
+                "no readable record here answers to",
+                "not a designation history",
+                "--apply refuses while any record stands unreadable",
+                "would_clear_coordinator_edge or coordinator_edge_cleared",
+                "agentctl-coordinator-repair-reports/v1",
+                "repair_command",
+                "Exit 0",
+                "1 when no designated coordinator resolves",
+                "--apply meets an unreadable record",
+                "2 for a usage error",
+                "75 when the registry or a lock cannot be read or taken",
+            ][..],
+        ),
     ] {
         let help = Cli::try_parse_from(arguments.iter().copied())
             .err()

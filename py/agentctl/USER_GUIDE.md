@@ -498,16 +498,26 @@ lanes under it, then takes the sorted lifecycle locks and this leaf, so a
 rename's aliases cannot reorder the lifecycle locks part way. A real
 `org move` or speaker grant or revoke (#3135) takes the chat-binding lock,
 the designation lock, every record's lifecycle lock sorted by exact name,
-identity, and then this leaf. That is the one global order — binding,
-designation, sorted lifecycle, identity where a path takes it, then the
-cap — so a coordinator replacement or report repair can't deadlock
-against a tree move; clearing a designation still takes that lock alone. It is dropped
-before any launch, brief delivery, or delegate send, and no path holds it
+identity, and then this leaf, while a coordinator replacement or a repair
+apply (#3129) takes chat-binding and designation the same way, then its
+target and lanes in sorted lifecycle order and the cap, without identity.
+That is the one global order — binding, designation, sorted lifecycle,
+identity where a path takes it, then the cap leaf — so a tree move holding
+binding while it waits for designation cannot deadlock against a set holding
+designation while it waits for binding, and a concurrent set and org move
+simply take turns. Clearing a designation, and a rename following one after
+dropping its own locks, take the designation lock alone. A replacement's or
+repair's lane set is dynamic, so a set that changed while its locks were
+taken drops them and plans again, bounded, rather than locking a new name
+out of sorted order. A replacement drops it with its binding lock once the
+designation lands, before declarations work, while an org move keeps its
+whole set through its read-back. It is dropped before any launch, brief delivery, or delegate send, and no path holds it
 under a queue delivery, binding, or pane lock. A drain's delivery yield and
 pane retake, a countermand's second pane, per-item claim tries, and layout
 migration's tries inside an agent directory therefore add no edge to or from
-it: a cap waiter waits only on a holder doing registry file reads and record
-saves, which itself waits for no lock. The direct-report cap section below
+it: a cap waiter waits only on a holder doing registry reads and record
+saves, plus an org move's designation side effects and read-back, and that
+holder itself waits for no lock. The direct-report cap section below
 says what it serialises and what can still change the tree outside it.
 
 Workers run in the directory given by `--cwd` (default: the current directory).
@@ -2264,6 +2274,8 @@ edition every agent records who started it and who controls it now:
 ```sh
 agentctl coordinator set coordinator
 agentctl coordinator show
+agentctl coordinator repair-reports
+agentctl coordinator repair-reports --apply
 agentctl tree
 agentctl manage worker-1 --by lieutenant
 ```
@@ -2280,6 +2292,84 @@ takes as the coordinator's. `adopt
 --as-coordinator` and `attach-self --as-coordinator` designate the agent in the
 same step, and `coordinator clear` removes the designation. `watch-agents` and
 `restore` use it when they are given no coordinator of their own.
+
+A set that replaces one generation with another keeps the team attached to it
+(#3129 direct-report-cap-guidance). Every replacement reaches the same set — a
+plain `coordinator set`, `handover`, `stop --handover-to`, health turnover's
+same-name replacement, and `--as-coordinator` — and the set first rewires the
+reports the old generation's tokens prove, then writes the designation under
+the same locks. The token is the proof, so a lane from before a revive or a
+rename moves with the rest; a coordinator revived after its designation and
+then stopped leaves both tokens in its archive, and lanes carrying either one
+move. Every readable lifecycle moves, a stopped lane included, rather than a
+revive bringing the stale edge back. Nothing else does: an unowned lane,
+another registry's lane, a lane stranded on some other name, a
+sub-coordinator's own reports, the new root, and the old coordinator itself
+keep the edges they have, because a shared registry never charges one
+coordinator for another team's lanes. Where the rewired edges would leave the
+new root in a raw cycle — a nested lane promoted over its own
+sub-coordinator is the ordinary shape — the set clears the root's own manager
+edge first, under the same locks, because the effective tree would hide the
+cycle while the strict checks in `start --takes-reports` and `delegate`
+refused the very split the warnings print. A root in no cycle keeps its edge.
+Edges land with proof `assigned`, `created_by` never changes, and the cap
+refuses nothing here — a replacement that leaves the root over it warns, as
+an adopt does, rather than stranding a team on a coordinator it cannot
+replace. The report names the moved lanes in `direct_reports.rewired`, says
+whether it cleared that edge in `direct_reports.coordinator_edge_cleared`,
+and carries the new root's span warnings on standard
+error and in `direct_report_warnings`. A record that cannot be written stops
+the set before the designation moves, naming who moved and who did not, so
+repeating the same command still knows the old generation and finishes the
+rest. Designating the generation already designated, a rename or revive
+included, rewires nothing, because its edges resolve as they stand.
+
+Reports an earlier replacement already stranded have a supported repair, and
+the audit comes first because it is the default:
+
+```sh
+agentctl --registry ~/project/.agentctl coordinator repair-reports
+agentctl --registry ~/project/.agentctl coordinator repair-reports --apply
+agentctl --registry ~/project/.agentctl coordinator repair-reports --from coord-old --apply
+```
+
+Without `--apply` the command is a dry-run audit that takes no lock and writes
+nothing, lock files included, as `coordinator prune-index` previews. A
+stranded report names `--from` — the designated coordinator's own name unless
+you name the coordinator a different-name handover left behind — and this
+registry, with a token no readable record here answers to. The name and the
+registry are the whole proof, not a designation history, so lanes that
+reported to an earlier ordinary agent of that name are in the set too; the
+audit shows them, and the operator decides. `--from OLD` is the literal name
+the edges were written with, never an alias lookup, and `OLD` need not be
+registered any more; the report's warning is about that name's set, not
+another one standing in the same tree. That narrow set is the whole of it: an
+unowned lane, another registry's lane, a lane stranded on some other name,
+and a token some readable record still answers to are never claimed, so a
+shared registry stays safe to repair, while the report still names the live
+tree children the cap does not count.
+
+`--apply` refuses while any record stands unreadable, naming it and writing
+nothing. The audit can only say that no readable record answers to a stale
+token, and the corrupt record might be the very manager that does, former
+tokens included, so claiming the set would guess about it. The audit stays
+useful beside it; make the record readable again, then repeat `--apply`.
+Otherwise `--apply` rewires the set to the designated coordinator in name
+order, every readable lifecycle included, and the cap refuses nothing. Where
+the repair would leave the coordinator in a raw cycle — its recorded manager
+is one of the stranded lanes, say — its own manager edge clears first under
+the same locks, as a replacement does, and a standing cycle clears on a
+repeat even when no lane is stranded any more. One JSON document either way
+(schema `agentctl-coordinator-repair-reports/v1`) carries the stranded rows
+with token markers and a proof bounded to `assigned`, `harness-ancestry`, or
+`unknown`, `would_rewire` or `rewired`, `would_clear_coordinator_edge` or
+`coordinator_edge_cleared`, `failed`, the unreadable records, counted and
+tree counts before and after, the warnings, and `repair_command`, the exact
+`--apply` command for this registry. A record that cannot be written is
+named in `failed` while the rest still move, and exit 1 says so; repeating
+the command finishes what is left. No designated coordinator, a `--from`
+that is not an agent name, or an unreadable record under `--apply` also exits
+1.
 
 `coordinator set` also refreshes this host's coordinator index
 (`$AGENTCTL_COORDINATOR_INDEX_DIR` when set, else
@@ -2358,7 +2448,7 @@ Control is a tree, not a star: the designated coordinator is the root, a
 lieutenant whose `managed_by` names the coordinator manages workers whose
 `managed_by` names the lieutenant, and so on to any depth. `agentctl tree`
 prints it, with `--json` for tokens, edges and each agent's `harness_pid`. An
-agent with no manager, a manager no record here answers to, a manager in
+agent with no manager, a manager no readable record here answers to, a manager in
 another registry, or a cycle cut hangs under the coordinator, while a
 stopped readable manager keeps its children in the tree. Every control
 decision follows `managed_by`, never `created_by`: whom `watch-agents` tells
@@ -2433,7 +2523,7 @@ before any pane, record, slot claim, or brief. An already-registered name
 is no create, so that error stands instead. There is no per-start bypass
 flag. The refusal names the manager, its reports, the count now and the
 count the start would make, the cap, and the settings file. It then prints
-the split first (#3128 direct-report-cap-guidance), because a `delegate`
+the split first (#3129 direct-report-cap-guidance), because a `delegate`
 command alone assumed a sub-coordinator already existed and a full
 coordinator often has not got one, while a plain start of one refuses too.
 The first command creates that sub-coordinator in one start —
@@ -2458,11 +2548,30 @@ follow. It claims no lane is finished or idle, because a record alone does
 not prove that.
 
 The warning at 6 carries the same fitted split, in both editions and on
-every path that warns — a start, a `manage` or `delegate` in the Rust
-edition, an over-cap `adopt`, and a root just designated with
+every path that warns — a start, a `manage`, `delegate`, or `org move` in
+the Rust edition, an over-cap `adopt`, and a root just designated with
 `--as-coordinator` — so the split can be arranged before the cap forces
-one. The warning names counted reports only, because a lane that counted
-for its own check and left no recorded edge cannot be taken. A refused
+one. An `org move` warning about a span already over the cap carries it
+too, as the adopt and replacement warnings do. The warning names counted reports only, because a lane that counted
+for its own check and left no recorded edge cannot be taken. A root just
+designated by any `coordinator set` carries the same warnings too, and so
+does a repair.
+
+Counting only recorded edges still leaves load no refusal will name, so a
+success warns when the tree is materially wider than the counted span
+(#3129): at least three live tree children hang under the manager without
+counting, named whole beside both counts. The warning is judged on the tree
+the change leaves — a delegate that moves the free-floating lanes away does
+not warn about the tree it started from — and it never refuses, because
+unowned, stale-token, and other-registry lanes still count for nobody. Where
+some of them name this coordinator and this registry with a stale token, the
+warning names that stranded set with its `coordinator repair-reports` audit
+and `--apply` commands; the rest need a manager recorded with `manage`, if
+this team owns them at all. A refusal does not carry the warning, because
+that change did not happen, and a cap turned off says nothing about the tree
+either. An `org move` plan carries the same warning for every manager it
+touches, judged on the tree the move leaves and with the coordinator that
+tree designates, so a dry run shows it before anything is written. A refused
 `start --takes-reports` keeps the caller's own names and corrects the
 subset to the nearest count that fits, spelled as `--takes-reports …` on
 the same start command, so the launch choices already made are not
@@ -2490,10 +2599,26 @@ save. `delegate` takes the chat-binding lock a rename holds and
 re-canonicalises its target and lanes under it, then their lifecycle locks
 in name order, then the cap lock, revalidates in full, writes the edges, and
 drops every lock before it sends the brief. A dry run takes no lock and
-prunes no expired alias. That
-serialises cap participants only: `stop`, `rename`, a designation change,
-`adopt`, and `restore` can still change the tree outside the lock, and
-adopt and restore may exceed the cap by design. The bound is that no two
+prunes no expired alias. A coordinator replacement and a repair apply take
+the chat-binding lock before the designation lock, then that same sorted
+lifecycle and cap order — the one global order, so a tree move cannot
+deadlock against a set — holding the cap through the edge writes and, for a
+replacement, the designation write itself, so no start can record a lane under the old
+coordinator in between; a repair audit takes no lock at all. A real
+`org move` takes binding and designation in that same order, then every
+record's lifecycle lock, identity, and the cap, and it holds the set through
+its pins, the designation and its side effects, and the read-back, so a set
+and an org move that meet simply take turns and the later one re-plans, or
+reads the designation, on the tree the earlier one left. Its dry run and the
+speaker list take no lock. That serialises cap participants only: `stop`,
+`rename` outside a delegate, rewire, or org window, clearing a designation,
+`adopt`, and `restore` can still change the tree outside the lock, and adopt,
+restore, a replacement, a repair, and an org move's pins or root may exceed
+the cap by design. The sentence above is about starts, not those paths: `adopt` does not
+hold the cap lock through its save, so an adoption during a replacement can
+still record an edge to the old coordinator, and because that edge resolves,
+a later repair does not call the lane stranded. Record its manager again with
+`manage` where that happens. The bound is that no two
 cap-checked changes pass on one stale tree; the next participant counts
 whatever those other commands left.
 
@@ -2618,7 +2743,12 @@ every other parentless agent under that root. An agent can therefore look
 like the coordinator's report while recording no manager at all, or a
 stale token, a malformed edge, itself, or one end of a cycle. Moving the
 designation alone drags all of those agents to the new root, which is
-why `org move` exists as one command.
+why `org move` exists as one command. It is not `coordinator set` with pins:
+a set is a replacement, so it first rewires the reports the old generation's
+tokens prove to the new coordinator, while an org root move leaves every
+explicit report with the old coordinator and pins only what would drift.
+The shared designation write does neither, because either command reaching
+it has already put the edges where its own plan wants them.
 
 `org move --root NAME` inserts NAME above the current coordinator. The
 old coordinator keeps every implicit and explicit report it had, and it
@@ -2673,7 +2803,11 @@ warn, as adopt and restore do, because the old coordinator's effective
 team did not grow even though its counted span jumps once implicit
 reports become explicit. That jump is real, though: the cap and direct
 children read explicit edges, so counted spans and `--to-children` now
-include the pinned reports.
+include the pinned reports. The warnings are the cap's own ones: the
+warning at 6 and an over-cap span each print the fitted sub-coordinator
+split, and a manager whose live tree children are at least three wider than
+its counted span is named with the uncounted lanes, plus the repair commands
+where some are stranded on the coordinator the move leaves designated.
 
 Restore gets warnings, not edits. The dry run and the result name a
 `restore.json` that names a different coordinator, excludes the new

@@ -63,6 +63,7 @@ from agentctl.errors import (
     launch_failure_class,
 )
 from agentctl.profiles import (
+    DIRECT_REPORT_TREE_WARNING_EXCESS,
     DIRECT_REPORT_WARNING_AT,
     blocking_question_warning,
     check_required_env,
@@ -4372,13 +4373,16 @@ class _DirectReportAssessment:
     """One direct-report snapshot (#3015): the configured cap and its
     settings warning, the designated root when one resolves, every
     readable manager's live effective direct reports in name order,
-    the unreadable records that count for nobody, and whether a
-    designation file exists that resolves to nobody."""
+    the live tree children beside them and the root's stranded lanes
+    (#3129), the unreadable records that count for nobody, and
+    whether a designation file exists that resolves to nobody."""
 
     cap: int
     settings_warning: str | None
     root: str | None
     reports: dict[str, tuple[str, ...]]
+    tree_children: dict[str, tuple[str, ...]]
+    stranded: tuple[str, ...]
     corrupt: tuple[str, ...]
     designation_unresolved: bool
 
@@ -4519,7 +4523,10 @@ class ManagedAgents:
         ``.direct_reports.lock`` flock the Rust edition holds. It is a
         leaf: taken only after any lifecycle locks and the identity
         lock a path already holds, and no lifecycle, identity, queue,
-        pane, or designation lock is taken inside it. A start drops it
+        pane, or designation lock is taken inside it; the Rust
+        edition's coordinator replacement, repair apply, and org write
+        hold the designation lock before it (#3129, #3135), and no path here waits
+        for that lock at all. A start drops it
         after its first record save, before launch and brief, so the
         check and the record creation are serialised across editions
         without serialising launches. The underscore is load-bearing:
@@ -4601,9 +4608,43 @@ class ManagedAgents:
             ))
             for manager in sorted(documents)
         }
+        # #3129: the tree beside the counted span. Only the root can
+        # hold a child without a resolved edge, and a stranded lane
+        # is the narrow part of that load a repair may claim: it
+        # names the root and this registry, with a token no readable
+        # record here answers to, the lane itself included. A corrupt
+        # record might answer to it, which is why the Rust repair
+        # refuses --apply while one stands unreadable.
+        live = {
+            child for child, document in documents.items()
+            if document.get("lifecycle") in ("running", "starting")
+        }
+        tree_children = {
+            manager: tuple(sorted(
+                child for child, parent in parents.items()
+                if parent == manager and child != manager and child in live
+            ))
+            for manager in sorted(documents)
+        }
+        stranded: tuple[str, ...] = ()
+        if root is not None:
+            registry_components = self._path_components(
+                self._realpath_or_spelled(self.registry))
+            tokens: set[str] = set()
+            for document in documents.values():
+                tokens.update(self._record_tokens(document))
+            stranded = tuple(sorted(
+                child for child in live
+                if child != root
+                and (edge := self._managed_by_edge(documents[child])) is not None
+                and edge[0] == root
+                and self._path_components(edge[1]) == registry_components
+                and edge[2] not in tokens
+            ))
         return _DirectReportAssessment(
             cap=cap, settings_warning=settings_warning, root=root,
-            reports=reports, corrupt=tuple(sorted(corrupt)),
+            reports=reports, tree_children=tree_children,
+            stranded=stranded, corrupt=tuple(sorted(corrupt)),
             designation_unresolved=root is None
             and os.path.lexists(self.registry / "coordinator.json"),
         )
@@ -4633,7 +4674,7 @@ class ManagedAgents:
 
     def _direct_report_split_guidance(
             self, manager: str, counted: tuple[str, ...], cap: int) -> str:
-        """The split a warning or refusal prints (#3128), as the Rust
+        """The split a warning or refusal prints (#3129), as the Rust
         edition spells it. A ``--takes-reports`` start adds the
         sub-coordinator to the manager it relieves, so taking k of n
         counted reports leaves n - k + 1 and k, with k at least two;
@@ -4692,14 +4733,20 @@ class ManagedAgents:
 
     def _direct_report_warnings(
             self, assessment: _DirectReportAssessment, after: int | None,
-            *, adopt: bool = False) -> list[str]:
+            *, adopt: bool = False, subject: str | None = None) -> list[str]:
         """Snapshot warnings plus the span warning (#3015): at six or
         more effective direct reports after the change, whatever enabled
         cap is configured, and for an adopt also when it leaves the
         manager over a smaller cap. Both carry the fitted split
-        (#3128), named from counted reports only, because a subject
+        (#3129), named from counted reports only, because a subject
         that counted for its own check records no edge here and cannot
-        be taken."""
+        be taken. A tree materially wider than the counted span warns
+        beside them, spelled as the Rust edition spells it: at least
+        three live tree children the cap does not count, the subject
+        this edition leaves unowned included, because the cap will
+        not refuse for that load and only a warning can name it. The
+        commands are the Rust edition's, which is the edition that
+        offers them."""
         warnings = self._direct_report_snapshot_warnings(assessment)
         if assessment.cap == 0 or assessment.root is None or after is None:
             return warnings
@@ -4716,6 +4763,35 @@ class ManagedAgents:
                 f"effective direct reports (direct_report_cap {assessment.cap}); "
                 "plan a sub-coordinator split before the cap forces one: "
                 f"{self._direct_report_split_guidance(assessment.root, counted, assessment.cap)}")
+        children = list(assessment.tree_children.get(assessment.root, ()))
+        if subject is not None and subject not in children:
+            children = sorted([*children, subject])
+        uncounted = [lane for lane in children if lane not in counted]
+        if len(uncounted) >= DIRECT_REPORT_TREE_WARNING_EXCESS:
+            registry = shlex.quote(str(self.registry))
+            warning = (
+                f'direct reports: manager "{assessment.root}" has '
+                f"{len(children)} live tree children, but the cap counts "
+                f"only {len(counted)} recorded direct reports; "
+                f"{len(uncounted)} lanes hang there in the tree without "
+                f"counting ({', '.join(uncounted)}), because unowned, "
+                "stale-token and other-registry lanes count for nobody "
+                "and the cap will not refuse for them. Record a manager "
+                "for lanes this team owns "
+                f"('agentctl --registry {registry} manage NAME --by MANAGER')")
+            stranded = [lane for lane in assessment.stranded if lane in uncounted]
+            if stranded:
+                verb = "names" if len(stranded) == 1 else "name"
+                warning += (
+                    f"; {len(stranded)} of them {verb} this coordinator "
+                    "and this registry with a stale token "
+                    f"({', '.join(stranded)}), and "
+                    f"'agentctl --registry {registry} coordinator "
+                    "repair-reports' audits that stranded set without "
+                    f"writing, while 'agentctl --registry {registry} "
+                    "coordinator repair-reports --apply' rewires it to "
+                    "the designated coordinator")
+            warnings.append(warning)
         return warnings
 
     def _check_direct_report_cap(self, name: str) -> list[str]:
@@ -4736,7 +4812,7 @@ class ManagedAgents:
         reports = assessment.reports.get(assessment.root, ())
         after = len(reports) + 1
         if after <= assessment.cap:
-            return self._direct_report_warnings(assessment, after)
+            return self._direct_report_warnings(assessment, after, subject=name)
         settings = self.registry / "settings.json"
         registry = shlex.quote(str(self.registry))
         guidance = self._direct_report_split_guidance(
@@ -7085,7 +7161,7 @@ class ManagedAgents:
                     assessment,
                     None if assessment.root is None
                     else len(assessment.reports.get(assessment.root, ())) + 1,
-                    adopt=True)
+                    adopt=True, subject=name)
                 target_lock, _locked_pane, info = agent._lock_resolved_target(self.client, target)
                 try:
                     result = self._adopt_locked(
@@ -8042,6 +8118,28 @@ class ManagedAgents:
                 if isinstance(former_token, str))
         return tokens
 
+    @classmethod
+    def _managed_by_edge(
+            cls, document: dict[str, object]) -> tuple[str, str, str] | None:
+        """The well-formed `managed_by` edge as (agent, registry,
+        token), else None: `agent`, `registry`, `token` and `proof`
+        must all be strings, the named agent must be a valid agent
+        name, and the registry and token must be nonempty, as the
+        Rust edition's edge decode reads it."""
+        edge = cls._record_field(document, "managed_by")
+        if not isinstance(edge, dict):
+            return None
+        named = edge.get("agent")
+        edge_registry = edge.get("registry")
+        token = edge.get("token")
+        if not isinstance(named, str) \
+                or not registry_layout.is_agent_name(named) \
+                or not isinstance(edge_registry, str) or not edge_registry \
+                or not isinstance(token, str) or not token \
+                or not isinstance(edge.get("proof"), str):
+            return None
+        return named, edge_registry, token
+
     def _order_parents(
             self, documents: dict[str, dict[str, object]]) -> dict[str, str]:
         """Child -> resolved parent in the live managed_by tree, resolved
@@ -8061,18 +8159,10 @@ class ManagedAgents:
         registry_components = self._path_components(registry)
         parents: dict[str, str] = {}
         for name, document in documents.items():
-            edge = self._record_field(document, "managed_by")
-            if not isinstance(edge, dict):
+            edge = self._managed_by_edge(document)
+            if edge is None:
                 continue
-            named = edge.get("agent")
-            edge_registry = edge.get("registry")
-            token = edge.get("token")
-            if not isinstance(named, str) \
-                    or not registry_layout.is_agent_name(named) \
-                    or not isinstance(edge_registry, str) or not edge_registry \
-                    or not isinstance(token, str) or not token \
-                    or not isinstance(edge.get("proof"), str):
-                continue
+            named, edge_registry, token = edge
             if self._path_components(edge_registry) != registry_components:
                 continue
             parent: str | None

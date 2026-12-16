@@ -128,17 +128,21 @@
 //! after delivery (queue lock pairs, binding moves) — never while holding the pane lock,
 //! and no path waits for delivery while holding binding. The registry direct-report
 //! lock (`.direct_reports.lock`, #3015) is a leaf outside that chain: it is waited for
-//! only under lifecycle lock(s), with identity or chat-binding where that path already
-//! holds them, never under delivery, binding, or a pane lock; nothing inside it waits
-//! for or tries a lifecycle, identity, queue, pane, chat-binding, or designation lock
-//! (only registry file reads and record saves), and it is dropped before any launch,
-//! brief, delegate send, or drain. Org move and a team-speaker grant or revoke (#3135)
-//! take the one global order a coordinator replacement and a report repair (#3129)
-//! also take: chat-binding, designation, every record's lifecycle lock sorted by
-//! exact name, identity, then the leaf, with registry reads, record saves, the
-//! designation's own declaration and host-index side effects, and a read-back inside,
-//! and no queue, pane, or bridge lock waited for or tried. The designation paths that
-//! take that lock alone wait for no lock inside it, so that edge cannot cycle either. A drain's delivery yield and pane retake, a
+//! only after any lifecycle locks, with identity, chat-binding, or the coordinator
+//! designation lock where that path already holds them, never under delivery, binding, or a
+//! pane lock; nothing inside it waits for or tries a lifecycle, identity, queue, pane,
+//! chat-binding, or designation lock, and it is dropped before any launch, brief, delegate
+//! send, or drain. The tree writers take one global order (#3129, #3135): chat-binding,
+//! designation, sorted lifecycle locks, identity where a path takes it, then this leaf. A
+//! coordinator replacement or a repair apply locks its target and lanes and drops the leaf
+//! once its edge writes and, for a replacement, the designation write land, before any
+//! declarations work; an org move or a team-speaker grant or revoke locks every record by
+//! exact name and keeps the set through its saves, the designation's own declaration and
+//! host-index side effects, and (for a move) its read-back. No queue, pane, or bridge lock is
+//! waited for or tried inside either, so a tree move holding binding while it waits for
+//! designation cannot deadlock against a set, and an org move never re-takes a lock the set
+//! holds through a shared designation half. The paths that take designation alone wait for
+//! nothing inside it, so that edge cannot cycle either. A drain's delivery yield and pane retake, a
 //! countermand's second pane, and the nonblocking tries above therefore add no edge
 //! to or from it — layout migration tries only lock files inside an agent directory,
 //! and the cap lock is a fixed registry file — so a cap waiter waits only on a holder

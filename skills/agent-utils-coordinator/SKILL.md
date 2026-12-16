@@ -114,7 +114,14 @@ being warm helps.
 reports in both editions (#3015 agentctl-direct-report-cap): default 8, 0 off, a warning at 6
 or more. Only resolved in-registry edges count (#3103
 direct-report-unowned), so another team's lanes in a shared registry are not your span — and
-an unrecorded edge hides your own, so record the manager for lanes you own. There is no per-start bypass: retire a report, split the team, or deliberately
+an unrecorded edge hides your own, so record the manager for lanes you own. A success warns
+when at least three live tree children hang under you without counting (#3129), so that hidden
+load has a signal even though the cap won't refuse for it. Replacing a coordinator no longer
+hides it either: every set, handover, and health turnover rewires the old generation's reports
+first. For reports an earlier replacement already stranded, run `agentctl coordinator
+repair-reports` to audit without writing, then the `--apply` command it prints; it claims only
+edges naming that coordinator and this registry with a token no readable record answers to, and
+`--apply` refuses while a record stands unreadable, because that record might answer to one. There is no per-start bypass: retire a report, split the team, or deliberately
 change the setting. The cap is code; the pacing below is guidance, and it binds before the cap
 forces anything.
 

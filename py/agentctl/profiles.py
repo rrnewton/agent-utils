@@ -51,6 +51,9 @@ DEFAULT_DIRECT_REPORT_CAP = 8
 #: Effective direct reports at which a split warning is printed, whatever
 #: enabled cap is configured (#3015).
 DIRECT_REPORT_WARNING_AT = 6
+#: Uncounted live tree children at which the cap warns that the tree is
+#: materially wider than the span it counts (#3129).
+DIRECT_REPORT_TREE_WARNING_EXCESS = 3
 #: Largest ``direct_report_cap`` accepted; 0 turns the cap off.
 MAX_DIRECT_REPORT_CAP = 1000000
 #: Largest ``settings.json`` read for the cap, as in the Rust edition.

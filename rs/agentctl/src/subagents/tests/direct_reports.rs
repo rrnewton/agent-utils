@@ -312,7 +312,7 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
         .start_headless("sixth", &fixture.root, headless(None))
         .unwrap();
     let warnings = manager.take_direct_report_warnings();
-    // The warning before the cap carries the fitted split (#3128),
+    // The warning before the cap carries the fitted split (#3129),
     // named from counted reports only: "sixth" counted for its own
     // check, records no edge, and cannot be taken.
     assert!(
@@ -375,7 +375,7 @@ fn direct_report_eighth_warns_from_sixth_and_ninth_refuses_before_anything() {
         "manager \"coord\" has 8 effective direct reports",
         "this start would make 9, over direct_report_cap 8",
         "settings.json",
-        // Creating the sub-coordinator comes first (#3128): delegate
+        // Creating the sub-coordinator comes first (#3129): delegate
         // alone assumes one already exists, which a full coordinator
         // often has not got, and a plain start of one refuses too.
         "create a sub-coordinator that takes a subset in one start",
@@ -659,7 +659,7 @@ fn direct_report_manage_cap_clear_and_no_increase() {
         .manage("outsider", ManageAction::By("sub".to_owned()))
         .unwrap_err();
     assert_eq!(error.exit_code(), 1, "{error}");
-    // The split names the full destination, not the caller (#3128).
+    // The split names the full destination, not the caller (#3129).
     assert!(
         error
             .to_string()
@@ -1246,7 +1246,7 @@ fn direct_report_takes_refusal_names_before_and_the_impossible_case() {
             vec![
                 "manager \"coord\" has 12 effective direct reports (lane-a",
                 // The attempted names kept, corrected to the nearest
-                // count that fits (#3128), on the caller's own start.
+                // count that fits (#3129), on the caller's own start.
                 "take more reports (a subset that fits is --takes-reports \
                  lane-a,lane-b,lane-c,lane-d,lane-e on the same start command)",
                 "stop lane-a",
@@ -1355,15 +1355,24 @@ fn direct_report_manage_stale_edge_and_designated_root_warnings() {
     assert_eq!(error.exit_code(), 1, "{error}");
     assert!(error.to_string().contains("token is stale"), "{error}");
 
-    // A root designated over manager-not-here agents gains no span (#3103).
+    // A root designated over manager-not-here agents gains no counted
+    // span (#3103), and the designation warns about the tree instead
+    // of leaving that load silent (#3129).
     let fixture = Fixture::new();
     put(&fixture, &template, "root");
     lanes(&fixture, &template, "lane", 8);
     put(&fixture, &template, "ninth");
     let manager = fixture.manager();
     assert!(manager.designated_direct_report_warnings("root").is_empty());
-    manager.coordinator_set("root").unwrap();
-    assert!(manager.designated_direct_report_warnings("root").is_empty());
+    let report = manager.coordinator_set("root").unwrap();
+    assert_eq!(report["direct_reports"]["rewired"], json!([]), "{report}");
+    let warnings = manager.designated_direct_report_warnings("root");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("has 9 live tree children, but the cap counts only 0"),
+        "{warnings:?}"
+    );
+    assert_eq!(manager.children_count("root"), 0);
 }
 
 #[test]
@@ -1582,4 +1591,1004 @@ fn direct_report_refusal_split_fits_or_says_no_single_start_can() {
             && !text.contains("start SUB"),
         "{text}"
     );
+}
+
+#[test]
+fn direct_report_coordinator_replacement_rewires_old_token_reports_only() {
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord-old",
+        "coord-new",
+        "lane-a",
+        "lane-b",
+        "former",
+        "sub",
+        "sub-lane",
+        "stopped",
+        "unowned",
+        "foreign",
+        "stale-other",
+        "stranded-new",
+    ] {
+        put(&fixture, &template, name);
+    }
+    edit(&fixture, "coord-old", |d| {
+        d["former_tokens"] = json!(["coord-older-generation"]);
+    });
+    managed(&fixture, "coord-new", "coord-old");
+    for name in ["lane-a", "lane-b", "sub", "stopped"] {
+        managed(&fixture, name, "coord-old");
+    }
+    managed(&fixture, "sub-lane", "sub");
+    let registry_text = fs::canonicalize(registry(&fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    // A lane from before a revive and a rename: the token, not the
+    // name the edge was written with, proves the old generation.
+    edit(&fixture, "former", |d| {
+        d["managed_by"] = json!({"agent": "coord-before", "registry": registry_text,
+            "token": "coord-older-generation", "proof": "harness-ancestry"});
+    });
+    edit(&fixture, "stopped", |d| d["lifecycle"] = json!("stopped"));
+    edit(&fixture, "foreign", |d| {
+        d["managed_by"] = json!({"agent": "coord-old", "registry": "/other/registry",
+            "token": "coord-old-generation", "proof": "assigned"});
+    });
+    edit(&fixture, "stale-other", |d| {
+        d["managed_by"] = json!({"agent": "gone", "registry": registry_text,
+            "token": "gone-1", "proof": "assigned"});
+    });
+    edit(&fixture, "stranded-new", |d| {
+        d["managed_by"] = json!({"agent": "coord-new", "registry": registry_text,
+            "token": "coord-new-old", "proof": "assigned"});
+    });
+    let created = edge(&fixture, "coord-old");
+    edit(&fixture, "lane-a", |d| d["created_by"] = created.clone());
+    settings(&fixture, "{\"direct_report_cap\": 3}");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord-old").unwrap();
+    let report = manager.coordinator_set("coord-new").unwrap();
+    assert_eq!(
+        report["direct_reports"]["rewired"],
+        json!(["former", "lane-a", "lane-b", "stopped", "sub"]),
+        "{report}"
+    );
+    for name in ["former", "lane-a", "lane-b", "stopped", "sub"] {
+        assert_eq!(
+            document(&fixture, name)["managed_by"],
+            edge(&fixture, "coord-new"),
+            "{name}"
+        );
+    }
+    // Provenance, the sub-coordinator's own lane, the new root's own
+    // edge, and every lane the token does not prove stay as they were:
+    // unowned and other-team lanes are never claimed (#3103).
+    assert_eq!(document(&fixture, "lane-a")["created_by"], created);
+    assert_eq!(document(&fixture, "sub-lane")["managed_by"]["agent"], "sub");
+    assert_eq!(
+        document(&fixture, "coord-new")["managed_by"]["agent"],
+        "coord-old"
+    );
+    assert!(document(&fixture, "unowned").get("managed_by").is_none());
+    assert_eq!(
+        document(&fixture, "foreign")["managed_by"]["registry"],
+        "/other/registry"
+    );
+    assert_eq!(
+        document(&fixture, "stale-other")["managed_by"]["agent"],
+        "gone"
+    );
+    assert_eq!(
+        document(&fixture, "stranded-new")["managed_by"]["token"],
+        "coord-new-old"
+    );
+    // The replaced span counts again, over the cap included, and the
+    // set itself warns that the tree shows materially more.
+    let warnings = report["direct_report_warnings"].to_string();
+    assert!(warnings.contains("live tree children"), "{report}");
+    let error = manager
+        .start_headless("new-lane", &fixture.root, headless(None))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("has 4 effective direct reports (former, lane-a, lane-b, sub)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn direct_report_same_name_turnover_rewires_archived_generation() {
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "lane-a", "lane-b", "unowned"] {
+        put(&fixture, &template, name);
+    }
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    // The coordinator was revived after its designation, so lanes
+    // carry either token, and then stopped: health turnover archives
+    // it and starts its name again before designating the replacement.
+    edit(&fixture, "coord", |d| {
+        d["token"] = json!("coord-revived");
+        d["former_tokens"] = json!(["coord-generation"]);
+    });
+    managed(&fixture, "lane-a", "coord");
+    let registry_text = fs::canonicalize(registry(&fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    edit(&fixture, "lane-b", |d| {
+        d["managed_by"] = json!({"agent": "coord", "registry": registry_text,
+            "token": "coord-revived", "proof": "harness-ancestry"});
+    });
+    let archive = registry(&fixture).join("archive/coord-coord-revived");
+    DirBuilder::new()
+        .mode(0o700)
+        .create(registry(&fixture).join("archive"))
+        .unwrap();
+    DirBuilder::new().mode(0o700).create(&archive).unwrap();
+    agent::atomic_json(&archive.join("agent.json"), &document(&fixture, "coord")).unwrap();
+    fs::remove_dir_all(directory(&fixture, "coord")).unwrap();
+    put(&fixture, &template, "coord");
+    edit(&fixture, "coord", |d| {
+        d["token"] = json!("coord-replacement")
+    });
+    let report = manager.coordinator_set("coord").unwrap();
+    assert_eq!(
+        report["direct_reports"]["rewired"],
+        json!(["lane-a", "lane-b"]),
+        "{report}"
+    );
+    for name in ["lane-a", "lane-b"] {
+        assert_eq!(document(&fixture, name)["managed_by"]["agent"], "coord");
+        assert_eq!(
+            document(&fixture, name)["managed_by"]["token"],
+            "coord-replacement"
+        );
+    }
+    assert!(document(&fixture, "unowned").get("managed_by").is_none());
+    assert_eq!(manager.children_count("coord"), 2);
+}
+
+#[test]
+fn direct_report_tree_children_warn_only_when_materially_uncounted() {
+    let template = template();
+    // Two uncounted tree children after the start: no warning, because
+    // one stray lane beside the subject is not a hidden span.
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    put(&fixture, &template, "free-a");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    manager
+        .start_headless("own", &fixture.root, headless(None))
+        .unwrap();
+    assert!(
+        !manager
+            .take_direct_report_warnings()
+            .iter()
+            .any(|w| w.contains("live tree children")),
+        "two uncounted tree children warned"
+    );
+
+    // Stranded and other-registry lanes make the tree materially
+    // wider than the counted span. The start still succeeds, because
+    // unowned lanes count for nobody (#3103), and the warning names
+    // the stranded set with its audit and repair commands.
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    for name in ["lane-a", "lane-b", "foreign"] {
+        put(&fixture, &template, name);
+    }
+    let registry_text = fs::canonicalize(registry(&fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    for name in ["lane-a", "lane-b"] {
+        edit(&fixture, name, |d| {
+            d["managed_by"] = json!({"agent": "coord", "registry": registry_text,
+                "token": "coord-earlier", "proof": "harness-ancestry"});
+        });
+    }
+    edit(&fixture, "foreign", |d| {
+        d["managed_by"] = json!({"agent": "coord", "registry": "/other/registry",
+            "token": "coord-generation", "proof": "assigned"});
+    });
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    manager
+        .start_headless("own", &fixture.root, headless(None))
+        .unwrap();
+    let warnings = manager.take_direct_report_warnings();
+    let warning = warnings
+        .iter()
+        .find(|w| w.contains("live tree children"))
+        .unwrap_or_else(|| panic!("no tree warning in {warnings:?}"));
+    assert!(
+        warning.contains(
+            "manager \"coord\" has 4 live tree children, but the cap counts only 0 \
+             recorded direct reports"
+        ) && warning.contains("(foreign, lane-a, lane-b, own)")
+            && warning.contains("count for nobody")
+            && warning.contains("lane-a, lane-b")
+            && warning.contains("coordinator repair-reports'")
+            && warning.contains("coordinator repair-reports --apply'"),
+        "{warning}"
+    );
+    // The cap off says nothing about the tree either.
+    settings(&fixture, "{\"direct_report_cap\": 0}");
+    manager
+        .start_headless("more", &fixture.root, headless(None))
+        .unwrap();
+    assert!(manager.take_direct_report_warnings().is_empty());
+}
+
+#[test]
+fn direct_report_repair_reports_audits_without_writing_then_rewires_stranded_only() {
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord",
+        "counted",
+        "lane-a",
+        "lane-b",
+        "stopped",
+        "unowned",
+        "foreign",
+        "stale-other",
+        "selfish",
+    ] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "counted", "coord");
+    let registry_text = fs::canonicalize(registry(&fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    for name in ["lane-a", "lane-b", "stopped"] {
+        edit(&fixture, name, |d| {
+            d["managed_by"] = json!({"agent": "coord", "registry": registry_text,
+                "token": "coord-earlier", "proof": "harness-ancestry"});
+        });
+    }
+    // A hand-edited proof is never printed verbatim (#3129 review):
+    // only the two proofs an edge can carry reach the report.
+    edit(&fixture, "lane-b", |d| {
+        d["managed_by"]["proof"] = json!("hand-edited-secret-proof");
+    });
+    edit(&fixture, "stopped", |d| d["lifecycle"] = json!("stopped"));
+    edit(&fixture, "foreign", |d| {
+        d["managed_by"] = json!({"agent": "coord", "registry": "/other/registry",
+            "token": "coord-earlier", "proof": "assigned"});
+    });
+    edit(&fixture, "stale-other", |d| {
+        d["managed_by"] = json!({"agent": "coord-old", "registry": registry_text,
+            "token": "coord-old-1", "proof": "assigned"});
+    });
+    // A token some readable record still answers to is not stranded, the
+    // lane's own token included.
+    edit(&fixture, "selfish", |d| {
+        d["managed_by"] = json!({"agent": "coord", "registry": registry_text,
+            "token": "selfish-generation", "proof": "assigned"});
+    });
+    settings(&fixture, "{\"direct_report_cap\": 2}");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    let contents = |root: &Path| -> BTreeMap<PathBuf, Vec<u8>> {
+        all_files(root)
+            .into_iter()
+            .filter(|path| path.is_file())
+            .map(|path| {
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    };
+    let before = contents(&registry(&fixture));
+    let audit = manager.coordinator_repair_reports(None, false).unwrap();
+    assert_eq!(audit["schema"], "agentctl-coordinator-repair-reports/v1");
+    assert_eq!(audit["apply"], false);
+    assert_eq!(audit["from"], "coord");
+    assert_eq!(
+        audit["would_rewire"],
+        json!(["lane-a", "lane-b", "stopped"]),
+        "{audit}"
+    );
+    assert!(audit.get("rewired").is_none(), "{audit}");
+    assert_eq!(audit["stranded"][2]["lifecycle"], "stopped");
+    assert_eq!(audit["stranded"][0]["proof"], "harness-ancestry");
+    assert_eq!(audit["stranded"][1]["proof"], "unknown", "{audit}");
+    assert!(
+        !audit.to_string().contains("hand-edited-secret-proof"),
+        "{audit}"
+    );
+    assert_eq!(audit["would_clear_coordinator_edge"], false, "{audit}");
+    assert!(
+        audit["stranded"][0]["edge_token"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"),
+        "a stale token is a marker, never a value: {audit}"
+    );
+    assert_eq!(
+        audit["counts"],
+        json!({"counted_before": 1, "counted_after": 3,
+               "tree_children_before": 7, "tree_children_after": 7}),
+        "{audit}"
+    );
+    assert_eq!(
+        audit["uncounted_tree_children"],
+        json!([
+            "foreign",
+            "lane-a",
+            "lane-b",
+            "selfish",
+            "stale-other",
+            "unowned"
+        ])
+    );
+    assert!(
+        audit["repair_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("coordinator repair-reports --apply"),
+        "{audit}"
+    );
+    assert!(
+        audit["warnings"].to_string().contains("live tree children"),
+        "{audit}"
+    );
+    assert_eq!(
+        contents(&registry(&fixture)),
+        before,
+        "the audit wrote a file or a lock"
+    );
+    // A `--from OLD` report warns about OLD's set with OLD's
+    // commands, never the designated name's stranded subset, even
+    // while both stand in the same uncounted tree (#3129 review).
+    let old = manager
+        .coordinator_repair_reports(Some("coord-old"), false)
+        .unwrap();
+    assert_eq!(old["would_rewire"], json!(["stale-other"]), "{old}");
+    let warnings = old["warnings"].to_string();
+    assert!(
+        warnings.contains("1 of them names \\\"coord-old\\\"")
+            && warnings.contains("coordinator repair-reports --from coord-old'")
+            && warnings.contains("coordinator repair-reports --from coord-old --apply'"),
+        "{old}"
+    );
+    assert!(
+        !warnings.contains("name this coordinator"),
+        "the --from warning named the default set: {old}"
+    );
+
+    // The apply rewires the stranded set over the cap rather than
+    // refusing, and claims nothing else.
+    let applied = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(applied["rewired"], json!(["lane-a", "lane-b", "stopped"]));
+    assert_eq!(applied["failed"], json!([]));
+    assert_eq!(applied["counts"]["counted_after"], 3, "{applied}");
+    for name in ["lane-a", "lane-b", "stopped"] {
+        assert_eq!(
+            document(&fixture, name)["managed_by"],
+            edge(&fixture, "coord")
+        );
+    }
+    assert!(document(&fixture, "unowned").get("managed_by").is_none());
+    assert_eq!(
+        document(&fixture, "foreign")["managed_by"]["registry"],
+        "/other/registry"
+    );
+    assert_eq!(
+        document(&fixture, "stale-other")["managed_by"]["agent"],
+        "coord-old"
+    );
+    assert_eq!(
+        document(&fixture, "selfish")["managed_by"]["token"],
+        "selfish-generation"
+    );
+    // Repeating it is safe, and the repaired span now counts.
+    let again = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(again["rewired"], json!([]), "{again}");
+    let error = manager
+        .start_headless("new-lane", &fixture.root, headless(None))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("has 3 effective direct reports (counted, lane-a, lane-b)"),
+        "{error}"
+    );
+
+    // A different-name handover from before the rewire existed is
+    // repaired by the literal name its edges carry, registered or not.
+    let old = manager
+        .coordinator_repair_reports(Some("coord-old"), false)
+        .unwrap();
+    assert_eq!(old["would_rewire"], json!(["stale-other"]), "{old}");
+    assert!(
+        old["repair_command"]
+            .as_str()
+            .unwrap()
+            .ends_with("coordinator repair-reports --from coord-old --apply"),
+        "{old}"
+    );
+    let old = manager
+        .coordinator_repair_reports(Some("coord-old"), true)
+        .unwrap();
+    assert_eq!(old["rewired"], json!(["stale-other"]));
+    assert_eq!(
+        document(&fixture, "stale-other")["managed_by"],
+        edge(&fixture, "coord")
+    );
+
+    // Nobody to answer to, and a name no edge could carry, refuse.
+    let fixture = Fixture::new();
+    put(&fixture, &template, "coord");
+    let manager = fixture.manager();
+    let error = manager.coordinator_repair_reports(None, false).unwrap_err();
+    assert_eq!(error.exit_code(), 1, "{error}");
+    assert!(
+        error.to_string().contains("no designated coordinator"),
+        "{error}"
+    );
+    manager.coordinator_set("coord").unwrap();
+    let error = manager
+        .coordinator_repair_reports(Some("Not A Name"), false)
+        .unwrap_err();
+    assert_eq!(error.exit_code(), 1, "{error}");
+}
+
+#[test]
+fn direct_report_tree_warning_judges_the_tree_a_delegate_leaves() {
+    // Three unowned lanes hang at the root, and the delegate moves
+    // exactly them: the tree it leaves is not wider than the counted
+    // span, so no warning names the tree it started from.
+    let fixture = Fixture::new();
+    let template = template();
+    put(&fixture, &template, "coord");
+    put(&fixture, &template, "sub");
+    managed(&fixture, "sub", "coord");
+    let names: Vec<String> = ["free-a", "free-b", "free-c"]
+        .iter()
+        .map(|name| {
+            put(&fixture, &template, name);
+            (*name).to_owned()
+        })
+        .collect();
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    let brief = fixture.root.join("brief.md");
+    fs::write(&brief, "Take the free lanes.\n").unwrap();
+    let dry = manager
+        .delegate(
+            "sub",
+            &names,
+            "Take the free lanes.\n",
+            &brief,
+            &sender(),
+            true,
+        )
+        .unwrap();
+    assert!(
+        !dry["warnings"].to_string().contains("live tree children"),
+        "{dry}"
+    );
+}
+
+/// The warnings one report carries, as the lines an operator reads.
+fn warnings_text(report: &Value, key: &str) -> String {
+    report[key]
+        .as_array()
+        .map(|warnings| {
+            warnings
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Run the sub-coordinator split a warning printed (#3129 review):
+/// its manager and its `--takes-reports` subset come out of the text
+/// itself, with the manager explicit as the printed start spells it,
+/// because guidance the strict cycle checks would refuse is exactly
+/// the defect. Only the launch choices the text leaves as
+/// placeholders are the test's own.
+fn run_printed_split(
+    fixture: &Fixture,
+    manager: &ManagedAgents<'_, Fake>,
+    warnings: &str,
+    sub: &str,
+) -> Value {
+    let word = |flag: &str| -> String {
+        warnings
+            .split_once(flag)
+            .unwrap_or_else(|| panic!("no {flag} in {warnings}"))
+            .1
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ','))
+            .collect()
+    };
+    let source = word("--managed-by ");
+    let names: Vec<String> = word("--takes-reports ")
+        .split(',')
+        .map(str::to_owned)
+        .collect();
+    let brief = fixture.root.join(format!("{sub}-brief.md"));
+    let text = "Coordinate the split lanes.\n";
+    fs::write(&brief, text).unwrap();
+    manager.set_start_managed_by(sub, Some(&source)).unwrap();
+    manager.set_start_takes_reports(
+        names.clone(),
+        brief,
+        crate::sender_header::Sender::Agent(source),
+    );
+    let started = manager
+        .start_headless(sub, &fixture.root, headless(Some(text)))
+        .unwrap_or_else(|error| panic!("the printed split refused: {error}\n{warnings}"));
+    assert_eq!(started["delegation"]["moved"], json!(names), "{started}");
+    started
+}
+
+#[test]
+fn direct_report_nested_promotion_clears_the_cycle_and_the_printed_split_runs() {
+    // Root, sub-coordinator, and a lane under the sub (#3129 review):
+    // promoting that lane rewires the sub to it, and the lane's own
+    // edge back to the sub would close a raw cycle the split the
+    // warning prints then refuses.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in [
+        "coord-old",
+        "coord-new",
+        "aaa-sub",
+        "lane-a",
+        "lane-b",
+        "lane-c",
+    ] {
+        put(&fixture, &template, name);
+    }
+    for name in ["aaa-sub", "lane-a", "lane-b", "lane-c"] {
+        managed(&fixture, name, "coord-old");
+    }
+    managed(&fixture, "coord-new", "aaa-sub");
+    settings(&fixture, "{\"direct_report_cap\": 3}");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord-old").unwrap();
+    // Even a self-referential old coordinator is never claimed.
+    managed(&fixture, "coord-old", "coord-old");
+    edit(&fixture, "coord-old", |d| d["lifecycle"] = json!("stopped"));
+    let report = manager.coordinator_set("coord-new").unwrap();
+    assert_eq!(
+        report["direct_reports"]["rewired"],
+        json!(["aaa-sub", "lane-a", "lane-b", "lane-c"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["direct_reports"]["coordinator_edge_cleared"], true,
+        "{report}"
+    );
+    assert!(document(&fixture, "coord-new").get("managed_by").is_none());
+    assert_eq!(
+        document(&fixture, "coord-old")["managed_by"]["agent"],
+        "coord-old",
+        "the old coordinator itself kept its edge"
+    );
+    let warnings = warnings_text(&report, "direct_report_warnings");
+    assert!(warnings.contains("over direct_report_cap 3"), "{warnings}");
+    run_printed_split(&fixture, &manager, &warnings, "split-sub");
+    assert_eq!(
+        document(&fixture, "aaa-sub")["managed_by"]["agent"],
+        "split-sub"
+    );
+    assert_eq!(
+        document(&fixture, "split-sub")["managed_by"]["agent"],
+        "coord-new"
+    );
+}
+
+/// One lane stranded on `from` in this registry, its token answered
+/// by no readable record.
+fn strand(fixture: &Fixture, name: &str, from: &str) {
+    let registry_text = fs::canonicalize(registry(fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    edit(fixture, name, |d| {
+        d["managed_by"] = json!({"agent": from, "registry": registry_text,
+            "token": format!("{from}-earlier"), "proof": "harness-ancestry"});
+    });
+}
+
+#[test]
+fn direct_report_repair_of_a_stranded_manager_clears_the_cycle_and_the_split_runs() {
+    // The repair twin of the nested promotion (#3129 review): the
+    // designated coordinator's recorded manager is itself a stranded
+    // lane, so rewiring that lane to the coordinator alone would
+    // close the loop the printed split refuses.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "aaa-lane", "lane-b", "lane-c", "lane-d"] {
+        put(&fixture, &template, name);
+    }
+    for name in ["aaa-lane", "lane-b", "lane-c", "lane-d"] {
+        strand(&fixture, name, "coord");
+    }
+    settings(&fixture, "{\"direct_report_cap\": 3}");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    managed(&fixture, "coord", "aaa-lane");
+    let audit = manager.coordinator_repair_reports(None, false).unwrap();
+    assert_eq!(
+        audit["would_rewire"],
+        json!(["aaa-lane", "lane-b", "lane-c", "lane-d"]),
+        "{audit}"
+    );
+    assert_eq!(audit["would_clear_coordinator_edge"], true, "{audit}");
+    assert_eq!(audit["counts"]["counted_after"], 4, "{audit}");
+    assert_eq!(
+        document(&fixture, "coord")["managed_by"]["agent"],
+        "aaa-lane"
+    );
+
+    let applied = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(
+        applied["rewired"],
+        json!(["aaa-lane", "lane-b", "lane-c", "lane-d"]),
+        "{applied}"
+    );
+    assert_eq!(applied["coordinator_edge_cleared"], true, "{applied}");
+    assert_eq!(applied["failed"], json!([]));
+    assert!(document(&fixture, "coord").get("managed_by").is_none());
+    let warnings = warnings_text(&applied, "warnings");
+    assert!(warnings.contains("over direct_report_cap 3"), "{warnings}");
+    run_printed_split(&fixture, &manager, &warnings, "split-sub");
+    assert_eq!(
+        document(&fixture, "aaa-lane")["managed_by"]["agent"],
+        "split-sub"
+    );
+}
+
+#[test]
+fn direct_report_repair_apply_refuses_while_a_record_is_unreadable() {
+    // No readable record answers to the stale token is all the audit
+    // proves (#3129 review): the corrupt record might, former tokens
+    // included, so `--apply` guesses nothing and writes nothing,
+    // while the audit still names the set beside it.
+    let fixture = Fixture::new();
+    let template = template();
+    for name in ["coord", "lane-a", "broken"] {
+        put(&fixture, &template, name);
+    }
+    strand(&fixture, "lane-a", "coord");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    fs::write(
+        directory(&fixture, "broken").join("agent.json"),
+        "not json\n",
+    )
+    .unwrap();
+    let audit = manager.coordinator_repair_reports(None, false).unwrap();
+    assert_eq!(audit["would_rewire"], json!(["lane-a"]), "{audit}");
+    assert_eq!(audit["unreadable"], json!(["broken"]), "{audit}");
+    let error = manager.coordinator_repair_reports(None, true).unwrap_err();
+    assert_eq!(error.exit_code(), 1, "{error}");
+    let text = error.to_string();
+    assert!(
+        text.contains("broken") && text.contains("might answer") && text.contains("doctor"),
+        "{text}"
+    );
+    assert_eq!(
+        document(&fixture, "lane-a")["managed_by"]["token"],
+        "coord-earlier",
+        "the refusal wrote an edge"
+    );
+    // Readable again, the same command repairs it.
+    put(&fixture, &template, "broken");
+    let applied = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(applied["rewired"], json!(["lane-a"]), "{applied}");
+}
+
+#[test]
+fn direct_report_repair_names_a_failed_write_and_a_repeat_finishes_it() {
+    // A lane whose directory cannot be written is named in `failed`
+    // while the rest move (#3129 review), which the CLI turns into
+    // exit 1; the repeat plans only what is left.
+    let template = template();
+    let fixture = Fixture::new();
+    for name in ["coord", "lane-a", "lane-b"] {
+        put(&fixture, &template, name);
+    }
+    strand(&fixture, "lane-a", "coord");
+    strand(&fixture, "lane-b", "coord");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    fs::set_permissions(
+        directory(&fixture, "lane-b"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let applied = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(applied["rewired"], json!(["lane-a"]), "{applied}");
+    assert_eq!(applied["failed"][0]["name"], "lane-b", "{applied}");
+    assert!(
+        !applied["failed"][0]["error"].as_str().unwrap().is_empty(),
+        "{applied}"
+    );
+    assert_eq!(applied["counts"]["counted_after"], 1, "{applied}");
+    fs::set_permissions(
+        directory(&fixture, "lane-b"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let again = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(again["rewired"], json!(["lane-b"]), "{again}");
+    assert_eq!(again["failed"], json!([]));
+
+    // The coordinator's own cycle-clearing write can fail the same
+    // way, and then no lane is stranded any more: the repeat must
+    // still find the cycle its plan no longer names and clear it.
+    let fixture = Fixture::new();
+    for name in ["coord", "aaa-lane", "lane-b"] {
+        put(&fixture, &template, name);
+    }
+    strand(&fixture, "aaa-lane", "coord");
+    strand(&fixture, "lane-b", "coord");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    managed(&fixture, "coord", "aaa-lane");
+    fs::set_permissions(
+        directory(&fixture, "coord"),
+        fs::Permissions::from_mode(0o500),
+    )
+    .unwrap();
+    let applied = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(
+        applied["rewired"],
+        json!(["aaa-lane", "lane-b"]),
+        "{applied}"
+    );
+    assert_eq!(applied["coordinator_edge_cleared"], false, "{applied}");
+    assert_eq!(applied["failed"][0]["name"], "coord", "{applied}");
+    fs::set_permissions(
+        directory(&fixture, "coord"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    let again = manager.coordinator_repair_reports(None, true).unwrap();
+    assert_eq!(again["rewired"], json!([]), "{again}");
+    assert_eq!(again["coordinator_edge_cleared"], true, "{again}");
+    assert!(document(&fixture, "coord").get("managed_by").is_none());
+}
+
+#[test]
+fn direct_report_stop_handover_and_as_coordinator_rewire_the_old_reports() {
+    // The paths that shared the set seam without a direct test
+    // (#3129 review): the stop guard `stop --handover-to` runs on
+    // both CLIs, and an adopt's `--as-coordinator`.
+    let template = template();
+    let fixture = Fixture::new();
+    for name in ["coord-old", "coord-new", "lane"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "lane", "coord-old");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord-old").unwrap();
+    let handed = crate::cli::guard_designated_coordinator_stop(
+        &manager,
+        "coord-old",
+        Some("coord-new"),
+        false,
+        false,
+        false,
+    );
+    assert!(matches!(handed, Ok(true)));
+    assert_eq!(
+        document(&fixture, "lane")["managed_by"],
+        edge(&fixture, "coord-new")
+    );
+    assert_eq!(
+        manager.designated_coordinator().unwrap().as_deref(),
+        Some("coord-new")
+    );
+
+    let fixture = Fixture::new();
+    for name in ["coord-old", "lane"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "lane", "coord-old");
+    let manager = fixture.manager();
+    manager.coordinator_set("coord-old").unwrap();
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .push(Fake::pane("owned"));
+    fixture.client.started.store(true, Ordering::Relaxed);
+    let mut result = manager.adopt("foreign", fixture.adopt_options()).unwrap();
+    manager.designate_after(&mut result, "foreign", true);
+    assert_eq!(
+        result["coordinator"]["direct_reports"]["rewired"],
+        json!(["lane"]),
+        "{result}"
+    );
+    assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "foreign");
+    assert_eq!(manager.children_count("foreign"), 1);
+}
+
+#[test]
+fn direct_report_adopt_and_a_real_delegate_carry_the_tree_warning() {
+    // Adopt is a named warning path in the guide, and the delegate
+    // warning was pinned on a dry run only (#3129 review).
+    let template = template();
+    let fixture = Fixture::new();
+    for name in ["coord", "free-a", "free-b"] {
+        put(&fixture, &template, name);
+    }
+    let manager = fixture.manager();
+    manager.coordinator_set("coord").unwrap();
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .push(Fake::pane("owned"));
+    fixture.client.started.store(true, Ordering::Relaxed);
+    let result = manager.adopt("foreign", fixture.adopt_options()).unwrap();
+    let warnings = warnings_text(&result, "direct_report_warnings");
+    assert!(
+        warnings.contains("manager \"coord\" has 3 live tree children, but the cap counts only 0")
+            && warnings.contains("(foreign, free-a, free-b)"),
+        "{result}"
+    );
+
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    manager
+        .start_headless("sub", &fixture.root, headless(None))
+        .unwrap();
+    for name in ["coord", "free-a", "free-b", "free-c", "free-d"] {
+        put(&fixture, &template, name);
+    }
+    manager.coordinator_set("coord").unwrap();
+    let brief = fixture.root.join("brief.md");
+    fs::write(&brief, "Take one free lane.\n").unwrap();
+    let result = manager
+        .delegate(
+            "sub",
+            &["free-a".to_owned()],
+            "Take one free lane.\n",
+            &brief,
+            &sender(),
+            false,
+        )
+        .unwrap();
+    assert_eq!(result["moved"], json!(["free-a"]), "{result}");
+    let warnings = warnings_text(&result, "warnings");
+    assert!(
+        warnings.contains("manager \"coord\" has 4 live tree children")
+            && warnings.contains("(free-b, free-c, free-d, sub)"),
+        "{result}"
+    );
+    assert_eq!(queued(&fixture, "sub").len(), 1);
+}
+
+#[test]
+fn direct_report_health_turnover_itself_rewires_the_stopped_coordinators_reports() {
+    // `turnover_coordinator` itself, not a synthetic archive beside
+    // `coordinator_set` (#3129 review): it stops the coordinator,
+    // which archives it, starts its name again from the profile, and
+    // designates the replacement.
+    use crate::agent_watch::{ManagedNotifier, Notifier as _};
+    let fixture = Fixture::new();
+    let template = template();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    fixture.start(None);
+    put(&fixture, &template, "lane");
+    let old_token = document(&fixture, "worker")["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let registry_text = fs::canonicalize(registry(&fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    edit(&fixture, "lane", |d| {
+        d["managed_by"] = json!({"agent": "worker", "registry": registry_text,
+            "token": old_token, "proof": "harness-ancestry"});
+    });
+    let manager = fixture.manager();
+    manager.coordinator_set("worker").unwrap();
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&fixture.root)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+    let profiles = fixture.root.join(".agentctl");
+    agent::create_private_directory(&profiles, "test launch profiles", false, false).unwrap();
+    agent::atomic_json(
+        &profiles.join("profiles.json"),
+        &json!({"schema": "agentctl-profiles/v1", "profiles": {
+            "coordinator": {"harness": "codex", "mode": "interactive",
+                "argv": ["--yolo"]}
+        }}),
+    )
+    .unwrap();
+    let mut notifier = ManagedNotifier::new(&fixture.client, &registry(&fixture));
+    let report = notifier
+        .turnover_coordinator("worker", "coordinator", &json!({"dead": true}))
+        .unwrap();
+    assert_eq!(
+        report["designated"]["direct_reports"]["rewired"],
+        json!(["lane"]),
+        "{report}"
+    );
+    let new_token = document(&fixture, "worker")["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(new_token, old_token);
+    assert_eq!(document(&fixture, "lane")["managed_by"]["token"], new_token);
+    assert_eq!(manager.children_count("worker"), 1);
+}
+
+#[test]
+fn direct_report_a_set_and_a_repair_take_binding_before_designation() {
+    // The one global order (#3135 review): a tree move holding the
+    // chat-binding lock while it waits for designation must not meet
+    // a set holding designation while it waits for binding. With
+    // binding held here, neither command may have taken designation
+    // yet, which a try-lock on its file proves directly.
+    let template = template();
+    for repair in [false, true] {
+        let fixture = Fixture::new();
+        for name in ["coord-old", "coord-new", "lane"] {
+            put(&fixture, &template, name);
+        }
+        managed(&fixture, "lane", "coord-old");
+        let manager = fixture.manager();
+        manager.coordinator_set("coord-old").unwrap();
+        if repair {
+            strand(&fixture, "lane", "coord-old");
+        }
+        let binding = chat_binding_lock(&registry(&fixture)).unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = if repair {
+                    fixture
+                        .manager()
+                        .coordinator_repair_reports(None, true)
+                        .map(|_| ())
+                } else {
+                    fixture.manager().coordinator_set("coord-new").map(|_| ())
+                };
+                sender
+                    .send(result.map_err(|error| error.to_string()))
+                    .unwrap();
+            });
+            assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err());
+            let designation = agent::open_private_lock(
+                &registry(&fixture).join(".coordinator.lock"),
+                "coordinator designation lock",
+            )
+            .unwrap();
+            assert!(
+                fs2::FileExt::try_lock_exclusive(&designation).is_ok(),
+                "repair {repair}: designation was taken under a held binding lock"
+            );
+            fs2::FileExt::unlock(&designation).unwrap();
+            drop(binding);
+            assert_eq!(receiver.recv().unwrap(), Ok(()));
+        });
+    }
 }

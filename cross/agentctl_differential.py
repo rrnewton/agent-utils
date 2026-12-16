@@ -5552,6 +5552,143 @@ def _direct_reports(harness: Harness, report: Report) -> None:
             for root in (case.python_root, case.rust_root)),
         "a delegate dry run, or the Python refusal, wrote registry state")
 
+    # #3129: a tree materially wider than the counted span warns in
+    # both editions, spelled the same, and the start still succeeds
+    # because unowned lanes count for nobody. The Rust audit of the
+    # stranded set is pinned through `_rust_only` beside it.
+    case = harness.case(
+        "direct-reports-tree",
+        state={"empty_environment": ["AGENTCTL_CHAT_BRIDGE_INDEX"]})
+    outcomes = _pair(harness, report, case, "direct-reports/tree/start-lead", (
+        "start", "lead", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "claude", "--model", "chosen-model",
+        "--resume", "session-lead",
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    if not all(outcome.returncode == 0 for outcome in outcomes):
+        return
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        template = record(root, "lead")
+        # The fixture holds one live pane, so the lead moves to a
+        # synthetic one and the start below can take the fixture's.
+        lead_path = registry / "agents" / "lead" / "agent.json"
+        lead = dict(template, pane_id="w1:p900", tab_id="w1:t900",
+                    terminal_id=None)
+        lead_path.write_text(json.dumps(lead), encoding="utf-8")
+        for index, (name, edge_registry, token) in enumerate([
+                ("lane-a", os.path.realpath(registry), "lead-earlier"),
+                ("lane-b", os.path.realpath(registry), "lead-earlier"),
+                ("foreign", "/other/registry", str(template["token"]))]):
+            cloned = dict(template)
+            cloned.update({
+                "name": name,
+                "token": f"{name}-generation",
+                "pane_id": f"w1:p{200 + index}",
+                "tab_id": f"w1:t{200 + index}",
+                "terminal_id": None,
+                "native_session": None,
+                "session_agent": None,
+                "session_value": None,
+            })
+            cloned.pop("created_by", None)
+            cloned["managed_by"] = {
+                "agent": "lead", "registry": edge_registry,
+                "token": token, "proof": "assigned",
+            }
+            directory = registry / "agents" / name
+            directory.mkdir(mode=0o700)
+            (directory / "agent.json").write_text(
+                json.dumps(cloned), encoding="utf-8")
+            os.chmod(directory / "agent.json", 0o600)
+        (registry / "coordinator.json").write_text(json.dumps({
+            "schema": "agentctl-coordinator/v1", "name": "lead",
+            "token": record(root, "lead")["token"], "set_at": 0,
+        }), encoding="utf-8")
+        os.chmod(registry / "coordinator.json", 0o600)
+    python, rust = _pair(harness, report, case, "direct-reports/tree/start", (
+        "start", "own", "--effort", "medium", "--cwd", "<ROOT>",
+        "--workspace-id", "w1", "--harness", "claude",
+        "--model", "chosen-model", "--resume", "session-own",
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    tree_warning = (
+        'direct reports: manager "lead" has 4 live tree children, but '
+        "the cap counts only 0 recorded direct reports; 4 lanes hang "
+        "there in the tree without counting (foreign, lane-a, lane-b, "
+        "own), because unowned, stale-token and other-registry lanes "
+        "count for nobody and the cap will not refuse for them. Record "
+        "a manager for lanes this team owns ('agentctl --registry "
+        "<ROOT>/registry manage NAME --by MANAGER'); 2 of them name "
+        "this coordinator and this registry with a stale token "
+        "(lane-a, lane-b), and 'agentctl --registry <ROOT>/registry "
+        "coordinator repair-reports' audits that stranded set without "
+        "writing, while 'agentctl --registry <ROOT>/registry "
+        "coordinator repair-reports --apply' rewires it to the "
+        "designated coordinator")
+    report.require(
+        "direct-reports/tree/warning",
+        all(tree_warning in outcome.stderr for outcome in (python, rust)),
+        f"the tree warning diverged: python={python!r} rust={rust!r}")
+    before = {root: snapshot(root)
+              for root in (case.python_root, case.rust_root)}
+    rust = _rust_only(
+        harness, report, case, "direct-reports/repair-audit",
+        ("coordinator", "repair-reports", *_COMMON))
+    document = _json(rust)
+    report.require(
+        "direct-reports/repair-audit/report",
+        rust.returncode == 0 and isinstance(document, dict)
+        and document.get("schema") == "agentctl-coordinator-repair-reports/v1"
+        and document.get("apply") is False
+        and document.get("from") == "lead"
+        and document.get("would_rewire") == ["lane-a", "lane-b"]
+        and document.get("would_clear_coordinator_edge") is False
+        and "rewired" not in document
+        and document.get("failed") == []
+        and document.get("counts") == {
+            "counted_before": 0, "counted_after": 2,
+            "tree_children_before": 4, "tree_children_after": 4,
+        }
+        and str(document.get("repair_command", "")).endswith(
+            "coordinator repair-reports --apply"),
+        f"the Rust repair audit diverged: {rust!r}")
+    report.require(
+        "direct-reports/repair-audit/writes-nothing",
+        all(snapshot(root) == before[root]
+            for root in (case.python_root, case.rust_root)),
+        "a repair audit, or the Python refusal, wrote registry state")
+    # The failed-write half through the real CLI (#3129 review): a
+    # lane directory that cannot be written is named in `failed`,
+    # the rest still move, exit 1 says so, and a repeat finishes it.
+    lane_b = case.rust_root / "registry/agents/lane-b"
+    os.chmod(lane_b, 0o500)
+    try:
+        rust = _rust_only(
+            harness, report, case, "direct-reports/repair-failed",
+            ("coordinator", "repair-reports", "--apply", *_COMMON))
+    finally:
+        os.chmod(lane_b, 0o700)
+    document = _json(rust)
+    failed = document.get("failed") if isinstance(document, dict) else None
+    report.require(
+        "direct-reports/repair-failed/report",
+        rust.returncode == 1 and isinstance(document, dict)
+        and document.get("rewired") == ["lane-a"]
+        and document.get("coordinator_edge_cleared") is False
+        and isinstance(failed, list) and len(failed) == 1
+        and isinstance(failed[0], dict) and failed[0].get("name") == "lane-b"
+        and bool(failed[0].get("error")),
+        f"a failed repair write did not exit 1 naming the lane: {rust!r}")
+    rust = _rust_only(
+        harness, report, case, "direct-reports/repair-repeat",
+        ("coordinator", "repair-reports", "--apply", *_COMMON))
+    document = _json(rust)
+    report.require(
+        "direct-reports/repair-repeat/report",
+        rust.returncode == 0 and isinstance(document, dict)
+        and document.get("rewired") == ["lane-b"]
+        and document.get("failed") == [],
+        f"repeating the repair did not finish it: {rust!r}")
+
 
 def _org(harness: Harness, report: Report) -> None:
     """`org move --dry-run` and the speaker list (#3135).

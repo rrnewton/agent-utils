@@ -1200,27 +1200,31 @@ impl RenameJournal {
 /// not scan must still exclude it, so per-name locks would need a
 /// sorted set known before the batch starts.
 ///
-/// Lock order, everywhere: this lock first; then, in a rename only,
-/// the sorted agent name locks, the identity lock, and the queue
-/// and pane locks; then one bridge state lock at a time. A real
-/// delegate (#3015) also takes this lock first and re-canonicalises
-/// its target and lanes under it, so a rename's aliases cannot
-/// reorder the sorted lifecycle locks that follow, then the leaf
+/// Lock order, everywhere: this lock before every name, identity,
+/// queue, pane, and bridge lock; then, in a rename only, the sorted
+/// agent name locks, the identity lock, and the queue and pane
+/// locks; then one bridge state lock at a time. A real delegate
+/// (#3015) also takes this lock first and re-canonicalises its
+/// target and lanes under it, so a rename's aliases cannot reorder
+/// the sorted lifecycle locks that follow, then the leaf
 /// direct-report lock, dropping all three before its brief send; a
-/// dry run takes no lock, and no path takes this lock inside a
-/// lifecycle or direct-report lock. A real org move or speaker
-/// grant or revoke (#3135) also takes this lock first, then the
-/// designation lock, every record's lifecycle lock sorted by exact
-/// name, identity, and the leaf direct-report lock, and nothing
-/// inside that set waits for a queue, pane, or bridge lock; its dry
-/// run and speaker list take none. That is the one global order —
+/// dry run takes no lock. A real org move or speaker grant or
+/// revoke (#3135) also takes this lock first, then the designation
+/// lock, every record's lifecycle lock sorted by exact name,
+/// identity, and the leaf direct-report lock, and nothing inside
+/// that set waits for a queue, pane, or bridge lock; its dry run and
+/// speaker list take none. A coordinator replacement or a repair
+/// apply (#3129) takes this lock first too, then the designation
+/// lock, then its target and lanes in sorted lifecycle order and
+/// the cap leaf, without identity. That is the one global order —
 /// binding, designation, sorted lifecycle, identity where a path
-/// takes it, then the cap leaf — so a coordinator replacement or a
-/// report repair (#3129), which takes binding and designation the
-/// same way, cannot deadlock against a tree move. Clearing a
-/// designation, and a rename following one after dropping its own
-/// locks, take the designation lock alone and wait for nothing
-/// inside it. Binds take
+/// takes it, then the cap leaf — so a tree move holding binding
+/// while it waits for designation cannot deadlock against a set
+/// holding designation while it waits for binding (#3135 review).
+/// Clearing a designation, and a rename
+/// following one after dropping its own locks, take the designation
+/// lock alone and wait for nothing inside it. No path takes this
+/// lock inside a lifecycle or direct-report lock. Binds take
 /// this lock and then their bridge's state lock and no name lock;
 /// the dead-binding sweep tries the same two locks in that order and
 /// defers to a later round when either is busy, because an owner
@@ -9963,12 +9967,14 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     }
 
     /// [`Self::lock`] for a record by its exact registered name, with
-    /// no alias consulted (#3135). A whole-registry lock set needs
-    /// this: a live alias beside a live record would make the
+    /// no alias consulted (#3135). Every sorted lock set over records
+    /// needs this — an org write's whole registry, a report rewire's
+    /// target and lanes, a delegate's canonical target and lanes:
+    /// a live alias beside a live record would make the
     /// alias-resolving lock take the target's flock for the record's
     /// name, and the sorted set would then wait on itself when it
-    /// reached the target. The caller names the records it read, so
-    /// there is no old name here to resolve.
+    /// reached the target. The caller names the records it read or
+    /// canonicalised, so there is no old name here to resolve.
     pub(super) fn lock_exact(&self, agent_name: &str) -> Result<LifecycleLock> {
         name(agent_name)?;
         self.lock_exact_with_runtime(agent_name, &agent::SystemRuntime::default())
