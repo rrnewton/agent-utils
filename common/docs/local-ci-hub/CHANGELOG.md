@@ -5,6 +5,34 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.3.0] - 2026-12-16
+
+### Changed
+
+- The transfer policy folds three review blockers before a caller
+  exists (#3119 store-transfer-routes). **Breaking** for the unlanded
+  0.2.0 Rust shape, which nothing consumed, so
+  `store-transfer-manifest/v1` keeps its name.
+  - `DirectLanFacts` now describes a pull: `sender_identity_pinned`,
+    `receiver_identity_pinned`, `scoped_grant_available`,
+    `max_object_bytes` and `receiver_can_dial_sender` replace
+    `pinned_identity_enrolled` and `receiver_awake_and_reachable`, and
+    `PinnedIdentityNotEnrolled` becomes `SenderIdentityNotPinned` and
+    `ReceiverIdentityNotPinned`. The direct route judges both pins, the
+    grant and `object-too-large` before the dial.
+  - `Chunker::FastCdc` gains `profile: FastCdcProfile`, a closed list
+    whose one entry is `fastcdc-2020-nc2-seed0`, beside its explicit
+    sizes. Another revision, level or seed, a private name and a missing
+    profile refuse; test vectors still belong to the chunking slice.
+  - External approval is an opaque `approval_ref`, a domain-separated
+    SHA-256 of the record the control plane holds, rather than free text
+    a canonical manifest could carry anywhere. `approval: String`
+    becomes `approval_ref: ApprovalRef`, `MAX_APPROVAL_CHARS` goes, and a
+    refusal never echoes what it refused.
+  Resolving a reference, proving the route claims at both ends and
+  moving bytes still belong to later slices, and the CLI and Python
+  surface don't move.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

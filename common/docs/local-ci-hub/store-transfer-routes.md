@@ -59,7 +59,8 @@ as though a connector had answered a malformed request.
 `store-transfer-manifest/v1` names exact transferred bytes and nothing
 that could leak where they came from. There's no filename, path, bucket
 or object key, and deserialization refuses unknown fields, so a caller
-can't smuggle one in beside the agreed shape.
+can't smuggle one in beside the agreed shape. There's no free text
+anywhere else in it either, which took a review to get right.
 
 | Field | Meaning |
 |---|---|
@@ -67,7 +68,7 @@ can't smuggle one in beside the agreed shape.
 | `address` | Algorithm and digest of the exact bytes |
 | `sha256_interop` | Optional SHA-256 beside a BLAKE3 address |
 | `classification` | Internal-only, external-approved, or undecided |
-| `chunker` | Whole, fixed, or FastCDC with its parameters |
+| `chunker` | Whole, fixed, or FastCDC with a closed profile and its sizes |
 | `compression` | Encoding of the transferred bytes themselves |
 | `total_size`, `chunks` | Derived total, ordered digest and size list |
 | `created_at_unix`, `expires_at_unix` | Creation, and an optional expiry |
@@ -86,10 +87,44 @@ repeated digest must always name the same size, no chunk is empty, the
 chunk count is bounded, and each chunker judges its own list — only the
 last fixed chunk may run short, only the last FastCDC chunk may fall
 below the minimum, and a whole object's one chunk must be the object.
-An external approval has to name its decision briefly, because a bare
-boolean would leave an audit nothing to read. Cited evidence can carry
-no expiry, which matters: a job-length life on bytes a durable receipt
-cites would quietly shorten the record.
+
+FastCDC names a profile beside its sizes, because sizes alone don't let
+two senders produce the same chunk list. The algorithm revision, the
+normalization level and the seed would stay out of the manifest, and
+dedup would evaporate quietly whenever two machines disagreed. The
+closed list holds one entry today, `fastcdc-2020-nc2-seed0`, and the
+reader refuses another seed, another level, a private name or a missing
+profile rather than carrying a variant it can't judge. The sizes stay
+explicit, since a measurement may still choose them per payload class
+and disagreement about them shouldn't hide inside a name. Nothing chunks
+yet, so the name has no test vectors; the slice that implements chunking
+owes those vectors before it produces a manifest, and a different
+revision, level, seed or gear table gets a new variant afterwards.
+
+An external approval carries `approval_ref`, an opaque reference to its
+decision rather than the decision's text. The first cut carried a
+bounded string, and that was the hole a cold review found: a caller
+could put a private name in it, and the canonical bytes would carry
+that name wherever the manifest went. Screening the string against
+known names wasn't the fix worth having, because a screen only catches
+the names somebody already listed, so the manifest admits no text to
+screen. `ApprovalRef::for_record` keeps a domain-separated SHA-256 of
+the exact record bytes the control plane holds, the wire accepts
+exactly 64 lowercase hex characters, and a refusal doesn't echo the
+input it refused into a log. Swapping one approval for another still
+changes the manifest digest, while neither record's text is present.
+Cited evidence can carry no expiry, which matters: a job-length life
+on bytes a durable receipt cites would quietly shorten the record.
+
+A reference isn't an authorization, and it isn't secrecy against a
+determined guess either. This module can't know that a record exists,
+that it approves this content, or that the sender hashed a real record
+at all, and a hash can't hide a guessable record from someone who
+guesses it exactly. Callers therefore hash the full record rather than
+a bare label, and whatever moves bytes later has to resolve the
+reference to a record it holds and check that record before the first
+byte. No approval store exists yet, so that check belongs to the
+connector slice rather than to a boolean invented here.
 
 Two limits belong in the open. The module hashes no payload, since the
 crate has no BLAKE3 dependency yet and choosing one belongs with the
@@ -106,9 +141,14 @@ a signature field before any key exists would only look like security.
 `select_route` takes a manifest and caller-supplied facts, then returns
 a route, its packaging, the refusals of every route judged before it,
 and the remaining life. It reads no clock and probes nothing. Callers
-build facts from configuration and probes, and a connector still has
-to enforce what the facts claim, such as a pinned device key in a
-handshake or encryption for the receiver before an upload starts.
+build facts from configuration and probes, so those facts are claims,
+and a connector still has to prove each one itself at both ends before
+bytes move: both pinned device keys in a handshake, with the boundary
+read from local enrollment and the grant checked as a record at the
+sender rather than as a boolean, bucket authorization, encryption for
+the receiver before an upload starts, and credentials scoped to one
+transfer prefix. The selector deciding that a route may carry a payload
+is never the proof that it safely can.
 
 The order is fixed:
 
@@ -121,12 +161,17 @@ The order is fixed:
    objects. Content expiring sooner than the store's shortest accepted
    life can't ride it, since the store would keep the bytes longer than
    the manifest allows.
-2. **A direct pull on the local network**, when the receiver's device
-   key is enrolled and pinned, a grant can scope the connection to this
-   manifest and deadline, and the receiver is awake. Discovery only
-   proposes addresses; the pinned key decides identity, and serving any
-   chunk by hash would turn leaked hashes into capabilities. The
-   receiver pulls only the chunks it lacks.
+2. **A direct pull on the local network**, when each machine pins the
+   other's enrolled device key, the sender can record a grant for this
+   receiver, manifest and deadline, the manifest fits the connector's
+   object bound, and the receiver can dial the sender. Only the receiver
+   knows its inventory, so it dials and pulls the chunks it lacks, while
+   the sender listens for one grant. The first cut pointed that dial the
+   wrong way and pinned one key. Both pins earn their place: the
+   receiver won't tell an impostor what it holds, and nobody but the
+   pinned receiver can spend the grant. Discovery only proposes
+   addresses, the handshake decides identity, and serving any chunk by
+   hash would turn leaked hashes into capabilities.
 3. **Private Cloudflare R2 staging**, when the classification approved
    the content for an external service, the caller consented to the
    external route for this transfer, the sender can encrypt for the
@@ -136,12 +181,14 @@ The order is fixed:
 
 Classification is judged first, then the boundary, then expiry, and
 only then any route's availability. Within a route the order is policy,
-configuration, trust preconditions, then availability, and the record
-carries the first reason. That order has teeth. An internal-only
-payload with no bucket configured anywhere still records
-`classification-forbids-external` for the external route, not
-`not-configured`, because fixing the bucket must not read as fixing
-the problem.
+configuration, trust preconditions, size, then availability, and the
+record carries the first reason. Each direct pin keeps its own name
+there, and the direct bound shares `object-too-large` with the other
+routes instead of accepting a manifest of any size. That order has
+teeth. An internal-only payload with no bucket configured anywhere
+still records `classification-forbids-external` for the external
+route, not `not-configured`, because fixing the bucket must not read
+as fixing the problem.
 
 ## No silent fallback, and no boundary crossing on failure
 
@@ -180,16 +227,22 @@ refusals rather than a red test.
   and logs. Without ownership there is no first route to test.
 - A direct transfer prototype measured on the real networks, beside an
   authenticated plain copy, with throughput, CPU use and dedup at
-  whole-file, fixed and FastCDC granularity. Discovery has to be raced
-  rather than assumed, since link-local multicast breaks in several
-  ways that direct dialing doesn't.
+  whole-file, fixed and FastCDC granularity, with test vectors pinning
+  `fastcdc-2020-nc2-seed0` before any sender produces a manifest. Its
+  first implementation test should prove a lying caller can't widen a
+  route, because the selector's facts are claims and enrollment plus the
+  grant record aren't. Discovery has to be raced rather than assumed,
+  since link-local multicast breaks in several ways that direct dialing
+  doesn't.
 - External staging with a private bucket, sender-side encryption,
   scoped temporary credentials, delete-after-download as an application
   protocol, and lifecycle rules only as a last backstop. No live
   behaviour here has been tested, including ranged downloads and actual
   lifecycle timing.
-- Control-plane authentication of the manifest digest, and the attempt
-  record that persists route, bytes, duration and refusals.
+- Control-plane authentication of the manifest digest, the approval
+  store that resolves an `approval_ref` to a record and checks it
+  approves the content, and the attempt record that persists route,
+  bytes, duration and refusals.
 
 The module lives beside the store wire because CI evidence is the first
 consumer in reach and the hub owns that connector boundary. If the donor

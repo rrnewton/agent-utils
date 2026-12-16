@@ -6,7 +6,9 @@
 //! carry them from caller-supplied facts about the two machines. Claims,
 //! leases, ledgers, receipts and grants stay in their current control
 //! paths, because no bulk route supplies their atomicity, and the
-//! manifest itself carries no filename, path, bucket or object key.
+//! manifest itself carries no filename, path, bucket or object key. Its
+//! external approval is an opaque digest reference for the same reason,
+//! because readable text would go wherever the canonical bytes go.
 //!
 //! The downstream-connector boundary of `ci-hub-store-wire/v1` is the
 //! shape a later connector keeps: the upstream binary owns semantics,
@@ -31,10 +33,11 @@
 //! before the external route is even judged on its facts.
 //!
 //! The selector is policy, not a probe and not an authorization. Callers
-//! build the facts from configuration and probes, and a connector still
-//! has to enforce what the facts claim, such as a pinned device key in
-//! a handshake, a bucket authorization check or encryption for the
-//! receiver before an upload starts.
+//! build the facts from configuration and probes, so the facts are
+//! claims, and a connector still has to prove each one itself at both
+//! ends: both pinned device keys in a handshake, enrollment and the
+//! grant record rather than a boolean, a bucket authorization check,
+//! and encryption for the receiver before an upload starts.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -51,8 +54,10 @@ pub const MANIFEST_VERSION: &str = "store-transfer-manifest/v1";
 /// negotiated limits, not to the manifest format.
 pub const MAX_MANIFEST_CHUNKS: usize = 1_048_576;
 
-/// The longest external-approval reference a manifest may carry.
-pub const MAX_APPROVAL_CHARS: usize = 256;
+// Domain separation for [`ApprovalRef::for_record`], so an approval
+// reference never doubles as a content or manifest digest of the same
+// bytes. The manifest version pins it.
+const APPROVAL_DOMAIN: &[u8] = b"store-transfer-approval/v1\0";
 
 /// How a manifest's bytes are addressed.
 ///
@@ -128,6 +133,74 @@ pub struct ContentAddress {
     pub hex: DigestHex,
 }
 
+/// An opaque reference to an external approval record.
+///
+/// The manifest admits no approval text to leak, because canonical bytes
+/// go wherever the manifest goes and a caller could put a private name in
+/// even a bounded, normalized string. Screening that text would only
+/// catch names somebody already listed, so there's no text here to
+/// screen. The honest constructor is [`ApprovalRef::for_record`], which
+/// keeps only a domain-separated SHA-256 of the record; the wire and
+/// [`ApprovalRef::parse`] accept exactly 64 lowercase hex characters,
+/// and a refusal never echoes the input it refused.
+///
+/// A reference isn't an authorization. This module can't know that a
+/// record exists or that it approves this content, so the control plane
+/// or connector that later moves bytes has to resolve the reference to a
+/// record it holds and check that record first. A hash also can't hide a
+/// guessable record from someone who guesses it exactly, which is why
+/// callers hash the full record the control plane holds rather than a
+/// bare label.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ApprovalRef(DigestHex);
+
+impl ApprovalRef {
+    /// Reference the exact approval-record bytes the control plane holds,
+    /// keeping only their domain-separated SHA-256.
+    ///
+    /// An empty record refuses, because it names no decision.
+    pub fn for_record(record: &[u8]) -> Result<Self, ManifestError> {
+        if record.is_empty() {
+            return Err(ManifestError::MalformedApproval);
+        }
+        let mut bytes = Vec::with_capacity(APPROVAL_DOMAIN.len() + record.len());
+        bytes.extend_from_slice(APPROVAL_DOMAIN);
+        bytes.extend_from_slice(record);
+        Ok(Self(DigestHex(crate::digest::sha256_of(&bytes))))
+    }
+
+    /// Parse a stored or wire reference as exactly 64 lowercase hex
+    /// characters. Free text refuses, and the error carries no
+    /// copy of it into a log.
+    pub fn parse(text: impl Into<String>) -> Result<Self, ManifestError> {
+        DigestHex::new(text)
+            .map(Self)
+            .map_err(|_| ManifestError::MalformedApproval)
+    }
+
+    /// The reference text: 64 lowercase hex characters, nothing else.
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl<'de> Deserialize<'de> for ApprovalRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(text).map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for ApprovalRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a payload may cross, asserted by the sender and bound into the
 /// manifest digest so a receiver cannot downgrade it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -135,10 +208,10 @@ pub struct ContentAddress {
 pub enum Classification {
     /// Internal content. Both machines and every route stay internal.
     InternalOnly,
-    /// Content approved for an external service, naming the decision.
+    /// Content approved for an external service, referencing the decision.
     ExternalApproved {
-        /// A short reference to the approval, such as an issue or record.
-        approval: String,
+        /// The opaque reference to the approval record. Never its text.
+        approval_ref: ApprovalRef,
     },
     /// No data decision yet, as raw transcripts and worker logs need one.
     /// The selector refuses every route until a decision exists.
@@ -156,8 +229,56 @@ impl Classification {
     }
 }
 
+/// Which FastCDC, from a closed list.
+///
+/// Sizes alone let a receiver judge a chunk list, but they don't let two
+/// senders produce the same list, because the algorithm revision, the
+/// normalization level and the seed would stay out of the manifest.
+/// Dedup would then evaporate quietly whenever two machines disagreed,
+/// which is the failure the public REAPI recommendation warns about. A
+/// profile name therefore rides beside the sizes, and it isn't free
+/// text: the reader refuses a profile it doesn't know rather than
+/// carrying a private variant it can't judge. The sizes stay explicit
+/// beside it, since a measurement may still choose them per payload
+/// class and disagreement about them shouldn't hide inside a name.
+///
+/// This module chunks nothing, so the name doesn't come with test
+/// vectors yet. The slice that implements chunking owes those vectors
+/// before it produces a manifest, and it may not change what this name
+/// means afterwards. A different revision, normalization level, seed or
+/// gear table is a new variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum FastCdcProfile {
+    /// FastCDC 2020, normalization level 2, seed 0.
+    #[serde(rename = "fastcdc-2020-nc2-seed0")]
+    Revision2020Nc2Seed0,
+}
+
+impl FastCdcProfile {
+    /// Stable name for audit records, which is also its wire name.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FastCdcProfile::Revision2020Nc2Seed0 => "fastcdc-2020-nc2-seed0",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for FastCdcProfile {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // By hand, so an unknown profile doesn't echo a private variant
+        // name into a log the way a derived unknown-variant error would.
+        match String::deserialize(deserializer)?.as_str() {
+            "fastcdc-2020-nc2-seed0" => Ok(FastCdcProfile::Revision2020Nc2Seed0),
+            _ => Err(serde::de::Error::custom("unknown FastCDC profile")),
+        }
+    }
+}
+
 /// How the transferred bytes were split, with the parameters a receiver
-/// needs to judge the chunk list.
+/// needs to judge the chunk list and a sender needs to reproduce it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum Chunker {
@@ -171,6 +292,8 @@ pub enum Chunker {
     /// Content-defined chunks between bounds. Only the last chunk may
     /// fall below `min_size`, because the content simply ran out.
     FastCdc {
+        /// Which FastCDC cut the boundaries, from the closed list.
+        profile: FastCdcProfile,
         /// The smallest chunk but the last.
         min_size: u64,
         /// The average size the chunker aimed at.
@@ -197,14 +320,14 @@ impl<'de> Deserialize<'de> for Classification {
         struct Raw {
             kind: String,
             #[serde(default, deserialize_with = "present")]
-            approval: Option<Option<String>>,
+            approval_ref: Option<Option<ApprovalRef>>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        match (raw.kind.as_str(), raw.approval) {
+        match (raw.kind.as_str(), raw.approval_ref) {
             ("internal-only", None) => Ok(Classification::InternalOnly),
             ("undecided", None) => Ok(Classification::Undecided),
-            ("external-approved", Some(Some(approval))) => {
-                Ok(Classification::ExternalApproved { approval })
+            ("external-approved", Some(Some(approval_ref))) => {
+                Ok(Classification::ExternalApproved { approval_ref })
             }
             _ => Err(serde::de::Error::custom(format!(
                 "classification kind {:?} doesn't carry exactly its own fields",
@@ -226,6 +349,8 @@ impl<'de> Deserialize<'de> for Chunker {
             #[serde(default, deserialize_with = "present")]
             chunk_size: Option<Option<u64>>,
             #[serde(default, deserialize_with = "present")]
+            profile: Option<Option<FastCdcProfile>>,
+            #[serde(default, deserialize_with = "present")]
             min_size: Option<Option<u64>>,
             #[serde(default, deserialize_with = "present")]
             average_size: Option<Option<u64>>,
@@ -233,16 +358,29 @@ impl<'de> Deserialize<'de> for Chunker {
             max_size: Option<Option<u64>>,
         }
         let raw = Raw::deserialize(deserializer)?;
-        let fields = (raw.chunk_size, raw.min_size, raw.average_size, raw.max_size);
+        let fields = (
+            raw.chunk_size,
+            raw.profile,
+            raw.min_size,
+            raw.average_size,
+            raw.max_size,
+        );
         match (raw.kind.as_str(), fields) {
-            ("whole", (None, None, None, None)) => Ok(Chunker::Whole),
-            ("fixed", (Some(Some(chunk_size)), None, None, None)) => {
+            ("whole", (None, None, None, None, None)) => Ok(Chunker::Whole),
+            ("fixed", (Some(Some(chunk_size)), None, None, None, None)) => {
                 Ok(Chunker::Fixed { chunk_size })
             }
             (
                 "fast-cdc",
-                (None, Some(Some(min_size)), Some(Some(average_size)), Some(Some(max_size))),
+                (
+                    None,
+                    Some(Some(profile)),
+                    Some(Some(min_size)),
+                    Some(Some(average_size)),
+                    Some(Some(max_size)),
+                ),
             ) => Ok(Chunker::FastCdc {
+                profile,
                 min_size,
                 average_size,
                 max_size,
@@ -345,8 +483,9 @@ pub enum ManifestError {
     },
     /// A SHA-256 manifest also carried a SHA-256 interop digest.
     RedundantSha256Interop,
-    /// An external approval named no decision, or named one at length or
-    /// with control characters.
+    /// An external approval record was empty, or its reference wasn't
+    /// exactly 64 lowercase hex characters. It carries no copy of the
+    /// refused input, because that input may be the private text itself.
     MalformedApproval,
     /// The creation time fell before the Unix epoch.
     NegativeCreatedAt,
@@ -405,7 +544,10 @@ impl fmt::Display for ManifestError {
                 write!(f, "a sha256 manifest may not carry a sha256 interop digest")
             }
             ManifestError::MalformedApproval => {
-                write!(f, "external approval must name a decision briefly")
+                write!(
+                    f,
+                    "external approval must be an opaque reference of 64 lowercase hex characters"
+                )
             }
             ManifestError::NegativeCreatedAt => write!(f, "created_at_unix falls before the epoch"),
             ManifestError::ExpiryNotAfterCreation => {
@@ -604,16 +746,8 @@ fn validate(spec: &ManifestSpec) -> Result<u64, ManifestError> {
     if spec.address.algorithm == DigestAlgorithm::Sha256 && spec.sha256_interop.is_some() {
         return Err(ManifestError::RedundantSha256Interop);
     }
-    if let Classification::ExternalApproved { approval } = &spec.classification {
-        let trimmed = approval.trim();
-        if trimmed.is_empty()
-            || trimmed != approval
-            || approval.chars().count() > MAX_APPROVAL_CHARS
-            || approval.chars().any(char::is_control)
-        {
-            return Err(ManifestError::MalformedApproval);
-        }
-    }
+    // The approval needs no check here. Holding an `ApprovalRef` already
+    // proves no free text reached the spec, on either path.
     if spec.created_at_unix < 0 {
         return Err(ManifestError::NegativeCreatedAt);
     }
@@ -677,6 +811,8 @@ fn validate(spec: &ManifestSpec) -> Result<u64, ManifestError> {
             }
         }
         Chunker::FastCdc {
+            // The closed list already judged the profile; sizes judge the list.
+            profile: _,
             min_size,
             average_size,
             max_size,
@@ -811,18 +947,42 @@ pub struct InternalObjectStoreFacts {
     pub sender_can_reach_store: bool,
 }
 
-/// Facts about a known direct path. Discovery only proposes addresses;
-/// a pinned device key decides identity, and a grant scopes each
-/// connection to one manifest and deadline, because serving any chunk
-/// by hash would turn leaked hashes into capabilities.
+/// Facts about a known direct path, where the receiver pulls.
+///
+/// Only the receiver knows its inventory, so it's the machine that
+/// dials, and the sender listens for one grant and then exits. The first
+/// cut of these facts pointed the dial the wrong way and pinned one key,
+/// which a review caught before a caller existed. Both pins matter, for
+/// different reasons, and the route carries an object bound like the
+/// other two rather than accepting a manifest of any size.
+///
+/// Discovery only proposes addresses. Pinned device keys decide
+/// identity in the handshake, and a grant scopes each connection to one
+/// manifest and deadline, because serving any chunk by hash would turn
+/// leaked hashes into capabilities. These booleans stay caller claims:
+/// the connector has to recheck them from enrollment and the grant
+/// record at both ends, so a lying caller can't widen a route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectLanFacts {
-    /// The receiver's device key is enrolled and pinned.
-    pub pinned_identity_enrolled: bool,
-    /// The caller can scope a grant to this manifest and its deadline.
+    /// The receiver holds the sender's enrolled device key, and will
+    /// accept exactly that key. An impostor therefore never learns the
+    /// receiver's inventory or wastes its disk.
+    pub sender_identity_pinned: bool,
+    /// The sender holds the receiver's enrolled device key, and will
+    /// accept exactly that key. Nobody else can spend the grant.
+    pub receiver_identity_pinned: bool,
+    /// The sender can record a grant that scopes this receiver to this
+    /// manifest and its deadline, stateful at the sender rather than a
+    /// bearer token a leak could spend.
     pub scoped_grant_available: bool,
-    /// The receiver is awake and answered a direct dial.
-    pub receiver_awake_and_reachable: bool,
+    /// The largest manifest total the connector will carry, from its
+    /// negotiated limits. The receiver's quotas belong to the connector;
+    /// this is the bound the selector can judge before anyone dials.
+    pub max_object_bytes: u64,
+    /// The receiver is awake and can dial the sender, from a recent
+    /// authenticated dial or a fresh address hint. The sender is the
+    /// machine that must be reachable, since it listens.
+    pub receiver_can_dial_sender: bool,
 }
 
 /// Facts about configured private external staging. Supplying these at
@@ -887,8 +1047,10 @@ pub enum RouteRefusalReason {
     SenderNotAuthorized,
     /// The receiver's identity may not use the store.
     ReceiverNotAuthorized,
-    /// The receiver's device key isn't enrolled and pinned.
-    PinnedIdentityNotEnrolled,
+    /// The receiver doesn't hold the sender's enrolled device key.
+    SenderIdentityNotPinned,
+    /// The sender doesn't hold the receiver's enrolled device key.
+    ReceiverIdentityNotPinned,
     /// No grant can scope a connection to this manifest.
     ScopedGrantUnavailable,
     /// The sender can't encrypt for this receiver before upload.
@@ -924,7 +1086,8 @@ impl RouteRefusalReason {
             RouteRefusalReason::SharedReadNotAcceptable => "shared-read-not-acceptable",
             RouteRefusalReason::SenderNotAuthorized => "sender-not-authorized",
             RouteRefusalReason::ReceiverNotAuthorized => "receiver-not-authorized",
-            RouteRefusalReason::PinnedIdentityNotEnrolled => "pinned-identity-not-enrolled",
+            RouteRefusalReason::SenderIdentityNotPinned => "sender-identity-not-pinned",
+            RouteRefusalReason::ReceiverIdentityNotPinned => "receiver-identity-not-pinned",
             RouteRefusalReason::ScopedGrantUnavailable => "scoped-grant-unavailable",
             RouteRefusalReason::EncryptionNotReady => "encryption-not-ready",
             RouteRefusalReason::ScopedCredentialsUnavailable => "scoped-credentials-unavailable",
@@ -1129,13 +1292,24 @@ fn judge(
             let Some(facts) = context.direct_lan else {
                 return Err(Reason::NotConfigured);
             };
-            if !facts.pinned_identity_enrolled {
-                return Err(Reason::PinnedIdentityNotEnrolled);
+            // Both pins before the grant, and the bound before the dial,
+            // in the same order the other routes judge trust before size
+            // before availability.
+            if !facts.sender_identity_pinned {
+                return Err(Reason::SenderIdentityNotPinned);
+            }
+            if !facts.receiver_identity_pinned {
+                return Err(Reason::ReceiverIdentityNotPinned);
             }
             if !facts.scoped_grant_available {
                 return Err(Reason::ScopedGrantUnavailable);
             }
-            if !facts.receiver_awake_and_reachable {
+            if manifest.total_size > facts.max_object_bytes {
+                return Err(Reason::ObjectTooLarge {
+                    max_object_bytes: facts.max_object_bytes,
+                });
+            }
+            if !facts.receiver_can_dial_sender {
                 return Err(Reason::Unreachable);
             }
             Ok(Packaging::MissingChunks)
@@ -1207,9 +1381,14 @@ mod tests {
         ImmutableManifest::new(spec(Classification::InternalOnly)).unwrap()
     }
 
+    // The record stays with the control plane. Only its reference may
+    // reach a manifest, so the tests can hunt for this marker.
+    const APPROVAL_RECORD: &[u8] = b"private-example-name approval record 123";
+    const APPROVAL_REF: &str = "84556a75ff2b41bdd83677b9d7d551b99262e2bde631046fa5f46f34874ff346";
+
     fn approved_manifest() -> ImmutableManifest {
         ImmutableManifest::new(spec(Classification::ExternalApproved {
-            approval: "agent-utils-3119 example approval".to_owned(),
+            approval_ref: ApprovalRef::for_record(APPROVAL_RECORD).unwrap(),
         }))
         .unwrap()
     }
@@ -1229,9 +1408,11 @@ mod tests {
                 sender_can_reach_store: true,
             }),
             direct_lan: Some(DirectLanFacts {
-                pinned_identity_enrolled: true,
+                sender_identity_pinned: true,
+                receiver_identity_pinned: true,
                 scoped_grant_available: true,
-                receiver_awake_and_reachable: true,
+                max_object_bytes: 1 << 30,
+                receiver_can_dial_sender: true,
             }),
             external_r2: Some(ExternalR2Facts {
                 encryption_for_receiver_ready: true,
@@ -1302,6 +1483,7 @@ mod tests {
         whole.compression = Compression::None;
         let mut cdc = spec(Classification::InternalOnly);
         cdc.chunker = Chunker::FastCdc {
+            profile: FastCdcProfile::Revision2020Nc2Seed0,
             min_size: 50,
             average_size: 100,
             max_size: 200,
@@ -1318,6 +1500,83 @@ mod tests {
                 manifest,
                 "{wire}"
             );
+        }
+    }
+
+    #[test]
+    fn fastcdc_names_a_closed_profile() {
+        let mut cdc = spec(Classification::InternalOnly);
+        cdc.chunker = Chunker::FastCdc {
+            profile: FastCdcProfile::Revision2020Nc2Seed0,
+            min_size: 50,
+            average_size: 100,
+            max_size: 200,
+        };
+        cdc.chunks = vec![Chunk::new(digest(1), 80), Chunk::new(digest(2), 10)];
+        let manifest = ImmutableManifest::new(cdc).unwrap();
+        let wire = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(
+            wire["chunker"]["profile"], "fastcdc-2020-nc2-seed0",
+            "sizes alone don't let two senders reproduce a chunk list"
+        );
+        assert_eq!(
+            FastCdcProfile::Revision2020Nc2Seed0.as_str(),
+            "fastcdc-2020-nc2-seed0"
+        );
+        let mut keys: Vec<&str> = wire["chunker"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["average_size", "kind", "max_size", "min_size", "profile"]
+        );
+        assert_eq!(
+            serde_json::from_value::<ImmutableManifest>(wire.clone()).unwrap(),
+            manifest
+        );
+
+        // The list is closed, so another seed, another normalization
+        // level, a private name and a missing profile all refuse
+        // instead of drifting into a variant nobody can reproduce.
+        for profile in [
+            serde_json::json!("fastcdc-2020-nc2-seed1"),
+            serde_json::json!("fastcdc-2020-nc1-seed0"),
+            serde_json::json!("fastcdc-2016-nc2-seed0"),
+            serde_json::json!("our-own-chunker"),
+            serde_json::json!(""),
+            serde_json::Value::Null,
+            serde_json::json!(2),
+        ] {
+            let mut bad = wire.clone();
+            bad["chunker"]["profile"] = profile;
+            let err = serde_json::from_value::<ImmutableManifest>(bad).unwrap_err();
+            assert!(
+                !err.to_string().contains("our-own-chunker"),
+                "an unlisted profile refuses without echoing it: {err}"
+            );
+        }
+        let mut missing = wire;
+        missing["chunker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("profile");
+        assert!(
+            serde_json::from_value::<ImmutableManifest>(missing).is_err(),
+            "the sizes-only shape doesn't read"
+        );
+
+        // A profile belongs to FastCDC alone, null included.
+        for value in [
+            serde_json::json!("fastcdc-2020-nc2-seed0"),
+            serde_json::Value::Null,
+        ] {
+            let mut crossed = serde_json::to_value(internal_manifest()).unwrap();
+            crossed["chunker"]["profile"] = value;
+            assert!(serde_json::from_value::<ImmutableManifest>(crossed).is_err());
         }
     }
 
@@ -1342,17 +1601,121 @@ mod tests {
     }
 
     #[test]
-    fn approval_must_name_a_decision_briefly() {
-        for approval in ["", "  ", " padded", "line\nbreak", &"x".repeat(257)] {
-            let bad = spec(Classification::ExternalApproved {
-                approval: approval.to_owned(),
-            });
-            assert_eq!(
-                ImmutableManifest::new(bad).unwrap_err(),
-                ManifestError::MalformedApproval,
-                "approval {approval:?}"
-            );
+    fn an_approval_reference_is_a_domain_separated_digest() {
+        let reference = ApprovalRef::for_record(APPROVAL_RECORD).unwrap();
+        // Known vector, computed outside this crate: SHA-256 of
+        // "store-transfer-approval/v1\0" followed by the record.
+        assert_eq!(reference.as_str(), APPROVAL_REF);
+        assert_ne!(
+            reference.as_str(),
+            crate::digest::sha256_of(APPROVAL_RECORD),
+            "a reference must not double as a content digest of the record"
+        );
+        assert_eq!(ApprovalRef::for_record(APPROVAL_RECORD).unwrap(), reference);
+        assert_ne!(
+            ApprovalRef::for_record(b"another approval record").unwrap(),
+            reference
+        );
+        assert_eq!(ApprovalRef::parse(reference.as_str()).unwrap(), reference);
+        assert_eq!(
+            ApprovalRef::for_record(&[]).unwrap_err(),
+            ManifestError::MalformedApproval,
+            "an empty record names no decision"
+        );
+    }
+
+    #[test]
+    fn free_text_approval_never_enters_a_manifest() {
+        // A known-name screen would miss every name nobody listed yet, so
+        // the grammar itself admits no text: names, issue references,
+        // paths and URLs refuse beside the near-miss digests.
+        let hex = "a".repeat(64);
+        for text in [
+            String::new(),
+            "  ".to_owned(),
+            "private-example-name approval record 123".to_owned(),
+            "agent-utils-3119".to_owned(),
+            "/private/approvals/123".to_owned(),
+            "https://example.invalid/approvals/123".to_owned(),
+            "line\nbreak".to_owned(),
+            "x".repeat(257),
+            "A".repeat(64),
+            "a".repeat(63),
+            "a".repeat(65),
+            "g".repeat(64),
+            format!("sha256:{hex}"),
+            format!(" {hex}"),
+            format!("{hex}\n"),
+        ] {
+            let err = ApprovalRef::parse(text.as_str()).unwrap_err();
+            assert_eq!(err, ManifestError::MalformedApproval, "approval {text:?}");
+            if !text.trim().is_empty() {
+                assert!(
+                    !err.to_string().contains(text.trim())
+                        && !format!("{err:?}").contains(text.trim()),
+                    "a refusal must not copy private text into a log"
+                );
+            }
         }
+
+        let manifest = approved_manifest();
+        let canonical = String::from_utf8(manifest.canonical_bytes()).unwrap();
+        assert!(
+            !canonical.contains("private-example-name"),
+            "canonical bytes go wherever the manifest goes: {canonical}"
+        );
+        let wire = serde_json::to_value(&manifest).unwrap();
+        let mut keys: Vec<&str> = wire["classification"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["approval_ref", "kind"]);
+        assert_eq!(wire["classification"]["approval_ref"], APPROVAL_REF);
+
+        // The wire path refuses the same text, under either field name,
+        // and serde's error doesn't echo it either.
+        let mut text = wire.clone();
+        text["classification"]["approval_ref"] =
+            serde_json::json!("private-example-name approval record 123");
+        let err = serde_json::from_value::<ImmutableManifest>(text).unwrap_err();
+        assert!(!err.to_string().contains("private-example-name"), "{err}");
+        let mut beside = wire.clone();
+        beside["classification"]["approval"] =
+            serde_json::json!("private-example-name approval record 123");
+        assert!(serde_json::from_value::<ImmutableManifest>(beside).is_err());
+        let mut old_shape = wire.clone();
+        let classification = old_shape["classification"].as_object_mut().unwrap();
+        classification.remove("approval_ref");
+        classification.insert(
+            "approval".to_owned(),
+            serde_json::json!("agent-utils-3119 example approval"),
+        );
+        assert!(
+            serde_json::from_value::<ImmutableManifest>(old_shape).is_err(),
+            "the free-text shape doesn't read"
+        );
+        let mut missing = wire.clone();
+        missing["classification"]
+            .as_object_mut()
+            .unwrap()
+            .remove("approval_ref");
+        assert!(serde_json::from_value::<ImmutableManifest>(missing).is_err());
+        for value in [serde_json::Value::Null, serde_json::json!(123)] {
+            let mut bad = wire.clone();
+            bad["classification"]["approval_ref"] = value;
+            assert!(serde_json::from_value::<ImmutableManifest>(bad).is_err());
+        }
+
+        // Swapping the approval still changes what a control plane
+        // authenticates, even though neither record's text is present.
+        let other = ImmutableManifest::new(spec(Classification::ExternalApproved {
+            approval_ref: ApprovalRef::for_record(b"another approval record").unwrap(),
+        }))
+        .unwrap();
+        assert_ne!(other.manifest_sha256(), manifest.manifest_sha256());
     }
 
     #[test]
@@ -1456,6 +1819,7 @@ mod tests {
         let cdc = |chunks: Vec<Chunk>| {
             let mut s = spec(Classification::InternalOnly);
             s.chunker = Chunker::FastCdc {
+                profile: FastCdcProfile::Revision2020Nc2Seed0,
                 min_size: 50,
                 average_size: 100,
                 max_size: 200,
@@ -1474,6 +1838,7 @@ mod tests {
         );
         let mut inverted = spec(Classification::InternalOnly);
         inverted.chunker = Chunker::FastCdc {
+            profile: FastCdcProfile::Revision2020Nc2Seed0,
             min_size: 100,
             average_size: 50,
             max_size: 200,
@@ -1503,8 +1868,9 @@ mod tests {
             "nested unknown fields refuse too"
         );
         for (path, value) in [
+            ("approval_ref", serde_json::json!(APPROVAL_REF)),
+            ("approval_ref", serde_json::Value::Null),
             ("approval", serde_json::json!("not mine")),
-            ("approval", serde_json::Value::Null),
         ] {
             let mut crossed = wire.clone();
             crossed["classification"][path] = value;
@@ -1579,10 +1945,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .sender_can_reach_store = false;
-        ctx.direct_lan
-            .as_mut()
-            .unwrap()
-            .receiver_awake_and_reachable = false;
+        ctx.direct_lan.as_mut().unwrap().receiver_can_dial_sender = false;
         let report = refusals(select_route(&internal_manifest(), &ctx));
         assert_eq!(
             report.iter().map(|r| r.route).collect::<Vec<_>>(),
@@ -1614,10 +1977,7 @@ mod tests {
     fn external_content_needs_approval_and_this_transfers_consent() {
         let mut ctx = context();
         ctx.internal_object_store = None;
-        ctx.direct_lan
-            .as_mut()
-            .unwrap()
-            .receiver_awake_and_reachable = false;
+        ctx.direct_lan.as_mut().unwrap().receiver_can_dial_sender = false;
         // Approved in the abstract isn't consent for this attempt.
         let report = refusals(select_route(&approved_manifest(), &ctx));
         assert_eq!(
@@ -1758,23 +2118,76 @@ mod tests {
             }
         );
 
-        let mut ctx = context();
-        ctx.internal_object_store = None;
-        ctx.direct_lan.as_mut().unwrap().pinned_identity_enrolled = false;
-        ctx.direct_lan
-            .as_mut()
-            .unwrap()
-            .receiver_awake_and_reachable = false;
+        // The receiver pulls, so each pin refuses by its own name with
+        // everything after it also broken, and the grant and the object
+        // bound both outrank a dial that can't happen. A route that
+        // accepted a manifest of any size, or one pin for two machines,
+        // would pass the happy path and fail here.
+        let direct = |break_it: &dyn Fn(&mut DirectLanFacts)| {
+            let mut ctx = context();
+            ctx.internal_object_store = None;
+            break_it(ctx.direct_lan.as_mut().unwrap());
+            refusals(select_route(&internal, &ctx))[1].reason
+        };
         assert_eq!(
-            refusals(select_route(&internal, &ctx))[1].reason,
-            RouteRefusalReason::PinnedIdentityNotEnrolled
+            direct(&|facts| {
+                facts.sender_identity_pinned = false;
+                facts.receiver_identity_pinned = false;
+                facts.scoped_grant_available = false;
+                facts.max_object_bytes = 0;
+                facts.receiver_can_dial_sender = false;
+            }),
+            RouteRefusalReason::SenderIdentityNotPinned,
+            "the receiver won't dial a sender it can't pin, whatever else is broken"
         );
+        assert_eq!(
+            direct(&|facts| {
+                facts.receiver_identity_pinned = false;
+                facts.scoped_grant_available = false;
+                facts.max_object_bytes = 0;
+                facts.receiver_can_dial_sender = false;
+            }),
+            RouteRefusalReason::ReceiverIdentityNotPinned,
+            "the sender won't listen for a receiver it can't pin"
+        );
+        assert_eq!(
+            direct(&|facts| {
+                facts.scoped_grant_available = false;
+                facts.max_object_bytes = 0;
+                facts.receiver_can_dial_sender = false;
+            }),
+            RouteRefusalReason::ScopedGrantUnavailable
+        );
+        assert_eq!(
+            direct(&|facts| {
+                facts.max_object_bytes = 139;
+                facts.receiver_can_dial_sender = false;
+            }),
+            RouteRefusalReason::ObjectTooLarge {
+                max_object_bytes: 139
+            },
+            "the direct route has a bound like the other two, judged before the dial"
+        );
+        assert_eq!(
+            direct(&|facts| facts.receiver_can_dial_sender = false),
+            RouteRefusalReason::Unreachable,
+            "a sender the receiver can't dial is availability, and it comes last"
+        );
+        // The bound itself fits, pins and grant in place, and a manifest
+        // one byte past it doesn't ride the route on a good dial either.
         let mut ctx = context();
         ctx.internal_object_store = None;
-        ctx.direct_lan.as_mut().unwrap().scoped_grant_available = false;
+        ctx.direct_lan.as_mut().unwrap().max_object_bytes = 140;
+        assert_eq!(
+            select_route(&internal, &ctx).unwrap().route,
+            TransferRoute::DirectLan
+        );
+        ctx.direct_lan.as_mut().unwrap().max_object_bytes = 139;
         assert_eq!(
             refusals(select_route(&internal, &ctx))[1].reason,
-            RouteRefusalReason::ScopedGrantUnavailable
+            RouteRefusalReason::ObjectTooLarge {
+                max_object_bytes: 139
+            }
         );
 
         // The external route answers to encryption and scoped
@@ -1835,6 +2248,22 @@ mod tests {
         assert_eq!(
             RouteRefusalReason::ClassificationForbidsExternal.as_str(),
             "classification-forbids-external"
+        );
+        assert_eq!(
+            [
+                RouteRefusalReason::SenderIdentityNotPinned.as_str(),
+                RouteRefusalReason::ReceiverIdentityNotPinned.as_str(),
+                RouteRefusalReason::ObjectTooLarge {
+                    max_object_bytes: 1
+                }
+                .as_str(),
+            ],
+            [
+                "sender-identity-not-pinned",
+                "receiver-identity-not-pinned",
+                "object-too-large"
+            ],
+            "each pin keeps its own name, and the direct bound shares the other routes' name"
         );
         let report = SelectionRefusal::NoEligibleRoute {
             refusals: vec![RouteRefusal {
