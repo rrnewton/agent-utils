@@ -1,6 +1,7 @@
 //! A bridge's event sinks: a small JSON record of every message it posts, every reaction it
-//! adds, and, where a sink asks for it, a wake when its published binding health changes,
-//! delivered to configured HTTP endpoints. `#708 vt-live-push`, `#3060 chat-authorship-events`.
+//! adds, and, where a sink asks for it, a wake when its published binding health changes or
+//! a snapshot of its short references, delivered to configured HTTP endpoints.
+//! `#708 vt-live-push`, `#3060 chat-authorship-events`, `#3196 chat-short-refs-push`.
 //!
 //! # Why
 //!
@@ -15,9 +16,9 @@
 //!
 //! `event-sinks.json` in the bridge's state directory, private to its owner. Absent means no
 //! sinks. `chat run` loads it once at start for its transport, delivery worker, and
-//! binding-health publisher, so an edit alone wakes nobody; kinds, names, URL, token path,
-//! and caps change at restart. Token contents at the startup path are read per delivery. A
-//! later command, bang, relay, or trace transport opened beside it can still read an edited
+//! binding-health and short-reference publishers, so an edit alone wakes nobody; kinds, names,
+//! URL, token path, and caps change at restart. Token contents at the startup path are read
+//! per delivery. A later command, bang, relay, or trace transport opened beside it can still read an edited
 //! file for posts, which the startup worker may not serve until restart.
 //!
 //! ```json
@@ -41,9 +42,11 @@
 //! messages) and `reaction.added` (every reaction the bridge ensured, its ✅ and ❌ as much as its
 //! 👀, also when the provider found it already there, since an earlier attempt may have added it
 //! and lost the answer; a sink takes it as present, not as one more), and `binding.changed` (one
-//! wake per changed binding-health revision the running bridge publishes). The wake is explicit
-//! opt-in with no default change: a sink takes one only where its `kinds` list names it, so an
-//! older configuration simply takes none. Optional per sink:
+//! wake per changed binding-health revision the running bridge publishes), and
+//! `short_refs.snapshot` (the whole short-reference document of one channel, offered by the
+//! running bridge at its first check, on a change, and on a slow heartbeat). The wake and the
+//! snapshot are explicit opt-in with no default change: a sink takes one only where its `kinds`
+//! list names it, so an older configuration simply takes neither. Optional per sink:
 //! `max_queued` (records kept while the sink cannot be reached; default 1000, oldest dropped),
 //! `max_age_seconds` (older records are dropped; default 900, which is as
 //! long as a reader applying pushes usually takes one as news), and `curl` (`executable` and extra
@@ -98,6 +101,36 @@
 //! each bridge (author keys need no config), then add `binding.changed` to a sink and restart that
 //! bridge: an edit alone wakes nobody, and the new kind in an older bridge's
 //! config fails the whole sinks file, with a log line and every sink off.
+//!
+//! A short-reference snapshot is the one record that carries state rather than news, and only
+//! the running bridge's short-reference publisher queues one (#3196 chat-short-refs-push):
+//!
+//! ```json
+//! {"schema": "agentctl.chat-event.v1", "event_id": "short_refs.snapshot:<fresh uuid>",
+//!  "kind": "short_refs.snapshot", "at": "2026-12-16T10:00:00.000Z", "bridge": "lane-a",
+//!  "channel_id": "C0CHANNEL1", "revision": "sha256:<64 lowercase hex>",
+//!  "document": {"schema": "agentctl-short-refs/v1",
+//!    "threads": [{"n": 60, "channel": "C0CHANNEL1", "root_ts": "1793377304.077519",
+//!                 "root_message": "1793377304.077519"}],
+//!    "messages": [{"n": 120, "channel": "C0CHANNEL1", "message": "1793377517.953000",
+//!                  "thread_root_ts": "1793377304.077519"}]}
+//! }
+//! ```
+//!
+//! The document is the bridge's published `agentctl-short-refs/v1` for that one channel, built
+//! field by field, so no text, sender, request key, token or unknown key can ride in it; an
+//! empty channel sends an empty document, which is how a consumer learns what to clear. Whole
+//! is what makes this queue safe for it: a snapshot dropped past the age or count bound is
+//! healed by the next check's change or heartbeat, where an incremental record would leave a
+//! hole nothing fills. The channel is the key, because the bridge label is a current target
+//! name and no identity, arrival order wins within one sink's queue, and the revision is only
+//! there so a consumer can skip a rewrite. A record past 1 MiB, a damaged document, a
+//! duplicate number or an entry outside its bound logs and queues nothing; nothing is ever
+//! truncated to fit. A snapshot queues on the owner loop and never waits for the dropped-count
+//! lock, as a wake doesn't. It's far larger than a message record, so the intended shape is a
+//! second sink on its own route with its own caps. Upgrade the consumer first, then the bridge,
+//! then add the kind and restart: the new kind in an older bridge's config fails the whole sinks
+//! file, which would take a live message sink down with it.
 //!
 //! # Delivery
 //!
@@ -157,6 +190,15 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// A `binding.changed` wake's channel bound (#3060): the configured list whole, or no wake.
 const MAX_WAKE_CHANNELS: usize = 256;
 const MAX_WAKE_CHANNEL_BYTES: usize = 2048;
+/// The schema of the short-reference document a snapshot carries (#3196).
+const SHORT_REFS_SCHEMA: &str = "agentctl-short-refs/v1";
+/// The most bytes one `short_refs.snapshot` record may hold (#3196). A bridge retaining its
+/// whole request bound publishes well under half of this, and the consumer's own body cap is
+/// the same bound, so a record this module queues is never refused for its size alone.
+const MAX_SHORT_REFS_RECORD_BYTES: usize = 1024 * 1024;
+/// The most entries one list of a snapshot's document may hold (#3196): past the requests and
+/// aliases a bridge can retain, so a real document never meets it.
+const MAX_SHORT_REFS_ENTRIES: usize = 8192;
 
 /// Which records a sink takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -172,6 +214,12 @@ pub enum Kind {
     /// names it, so an older configuration takes none.
     #[serde(rename = "binding.changed")]
     BindingChanged,
+    /// The whole short-reference document of one channel, offered
+    /// by the running bridge's publisher. Explicit opt-in only
+    /// (#3196): no default names it, so an older configuration
+    /// takes none.
+    #[serde(rename = "short_refs.snapshot")]
+    ShortRefsSnapshot,
 }
 
 impl Kind {
@@ -180,6 +228,7 @@ impl Kind {
             Self::MessagePosted => "message.posted",
             Self::ReactionAdded => "reaction.added",
             Self::BindingChanged => "binding.changed",
+            Self::ShortRefsSnapshot => "short_refs.snapshot",
         }
     }
 }
@@ -211,6 +260,80 @@ fn revision_in_form(value: &str) -> bool {
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     })
+}
+
+/// Whether `value` is a timestamp in its canonical form, as the
+/// bridge publishes one: a merely parseable one isn't a document
+/// this module wrote.
+fn canonical_ts_in_form(value: &str) -> bool {
+    crate::chat_links::canonical_ts(value).as_deref() == Some(value)
+}
+
+/// Prove one list of a short-reference document (#3196): at most
+/// [`MAX_SHORT_REFS_ENTRIES`] entries, each an object naming a
+/// number from 1, the record's own channel, and canonical
+/// timestamps under `timestamps`, with no number twice. Unknown
+/// keys aren't read here and ride through in the proved bytes, as
+/// they do for every kind. A refusal names the field and the rule,
+/// never a value.
+fn prove_short_refs_entries(
+    document: &serde_json::Map<String, Value>,
+    list: &str,
+    channel: &str,
+    timestamps: [&str; 2],
+) -> Result<(), String> {
+    let entries = document
+        .get(list)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("its document {list} is not one list"))?;
+    if entries.len() > MAX_SHORT_REFS_ENTRIES {
+        return Err(format!("its document {list} is outside its bound"));
+    }
+    let mut numbers = BTreeSet::new();
+    for entry in entries {
+        let entry = entry
+            .as_object()
+            .ok_or_else(|| format!("its document {list} holds an entry that is not one object"))?;
+        let number = entry
+            .get("n")
+            .and_then(Value::as_u64)
+            .filter(|number| *number >= 1)
+            .ok_or_else(|| format!("its document {list} holds a number outside its bound"))?;
+        if !numbers.insert(number) {
+            return Err(format!("its document {list} holds one number twice"));
+        }
+        if entry.get("channel").and_then(Value::as_str) != Some(channel) {
+            return Err(format!(
+                "its document {list} holds an entry of another channel"
+            ));
+        }
+        for field in timestamps {
+            if !entry
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(canonical_ts_in_form)
+            {
+                return Err(format!(
+                    "its document {list} holds a {field} that is not a canonical timestamp"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prove the v1 document a snapshot of `channel` carries (#3196),
+/// at the producer and in the queue alike, so a record this module
+/// queues is one its own worker would post.
+fn prove_short_refs_document(channel: &str, document: &Value) -> Result<(), String> {
+    let document = document
+        .as_object()
+        .ok_or_else(|| "its document is not one object".to_owned())?;
+    if document.get("schema").and_then(Value::as_str) != Some(SHORT_REFS_SCHEMA) {
+        return Err(format!("its document schema is not {SHORT_REFS_SCHEMA}"));
+    }
+    prove_short_refs_entries(document, "threads", channel, ["root_ts", "root_message"])?;
+    prove_short_refs_entries(document, "messages", channel, ["message", "thread_root_ts"])
 }
 
 /// The bridge's own identity at the provider, as the configuration names it.
@@ -538,6 +661,80 @@ impl EventSink {
         self.enqueue(Kind::BindingChanged, &record);
     }
 
+    /// Whether any configured sink asked for short-reference snapshots, so the
+    /// publisher can do no work at all where none did (#3196).
+    pub(crate) fn takes_short_refs(&self) -> bool {
+        self.config
+            .sinks
+            .iter()
+            .any(|sink| sink.kinds.contains(&Kind::ShortRefsSnapshot))
+    }
+
+    /// Queue one `short_refs.snapshot` for each sink that asked for it, naming the
+    /// `label` the bridge serves now, the `channel` the document belongs to, its
+    /// `revision`, and the v1 `document` itself (#3196). Only the running bridge's
+    /// publisher calls this; no CLI write does. A label or channel outside its bound,
+    /// a revision outside its form, a document the queue proof wouldn't accept, a
+    /// record past [`MAX_SHORT_REFS_RECORD_BYTES`], or no fresh UUID to mint logs and
+    /// queues nothing, and nothing is ever truncated to fit. Neither refusal nor an
+    /// enqueue failure is the bridge's problem: the publisher's next change or
+    /// heartbeat offers the whole document again. No sink opted in is quiet, and
+    /// mints nothing.
+    pub fn record_short_refs_snapshot(
+        &self,
+        label: &str,
+        channel: &str,
+        revision: &str,
+        document: &Value,
+    ) {
+        if !self.takes_short_refs() {
+            return;
+        }
+        if !bounded_no_control(label, 128)
+            || !bounded_no_control(channel, MAX_WAKE_CHANNEL_BYTES)
+            || !revision_in_form(revision)
+        {
+            eprintln!(
+                "agentctl: chat event sinks queued no short_refs.snapshot: the bridge \
+                 label, the channel, or the revision is outside its bound"
+            );
+            return;
+        }
+        if let Err(why) = prove_short_refs_document(channel, document) {
+            eprintln!("agentctl: chat event sinks queued no short_refs.snapshot: {why}");
+            return;
+        }
+        let operation = match crate::chat_runtime::random_operation_uuid() {
+            Ok(operation) => operation,
+            Err(error) => {
+                eprintln!(
+                    "agentctl: chat event sinks queued no short_refs.snapshot: no fresh \
+                     operation id could be minted: {error}"
+                );
+                return;
+            }
+        };
+        let record = json!({
+            "schema": SCHEMA,
+            "event_id": format!("{}:{operation}", Kind::ShortRefsSnapshot.as_str()),
+            "kind": Kind::ShortRefsSnapshot.as_str(),
+            "at": rfc3339_millis(crate::chat_runtime::unix_millis()),
+            "bridge": label,
+            "channel_id": channel,
+            "revision": revision,
+            "document": document,
+        });
+        let bytes = record.to_string().len();
+        if bytes > MAX_SHORT_REFS_RECORD_BYTES {
+            eprintln!(
+                "agentctl: chat event sinks queued no short_refs.snapshot: the record is \
+                 {bytes} bytes, past {MAX_SHORT_REFS_RECORD_BYTES}"
+            );
+            return;
+        }
+        self.enqueue(Kind::ShortRefsSnapshot, &record);
+    }
+
     /// Record that the bridge added `emoji` to `message_id` in `channel_id`.
     pub fn record_reaction(
         &self,
@@ -615,7 +812,7 @@ impl EventSink {
         let directory = self.sink_dir(sink);
         let (_lock, lock_error) = match sink_lock(
             &directory.join(".dropped.lock"),
-            kind != Kind::BindingChanged,
+            !matches!(kind, Kind::BindingChanged | Kind::ShortRefsSnapshot),
         ) {
             Ok(Some(lock)) => (Some(lock), None),
             Ok(None) => {
@@ -1395,11 +1592,53 @@ fn prove_binding_changed(object: &serde_json::Map<String, Value>) -> Result<(), 
     Ok(())
 }
 
+/// Prove one queued `short_refs.snapshot` (#3196), whose schema
+/// and taken kind stand already: a `short_refs.snapshot:` operation
+/// UUID, an RFC 3339 `at` of 1 to 64 bytes and `bridge` of 1 to
+/// 128, neither holding a control, one bounded channel, the
+/// revision form, and the v1 document of that channel whole. The
+/// label is bounded, never judged as identity. Unknown keys ride
+/// through in the proved bytes.
+fn prove_short_refs_snapshot(
+    object: &serde_json::Map<String, Value>,
+    bytes: usize,
+) -> Result<(), String> {
+    let text = |key: &str| object.get(key).and_then(Value::as_str);
+    if bytes > MAX_SHORT_REFS_RECORD_BYTES {
+        return Err("the record is past its byte bound".to_owned());
+    }
+    if !text("event_id")
+        .and_then(|event| event.strip_prefix("short_refs.snapshot:"))
+        .is_some_and(crate::chat_runtime::valid_operation_uuid)
+    {
+        return Err("its event_id does not name one short_refs.snapshot operation".to_owned());
+    }
+    if !text("at").is_some_and(|at| {
+        bounded_no_control(at, 64) && crate::chat_runtime::parse_rfc3339_millis(at).is_some()
+    }) || !text("bridge").is_some_and(|bridge| bounded_no_control(bridge, 128))
+    {
+        return Err("its at or bridge is outside its bound".to_owned());
+    }
+    let Some(channel) =
+        text("channel_id").filter(|channel| bounded_no_control(channel, MAX_WAKE_CHANNEL_BYTES))
+    else {
+        return Err("its channel_id is outside its bound".to_owned());
+    };
+    if !text("revision").is_some_and(revision_in_form) {
+        return Err("its revision is not a short-reference revision".to_owned());
+    }
+    let Some(document) = object.get("document") else {
+        return Err("its document is missing".to_owned());
+    };
+    prove_short_refs_document(channel, document)
+}
+
 /// The proved bytes of the queued record at `path`, or `None` when it vanished (#3047). No
-/// link is followed and no size cap is invented, because the message text has no bounded
+/// link is followed and no size cap is invented for a message, because its text has no bounded
 /// writer here; what is proved is one regular file of this account holding one strict JSON
 /// object of this schema, of a kind `sink` takes, with the fields this module writes. Proof
-/// branches on kind before the message fields (#3060), because a wake carries none of them;
+/// branches on kind before the message fields (#3060, #3196), because a wake and a snapshot
+/// carry none of them, and a snapshot keeps its own byte bound;
 /// a message's author keys are not judged at all, so a stamp this build does not know rides
 /// through to the consumer that checks it. Keys a newer agentctl added ride through in the
 /// bytes, so a record it queued is still posted by an older running bridge. The bridge name
@@ -1421,6 +1660,7 @@ fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String
         Kind::MessagePosted,
         Kind::ReactionAdded,
         Kind::BindingChanged,
+        Kind::ShortRefsSnapshot,
     ]
     .into_iter()
     .find(|kind| text("kind") == Some(kind.as_str())) else {
@@ -1433,6 +1673,10 @@ fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String
     // branches here, before any of them is needed (#3060).
     if kind == Kind::BindingChanged {
         prove_binding_changed(object)?;
+        return Ok(Some(bytes));
+    }
+    if kind == Kind::ShortRefsSnapshot {
+        prove_short_refs_snapshot(object, bytes.len())?;
         return Ok(Some(bytes));
     }
     let event = text("event_id").unwrap_or_default();
@@ -1476,6 +1720,7 @@ fn read_record(path: &Path, sink: &SinkConfig) -> Result<Option<Vec<u8>>, String
         }
         // Returned above, before the message fields.
         Kind::BindingChanged => return Err("a wake carries no message fields".to_owned()),
+        Kind::ShortRefsSnapshot => return Err("a snapshot carries no message fields".to_owned()),
     }
     Ok(Some(bytes))
 }
@@ -3423,5 +3668,193 @@ mod tests {
             }
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    fn short_refs_document() -> Value {
+        json!({
+            "schema": SHORT_REFS_SCHEMA,
+            "threads": [{"n": 60, "channel": "C0CHANNEL1",
+                         "root_ts": "1793377304.077519", "root_message": "1793377304.077519"}],
+            "messages": [{"n": 120, "channel": "C0CHANNEL1",
+                          "message": "1793377517.953000",
+                          "thread_root_ts": "1793377304.077519"}],
+        })
+    }
+
+    /// #3196: a snapshot is opt-in, whole, and delivered like every
+    /// other record, with the token off the command line.
+    #[test]
+    fn a_snapshot_is_opt_in_and_the_worker_posts_it_whole() {
+        let revision = format!("sha256:{}", "a".repeat(64));
+        let (dir, sink) = configured("snapshot-off", 202);
+        sink.record_short_refs_snapshot("lane-a", "C0CHANNEL1", &revision, &short_refs_document());
+        assert!(
+            queued_records(&dir).is_empty(),
+            "an older config takes none"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("snapshot-deliver");
+        let curl = fake_curl(&dir, 202);
+        configure_kinds(&dir, &curl, r#"["short_refs.snapshot"]"#, "");
+        let sink = EventSink::load(&dir, "lane-a").expect("configured");
+        sink.record_short_refs_snapshot("lane-a", "C0CHANNEL1", &revision, &short_refs_document());
+        let records = queued_records(&dir);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["kind"], "short_refs.snapshot");
+        assert_eq!(records[0]["channel_id"], "C0CHANNEL1");
+        assert_eq!(records[0]["revision"], revision);
+        assert_eq!(records[0]["document"], short_refs_document());
+        assert!(records[0].get("sender").is_none(), "no sender rides");
+        assert!(records[0].get("text").is_none(), "no text rides");
+        let mut retry = vec![Retry::default()];
+        assert!(deliver_logged(&sink, &mut retry).is_empty());
+        assert!(queued_records(&dir).is_empty(), "delivered");
+        let log = fs::read_to_string(dir.join("curl.log")).expect("curl ran");
+        assert!(log.contains(r#""kind":"short_refs.snapshot""#), "{log}");
+        for args in log.lines().filter(|line| line.starts_with("args:")) {
+            assert!(!args.contains("secret-token-1"), "the token is off argv");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3196: the producer queues nothing it couldn't prove, and it
+    /// never truncates a document to fit the byte bound.
+    #[test]
+    fn a_snapshot_outside_its_bounds_queues_nothing() {
+        let dir = temp_dir("snapshot-bounds");
+        let curl = fake_curl(&dir, 202);
+        configure_kinds(&dir, &curl, r#"["short_refs.snapshot"]"#, "");
+        let sink = EventSink::load(&dir, "lane-a").expect("configured");
+        let revision = format!("sha256:{}", "a".repeat(64));
+        let mut other = short_refs_document();
+        other["messages"][0]["channel"] = json!("C0CHANNEL2");
+        let mut duplicate = short_refs_document();
+        duplicate["messages"] = json!([
+            duplicate["messages"][0].clone(),
+            duplicate["messages"][0].clone()
+        ]);
+        let mut loose = short_refs_document();
+        loose["messages"][0]["message"] = json!("1793377517.953");
+        // A retained bound's worth of entries still fits, so the
+        // byte bound needs a document no bridge could publish.
+        let huge = json!({
+            "schema": SHORT_REFS_SCHEMA, "threads": [],
+            "messages": (1..=8192).map(|n| json!({
+                "n": n, "channel": "C0CHANNEL1", "message": "1793377517.953000",
+                "thread_root_ts": "1793377304.077519", "padding": "x".repeat(64),
+            })).collect::<Vec<_>>(),
+        });
+        for (label, channel, held, document) in [
+            ("", "C0CHANNEL1", revision.as_str(), short_refs_document()),
+            ("lane-a", "", revision.as_str(), short_refs_document()),
+            ("lane-a", "C0CHANNEL1", "changed", short_refs_document()),
+            ("lane-a", "C0CHANNEL1", revision.as_str(), other),
+            ("lane-a", "C0CHANNEL1", revision.as_str(), duplicate),
+            ("lane-a", "C0CHANNEL1", revision.as_str(), loose),
+            (
+                "lane-a",
+                "C0CHANNEL1",
+                revision.as_str(),
+                json!({"schema": "other", "threads": [], "messages": []}),
+            ),
+            ("lane-a", "C0CHANNEL1", revision.as_str(), huge),
+        ] {
+            sink.record_short_refs_snapshot(label, channel, held, &document);
+            assert!(queued_records(&dir).is_empty(), "a refused document");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3196: queue proof takes a whole snapshot in its exact
+    /// bytes, unknown keys and all, and refuses a damaged one or
+    /// one this sink never asked for.
+    #[test]
+    fn queue_proof_proves_a_snapshot_whole() {
+        let dir = temp_dir("snapshot-proof");
+        let curl = fake_curl(&dir, 202);
+        configure_kinds(&dir, &curl, r#"["short_refs.snapshot"]"#, "");
+        let sink = EventSink::load(&dir, "lane-a").expect("configured");
+        let queue = queue_dir(&dir);
+        private_dirs(&queue).expect("a queue");
+        let config = sink.config.sinks[0].clone();
+        let at = |count: u64, text: &str| {
+            let path = queue.join(canonical(crate::chat_runtime::unix_millis(), count));
+            write_private(&path, text);
+            path
+        };
+        let uuid = "01234567-89ab-4cde-8f01-23456789abcd";
+        let snapshot = json!({
+            "schema": SCHEMA, "event_id": format!("short_refs.snapshot:{uuid}"),
+            "kind": "short_refs.snapshot", "at": "2026-12-16T10:00:00.000Z",
+            "bridge": "lane-a", "channel_id": "C0CHANNEL1",
+            "revision": format!("sha256:{}", "a".repeat(64)),
+            "document": short_refs_document(),
+        });
+        let mut newer = snapshot.clone();
+        newer["future"] = json!({"kept": true});
+        let newer = newer.to_string();
+        assert_eq!(
+            read_record(&at(0, &newer), &config)
+                .expect("proved")
+                .expect("present"),
+            newer.as_bytes(),
+            "no message or sender is needed, and unknown keys ride"
+        );
+        let mut messages_only = config.clone();
+        messages_only.kinds = vec![Kind::MessagePosted];
+        assert!(
+            read_record(&at(1, &snapshot.to_string()), &messages_only).is_err(),
+            "a sink that never asked takes no snapshot"
+        );
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        for (why, key, value) in [
+            (
+                "a word, not a uuid",
+                "event_id",
+                json!("short_refs.snapshot:r1"),
+            ),
+            (
+                "another kind's id",
+                "event_id",
+                json!(format!("binding.changed:{uuid}")),
+            ),
+            ("a word at", "at", json!("today")),
+            ("empty bridge", "bridge", json!("")),
+            ("an empty channel", "channel_id", json!("")),
+            ("a revision word", "revision", json!("changed")),
+            ("a document word", "document", json!("whole")),
+        ] {
+            let mut broken = snapshot.clone();
+            broken[key] = value;
+            cases.push((why, broken));
+        }
+        let mut missing = snapshot.clone();
+        missing
+            .as_object_mut()
+            .expect("an object")
+            .remove("document");
+        cases.push(("no document", missing));
+        let mut wrong = snapshot.clone();
+        wrong["document"]["schema"] = json!("agentctl-short-refs/v2");
+        cases.push(("another document schema", wrong));
+        let mut mixed = snapshot.clone();
+        mixed["document"]["threads"][0]["channel"] = json!("C0CHANNEL2");
+        cases.push(("an entry of another channel", mixed));
+        let mut zero = snapshot.clone();
+        zero["document"]["messages"][0]["n"] = json!(0);
+        cases.push(("a number from zero", zero));
+        for (index, (why, case)) in cases.iter().enumerate() {
+            let count = 10 + u64::try_from(index).expect("a count");
+            assert!(
+                read_record(&at(count, &case.to_string()), &config).is_err(),
+                "refused, {why}"
+            );
+        }
+        // The byte bound stands in the queue as at the producer.
+        let mut padded = snapshot.clone();
+        padded["future"] = json!("x".repeat(MAX_SHORT_REFS_RECORD_BYTES));
+        assert!(read_record(&at(99, &padded.to_string()), &config).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

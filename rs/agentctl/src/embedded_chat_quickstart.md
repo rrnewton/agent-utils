@@ -200,4 +200,10 @@ revision, with no rows. Poll stays the truth, and a down or stuck bridge
 wakes nobody. Upgrade the consumer first, then each bridge, then add the
 kind and restart that bridge, because publisher and worker share
 startup config. No consumer store or display stands in
-this change.
+this change. A sink may name `short_refs.snapshot` too (#3196
+chat-short-refs-push): the running bridge then offers the whole
+short-reference document of each channel at its first check, on a
+change, and on a five-minute heartbeat, for a reader that doesn't
+share its disk. Give it a second sink on its own route, deploy the
+consumer first, and only then add the kind, because an older bridge
+refuses the whole sinks file. No consumer stands in this change.
