@@ -757,3 +757,134 @@ fn a_failed_delta_costs_the_pair_and_not_the_job() {
         );
     }
 }
+
+/// A checkout whose proof can't finish inside its bound, without
+/// asking the clock to be precise about it. `.git/HEAD` becomes a
+/// FIFO, and the writer's open blocks until the proof opens it for
+/// reading, so the writer knows the proof is in the read before it
+/// holds the answer back past the deadline. What the test asserts is
+/// the error's name and where the pair stands, never an elapsed time.
+///
+/// Callers pass a truncated commit, because the right one wouldn't
+/// test the judgement: a proof that read it late would move on to git,
+/// and git would name the spent bound on its own. A HEAD that
+/// mismatches is the answer a proof must refuse to judge, so only a
+/// deadline checked before the comparison keeps this pair out of
+/// quarantine. The writer closes as soon as it has written, since the
+/// pipe holds the bytes until the reader drains them and the close is
+/// the end of file the read waits for.
+fn stall_head(checkout: &Path, contents: &str, until: Instant) -> std::thread::JoinHandle<()> {
+    use std::io::Write;
+    let head = checkout.join(".git/HEAD");
+    std::fs::remove_file(&head).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(&head)
+        .status()
+        .unwrap()
+        .success());
+    let contents = contents.to_string();
+    std::thread::spawn(move || {
+        let mut f = std::fs::OpenOptions::new().write(true).open(&head).unwrap();
+        std::thread::sleep(
+            until.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
+        );
+        f.write_all(format!("{contents}\n").as_bytes()).unwrap();
+    })
+}
+
+fn restore_head(checkout: &Path, commit: &str, writer: std::thread::JoinHandle<()>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    let head = checkout.join(".git/HEAD");
+    // A host stall before the proof would leave the writer blocked in
+    // its open, with the deadline already spent at the scan. A
+    // nonblocking reader lets it finish either way, so the test can't
+    // wedge on the load it exists to imitate.
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&head)
+        .unwrap();
+    writer.join().unwrap();
+    drop(reader);
+    std::fs::remove_file(&head).unwrap();
+    std::fs::write(&head, format!("{commit}\n")).unwrap();
+}
+
+#[test]
+fn a_setup_timeout_isnt_broken_custody() {
+    let f = Fixture::new("timeout");
+    let id = identity();
+    let lease = f.store.acquire(&id, &f.request(0, 1, 1)).unwrap();
+    std::fs::write(lease.target.join("kept"), "x".repeat(4096)).unwrap();
+    let (checkout, pair) = (lease.checkout.clone(), lease.provenance.id.clone());
+    lease.finish(deadline()).unwrap();
+    let quarantined = || {
+        std::fs::read_dir(f.dir.join("leases/quarantine"))
+            .unwrap()
+            .count()
+    };
+
+    // Setup bounds exist because hosts run hot, and a loaded
+    // `git status` missing a tight one used to cost the pool a
+    // healthy pair. The initial proof times out here, before the
+    // journal moves, so the pair has to stand idle at the commit it
+    // was proved at, with nothing in quarantine. The delta and the
+    // final proof share the classification this exercises.
+    let mut req = f.request(1, 2, 1);
+    req.deadline = Instant::now() + Duration::from_secs(2);
+    let writer = stall_head(&checkout, &f.jobs[0].1[..32], req.deadline);
+    let e = f.store.acquire(&id, &req).err().unwrap();
+    assert!(e.starts_with("setup-timeout"), "{e}");
+    assert_eq!(quarantined(), 0, "a timeout quarantined a healthy pair");
+    let pairs = f.store.pairs(&id, 1).unwrap();
+    assert_eq!(
+        (
+            pairs[0].state.as_str(),
+            pairs[0].commit.as_str(),
+            pairs[0].pair_id.as_str()
+        ),
+        ("idle", f.jobs[0].1.as_str(), pair.as_str())
+    );
+    restore_head(&checkout, &f.jobs[0].1, writer);
+
+    // And the pair the timeout spared is the pair the next job reuses,
+    // target and all.
+    let lease = f.store.acquire(&id, &f.request(1, 3, 1)).unwrap();
+    assert_eq!(lease.provenance.id, pair);
+    assert_eq!(lease.provenance.checkout, "reused-in-place");
+    assert_eq!(lease.provenance.target_state, "retained");
+    assert_eq!(
+        std::fs::read_to_string(lease.target.join("kept")).unwrap(),
+        "x".repeat(4096)
+    );
+    let checkout = lease.checkout.clone();
+
+    // Release gets the same judgement. A proof that times out there
+    // isn't dirt, so the error names the timeout rather than custody,
+    // and the journal stays leased: the next acquire disposes of the
+    // pair through the crash path instead of trusting a checkout
+    // nobody proved. That's what a delta or final-proof timeout
+    // leaves behind too, since the journal went to `leased` before
+    // either ran.
+    let bound = Instant::now() + Duration::from_secs(1);
+    let writer = stall_head(&checkout, &f.jobs[1].1[..32], bound);
+    let e = lease.finish(bound).unwrap_err();
+    assert!(e.starts_with("setup-timeout"), "{e}");
+    assert_eq!(quarantined(), 0);
+    let pairs = f.store.pairs(&id, 1).unwrap();
+    assert_eq!(
+        (pairs[0].state.as_str(), pairs[0].commit.as_str()),
+        ("leased", f.jobs[1].1.as_str())
+    );
+    restore_head(&checkout, &f.jobs[1].1, writer);
+
+    let lease = f.store.acquire(&id, &f.request(1, 4, 1)).unwrap();
+    assert_eq!(lease.provenance.checkout, "cold-clone");
+    assert!(
+        lease.recovered.iter().any(|n| n.contains("never released")),
+        "{:?}",
+        lease.recovered
+    );
+    assert_eq!(quarantined(), 1);
+    lease.finish(deadline()).unwrap();
+}

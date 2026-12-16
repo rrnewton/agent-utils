@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.2] - 2026-12-16
+
+### Fixed
+
+- A setup timeout no longer quarantines a healthy pair in the unwired
+  lease core (#410 farm-ci-local-cross-host, #3008 job-farm-prototype).
+  The target measurement and the donor already treated a spent bound as
+  fatal rather than broken custody, but the checkout's initial proof,
+  its delta, and its final proof quarantined the pair, so a loaded host
+  and a tight bound could drain the pool one unbroken pair at a time.
+  Every proof that moves an idle pair now classifies custody failures in
+  one place, and release gets the same judgement. Before the delta the
+  journal still says `idle`, so the next attempt re-proves and can reuse
+  the pair; after it says `leased`, the next acquire quarantines the
+  pair through the crash path instead of trusting a half-moved checkout.
+
 ## [0.30.1] - 2026-12-16
 
 ### Fixed

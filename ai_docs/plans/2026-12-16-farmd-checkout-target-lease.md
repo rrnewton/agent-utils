@@ -164,6 +164,19 @@ slots go the same way, with the note riding the lease that recovered, so
 broken custody in one slot neither fails a job another slot can serve
 nor disappears silently.
 
+A setup timeout isn't broken custody, and every proof that moves an
+idle pair judges it in one place so none of them can drift back. Bounds exist
+because hosts run hot, so a tight one that a loaded `git status`
+misses shouldn't park a healthy multi-gigabyte pair in quarantine;
+repeated tight attempts would drain the pool one unbroken pair at a
+time. The caller hears `setup-timeout` instead. The journal carries
+the safety in both positions: before the delta it still says `idle`,
+so the next attempt re-proves the pair from scratch and can reuse it,
+and after the pair goes to `leased` the next acquire quarantines it
+through the crash path rather than trusting a checkout a killed delta
+may have half-moved. Release gets the same judgement, since a proof
+that ran out of bound there isn't dirt either.
+
 Quarantine is a rename, never a deletion. The cache custody slice
 learned that lesson twice, once with a stale journal over a recreated
 slot and once with a fenced retry that hadn't proved what it deleted, and

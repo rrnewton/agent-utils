@@ -334,6 +334,29 @@ fn check_deadline(deadline: Instant, what: &str) -> Result<(), String> {
     }
 }
 
+/// Evidence a proof gathered, judged only while its bound stands.
+///
+/// Nothing that gathers it returns inside the bound by construction:
+/// a file read doesn't know about the bound at all, and `worker::git`
+/// takes a child that has exited over a deadline that has passed,
+/// then joins its pipe readers without one. An answer that arrives
+/// late therefore reads exactly like an answer that arrived in time,
+/// and so does a failure. Evidence past the bound says nothing about
+/// custody, so the bound decides first and the evidence speaks only
+/// where it's still standing. A timeout the gathering itself named
+/// keeps its own detail, which names the command that ran long.
+fn evidence_in_time<T>(
+    deadline: Instant,
+    what: &str,
+    evidence: Result<T, String>,
+) -> Result<T, String> {
+    if matches!(&evidence, Err(e) if e.starts_with("setup-timeout")) {
+        return evidence;
+    }
+    check_deadline(deadline, what)?;
+    evidence
+}
+
 fn is_dir_not_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
@@ -355,8 +378,14 @@ fn verify_checkout(
     // Detached, and detached at this commit. A HEAD naming a branch
     // that happens to stand here would let the fetch refuse its own
     // checked-out branch, and no lease here ever leaves one.
-    let head_file = std::fs::read_to_string(checkout.join(".git/HEAD"))
-        .map_err(|e| format!("checkout-verification: HEAD can't be read: {e}"))?;
+    let head_file = std::fs::read_to_string(checkout.join(".git/HEAD"));
+    // The read carries no bound of its own, so the deadline speaks
+    // before either answer does: a HEAD that stalls past the bound and
+    // then mismatches, or fails to read at all, is a spent bound
+    // rather than broken custody.
+    check_deadline(deadline, "verifying a checkout")?;
+    let head_file =
+        head_file.map_err(|e| format!("checkout-verification: HEAD can't be read: {e}"))?;
     if head_file.trim() != commit {
         return Err(format!(
             "checkout-verification: HEAD {:?} isn't detached at {commit}",
@@ -364,11 +393,18 @@ fn verify_checkout(
         ));
     }
     let c = checkout.to_string_lossy().into_owned();
-    let head = worker::git(&["-C", &c, "rev-parse", "HEAD"], deadline)?;
-    let proved_tree = worker::git(&["-C", &c, "rev-parse", "HEAD^{tree}"], deadline)?;
-    let dirty = worker::git(
-        &["-C", &c, "status", "--porcelain", "--ignored=matching"],
+    let (head, proved_tree, dirty) = evidence_in_time(
         deadline,
+        "verifying a checkout",
+        (|| {
+            let head = worker::git(&["-C", &c, "rev-parse", "HEAD"], deadline)?;
+            let proved_tree = worker::git(&["-C", &c, "rev-parse", "HEAD^{tree}"], deadline)?;
+            let dirty = worker::git(
+                &["-C", &c, "status", "--porcelain", "--ignored=matching"],
+                deadline,
+            )?;
+            Ok((head, proved_tree, dirty))
+        })(),
     )?;
     if head != commit || proved_tree != tree || !dirty.is_empty() {
         return Err(format!(
@@ -771,9 +807,16 @@ fn verify_refs(
     wanted: &BTreeMap<String, String>,
     deadline: Instant,
 ) -> Result<(), String> {
-    let head = std::fs::read_to_string(checkout.join(".git/HEAD"))
-        .map_err(|e| format!("checkout-verification: HEAD can't be read: {e}"))?;
-    let current = current_refs(checkout, deadline)?;
+    let (head, current) = evidence_in_time(
+        deadline,
+        "verifying a checkout's refs",
+        (|| {
+            let head = std::fs::read_to_string(checkout.join(".git/HEAD"))
+                .map_err(|e| format!("checkout-verification: HEAD can't be read: {e}"))?;
+            let current = current_refs(checkout, deadline)?;
+            Ok((head, current))
+        })(),
+    )?;
     if head.trim() != commit || &current != wanted {
         return Err(format!(
             "checkout-verification: HEAD {:?} want detached {commit}, refs {:?} want the bundle's {:?}",
@@ -959,13 +1002,20 @@ impl CheckoutTargetLease {
         // The checkout mounted read-only, so dirt here means custody
         // broke somewhere the job shouldn't have been able to reach.
         // The pair is quarantined and the error is the caller's to
-        // record beside the result, not a slow build to shrug at.
+        // record beside the result, not a slow build to shrug at. A
+        // timeout isn't dirt, on `custody_miss`'s terms: the error
+        // names the timeout, the journal stays leased, and the next
+        // acquire disposes of the pair through the crash path instead
+        // of trusting a checkout nobody proved.
         if let Err(e) = verify_checkout(
             &self.checkout,
             &self.journal.commit,
             &self.journal.tree,
             deadline,
         ) {
+            if e.starts_with("setup-timeout") {
+                return Err(e);
+            }
             let at = store.quarantine(&pair, &self.journal.pair_id)?;
             return Err(format!(
                 "checkout-target-lease-dirty: {} came back unproved ({e}); quarantined at {}",
@@ -1164,6 +1214,35 @@ impl LeaseStore {
         Ok(format!("{why}; quarantined at {}", dest.display()))
     }
 
+    /// One pair's custody failure, classified in one place so every
+    /// proof in `lease_idle` judges it the same way.
+    ///
+    /// Broken custody quarantines the pair and lets the caller keep
+    /// looking. A setup timeout doesn't, because it says nothing
+    /// about the pair: bounds exist because hosts run hot, and a tight
+    /// one that a loaded `git status` misses shouldn't cost the pool a
+    /// healthy pair or park a multi-gigabyte tree in quarantine for an
+    /// operator. Repeated tight attempts used to drain the pool one
+    /// pair at a time that way, each one loudly, none of them broken.
+    /// The caller hears the timeout instead, which is also the honest
+    /// name for a scan whose bound is already spent.
+    ///
+    /// The journal is what keeps that safe in both positions. Before
+    /// the delta it still says `idle`, so the next attempt re-proves
+    /// the pair from scratch and can reuse it. After `mark_leased` it
+    /// says `leased` with the lock free, and the next acquire
+    /// quarantines the pair through the crash path rather than
+    /// trusting a checkout a killed delta may have half-moved.
+    fn custody_miss(&self, pair: &Path, pair_id: &str, cause: String, why: &str) -> Miss {
+        if cause.starts_with("setup-timeout") {
+            return Miss::Fatal(cause);
+        }
+        match self.quarantine_note(pair, pair_id, why) {
+            Ok(note) => Miss::Recovered(note),
+            Err(e) => Miss::Fatal(e),
+        }
+    }
+
     fn lease_id(&self, pair_id: &str, req: &LeaseRequest) -> String {
         let mut seed = b"farmd/checkout-target-lease-id/v1\0".to_vec();
         for field in [pair_id, &req.job_id, &req.generation.to_string()] {
@@ -1221,7 +1300,9 @@ impl LeaseStore {
     ///
     /// A delta or a final proof that fails is broken custody in this
     /// slot, not a failed job. The pair quarantines and the caller
-    /// keeps looking, with the note riding whatever lease recovers.
+    /// keeps looking, with the note riding whatever lease recovers. A
+    /// setup timeout is none of that, at any of these proofs, and
+    /// `custody_miss` says why.
     fn lease_idle(
         &self,
         mut journal: Journal,
@@ -1236,17 +1317,11 @@ impl LeaseStore {
         let proved = verify_checkout(&checkout, &journal.commit, &journal.tree, req.deadline);
         setup.verify_ms += elapsed_ms(at);
         if let Err(e) = proved {
-            let note = self
-                .quarantine_note(
-                    &pair,
-                    &journal.pair_id,
-                    &format!(
-                        "{} was idle in its journal and unproved in its tree ({e})",
-                        journal.pair_id
-                    ),
-                )
-                .map_err(Miss::Fatal)?;
-            return Err(Miss::Recovered(note));
+            let why = format!(
+                "{} was idle in its journal and unproved in its tree ({e})",
+                journal.pair_id
+            );
+            return Err(self.custody_miss(&pair, &journal.pair_id, e, &why));
         }
         // The target, measured now rather than remembered. The walk
         // isn't free, but `git status` above already rehashed the
@@ -1279,16 +1354,9 @@ impl LeaseStore {
                     .map_err(Miss::Fatal)?;
                 return Err(Miss::Recovered(note));
             }
-            Err(e) if e.starts_with("setup-timeout") => return Err(Miss::Fatal(e)),
             Err(e) => {
-                let note = self
-                    .quarantine_note(
-                        &pair,
-                        &journal.pair_id,
-                        &format!("{} target couldn't be measured ({e})", journal.pair_id),
-                    )
-                    .map_err(Miss::Fatal)?;
-                return Err(Miss::Recovered(note));
+                let why = format!("{} target couldn't be measured ({e})", journal.pair_id);
+                return Err(self.custody_miss(&pair, &journal.pair_id, e, &why));
             }
         };
         let previous = journal.commit.clone();
@@ -1334,17 +1402,11 @@ impl LeaseStore {
             );
             setup.checkout_ms = elapsed_ms(at);
             if let Err(e) = moved {
-                let note = self
-                    .quarantine_note(
-                        &pair,
-                        &journal.pair_id,
-                        &format!(
-                            "checkout-target-lease-delta: {} delta failed ({e})",
-                            journal.pair_id
-                        ),
-                    )
-                    .map_err(Miss::Fatal)?;
-                return Err(Miss::Recovered(note));
+                let why = format!(
+                    "checkout-target-lease-delta: {} delta failed ({e})",
+                    journal.pair_id
+                );
+                return Err(self.custody_miss(&pair, &journal.pair_id, e, &why));
             }
         } else {
             // A rerun of the commit, which isn't necessarily a rerun of
@@ -1375,17 +1437,11 @@ impl LeaseStore {
             .and_then(|()| verify_refs(&checkout, &req.commit, &wanted, req.deadline));
         setup.verify_ms += elapsed_ms(at);
         if let Err(e) = proved {
-            let note = self
-                .quarantine_note(
-                    &pair,
-                    &journal.pair_id,
-                    &format!(
-                        "checkout-target-lease-delta: {} didn't prove after its delta ({e})",
-                        journal.pair_id
-                    ),
-                )
-                .map_err(Miss::Fatal)?;
-            return Err(Miss::Recovered(note));
+            let why = format!(
+                "checkout-target-lease-delta: {} didn't prove after its delta ({e})",
+                journal.pair_id
+            );
+            return Err(self.custody_miss(&pair, &journal.pair_id, e, &why));
         }
         Ok(CheckoutTargetLease {
             checkout,
