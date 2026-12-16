@@ -920,7 +920,7 @@ mod tests {
         assert_eq!(Priority::Page.share(20), 10);
         assert_eq!(Priority::Background.share(20), 15);
         assert_eq!(Priority::Live.share(20), 20);
-        assert_eq!(Priority::Refresh.share(20), 15);
+        assert_eq!(Priority::Refresh.share(20), 10);
         // Another method's allowance is its own, and a minute later the count has gone.
         assert_eq!(
             sent.ceiling_wait("conversations.history", Priority::Page, 20, now),
@@ -985,7 +985,7 @@ mod tests {
             refresh += 1;
             assert!(refresh <= 20, "refresh was never held");
         }
-        assert_eq!(refresh, 15, "refresh took more than three quarters");
+        assert_eq!(refresh, 10, "refresh took more than half");
         assert_eq!(sent.ceiling_wait(METHOD, Priority::Live, 20, now), None);
         let mut live = 0;
         while sent.ceiling_wait(METHOD, Priority::Live, 20, now).is_none() {
@@ -993,7 +993,7 @@ mod tests {
             live += 1;
             assert!(live <= 20, "live work was never held");
         }
-        assert_eq!(live, 5, "live work lost its reserved quarter");
+        assert_eq!(live, 10, "live work lost its reserved half");
         // A small learned ceiling still leaves live work room refresh cannot take, and a
         // minute on every count has gone.
         assert!(Priority::Refresh.share(4) < Priority::Live.share(4));

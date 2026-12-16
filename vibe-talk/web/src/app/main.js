@@ -9453,13 +9453,6 @@ const welcome = createWelcome({
   },
   landOnChannel: () => landOnChannel(),
 });
-// `#3226`: delivery state, re-read while the page stands. A banner drawn once
-// at sign-in would outlive the repair, and a tail that dies at noon would
-// never be named at all.
-setInterval(async () => {
-  if (!token() || document.hidden) return;
-  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }
-}, 30_000);
 el("welcome-start").addEventListener("click", () => welcome.dismiss());
 el("welcome-copy-config").addEventListener("click", () => void welcome.copyConfig());
 el("welcome-check-again").addEventListener("click", () => void welcome.recheck());
@@ -11351,3 +11344,10 @@ application.track(mountListGestures({
 // were tracked as the wiring mounted them, and the start acts are the first drawing and sign-in.
 application.mount();
 application.start();
+// `#3226`: delivery state, re-read while the page stands. A banner drawn once
+// at sign-in would outlive the repair, and a tail that dies at noon would
+// never be named at all.
+if (typeof setInterval === "function") setInterval(async () => {
+  if (!token() || document.hidden) return;
+  try { renderPushDelivery(await readClientConfig()); } catch (_error) { /* the next read says */ }
+}, 30_000);

@@ -1273,13 +1273,20 @@ pub async fn client_config(
         uptime_seconds: Some(crate::build_info::uptime_seconds()),
         live_poll_seconds,
         live_delivery: live_delivery(&state, live_poll_seconds),
-        push_delivery: Some(crate::contract::PushDelivery {
-            tail_configured: state.config.ingest.tail_enabled(),
-            tail_running: state.live.tail_running(),
-            last_stream_record_ms: state.live.last_stream_record_ms(),
-            last_bridge_record_ms: state.live.last_bridge_record_ms(),
-            poll_seconds: live_poll_seconds,
-        }),
+        // Only where push is expected: an ingest token says an adapter may
+        // publish here. A fake or Discord-only server never promised push,
+        // and a red banner there is noise that breaks its own layout.
+        push_delivery: state
+            .config
+            .ingest
+            .enabled()
+            .then_some(crate::contract::PushDelivery {
+                tail_configured: state.config.ingest.tail_enabled(),
+                tail_running: state.live.tail_running(),
+                last_stream_record_ms: state.live.last_stream_record_ms(),
+                last_bridge_record_ms: state.live.last_bridge_record_ms(),
+                poll_seconds: live_poll_seconds,
+            }),
         channel_registration_supported: state.chat.supports_channel_registration(),
         channel_discovery_supported: state.chat.supports_channel_discovery(),
         upstream_read_mark_supported: state.chat.supports_upstream_read_mark(),

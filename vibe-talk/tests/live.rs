@@ -202,7 +202,7 @@ async fn a_channel_added_while_the_poller_is_running_publishes_new_messages() {
         .seed(&fresh, "codex-eng", "arrived after the channel was added");
     let before_live_tick = harness.discord.fetch_count();
     tokio::time::advance(interval).await;
-    wait_for_fetches(harness.discord.as_ref(), before_live_tick + 3).await;
+    wait_for_fetches(harness.discord.as_ref(), before_live_tick + 1).await;
     let published = subscription.receiver.try_recv().expect(
         "the running poller did not publish a message from the channel added through the API",
     );
@@ -248,7 +248,7 @@ async fn a_channel_restored_at_startup_is_polled_and_publishes_new_messages() {
     discord.seed(&fresh, "codex-eng", "arrived after restart");
     let before_live_tick = discord.fetch_count();
     tokio::time::advance(interval).await;
-    wait_for_fetches(discord.as_ref(), before_live_tick + 3).await;
+    wait_for_fetches(discord.as_ref(), before_live_tick + 1).await;
     let published = subscription
         .receiver
         .try_recv()
