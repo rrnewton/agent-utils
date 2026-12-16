@@ -1488,9 +1488,9 @@ impl SetupTimings {
 /// The git phases of `materialise`, filled as far as it got.
 #[derive(Default)]
 pub(crate) struct GitTimings {
-    clone_ms: u64,
-    checkout_ms: u64,
-    verify_ms: u64,
+    pub(crate) clone_ms: u64,
+    pub(crate) checkout_ms: u64,
+    pub(crate) verify_ms: u64,
 }
 
 fn elapsed_ms(at: Instant) -> u64 {
@@ -1996,8 +1996,8 @@ fn prepare(
 /// Clone and verify an exact bundle already on disk: HEAD, tree, and
 /// cleanliness, shared by the pull worker and the HTCondor wrapper so
 /// a transferred bundle is judged exactly as a fetched one. The three
-/// git phases are timed as far as they got, failure included; the
-/// HTCondor caller ignores them. Same hardened `git()` and the same
+/// git phases are timed as far as they got, failure included, and
+/// both callers record them. Same hardened `git()` and the same
 /// verification on every attempt, cache hit or miss.
 pub(crate) fn materialise(
     job: &Job,

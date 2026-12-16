@@ -982,8 +982,11 @@ word is `none`, `off`, `hit`, `miss`, or `bypass`, `fetch` includes any
 single-flight wait for a concurrent attempt fetching the same bundle, and
 `hash` is every SHA-256 pass setup made. The same figures also ride as
 bounded `attempts[].timings`, with run and collection absent until those
-phases happen; refusals keep none and HTCondor returns no
-timings. Timings are always on, so a worker with the cache off is
+phases happen, and refusals keep none. HTCondor attempts carry the same
+shape from the wrapper, except that `fetch` is reading the bundle
+HTCondor already transferred and the cache word is always `off` for one,
+since an execute node has no bundle cache and the transfer itself stays
+unmeasured. Timings are always on, so a worker with the cache off is
 the baseline and flipping one config key on the same binary is the
 comparison; clone is usually the larger phase, and no checkout or bare
 cache exists yet.

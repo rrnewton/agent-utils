@@ -135,13 +135,35 @@ any submitter and profile. The demo's ALLOW_WRITE is that shape.
 
 ## Mapping and data path
 
-Durable farmd record first, then `condor_submit -terse` (a repeat key
-never duplicates it, but a crash or timeout after the schedd accepted and
-before the id was recorded leaves a live unmapped job: it stays named
-unconfirmed and `cancel` refuses rather than hiding it); cluster/proc live only in the coordinator's private record.
+Durable farmd record first, then `condor_submit -terse`; cluster/proc live
+only in the coordinator's private record. A crash or timeout after the
+schedd accepted and before the id was recorded leaves the record
+unconfirmed with its reason (a spool failure records one too), and the
+next read, repeat, or cancel asks the schedd by `+FarmdJobId` and adopts
+the one matching job, so cancel really cancels it. Several matches
+refuse as `scheduler-ambiguous-submission` without picking a winner,
+since both jobs write one spool. No match refuses a repeat as
+`scheduler-submit-unconfirmed` with the stored reason, and farmd won't
+resubmit it: absence now doesn't prove the job never ran, because it may
+have run and been purged, its transaction may not have landed yet, or the
+config may now name another schedd. A person decides whether that work
+runs again, under a new idempotency key.
 Profile/class/network and labels are `member(...)` requirements over startd
 attributes; classes also set job priority. `condor_q -json` ads join the
-record on every read: idle/held is queued (hold reason named), running/
+record on every read, in one batched constraint query for every job the
+verb needs, fetched before the transaction lock rather than one serial
+query per job under it. The constraint names the FarmdJobIds and each
+recorded cluster.proc besides, so an ad naming somebody else still
+refuses as `scheduler-protocol` instead of looking gone. An ad only
+reconciles the record it was fetched for: a job that appeared or changed
+while the query was in flight comes back unreconciled and named as such,
+never terminalised on a missing ad, and `cancel` refuses
+`scheduler-record-changed` rather than acting on one. A failed batch
+fails the whole verb by the tool's name with nothing mutated; there's no
+serial fallback, and a queue large enough to overflow the tool's
+arguments or capped output refuses by name until pagination exists.
+Terminal records and confirmed repeats need no query at all. Idle/held is
+queued (hold reason named), running/
 transferring/suspended is running, `NumJobStarts` counts only starts
 already ended -- 0 throughout the first start, in the schedd ad and the
 starter's `.job.ad` alike, on HTCondor 26.1.0 and 25.0.15 both -- so a
@@ -165,9 +187,28 @@ the capped log into the coordinator spool. No execute box holds a CAS
 credential. At first observation the coordinator spends the attempt in the
 persisted upload ledger, verifies bundle and files against declaration and
 quota, and only then promotes whole objects to `cas/objects/<sha256>` with
-a manifest beside them. Input bundles are CAS objects too, transferred
-natively and hash/HEAD/tree-verified on the box. `collect` hash-checks
-every artifact it writes.
+a manifest beside them. The fence it spends comes from its own record, the
+generation the schedd's count established, never from the worker's intent,
+so an intent naming another generation refuses as `stale-generation` and
+spends nothing; a restored verified upload gets the same check. Input
+bundles are CAS objects too, transferred natively and
+hash/HEAD/tree-verified on the box. `collect` hash-checks every artifact
+it writes.
+
+Attempt timings come back in the reference worker's shape: typed
+`attempts[].timings` beside the bounded setup suffix in the reason, setup
+alone for a setup fault (the intermediate attempt a requeue ingests
+included), run and collection once those phases happen, and nothing for a
+refusal before setup ran. Two phases aren't quite the reference's,
+because HTCondor transferred the bundle before the wrapper existed.
+`fetch_ms` is therefore the wrapper reading that file rather than the
+network, `cache` is always `off` for a bundle since an execute node has
+no bundle cache, and the transfer itself stays unmeasured. The
+coordinator keeps only numbers inside the shared bounds and phases the
+outcome can carry, so absurd figures from an untrusted box drop instead
+of losing a verified result. A result an older wrapper wrote, without
+the field, still parses; upgrade the coordinator before the wrappers,
+because an older coordinator refuses a result that carries timings.
 
 `farmd health --backend-config FILE` is the read-only tray snapshot
 (USER_GUIDE.md, Health and tray polling): coordinator records as last
@@ -175,7 +216,9 @@ reconciled, with no lock taken and nothing created, a capped CAS and log
 scan (spool excluded), then one `condor_status` given only the remaining
 health deadline, which is also checked inside the record, storage, and
 ad loops (records capped in count and size). It never calls `condor_q`,
-reconciles, or promotes an upload, and it degrades by name while any
+reconciles, or promotes an upload — the client verbs batch their query
+now, but health still won't mutate a record or spend its deadline on a
+schedd — and it degrades by name while any
 job is non-terminal. An ambiguous node drops out of its worker counts
 without being named there; naming it is a health-schema change of its
 own, and `queue` carries the name meanwhile.
@@ -198,7 +241,7 @@ own, and `queue` carries the name meanwhile.
    sets do not exist here, so governed boxes and cpuset profiles run no
    HTCondor job. Partitionable slots are whole CPUs (the container quota
    is still exact); exclusive jobs and non-safe-id labels refuse.
-4. **Setup retries, live-unverified; no submit adoption.** Since 0.8.0
+4. **Setup retries and submit adoption, live-unverified.** Since 0.8.0
    (#3068 htcondor-setup-retry) a written `could_not_run` -- veto, absent
    profile, governor, cpuset/device-unproven, admission refusal, unknown
    starts, bad transfer -- exits the wrapper 75 and the same cluster
@@ -232,16 +275,23 @@ own, and `queue` carries the name meanwhile.
    can still re-run one, bounded as before. Mixed versions degrade
    safely by reasoning, not observation -- a new coordinator with an
    old always-zero wrapper is the old terminal behaviour, an old
-   coordinator reading a sentinel exit still reads the result; retry
-   needs both new. **Live pool unverified:** the fake schedd applies the
-   manual's restart count to the fields parsed from the emitted
-   `job.sub`, which catches wiring drift and proves nothing about
-   HTCondor's own evaluation, transfer timing, or holds; a demo run is
-   the follow-up proof, ideally before calling this shareable. An
-   unconfirmed submission is still not adopted back by `FarmdJobId`
-   query; the operator reconciles it, and health therefore reports
-   `last-reconciled` jobs until a batched live query is proven against a
-   real pool. Queue-depth quotas, retention and pruning (records, spool,
+   coordinator reading a sentinel exit still reads the result, though
+   one older than the timings field refuses a result that carries it;
+   retry needs both new, and the coordinator goes first. **Live pool
+   unverified:** the fake schedd applies the manual's restart count to
+   the fields parsed from the emitted `job.sub`, and it recognises the
+   batched constraint narrowly and really applies it, which catches
+   wiring drift and proves nothing about HTCondor's own evaluation. A
+   demo run still owes the restart count, transfer timing, and holds,
+   plus what a real `condor_q -constraint` does with
+   `member(FarmdJobId, {...})` ORed against recorded clusters, with a
+   job carrying no FarmdJobId at all, and with a submit transaction
+   whose client died before the reply. Adoption, the zero-match refusal,
+   and the one-query queue are fake-schedd tested only. Health reports
+   `last-reconciled` jobs by design rather than for want of a query,
+   and there's still no verb to abandon an unconfirmed record a person
+   has settled, so health keeps counting it. Queue-depth quotas,
+   retention and pruning (records, spool,
    `leave_in_queue` jobs), and aged-job protection are the schedd's or
    nobody's.
 5. **One submitter per coordinator**, no enrollment automation: keys,

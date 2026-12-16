@@ -177,6 +177,12 @@ struct WrapperResult {
     missing_outputs: Vec<String>,
     upload: Option<OneUploadIntent>,
     log_truncated: bool,
+    /// Phase timings, when input setup ran. Defaulted so a result an
+    /// older wrapper wrote still parses; a newer wrapper's result
+    /// needs a coordinator this new, which is why the coordinator
+    /// upgrades first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timings: Option<AttemptTimings>,
 }
 
 /// The transferred job envelope: the record and coordinator caps.
@@ -685,8 +691,9 @@ impl HtCondorScheduler {
     }
 
     /// Health sections, read-only: records as last reconciled (no
-    /// lock, no `condor_q`, no reconcile or promotion — no batched
-    /// live query is proven in this tree), the CAS scan, then one
+    /// lock, no `condor_q`, no reconcile or promotion: the client
+    /// verbs batch their query, health still won't mutate or spend
+    /// its deadline on one), the CAS scan, then one
     /// `condor_status` given only the time remaining. The deadline
     /// is checked inside the record, storage, and ad loops, and
     /// records are capped in count and size. An absent state
@@ -1019,26 +1026,196 @@ fn close_attempt(job: &mut Job, outcome: &str, reason: &str) {
     }
 }
 
+/// One batched `condor_q` answer, fetched before the transaction lock
+/// and judged under it (#3138 htcondor-submit-adoption). `queried`
+/// holds a fingerprint of every record the constraint named, because
+/// an absent ad only means "gone" for a job somebody actually asked
+/// about, and a present one only describes the record as it stood
+/// when the query went out.
+#[derive(Default)]
+struct ScheddAds {
+    queried: HashMap<String, String>,
+    ads: Vec<Value>,
+    /// Ad indexes by FarmdJobId and by cluster.proc, built once, so
+    /// judging a queue isn't a scan of every ad per record.
+    by_id: HashMap<String, Vec<usize>>,
+    by_cluster: HashMap<(u64, u64), Vec<usize>>,
+}
+
+/// What the fetched ads say about one record, once the record under
+/// the lock has been compared with the one that was queried.
+enum ScheddJob {
+    /// The record appeared or changed while the query was in flight,
+    /// so this read has no ad it may apply. Never terminalised.
+    NotQueried,
+    /// No schedd job carries this unconfirmed record's FarmdJobId.
+    Unconfirmed,
+    /// The recorded schedd job is gone and nothing else claims the id.
+    Gone,
+    /// The one ad to reconcile, with the mapping to persist first
+    /// when the record was unconfirmed and this ad adopted it.
+    Ad {
+        ad: Value,
+        adopt: Option<(u64, u64)>,
+    },
+}
+
+/// An explanation, and whether an ad was actually reconciled to get
+/// it. Reads may return a fresher unreconciled record; cancel won't
+/// act on one.
+struct Reconciled {
+    explain: String,
+    reconciled: bool,
+}
+
+fn record_fingerprint(rec: &Record) -> String {
+    sha256_hex(serde_json::to_string(rec).unwrap().as_bytes())
+}
+
+impl ScheddAds {
+    fn new(queried: HashMap<String, String>, ads: Vec<Value>) -> Self {
+        let (mut by_id, mut by_cluster) = (HashMap::new(), HashMap::new());
+        for (i, ad) in ads.iter().enumerate() {
+            if let Some(id) = ad["FarmdJobId"].as_str() {
+                by_id.entry(id.to_string()).or_insert_with(Vec::new).push(i);
+            }
+            if let (Some(c), Some(p)) = (ad["ClusterId"].as_u64(), ad["ProcId"].as_u64()) {
+                by_cluster.entry((c, p)).or_insert_with(Vec::new).push(i);
+            }
+        }
+        Self {
+            queried,
+            ads,
+            by_id,
+            by_cluster,
+        }
+    }
+    fn classify(&self, rec: &Record) -> Result<ScheddJob, String> {
+        if self.queried.get(&rec.job.id) != Some(&record_fingerprint(rec)) {
+            return Ok(ScheddJob::NotQueried);
+        }
+        let pick = |at: Option<&Vec<usize>>| -> Vec<&Value> {
+            at.map(|v| v.iter().map(|i| &self.ads[*i]).collect())
+                .unwrap_or_default()
+        };
+        let mine = pick(self.by_id.get(&rec.job.id));
+        if mine.len() > 1 {
+            // Both jobs write one spool, whichever one the record
+            // names, so there's no honest winner to pick here.
+            return Err(format!(
+                "scheduler-ambiguous-submission: {} schedd jobs carry FarmdJobId {}; farmd won't pick a winner, so remove or reconcile the extras on the schedd and read the job again",
+                mine.len(),
+                rec.job.id
+            ));
+        }
+        let Some(cluster) = rec.cluster else {
+            let Some(ad) = mine.first() else {
+                return Ok(ScheddJob::Unconfirmed);
+            };
+            let (Some(c), Some(p)) = (
+                ad["ClusterId"].as_u64().filter(|c| *c > 0),
+                ad["ProcId"].as_u64(),
+            ) else {
+                return Err(format!(
+                    "scheduler-protocol: schedd ad for {} has no usable ClusterId/ProcId ({:?}/{:?})",
+                    rec.job.id, ad["ClusterId"], ad["ProcId"]
+                ));
+            };
+            return Ok(ScheddJob::Ad {
+                ad: (*ad).clone(),
+                adopt: Some((c, p)),
+            });
+        };
+        let at = pick(self.by_cluster.get(&(cluster, rec.proc_id)));
+        match at.as_slice() {
+            [ad] if ad["FarmdJobId"].as_str() == Some(rec.job.id.as_str()) => Ok(ScheddJob::Ad {
+                ad: (*ad).clone(),
+                adopt: None,
+            }),
+            [ad] => Err(format!(
+                "scheduler-protocol: schedd ad for {} names {:?}",
+                rec.job.id, ad["FarmdJobId"]
+            )),
+            [] if mine.is_empty() => Ok(ScheddJob::Gone),
+            [] => Err(format!(
+                "scheduler-ambiguous-submission: the recorded schedd job for {} is gone, but another job carries FarmdJobId {}; farmd won't terminalise the record or adopt the stranger, so reconcile the schedd and read the job again",
+                rec.job.id, rec.job.id
+            )),
+            _ => Err(format!(
+                "scheduler-protocol: {} schedd ads sit at the recorded cluster.proc for {}",
+                at.len(),
+                rec.job.id
+            )),
+        }
+    }
+}
+
 impl HtCondorScheduler {
-    fn job_ad(&self, rec: &Record) -> Result<Option<Value>, String> {
+    /// Every needed ad in one `condor_q`, before the caller takes the
+    /// lock. A serial query per job under the lock could spend the
+    /// command timeout on each one, so concurrent verbs timed out on
+    /// the lock exactly when an operator wanted them. The constraint
+    /// names the FarmdJobIds, which is what makes adoption possible,
+    /// and ORs in each recorded cluster.proc besides: by id alone an
+    /// ad that names somebody else would simply look gone, and the
+    /// `scheduler-protocol` refusal would be lost. Job ids are safe
+    /// ids, so nothing here can break out of the expression.
+    ///
+    /// A failed batch fails the whole verb by the tool's own name.
+    /// Falling back to serial queries would put the lock hold back,
+    /// mask a schedd that won't answer, and could reconcile half a
+    /// queue before giving up; this way a failed fetch has mutated
+    /// nothing. The price is one ceiling the serial shape hadn't got:
+    /// a queue large enough to overflow the tool's argv or its capped
+    /// output refuses by name instead of grinding through, and no
+    /// pagination is built yet. Nothing needed means no call at all,
+    /// so terminal records still read with the schedd down.
+    fn fetch_ads(&self, records: &[&Record]) -> Result<ScheddAds, String> {
+        if records.is_empty() {
+            return Ok(ScheddAds::default());
+        }
+        let ids: Vec<String> = records
+            .iter()
+            .map(|r| format!("\"{}\"", r.job.id))
+            .collect();
+        let mut constraint = format!("member(FarmdJobId, {{{}}})", ids.join(", "));
+        for rec in records {
+            if let Some(cluster) = rec.cluster {
+                constraint.push_str(&format!(
+                    " || (ClusterId == {cluster} && ProcId == {})",
+                    rec.proc_id
+                ));
+            }
+        }
         let mut args = self.schedd_args();
         args.extend([
-            format!("{}.{}", rec.cluster.unwrap_or(0), rec.proc_id),
+            "-constraint".into(),
+            constraint,
             "-json".into(),
             "-attributes".into(),
             "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId".into(),
         ]);
-        let ads = self.tool_json("condor_q", &args)?;
-        let Some(ad) = ads.into_iter().next() else {
-            return Ok(None);
-        };
-        if ad["FarmdJobId"].as_str() != Some(rec.job.id.as_str()) {
-            return Err(format!(
-                "scheduler-protocol: schedd ad for {} names {:?}",
-                rec.job.id, ad["FarmdJobId"]
-            ));
-        }
-        Ok(Some(ad))
+        Ok(ScheddAds::new(
+            records
+                .iter()
+                .map(|r| (r.job.id.clone(), record_fingerprint(r)))
+                .collect(),
+            self.tool_json("condor_q", &args)?,
+        ))
+    }
+    /// The ads one named job needs, or none when the snapshot says the
+    /// schedd can't help: absent, another submitter's, or terminal.
+    /// The caller re-finds the record under the lock either way, so a
+    /// job that appears in the window lands as unqueried, not gone.
+    fn fetch_job(&self, job_id: &str) -> Result<ScheddAds, String> {
+        let snapshot = self.records()?;
+        let needed: Vec<&Record> = snapshot
+            .iter()
+            .filter(|r| {
+                r.job.id == job_id && r.job.submitter == self.cfg.submitter && !r.job.terminal()
+            })
+            .collect();
+        self.fetch_ads(&needed)
     }
 
     /// Verify and promote the one upload, or refuse it whole. The
@@ -1049,6 +1226,27 @@ impl HtCondorScheduler {
         intent: OneUploadIntent,
         worker: &str,
     ) -> Result<Vec<Artifact>, String> {
+        // The fence is the coordinator's own record, never the
+        // worker's claim, as quarantine.rs instructs: reconcile
+        // established this generation from the schedd's count before
+        // finish ran. Building it from intent.generation, and then
+        // reporting that same value as current, compared the claim
+        // with itself and would have spent generation 99. The check
+        // sits up here besides because a restored verified upload
+        // never reaches receive(), so its persisted state alone
+        // would otherwise promote it.
+        let current_generation = rec
+            .job
+            .attempts
+            .last()
+            .map(|a| a.generation)
+            .ok_or("upload-not-fenced: the record holds no attempt to fence against")?;
+        if intent.generation != current_generation {
+            return Err(format!(
+                "stale-generation: upload for generation {}, current {current_generation}",
+                intent.generation
+            ));
+        }
         let spool_bundle = self.spool(&rec.job.id).join("farmd-upload.bin");
         let len = std::fs::metadata(&spool_bundle)
             .map(|m| m.len())
@@ -1101,7 +1299,7 @@ impl HtCondorScheduler {
             }
             None => {
                 let attempt =
-                    FencedAttempt::new(Trust::Untrusted, &rec.job.id, intent.generation, worker)?;
+                    FencedAttempt::new(Trust::Untrusted, &rec.job.id, current_generation, worker)?;
                 ledger.issue(
                     &attempt,
                     &decls,
@@ -1149,7 +1347,7 @@ impl HtCondorScheduler {
         }
         if upload.state() == "issued" {
             let received = upload.receive(QuarantineArrival {
-                current_generation: intent.generation,
+                current_generation,
                 // The bundle was already in the spool when the
                 // capability was minted, so a restored upload is
                 // not made late by the restart that verifies it.
@@ -1229,9 +1427,24 @@ impl HtCondorScheduler {
         })
     }
 
+    /// Keep the wrapper's timings on the attempt they measured, once
+    /// that attempt is closed. An untrusted box can lie inside the
+    /// bounds, so the bounds are the whole check and absurd numbers
+    /// drop: timings are accounting, and refusing a verified result
+    /// over them would lose real work to a bad clock. Phases the
+    /// outcome can't carry drop the same way, which is what keeps a
+    /// could-not-run from claiming a payload ran.
+    fn keep_timings(job: &mut Job, timings: Option<AttemptTimings>, outcome: &str) {
+        if let (Some(t), Some(a)) = (timings, job.attempts.last_mut()) {
+            if t.valid_for(Some(outcome)) {
+                a.timings = Some(t);
+            }
+        }
+    }
+
     /// Close the open attempt from a transferred `could_not_run`
-    /// result for exactly its generation -- outcome and reason
-    /// only, never its upload (#3068 htcondor-setup-retry).
+    /// result for exactly its generation -- outcome, reason, and
+    /// setup timings, never its upload (#3068 htcondor-setup-retry).
     /// `ON_EXIT` transfers on a job's own exit, so a requeued
     /// setup fault arrives here; no such result (eviction, dead
     /// wrapper, unknown starts generation 0, a result for
@@ -1258,6 +1471,7 @@ impl HtCondorScheduler {
             "could_not_run",
             &truncate_str(&clean_text(&r.reason), 4000),
         );
+        Self::keep_timings(&mut rec.job, r.timings, "could_not_run");
         true
     }
 
@@ -1321,6 +1535,14 @@ impl HtCondorScheduler {
         );
         let mut missing = r.missing_outputs.clone();
         let mut exit_code = r.exit_code;
+        // Only this start's own timings: an extra start ran nothing,
+        // and a spool result for another generation measured that
+        // attempt, not this one.
+        let timings = if starts <= rec.job.spec.max_attempts && r.generation == generation {
+            r.timings.clone()
+        } else {
+            None
+        };
         if starts > rec.job.spec.max_attempts {
             // periodic_remove only evaluates periodically, so the
             // wrapper is the bound (it runs nothing past the max);
@@ -1388,30 +1610,63 @@ impl HtCondorScheduler {
         rec.job.missing_outputs = missing;
         rec.job.result_reason = Some(truncate_str(&reason, 4000));
         close_attempt(&mut rec.job, &outcome, &reason);
+        // After the close, and judged on the final outcome: an upload
+        // refusal turns success into failure without un-running the
+        // payload, while an open attempt may carry no timings at all.
+        Self::keep_timings(&mut rec.job, timings, &outcome);
         rec.job.updated_ms = now;
     }
 
-    /// Join one record with its schedd ad and persist the result.
-    /// Terminal records never re-query: farmd's record is final, the
-    /// schedd's `leave_in_queue` copy is retention for the operator.
-    fn reconcile(&self, rec: &mut Record) -> Result<String, String> {
-        if rec.job.terminal() {
-            return Ok(format!(
+    /// Join one record with the ad fetched for it and persist the
+    /// result, under the lock. Terminal records never re-query:
+    /// farmd's record is final, the schedd's `leave_in_queue` copy is
+    /// retention for the operator, and a record that turned terminal
+    /// while the query was in flight discards its ad the same way.
+    fn reconcile(&self, rec: &mut Record, fetched: &ScheddAds) -> Result<Reconciled, String> {
+        let ended = |rec: &Record| Reconciled {
+            explain: format!(
                 "{}: {}",
                 rec.job.state,
                 rec.job.result_reason.as_deref().unwrap_or("")
-            ));
-        }
-        if rec.cluster.is_none() {
-            return Ok(format!(
-                "queued: submission not confirmed ({})",
-                rec.submit_error
-                    .as_deref()
-                    .unwrap_or("no schedd job recorded")
-            ));
+            ),
+            reconciled: true,
+        };
+        if rec.job.terminal() {
+            return Ok(ended(rec));
         }
         let now = now_ms();
-        let Some(ad) = self.job_ad(rec)? else {
+        let ad = match fetched.classify(rec)? {
+            ScheddJob::NotQueried => {
+                return Ok(Reconciled {
+                    explain: format!(
+                        "{}: the record changed or appeared during the schedd query; this read didn't reconcile it",
+                        rec.job.state
+                    ),
+                    reconciled: false,
+                })
+            }
+            ScheddJob::Unconfirmed => {
+                return Ok(Reconciled {
+                    explain: format!(
+                        "queued: submission not confirmed ({})",
+                        unconfirmed_reason(rec)
+                    ),
+                    reconciled: true,
+                })
+            }
+            ScheddJob::Ad { ad, adopt } => {
+                if let Some((cluster, proc_id)) = adopt {
+                    // Persist the mapping before judging the ad, so a
+                    // crash here leaves a confirmed job rather than
+                    // an unconfirmed one somebody has to rediscover.
+                    rec.cluster = Some(cluster);
+                    rec.proc_id = proc_id;
+                    rec.submit_error = None;
+                    self.save(rec)?;
+                }
+                ad
+            }
+            ScheddJob::Gone => {
             // Gone from the schedd: a cancel landing, or somebody
             // else's removal. Either way no result will arrive.
             if rec.job.attempts.iter().any(|a| a.outcome.is_none()) {
@@ -1430,7 +1685,8 @@ impl HtCondorScheduler {
             }
             rec.job.updated_ms = now;
             self.save(rec)?;
-            return self.reconcile(rec);
+            return Ok(ended(rec));
+            }
         };
         let worker = ad["MachineAttrFarmNode0"]
             .as_str()
@@ -1575,7 +1831,10 @@ impl HtCondorScheduler {
         };
         rec.job.updated_ms = now;
         self.save(rec)?;
-        Ok(explain)
+        Ok(Reconciled {
+            explain,
+            reconciled: true,
+        })
     }
     fn find(&self, records: Vec<Record>, id: &str) -> Result<Record, String> {
         let rec = records
@@ -1587,6 +1846,55 @@ impl HtCondorScheduler {
         }
         Ok(rec)
     }
+    /// The spool for a recorded job: envelope, input, the refusing
+    /// placeholder, and the submit file. One fallible step, so submit
+    /// can record why it failed instead of leaving a blank reason.
+    fn write_spool(&self, rec: &Record, input_blob: &[u8]) -> Result<PathBuf, String> {
+        let spool = self.spool(&rec.job.id);
+        std::fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
+        atomic_write(
+            &spool.join("farmd-job.json"),
+            serde_json::to_string_pretty(&Transfer {
+                schema: TRANSFER_SCHEMA.into(),
+                job: rec.job.clone(),
+                log_cap_bytes: self.cfg.log_cap_bytes,
+                upload_quota_bytes: self.cfg.upload_quota_bytes,
+                upload_quota_files: self.cfg.upload_quota_files,
+            })
+            .unwrap()
+            .as_bytes(),
+        )?;
+        if !input_blob.is_empty() {
+            atomic_write(&spool.join("farmd-input.bundle"), input_blob)?;
+        }
+        // The executable HTCondor transfers is a refusal, not a
+        // command: without the farmd wrapper installed, nothing runs.
+        atomic_write(
+            &spool.join("farmd-placeholder"),
+            b"#!/bin/sh\necho 'farmd: USER_JOB_WRAPPER is not the farmd wrapper; refusing' >&2\nexit 97\n",
+        )?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                spool.join("farmd-placeholder"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        atomic_write(
+            &spool.join("job.sub"),
+            self.submit_text(&rec.job, input_blob.len() as u64)
+                .as_bytes(),
+        )?;
+        Ok(spool)
+    }
+}
+
+/// Why an unconfirmed record got that way, as recorded at the time.
+fn unconfirmed_reason(rec: &Record) -> &str {
+    rec.submit_error
+        .as_deref()
+        .unwrap_or("no schedd job recorded")
 }
 
 impl Scheduler for HtCondorScheduler {
@@ -1604,6 +1912,71 @@ impl Scheduler for HtCondorScheduler {
         if input_blob.len() as u64 > BLOB_CAP {
             return Err(format!("blob-too-large: {} bytes", input_blob.len()));
         }
+        let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
+        let mine = |r: &Record| {
+            r.job.submitter == self.cfg.submitter
+                && r.job.spec.idempotency_key == spec.idempotency_key
+        };
+        // Everything the schedd or the collector has to answer is
+        // asked before the lock. A repeat of an unconfirmed record
+        // needs its FarmdJobId query, a new job needs the worker view,
+        // and a confirmed repeat or a conflict needs neither, so a
+        // repeat no longer dies on a collector that won't answer.
+        // The lookup that decides anything is the one under the lock
+        // below; this snapshot only picks which question to ask.
+        let snapshot = self.records()?;
+        let (fetched, view) = match snapshot.iter().find(|r| mine(r)) {
+            Some(r)
+                if r.job.body_sha256 == body_sha256 && r.cluster.is_none() && !r.job.terminal() =>
+            {
+                (self.fetch_ads(&[r])?, None)
+            }
+            Some(_) => (ScheddAds::default(), None),
+            None => (ScheddAds::default(), Some(self.workers()?)),
+        };
+        let _lock = self.lock()?;
+        let mut all = self.records()?;
+        if let Some(r) = all.iter_mut().find(|r| mine(r)) {
+            if r.job.body_sha256 != body_sha256 {
+                return Err(format!(
+                    "idempotency-conflict: key {} already names {} with a different body",
+                    spec.idempotency_key, r.job.id
+                ));
+            }
+            if r.cluster.is_none() && !r.job.terminal() {
+                // The defect this fixes: the lookup never looked at
+                // the cluster, so a repeat after a failed submit
+                // returned duplicate success for a job that might not
+                // exist. Adoption reconciles the job that did land.
+                let done = self.reconcile(r, &fetched)?;
+                if r.cluster.is_none() {
+                    // Zero matches is not proof the job never ran. It
+                    // may have run and been purged, its transaction
+                    // may not have landed yet, or the config may now
+                    // name another schedd, and an intact spool
+                    // distinguishes none of those from a clean
+                    // refusal. Resubmitting could therefore rerun
+                    // work or race a second live job through one
+                    // spool, so the key stays refused by name and a
+                    // person decides whether the work runs again.
+                    return Err(if done.reconciled {
+                        format!(
+                            "scheduler-submit-unconfirmed: {} is recorded but no schedd job carries FarmdJobId {} ({}); farmd won't resubmit it, because absence now doesn't prove it never ran -- check the schedd, and submit under a new idempotency key if the work should run again",
+                            r.job.id,
+                            r.job.id,
+                            unconfirmed_reason(r)
+                        )
+                    } else {
+                        format!(
+                            "scheduler-submit-unconfirmed: {} is still unconfirmed ({}) and its record changed during the schedd query; repeat the submit to ask again",
+                            r.job.id,
+                            unconfirmed_reason(r)
+                        )
+                    });
+                }
+            }
+            return Ok(json!({"job": r.job, "duplicate": true}));
+        }
         // The whole view, ambiguity never an error: the fit guard
         // below runs only when no listed node is ambiguous. An
         // ambiguous node's claims cannot establish fit honestly, so
@@ -1615,25 +1988,19 @@ impl Scheduler for HtCondorScheduler {
         // price is stated: while any node is ambiguous a job that
         // fits nowhere queues instead of refusing by name, still
         // bounded by the job ad's inventory requirement.
-        let WorkerView {
+        let Some(WorkerView {
             workers,
             ambiguous_nodes,
-        } = self.workers()?;
-        let _lock = self.lock()?;
-        let all = self.records()?;
-        let body_sha256 = sha256_hex(serde_json::to_string(&spec).unwrap().as_bytes());
-        if let Some(r) = all.iter().find(|r| {
-            r.job.submitter == self.cfg.submitter
-                && r.job.spec.idempotency_key == spec.idempotency_key
-        }) {
-            if r.job.body_sha256 == body_sha256 {
-                return Ok(json!({"job": r.job, "duplicate": true}));
-            }
+        }) = view
+        else {
+            // The record the snapshot saw is gone under the lock, so
+            // no worker view was fetched and this verb won't invent
+            // one or query the collector while holding the lock.
             return Err(format!(
-                "idempotency-conflict: key {} already names {} with a different body",
-                spec.idempotency_key, r.job.id
+                "scheduler-record-changed: key {} named a job before the lock and names none now; repeat the submit",
+                spec.idempotency_key
             ));
-        }
+        };
         if ambiguous_nodes.is_empty()
             && !workers.is_empty()
             && !workers
@@ -1694,42 +2061,22 @@ impl Scheduler for HtCondorScheduler {
             upload: None,
         };
         self.save(&rec)?;
-        let spool = self.spool(&rec.job.id);
-        std::fs::create_dir_all(&spool).map_err(|e| e.to_string())?;
-        atomic_write(
-            &spool.join("farmd-job.json"),
-            serde_json::to_string_pretty(&Transfer {
-                schema: TRANSFER_SCHEMA.into(),
-                job: rec.job.clone(),
-                log_cap_bytes: self.cfg.log_cap_bytes,
-                upload_quota_bytes: self.cfg.upload_quota_bytes,
-                upload_quota_files: self.cfg.upload_quota_files,
-            })
-            .unwrap()
-            .as_bytes(),
-        )?;
-        if !input_blob.is_empty() {
-            atomic_write(&spool.join("farmd-input.bundle"), input_blob)?;
-        }
-        // The executable HTCondor transfers is a refusal, not a
-        // command: without the farmd wrapper installed, nothing runs.
-        atomic_write(
-            &spool.join("farmd-placeholder"),
-            b"#!/bin/sh\necho 'farmd: USER_JOB_WRAPPER is not the farmd wrapper; refusing' >&2\nexit 97\n",
-        )?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                spool.join("farmd-placeholder"),
-                std::fs::Permissions::from_mode(0o755),
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        atomic_write(
-            &spool.join("job.sub"),
-            self.submit_text(&rec.job, input_blob.len() as u64)
-                .as_bytes(),
-        )?;
+        // A spool failure is an unconfirmed submission with a reason,
+        // exactly like a failed condor_submit. Propagating it with `?`
+        // left submit_error blank, so every later read could only say
+        // that no schedd job was recorded.
+        let spool = match self.write_spool(&rec, input_blob) {
+            Ok(spool) => spool,
+            Err(e) => {
+                let why = format!("spool: {}", truncate_str(&clean_text(e.trim()), 500));
+                rec.submit_error = Some(why.clone());
+                self.save(&rec)?;
+                return Err(format!(
+                    "scheduler-submit-unconfirmed: {} is recorded but its spool could not be written: {why}",
+                    rec.job.id
+                ));
+            }
+        };
         let mut args = self.schedd_args();
         args.extend(["-terse".into(), "job.sub".into()]);
         let submitted = self.tool("condor_submit", &args, Some(&spool));
@@ -1767,20 +2114,35 @@ impl Scheduler for HtCondorScheduler {
         }
     }
     fn status(&self, job_id: &str) -> Result<Value, String> {
+        let fetched = self.fetch_job(job_id)?;
         let _lock = self.lock()?;
         let mut rec = self.find(self.records()?, job_id)?;
-        let explain = self.reconcile(&mut rec)?;
+        let explain = self.reconcile(&mut rec, &fetched)?.explain;
         Ok(json!({"job": rec.job, "explain": explain}))
     }
     fn queue(&self) -> Result<Value, String> {
         let view = self.workers()?;
+        let snapshot = self.records()?;
+        let needed: Vec<&Record> = snapshot
+            .iter()
+            .filter(|r| r.job.submitter == self.cfg.submitter && !r.job.terminal())
+            .collect();
+        let fetched = self.fetch_ads(&needed)?;
         let _lock = self.lock()?;
+        let mut records: Vec<Record> = self
+            .records()?
+            .into_iter()
+            .filter(|r| r.job.submitter == self.cfg.submitter)
+            .collect();
+        // Judged whole before anything persists, so one ambiguous or
+        // protocol-breaking ad can't leave half a queue reconciled
+        // behind a refusal.
+        for rec in records.iter().filter(|r| !r.job.terminal()) {
+            fetched.classify(rec)?;
+        }
         let mut jobs = Vec::new();
-        for mut rec in self.records()? {
-            if rec.job.submitter != self.cfg.submitter {
-                continue;
-            }
-            let explain = self.reconcile(&mut rec)?;
+        for rec in records.iter_mut() {
+            let explain = self.reconcile(rec, &fetched)?.explain;
             jobs.push(json!({"job": rec.job, "explain": explain}));
         }
         // Always present, empty list included: absent and none are
@@ -1789,26 +2151,43 @@ impl Scheduler for HtCondorScheduler {
                   "ambiguous_nodes": view.ambiguous_nodes}))
     }
     fn cancel(&self, job_id: &str) -> Result<Value, String> {
+        let fetched = self.fetch_job(job_id)?;
         let _lock = self.lock()?;
         let mut rec = self.find(self.records()?, job_id)?;
-        self.reconcile(&mut rec)?;
+        // Adoption happens in here, so a job whose id was never
+        // recorded gets really cancelled instead of refused.
+        let done = self.reconcile(&mut rec, &fetched)?;
         if rec.job.terminal() {
             return Err(format!(
                 "already-terminal: {} is {}",
                 rec.job.id, rec.job.state
             ));
         }
-        if rec.cluster.is_none() {
-            // condor_submit may have landed a job whose id was never
-            // recorded (crash, timeout, unparsable reply). Calling
-            // it cancelled would terminally hide a running job;
-            // adoption by FarmdJobId is not built (HTCONDOR.md).
+        if !done.reconciled {
+            // A read may hand back the fresher record, but condor_rm
+            // on an unreconciled one could remove a job that already
+            // completed and record a cancel that never happened.
             return Err(format!(
-                "scheduler-submit-unconfirmed: {} has no recorded schedd job to cancel; check the schedd for FarmdJobId {}",
-                rec.job.id, rec.job.id
+                "scheduler-record-changed: {} changed or appeared during the schedd query, so this cancel reconciled nothing; repeat it",
+                rec.job.id
+            ));
+        }
+        if rec.cluster.is_none() {
+            // Nothing carries the FarmdJobId now, which doesn't prove
+            // condor_submit never landed one. Calling it cancelled
+            // would terminally hide a job that may still appear.
+            return Err(format!(
+                "scheduler-submit-unconfirmed: {} has no recorded schedd job to cancel and none carries FarmdJobId {} ({}); check the schedd before treating it as gone",
+                rec.job.id,
+                rec.job.id,
+                unconfirmed_reason(&rec)
             ));
         }
         rec.job.cancel_requested = true;
+        // The one tool call still under the lock, deliberately: it's a
+        // mutation of the job this record just reconciled, and it's
+        // bounded by one command timeout rather than one per job.
+        // condor_submit stays there for the same reason.
         if let Some(cluster) = rec.cluster {
             let mut args = self.schedd_args();
             args.push(format!("{cluster}.{}", rec.proc_id));
@@ -1867,6 +2246,31 @@ impl Scheduler for HtCondorScheduler {
             json!({"job": job_id, "state": job.state, "out": out.display().to_string(),
                   "log_bytes": log.len(), "artifacts": job.artifacts, "missing_outputs": job.missing_outputs}),
         )
+    }
+}
+
+fn elapsed_ms(at: Instant) -> u64 {
+    u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The reference worker's bounded setup suffix, from the same typed
+/// figures, with the base truncated first so the bound can't cut the
+/// timings off. One vocabulary for both backends, since a reader
+/// shouldn't have to know which one ran the job.
+fn reason_with_timings(reason: &str, timings: &Option<AttemptTimings>) -> String {
+    match timings {
+        Some(t) => format!(
+            "{}; setup cache={} bytes={} fetch={}ms hash={}ms clone={}ms checkout={}ms verify={}ms",
+            truncate_str(reason, 3800),
+            t.cache,
+            t.bundle_bytes,
+            t.fetch_ms,
+            t.hash_ms,
+            t.clone_ms,
+            t.checkout_ms,
+            t.verify_ms
+        ),
+        None => reason.to_string(),
     }
 }
 
@@ -1959,6 +2363,7 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
         missing_outputs: job.spec.outputs.clone(),
         upload: None,
         log_truncated: false,
+        timings: None,
     };
     let answer = |result: &WrapperResult, scratch: &Path| -> Result<(), String> {
         // atomic_write renames over any symlink a job planted in
@@ -1977,14 +2382,19 @@ fn wrapper_inner(worker_config: &Path, node: &str) -> Result<i32, String> {
     let run = wrapper_run(worker_config, &scratch, &transfer, cap, &mut result);
     if let Err(e) = run {
         // Setup and admission refusals are could-not-run, in the log
-        // as well as the record, as on the reference worker.
+        // as well as the record, as on the reference worker. Timings
+        // already measured stay in the result either way: setup ran,
+        // whatever failed after it.
         result.outcome = "could_not_run".into();
         result.reason = truncate_str(&clean_text(&e), 4000);
+        result.reason = reason_with_timings(&result.reason, &result.timings);
         let _ = atomic_write(
             &scratch.join("farmd-job.log"),
             format!("[farmd could-not-run] {}\n", result.reason).as_bytes(),
         );
         let _ = atomic_write(&scratch.join("farmd-upload.bin"), b"");
+    } else {
+        result.reason = reason_with_timings(&result.reason, &result.timings);
     }
     answer(&result, &scratch)?;
     Ok(if result.outcome == "could_not_run" {
@@ -2105,22 +2515,61 @@ fn wrapper_run(
     let (work, checkout) = (attempt.join("work"), attempt.join("checkout"));
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
     let deadline = Instant::now() + Duration::from_secs(cfg.setup_timeout_secs);
+    // Filled as setup goes and kept on the result, failure included,
+    // as the reference worker does. Two phases aren't its phases,
+    // though: HTCondor transferred the bundle before this wrapper
+    // existed, so fetch is reading that file rather than the network,
+    // and the cache word is always off because an execute node has no
+    // bundle cache. The transfer itself stays unmeasured.
+    result.timings = Some(AttemptTimings {
+        cache: if job.spec.input.kind == "none" {
+            "none".into()
+        } else {
+            "off".into()
+        },
+        bundle_bytes: 0,
+        fetch_ms: 0,
+        hash_ms: 0,
+        clone_ms: 0,
+        checkout_ms: 0,
+        verify_ms: 0,
+        run_ms: None,
+        collect_ms: None,
+        artifact_bytes: None,
+    });
     if job.spec.input.kind == "none" {
         std::fs::create_dir_all(&checkout).map_err(|e| e.to_string())?;
     } else {
         let bundle = scratch.join("farmd-input.bundle");
-        let bytes = read_cap(&bundle, BLOB_CAP)
+        let at = Instant::now();
+        let read = read_cap(&bundle, BLOB_CAP)
             .filter(|b| b.len() as u64 <= BLOB_CAP)
-            .ok_or("input bundle: missing or over BLOB_CAP")?;
-        if Some(sha256_hex(&bytes)) != job.spec.input.blob_sha256 {
+            .ok_or("input bundle: missing or over BLOB_CAP");
+        if let Some(t) = result.timings.as_mut() {
+            t.fetch_ms = elapsed_ms(at);
+        }
+        let bytes = read?;
+        let at = Instant::now();
+        let got = sha256_hex(&bytes);
+        if let Some(t) = result.timings.as_mut() {
+            t.bundle_bytes = bytes.len() as u64;
+            t.hash_ms = elapsed_ms(at);
+        }
+        if Some(&got) != job.spec.input.blob_sha256.as_ref() {
             return Err(format!(
-                "bundle-hash-mismatch: record {:?}, transferred {}",
-                job.spec.input.blob_sha256,
-                sha256_hex(&bytes)
+                "bundle-hash-mismatch: record {:?}, transferred {got}",
+                job.spec.input.blob_sha256
             ));
         }
-        // No bundle cache on an execute node, and no timings in its result.
-        worker::materialise(job, &bundle, &checkout, deadline).map_err(|(e, _)| e)?;
+        let (made, git) = match worker::materialise(job, &bundle, &checkout, deadline) {
+            Ok(g) => (Ok(()), g),
+            Err((e, g)) => (Err(e), g),
+        };
+        if let Some(t) = result.timings.as_mut() {
+            (t.clone_ms, t.checkout_ms, t.verify_ms) =
+                (git.clone_ms, git.checkout_ms, git.verify_ms);
+        }
+        made?;
     }
     let log_path = scratch.join("farmd-job.log");
     let (log_file, log_stop, drain) = worker::capped_log(&log_path, cap)?;
@@ -2223,6 +2672,14 @@ fn wrapper_run(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    // The reference boundaries: run includes custody proof, and
+    // collection starts before the log drains so draining it counts
+    // there rather than nowhere.
+    if let Some(t) = result.timings.as_mut() {
+        t.run_ms = Some(elapsed_ms(start));
+    }
+    let collect_start = Instant::now();
+    let mut artifact_bytes: Option<u64> = None;
     log_stop.store(true, Ordering::SeqCst);
     let _ = drain.join();
     result.log_truncated = std::fs::metadata(&log_path).is_ok_and(|m| m.len() > cap);
@@ -2246,6 +2703,9 @@ fn wrapper_run(
         Duration::from_secs(cfg.setup_timeout_secs),
     ) {
         Ok(mut c) => {
+            // Bytes offered, including any the quota then refuses
+            // whole, as the reference counts an upload it refused.
+            artifact_bytes = Some(c.got.iter().map(|(_, b)| b.len() as u64).sum());
             result.missing_outputs = c.missing;
             for note in c.notes {
                 result.reason = truncate_str(&format!("{}; {note}", result.reason), 4000);
@@ -2297,6 +2757,12 @@ fn wrapper_run(
     }
     if !scratch.join("farmd-upload.bin").exists() {
         atomic_write(&scratch.join("farmd-upload.bin"), b"")?;
+    }
+    if let Some(t) = result.timings.as_mut() {
+        t.collect_ms = Some(elapsed_ms(collect_start));
+        // A failed collection still took time, but it offered no
+        // bytes anybody counted, so that field stays absent.
+        t.artifact_bytes = artifact_bytes;
     }
     Ok(())
 }

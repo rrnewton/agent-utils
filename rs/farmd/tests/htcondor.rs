@@ -20,8 +20,15 @@ cfg = pathlib.Path(os.environ["CONDOR_CONFIG"]); state = cfg.parent / "fake.json
 d = json.loads(state.read_text()) if state.exists() else {"next": 41, "jobs": {}}
 name = pathlib.Path(sys.argv[0]).name; args = sys.argv[1:]
 def save(): state.write_text(json.dumps(d))
+d.setdefault("calls", []).append({"name": name, "args": args})
+# Attributes really filter, on both query tools: a typo or a dropped
+# field in -attributes must fail a test here, not print verbatim.
+def only_attrs(ads):
+    assert "-json" in args and "-attributes" in args, args
+    attrs = args[args.index("-attributes") + 1].split(",")
+    return [{k: v for k, v in a.items() if k in attrs} for a in ads]
 if name == "condor_status":
-    print(json.dumps(d.get("ads", [])))
+    save(); print(json.dumps(only_attrs(d.get("ads", []))))
 elif name == "condor_submit":
     sub = pathlib.Path("job.sub").read_text()
     c = str(d["next"]); d["next"] += 1
@@ -32,30 +39,54 @@ elif name == "condor_submit":
         assert len(m) == 1, (pat, sub)
         return int(m[0])
     assert "periodic_release" not in sub and "on_exit_remove" not in sub, sub
+    if d.get("submit_mode") == "refuse":
+        d["next"] -= 1; save()
+        print("schedd refused the transaction", file=sys.stderr); sys.exit(1)
     d["jobs"][c] = {"id": re.search(r'FarmdJobId = "([^"]+)"', sub).group(1),
-                    "status": 1, "starts": 0, "spool": os.getcwd(),
+                    "status": 1, "starts": 0, "spool": os.getcwd(), "proc": 0,
                     "max_retries": one(r"^max_retries = (\d+)$"),
                     "success_exit_code": one(r"^success_exit_code = (\d+)$"),
                     "periodic_max": one(r"^periodic_remove = \(NumJobStarts > (\d+)\)$")}
-    save(); print(f"{c}.0 - {c}.0")
-elif name in ("condor_q", "condor_rm"):
+    save()
+    # lose-id: the job landed, the reply never names it (a timeout or
+    # an unparsable answer after the schedd accepted).
+    print("submitted, probably" if d.get("submit_mode") == "lose-id" else f"{c}.0 - {c}.0")
+elif name == "condor_rm":
     jid = next(a for a in args if re.fullmatch(r"\d+\.\d+", a))
     c, p = jid.split("."); j = d["jobs"].get(c)
-    if name == "condor_rm":
-        # NumJobStarts counts only starts already ended: removing a
-        # live start is what counts it (live pool, 26.1.0 and 25.0.15).
-        if j: j["starts"] += j["status"] in (2, 6, 7); j["status"] = 3; save()
-        print(f"Job {jid} marked for removal")
-    elif not j:
-        print("[]")
-    else:
-        ad = {"ClusterId": int(c), "ProcId": int(p), "JobStatus": j["status"],
+    if j and j.get("proc", 0) != int(p): j = None
+    # NumJobStarts counts only starts already ended: removing a
+    # live start is what counts it (live pool, 26.1.0 and 25.0.15).
+    if j: j["starts"] += j["status"] in (2, 6, 7); j["status"] = 3
+    save(); print(f"Job {jid} marked for removal")
+elif name == "condor_q":
+    if d.get("fail_q"):
+        save(); print("schedd unreachable", file=sys.stderr); sys.exit(1)
+    # One batched constraint, narrowly recognised and really applied:
+    # member() over the FarmdJobIds, ORed with each recorded
+    # cluster.proc. A positional per-job query (the serial shape)
+    # asserts here, and so does any constraint drift.
+    cons = [args[i + 1] for i, a in enumerate(args) if a == "-constraint"]
+    assert len(cons) == 1 and not [a for a in args if re.fullmatch(r"\d+\.\d+", a)], args
+    m = re.fullmatch(r'member\(FarmdJobId, \{("[^"]+"(?:, "[^"]+")*)\}\)((?: \|\| \(ClusterId == \d+ && ProcId == \d+\))*)', cons[0])
+    assert m, cons
+    ids = set(re.findall(r'"([^"]+)"', m.group(1)))
+    pairs = {(int(c), int(p)) for c, p in re.findall(r"ClusterId == (\d+) && ProcId == (\d+)", m.group(2))}
+    # A record another verb writes while this query is in flight.
+    hook = d.pop("on_q", None)
+    if hook: pathlib.Path(hook["path"]).write_text(hook["text"])
+    ads = []
+    for c, j in d["jobs"].items():
+        p = j.get("proc", 0)
+        if j["id"] not in ids and (int(c), p) not in pairs: continue
+        ad = {"ClusterId": int(c), "ProcId": p, "JobStatus": j["status"],
               "NumJobStarts": j["starts"], "FarmdJobId": j["id"],
               "ExitCode": j.get("exit", 0)}
         if j["starts"] or j["status"] in (2, 6, 7):
             ad["MachineAttrFarmNode0"] = j.get("node", "ep1")
         if "hold" in j: ad["HoldReason"] = j["hold"]
-        print(json.dumps([ad]))
+        ads.append(ad)
+    save(); print(json.dumps(only_attrs(ads)))
 "#;
 
 struct Farm {
@@ -156,6 +187,41 @@ impl Farm {
     }
     fn fake(&self) -> Value {
         serde_json::from_str(&std::fs::read_to_string(self.dir.join("fake.json")).unwrap()).unwrap()
+    }
+    fn set_fake(&self, d: &Value) {
+        std::fs::write(self.dir.join("fake.json"), d.to_string()).unwrap();
+    }
+    /// The `condor_q` invocations the fake has seen, arguments and all.
+    fn q_calls(&self) -> Vec<Value> {
+        self.fake()["calls"]
+            .as_array()
+            .map(|calls| {
+                calls
+                    .iter()
+                    .filter(|c| c["name"] == "condor_q")
+                    .map(|c| c["args"].clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn clear_calls(&self) {
+        let mut d = self.fake();
+        d["calls"] = json!([]);
+        self.set_fake(&d);
+    }
+    fn record(&self, id: &str) -> Value {
+        serde_json::from_str(
+            &std::fs::read_to_string(self.dir.join("state/records").join(format!("{id}.json")))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    fn write_record(&self, id: &str, rec: &Value) {
+        std::fs::write(
+            self.dir.join("state/records").join(format!("{id}.json")),
+            rec.to_string(),
+        )
+        .unwrap();
     }
     /// Move the schedd job for `id` to a status, as HTCondor would.
     fn schedd(&self, id: &str, status: u64, starts: u64) {
@@ -845,6 +911,12 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
     rec["job"]["state"] = json!("running");
     rec["job"]["attempts"][0]["outcome"] = Value::Null;
     rec["job"]["attempts"][0]["reason"] = Value::Null;
+    // Timings land with the terminal save the crash never made, and an
+    // open attempt may not carry them.
+    rec["job"]["attempts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("timings");
     rec["job"]["artifacts"] = json!([]);
     rec["job"]["missing_outputs"] = json!([]);
     rec["job"]["result_reason"] = Value::Null;
@@ -855,20 +927,28 @@ fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
     assert_eq!(st["job"]["state"], "succeeded", "{st}");
     assert_eq!(st["job"]["artifacts"].as_array().unwrap().len(), 2);
 
-    // An unconfirmed submission may be a live schedd job: cancel
-    // refuses by name, never a terminal "cancelled" hiding it.
+    // An unconfirmed submission may be a live schedd job, and here it
+    // is one: cancel adopts it by FarmdJobId first and then really
+    // cancels it, never a terminal "cancelled" hiding it. The
+    // zero-match refusal is adoption's own test below.
     f.submit("lost-id");
     let rec_path = f.dir.join("state/records/job-000002.json");
     let mut rec: Value =
         serde_json::from_str(&std::fs::read_to_string(&rec_path).unwrap()).unwrap();
     rec["cluster"] = Value::Null;
     std::fs::write(&rec_path, rec.to_string()).unwrap();
-    let (ok, _, err) = f.cli(&["cancel", "--job", "job-000002"]);
-    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
     assert_eq!(
-        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
-        "queued"
+        f.ok(&["cancel", "--job", "job-000002"])["job"]["state"],
+        "cancelled"
     );
+    assert!(f.record("job-000002")["cluster"].is_number());
+    let removed = f.fake()["jobs"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter(|j| j["id"] == "job-000002" && j["status"] == 3)
+        .count();
+    assert_eq!(removed, 1, "the adopted job was not removed");
 }
 
 #[test]
@@ -1583,4 +1663,693 @@ fn stale_early_unknown_and_held_retry_edges() {
             .contains("held: transfer output"),
         "{st}"
     );
+}
+
+#[test]
+fn unconfirmed_submit_adopts_by_farmd_job_id_or_refuses_by_name() {
+    // A repeat used to return duplicate success for a job that might
+    // not exist, because the idempotency lookup never looked at the
+    // cluster. Every read or repeat of an unconfirmed record now asks
+    // the schedd by FarmdJobId: one match adopts, none refuses a
+    // repeat with the stored reason, several refuse outright.
+    let f = Farm::new("adoption");
+    let mut d = f.fake();
+    d["submit_mode"] = json!("lose-id");
+    f.set_fake(&d);
+    let (ok, _, err) = f.submit_raw("landed");
+    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
+    assert_eq!(f.fake()["jobs"].as_object().unwrap().len(), 1);
+    assert_eq!(f.record("job-000001")["cluster"], Value::Null);
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("submit_mode");
+    f.set_fake(&d);
+    // The job is really running, so the repeat adopts it and says so
+    // rather than handing back the stale queued record.
+    f.schedd("job-000001", 2, 0);
+    let again = f.submit("landed");
+    assert_eq!(again["duplicate"], true, "{again}");
+    assert_eq!(again["job"]["state"], "running", "{again}");
+    let rec = f.record("job-000001");
+    assert_eq!(rec["cluster"], 41, "{rec}");
+    assert_eq!(rec["proc_id"], 0, "{rec}");
+    assert_eq!(rec["submit_error"], Value::Null, "{rec}");
+    assert_eq!(
+        f.fake()["jobs"].as_object().unwrap().len(),
+        1,
+        "no resubmit"
+    );
+
+    // Adoption through a plain read, and through cancel.
+    let mut d = f.fake();
+    d["submit_mode"] = json!("lose-id");
+    f.set_fake(&d);
+    assert!(!f.submit_raw("read-me").0);
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("submit_mode");
+    f.set_fake(&d);
+    f.schedd("job-000002", 2, 0);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
+        "running"
+    );
+    assert!(f.record("job-000002")["cluster"].is_number());
+
+    // Zero matches. The schedd refused outright here, but farmd
+    // cannot tell that apart from a job that ran and was purged, or
+    // a transaction that has not landed yet, so the repeat refuses
+    // with the stored reason instead of resubmitting or succeeding.
+    let mut d = f.fake();
+    d["submit_mode"] = json!("refuse");
+    f.set_fake(&d);
+    let (ok, _, err) = f.submit_raw("never");
+    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("submit_mode");
+    f.set_fake(&d);
+    let before = f.fake()["jobs"].as_object().unwrap().len();
+    let (ok, out, err) = f.submit_raw("never");
+    assert!(!ok, "unconfirmed repeat succeeded: {out}");
+    assert!(err.contains("scheduler-submit-unconfirmed"), "{err}");
+    assert!(
+        err.contains("schedd refused the transaction"),
+        "stored reason: {err}"
+    );
+    assert!(
+        err.contains("new idempotency key"),
+        "operator guidance: {err}"
+    );
+    assert_eq!(
+        f.fake()["jobs"].as_object().unwrap().len(),
+        before,
+        "auto-resubmit"
+    );
+    let st = f.ok(&["status", "--job", "job-000003"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    assert!(
+        st["explain"]
+            .as_str()
+            .unwrap()
+            .contains("submission not confirmed"),
+        "{st}"
+    );
+    let (ok, _, err) = f.cli(&["cancel", "--job", "job-000003"]);
+    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
+    assert!(err.contains("schedd refused the transaction"), "{err}");
+    // A changed body still conflicts by its own name, unconfirmed or not.
+    let (ok, _, err) = f.cli(&[
+        "submit",
+        "--idempotency-key",
+        "never",
+        "--profile",
+        "check",
+        "--output",
+        "other.txt",
+    ]);
+    assert!(!ok && err.contains("idempotency-conflict"), "{err}");
+
+    // Several matches: no winner gets picked, on any verb, and the
+    // record stays unconfirmed until the operator settles the schedd.
+    let mut d = f.fake();
+    d["submit_mode"] = json!("lose-id");
+    f.set_fake(&d);
+    assert!(!f.submit_raw("twins").0);
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("submit_mode");
+    let twin = d["jobs"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|j| j["id"] == "job-000004")
+        .unwrap()
+        .clone();
+    d["jobs"]["97"] = twin;
+    f.set_fake(&d);
+    for args in [
+        vec!["status", "--job", "job-000004"],
+        vec!["cancel", "--job", "job-000004"],
+        vec!["queue"],
+    ] {
+        let (ok, _, err) = f.cli(&args);
+        assert!(
+            !ok && err.contains("scheduler-ambiguous-submission"),
+            "{args:?}: {err}"
+        );
+        assert!(err.contains("2 schedd jobs"), "{args:?}: {err}");
+    }
+    let (ok, _, err) = f.submit_raw("twins");
+    assert!(
+        !ok && err.contains("scheduler-ambiguous-submission"),
+        "{err}"
+    );
+    assert_eq!(f.record("job-000004")["cluster"], Value::Null);
+    let mut d = f.fake();
+    d["jobs"].as_object_mut().unwrap().remove("97");
+    f.set_fake(&d);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000004"])["job"]["state"],
+        "queued"
+    );
+    assert!(
+        f.record("job-000004")["cluster"].is_number(),
+        "adopts once settled"
+    );
+
+    // A confirmed job with a twin elsewhere is the same refusal, not
+    // a quiet reconcile of the recorded one: both write one spool.
+    let mut d = f.fake();
+    let twin = d["jobs"]
+        .as_object()
+        .unwrap()
+        .values()
+        .find(|j| j["id"] == "job-000001")
+        .unwrap()
+        .clone();
+    d["jobs"]["98"] = twin;
+    f.set_fake(&d);
+    let (ok, _, err) = f.cli(&["status", "--job", "job-000001"]);
+    assert!(
+        !ok && err.contains("scheduler-ambiguous-submission"),
+        "{err}"
+    );
+}
+
+#[test]
+fn spool_failure_records_its_reason() {
+    // Spool errors used to propagate with `?`, so the durable record
+    // kept no reason and later reads could only say that no schedd
+    // job was recorded.
+    let f = Farm::new("spool-failure");
+    std::fs::create_dir_all(f.dir.join("state/spool")).unwrap();
+    std::fs::set_permissions(f.dir.join("state"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(f.dir.join("state/spool/job-000001"), "in the way").unwrap();
+    let (ok, _, err) = f.submit_raw("blocked");
+    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
+    assert!(err.contains("spool"), "{err}");
+    let rec = f.record("job-000001");
+    assert_eq!(rec["cluster"], Value::Null, "{rec}");
+    assert!(
+        rec["submit_error"].as_str().unwrap().contains("spool"),
+        "{rec}"
+    );
+    assert!(f.fake()["jobs"].as_object().unwrap().is_empty());
+    let (ok, _, err) = f.submit_raw("blocked");
+    assert!(!ok && err.contains("scheduler-submit-unconfirmed"), "{err}");
+    assert!(err.contains("spool"), "stored reason, not a blank: {err}");
+}
+
+#[test]
+fn queue_asks_the_schedd_once_outside_the_lock() {
+    // One batched constraint for every non-terminal job, terminal
+    // records left out of it entirely. The fake counts invocations
+    // and refuses the old positional shape, so a serial fallback
+    // cannot pass this quietly.
+    let f = Farm::new("batched");
+    f.submit("done");
+    f.run_wrapper("job-000001", 0);
+    f.schedd("job-000001", 4, 1);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "succeeded"
+    );
+    f.submit("waiting");
+    f.submit("working");
+    f.schedd("job-000003", 2, 0);
+    f.submit("held");
+    let mut d = f.fake();
+    for (_, j) in d["jobs"].as_object_mut().unwrap() {
+        if j["id"] == "job-000004" {
+            j["status"] = json!(5);
+            j["hold"] = json!("transfer failure");
+        }
+    }
+    f.set_fake(&d);
+    let mut d = f.fake();
+    d["submit_mode"] = json!("lose-id");
+    f.set_fake(&d);
+    assert!(!f.submit_raw("adopt-me").0);
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("submit_mode");
+    f.set_fake(&d);
+    f.schedd("job-000005", 2, 0);
+
+    f.clear_calls();
+    let q = f.ok(&["queue"]);
+    let states: Vec<Value> = q["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|j| json!([j["job"]["id"], j["job"]["state"]]))
+        .collect();
+    assert_eq!(
+        Value::Array(states),
+        json!([
+            ["job-000001", "succeeded"],
+            ["job-000002", "queued"],
+            ["job-000003", "running"],
+            ["job-000004", "queued"],
+            ["job-000005", "running"]
+        ]),
+        "{q}"
+    );
+    assert!(
+        f.record("job-000005")["cluster"].is_number(),
+        "queue adopts"
+    );
+    let calls = f.q_calls();
+    assert_eq!(calls.len(), 1, "one condor_q for five jobs: {calls:?}");
+    let args: Vec<&str> = calls[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let constraint = args[args.iter().position(|a| *a == "-constraint").unwrap() + 1];
+    for id in ["job-000002", "job-000003", "job-000004", "job-000005"] {
+        assert!(constraint.contains(id), "{id} not in {constraint}");
+    }
+    assert!(
+        !constraint.contains("job-000001"),
+        "terminal re-queried: {constraint}"
+    );
+    assert!(constraint.contains("ClusterId == "), "{constraint}");
+    assert!(
+        args.contains(&"-json") && args.contains(&"-attributes"),
+        "{args:?}"
+    );
+
+    // A failed batch fails the whole verb by name, with nothing
+    // reconciled first and no serial fallback to mask a schedd that
+    // won't answer. Reads that need no ad still work.
+    f.schedd("job-000003", 4, 1);
+    let mut d = f.fake();
+    d["fail_q"] = json!(true);
+    f.set_fake(&d);
+    f.clear_calls();
+    let (ok, _, err) = f.cli(&["queue"]);
+    assert!(!ok && err.contains("scheduler-unreachable"), "{err}");
+    assert_eq!(f.q_calls().len(), 1, "no serial fallback");
+    assert_eq!(
+        f.record("job-000003")["job"]["state"],
+        "running",
+        "half-reconciled"
+    );
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "succeeded",
+        "a terminal record needs no schedd"
+    );
+    assert_eq!(
+        f.submit("waiting")["duplicate"],
+        true,
+        "a confirmed repeat needs none"
+    );
+    let mut d = f.fake();
+    d.as_object_mut().unwrap().remove("fail_q");
+    f.set_fake(&d);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000003"])["job"]["state"],
+        "could_not_run"
+    );
+
+    // The recorded cluster clause is what keeps this refusal: by
+    // FarmdJobId alone, an ad that names somebody else would simply
+    // look gone, and the job would terminalise on a lie.
+    let mut d = f.fake();
+    for (_, j) in d["jobs"].as_object_mut().unwrap() {
+        if j["id"] == "job-000002" {
+            j["id"] = json!("job-someone-else");
+        }
+    }
+    f.set_fake(&d);
+    let (ok, _, err) = f.cli(&["status", "--job", "job-000002"]);
+    assert!(!ok && err.contains("scheduler-protocol"), "{err}");
+    assert_eq!(f.record("job-000002")["job"]["state"], "queued");
+}
+
+#[test]
+fn an_ad_fetched_before_the_lock_never_overwrites_a_newer_record() {
+    // Fetching outside the lock only works if the answer is judged
+    // against the record it was fetched for. The fake writes a record
+    // while condor_q is in flight, which is exactly the window a
+    // concurrent verb has.
+    let f = Farm::new("race-changed");
+    f.submit("moving");
+    f.schedd("job-000001", 2, 0);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "running"
+    );
+    let running = f.record("job-000001");
+    let mut queued = running.clone();
+    queued["job"]["state"] = json!("queued");
+    queued["job"]["attempts"] = json!([]);
+    f.write_record("job-000001", &queued);
+    // The ad this query returns is idle, and another verb records the
+    // live start before the lock. Applying the stale ad would close
+    // that attempt as a lost lease.
+    f.schedd("job-000001", 1, 0);
+    let mut d = f.fake();
+    d["on_q"] = json!({"path": f.dir.join("state/records/job-000001.json"),
+                       "text": running.to_string()});
+    f.set_fake(&d);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "running", "{st}");
+    assert_eq!(st["job"]["attempts"][0]["outcome"], Value::Null, "{st}");
+    assert!(
+        st["explain"].as_str().unwrap().contains("didn't reconcile"),
+        "{st}"
+    );
+    // Cancel won't act on an ad it couldn't reconcile either.
+    f.write_record("job-000001", &queued);
+    let mut d = f.fake();
+    d["on_q"] = json!({"path": f.dir.join("state/records/job-000001.json"),
+                       "text": running.to_string()});
+    f.set_fake(&d);
+    let (ok, _, err) = f.cli(&["cancel", "--job", "job-000001"]);
+    assert!(!ok && err.contains("scheduler-record-changed"), "{err}");
+
+    // A job that turns terminal in the window keeps its terminal
+    // record, whatever the fetched ad said.
+    let f = Farm::new("race-terminal");
+    f.submit("ending");
+    f.schedd("job-000001", 2, 0);
+    let mut cancelled = f.record("job-000001");
+    cancelled["job"]["state"] = json!("cancelled");
+    cancelled["job"]["cancel_requested"] = json!(true);
+    cancelled["job"]["result_reason"] = json!("cancelled before claim");
+    let mut d = f.fake();
+    d["on_q"] = json!({"path": f.dir.join("state/records/job-000001.json"),
+                       "text": cancelled.to_string()});
+    f.set_fake(&d);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "cancelled"
+    );
+
+    // A job that appears in the window wasn't queried, so its missing
+    // ad proves nothing. Treating it as gone would terminalise a job
+    // whose schedd job nobody ever asked about.
+    let f = Farm::new("race-new");
+    f.submit("first");
+    let mut newcomer = f.record("job-000001");
+    newcomer["job"]["id"] = json!("job-000002");
+    newcomer["job"]["sequence"] = json!(2);
+    newcomer["job"]["spec"]["idempotency_key"] = json!("second");
+    newcomer["cluster"] = json!(99);
+    let mut d = f.fake();
+    d["on_q"] = json!({"path": f.dir.join("state/records/job-000002.json"),
+                       "text": newcomer.to_string()});
+    f.set_fake(&d);
+    let q = f.ok(&["queue"]);
+    let second = q["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job"]["id"] == "job-000002")
+        .unwrap()
+        .clone();
+    assert_eq!(second["job"]["state"], "queued", "{q}");
+    assert!(
+        second["explain"]
+            .as_str()
+            .unwrap()
+            .contains("didn't reconcile"),
+        "{q}"
+    );
+    // The next read does ask about it, and only then is it gone.
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000002"])["job"]["state"],
+        "could_not_run"
+    );
+}
+
+#[test]
+fn the_upload_fence_comes_from_the_record_not_the_intent() {
+    // promote_upload built the fenced attempt from intent.generation
+    // and reported that same value as current, so both checks compared
+    // the worker's claim with itself. An intent naming generation 99
+    // would have spent (job, 99) and promoted.
+    let f = Farm::new("fence");
+    f.submit("claim-g99");
+    f.run_wrapper("job-000001", 0);
+    let path = f.dir.join("state/spool/job-000001/farmd-result.json");
+    let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(r["generation"], 1, "the result itself is current: {r}");
+    r["upload"]["generation"] = json!(99);
+    std::fs::write(&path, r.to_string()).unwrap();
+    f.schedd("job-000001", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "failed", "{st}");
+    let reason = st["job"]["result_reason"].as_str().unwrap();
+    assert!(reason.contains("stale-generation"), "{st}");
+    assert!(reason.contains("generation 99, current 1"), "{st}");
+    assert!(st["job"]["artifacts"].as_array().unwrap().is_empty());
+    assert_eq!(
+        std::fs::read_dir(f.dir.join("state/cas/objects"))
+            .unwrap()
+            .count(),
+        0,
+        "unfenced bytes reached the CAS"
+    );
+    assert!(
+        !f.dir.join("state/upload-ledger.json").exists()
+            || !std::fs::read_to_string(f.dir.join("state/upload-ledger.json"))
+                .unwrap()
+                .contains("99"),
+        "generation 99 was spent"
+    );
+
+    // A restored verified upload gets the same fence, since receive()
+    // never runs for one and its state alone would have promoted it.
+    let f = Farm::new("fence-restored");
+    f.submit("verified-g99");
+    f.run_wrapper("job-000001", 0);
+    f.schedd("job-000001", 4, 1);
+    assert_eq!(
+        f.ok(&["status", "--job", "job-000001"])["job"]["state"],
+        "succeeded"
+    );
+    let mut rec = f.record("job-000001");
+    rec["job"]["state"] = json!("running");
+    rec["job"]["attempts"][0]["outcome"] = Value::Null;
+    rec["job"]["attempts"][0]["reason"] = Value::Null;
+    rec["job"]["attempts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("timings");
+    rec["job"]["artifacts"] = json!([]);
+    rec["job"]["result_reason"] = Value::Null;
+    rec["job"]["exit_code"] = Value::Null;
+    rec["upload"]["state"] = json!("verified");
+    rec["upload"]["intent"]["generation"] = json!(99);
+    f.write_record("job-000001", &rec);
+    let path = f.dir.join("state/spool/job-000001/farmd-result.json");
+    let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    r["upload"]["generation"] = json!(99);
+    std::fs::write(&path, r.to_string()).unwrap();
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "failed", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("stale-generation"),
+        "{st}"
+    );
+}
+
+#[test]
+fn wrapper_timings_reach_the_attempt_record() {
+    // The wrapper discarded the materialisation timings it had just
+    // measured. They now ride the result file into the attempt, in
+    // the reference worker's shape: setup alone for a setup fault,
+    // run and collection once those phases happen, none at all
+    // before setup ran.
+    let f = Farm::new("timings");
+    f.submit("no-input");
+    f.run_wrapper("job-000001", 0);
+    f.schedd("job-000001", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000001"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    let t = &st["job"]["attempts"][0]["timings"];
+    assert_eq!(t["cache"], "none", "{st}");
+    assert_eq!(t["bundle_bytes"], 0, "{st}");
+    for field in [
+        "fetch_ms",
+        "hash_ms",
+        "clone_ms",
+        "checkout_ms",
+        "verify_ms",
+        "run_ms",
+        "collect_ms",
+    ] {
+        assert!(t[field].is_number(), "{field} missing: {st}");
+    }
+    // out.txt holds "hello job-000001\n", empty.txt holds nothing.
+    assert_eq!(t["artifact_bytes"], 17, "{st}");
+    assert!(
+        st["job"]["attempts"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("setup cache=none"),
+        "{st}"
+    );
+
+    // A real bundle, so the git phases are the wrapper's own numbers
+    // and the cache word says an execute node has none.
+    let repo = f.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8(o.stdout).unwrap().trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.invalid"]);
+    git(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("file.txt"), "exact-bytes\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "one"]);
+    let (commit, tree) = (
+        git(&["rev-parse", "HEAD"]),
+        git(&["rev-parse", "HEAD^{tree}"]),
+    );
+    git(&[
+        "bundle",
+        "create",
+        f.dir.join("run.bundle").to_str().unwrap(),
+        "HEAD",
+    ]);
+    let bundle_bytes = std::fs::metadata(f.dir.join("run.bundle")).unwrap().len();
+    let submit_bundle = |key: &str, tree: &str, max: &str| {
+        f.ok(&[
+            "submit",
+            "--idempotency-key",
+            key,
+            "--profile",
+            "check",
+            "--class",
+            "ci",
+            "--bundle",
+            f.dir.join("run.bundle").to_str().unwrap(),
+            "--commit",
+            &commit,
+            "--tree",
+            tree,
+            "--max-attempts",
+            max,
+            "--output",
+            "out.txt",
+            "--output",
+            "empty.txt",
+        ])
+    };
+    submit_bundle("bundled", &tree, "3");
+    f.run_wrapper("job-000002", 0);
+    f.schedd("job-000002", 4, 1);
+    let st = f.ok(&["status", "--job", "job-000002"]);
+    assert_eq!(st["job"]["state"], "succeeded", "{st}");
+    let t = &st["job"]["attempts"][0]["timings"];
+    assert_eq!(
+        t["cache"], "off",
+        "no bundle cache on an execute node: {st}"
+    );
+    assert_eq!(t["bundle_bytes"], bundle_bytes, "{st}");
+    for field in [
+        "fetch_ms",
+        "hash_ms",
+        "clone_ms",
+        "checkout_ms",
+        "verify_ms",
+        "run_ms",
+        "collect_ms",
+        "artifact_bytes",
+    ] {
+        assert!(t[field].is_number(), "{field} missing: {st}");
+    }
+
+    // A setup fault keeps setup only, on the intermediate attempt a
+    // requeue ingests as much as on the final one.
+    submit_bundle("wrong-tree", &"0".repeat(40), "2");
+    f.schedd("job-000003", 2, 0);
+    f.exit_start("job-000003", f.run_wrapper("job-000003", 0));
+    let st = f.ok(&["status", "--job", "job-000003"]);
+    assert_eq!(st["job"]["state"], "queued", "{st}");
+    let t = &st["job"]["attempts"][0]["timings"];
+    assert_eq!(t["cache"], "off", "{st}");
+    assert_eq!(t["bundle_bytes"], bundle_bytes, "{st}");
+    assert!(
+        t.get("run_ms").is_none() && t.get("collect_ms").is_none(),
+        "{st}"
+    );
+    // A real starter gives the retry a fresh scratch; this harness
+    // reuses one per job, so the attempt directory goes by hand.
+    std::fs::remove_dir_all(f.dir.join("scratch-job-000003/farmd-attempt")).unwrap();
+    f.schedd("job-000003", 2, 1);
+    f.exit_start("job-000003", f.run_wrapper("job-000003", 1));
+    let st = f.ok(&["status", "--job", "job-000003"]);
+    assert_eq!(st["job"]["state"], "could_not_run", "{st}");
+    assert!(
+        st["job"]["result_reason"]
+            .as_str()
+            .unwrap()
+            .contains("checkout-verification"),
+        "{st}"
+    );
+    assert!(
+        st["job"]["attempts"][1]["timings"]["clone_ms"].is_number(),
+        "{st}"
+    );
+    assert!(
+        st["job"]["attempts"][1]["timings"].get("run_ms").is_none(),
+        "{st}"
+    );
+
+    // A refusal before setup (a veto) keeps none, an old wrapper's
+    // result without the field still parses, and absurd numbers from
+    // an untrusted box drop rather than entering the record.
+    f.arm_veto();
+    std::fs::write(f.dir.join("veto"), "").unwrap();
+    f.submit_attempts("vetoed", "1");
+    f.exit_start("job-000004", f.run_wrapper("job-000004", 0));
+    let st = f.ok(&["status", "--job", "job-000004"]);
+    assert!(st["job"]["attempts"][0].get("timings").is_none(), "{st}");
+    std::fs::remove_file(f.dir.join("veto")).unwrap();
+
+    for (key, id, tamper) in [
+        ("old-result", "job-000005", false),
+        ("absurd", "job-000006", true),
+    ] {
+        f.submit(key);
+        f.run_wrapper(id, 0);
+        let path = f.dir.join("state/spool").join(id).join("farmd-result.json");
+        let mut r: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if tamper {
+            r["timings"]["run_ms"] = json!(u64::MAX);
+        } else {
+            r.as_object_mut().unwrap().remove("timings");
+        }
+        std::fs::write(&path, r.to_string()).unwrap();
+        f.schedd(id, 4, 1);
+        let st = f.ok(&["status", "--job", id]);
+        assert_eq!(st["job"]["state"], "succeeded", "{key}: {st}");
+        assert!(
+            st["job"]["attempts"][0].get("timings").is_none(),
+            "{key}: {st}"
+        );
+        assert_eq!(
+            st["job"]["artifacts"].as_array().unwrap().len(),
+            2,
+            "{key}: {st}"
+        );
+    }
 }

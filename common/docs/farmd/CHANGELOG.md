@@ -5,6 +5,39 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.27.0] - 2026-12-16
+
+### Added
+
+- HTCondor submits adopt by `FarmdJobId` (#3138
+  htcondor-submit-adoption). A read, repeat, or cancel of an
+  unconfirmed record asks the schedd and takes the one job that landed,
+  several matches refuse as `scheduler-ambiguous-submission`, and
+  wrapper phase timings now reach the attempt record in the reference
+  worker's shape, setup faults included. Upgrade the coordinator before
+  the execute wrappers, since an older coordinator refuses a result
+  carrying timings while a new one still reads an old result without
+  them.
+
+### Changed
+
+- Every HTCondor client verb fetches its ads in one batched `condor_q`
+  before the transaction lock, where `queue` used to run one serial
+  query per job under it. An ad only reconciles the record it was
+  fetched for, a failed batch fails the whole verb with nothing
+  mutated, and terminal records and confirmed repeats need no query.
+  Fake-schedd tested; a real pool hasn't judged the constraint yet.
+
+### Fixed
+
+- An unconfirmed repeat no longer returns duplicate success for a job
+  that may not exist. Zero matches refuse as
+  `scheduler-submit-unconfirmed` with the stored reason and resubmit
+  nothing, because absence now doesn't prove the job never ran, and
+  spool failures record their reason instead of leaving it blank.
+- The upload fence comes from the coordinator's record rather than the
+  worker's intent, restored verified uploads included, so an intent
+  naming another generation refuses and spends no ledger tombstone.
 ## [0.26.0] - 2026-12-16
 
 ### Added

@@ -44,6 +44,7 @@ Older changes are in the git history. If your team went down, start with the
 - dagrun 0.16.0: published artifacts can carry measured bytes, and validation adapter bundles declare theirs across 25 edges (#3114 distributed-dag-partitioning).
 
 **farmd**
+- farmd 0.27.0: HTCondor submits adopt by `FarmdJobId`, every client verb batches its schedd query before the transaction lock, the upload fence comes from the coordinator record, and wrapper phase timings reach the attempt record; fake-schedd tested, with a real pool still to judge the constraint in this commit (#3138 htcondor-submit-adoption).
 - farmd 0.26.0: `farmd accept-cache` proves a wrkslots cache custody journal against the pinned slot and store, refusing a stale journal over a recreated slot (#3114 distributed-dag-partitioning).
 - farmd 0.25.3: the unwired registration contract refuses a key history no transition can reach, including a revoked key after an active one that would otherwise still take work (#3130 account-presence).
 - farmd 0.25.2: the account-presence plan settles registered machines as named and reachable under their account, with the job server's global dispatch view and worker keys in place of worker bearer tokens, beside the warm-cache, HTCondor, and dagrun-size settlements; the typed registration contract lands pure and unwired, with strict OpenSSH key parsing and rotation and revocation transitions (#3130 account-presence).
