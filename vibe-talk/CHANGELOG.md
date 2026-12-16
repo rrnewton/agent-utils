@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.6 — 2026-12-16
+
+Shorthand links in the forms people actually send. The renderer now reads the emoji a client makes of a tag, 🧵060 and ✉️1847, and narrow bare forms such as my 063, thread 216 and reply 216, linking only where a bridge file names the number in that channel. A number that is both a message and a thread isn't guessed at, versions, dates, ranges, fractions, small counts and code stay plain, and an unknown tagged reference stays dotted rather than becoming a wrong link (#3230 vibe-talk-short-ref-forms).
+
 ## 0.9.5 — 2026-12-16
 
 The push-down banner takes its red and its ink from the theme tokens every other danger surface uses, instead of carrying the only hard-coded colour in the page. That literal was the sole deterministic red another stack's gate found on main (#3226 vibe-talk-push-delivery-banner).

@@ -1,0 +1,17 @@
+steps:
+  # `#3227 vibe-talk-code-block-table` against the real server binary.
+  - group: check
+    job: short-ref-forms-browser
+    desc: literal, emoji and bare shorthand links where a bridge file knows the number, while unknowns stay dotted or plain, on a phone and a desk in both schemes (#3230)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/short_ref_forms_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 90
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

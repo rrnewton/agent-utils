@@ -3468,7 +3468,11 @@ fn link_short_refs<'a>(
                 }
                 _ => None,
             };
-            let label = short_ref_label(token.kind, shown, slug.as_deref());
+            let label = if token.plain {
+                shown.to_owned()
+            } else {
+                short_ref_label(token.kind, shown, slug.as_deref())
+            };
             let made: &'a AstNode<'a> =
                 match short_ref_url(&refs, token.kind, token.number, channel) {
                     Some(url) => {
@@ -3487,6 +3491,10 @@ fn link_short_refs<'a>(
                         link.append(arena.alloc(NodeValue::Text(label.into()).into()));
                         link
                     }
+                    // A bare contextual number that resolves to nothing, or to
+                    // both a message and a thread, is ordinary words: "my 063"
+                    // only links where the server knows the number (`#3230`).
+                    None if token.bare => arena.alloc(NodeValue::Text(label.into()).into()),
                     None => arena.alloc(
                         NodeValue::Raw(format!(
                             "<span class=\"{SHORTREF_UNKNOWN_CLASS}\">{label}</span>"
@@ -3523,7 +3531,7 @@ fn short_ref_label(kind: ShortRefKind, shown: &str, slug: Option<&str>) -> Strin
         },
         ShortRefKind::Email => format!("✉️{}", &shown[":email:".len()..]),
         ShortRefKind::Msg => format!("✉️{}", &shown[":msg:".len()..]),
-        ShortRefKind::Issue => shown.to_owned(),
+        ShortRefKind::Issue | ShortRefKind::Bare => shown.to_owned(),
     }
 }
 
@@ -3534,6 +3542,9 @@ enum ShortRefKind {
     Email,
     Msg,
     Issue,
+    /// `my 063` / `owner 063`: whichever one kind the number names, and
+    /// nothing where it names both.
+    Bare,
 }
 
 /// One short-reference token in a text node, by byte.
@@ -3542,55 +3553,115 @@ struct ShortRefToken {
     number: u64,
     start: usize,
     end: usize,
+    /// Written as emoji or as bare contextual words, so the label is the
+    /// text as written and an unresolved bare number stays ordinary text.
+    plain: bool,
+    bare: bool,
 }
 
-/// The short-reference tokens in `text`: `:thread:`, `:email:`, `:msg:` or `:issue:` and
-/// its digits, not glued to a word or a colon before it, and written exactly as the
-/// bridge writes it (`chat_links::render_tagged`): a thread number is its alias,
-/// zero-padded to three digits and never zero; another number is plain decimal with no
-/// leading zero and never zero. Any other shape is ordinary text, never a dotted
-/// near-miss. A number too large to read is no token.
+/// The short-reference tokens in `text`, in three written forms.
+///
+/// The tagged form is `:thread:`, `:email:`, `:msg:` or `:issue:` and its
+/// digits, not glued to a word or a colon before it, and written exactly as
+/// the bridge writes it (`chat_links::render_tagged`): a thread number is its
+/// alias, zero-padded to three digits and never zero; another number is plain
+/// decimal with no leading zero and never zero. The emoji form is what Slack
+/// makes of that tag, 🧵 or ✉️ and the same digits, which reaches this server
+/// whenever a client converts the tag before sending (`#3230`). Any other
+/// shape is ordinary text, never a dotted near-miss.
+///
+/// The bare form is a number with its noun: `thread 216`, `reply 216`,
+/// `message 216`, `msg 216`, `my 063` or `owner 216`, at least three digits
+/// and ended cleanly, so a version, a date, a range, a fraction or a small
+/// count can't reach it. The noun settles the kind. `my` and `owner` name
+/// whichever one kind the number resolves to, and nothing where it names
+/// both. Lookup is a hash probe in maps the reader already holds, so the
+/// narrowness is about meaning rather than cost. A number too large to read
+/// is no token, and code never reaches here: comrak holds it in nodes of its
+/// own.
 fn short_ref_tokens(text: &str) -> Vec<ShortRefToken> {
-    const KINDS: [(&str, ShortRefKind); 4] = [
-        (":thread:", ShortRefKind::Thread),
-        (":email:", ShortRefKind::Email),
-        (":msg:", ShortRefKind::Msg),
-        (":issue:", ShortRefKind::Issue),
+    const KINDS: [(&str, ShortRefKind, bool); 7] = [
+        (":thread:", ShortRefKind::Thread, false),
+        (":email:", ShortRefKind::Email, false),
+        (":msg:", ShortRefKind::Msg, false),
+        (":issue:", ShortRefKind::Issue, false),
+        ("🧵", ShortRefKind::Thread, true),
+        ("✉️", ShortRefKind::Email, true),
+        ("✉", ShortRefKind::Email, true),
+    ];
+    const BARE: [(&str, ShortRefKind); 6] = [
+        ("thread ", ShortRefKind::Thread),
+        ("reply ", ShortRefKind::Msg),
+        ("message ", ShortRefKind::Msg),
+        ("msg ", ShortRefKind::Msg),
+        ("owner ", ShortRefKind::Bare),
+        ("my ", ShortRefKind::Bare),
     ];
     let bytes = text.as_bytes();
     let mut tokens = Vec::new();
     let mut at = 0;
     while at < bytes.len() {
-        if bytes[at] == b':' {
-            let before_ok = at == 0
-                || !(bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b':'));
-            if before_ok {
-                if let Some((prefix, kind)) = KINDS
-                    .iter()
-                    .find(|(prefix, _)| text[at..].starts_with(prefix))
-                {
-                    let digits_start = at + prefix.len();
-                    let mut end = digits_start;
-                    while end < bytes.len() && bytes[end].is_ascii_digit() {
-                        end += 1;
-                    }
-                    if end > digits_start {
-                        let digits = &text[digits_start..end];
-                        if let Ok(number) = digits.parse::<u64>() {
-                            let canonical = number != 0
-                                && match kind {
+        let before_ok = at == 0
+            || !(bytes[at - 1].is_ascii_alphanumeric() || matches!(bytes[at - 1], b'_' | b':'));
+        if before_ok {
+            let found = KINDS
+                .iter()
+                .find(|(prefix, _, _)| text[at..].starts_with(prefix))
+                .map(|(prefix, kind, plain)| (prefix.len(), *kind, *plain, false))
+                .or_else(|| {
+                    BARE.iter()
+                        .find(|(word, _)| {
+                            text[at..]
+                                .get(..word.len())
+                                .is_some_and(|head| head.eq_ignore_ascii_case(word))
+                        })
+                        .map(|(word, kind)| (word.len(), *kind, true, true))
+                });
+            if let Some((width, kind, plain, bare)) = found {
+                let digits_start = at + width;
+                let mut end = digits_start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > digits_start {
+                    let digits = &text[digits_start..end];
+                    // A bare number must end cleanly: 216.5, 216-217 and
+                    // 216/300 are quantities, not references.
+                    let ended = !bare
+                        || end == bytes.len()
+                        || !(bytes[end].is_ascii_alphanumeric()
+                            || matches!(bytes[end], b'-' | b'/' | b':' | b'_')
+                            // A sentence may end on the number; a decimal
+                            // may not.
+                            || (bytes[end] == b'.'
+                                && bytes.get(end + 1).is_some_and(u8::is_ascii_digit)));
+                    if let Ok(number) = digits.parse::<u64>() {
+                        let canonical = number != 0
+                            && ended
+                            && if bare {
+                                digits.len() >= 3
+                                    && (digits == format!("{number:03}")
+                                        || digits == number.to_string())
+                            } else {
+                                match kind {
                                     ShortRefKind::Thread => digits == format!("{number:03}"),
                                     _ => digits == number.to_string(),
-                                };
-                            if canonical {
-                                tokens.push(ShortRefToken {
-                                    kind: *kind,
-                                    number,
-                                    start: at,
-                                    end,
-                                });
-                            }
+                                }
+                            };
+                        if canonical {
+                            tokens.push(ShortRefToken {
+                                kind,
+                                number,
+                                start: at,
+                                end,
+                                plain,
+                                bare,
+                            });
+                            at = end;
+                            continue;
                         }
+                    }
+                    if !bare {
                         at = end;
                         continue;
                     }
@@ -3613,6 +3684,13 @@ fn short_ref_url(
 ) -> Option<String> {
     match kind {
         ShortRefKind::Issue => crate::short_refs::issue_url_configured(number),
+        // `#3230`: exactly one kind, or no link. A number that is both an
+        // owner thread and an owner message isn't ours to guess at.
+        ShortRefKind::Bare => match (refs.thread(channel, number), refs.message(channel, number)) {
+            (Some(_), None) => short_ref_url(refs, ShortRefKind::Thread, number, channel),
+            (None, Some(_)) => short_ref_url(refs, ShortRefKind::Msg, number, channel),
+            _ => None,
+        },
         ShortRefKind::Thread => refs.thread(channel, number).map(|resolved| {
             format!(
                 "{SHORTREF_HOST}/thread/{}/{}",
@@ -7872,6 +7950,59 @@ mod short_ref_tests {
         assert!(!html.contains("%7C"), "{html}");
         assert!(!html.contains("p1700000000000100 :thread"), "{html}");
         assert!(!html.contains("issues/658 :issue"), "{html}");
+    }
+
+    #[test]
+    fn emoji_and_bare_shorthand_link_only_where_the_number_is_known() {
+        // `#3230`: the owner's own literal tag, the emoji a client may send
+        // instead, and the bare forms. Author makes no difference here: the
+        // renderer draws words, so an owner reply and a bridge reply carrying
+        // the same text link alike, which `fill` shows for both.
+        let html = drawn_in(
+            "Testing if it renders in my reply -- :thread:060, 🧵060, ✉️1847, ✉1847, \
+             thread 060, reply 1847, message 1847, my 060 and owner 1847",
+            "C0123ABCD",
+        );
+        assert_eq!(html.matches("data-shortref=").count(), 9, "{html}");
+        assert!(
+            html.contains(">thread 060</a>") && html.contains(">my 060</a>"),
+            "{html}"
+        );
+        assert!(!html.contains("shortref-unknown"), "{html}");
+        // Unknown tagged and emoji references stay dotted; an unknown bare
+        // number is ordinary words, because nothing says it was a reference.
+        let html = drawn_in(":thread:216 🧵216 my 216 reply 216", "C0123ABCD");
+        assert_eq!(html.matches("shortref-unknown").count(), 2, "{html}");
+        assert!(html.contains("my 216 reply 216"), "{html}");
+        assert!(!html.contains("data-shortref"), "{html}");
+        // Code, versions, dates, ranges, fractions and small counts.
+        for text in [
+            "`🧵060 my 060`",
+            "```\n🧵060 my 060 thread 060\n```",
+            "my 0.9.5, thread 3 times, reply 216.5, message 216/300, owner 2026-12-16, my 216-217",
+            "he has my 0600",
+        ] {
+            let html = drawn_in(text, "C0123ABCD");
+            assert!(!html.contains("data-shortref"), "{text:?}: {html}");
+        }
+    }
+
+    #[test]
+    fn a_bare_number_that_is_both_kinds_is_not_guessed_at() {
+        // `#3230`: 86 is a thread and a message in a real bridge file. The
+        // noun settles it where there is one; `my` doesn't get to choose.
+        let fixture = r#"{"schema":"agentctl-short-refs/v1","threads":[{"n":86,"channel":"C0123ABCD","root_ts":"1700000000.000100","root_message":"1700000000.000100"}],"messages":[{"n":86,"channel":"C0123ABCD","message":"1700000050.000300","thread_root_ts":"1700000000.000100"}]}"#;
+        let refs = ShortRefs::parse(fixture).expect("the fixture parses");
+        let _guard = ShortRefsGuard::set(refs, None);
+        let html = to_html_named_in(
+            "my 086, thread 086, reply 086",
+            Markup::Slack,
+            &[],
+            None,
+            Some("C0123ABCD"),
+        );
+        assert!(html.contains("<p>my 086, "), "{html}");
+        assert_eq!(html.matches("data-shortref=").count(), 2, "{html}");
     }
 
     #[test]
