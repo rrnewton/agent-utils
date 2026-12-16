@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - farmd
 created_at: 2026-12-16T05:28:14Z
-updated_at: 2026-12-16T08:16:23Z
+updated_at: 2026-12-16T09:46:27Z
 ---
 
 # Description
@@ -22,14 +22,21 @@ could still absorb it and the alternative was a v4 for one tmpfs. The
 code landed dormant in farmd 0.16.0 and the disposable governed proof
 has run. The mapping,
 builder, empty `/test`, FUSE outputs, and isolation half passed, and
-the proof corrected three claims that release still carries: a private
+the proof corrected three claims that release still carries, which
+0.17.0 then fixed: a private
 `TMPDIR` ancestor kills every identity in crun, the FUSE `/work`
 records permissions without enforcing them, and a builder dropped from
 root keeps granted capabilities in its bounding set. `/build` is kernel
-tmpfs on that evidence and doctor says all three in words, but the
-tmpfs itself has a scratch container check rather than a governed
-rerun so far, and a nested procfs still has no field. No standing
-worker, image, or config has changed.
+tmpfs on that evidence and doctor says all three in words. The governed
+rerun has now run too: permissions and ACL inheritance held on the
+tmpfs, the private `TMPDIR` refused by name on all three surfaces, and
+one claim didn't survive, because a `/build` capped at the whole
+payload can't reach ENOSPC — the cgroup OOM killer always arrives
+first and takes init with the build. The cap therefore sits below
+`memory.max` by a heap-and-init reserve, measured below, and a
+disposable governed run filled it to a clean ENOSPC with the evidence
+intact. A nested procfs still has no field, and no standing worker,
+image, or config has changed.
 
 The evidence is a governed bulk run on 2026-12-15: 31 package-build
 legs on one governed worker, 20 succeeded and 11 failed. At least five
@@ -106,8 +113,9 @@ permitted sets under NoNewPrivs. There's no bounding drop, and a
 wrapper shouldn't assert one.
 
 `/build` is a fresh kernel tmpfs per attempt,
-`--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=<payload memory>`, with
-no `noexec` and nothing about source, options, or size in config. It
+`--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=<payload minus reserve>`,
+with no `noexec` and nothing about source, options, size, or reserve in
+config. It
 started as one named bind of `/work/build`, and the proof's FUSE
 answers are why it moved. Governed `/work` is FUSE-served ext4 mounted
 with `fakeroot,allow_other`, and that stack recorded every ownership,
@@ -120,14 +128,87 @@ gid 65534 where tmpfs gave the group's ID. Ownership signatures would
 have cleared on the bind, which is exactly the trap, since sed's panic
 and acl's inheritance tests check the answers FUSE gets wrong and their
 logs wouldn't say why. `/work` permissions still aren't a boundary and
-doctor says so. The ceiling is the whole payload memory rather than
-the empty mounts' half, because a build tree is the job's main
-allocation and the declaration should be build plus heap instead of
-twice the build; tmpfs pages charge the payload cgroup all the same, so
-a job that fills `/build` beside a large heap can meet the OOM killer
-before ENOSPC. Nothing aliases those bytes under `/work`, so
+doctor says so. Nothing aliases those bytes under `/work`, so
 `nosuid,nodev` is real, and they die with the container. Evidence has
 to reach `/work` before exit, and retention keeps no build tree.
+
+The ceiling moved once, and the rerun is why. It started at the whole
+payload memory rather than the empty mounts' half, because a build
+tree is the job's main allocation and the declaration shouldn't have to
+be twice the build, with a sentence here saying a job that fills
+`/build` beside a large heap *can* meet the OOM killer before ENOSPC.
+The rerun said it always does. Filling `/test` gave a clean "No space
+left on device" because that mount is half the payload, while filling
+`/build` gave exit 137 and `oom_kill 1` with no heap at all and
+`oom_kill 2` beside a 64 MiB heap, and init died with the build in
+both. Tmpfs pages charge the payload cgroup and processes need memory
+too, so a whole-payload cap isn't a ceiling a job can reach; it's
+`memory.max` spelled a second time. The wrapper softened it by raising
+the build child's `oom_score_adj` to 1000, and the evidence phase still
+died partway, because the cgroup stays full of tmpfs. That's a farmd
+decision rather than a wrapper one, so farmd now makes it.
+
+The reserve is a third of the payload, at least 128 MiB, and the cap is
+what's left. What rides in the reserve decides the fraction. Kernel
+slab for the tree doesn't come out of the tmpfs size — I measured about
+80 MB beside 87,296 files of 4 KiB in a 341 MiB tmpfs, some 22% of the
+cap, in a throwaway cgroup before choosing — so a quarter would leave
+almost nothing for heap past a many-small-files tree, while half makes
+every declaration twice its tree and spends fleet capacity on a bound
+`/test` can afford because it isn't the main allocation. At a third,
+that slab takes about 15% of the payload and heap, init, and evidence
+share the rest, with larger files handing slab room back. The floor is
+there because init and evidence don't scale down with the declaration:
+the rerun's bare init beside its 64 MiB heap measured about 10–12 MiB
+of non-heap payload, and a real wrapper adds Python probes and shims,
+tar, and gzip on top of a tree that stays full. A payload that would
+leave under 32 MiB of build refuses as
+`build-mount-memory-under-reserve`, on the runtime reserve's terms,
+rather than trimming the reserve to make a small declaration plan.
+
+This is a contract, and the issue shouldn't claim more than that. No
+cap can promise ENOSPC against any heap, because a heap that fills the
+cgroup on its own leaves nothing for tmpfs pages to charge against.
+What farmd promises is the split: a leg whose tree fits the cap and
+whose other unreclaimable memory — heap, init, slab, and the bytes in
+`/tmp`, `/test`, and the other tmpfs mounts, all in the same cgroup —
+stays inside the reserve meets a clean ENOSPC with its evidence phase
+still able to run. Declaring tree plus heap as one sum isn't enough by
+itself, which the guide and operations now say, and a wrapper's
+`oom_score_adj` volunteering stays worthwhile for the leg that
+outgrows its reserve anyway. Farmd deliberately doesn't deduct the
+other tmpfs ceilings from `/build`, either. Those ceilings aren't
+reservations, and a profile naming both `/build` and `/test` would be
+left with almost nothing for the tree it's mainly there for; the bytes
+a job actually puts in them count against the reserve, and that's the
+honest statement.
+
+Inodes are the one bound farmd can't reach. A size cap alone doesn't
+bound slab: empty files OOM'd a 512 MiB throwaway cgroup under a 256
+MiB tmpfs with 132 million inodes on offer, where one inode per page
+stopped the same leg at a clean ENOSPC with 60 MB of slab. I therefore
+wrote `nr_inodes` into the flag first, and the disposable governed run
+refused every leg at exit 125, because Podman 5.8.5 calls it an unknown
+mount option on `--tmpfs` and on `--mount type=tmpfs` alike, in every
+spelling I tried against a scratch image. Doctor states the caveat
+instead of the code claiming a bound it can't set, and the proof below
+ran the slab runaway as a documented negative leg rather than leaving
+it as arithmetic.
+
+Config didn't move at all, which is the point of deriving the size. The
+bool is still the whole field, a default record is still byte-identical,
+reaping still validates what it validated, and HTCondor still refuses
+the mount on both surfaces. A reserve knob would have been a second
+declaration on a profile shared across legs whose heaps differ, and
+nothing would key it in the manifest. Where the refusal lives does
+matter, though. Admission decides it from the profile and the
+declaration alone, before the claim, because a governed payload loses
+the runtime reserve first and the same job may still fit an ungoverned
+worker; `plan` rechecks it before preflight as could-not-run, with no
+record and no runtime call. Doctor has no job and so no payload, so its
+line states the formula, the inode caveat, and the refusal's name
+without calling a profile unhealthy for a declaration nobody made
+yet.
 
 `writable_rootfs` names
 `--read-only=false` and needs an identity. Merely omitting
@@ -376,7 +457,7 @@ rebuild loops. Fakeroot is itself an `LD_PRELOAD`, so preload order under
 syscalls bypass the intercept entirely. The expected-hash gate doesn't
 move for any of this.
 
-The profile manifest is schema v3 with `SANDBOX_VERSION` 4, carrying the
+The profile manifest is schema v3 with `SANDBOX_VERSION` 5, carrying the
 identity, capabilities, the writable root and `/build`, the empty
 mounts, and whether the profile is governed, unconditionally. Sandbox 3
 changed every fingerprint once, default profiles included, and 4 changed
@@ -389,13 +470,21 @@ taking a v4, since they folded in before this landed, but `/build` moving
 from a FUSE bind to kernel tmpfs came after sandbox 3 landed in 0.16.0, so
 the recipe version moved even though the bool kept its place in the
 encoding and nothing is wired to a cache yet; both
-constants' descriptions name them now, the
-field is required in the record, and an empty list encodes as a zero
-count. A job with `/test` observes a different filesystem from one
-without it, so it can't inherit that job's result. The mount's size
-stays out, because farmd derives it from payload memory and the job
-manifest keys the declaration. Validation refuses a governed shape on
-its own as well, so
+constants' descriptions name them now, the field is required in the
+record, and an empty list encodes as a zero count. The reserve gets the
+same answer, and it's worth saying why that one isn't automatic. Moving
+the cap below the payload changes the statfs a job can read, so the
+formula is exactly `SANDBOX_VERSION`'s business; sandbox 4 had already
+landed in 0.17.0 with the whole-payload cap when the rerun moved it, so
+the recipe is 5 even though the encoding didn't move at all, the encoder
+reproduced the sandbox 4 vectors exactly before 5 was taken, and the
+constant's description now says the next change to that formula bumps it
+whenever it comes. A job with `/test` observes a different filesystem
+from one without it, so it can't inherit that job's result. Neither
+mount's size travels in the record, because farmd derives both from
+payload memory, the job manifest keys the declaration, and `governed`
+says whether the runtime reserve came off it first. Validation refuses a
+governed shape on its own as well, so
 governed Docker and governed Podman at egress, host, or `re-gateway`
 have no hash even where no identity rides along. Fingerprinting
 separates profiles rather than kernels: the
@@ -458,17 +547,49 @@ behind an existing field. A validate job that needs its own procfs
 needs a closed, opt-in profile decision that names that exposure, and
 it should settle sysfs at the same time rather than discovering it next.
 
-What still owes is narrower. The tmpfs `/build` has a scratch Podman
-check — missing mountpoint created under a read-only root, 1777 at the
-payload size, root setup owning it, a builder refused root's 600 and
-its chown and chmod, setgid inheritance and set-id bits right — but no
-governed rerun yet, and ENOSPC at the declaration was measured on the
-old FUSE bind, so neither counts for the new shape. That rerun should
-take the ACL inheritance check on `/build` itself, a build that fills
-the tmpfs beside a heap so the ENOSPC and OOM answers are observed
-rather than reasoned about, evidence copied to `/work` before exit, and
-the private-`TMPDIR` worker refusing by name in doctor, admission, and
-an attempt. Libfaketime checks ride where a leg names that option.
+The governed rerun took the list that paragraph used to owe. `/build`
+started empty at 1777 on kernel tmpfs and was empty again on the second
+attempt, the builder got permission denied where `/work` still said
+yes, default ACLs reached new files and directories on the tmpfs, and
+a setgid directory's new file came out with the group's ID. The private
+`TMPDIR` refused by name in doctor, in admission without an attempt
+directory or a burned attempt, and in `plan` as could-not-run where the
+ancestor went private under the probe cache, while a plain profile on
+the same worker ran fine. Evidence copied to `/work` before exit
+arrived, and only the deliberate absent name sat in `missing_outputs`.
+The one claim that didn't survive is the cap, above: ENOSPC on `/build`
+wasn't something a governed job could reach, and the wrapper's OOM leg
+returned its log and result while losing the detail tar, the mangler
+log, and the package.
+
+A disposable governed run then measured the reserve on its own terms,
+with throwaway state and store, one scratch image, and the planted
+settled config, touching no standing worker. At a 512 MiB payload the
+cap read 87,382 blocks against `memory.max` 536,870,912, and filling
+it beside a 128 MiB heap gave "No space left on device" at the cap with
+`oom_kill 0` and the evidence phase — gzip, tar, a Python process, a
+copy out — running while the tree was full and the heap was still
+alive. Filling it with 87,332 single-page files beside a 64 MiB heap
+stopped at errno 28 with 80,268,744 bytes of slab and no OOM, which is
+the leg a quarter-payload reserve wouldn't have survived, and the
+rerun's own 384/256 shape with its 64 MiB heap is clean at the floor.
+The wrapper's old OOM bundle now exits 1 with no OOM and everything it
+produced, against exit 137, `oom_kill 3`, and five missing outputs
+before; only the staging listing it didn't request is absent. A
+declaration the reserve would swallow refused in admission by name
+with no new attempt directory, and a plain profile at the same size
+ran. The negative legs matter as much. A 256 MiB heap past the reserve
+still met the killer (`oom_kill 1`, the heap child), and a runaway of
+empty files spent 532,968,472 bytes of slab and lost its fill child and
+then its evidence Python, which is the inode bound Podman won't carry.
+Init survived both because the child volunteered, and I haven't claimed
+either leg as ENOSPC.
+
+What still owes is narrower than it was. None of this is a package
+build, so debhelper finding `dh_gencontrol` through PATH in a real
+sequence, fakeroot and libfaketime composing, a whole mangler log, and
+a real tree-and-heap ratio against the reserve all want the bulk rerun.
+Libfaketime checks ride where a leg names that option.
 Kernel skips get counted by test name rather than argued away, and the
 proof shortened that list honestly: AF_ALG works and ACL inheritance
 works on tmpfs, so openssl and acl shouldn't carry skips at all, while
@@ -487,12 +608,18 @@ that none does.
   vector the device test pins, isolation flags included, because sandbox
   3 moved it once on purpose.
 - The identity argv is the generator's mapping exactly, capabilities
-  sorted after the drop, `/build` as one kernel tmpfs flag capped at the
-  payload memory governed and ungoverned, and a planted settled
+  sorted after the drop, `/build` as one kernel tmpfs flag capped below
+  the payload memory by the heap-and-init reserve, governed at the
+  floor and ungoverned at the crossover, and a planted settled
   containers.conf can't undo its namespaces, limits, mounts, or
   environment, with seccomp staying the operator's settled default.
-  Recorded identity and capabilities are validated before reaping
-  trusts them.
+  The reserve's arithmetic is
+  pinned at the floor, the crossover, and the third itself; a payload
+  it would swallow refuses as `build-mount-memory-under-reserve` in
+  admission without accounting or an attempt directory, where the same
+  declaration still admits ungoverned, and again in `plan` with no
+  record and no runtime call. Recorded identity and capabilities are
+  validated before reaping trusts them.
 - Out-of-range IDs and sizes, duplicate or unlisted capabilities,
   `CAP_` spellings, capabilities without a root identity, empty
   `allowed_submitters`, and every unproven combination refuse by name.
@@ -525,9 +652,13 @@ that none does.
   `missing_outputs`.
 - The disposable governed proof above is recorded pass or fail, and a
   failure names the shape it refuses rather than degrading silently.
-  That run is recorded; the tmpfs `/build` governed rerun and the
-  nested-procfs decision are the parts still open, and neither is
-  claimed from the scratch checks.
+  That run is recorded, and so are the tmpfs `/build` governed rerun
+  and the reserve run that followed it: a full tree beside a heap, a
+  tree of single-page files, and the reserve floor each meet a clean
+  ENOSPC with the evidence intact, while a heap past the reserve and a
+  runaway of empty files are recorded as the OOM legs they are. The
+  nested-procfs decision is the part still open, and it isn't claimed
+  from the scratch checks.
 - The bulk legs that carried the signature rerun twice without the nested
   namespace: configure proceeds as the builder, ownership succeeds,
   locate failures fall, failed jobs still return logs, and kernel skips

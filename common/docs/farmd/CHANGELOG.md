@@ -5,6 +5,48 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.0] - 2026-12-16
+
+### Changed
+
+- `/build` keeps a heap-and-init reserve back from its tmpfs, and that's
+  breaking for any profile that names `build_mount`, #3112
+  farmd-executor-idmap. Farmd 0.17.0 landed the kernel tmpfs capped at
+  the whole payload memory with only a scratch container check behind
+  it; the governed rerun then ran it properly — permissions, ACL
+  inheritance, and the private-`TMPDIR` refusal on all three surfaces —
+  and showed a job can't reach ENOSPC under that cap at all, because
+  tmpfs pages charge the payload cgroup and the OOM killer always
+  arrives first, init included. The cap now sits below `memory.max` by
+  a third of the payload, at least 128 MiB, sized for heap, init,
+  kernel slab for the tree (about 22% of the cap beside a tree of
+  single-page files), and the evidence phase. Declare for both halves:
+  the tree fits the payload minus the reserve, and heap, init, slab,
+  and the other tmpfs bytes stay inside it, since no cap can promise
+  ENOSPC against any heap. A payload leaving under 32 MiB of build —
+  a declaration 0.17.0 planned — now refuses as
+  `build-mount-memory-under-reserve` in admission, where the server can
+  requeue it for a worker it fits, and again in `plan` as
+  could-not-run; farmd doesn't trim the reserve, and no size or reserve
+  field exists in config. Podman won't carry an inode count, which
+  doctor says in words, so a runaway of empty files still spends slab
+  until the cgroup stops it. A disposable governed run filled the cap
+  beside a 128 MiB heap, beside 87,332 single-page files, and at the
+  reserve floor: clean ENOSPC, no OOM, and the evidence phase intact
+  each time, where the wrapper's old OOM leg now exits 1 with
+  everything it produced.
+- `SANDBOX_VERSION` is 5, because the formula the version names changed
+  after sandbox 4 landed: the same `build_mount` bool and keyed memory
+  declaration can't fingerprint a whole-payload `/build` and one a
+  third smaller as one containment, and a job can read the statfs that
+  tells them apart. The profile schema stays v3, since the encoding
+  didn't move and the size itself stays out, but validation requires
+  the sandbox exactly, so every fingerprint changed again even though a
+  default profile's argv and record didn't. The golden vectors were
+  recomputed with the independent Python encoder after it reproduced
+  the sandbox 4 vectors exactly, the result vector didn't move, and
+  nothing is wired to a cache yet, so no live result was invalidated.
+
 ## [0.17.0] - 2026-12-16
 
 ### Changed

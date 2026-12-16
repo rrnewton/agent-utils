@@ -874,6 +874,33 @@ fn admit(
     // and no NSS lookup happens under this lock or in front of the
     // veto below.
     let identity = profile.and_then(|p| identity_refusal(p, gov.is_some(), probes));
+    // A payload the heap-and-init reserve would swallow is known
+    // before the claim too, from the profile and the declaration
+    // alone, and it isn't the same answer on every worker: a governed
+    // payload loses the runtime reserve first, so a declaration this
+    // worker can't build in may still fit an ungoverned one. Refusing
+    // here requeues it for that worker instead of burning a
+    // could-not-run in plan. A declaration under the runtime reserve
+    // itself keeps plan's own name for that, below.
+    let build = profile.and_then(|p| {
+        if !p.executor.build_mount
+            || executor::build_mount_shape_error(true, &p.executor.kind).is_some()
+        {
+            return None;
+        }
+        let payload = match gov {
+            Some(_)
+                if r.memory_bytes
+                    < executor::CONTAINER_RUNTIME_RESERVE_BYTES
+                        + executor::CONTAINER_MIN_PAYLOAD_BYTES =>
+            {
+                return None;
+            }
+            Some(_) => r.memory_bytes - executor::CONTAINER_RUNTIME_RESERVE_BYTES,
+            None => r.memory_bytes,
+        };
+        executor::build_mount_tmpfs(payload).err()
+    });
     let refusal = if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
         Some("vetoed here: the local veto stands".to_string())
     } else if running.len() as u64 >= cfg.slots {
@@ -895,6 +922,8 @@ fn admit(
         device
     } else if identity.is_some() {
         identity
+    } else if build.is_some() {
+        build
     } else if !job
         .spec
         .requirements
@@ -3553,6 +3582,108 @@ mod tests {
             tmpdir: PathBuf::from("/tmp"),
         }));
         assert!(identity_refusal(&cfg.profiles["build"], true, &good).is_none());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn build_mount_admission_refuses_a_swallowed_payload_without_accounting() {
+        // #3112 farmd-executor-idmap: /build keeps a heap-and-init
+        // reserve back from the payload, and whether a declaration
+        // leaves a usable tree past it depends on the worker. A
+        // governed payload loses the runtime reserve first, so the
+        // same 256 MiB job this worker refuses by name, for the
+        // server to requeue, admits ungoverned where the whole
+        // declaration is payload. Plan rechecks as could-not-run;
+        // nothing here burns an attempt to learn it.
+        let state = cache_state("build-reserve-admission");
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let cfg: WorkerConfig = serde_json::from_value(json!({
+            "state_dir": state.join("w"), "slots": 2, "cpus": 4,
+            "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+            "profiles": {
+                "build": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image,
+                        "build_mount": true}},
+                "plain": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image}}}}))
+        .unwrap();
+        let job = |id: &str, profile: &str, memory: u64| -> Job {
+            serde_json::from_value(json!({
+                "schema": "farmd/job/v1", "id": id, "sequence": 1, "submitter": "me",
+                "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+                "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+                "log_truncated": false, "artifacts": [], "missing_outputs": [],
+                "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+                "spec": {"idempotency_key": id, "label": id, "class": "ci", "profile": profile,
+                    "input": {"kind": "none"},
+                    "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": memory,
+                        "disk_bytes": 33_554_432u64, "exclusive": false},
+                    "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+            .unwrap()
+        };
+        let gov = governor::test_runtime(&state);
+        let host = HostProbes::default();
+        // Governed, 256 MiB declared is a 128 MiB payload: the
+        // reserve floor alone would take it whole.
+        let mut running = vec![];
+        match admit(
+            &cfg,
+            Some(&gov),
+            &mut running,
+            &job("j1", "build", 256 << 20),
+            1,
+            &host,
+        ) {
+            Admission::Refused(e) => {
+                assert!(e.starts_with("build-mount-memory-under-reserve:"), "{e}")
+            }
+            _ => panic!("a governed worker admitted a swallowed payload"),
+        }
+        assert!(running.is_empty(), "accounting inserted for a refusal");
+        assert!(
+            !state.join("w/attempts").exists(),
+            "an attempt directory appeared"
+        );
+        // The same declaration ungoverned, and a plain profile at a
+        // size no build mount would accept: the reserve is the
+        // mount's alone.
+        for (id, profile, memory) in [
+            ("j1", "build", 256 << 20),
+            ("j2", "build", 160 << 20),
+            ("j3", "plain", 64 << 20),
+        ] {
+            let mut running = vec![];
+            assert!(
+                matches!(
+                    admit(
+                        &cfg,
+                        None,
+                        &mut running,
+                        &job(id, profile, memory),
+                        1,
+                        &host
+                    ),
+                    Admission::Admitted(_, _)
+                ),
+                "{profile} at {memory} didn't admit ungoverned"
+            );
+        }
+        // One byte under the smallest ungoverned payload refuses.
+        let mut running = vec![];
+        match admit(
+            &cfg,
+            None,
+            &mut running,
+            &job("j4", "build", (160 << 20) - 1),
+            1,
+            &host,
+        ) {
+            Admission::Refused(e) => {
+                assert!(e.starts_with("build-mount-memory-under-reserve:"), "{e}")
+            }
+            _ => panic!("admitted a byte under the minimum payload"),
+        }
+        assert!(running.is_empty());
         let _ = std::fs::remove_dir_all(&state);
     }
 

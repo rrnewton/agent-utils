@@ -752,9 +752,16 @@ Before touching the box:
       sits outside the disk declaration, so enabling one also wants a
       quota or a recorded decision with the image store on its own
       filesystem, a checkout the builder can actually read under
-      this worker's umask, and memory declarations that carry the
-      whole build tree, since `/build` is kernel tmpfs rather than
-      declared disk.
+      this worker's umask, and memory declarations sized for both
+      halves of the `/build` contract, since it's kernel tmpfs rather
+      than declared disk: the tree fits the payload minus farmd's
+      heap-and-init reserve (a third of the payload, at least 128
+      MiB, and a governed payload loses the runtime reserve first),
+      and heap, init, slab, and the other tmpfs bytes stay inside
+      that reserve. Declaring the tree plus heap as a single sum
+      isn't enough by itself, and a declaration the reserve would
+      swallow refuses as `build-mount-memory-under-reserve` rather
+      than planning.
 
 Standing it up, each step from the sections above:
 

@@ -36,8 +36,10 @@ use std::collections::BTreeSet;
 /// empty mounts folded in before v3 landed and before anything was
 /// wired to a cache, so the version didn't move again for them.
 pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
-/// The one containment recipe this farmd runs. 4 is 3 with `/build`
-/// on kernel tmpfs instead of a bind of the FUSE `/work/build`, below.
+/// The one containment recipe this farmd runs. 5 is 4 with the
+/// `/build` tmpfs capped below the payload memory by a heap-and-init
+/// reserve, below. 4 was 3 with `/build`
+/// on kernel tmpfs instead of a bind of the FUSE `/work/build`, and
 /// 3 was the subordinate
 /// mapping, named capabilities, that `/build` bind, and the empty
 /// tmpfs mounts (#3112 farmd-executor-idmap), plus the isolation
@@ -57,11 +59,19 @@ pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
 /// even though the bool kept its place in schema v3: the bool alone
 /// can't tell a bind that records permissions without enforcing
 /// them from a tmpfs where the kernel does, and the recipe is
-/// exactly what this version names. A default profile's argv didn't
-/// move for 4, but validation requires the version exactly, so its
-/// fingerprint did. Nothing is wired to a cache yet, so no live
-/// result was invalidated by either bump.
-pub const SANDBOX_VERSION: u64 = 4;
+/// exactly what this version names. Its cap then moved below the
+/// payload memory by a heap-and-init reserve, when the governed
+/// rerun showed a whole-payload cap can't reach ENOSPC, and that
+/// came after sandbox 4 had landed in farmd 0.17.0. The formula
+/// changes the statfs a job can read, so it is exactly this
+/// version's business: the bool and the keyed declaration alone
+/// would otherwise give two different filesystems one fingerprint.
+/// The next change to that formula, whenever it comes, bumps this
+/// constant on the same terms. A default profile's argv didn't move
+/// for 4 or 5, but validation requires the version exactly, so its
+/// fingerprint did both times. Nothing is wired to a cache yet, so
+/// no live result was invalidated by any of these bumps.
+pub const SANDBOX_VERSION: u64 = 5;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -609,10 +619,14 @@ pub struct ProfileManifest {
     /// before it credits a result across boxes, as with devices.
     #[serde(deserialize_with = "required_identity")]
     pub identity: Option<executor::Identity>,
-    /// A fresh kernel tmpfs writable at `/build`. Its size stays
-    /// out on the empty mounts' terms: farmd caps it at the payload
-    /// memory, and the job manifest already keys the memory
-    /// declaration the payload comes from.
+    /// A fresh kernel tmpfs writable at `/build`. Its size stays out
+    /// on the empty mounts' terms: farmd derives it from the payload
+    /// memory (the payload minus a heap-and-init reserve), the job
+    /// manifest already keys the memory declaration the payload
+    /// comes from, and
+    /// `governed` below says whether the runtime reserve came off
+    /// that declaration first. Only the formula itself is
+    /// [`SANDBOX_VERSION`]'s to carry.
     pub build_mount: bool,
     /// Empty writable tmpfs mounts from the executor's closed
     /// allowlist, required in the record (empty encodes as a zero

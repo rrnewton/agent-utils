@@ -3247,11 +3247,15 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
         ],
         "{run:?}"
     );
-    // One kernel tmpfs flag, capped at the payload memory (384 MiB
-    // declared less the 128 MiB runtime reserve), with no host
-    // source and no noexec. The FUSE bind it replaces recorded
-    // permissions without enforcing them.
-    let build = "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=268435456";
+    // One kernel tmpfs flag, capped below the payload memory: 384
+    // MiB declared less the 128 MiB runtime reserve is a 256 MiB
+    // payload, and the 128 MiB reserve floor leaves 128 MiB of build
+    // and no inode count, because Podman refuses `nr_inodes` as an
+    // unknown mount option. No host source, no noexec. The FUSE
+    // bind it replaces recorded permissions without enforcing them,
+    // and the whole-payload cap this replaced couldn't reach ENOSPC
+    // at all, because the cgroup OOM killer arrived first.
+    let build = "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=134217728";
     assert!(run.iter().any(|x| x == build), "{run:?}");
     assert!(
         !run.iter().any(|x| x.contains(":/build:")),
@@ -3294,7 +3298,10 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
         "and its whole ancestry carry other-execute",
         "outside the governed disk declaration",
         "/build is a fresh kernel tmpfs per attempt",
-        "capped at the payload memory), spending declared memory, not declared disk",
+        "minus a heap-and-init reserve",
+        "a full tree is a clean ENOSPC",
+        "build-mount-memory-under-reserve",
+        "podman won't carry an inode count",
         "evidence has to reach /work before exit",
         // The recorded proof's answers, in words an operator
         // enabling the shape will actually meet.
@@ -3340,8 +3347,9 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
         "farmd touched the symlink"
     );
     // /build alone is wider than an identity, on the empty mounts'
-    // terms: ungoverned keep-id carries the same tmpfs, capped at
-    // the declaration itself where no runtime reserve comes off it.
+    // terms: ungoverned keep-id carries the same tmpfs, and where no
+    // runtime reserve comes off it the payload is the declaration
+    // itself, so 384 MiB keeps a third back and builds in 256 MiB.
     let alone = farmd::executor::Executor {
         build_mount: true,
         ..base.clone()
@@ -3356,10 +3364,42 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
     assert!(run.iter().any(|x| x == "--userns=keep-id"), "{run:?}");
     assert!(
         run.iter()
-            .any(|x| x == "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=402653184"),
+            .any(|x| x == "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=268435456"),
         "{run:?}"
     );
     assert!(!run.iter().any(|x| x.contains(":/build:")), "{run:?}");
+    // A payload the reserve would swallow refuses in plan too, by
+    // name and before anything else: admission requeues it where a
+    // different worker might fit it (the worker unit test), and a
+    // plan that still meets one is could-not-run with no record and
+    // no runtime call, never a trimmed reserve.
+    let before = calls(&log).len();
+    let attempt = dirs("build-under-reserve-g1");
+    let e = farmd::executor::plan(
+        &alone,
+        &["/guest".to_string()],
+        &governed_job(128 << 20),
+        &farmd::executor::AttemptDirs {
+            attempt: &attempt,
+            work: &attempt.join("work"),
+            checkout: &attempt.join("checkout"),
+        },
+        "none",
+        None,
+        None,
+    )
+    .err()
+    .unwrap();
+    assert!(
+        e.starts_with("build-mount-memory-under-reserve:") && e.contains("raise memory_bytes"),
+        "{e}"
+    );
+    assert!(!attempt.join("container.json").exists());
+    assert_eq!(
+        calls(&log).len(),
+        before,
+        "a refused plan called the runtime"
+    );
 }
 
 /// A mode-700 TMPDIR ancestor, which is the disposable proof's own

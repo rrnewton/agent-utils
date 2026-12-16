@@ -388,11 +388,11 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v3, `SANDBOX_VERSION` 4) carries
+field. The profile manifest (schema v3, `SANDBOX_VERSION` 5) carries
 devices, capabilities, the identity, the writable root and `/build`, the
 empty mounts, whether the profile is governed, and `runtime-default` seccomp
 unconditionally, so a device profile fingerprints apart from a
-non-device one; sandbox 3 and 4 each changed every default fingerprint,
+non-device one; sandbox 3, 4, and 5 each changed every default fingerprint,
 and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
@@ -423,8 +423,9 @@ neither did Docker or host argv. Default Podman argv did move once,
 in this release, because the isolation flags above belong on every
 Podman job rather than only on the one that made a planted host PID
 namespace worth worrying about; `SANDBOX_VERSION` 3 paid for that move,
-4 pays for `/build` leaving the FUSE bind below without moving default
-argv again, and the device test pins the exact vector. Present, farmd
+4 paid for `/build` leaving the FUSE bind below and 5 for its cap moving
+below the payload, neither moving default argv again, and the device
+test pins the exact vector. Present, farmd
 derives `--uidmap=0:1:<size>
 --gidmap=0:1:<size> --user=<uid>:<gid>` itself and accepts no mapping
 string, so gaps and host references aren't config anyone can write.
@@ -460,8 +461,9 @@ FUSE daemon serving them, and kernel surface — not host root, since a
 capability in a user namespace governs resources that namespace owns.
 
 `build_mount` gives each attempt a fresh kernel tmpfs at `/build`:
-`--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=<payload memory>`, with
-no `noexec` and no source, options, or size in config. It started as a
+`--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=<payload minus reserve>`,
+with no `noexec` and no source, options, size, or reserve in config.
+It started as a
 bind of `/work/build`, and the disposable proof is why it isn't one any
 more. Governed `/work` is FUSE-served ext4 mounted with
 `fakeroot,allow_other`, and that stack records ownership, modes, and
@@ -473,17 +475,68 @@ out gid 65534. Ownership signatures would clear on that filesystem,
 while permission and ACL tests would fail for a farmd provision reason
 nobody could attribute from the log. `/work` permissions still aren't
 a boundary, and doctor says so, but the build itself now runs where
-the kernel does enforce them, which a scratch container check
-confirmed for root 600, setgid inheritance, and set-id bits.
+the kernel does enforce them. The governed rerun confirmed that
+where it matters: the builder couldn't read root's 600 file, ACL
+inheritance held on `/build` and not on `/work`, and the tmpfs was
+empty again on the second attempt.
 
-The ceiling is the whole payload memory rather than the empty mounts'
-half, because a build tree is the job's main allocation and the
-declaration should be build plus heap instead of twice the build.
+The ceiling sits a third below the payload memory, and that third is
+the heap-and-init reserve. The ceiling started at the whole payload,
+on the reasoning that a build tree is the job's main allocation, and
+the governed rerun showed what that buys: a job couldn't reach ENOSPC
+on `/build` at all, because tmpfs pages charge the payload cgroup and
+processes need memory too, so the OOM killer arrived first with no
+heap at all and again beside a 64 MiB heap, and init died with the
+build both times. A wrapper could volunteer its build child through
+`oom_score_adj`, but the cgroup stayed full of tmpfs and the evidence
+phase died partway anyway. Farmd therefore keeps back a third of the
+payload, and at least 128 MiB of it.
+
+A third, rather than the empty mounts' half or a quarter, comes from
+what rides in the reserve. Kernel slab for the tree doesn't come out
+of the tmpfs size — about 80 MB beside 87,296 files of 4 KiB in a
+341 MiB tmpfs, some 22% of the cap — so a quarter would leave almost
+nothing for heap past a many-small-files tree, while half makes every
+declaration twice its tree. At a third the slab of a tree that fills
+the size in single pages takes about 15% of the payload, and heap,
+init, and the evidence phase share the rest, with larger files
+handing slab room back. The floor exists because init and evidence
+don't scale down: bare init measured about 10–12 MiB, and a real
+wrapper adds Python probes and shims, tar, and gzip on top of a tree
+that stays full.
+
+Inodes don't get a count beside the size, and that's Podman's answer
+rather than a choice. Empty files OOM'd a 512 MiB cgroup under a 256
+MiB tmpfs with 132 million inodes on offer, where one inode per page
+stopped the same leg at a clean ENOSPC, but Podman refuses
+`nr_inodes` as an unknown mount option on `--tmpfs` and on
+`--mount type=tmpfs` alike. Doctor says so in words: the reserve
+covers the slab of a build-shaped tree, and a runaway that creates
+empty files without bound spends slab until the cgroup stops it.
+
 Payload memory is the declaration itself ungoverned, or the
-declaration minus the runtime reserve governed. The size is a ceiling
-rather than a reservation, since tmpfs pages charge the payload
-cgroup, so a job that fills `/build` beside a large heap can meet the
-OOM killer before ENOSPC. Raise the memory declaration, not the disk.
+declaration minus the 128 MiB runtime reserve governed, so declare
+for both halves of the contract: the tree has to fit the payload
+minus the reserve, two thirds of it once past the floor, and
+everything else unreclaimable — heap, init, slab,
+and the bytes in `/tmp`, `/test`, and the other tmpfs mounts, all in
+the same cgroup — has to stay inside the reserve. A leg that does
+that meets a clean ENOSPC on a full tree with its evidence intact. A
+heap that outgrows the reserve can still meet the OOM killer first,
+which no cap can prevent, so a wrapper's `oom_score_adj` volunteering
+stays worthwhile. Raise the memory declaration, not the disk. A
+payload that would leave under 32 MiB of build refuses by name as
+`build-mount-memory-under-reserve` in admission, where the server can
+requeue it for a worker it fits, and again in `plan` as
+could-not-run; farmd doesn't trim the reserve to make a small
+declaration plan. There's no reserve field to tune, either. The
+profile is shared across legs whose heaps differ, so a knob would be
+a second declaration nobody keys, while the derived size already
+follows from the memory the job manifest keys and whether the profile
+is governed. The formula is `SANDBOX_VERSION`'s to carry, and it's why
+the recipe is 5: sandbox 4 had already landed with the whole-payload
+cap when the rerun moved it, and the next change to the formula bumps
+the constant again, since a job can read the statfs it produces.
 Mode 1777 lets a keep-id job write there at all, while root setup
 under an identity should chown and chmod it before the drop. Nothing
 aliases the bytes under `/work`, so `nosuid,nodev` is real, and they
@@ -660,8 +713,9 @@ profile's argv and `container.json` didn't move at all.
 
 The profile manifest carries the field unconditionally, empty
 included, and schema v3 absorbed it in sandbox 3 because it folded in
-before that landed. `/build` moving to kernel tmpfs came after, which is
-why the recipe is sandbox 4 now even though the encoding didn't move.
+before that landed. `/build` moving to kernel tmpfs came after, and its
+reserve after that, which is why the recipe is sandbox 5 now even
+though the encoding didn't move for either.
 Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a

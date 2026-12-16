@@ -819,9 +819,10 @@ pub struct Executor {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
     /// A fresh kernel tmpfs at `/build` per attempt, writable and
-    /// capped at the payload memory (default false). Config carries
-    /// no source, options, or size, and the bytes are gone with the
-    /// container, so evidence has to reach `/work` before exit.
+    /// capped below the payload memory by a heap-and-init reserve
+    /// (default false; see [`build_mount_tmpfs`]). Config carries no
+    /// source, options, size, or reserve, and the bytes are gone with
+    /// the container, so evidence has to reach `/work` before exit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub build_mount: bool,
     /// Empty writable tmpfs mounts from the closed allowlist, default
@@ -894,6 +895,72 @@ pub const CONTAINER_MIN_PAYLOAD_BYTES: u64 = 32 * 1024 * 1024;
 /// Root `pids.max` headroom over a governed profile's `--pids-limit`,
 /// for runtime and storage threads inside the same root.
 pub const CONTAINER_RUNTIME_PIDS: u64 = 64;
+/// Smallest heap-and-init reserve a `/build` tmpfs keeps back from the
+/// payload memory, whatever a third of a small payload would say.
+/// Init and the evidence phase don't scale down with the declaration:
+/// the governed rerun's bare init beside a 64 MiB heap measured about
+/// 10-12 MiB of non-heap payload, and a real wrapper adds its Python
+/// probes and shims, tar, and gzip on top of a tree that stays full.
+/// 128 MiB is the runtime reserve's order of magnitude, named for the
+/// same reason.
+pub const BUILD_MOUNT_MIN_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+/// Smallest `/build` a declaration may leave past that reserve. A
+/// payload the reserve would swallow refuses by name, on the runtime
+/// reserve's terms, rather than planning a build tree nobody could
+/// use and an ENOSPC nobody could reach.
+pub const BUILD_MOUNT_MIN_TMPFS_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The `/build` tmpfs size a payload may carry, or why the
+/// declaration refuses (#3112 farmd-executor-idmap).
+///
+/// The size is the payload memory minus a heap-and-init reserve of a
+/// third of the payload, at least [`BUILD_MOUNT_MIN_RESERVE_BYTES`].
+/// Capped at the whole payload, the mount couldn't reach ENOSPC at
+/// all: tmpfs pages charge the payload cgroup and processes need
+/// memory too, so the governed rerun met the OOM killer with no heap
+/// at all and again beside a 64 MiB heap, and init died with the
+/// build both times. A third is the balance the measurements point
+/// to. Kernel slab for the tree itself rides in the reserve and
+/// doesn't come out of the tmpfs size -- about 80 MB beside 87,296
+/// files of 4 KiB in a 341 MiB tmpfs, some 22% of the cap, which a
+/// quarter-payload reserve would leave almost nothing past -- while
+/// half would make every declaration twice its build tree, which the
+/// empty mounts can afford and a job's main allocation can't. At a
+/// third, that many-small-files slab takes about 15% of the
+/// payload and the rest of the reserve is heap, init, and evidence;
+/// larger files shrink the slab share and hand that room back.
+///
+/// There's no inode count beside the size, and that's Podman's
+/// answer rather than a choice. A size cap alone doesn't bound slab
+/// -- empty files OOM'd a 512 MiB cgroup under a 256 MiB tmpfs with
+/// 132 million inodes on offer, where the same leg at one inode per
+/// page stopped at a clean ENOSPC -- but Podman 5.8.5 refuses
+/// `nr_inodes` as an unknown mount option on `--tmpfs` and on
+/// `--mount type=tmpfs` alike, in every spelling, and the disposable
+/// governed run is what found it. The reserve is therefore sized for
+/// the slab of a tree that fills the size in pages, which is the
+/// build-shaped case; a runaway that creates empty files without
+/// bound spends slab until the cgroup stops it, and no farmd flag
+/// reaches the kernel option that would name that earlier.
+///
+/// This is a contract, not a guarantee against any heap. A leg whose
+/// non-`/build` unreclaimable memory -- heap, init, slab, and the
+/// bytes in `/tmp`, `/test`, and the other tmpfs mounts, all charged
+/// to the same cgroup -- stays inside the reserve meets ENOSPC on a
+/// full tree with its evidence phase still able to run. A heap that
+/// outgrows the reserve can still meet the OOM killer first, which
+/// is why a wrapper's `oom_score_adj` volunteering stays worthwhile
+/// rather than becoming dead code.
+pub(crate) fn build_mount_tmpfs(payload: u64) -> Result<u64, String> {
+    let reserve = payload.div_ceil(3).max(BUILD_MOUNT_MIN_RESERVE_BYTES);
+    let size = payload.saturating_sub(reserve);
+    if size < BUILD_MOUNT_MIN_TMPFS_BYTES {
+        return Err(format!(
+            "build-mount-memory-under-reserve: payload memory {payload} bytes leaves {size} bytes of /build past the {reserve}-byte heap-and-init reserve (a third of the payload, at least {BUILD_MOUNT_MIN_RESERVE_BYTES}), under the {BUILD_MOUNT_MIN_TMPFS_BYTES}-byte minimum; raise memory_bytes (a governed payload is the declaration minus the {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve)"
+        ));
+    }
+    Ok(size)
+}
 
 /// A governed job's cgroup shape for [`plan`]: the leaf the runtime
 /// trampoline enters, and what mints the recorded container name.
@@ -1739,10 +1806,13 @@ impl Executor {
             lines.push(format!("  {e}: jobs refuse"));
             healthy = false;
         } else if self.build_mount {
-            lines.push(
-                "  /build is a fresh kernel tmpfs per attempt (rw,nosuid,nodev,mode=1777, no noexec, capped at the payload memory), spending declared memory, not declared disk, and gone with the container, so evidence has to reach /work before exit; doctor starts no container"
-                    .into(),
-            );
+            // The formula in words, because doctor has no job and so
+            // no payload to size: whether a given declaration leaves
+            // a usable tree past the reserve is admission's and
+            // plan's named refusal, not a health finding here.
+            lines.push(format!(
+                "  /build is a fresh kernel tmpfs per attempt (rw,nosuid,nodev,mode=1777, no noexec, capped at the payload memory minus a heap-and-init reserve of a third of the payload, at least {BUILD_MOUNT_MIN_RESERVE_BYTES} bytes), so a full tree is a clean ENOSPC where the rest of the payload stays in the reserve rather than an OOM that takes init too; podman won't carry an inode count, so a runaway of empty files still spends slab until the cgroup stops it; a payload leaving under {BUILD_MOUNT_MIN_TMPFS_BYTES} bytes of build refuses as build-mount-memory-under-reserve, the bytes spend declared memory, not declared disk, and they're gone with the container, so evidence has to reach /work before exit; doctor starts no container"
+            ));
         }
         // What the profile names, not what a container saw: doctor
         // starts none, so an empty, executable /test inside one stays
@@ -2162,7 +2232,7 @@ fn network_capability(network: &str) -> &'static str {
 /// gets them, not just a subordinate identity: a planted host PID
 /// namespace was never an identity-only hole, and root with
 /// capabilities is only where it stopped being theoretical (#3112
-/// farmd-executor-idmap). `SANDBOX_VERSION` 3 is the bump that pays
+/// farmd-executor-idmap). `SANDBOX_VERSION` 3 was the bump that paid
 /// for the argv moving once.
 ///
 /// `--http-proxy=false` unconditionally: Podman defaults it true, so
@@ -2346,6 +2416,16 @@ pub fn plan(
         }
         None => r.memory_bytes,
     };
+    // The same treatment for a payload the heap-and-init reserve
+    // would swallow, and before preflight for the same reason:
+    // admission already refused it where it could reroute, so a plan
+    // that still meets one by another construction path names it as
+    // could-not-run with no record and no
+    // runtime call, never a trimmed reserve.
+    let build_tmpfs = ex
+        .build_mount
+        .then(|| build_mount_tmpfs(memory))
+        .transpose()?;
     let network_arg = network_arg(network, &ex.kind, container_host)?;
     ex.preflight(cpus.is_some(), governed.is_some())?;
     // Per attempt, after rootless is proven: an absent, denied, or
@@ -2512,7 +2592,7 @@ pub fn plan(
             memory / 2
         ));
     }
-    if ex.build_mount {
+    if let Some(size) = build_tmpfs {
         // Kernel tmpfs, not the attempt's /work/build. The
         // disposable proof found the FUSE-served ext4 at /work
         // records ownership, modes, and ACL entries without
@@ -2520,22 +2600,23 @@ pub fn plan(
         // files and chowned them, default ACLs didn't inherit, and
         // a setgid directory's new file took gid 65534 -- and build
         // and test suites are exactly what checks those answers.
-        // No source, options, or size comes from config.
+        // No source, options, size, or reserve comes from config;
+        // `build_mount_tmpfs` derives the ceiling from the payload,
+        // and carries the measurements.
         //
-        // The ceiling is the whole payload memory rather than the
-        // empty mounts' half: a build tree is the job's main
-        // allocation, so the declaration should be build plus heap
-        // instead of twice the build. It's still a ceiling and not
-        // a reservation, since tmpfs pages charge the payload
-        // cgroup, which means a job that fills /build beside a
-        // large heap can meet the OOM killer before ENOSPC. It
-        // isn't noexec, because builds run what they compile, and
-        // mode 1777 lets a keep-id job write there at all; root
+        // Below the payload, not at it: at the whole payload a full
+        // tree always met the OOM killer before ENOSPC, init
+        // included, because tmpfs pages charge the same cgroup the
+        // processes live in. The reserve a third back is what makes
+        // a full tree a clean ENOSPC with evidence intact, for a leg
+        // whose heap, init, slab, and other tmpfs bytes stay inside
+        // it. It isn't noexec, because builds run what they compile,
+        // and mode 1777 lets a keep-id job write there at all; root
         // setup under an identity chowns and chmods it before the
         // drop. Nothing aliases it under /work, so nosuid,nodev is
         // real here, and the bytes die with the container.
         args.push(format!(
-            "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size={memory}"
+            "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size={size}"
         ));
     }
     args.extend(["--workdir".into(), "/work".into()]);
@@ -3222,6 +3303,50 @@ mod tests {
             .collect();
         for t in threads {
             assert!(t.join().unwrap().iter().all(|n| *n == want));
+        }
+    }
+
+    #[test]
+    fn build_mount_reserve_is_a_third_with_a_floor_and_a_refusal() {
+        // The floor, the crossover where a third reaches it, and the
+        // third itself. At the whole payload every one of these
+        // sizes was the payload, and the governed rerun couldn't
+        // reach ENOSPC under any of them.
+        for (payload, size) in [
+            // The smallest payload that plans: the floor plus the
+            // minimum tree, exactly.
+            (160 << 20, 32 << 20),
+            (256 << 20, 128 << 20),
+            // 384 MiB is where a third and the floor agree.
+            (384 << 20, 256 << 20),
+            (512 << 20, 357_913_941),
+            (4 << 30, 2_863_311_530),
+            (12 << 30, 8 << 30),
+        ] {
+            assert_eq!(
+                build_mount_tmpfs(payload).unwrap(),
+                size,
+                "payload {payload}"
+            );
+            // The reserve never shrinks below the floor, and past the
+            // crossover it never shrinks below a third either.
+            let reserve = payload - size;
+            assert!(reserve >= BUILD_MOUNT_MIN_RESERVE_BYTES, "{payload}");
+            assert!(reserve * 3 >= payload || payload < 384 << 20, "{payload}");
+        }
+        // One byte under the smallest payload refuses by name, and so
+        // does every declaration the reserve would swallow whole,
+        // down to the governed and ungoverned payload floors. The
+        // remedy travels in the message, because the operator who
+        // meets it declared disk for a tree that spends memory.
+        for payload in [(160 << 20) - 1, 32 << 20, 8 << 20, 0] {
+            let e = build_mount_tmpfs(payload).unwrap_err();
+            assert!(
+                e.starts_with("build-mount-memory-under-reserve:")
+                    && e.contains("raise memory_bytes")
+                    && e.contains("heap-and-init reserve"),
+                "{payload}: {e}"
+            );
         }
     }
 
