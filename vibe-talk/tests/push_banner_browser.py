@@ -56,7 +56,7 @@ def banner_walk(desk: Desk, api: BannerApi) -> None:
                f"the banner doesn't name the state or the staleness: {words!r}")
     desk.check(banner.locator("button").count() == 0, "the banner can be dismissed into silence")
     colour = page.evaluate("() => getComputedStyle(document.getElementById('push-delivery-banner')).backgroundColor")
-    desk.check(colour == "rgb(143, 29, 20)", f"the banner isn't red: {colour}")
+    desk.check(colour == "rgb(179, 69, 58)", f"the banner isn't red: {colour}")
     desk.shot("1-push-down")
     # A running tail alone is still degraded: bridge replies aren't in it.
     api.push = {"tail_configured": True, "tail_running": True,

@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.5 — 2026-12-16
+
+The push-down banner takes its red and its ink from the theme tokens every other danger surface uses, instead of carrying the only hard-coded colour in the page. That literal was the sole deterministic red another stack's gate found on main (#3226 vibe-talk-push-delivery-banner).
+
 ## 0.9.4 — 2026-12-16
 
 Settings says whether push delivery is live, in one row in the Server head naming the event stream, the bridge sink and when each last delivered, or the degraded reason while either half is missing. A banner that only speaks when something breaks could not answer the question, and the service line claimed messages were checked for every two minutes even with push whole; it now says channels are also re-read on that interval, and the row is clear that a rate-limited re-read delays the refresh rather than push (#3229 vibe-talk-settings-push-status).

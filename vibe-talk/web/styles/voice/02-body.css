@@ -1467,8 +1467,8 @@
 /* `#3226`: push delivery down, full red at the top of the main screen. No
  * dismissal: the condition is the notice, and only the server clears it. */
 #push-delivery-banner {
-  background: #8f1d14;
-  color: #fff;
+  background: var(--danger);
+  color: var(--on-accent);
   font-weight: 600;
   padding: 0.65rem 0.9rem;
   border-radius: 0.75rem;
