@@ -1,12 +1,13 @@
 ---
 title: 'htcondor-submit-adoption: adopt a lost submit by FarmdJobId, batch the schedd query, fence uploads, keep timings'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 labels:
 - farmd
 created_at: 2026-12-16T21:09:23Z
-updated_at: 2026-12-16T21:09:23Z
+updated_at: 2026-12-16T21:58:00Z
+closed_at: 2026-12-16T21:37:00Z
 ---
 
 # Description
@@ -67,15 +68,36 @@ the reference worker's shape.
 - [x] An upload intent naming another generation refuses and spends nothing.
 - [x] Wrapper setup, run, and collection timings reach the attempt record.
 - [x] A result file without timings still parses.
-- [ ] The batched constraint and adoption are proven against a real pool.
+- [x] The batched constraint and adoption are proven against a real pool.
 
 # Notes
 
 [galaxy_preview_int] The fake schedd in `rs/farmd/tests/htcondor.rs`
 recognises the constraint narrowly and really applies it, filters both
 query tools by `-attributes`, and counts invocations, so wiring drift
-fails there. It still can't prove HTCondor's own evaluation of
-`member(FarmdJobId, {...})`, what a constraint does with a job carrying
-no FarmdJobId at all, or how a submit transaction settles after the
-client dies. Those stay live-pool questions, and the guide names them
-rather than claiming them.
+fails there. A disposable HTCondor 26.1.0 pool has since judged the
+adoption paths, and the scripts and logs are in
+`ai_docs/reports/research/2026-12-16-farmd-htcondor-adoption-pool/`
+rather than in somebody's scratch. The case that mattered most is worth
+stating plainly: `FarmdJobId` is undefined on a job that never carried
+one, yet the recorded-cluster clause still surfaces that ad, so
+`scheduler-protocol` survives contact with a real schedd instead of
+degrading into "gone". Farmd's own submits supplied the unconfirmed
+records through a shim that really submitted and then lost the answer,
+and they adopted on read, on repeat with no read in between, inside the
+one counted `condor_q` a mixed queue made, and on cancel. While two
+jobs carried one id the record refused as
+`scheduler-ambiguous-submission`, a zero-match repeat refused with
+nothing resubmitted, and the adopted cross-host job ran to success on a
+second host over direct IPv6 through CCB, with teardown leaving no
+containers, units, or listeners on either box.
+
+That's the cases those runs asked, not every case the code can
+generate. Two ads at one cluster.proc stay fake-only because a real
+schedd won't produce them, and nothing measured scale. One question
+stays open besides, and closing this issue shouldn't lose it: nobody
+killed `condor_submit` mid-transaction, so how a transaction settles
+when its client dies before the reply is still unobserved. The report
+and the guide say so where they claim the rest, and #3151
+htcondor-mid-transaction-death tracks that question now, allocated
+during assembly where the whole stack was visible.

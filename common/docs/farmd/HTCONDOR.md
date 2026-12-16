@@ -277,17 +277,36 @@ own, and `queue` carries the name meanwhile.
    old always-zero wrapper is the old terminal behaviour, an old
    coordinator reading a sentinel exit still reads the result, though
    one older than the timings field refuses a result that carries it;
-   retry needs both new, and the coordinator goes first. **Live pool
-   unverified:** the fake schedd applies the manual's restart count to
-   the fields parsed from the emitted `job.sub`, and it recognises the
-   batched constraint narrowly and really applies it, which catches
-   wiring drift and proves nothing about HTCondor's own evaluation. A
-   demo run still owes the restart count, transfer timing, and holds,
-   plus what a real `condor_q -constraint` does with
-   `member(FarmdJobId, {...})` ORed against recorded clusters, with a
-   job carrying no FarmdJobId at all, and with a submit transaction
-   whose client died before the reply. Adoption, the zero-match refusal,
-   and the one-query queue are fake-schedd tested only. Health reports
+   retry needs both new, and the coordinator goes first. **Adoption is
+   proven on a real pool; the restart count still isn't.** The fake
+   schedd applies the manual's restart count to the fields parsed from
+   the emitted `job.sub`, so a demo run still owes the restart count,
+   transfer timing, and holds. The batched constraint doesn't rest on
+   it anymore. A disposable HTCondor 26.1.0 pool — server and execute
+   nodes in Podman with IDTOKENS, shared ports, and CCB, first on
+   loopback and then with the execute node on a second host over direct
+   IPv6 — evaluated `member(FarmdJobId, {...})` exactly as the code
+   spells it. The load-bearing case held: `FarmdJobId` is undefined on
+   a job that never carried one, and the recorded-cluster clause still
+   surfaces that ad, so a cluster naming nobody, or somebody else,
+   refuses as `scheduler-protocol` rather than looking gone. Two
+   clusters carrying one id both come back, a wrong proc matches
+   nothing while a nonzero one matches its own ad, and an absent id is
+   an empty answer rather than an error. Farmd's own lost submits then
+   adopted on read, on repeat of the same key with no read in between,
+   in a mixed batched queue, and on cancel, with one counted
+   `condor_q` for the queue. While two jobs carried one id the record
+   refused as `scheduler-ambiguous-submission` and adopted once the
+   extra was removed, and a zero-match repeat refused with nothing
+   resubmitted. The scripts and both logs live in
+   `ai_docs/reports/research/2026-12-16-farmd-htcondor-adoption-pool/`,
+   with the limits stated there: two ads at one cluster.proc stay
+   fake-only, since a real schedd won't produce them, and scale wasn't
+   asked. What those runs didn't do is kill `condor_submit`
+   mid-transaction: the shim lost the answer after the schedd had
+   accepted the job, which is the state farmd has to recover from, but
+   how a transaction settles when its client dies before the reply
+   stays unobserved, and it needs a tracking issue of its own. Health reports
    `last-reconciled` jobs by design rather than for want of a query,
    and there's still no verb to abandon an unconfirmed record a person
    has settled, so health keeps counting it. Queue-depth quotas,

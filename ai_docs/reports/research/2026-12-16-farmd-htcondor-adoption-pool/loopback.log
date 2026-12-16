@@ -1,0 +1,622 @@
+adoption loopback rerun 2026-12-16T13:49:09-08:00
+farmd code a09d1bd648c5 (documentation-only tip, rs/ identical); binary built with cargo build --release --offline -p farmd
+farmd 0.25.0
+commit unknown (this build named none)
+podman version 5.8.5
+CONDOR_IMAGE=a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4
+guest localhost/farmd-pool-guest@sha256:f8bb77cb37e7cbbb7c630e07b933156e1cc603f65d12e7bab6b5a9c473205a5d
+prepared $SCRATCH/loop2 ['cold1', 'warm1', 'ext1']
+starting server podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:100 -v $SCRATCH/loop2:$SCRATCH/loop2 -e HOME=$HOME -e USER=<user> -e TMPDIR=$SCRATCH/loop2/tmp -e CONDOR_CONFIG=$SCRATCH/loop2/server/condor_config --name farmd-pool-loop2-server --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+starting cold1 podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:100 -v $SCRATCH/loop2:$SCRATCH/loop2 -e HOME=$HOME -e USER=<user> -e TMPDIR=$SCRATCH/loop2/tmp -e CONDOR_CONFIG=$SCRATCH/loop2/cold1/condor_config --name farmd-pool-loop2-cold1 --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+starting warm1 podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:100 -v $SCRATCH/loop2:$SCRATCH/loop2 -e HOME=$HOME -e USER=<user> -e TMPDIR=$SCRATCH/loop2/tmp -e CONDOR_CONFIG=$SCRATCH/loop2/warm1/condor_config --name farmd-pool-loop2-warm1 --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+starting ext1 podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:100 -v $SCRATCH/loop2:$SCRATCH/loop2 -e HOME=$HOME -e USER=<user> -e TMPDIR=$SCRATCH/loop2/tmp -e CONDOR_CONFIG=$SCRATCH/loop2/ext1/condor_config --name farmd-pool-loop2-ext1 --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+workers=[]
+workers=['cold1', 'ext1', 'warm1']
+schedd ads: server.demo.invalid@host-a.example.invalid
+ 
+condor version: $CondorVersion: 26.1.0 2026-11-11 BuildID: 977288 PackageID: 26.1.0-1 GitSHA: addaebc7 $
+$CondorPlatform: x86_64_AlmaLinux9 $
+held probe-a cluster=1 FarmdJobId=probe-a
+held probe-b cluster=2 FarmdJobId=probe-b
+held probe-a2 cluster=3 FarmdJobId=probe-a
+held probe-noid cluster=4 FarmdJobId=None
+held probe-other cluster=5 FarmdJobId=probe-other
+PASS constraint/member-single member(FarmdJobId, {"probe-b"}) -> [(2, 'probe-b')] want [(2, 'probe-b')]
+PASS constraint/member-set-excludes-noid-and-other member(FarmdJobId, {"probe-b", "probe-absent"}) -> [(2, 'probe-b')] want [(2, 'probe-b')]
+PASS constraint/member-duplicates-both-returned member(FarmdJobId, {"probe-a"}) -> [(1, 'probe-a'), (3, 'probe-a')] want [(1, 'probe-a'), (3, 'probe-a')]
+PASS constraint/member-or-cluster-noid member(FarmdJobId, {"probe-b"}) || (ClusterId == 4 && ProcId == 0) -> [(2, 'probe-b'), (4, None)] want [(2, 'probe-b'), (4, None)]
+PASS constraint/member-or-cluster-other member(FarmdJobId, {"probe-b"}) || (ClusterId == 5 && ProcId == 0) -> [(2, 'probe-b'), (5, 'probe-other')] want [(2, 'probe-b'), (5, 'probe-other')]
+PASS constraint/member-or-two-clusters member(FarmdJobId, {"probe-absent"}) || (ClusterId == 4 && ProcId == 0) || (ClusterId == 5 && ProcId == 0) -> [(4, None), (5, 'probe-other')] want [(4, None), (5, 'probe-other')]
+PASS constraint/member-absent member(FarmdJobId, {"probe-absent"}) -> [] want []
+PASS constraint/member-or-wrong-proc member(FarmdJobId, {"probe-absent"}) || (ClusterId == 4 && ProcId == 7) -> [] want []
+held probe-multi cluster=6 FarmdJobId=None
+PASS constraint/member-or-nonzero-proc member(FarmdJobId, {"probe-absent"}) || (ClusterId == 6 && ProcId == 1) -> [(6, 1, None)] want [(6, 1, None)]
+adopt-read: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000001 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS adopt-read/unconfirmed-record job-000001
+status j1 0 n": null,
+    "schema": "farmd/job/v1",
+    "sequence": 1,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "adopt-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "adopt-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "queued",
+    "submitted_ms": 1797457762909,
+    "submitter": "me",
+    "updated_ms": 1797457763310
+  }
+}
+ 
+PASS adopt-read/cluster-persisted cluster=7
+wait job-000001 rc=0 7729e0e972",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000001",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container 6f1e4b24c657473b04652af667c35b92ffa38ce560e61c48ab04e0586745bf59; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 1,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "adopt-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "adopt-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457762909,
+    "submitter": "me",
+    "updated_ms": 1797457774970
+  }
+}
+ 
+PASS adopt-read/succeeded ', 'idempotency_key': 'adopt-1', 'input': {'blob_sha256': None, 'commit': None, 'kind': 'none', 'tree': None}, 'label': 'adopt-1', 'max_attempts': 3, 'outputs': ['out.txt'], 'profile': 'boxed', 'requirements': ['linux', 'tier-internal'], 'resources': {'cpu_millicores': 1500, 'cpus': 2, 'disk_bytes': 0, 'exclusive': False, 'memory_bytes': 536870912}, 'timeout_secs': 3600}, 'stale_rejections': [], 'state': 'succeeded', 'submitted_ms': 1797457762909, 'submitter': 'me', 'updated_ms': 1797457774970}}
+out.txt: container host=6f1e4b24c657 uid=<uid> ifs=lo, memory.max=536870912 cpu.max=150000 100000 socket=0
+procscan pid=1 ppid=0 nspid=	1 pids=1 environ_readable=1 family_hits=0 own_family=0 condor_cmdlines=0
+
+PASS adopt-read/repeat-duplicate       "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457762909,
+    "submitter": "me",
+    "updated_ms": 1797457774970
+  }
+}
+
+adopt-repeat: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000002 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS adopt-repeat/unconfirmed-record job-000002
+repeat adopt 0 : null,
+    "schema": "farmd/job/v1",
+    "sequence": 2,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "repeat-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "repeat-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "queued",
+    "submitted_ms": 1797457775169,
+    "submitter": "me",
+    "updated_ms": 1797457775782
+  }
+}
+ 
+PASS adopt-repeat/duplicate-with-cluster cluster=8 duplicate=True
+PASS adopt-repeat/one-batched-query 1 calls constraint=member(FarmdJobId, {"job-000002"})
+PASS adopt-repeat/nothing-resubmitted [(8, 0, 'job-000002')]
+wait job-000002 rc=0 56155895",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000002",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container d3e10ccc563e804b8a0a3595e97c89b6e35c26c01e55b3bb7d9aeafc572a7a12; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 2,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "repeat-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "repeat-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457775169,
+    "submitter": "me",
+    "updated_ms": 1797457795096
+  }
+}
+ 
+PASS adopt-repeat/succeeded 
+batch: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000004 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS batch/unconfirmed-record job-000004
+queue rc=0 condor_q calls=[['-name', 'server.demo.invalid@host-a.example.invalid', '-constraint', 'member(FarmdJobId, {"job-000003", "job-000004"}) || (ClusterId == 9 && ProcId == 0)', '-json', '-attributes', 'ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId']]
+PASS batch/one-condor-q 1 calls
+PASS batch/constraint-names-ids-and-cluster member(FarmdJobId, {"job-000003", "job-000004"}) || (ClusterId == 9 && ProcId == 0)
+PASS batch/adopted-in-queue cluster=10
+wait job-000003 rc=0 a0a03a4c6b",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000003",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container ac55fc6ab603426ef68028c8705d36240eb1a46643945409a81f79a4e95bcb8a; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 3,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "batch-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "batch-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457795274,
+    "submitter": "me",
+    "updated_ms": 1797457815095
+  }
+}
+ 
+PASS batch/job-000003-succeeded 
+wait job-000004 rc=0 0386badb3f",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000004",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container 1ca4a3c987ead605633621b651737502e3b63e94d0a26f765132d20ae53cda6a; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 4,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "batch-2",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "batch-2",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457795645,
+    "submitter": "me",
+    "updated_ms": 1797457815301
+  }
+}
+ 
+PASS batch/job-000004-succeeded 
+zero-match: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000005 is recorded but condor_submit did not name a job: simulated submit failure before the schedd
+ record=None err=simulated submit failure before the schedd
+PASS zero-match/unconfirmed-record job-000005
+repeat zero 1  farmd: scheduler-submit-unconfirmed: job-000005 is recorded but no schedd job carries FarmdJobId job-000005 (simulated submit failure before the schedd); farmd won't resubmit it, because absence now doesn't prove it never ran -- check the schedd, and submit under a new idempotency key if the work should run again
+
+PASS zero-match/repeat-refused 
+PASS zero-match/nothing-resubmitted 
+PASS zero-match/status-names-it 
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "queued",
+    "submitted_ms": 1797457815495,
+    "submitter": "me",
+    "updated_ms": 1797457815495
+  }
+}
+
+ambiguous: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000006 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS ambiguous/unconfirmed-record job-000006
+held amb-extra cluster=12 FarmdJobId=job-000006
+ambiguous status 1  farmd: scheduler-ambiguous-submission: 2 schedd jobs carry FarmdJobId job-000006; farmd won't pick a winner, so remove or reconcile the extras on the schedd and read the job again
+
+PASS ambiguous/refused 
+PASS ambiguous/adopts-after-removal 
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "queued",
+    "submitted_ms": 1797457816385,
+    "submitter": "me",
+    "updated_ms": 1797457819280
+  }
+}
+
+wait job-000006 rc=0 844ded47b3c936",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000006",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container 694d1c48b9cc7f7cc1d6a2a7470bdf77e49d395a3f7c9fc0caef34254acaeef9; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 6,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "amb-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "amb-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457816385,
+    "submitter": "me",
+    "updated_ms": 1797457835132
+  }
+}
+ 
+PASS ambiguous/succeeded 
+protocol status 1  farmd: scheduler-protocol: schedd ad for job-000007 names Null
+
+PASS protocol/noid-cluster-refused 
+PASS protocol/other-cluster-refused farmd: scheduler-protocol: schedd ad for job-000007 names String("probe-other")
+
+wait job-000007 rc=0 9ad3e5ca3c",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000007",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container 9c8200970411dc1b081221bb3712936e34274ff1930a033c9c4614cb4bdf0ee9; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 7,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "proto-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "proto-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797457835316,
+    "submitter": "me",
+    "updated_ms": 1797457855562
+  }
+}
+ 
+PASS protocol/succeeded-once-restored 
+adopt-cancel: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000008 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS adopt-cancel/unconfirmed-record job-000008
+cancel 0 im",
+    "schema": "farmd/job/v1",
+    "sequence": 8,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "cancel-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "cancel-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "cancelled",
+    "submitted_ms": 1797457855761,
+    "submitter": "me",
+    "updated_ms": 1797457856556
+  }
+}
+ 
+PASS adopt-cancel/cancelled 
+cancelled job in schedd: [(14, 'job-000008')]
+final queue rc 0        "ci"
+            ],
+            "name": "boxed"
+          }
+        ],
+        "running": 0,
+        "slots": 4,
+        "vetoed": false
+      },
+      "id": "cold1",
+      "last_seen_ms": 1797457853000
+    },
+    {
+      "ad": {
+        "allowed_submitters": [],
+        "can_claim": true,
+        "cpus": 4,
+        "disk_bytes": 733769363456,
+        "free_cpus": 4,
+        "free_disk_bytes": 733769363456,
+        "free_memory_bytes": 8589934592,
+        "labels": [
+          "linux",
+          "tier-approved-only"
+        ],
+        "memory_bytes": 8589934592,
+        "profiles": [
+          {
+            "classes": [
+              "ci"
+            ],
+            "name": "boxed"
+          }
+        ],
+        "running": 0,
+        "slots": 4,
+        "vetoed": false
+      },
+      "id": "ext1",
+      "last_seen_ms": 1797457853000
+    },
+    {
+      "ad": {
+        "allowed_submitters": [],
+        "can_claim": true,
+        "cpus": 4,
+        "disk_bytes": 733769363456,
+        "free_cpus": 4,
+        "free_disk_bytes": 733769363456,
+        "free_memory_bytes": 8589934592,
+        "labels": [
+          "linux",
+          "tier-internal"
+        ],
+        "memory_bytes": 8589934592,
+        "profiles": [
+          {
+            "classes": [
+              "ci"
+            ],
+            "name": "boxed"
+          }
+        ],
+        "running": 0,
+        "slots": 4,
+        "vetoed": false
+      },
+      "id": "warm1",
+      "last_seen_ms": 1797457856000
+    }
+  ]
+}
+ 
+PASS final-queue 
+RESULTS {"constraint/member-single": true, "constraint/member-set-excludes-noid-and-other": true, "constraint/member-duplicates-both-returned": true, "constraint/member-or-cluster-noid": true, "constraint/member-or-cluster-other": true, "constraint/member-or-two-clusters": true, "constraint/member-absent": true, "constraint/member-or-wrong-proc": true, "constraint/member-or-nonzero-proc": true, "adopt-read/unconfirmed-record": true, "adopt-read/cluster-persisted": true, "adopt-read/succeeded": true, "adopt-read/repeat-duplicate": true, "adopt-repeat/unconfirmed-record": true, "adopt-repeat/duplicate-with-cluster": true, "adopt-repeat/one-batched-query": true, "adopt-repeat/nothing-resubmitted": true, "adopt-repeat/succeeded": true, "batch/unconfirmed-record": true, "batch/one-condor-q": true, "batch/constraint-names-ids-and-cluster": true, "batch/adopted-in-queue": true, "batch/job-000003-succeeded": true, "batch/job-000004-succeeded": true, "zero-match/unconfirmed-record": true, "zero-match/repeat-refused": true, "zero-match/nothing-resubmitted": true, "zero-match/status-names-it": true, "ambiguous/unconfirmed-record": true, "ambiguous/refused": true, "ambiguous/adopts-after-removal": true, "ambiguous/succeeded": true, "protocol/noid-cluster-refused": true, "protocol/other-cluster-refused": true, "protocol/succeeded-once-restored": true, "adopt-cancel/unconfirmed-record": true, "adopt-cancel/cancelled": true, "final-queue": true}
+RESULT full 38/38 passed
+
+pool rc=0

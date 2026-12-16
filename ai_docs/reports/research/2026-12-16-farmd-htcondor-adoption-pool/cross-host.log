@@ -1,0 +1,337 @@
+timing clear locally 2026-12-16 13:35:40 -0800
+host-b.example.invalid
+2026-12-16T13:35:42-08:00
+--ports
+--containers
+--disk
+/dev/md0        3.5T  2.5T  689G  79% $HOME
+$SCRATCH/misc/condor.tar
+podman version 5.8.5
+
+timing clear on host-b
+Copying blob sha256:6478e5c61b9828237d91b8b94c8f252ee3777ee5635ce2a60c1c1beef4ae3a8a
+Copying config sha256:52e6623862214cdb34c95b5cd2024f90d8610e07a9fb1f905c89f23edd30e6dc
+Writing manifest to image destination
++ remote-exec host-b -- sh -c mkdir -p $SCRATCH/x1 $SCRATCH/target/release $SCRATCH/x1/tmp && chmod 700 $SCRATCH $SCRATCH/x1
++ remote-copy $SCRATCH/x1/warm1 host-b.example.invalid:$SCRATCH/x1/
++ remote-copy $SCRATCH/x1/eps.json host-b.example.invalid:$SCRATCH/x1/
++ remote-copy $SCRATCH/x1/launcher-wrapper.py host-b.example.invalid:$SCRATCH/x1/
++ remote-copy $SCRATCH/x1/warm1-worker.json host-b.example.invalid:$SCRATCH/x1/
++ remote-copy $SCRATCH/pool/pool.py host-b.example.invalid:$SCRATCH/
++ remote-copy $SCRATCH/guest-x1.tar host-b.example.invalid:$SCRATCH/
++ remote-copy $SCRATCH/target/release/farmd host-b.example.invalid:$SCRATCH/target/release/
++ remote-exec host-b -- sh -c set -e; chmod 700 $SCRATCH/x1/warm1/tokens.d; chmod 600 $SCRATCH/x1/warm1/tokens.d/tok
+ls $SCRATCH/x1/warm1/passwords.d | wc -l
+podman image inspect a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 >/dev/null 2>&1 || podman load -i $SCRATCH/misc/condor.tar
+env -u CONTAINERS_STORAGE_CONF -u CONTAINERS_CONF_OVERRIDE podman --root $SCRATCH/x1/storage/root --runroot $SCRATCH/x1/storage/run load -i $SCRATCH/guest-x1.tar
+python3 -c 'import json,subprocess,os; e={k:v for k,v in os.environ.items() if not k.startswith("CONTAINERS_")}; d=subprocess.run(["podman","--root","$SCRATCH/x1/storage/root","--runroot","$SCRATCH/x1/storage/run","images","--format","{{.Digest}}"],env=e,capture_output=True,text=True,check=True).stdout.split(); assert len(d)==1,d; w=json.load(open("$SCRATCH/x1/warm1-worker.json")); w["profiles"]["boxed"]["executor"]["image"]="localhost/farmd-pool-guest@"+d[0]; json.dump(w,open("$SCRATCH/x1/warm1-worker.json","w")); print("guest digest on host-b (save/load rewrites manifest)",d[0])'
+$SCRATCH/target/release/farmd --version; podman images --format '{{.Repository}}:{{.Tag}} {{.Id}}' | grep -i condor || true
+0
+Getting image source signatures
+Copying blob sha256:6478e5c61b9828237d91b8b94c8f252ee3777ee5635ce2a60c1c1beef4ae3a8a
+Copying config sha256:52e6623862214cdb34c95b5cd2024f90d8610e07a9fb1f905c89f23edd30e6dc
+Writing manifest to image destination
+Loaded image: localhost/farmd-pool-guest:latest
+guest digest on host-b (save/load rewrites manifest) sha256:aaa2418c83ba92e7a41354cad00724e8c4ee243fd154aedb9975433e509af028
+farmd 0.25.0
+commit unknown (this build named none)
+localhost/htcondor/base:26.1.0-el9 a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4
+starting server podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:100 -v $SCRATCH/x1:$SCRATCH/x1 -e HOME=$HOME -e USER=<user> -e TMPDIR=$SCRATCH/x1/tmp -e CONDOR_CONFIG=$SCRATCH/x1/server/condor_config --name farmd-pool-x1-server --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
++ remote-exec host-b -- sh -c systemd-run --user --unit=farmd-pool-x1-launcher --collect sh -c 'exec env FARMD=$SCRATCH/target/release/farmd python3 $SCRATCH/pool.py launcher $SCRATCH/x1 >>$SCRATCH/x1/launcher.log 2>&1'
+sleep 1; cat /proc/self/cgroup; systemctl --user show farmd-pool-x1-launcher -p ActiveState -p ControlGroup --no-pager; cat $SCRATCH/x1/launcher.log
+Running as unit: farmd-pool-x1-launcher.service; invocation ID: 43c1a4a1fb744d0b8a33cb8c139d2604
+0::/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/remote-node.service/remote-worker-107605
+ActiveState=active
+ControlGroup=/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/farmd-pool-x1-launcher.service
+launcher up $SCRATCH/x1/launcher.sock {'$SCRATCH/x1/warm1/lib/condor/execute': 'warm1'}
++ remote-exec host-b -- sh -c setsid -f sh -c 'echo $$ >$SCRATCH/x1/ep.pid; exec env FARMD=$SCRATCH/target/release/farmd python3 $SCRATCH/pool.py run-node $SCRATCH/x1 warm1' </dev/null >>$SCRATCH/x1/ep.log 2>&1
+sleep 5; cat $SCRATCH/x1/ep.log; podman ps --format '{{.Names}} {{.Status}}' | grep farmd-pool || true; ss -ltn | grep -E '19621|19618' || true
+starting warm1 podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:100 -v $SCRATCH/x1:$SCRATCH/x1 -e HOME=$HOME -e USER=<user> -e TMPDIR=$SCRATCH/x1/tmp -e CONDOR_CONFIG=$SCRATCH/x1/warm1/condor_config --name farmd-pool-x1-warm1 --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+farmd-pool-x1-warm1 Up 5 seconds
+LISTEN 0      4096   <ipv6>:19621         [::]:*   
+workers=['warm1']
+schedd ads: server.demo.invalid@host-a.example.invalid
+ 
+condor version: $CondorVersion: 26.1.0 2026-11-11 BuildID: 977288 PackageID: 26.1.0-1 GitSHA: addaebc7 $
+$CondorPlatform: x86_64_AlmaLinux9 $
+held probe-a cluster=1 FarmdJobId=probe-a
+held probe-b cluster=2 FarmdJobId=probe-b
+held probe-a2 cluster=3 FarmdJobId=probe-a
+held probe-noid cluster=4 FarmdJobId=None
+held probe-other cluster=5 FarmdJobId=probe-other
+PASS constraint/member-single member(FarmdJobId, {"probe-b"}) -> [(2, 'probe-b')] want [(2, 'probe-b')]
+PASS constraint/member-set-excludes-noid-and-other member(FarmdJobId, {"probe-b", "probe-absent"}) -> [(2, 'probe-b')] want [(2, 'probe-b')]
+PASS constraint/member-duplicates-both-returned member(FarmdJobId, {"probe-a"}) -> [(1, 'probe-a'), (3, 'probe-a')] want [(1, 'probe-a'), (3, 'probe-a')]
+PASS constraint/member-or-cluster-noid member(FarmdJobId, {"probe-b"}) || (ClusterId == 4 && ProcId == 0) -> [(2, 'probe-b'), (4, None)] want [(2, 'probe-b'), (4, None)]
+PASS constraint/member-or-cluster-other member(FarmdJobId, {"probe-b"}) || (ClusterId == 5 && ProcId == 0) -> [(2, 'probe-b'), (5, 'probe-other')] want [(2, 'probe-b'), (5, 'probe-other')]
+PASS constraint/member-or-two-clusters member(FarmdJobId, {"probe-absent"}) || (ClusterId == 4 && ProcId == 0) || (ClusterId == 5 && ProcId == 0) -> [(4, None), (5, 'probe-other')] want [(4, None), (5, 'probe-other')]
+PASS constraint/member-absent member(FarmdJobId, {"probe-absent"}) -> [] want []
+PASS constraint/member-or-wrong-proc member(FarmdJobId, {"probe-absent"}) || (ClusterId == 4 && ProcId == 7) -> [] want []
+cross-adopt: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000001 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS cross-adopt/unconfirmed-record job-000001
+PASS cross-adopt/cluster-persisted cluster=6 
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "queued",
+    "submitted_ms": 1797456982140,
+    "submitter": "me",
+    "updated_ms": 1797456982694
+  }
+}
+
+PASS cross-adopt/one-condor-q ['["-name", "server.demo.invalid@host-a.example.invalid", "-constraint", "member(FarmdJobId, {\\"job-000001\\"}) || (ClusterId == 6 && ProcId == 0)", "-json", "-attributes", "ClusterId,ProcId,JobStatus,NumJobStarts,HoldReason,ExitCode,RemoteHost,LastRemoteHost,MachineAttrFarmNode0,FarmdJobId"]']
+wait job-000001 rc=0 03b459b510",
+    "cancel_requested": false,
+    "exit_code": 0,
+    "id": "job-000001",
+    "log_bytes": 10,
+    "log_truncated": false,
+    "missing_outputs": [],
+    "progress": null,
+    "result_reason": "exit Some(0); removed recorded container 3ccdf8324b6c1bda61aca9a516e87e2210ba9df4c9452c2b099ca39652bb7963; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+    "schema": "farmd/job/v1",
+    "sequence": 1,
+    "spec": {
+      "class": "ci",
+      "idempotency_key": "cross-1",
+      "input": {
+        "blob_sha256": null,
+        "commit": null,
+        "kind": "none",
+        "tree": null
+      },
+      "label": "cross-1",
+      "max_attempts": 3,
+      "outputs": [
+        "out.txt"
+      ],
+      "profile": "boxed",
+      "requirements": [
+        "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "succeeded",
+    "submitted_ms": 1797456982140,
+    "submitter": "me",
+    "updated_ms": 1797456987758
+  }
+}
+ 
+PASS cross-adopt/succeeded worker=warm1
+out.txt: container host=3ccdf8324b6c uid=<uid> ifs=lo, memory.max=536870912 cpu.max=150000 100000 socket=0
+procscan pid=1 ppid=0 nspid=	1 pids=1 environ_readable=1 family_hits=0 own_family=0 condor_cmdlines=0
+
+cross-cancel: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000002 is recorded but condor_submit did not name a job: simulated lost submit answer after the schedd accepted it
+ record=None err=simulated lost submit answer after the schedd accepted it
+PASS cross-cancel/unconfirmed-record job-000002
+PASS cross-cancel/cancelled       "linux",
+        "tier-internal"
+      ],
+      "resources": {
+        "cpu_millicores": 1500,
+        "cpus": 2,
+        "disk_bytes": 0,
+        "exclusive": false,
+        "memory_bytes": 536870912
+      },
+      "timeout_secs": 3600
+    },
+    "stale_rejections": [],
+    "state": "cancelled",
+    "submitted_ms": 1797456987948,
+    "submitter": "me",
+    "updated_ms": 1797456988790
+  }
+}
+
+cross-zero: submit rc=1  farmd: scheduler-submit-unconfirmed: job-000003 is recorded but condor_submit did not name a job: simulated submit failure before the schedd
+ record=None err=simulated submit failure before the schedd
+PASS cross-zero/unconfirmed-record job-000003
+PASS cross-zero/refused 
+RESULTS {"constraint/member-single": true, "constraint/member-set-excludes-noid-and-other": true, "constraint/member-duplicates-both-returned": true, "constraint/member-or-cluster-noid": true, "constraint/member-or-cluster-other": true, "constraint/member-or-two-clusters": true, "constraint/member-absent": true, "constraint/member-or-wrong-proc": true, "cross-adopt/unconfirmed-record": true, "cross-adopt/cluster-persisted": true, "cross-adopt/one-condor-q": true, "cross-adopt/succeeded": true, "cross-cancel/unconfirmed-record": true, "cross-cancel/cancelled": true, "cross-zero/unconfirmed-record": true, "cross-zero/refused": true}
+RESULT cross 16/16 passed
+CROSS CLIENT rc= 0
++ remote-exec host-b -- sh -c echo ---host-b-connections; ss -tn state established | grep -E '19618|19621' || true
+echo ---launcher; cat $SCRATCH/x1/launcher.log
+echo ---ep-ccb; grep -hiE 'ccb|revers' $SCRATCH/x1/warm1/log/condor/SharedPortLog $SCRATCH/x1/warm1/log/condor/StartLog 2>/dev/null | tail -40
+---host-b-connections
+0      0      <ipv6>:37607       <ipv6>:19618
+0      0      <ipv6>:38647       <ipv6>:19618
+0      0      <ipv6>:48289       <ipv6>:19618
+---launcher
+launcher up $SCRATCH/x1/launcher.sock {'$SCRATCH/x1/warm1/lib/condor/execute': 'warm1'}
+launcher: warm1 cwd=$SCRATCH/x1/warm1/lib/condor/execute/dir_108/scratch wrapper_proc={'pids': 7, 'environ_readable': 7, 'family_hits': 3, 'condor': ['condor_master', 'condor_procd', 'condor_shared_port', 'condor_startd', 'condor_starter']}
+launcher: warm1 rc=0 files=['.job.ad', '.machine.ad', '_condor_stderr', '_condor_stdout', 'farmd-attempt', 'farmd-job.json', 'farmd-job.log', 'farmd-placeholder', 'farmd-result.json', 'farmd-upload.bin'] result={
+  "schema": "farmd/htcondor-result/v1",
+  "job_id": "job-000001",
+  "generation": 1,
+  "worker": "warm1",
+  "outcome": "succeeded",
+  "reason": "exit Some(0); removed recorded container 3ccdf8324b6c1bda61aca9a516e87e2210ba9df4c9452c2b099ca39652bb7963; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+  "exit_code": 0,
+  "missing_outputs": [],
+  "upload": {
+    "job_id": "job-000001",
+    "generation": 1,
+    "worker": "warm1",
+    "files": [
+      {
+        "path": "out.txt",
+        "sha256": "e6522308cbcfd584806eee16e0cfe37be88f66ca11c8a55c6f13ab191d417e89",
+        "bytes": 201,
+        "executable": false
+      }
+    ],
+    "bundle_sha256": "0d1a790c8c9bb691183ad502f9c2d9606b67d876154721ab69cd167df6a3e74f",
+    "bundle_bytes": 202
+  },
+  "log  
+---ep-ccb
+12/16/26 21:36:14 CCBListener: registered with CCB server <ipv6>:19618 as ccbid <ipv6>:19618?addrs=[<ipv6>]-19618&alias=server.demo.invalid&noUDP&sock=collector#1
+MyAddress = "<<ipv6>:19621?CCBID=<ipv6>:19618%3faddrs%3d[<ipv6>]-19618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=warm1-private&addrs=[<ipv6>]-19621&alias=warm1.demo.invalid&noUDP>"
+12/16/26 21:36:14 DaemonCore: command socket at <<ipv6>:19621?CCBID=<ipv6>:19618%3faddrs%3d[<ipv6>]-19618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=warm1-private&addrs=[<ipv6>]-19621&alias=warm1.demo.invalid&noUDP&sock=startd_1_43af>
+12/16/26 21:36:14 DaemonCore: private command socket at <<ipv6>:19621?CCBID=<ipv6>:19618%3faddrs%3d[<ipv6>]-19618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=warm1-private&addrs=[<ipv6>]-19621&alias=warm1.demo.invalid&noUDP&sock=startd_1_43af>
+12/16/26 21:36:15 Sending DC_SET_READY message to master <<ipv6>:19621?CCBID=<ipv6>:19618%3faddrs%3d[<ipv6>]-19618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=warm1-private&addrs=[<ipv6>]-19621&alias=warm1.demo.invalid&noUDP&sock=master_1_43af>
+---host-a-connections
+0      0      <ipv6>:33683       <ipv6>:19618
+0      0      <ipv6>:34885       <ipv6>:19618
+0      0      <ipv6>:37883       <ipv6>:19618
+0      0      <ipv6>:39939       <ipv6>:19618
+0      0      <ipv6>:19618       <ipv6>:37883
+0      0      <ipv6>:19618       <ipv6>:34885
+0      0      <ipv6>:19618         <ipv6>:38647
+0      0      <ipv6>:65028  [<ipv6>]:19621
+0      0      <ipv6>:19618         <ipv6>:48289
+0      0      <ipv6>:19618         <ipv6>:37607
+0      0      <ipv6>:19618       <ipv6>:39939
+0      0      <ipv6>:19618       <ipv6>:33683
+---collector
+12/16/26 21:36:20 Query info: matched=1; skipped=0; query_time=0.000013; send_time=0.000043; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:37311>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:21 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000026; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:47759>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:21 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000029; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:39245>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:21 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000025; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:41891>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:21 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000027; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:45753>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:21 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000027; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:48927>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:21 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000043; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:43199>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:22 Query info: matched=1; skipped=0; query_time=0.000099; send_time=0.000259; type=Machine; requirements={true}; locate=0; limit=0; from=TOOL; peer=<<ipv6>:47185>; projection={Cpus Disk FarmLabels FarmNode FarmProfiles LastHeardFrom Memory Name State TotalCpus TotalDisk TotalMemory}; filter_private_attrs=1
+12/16/26 21:36:22 Query info: matched=1; skipped=0; query_time=0.000015; send_time=0.000040; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=SUBMIT; peer=<<ipv6>:34829>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:22 Query info: matched=1; skipped=0; query_time=0.000015; send_time=0.000044; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:48797>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:22 Query info: matched=1; skipped=0; query_time=0.000067; send_time=0.000220; type=Machine; requirements={true}; locate=0; limit=0; from=TOOL; peer=<<ipv6>:33329>; projection={Cpus Disk FarmLabels FarmNode FarmProfiles LastHeardFrom Memory Name State TotalCpus TotalDisk TotalMemory}; filter_private_attrs=1
+12/16/26 21:36:23 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000027; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:40829>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:23 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000027; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:37651>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:23 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000025; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:41517>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:23 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000025; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:43673>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:24 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000025; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:47717>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:24 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000031; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:37987>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:24 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000024; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:35193>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:25 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000027; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:44383>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:25 SubmittorAd  : Inserting ** "< <user>@demo.invalidserver.demo.invalid@host-a.example.invalid >"
+12/16/26 21:36:25 Query info: matched=1; skipped=0; query_time=0.000002; send_time=0.000033; type=Negotiator; requirements={true}; locate=0; limit=0; from=COLLECTOR; peer=<<ipv6>:48931>; projection={}; filter_private_attrs=1
+12/16/26 21:36:25 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000024; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:40921>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:25 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000025; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:46753>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:26 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000024; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:44029>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:26 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000024; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:39247>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:26 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000026; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:33953>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:27 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000029; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:39293>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:27 Query info: matched=1; skipped=0; query_time=0.000056; send_time=0.000212; type=MachinePrivate; requirements={true}; locate=0; limit=0; from=COLLECTOR; peer=<<ipv6>:48119>; projection={}; filter_private_attrs=0
+12/16/26 21:36:27 Query info: matched=2; skipped=0; query_time=0.000326; send_time=0.000294; type=Multi; requirements={}; locate=0; limit=2147483646; from=COLLECTOR; peer=<<ipv6>:48805>; projection={}; filter_private_attrs=0
+12/16/26 21:36:27 AccountingAd  : Inserting ** "< <user>@demo.invalid<user>@host-a.example.invalid >"
+12/16/26 21:36:27 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000026; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:38045>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:27 Query info: matched=1; skipped=0; query_time=0.000014; send_time=0.000043; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:38559>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:27 Query info: matched=1; skipped=0; query_time=0.000049; send_time=0.000115; type=Machine; requirements={true}; locate=0; limit=0; from=TOOL; peer=<<ipv6>:36573>; projection={Cpus Disk FarmLabels FarmNode FarmProfiles LastHeardFrom Memory Name State TotalCpus TotalDisk TotalMemory}; filter_private_attrs=1
+12/16/26 21:36:28 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000025; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=SUBMIT; peer=<<ipv6>:38847>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:28 Query info: matched=1; skipped=0; query_time=0.000007; send_time=0.000087; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=0; limit=0; from=TOOL; peer=<<ipv6>:39027>; projection={}; filter_private_attrs=1
+12/16/26 21:36:28 Query info: matched=1; skipped=0; query_time=0.000011; send_time=0.000028; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:48477>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:28 Query info: matched=1; skipped=0; query_time=0.000008; send_time=0.000074; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=0; limit=0; from=TOOL; peer=<<ipv6>:35781>; projection={}; filter_private_attrs=1
+12/16/26 21:36:28 Query info: matched=1; skipped=0; query_time=0.000062; send_time=0.000147; type=Machine; requirements={true}; locate=0; limit=0; from=TOOL; peer=<<ipv6>:47819>; projection={Cpus Disk FarmLabels FarmNode FarmProfiles LastHeardFrom Memory Name State TotalCpus TotalDisk TotalMemory}; filter_private_attrs=1
+12/16/26 21:36:29 Query info: matched=1; skipped=0; query_time=0.000012; send_time=0.000027; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:47913>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+12/16/26 21:36:29 Query info: matched=1; skipped=0; query_time=0.000013; send_time=0.000044; type=Scheduler; requirements={((Name == "server.demo.invalid@host-a.example.invalid"))}; locate=1; limit=1; from=TOOL; peer=<<ipv6>:38073>; projection={CondorVersion CondorPlatform MyAddress AddressV1 Name Machine _condor_PrivRemoteAdminCapability ScheddIpAddr CredDIpAddr}; filter_private_attrs=1
+---match
+12/16/26 21:36:27       Matched 6.0 <user>@demo.invalid <<ipv6>:19618?addrs=[<ipv6>]-19618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <<ipv6>:19621?CCBID=<ipv6>:19618%3faddrs%3d[<ipv6>]-19618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=warm1-private&addrs=[<ipv6>]-19621&alias=warm1.demo.invalid&noUDP&sock=startd_1_43af> slot1@warm1.demo.invalid@host-b.example.invalid
+12/16/26 21:36:27       Matched 6.0 <user>@demo.invalid <<ipv6>:19618?addrs=[<ipv6>]-19618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <<ipv6>:19621?CCBID=<ipv6>:19618%3faddrs%3d[<ipv6>]-19618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=warm1-private&addrs=[<ipv6>]-19621&alias=warm1.demo.invalid&noUDP&sock=startd_1_43af> slot1@warm1.demo.invalid@host-b.example.invalid
+
++ remote-exec host-b -- sh -c podman stop farmd-pool-x1-warm1 2>/dev/null || true
+systemctl --user stop farmd-pool-x1-launcher 2>/dev/null || true; sleep 2
+podman ps -a --filter name=farmd-pool --format '{{.Names}} {{.Status}}'; echo ---launcher; cat $SCRATCH/x1/launcher.log; echo ---startlog; tail -30 $SCRATCH/x1/warm1/log/condor/StartLog
+farmd-pool-x1-warm1
+---launcher
+launcher up $SCRATCH/x1/launcher.sock {'$SCRATCH/x1/warm1/lib/condor/execute': 'warm1'}
+launcher: warm1 cwd=$SCRATCH/x1/warm1/lib/condor/execute/dir_108/scratch wrapper_proc={'pids': 7, 'environ_readable': 7, 'family_hits': 3, 'condor': ['condor_master', 'condor_procd', 'condor_shared_port', 'condor_startd', 'condor_starter']}
+launcher: warm1 rc=0 files=['.job.ad', '.machine.ad', '_condor_stderr', '_condor_stdout', 'farmd-attempt', 'farmd-job.json', 'farmd-job.log', 'farmd-placeholder', 'farmd-result.json', 'farmd-upload.bin'] result={
+  "schema": "farmd/htcondor-result/v1",
+  "job_id": "job-000001",
+  "generation": 1,
+  "worker": "warm1",
+  "outcome": "succeeded",
+  "reason": "exit Some(0); removed recorded container 3ccdf8324b6c1bda61aca9a516e87e2210ba9df4c9452c2b099ca39652bb7963; gone: true; setup cache=none bytes=0 fetch=0ms hash=0ms clone=0ms checkout=0ms verify=0ms",
+  "exit_code": 0,
+  "missing_outputs": [],
+  "upload": {
+    "job_id": "job-000001",
+    "generation": 1,
+    "worker": "warm1",
+    "files": [
+      {
+        "path": "out.txt",
+        "sha256": "e6522308cbcfd584806eee16e0cfe37be88f66ca11c8a55c6f13ab191d417e89",
+        "bytes": 201,
+        "executable": false
+      }
+    ],
+    "bundle_sha256": "0d1a790c8c9bb691183ad502f9c2d9606b67d876154721ab69cd167df6a3e74f",
+    "bundle_bytes": 202
+  },
+  "log  
+---startlog
+12/16/26 21:36:27 slot1_1: Got universe "VANILLA" (5) from request classad
+12/16/26 21:36:27 slot1_1: State change: claim-activation protocol successful, Starter 108
+12/16/26 21:36:27 slot1_1: Changing activity: Idle -> Busy
+12/16/26 21:36:27 slot1_1[6.0]: Received final job ClassAd update from starter. 0 unread bytes
+12/16/26 21:36:27 slot1_1: Changing activity: Busy -> Cleaning
+12/16/26 21:36:27 slot1_1[6.0]: Could not read job ClassAd update from starter, assuming final_update
+12/16/26 21:36:27 slot1_1: Called deactivate_claim_job_done()
+12/16/26 21:36:27 Starter pid 108 exited with status 0
+12/16/26 21:36:27 slot1_1: State change: starter exited : /var/lib/condor/execute/slot2/dir_1402089/scratch/userdir/build-jx1QBu/BUILD/condor-26.1.0/src/condor_startd.V6/Resource.cpp(1112) Claimed/Cleaning
+12/16/26 21:36:27 slot1_1: Changing activity: Cleaning -> Idle
+12/16/26 21:36:27 slot1_1: State change: received RELEASE_CLAIM command
+12/16/26 21:36:27 slot1_1: Changing state and activity: Claimed/Idle -> Preempting/Killing
+12/16/26 21:36:27 slot1_1: State change: No preempting claim, returning to owner
+12/16/26 21:36:27 slot1_1: Changing state and activity: Preempting/Killing -> Owner/Idle
+12/16/26 21:36:27 slot1_1: State change: IS_OWNER is false
+12/16/26 21:36:27 slot1_1: Changing state: Owner -> Unclaimed
+12/16/26 21:36:27 slot1_1: Slot slot1_1 no longer needed, deleting
+12/16/26 21:36:31 BENCHMARK job kflops started. pid=113
+12/16/26 21:36:32 Caught SIGTERM: si_pid=1 si_uid=<uid>
+12/16/26 21:36:32 Got SIGTERM. Performing graceful shutdown.
+12/16/26 21:36:32 shutdown graceful
+12/16/26 21:36:32 ShutdownOk: Busy
+12/16/26 21:36:32 ShutdownOk: Busy
+12/16/26 21:36:32 CronJob: 'kflops' (pid 113) exit_signal=15
+12/16/26 21:36:32 CronJob: 'kflops' (pid 113) produced no output
+12/16/26 21:36:32 State change: benchmarks completed
+12/16/26 21:36:37 CronJob: Deleting job 'mips' (/usr/libexec/condor/condor_mips), timer -1
+12/16/26 21:36:37 CronJob: Deleting job 'kflops' (/usr/libexec/condor/condor_kflops), timer -1
+12/16/26 21:36:37 All resources are free, exiting.
+12/16/26 21:36:37 **** condor_startd (condor_STARTD) pid 4 EXITING WITH STATUS 0

@@ -26,7 +26,12 @@ the change that earns it, with every version copy (manifests, runtime constants,
   query per job under it. An ad only reconciles the record it was
   fetched for, a failed batch fails the whole verb with nothing
   mutated, and terminal records and confirmed repeats need no query.
-  Fake-schedd tested; a real pool hasn't judged the constraint yet.
+  A disposable HTCondor 26.1.0 pool judged the constraint and the
+  adoption afterwards, on loopback and with the execute node on a
+  second host, including adoption on repeat and the job carrying no
+  FarmdJobId that the cluster clause exists to surface. The scripts
+  and logs are kept in
+  `ai_docs/reports/research/2026-12-16-farmd-htcondor-adoption-pool/`.
 
 ### Fixed
 
