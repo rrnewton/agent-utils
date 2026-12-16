@@ -1451,7 +1451,11 @@ time (#3060 chat-authorship-events; closed kinds and origins in
 `rs/agentctl/src/chat_event_sink.rs`). The stamp is never the current
 binding, a body header, an environment name, or a request target. The
 publisher wake beside it is bridge state, not a harness surface. It
-changes no cell, and it proves no pane liveness.
+changes no cell, and it proves no pane liveness. Neither does the
+short-reference snapshot a sink may opt into (#3196
+chat-short-refs-push): the bridge numbers requests and aliases the
+same way whatever harness serves it, the record carries no prompt,
+reply or pane, and it's Rust only, as every event sink is.
 
 - **Claude Code, Codex, Muse**: supported. Capture names the bridge
   target named in configuration. The source is the pane screen or the

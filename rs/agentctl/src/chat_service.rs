@@ -7298,6 +7298,10 @@ fn run_owner_loop_with_health<A: ManagedApi + ?Sized>(
     // keeps its old clock and goes stale on schedule.
     health.publish_binding_health(&state, true);
     state.flush_short_refs();
+    // The same last changed check for short references (#3196):
+    // delivery at stop isn't promised, and the queue stands for
+    // the next run under its bounds.
+    health.publish_short_refs(&state, true);
     result
 }
 
@@ -7634,6 +7638,10 @@ struct ServiceHealth {
     /// revision the file already carries.
     binding_health: chat_runtime::binding_health::BindingHealthPublisher,
     binding_health_failed: bool,
+    /// The short-reference publisher (#3196), kept across passes so
+    /// it remembers the stamp and heartbeat it already offered.
+    short_refs: chat_runtime::short_refs_push::ShortRefsPublisher,
+    short_refs_failed: bool,
 }
 
 impl ServiceHealth {
@@ -7648,8 +7656,12 @@ impl ServiceHealth {
             heartbeat: Arc::new(LoopHeartbeat::new()),
             stall_after: None,
             alive_written: None,
-            binding_health: chat_runtime::binding_health::BindingHealthPublisher::new(event_sink),
+            binding_health: chat_runtime::binding_health::BindingHealthPublisher::new(
+                event_sink.clone(),
+            ),
             binding_health_failed: false,
+            short_refs: chat_runtime::short_refs_push::ShortRefsPublisher::new(event_sink),
+            short_refs_failed: false,
         }
     }
 
@@ -7665,8 +7677,8 @@ impl ServiceHealth {
     }
 
     /// The owner loop is turning: beat the heartbeat, touch `owner-loop-alive` at most every
-    /// [`OWNER_LOOP_ALIVE_INTERVAL`], and publish binding health when due (#3056). The
-    /// watchdog beats first, so a slow snapshot is loop time the watchdog can still see.
+    /// [`OWNER_LOOP_ALIVE_INTERVAL`], and publish binding health (#3056) and
+    /// short-reference snapshots (#3196) when due. The watchdog beats first, so a slow snapshot is loop time the watchdog can still see.
     /// Rounds, backoff, and the point before each pass all beat, so a target that fails
     /// before the first round still publishes; a bridge refused before the loop does not.
     fn beat(&mut self, state: &BridgeState) {
@@ -7679,6 +7691,26 @@ impl ServiceHealth {
             self.alive_written = Some(Instant::now());
         }
         self.publish_binding_health(state, false);
+        self.publish_short_refs(state, false);
+    }
+
+    /// One short-reference offer. A failure is logged once and
+    /// tried again at the next check; it never stops the loop, and
+    /// a consumer keeps the last whole document it was given.
+    fn publish_short_refs(&mut self, state: &BridgeState, final_check: bool) {
+        match self.short_refs.tick(state, Instant::now(), final_check) {
+            Ok(true) => self.short_refs_failed = false,
+            Ok(false) => {}
+            Err(error) => {
+                if !self.short_refs_failed {
+                    service_log(format_args!(
+                        "agentctl: short references could not be offered: {error}; \
+                         a consumer keeps the last whole document it was given"
+                    ));
+                }
+                self.short_refs_failed = true;
+            }
+        }
     }
 
     /// One binding-health publish attempt. A failure keeps the old

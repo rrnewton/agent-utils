@@ -5,6 +5,36 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.29.0] - 2026-12-16
+
+### Added
+
+- A chat event sink may opt into `short_refs.snapshot`, the whole
+  short-reference document of one channel, so a reader that doesn't
+  share the bridge's disk can resolve `:thread:` and `:email:`
+  references (#3196 chat-short-refs-push). The running bridge's
+  publisher offers it on its first check, when the published file
+  changes, and again every five minutes of loop progress; whole is
+  what makes a queue with age and count bounds safe for it, since a
+  dropped snapshot is healed by the next change or heartbeat and
+  retirements come along for free. There's one record per channel,
+  configured channels first and then any channel the document
+  retained, an empty channel sends an empty document, and each
+  record is built field by field from the known v1 fields, so no
+  text, sender, request key, token or unknown key can ride in it. A
+  missing file is rebuilt once, a damaged one offers nothing and
+  advances nothing, and a record past 1 MiB or an entry outside its
+  bound logs and queues nothing rather than truncating. Queue proof
+  proves a snapshot whole before a worker posts it, and a snapshot
+  never waits for the dropped-count lock. Nothing changes by
+  default, and no sink asking for snapshots means the publisher
+  does no work at all. **Deploy order:** the consumer first, then
+  the bridge build, and only then the sink entry plus a restart,
+  because an older bridge refuses a kind it doesn't know and turns
+  every sink in the file off. Rust only, as with every event sink,
+  and the consumer is owed; no live sink is configured by this
+  change. No harness cell moves.
+
 ## [0.28.0] - 2026-12-15
 
 ### Fixed

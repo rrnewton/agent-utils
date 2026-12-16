@@ -473,8 +473,11 @@ sink fixes that: the bridge POSTs a small JSON record to an HTTP endpoint for
 every message it posts and every reaction it adds, the moment the provider
 confirms it. A message record also says who was proved to have written the
 post (#3060 chat-authorship-events). A sink may also ask for a wake-up when
-the running bridge publishes a changed binding-health document. The wake is
-only a knock to reread that document. Poll stays the truth.
+the running bridge publishes a changed binding-health document, and that wake
+is only a knock to reread that document, so poll stays the truth. A sink may
+ask for the bridge's short references too, as a whole snapshot per channel
+(#3196 chat-short-refs-push), which is how a reader that doesn't share the
+bridge's disk resolves `:thread:` and `:email:` references.
 
 Configure sinks in `event-sinks.json` in the bridge's state directory. Keep
 it mode 0600. It chooses the executable that delivers records, so a file that
@@ -496,7 +499,8 @@ running the same init again can succeed.
 Without it the new bridge silently pushes nothing, and `chat health` warns
 (degraded) while an older sibling state (`NAME.old-*`) configures sinks the
 live state lacks. `chat run` loads the file once at
-start for its transport, delivery worker, and binding-health publisher, so
+start for its transport, delivery worker, and binding-health and
+short-reference publishers, so
 kinds, names, URL, token path, and caps change only at restart and an edit
 alone wakes nobody. Token contents at the startup path are read per
 delivery. A later command, bang, relay, or trace transport opened beside it
@@ -534,7 +538,11 @@ serve until restart.
   covers one wake per changed binding-health revision the running bridge
   publishes. It is explicit opt-in, with no default change and no migration.
   A sink takes a wake only where its `kinds` list names `binding.changed`, so
-  an older configuration simply takes none.
+  an older configuration simply takes none. `short_refs.snapshot` covers the
+  whole short-reference document of one channel, offered by the running
+  bridge at its first check, on a change, and on a slow heartbeat. It's
+  explicit opt-in in the same way, and it's far larger than a message record,
+  so give it a second sink on its own route with its own caps.
 - `max_queued`: optional, default 1000. The most records kept while the sink
   cannot be reached. Past it, the oldest are dropped.
 - `max_age_seconds`: optional, default 900. Older records are dropped.
@@ -845,6 +853,63 @@ so every sink is off with a log line. A wake queued before a downgrade is
 damaged to the older worker. Good records behind it still go, and age or
 count drops it. An older config simply takes no wake. Nothing here repairs
 config.
+
+#### `short_refs.snapshot`: the whole document, for a reader elsewhere
+
+`short_refs.snapshot` is publisher-only, and it's the one record that carries
+state rather than news (#3196 chat-short-refs-push). Whole is the point. This
+queue drops records past its age and count bounds, and a dropped snapshot is
+healed by the next change or heartbeat, where an incremental record would
+leave a hole nothing fills and wouldn't notice retirements either.
+
+The running bridge checks its published `short-refs.json` every two seconds of
+loop progress. It flushes a dirty file first, then reads one stamp, so a quiet
+bridge pays almost nothing and no sink asking for snapshots means no work at
+all. It offers a snapshot on its first check, whenever the stamp moved, and
+again every five minutes of loop progress. That heartbeat is doing real work,
+since without it a snapshot that aged out during an outage would stay stale
+until the next admission. A final check at stop offers only a changed
+document, and delivery then isn't promised.
+
+```json
+{"schema": "agentctl.chat-event.v1", "event_id": "short_refs.snapshot:<fresh uuid>",
+ "kind": "short_refs.snapshot", "at": "2026-12-16T10:00:00.000Z", "bridge": "lane-a",
+ "channel_id": "C0CHANNEL1", "revision": "sha256:<64 lowercase hex>",
+ "document": {"schema": "agentctl-short-refs/v1",
+   "threads": [{"n": 60, "channel": "C0CHANNEL1", "root_ts": "1793377304.077519",
+                "root_message": "1793377304.077519"}],
+   "messages": [{"n": 120, "channel": "C0CHANNEL1", "message": "1793377517.953000",
+                 "thread_root_ts": "1793377304.077519"}]}}
+```
+
+There's one record per channel, over the configured channels plus any channel
+the document still holds entries for, and an empty channel sends an empty
+document. That's how a consumer learns what to clear. Each record is built
+field by field from the known v1 fields, so no text, sender, request key,
+token, path or unknown key can ride in it however the published file was
+edited. The channel is the key, because the bridge label is a current target
+name and no identity; arrival order wins within one sink's queue, and the
+revision is only there so a consumer can skip a rewrite, since nothing trusts
+a producer's clock for ordering. A consumer should skip that rewrite, or the
+heartbeat will invalidate its renders every few minutes.
+
+A missing published file is rebuilt once from retained state. One still
+missing or damaged offers nothing and advances nothing, so a consumer keeps
+the last whole document it was given rather than a guess at an empty one. A
+record past 1 MiB, a duplicate number or an entry outside its bound logs and
+queues nothing, and nothing is ever truncated to fit. A bridge retaining its
+whole request bound publishes well under half the byte bound. Queueing is
+synchronous on the owner loop and a snapshot never waits for the
+dropped-count lock, as a wake doesn't. Queue proof proves the snapshot whole
+before a worker posts it, unknown keys riding through as they do for every
+kind.
+
+Upgrade the consumer first, then the bridge, and only then add the kind and
+restart. The entry lives in the same `event-sinks.json` as any live message
+sink, and an older bridge refuses a kind it doesn't know and turns every sink
+off, so enabling this early takes the working push down with it. This is the
+producer only; no consumer in this change stores a document or resolves a
+reference from one.
 
 Recording never fails a post or a reaction, but local queueing is
 synchronous and can delay it; HTTP delivery runs in the worker. The record
