@@ -2210,9 +2210,23 @@ def _act_whole_channel(driver: Driver) -> None:
     # preference: Playwright scrolls an element into view before clicking it, and #load-older lives
     # at the top of the list, so a click would itself trigger the automatic step it is trying to
     # take and then race the DOM it is standing on.
+    _reloaded = [False]
     for _ in range(20):
-        if not bool(driver.js("window.__visible('load-older')")):
-            break
+        # The control may not be offered yet where this scene runs alone: the
+        # enter read's coverage lands after its rows, and breaking on a control
+        # that hasn't appeared left six rows of fifteen standing as "the whole
+        # channel" (`#3224`, state 42 in isolation).
+        try:
+            driver.page.wait_for_function("() => window.__visible('load-older')", timeout=3_000)
+        except Exception:
+            if _reloaded[0]:
+                break
+            # A cold copy answers the enter read empty and dated, and the rows
+            # land behind it without a cursor, so no control is ever offered.
+            # One reload, as a reader would, reads the warm copy whole.
+            _reloaded[0] = True
+            _act_open_channel(driver)
+            continue
         driver.js(
             "(() => { window.__walkFrom = "
             "document.querySelectorAll('#discord-log > li').length; "
@@ -10327,7 +10341,7 @@ SCENES: tuple[Scene, ...] = (
                 "const d = window.__replyDisc(row), r = row.getBoundingClientRect(); "
                 "const rem = parseFloat(getComputedStyle(document.documentElement).fontSize); "
                 "const edge = ['coder', 'human', 'unknown'].includes(row.getAttribute('data-who')) && innerWidth < 900 "
-                "&& !row.hasAttribute('data-is-reply'); "
+                "&& row.getAttribute('data-is-reply') !== 'true' && !row.hasAttribute('data-stack-under'); "
                 "const x = edge ? r.left + d.r : r.left; "
                 "return Math.abs(d.r * 2 - 0.7 * rem) < 0.5 && Math.abs(d.x - x) <= 1 "
                 "&& Math.abs(d.y - r.bottom) <= 1; })()",
