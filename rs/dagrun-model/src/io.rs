@@ -537,9 +537,17 @@ fn data_from(value: Option<&Value>, where_: &str) -> Result<Vec<DataItem>, DagJs
                 return Err(err(format!("{w}.{k}: must be positive")));
             }
         }
+        let name = req_str(o, "name", &w)?;
+        if name.is_empty() {
+            return Err(err(format!("{w}.name: must be non-empty")));
+        }
+        let path = req_str(o, "path", &w)?;
+        if path.is_empty() {
+            return Err(err(format!("{w}.path: must be non-empty")));
+        }
         out.push(DataItem {
-            name: req_str(o, "name", &w)?,
-            path: req_str(o, "path", &w)?,
+            name,
+            path,
             expected_bytes: opt_int_or_none(o, "expected_bytes")?,
             measured_bytes: opt_int_or_none(o, "measured_bytes")?,
             blake3: opt_str_or_none(o, "blake3")?,
@@ -2223,6 +2231,49 @@ mod tests {
             error.contains("fail_fast_family: must be non-empty"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn declared_data_roundtrips_and_refuses_empty_or_non_positive() {
+        let doc = r#"{"steps":[
+            {"group":"g","job":"j","cmd":"true",
+             "inputs":[{"name":"src","path":"src","producer":"g.a"}],
+             "outputs":[{"name":"b","path":"b","expected_bytes":5,
+                         "measured_bytes":7,"blake3":"abc"}]},
+            {"group":"g","job":"plain","cmd":"true"}]}"#;
+        let cfg = dag_from_json(doc).unwrap();
+        assert_eq!(cfg.steps[0].outputs[0].expected_bytes, Some(5));
+        assert_eq!(cfg.steps[0].inputs[0].producer.as_deref(), Some("g.a"));
+        let encoded = dag_to_json(&cfg);
+        // A step that declares no data keeps a byte-identical document.
+        assert_eq!(encoded.matches("\"outputs\"").count(), 1);
+        assert_eq!(dag_to_json(&dag_from_json(&encoded).unwrap()), encoded);
+
+        for (item, message) in [
+            (
+                r#"{"name":"","path":"b"}"#,
+                "outputs[0].name: must be non-empty",
+            ),
+            (
+                r#"{"name":"b","path":""}"#,
+                "outputs[0].path: must be non-empty",
+            ),
+            (
+                r#"{"name":"b","path":"b","expected_bytes":0}"#,
+                "expected_bytes: must be positive",
+            ),
+            (
+                r#"{"name":"b","path":"b","measured_bytes":-1}"#,
+                "measured_bytes: must be positive",
+            ),
+        ] {
+            let error = dag_from_json(&format!(
+                r#"{{"steps":[{{"group":"g","job":"j","cmd":"true","outputs":[{item}]}}]}}"#
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

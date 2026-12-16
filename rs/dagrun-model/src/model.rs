@@ -424,8 +424,8 @@ impl From<DagManifest> for ResultManifest {
 ///
 /// The runner creates one directory per run, passes it to every step, and a
 /// producer signals readiness by atomically renaming
-/// `<dir>/<step-tag>/<name>.tmp` to `<dir>/<step-tag>/<name>`. Following the
-/// Follows the test-counts path precedent: runner-owned, never inherited.
+/// `<dir>/<step-tag>/<name>.tmp` to `<dir>/<step-tag>/<name>`. It follows the
+/// test-counts path precedent: runner-owned, never inherited.
 pub use crate::env::ARTIFACT_READY_DIR_ENV;
 
 /// One named artifact a step publishes mid-run via the artifact-ready signal.
@@ -435,16 +435,10 @@ pub use crate::env::ARTIFACT_READY_DIR_ENV;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedArtifact {
     /// Artifact name, unique within the producing step.
-    /// Declared name.
-    /// Declared name.
     pub name: String,
     /// Advisory filesystem path of the artifact, when declared.
-    /// Declared path.
-    /// Declared path.
     pub path: Option<String>,
     /// Bytes measured on a real producer output; `None` means unmeasured.
-    /// Declared measured_bytes.
-    /// Declared measured_bytes.
     pub measured_bytes: Option<i64>,
 }
 
@@ -457,25 +451,28 @@ pub struct ArtifactDep {
     pub artifact: String,
 }
 
-/// One node in the DAG: a shell command plus its dependencies and resource hint.
+/// One declared input or output; missing bytes stay missing.
+///
+/// Outputs are measured into the profile row after the step ends. Inputs have no consumer
+/// yet: the loader and serializer carry them so a graph can state its data edges today.
 #[derive(Debug, Clone, PartialEq, Eq)]
-/// Declared field.
-/// One declared input or output.
 pub struct DataItem {
-    /// Name.
+    /// Name the profile cell and a future partitioner know this data by.
     pub name: String,
-    /// Declared field.
+    /// Path under the run's working directory. Measurement refuses anything that
+    /// resolves outside that root, and the root itself.
     pub path: String,
-    /// Declared expected_bytes.
+    /// Size the graph author expects, when declared.
     pub expected_bytes: Option<i64>,
-    /// Declared field.
+    /// Size measured on a real run and written back into the graph, when declared.
     pub measured_bytes: Option<i64>,
-    /// Declared blake3.
+    /// BLAKE3 digest the graph declares, when it knows one.
     pub blake3: Option<String>,
-    /// Declared producer.
+    /// Tag of the producing step, for an input that names its source.
     pub producer: Option<String>,
 }
-/// One node in the DAG.
+
+/// One node in the DAG: a shell command plus its dependencies and resource hint.
 #[derive(Debug, Clone)]
 pub struct Step {
     /// Namespace component of the unique step tag.
@@ -588,9 +585,9 @@ pub struct Step {
     /// Every entry must hold in addition to `deps`; listing a step in both
     /// keeps the exit requirement for that edge.
     pub artifact_deps: Vec<ArtifactDep>,
-    /// Declared inputs.
+    /// Data this step says it reads. Carried, not consumed yet.
     pub inputs: Vec<DataItem>,
-    /// Declared outputs.
+    /// Data this step says it writes, measured into its profile row.
     pub outputs: Vec<DataItem>,
 }
 

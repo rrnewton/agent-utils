@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.20.0] - 2026-12-16
+
+### Changed
+
+- Breaking: declared data is measured under one bounded, contained contract in
+  both editions. Directory symlinks are never followed, escapes and the root
+  itself drop out, an unreadable or over-cap tree drops whole, and hashing runs
+  timed with a checked exit. The cell's JSON is now byte-identical across
+  editions, and the loader refuses empty names and paths
+  (#3114 distributed-dag-partitioning).
+
+### Removed
+
+- The unwired `learned_bytes` and `transfer_seconds` helpers. `DataItem` is
+  exported beside its siblings in both editions.
+
 ## [0.19.0] - 2026-12-16
 
 ### Added
@@ -32,7 +48,9 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ### Added
 
-- Steps declare typed inputs/outputs; profiles learn sizes and intervals (#3114).
+- Steps declare typed `inputs` and `outputs`, and the runner measures outputs
+  into the profile row's `data_outputs` cell. Inputs have no consumer yet, and
+  nothing learns a size or prices a transfer (#3114 distributed-dag-partitioning).
 
 ## [0.16.0] - 2026-12-16
 

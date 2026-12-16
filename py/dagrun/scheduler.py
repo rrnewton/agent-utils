@@ -50,6 +50,7 @@ from dagrun.cgroup import (
     DELEGATED_UNBOXED_ENV,
     delegated_cgroup_root,
 )
+from dagrun.data import measure_outputs
 from dagrun.model import (
     ARTIFACT_READY_DIR_ENV,
     ABORTED_BY_PEER_FAILURE_REASON,
@@ -2660,8 +2661,8 @@ class Runner:
             else None
         )
 
-        from .data import measure_outputs
-        row: dict[str, object] = {"data_outputs": measure_outputs(step, Path.cwd()),
+        row: dict[str, object] = {
+            "data_outputs": measure_outputs(step, Path.cwd()),
             "step": step.tag,
             "classification": step_classification(step).value,
             # Resolve to a NUMBER (the effective parallelism the step ran in) — never the old

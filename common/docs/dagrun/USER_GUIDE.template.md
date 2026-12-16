@@ -1001,6 +1001,44 @@ they coordinate concurrent writers and are not profiling records.
 The store is machine-local measurement data and should normally be ignored by
 source control.
 
+### Declare data, and get outputs measured
+
+A step may declare `inputs` and `outputs`, each a `{name, path}` with optional
+`expected_bytes`, `measured_bytes`, `blake3`, and `producer`. Names and paths
+must be non-empty, and declared sizes must be positive. Outputs are the part
+with a consumer today: after the step ends, the runner measures each one into
+the profile row's `data_outputs` cell. Inputs are carried by the loader and
+serializer so a graph can state its data edges, and nothing reads them yet.
+Sizes are recorded, not learned from, and no transfer is priced.
+
+```yaml
+steps:
+  - group: build
+    job: app
+    cmd: ./build-app
+    inputs:
+      - {name: src, path: src, producer: fetch.src}
+    outputs:
+      - {name: binary, path: target/app}
+      - {name: assets, path: target/assets}
+```
+
+Measurement runs in both editions under one contract, so the cell doesn't
+change with the runner. The declared path must resolve strictly inside the
+run's working directory; a missing output, `.` itself, and an escape through
+`..` or a symlink all drop out. Directory symlinks found during the walk are
+never followed, which also ends symlink cycles, and a file symlink counts
+only when its target is inside the root too. The walk gives up past 100,000
+entries, and any error — an unreadable directory, a file that vanishes
+mid-walk, the cap — drops that output whole rather than recording an
+undercount or a zero. An existing empty directory is a real zero.
+
+Exactly one measured file gets a BLAKE3 digest from `b3sum` when that program
+is on PATH, exits zero within 30 seconds, and prints a digest. Anything else
+leaves `blake3` null. The cell holds compact JSON in declared order, like
+`[{"blake3":null,"bytes":17,"name":"assets"}]`, and a step with no measured
+outputs leaves it blank, never `[]`.
+
 ### Single-step dense mode
 
 Without `--target-time`, both `--step` and `--jobs` are required:

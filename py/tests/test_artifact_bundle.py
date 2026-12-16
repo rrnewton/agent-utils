@@ -194,16 +194,3 @@ def test_executable_outside_the_target_exports_and_signals_nothing(
     assert {p.relative_to(bundle): p.read_bytes()
             for p in bundle.rglob("*") if p.is_file()} == delivered
     assert list(bundle.parent.iterdir()) == [bundle]
-
-
-def test_data_partitioner_intervals(tmp_path: Path) -> None:
-    from dagrun.data import learned_bytes, measure_outputs, transfer_seconds
-    from dagrun.io import dag_from_json, dag_to_json
-    from dagrun.model import DataItem, Step
-    (tmp_path / "out").write_bytes(b"x" * 123)
-    step = Step("g", "j", "", "true", outputs=[DataItem("bin", "out")])
-    row = {"step": "g.j", "ok": "True", "data_outputs": measure_outputs(step, tmp_path)}
-    assert learned_bytes([row], "g.j", "bin") == 123
-    assert transfer_seconds(DataItem("x", "x"), None, 100) is None
-    cfg = dag_from_json('{"steps":[{"group":"g","job":"j","cmd":"true","outputs":[{"name":"b","path":"b","expected_bytes":5}]}]}')
-    assert dag_from_json(dag_to_json(cfg)).steps[0].outputs[0].expected_bytes == 5

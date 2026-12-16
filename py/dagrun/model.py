@@ -304,7 +304,13 @@ class ArtifactDep:
 
 @dataclass(frozen=True)
 class DataItem:
-    """One declared input or output; missing bytes stay missing."""
+    """One declared input or output; missing bytes stay missing.
+
+    Outputs are measured into the profile row after the step ends. Inputs have
+    no consumer yet: the loader and serializer carry them so a graph can state
+    its data edges today.
+    """
+
     name: str
     path: str
     expected_bytes: int | None = None
@@ -425,6 +431,8 @@ class Step:
     # existing positional Step(...) calls retain their argument meaning;
     # the document position is immediately after ``delegated_children``.
     pid_namespace_opt_out_reason: str | None = None
+    # Data this step says it reads and writes. Outputs are measured into the
+    # profile row; inputs are carried, not consumed yet.
     inputs: list[DataItem] = field(default_factory=list)
     outputs: list[DataItem] = field(default_factory=list)
 

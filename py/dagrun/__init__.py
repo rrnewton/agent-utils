@@ -78,6 +78,7 @@ from dagrun.model import (
     WALL_CPU_BACKSTOP_FACTOR,
     ArtifactDep,
     DagManifest,
+    DataItem,
     DagConfig,
     CmdType,
     ResourceHint,
@@ -151,7 +152,7 @@ from dagrun.cgroup import (
 from dagrun.teardown import reap
 from dagrun.viz import to_ascii, to_ascii_groups, to_dot, to_dot_groups
 
-__version__: str = "0.19.0"
+__version__: str = "0.20.0"
 
 __all__ = [
     "__version__",
@@ -183,6 +184,7 @@ __all__ = [
     "DEFAULT_JOBS_FLAG",
     "ARTIFACT_READY_DIR_ENV",
     "ArtifactDep",
+    "DataItem",
     "DAGRUN_EXTRA_ARGS_ENV",
     "step_classification",
     "preferred_inner_jobs",

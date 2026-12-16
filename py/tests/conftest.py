@@ -43,7 +43,7 @@ from pathlib import Path
 import pytest
 
 from agentctl import agent as agentctl_agent
-from dagrun.cli import PROFILE_DIR_ENV
+from dagrun.perflog import PROFILE_DIR_ENV
 from dagrun.sizing import BUILD_JOBS_ENV, OPERATOR_BUILD_JOBS_ENV
 from gitconfig_guard import GlobalGitConfigGuard
 

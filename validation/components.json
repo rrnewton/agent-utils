@@ -192,6 +192,7 @@
         "py/tests/test_dag_include.py",
         "py/tests/test_dagrun_profile_chart.py",
         "py/tests/test_dagrun_profile_report.py",
+        "py/tests/test_data_outputs.py",
         "py/tests/test_enforcement_manifest.py",
         "py/tests/test_estimates.py",
         "py/tests/test_io.py",

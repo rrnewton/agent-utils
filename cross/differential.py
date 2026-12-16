@@ -845,6 +845,7 @@ def run(
     *,
     timeout_s: float = 120.0,
     inherit_runner_authority: bool = False,
+    cwd: str | None = None,
 ) -> Outcome:
     started = time.monotonic()
     proc = subprocess.Popen(
@@ -852,6 +853,7 @@ def run(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        cwd=cwd,
         env=_env(
             extra_env,
             inherit_runner_authority=inherit_runner_authority,
@@ -3775,6 +3777,135 @@ def compare_profile_store(py: list[str], rs: list[str], rep: Report) -> None:
                     )
                 else:
                     rep.ok(label)
+
+
+def compare_data_outputs(py: list[str], rs: list[str], rep: Report) -> None:
+    """Declared data: one loader, one serializer, one measured cell.
+
+    The graph's output directory holds every symlink shape that keeps biting:
+    a contained file link, a file link and a directory link out of the root, a
+    cycle back to the output itself, a loop and a broken link. Both editions
+    must count the own file plus the contained link, hash the single-file
+    output through the same fake ``b3sum``, spell the cell to the same bytes,
+    and leave a step that declares nothing blank.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp, "root")
+        (root / "out" / "sub").mkdir(parents=True)
+        (root / "empty").mkdir()
+        (root / "out" / "own").write_bytes(b"x" * 10)
+        (root / "inside").write_bytes(b"y" * 7)
+        (root / "bin").write_bytes(b"z" * 123)
+        (Path(tmp) / "secret").write_bytes(b"s" * 999)
+        (root / "out" / "file-in").symlink_to("../inside")
+        (root / "out" / "file-out").symlink_to("../../secret")
+        (root / "out" / "dir-out").symlink_to("../..")
+        (root / "out" / "sub" / "cycle").symlink_to("..")
+        (root / "out" / "sub" / "loop").symlink_to("cycle")
+        (root / "out" / "broken").symlink_to("nowhere")
+        fake_bin = Path(tmp, "bin")
+        fake_bin.mkdir()
+        b3sum = fake_bin / "b3sum"
+        b3sum.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, sys\n"
+            "print(hashlib.sha256(open(sys.argv[-1], 'rb').read()).hexdigest())\n",
+            encoding="utf-8",
+        )
+        b3sum.chmod(0o700)
+        dag = {
+            "steps": [
+                {
+                    "group": "g",
+                    "job": "data",
+                    "cmd": "true",
+                    "inputs": [{"name": "src", "path": "inside", "producer": "g.plain"}],
+                    "outputs": [
+                        {"name": "héllo", "path": "out"},
+                        {"name": "bin", "path": "bin", "expected_bytes": 5},
+                        {"name": "empty", "path": "empty"},
+                        {"name": "missing", "path": "missing"},
+                        {"name": "root", "path": "."},
+                        {"name": "escape", "path": "../secret"},
+                    ],
+                },
+                {"group": "g", "job": "plain", "cmd": "true"},
+            ]
+        }
+        dag_path = str(Path(tmp, "dag.json"))
+        Path(dag_path).write_text(json.dumps(dag), encoding="utf-8")
+
+        po = run(py, ("json", "--dag", dag_path))
+        ro = run(rs, ("json", "--dag", dag_path))
+        if po.returncode != ro.returncode or po.stdout != ro.stdout:
+            rep.bad(
+                "data-outputs:json",
+                f"exit py={po.returncode} rs={ro.returncode}\n"
+                f"--- py ---\n{po.stdout}\n--- rs ---\n{ro.stdout}",
+            )
+        elif '"outputs"' not in po.stdout or '"inputs"' not in po.stdout:
+            rep.bad("data-outputs:json", "declared data did not survive the serializer")
+        else:
+            rep.ok("data-outputs:json")
+
+        # A loader refusal is observable behavior too, message included.
+        bad_path = str(Path(tmp, "bad.json"))
+        Path(bad_path).write_text(
+            '{"steps":[{"group":"g","job":"j","cmd":"true",'
+            '"outputs":[{"name":"b","path":""}]}]}',
+            encoding="utf-8",
+        )
+        po = run(py, ("json", "--dag", bad_path))
+        ro = run(rs, ("json", "--dag", bad_path))
+        if po.returncode != ro.returncode or po.returncode == 0 or po.stderr != ro.stderr:
+            rep.bad(
+                "data-outputs:empty-path",
+                f"exit py={po.returncode} rs={ro.returncode} "
+                f"py={po.stderr!r} rs={ro.stderr!r}",
+            )
+        else:
+            rep.ok("data-outputs:empty-path")
+
+        env = {"PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", "")}
+        cells: dict[str, dict[str, str]] = {}
+        for name, command in (("py", py), ("rs", rs)):
+            store = str(Path(tmp, f"{name}_store"))
+            outcome = run(
+                command,
+                ("run", "--dag", dag_path, "-q", "-s", "1", "-j", "4",
+                 "--perf-dir", store, NOFB, UNBOXED),
+                env,
+                cwd=str(root),
+            )
+            if outcome.returncode != 0:
+                rep.bad("data-outputs", f"{name} run failed: {outcome.stderr}")
+                return
+            names = [
+                item for item in _store_csv_names(store) if item.startswith("step_profiles_")
+            ]
+            if len(names) != 1:
+                rep.bad("data-outputs", f"{name} store has {names}")
+                return
+            with open(os.path.join(store, names[0]), newline="", encoding="utf-8") as handle:
+                cells[name] = {
+                    row["step"]: row["data_outputs"] for row in csv.DictReader(handle)
+                }
+        digest = hashlib.sha256(b"z" * 123).hexdigest()
+        expected = {
+            "g.data": (
+                '[{"blake3":null,"bytes":17,"name":"héllo"},'
+                f'{{"blake3":"{digest}","bytes":123,"name":"bin"}},'
+                '{"blake3":null,"bytes":0,"name":"empty"}]'
+            ),
+            "g.plain": "",
+        }
+        if cells["py"] != cells["rs"] or cells["py"] != expected:
+            rep.bad(
+                "data-outputs",
+                f"py={cells['py']!r} rs={cells['rs']!r} expected={expected!r}",
+            )
+        else:
+            rep.ok("data-outputs")
 
 
 def compare_mixed_profile_writers(py: list[str], rs: list[str], rep: Report) -> None:
@@ -8886,6 +9017,7 @@ def compare_dagrun(
     compare_run_timeout(py, rs, rep)
     compare_spawn_failure(py, rs, rep)
     compare_profile_store(py, rs, rep)
+    compare_data_outputs(py, rs, rep)
     compare_mixed_profile_writers(py, rs, rep)
     compare_profile_run_identity(py, rs, rep)
     compare_profile_timeseries_trace(py, rs, rep)

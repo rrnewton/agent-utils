@@ -24,6 +24,7 @@ pub mod capabilities;
 pub mod cgroup;
 pub mod cli;
 pub mod cpuset_allocator;
+pub mod data;
 pub mod estimates;
 pub mod io;
 pub mod memory_feedback;

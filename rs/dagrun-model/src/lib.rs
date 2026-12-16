@@ -14,8 +14,8 @@ pub mod select;
 
 pub use io::{dag_from_json, dag_from_value, dag_to_json, DagJsonError};
 pub use model::{
-    ArtifactDep, CmdType, DagConfig, DagManifest, PublishedArtifact, ResourceHint, ResultManifest,
-    Step, StepClass, StructuredTestResultsManifest,
+    ArtifactDep, CmdType, DagConfig, DagManifest, DataItem, PublishedArtifact, ResourceHint,
+    ResultManifest, Step, StepClass, StructuredTestResultsManifest,
 };
 
 pub use ascii::to_ascii_groups;
