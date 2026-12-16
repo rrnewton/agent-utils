@@ -353,12 +353,14 @@ test("`#2233 vibe-talk-glossary-popup`: a message source closes the glossary and
   assert.ok(page.el("doc-title").text().includes("Synthetic runbook"), "Documents did not open the source document");
 });
 
-test("`#2233 vibe-talk-glossary-popup`: the Glossary button shares the popover's top row with the X, adding no row (the popover stands no taller over the strip)", () => {
+test("`#2233 vibe-talk-glossary-popup` + `#3228`: Hide and Glossary share the term's row as matching rectangles, and an empty footer takes no room", () => {
   assertMarkupContains("glossary-popover", "glossary-popover-open");
-  // Out of the flow, in the top corner beside the X; the term line keeps clear of both.
-  assert.match(CSS, /\.glossary-popover-open \{[^}]*position: absolute;[^}]*top: 0\.35rem;[^}]*right: 2\.5rem;/,
-    "the Glossary button is not drawn in the popover's top corner");
-  assert.match(CSS, /\.glossary-popover-term \{[^}]*padding-right: 5\.6rem;/, "the term line does not keep clear of the corner buttons");
+  assert.match(CSS, /\.glossary-popover-head \{[^}]*display: flex;/,
+    "the term and its controls don't share a row");
+  assert.match(CSS, /\.glossary-popover-open,\s*\.glossary-popover-hide \{[^}]*height: 1\.8rem;/,
+    "Hide and Glossary aren't matching rectangles");
+  assert.match(CSS, /\.glossary-popover-actions:not\(:has\(> button:not\(\[hidden\]\)\)\)/,
+    "an empty actions row still takes room");
 });
 
 /** Tap the popover's own source link, as a finger does. */
