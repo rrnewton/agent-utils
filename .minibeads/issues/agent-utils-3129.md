@@ -1,12 +1,13 @@
 ---
 title: 'direct-report-cap-guidance: cap warnings and refusals name the sub-coordinator split and the wide lane that fit'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-16T18:53:58Z
-updated_at: 2026-12-16T18:53:58Z
+updated_at: 2026-12-16T20:15:23Z
+closed_at: 2026-12-16T19:35:06Z
 ---
 
 # Description
@@ -32,9 +33,12 @@ refused start still cannot run. Guidance that the cap itself would refuse
 teaches coordinators to raise the setting instead.
 
 The same audit found that the cap can count none of a coordinator's real
-span. That half is recorded here and not fixed here, because the counting
-rule is a deliberate decision in #3103 and reversing it would charge one
-team for another team's lanes in a shared registry.
+span. The counting rule stays the deliberate decision in #3103, because
+reversing it would charge one team for another team's lanes in a shared
+registry; the fix instead keeps the recorded edges attached to the
+coordinator who holds the designation, repairs the ones an earlier
+replacement stranded, and warns where the tree still shows materially more
+than the cap counts.
 
 ## The leak, measured
 
@@ -111,6 +115,41 @@ internal subagents are not registry records at all.
   coordinator skill say a Claude lane already running ultracode takes the
   same brief.
 
+- A coordinator replacement rewires the old generation's reports at the
+  one seam every path reaches, `coordinator_set`: a plain set, `handover`,
+  `stop --handover-to`, health turnover's same-name replacement, and
+  `--as-coordinator`. A report names this registry and a token the old
+  generation answers to, from its readable record or from the archive a
+  turnover left, so a lane from before a revive or a rename moves with the
+  rest. Every readable lifecycle moves before the designation does, under
+  chat-binding, designation, sorted lane lifecycle, and cap locks, and the
+  cap refuses nothing. Unowned lanes, other-registry lanes, a
+  sub-coordinator's reports, the new root, and the old coordinator itself
+  are never claimed. Where the rewired edges would leave the new root in
+  a raw cycle, its own manager edge clears first under the same locks:
+  the cold review found that promoting a nested lane otherwise hid a
+  cycle in the effective tree while the strict checks refused the very
+  split the warnings print. Refusing the replacement is not the remedy,
+  because it strands a team on a coordinator it cannot replace.
+- `agentctl coordinator repair-reports [--from OLD] [--apply]` covers what
+  an earlier replacement already stranded. The default is a dry-run audit
+  that takes no lock and writes nothing. A stranded report names that
+  coordinator and this registry with a token no readable record here
+  answers to, so the same name and registry are the whole proof where the
+  token no longer is — a name, not a designation history, so an earlier
+  ordinary agent of that name leaves its lanes in the audit for the
+  operator to judge. `--apply` refuses while any record is unreadable,
+  because that record might answer to a token the audit calls stranded,
+  and it clears the coordinator's own edge where the repair would close a
+  cycle. `--from OLD` names the coordinator a different-name handover
+  left behind, and the warning describes that name's set. The report
+  carries the exact `--apply` command for its registry, with no free text
+  out of a record.
+- A success warns in both editions when at least three live tree children
+  hang under a manager without counting, judged on the tree the change
+  leaves and naming those lanes whole. The warning never refuses and never
+  counts them, and a stranded subset carries its audit and repair commands.
+
 # Acceptance Criteria
 
 - [x] A plain start, `manage`, and `delegate` refusal each print the
@@ -128,21 +167,62 @@ internal subagents are not registry records at all.
 - [x] A refused `--takes-reports` subset is corrected in both directions,
   keeping the caller's names, and the impossible case names what an
   existing sub-coordinator could take first.
-- [ ] A replaced coordinator's span counts again, or the replacement warns
-  by name about the live lanes it left uncounted. This needs an owner
-  decision, because counting every unowned lane reverses #3103. The narrow
-  candidates are rewiring the old coordinator's counted direct reports
-  during `handover`, warning on `coordinator set` and `handover` about
-  same-registry lanes whose edge names the designated coordinator with a
-  stale token, and a supported repair for those edges. Until one lands, a
-  coordinator can record the manager for lanes it owns with `manage`.
+- [x] A replaced coordinator's span counts again. A different-name set
+  and `handover` rewire the old token's reports, a former-token lane from
+  before a revive and rename and a stopped lane included, and health
+  turnover's same-name replacement rewires lanes carrying either archived
+  token. Unowned, other-registry, other-name, and sub-coordinator lanes
+  keep their edges, `created_by` does not change, and a replacement over
+  the cap warns rather than refusing. `coordinator set` and `handover`
+  print the new root's span warnings. The cold review's shapes are pinned
+  directly: a nested promotion clears the cycle and then runs the printed
+  split, `stop --handover-to` and an adopt's `--as-coordinator` rewire
+  through their own paths, and `turnover_coordinator` itself rewires what
+  its stop archived.
+- [x] `coordinator repair-reports` audits stranded same-name,
+  same-registry edges without writing a file or a lock, and `--apply`
+  rewires that set, over the cap included and safe to repeat, clearing
+  only the coordinator's own edge besides it where the repair would close
+  a raw cycle. `--from OLD` repairs a different-name handover and warns
+  about OLD's set, a self-token edge is not stranded, a record that cannot
+  be written is named in `failed` with exit 1 through the real CLI, and
+  nobody designated, an invalid `--from`, or an unreadable record under
+  `--apply` refuses with exit 1.
+- [x] Both editions warn when live tree children materially exceed the
+  counted span, at three uncounted lanes and not at two, with the stranded
+  audit and repair commands where some are stranded. The start still
+  succeeds, a cap turned off says nothing, a delegate is judged on the
+  tree it leaves, adopt warns in both editions and a real delegate carries
+  its warning, and the differential pins the warning and the Rust audit
+  across editions.
 
 # Notes
 
-[galaxy_preview_int] Cap arithmetic, counted records, exemptions, lock
-order, and exit codes do not change; this is the text a coordinator reads
-and the guidance around it, in agentctl 0.28.1. No harness support changes,
-so the matrix needs no cell. The live counts above came from the supported
+[galaxy_preview_int] Cap arithmetic and counted records do not change. The
+guidance half is agentctl 0.28.1; the repair commit carries its own bump,
+agentctl 0.31.0, because a new subcommand beside automatic rewiring is a
+feature rather than a patch, and 0.28.2, 0.29.0, and 0.30.0 (#3135
+org-move-team-speaker) were already claimed by in-flight work when the cold
+review was folded. The assembly owns the final
+order if it lands these differently, but the bump and its heading ride in
+the commit that earns them, with every copy. The lock order is the one the
+#3135 org-move-team-speaker review settled — binding, designation, sorted
+lifecycle, identity where a path takes it, then the cap leaf — and the queue
+crate, the chat-binding lock, and the guide all carry the proof. The rewire
+stays in `coordinator_set_in`: a shared designation half that a tree move
+calls directly must not inherit it, because rewiring the old coordinator's
+reports there would defeat that command, and the assembly owes a test that
+an org root move leaves those reports where its plan put them. No harness support changes, so the
+matrix needs no cell. The live counts above came from the supported
 read-only list and tree; no private configuration was read, so the
 configured cap of that registry is not claimed here, only that its counted
-span is zero at any enabled cap.
+span is zero at any enabled cap. No live registry was mutated for this fix:
+for a registry in that state, audit with `agentctl --registry REGISTRY
+coordinator repair-reports`, then repair with `agentctl --registry REGISTRY
+coordinator repair-reports --apply`, using the exact command the audit prints
+in `repair_command`.
+
+The issue was renumbered from 3128 to 3129 before landing, because an
+in-flight branch already files #3128 agentctl-pi-headless. The new number
+was verified free below 3200 across every local and remote ref and every
+worktree's issue files, and every reference moved with it.

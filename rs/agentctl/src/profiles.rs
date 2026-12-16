@@ -2923,6 +2923,10 @@ pub(crate) const DIRECT_REPORT_CAP_KEY: &str = "direct_report_cap";
 pub(crate) const DEFAULT_DIRECT_REPORT_CAP: usize = 8;
 /// Effective direct reports at which a split warning is printed (#3015).
 pub(crate) const DIRECT_REPORT_WARNING_AT: usize = 6;
+/// Uncounted live tree children at which the cap warns that the tree
+/// is materially wider than the span it counts (#3129): fewer is a
+/// stray lane, this many is load no refusal will ever name.
+pub(crate) const DIRECT_REPORT_TREE_WARNING_EXCESS: usize = 3;
 /// Largest `direct_report_cap` accepted (#3015).
 pub(crate) const MAX_DIRECT_REPORT_CAP: u64 = 1_000_000;
 

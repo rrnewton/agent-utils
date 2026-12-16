@@ -88,7 +88,7 @@ def _reports(registry: Path, count: int) -> list[str]:
 
 
 def _split(registry: Path, names: list[str]) -> str:
-    """The fitted sub-coordinator guidance (#3128), spelled whole."""
+    """The fitted sub-coordinator guidance (#3129), spelled whole."""
     return (
         "create a sub-coordinator that takes a subset in one start "
         f"('agentctl --registry {registry} start SUB --cwd DIR --profile PROFILE "
@@ -414,7 +414,7 @@ def test_eighth_report_starts_with_warning_in_result_and_stderr(
     _reports(manager.registry, 7)
     result = manager.start("eighth", cwd=str(tmp_path), harness="codex", brief="work")
     # The subject counts for its own check but records no edge, so the
-    # fitted subset names counted reports only (#3128).
+    # fitted subset names counted reports only (#3129).
     warning = ('direct reports: manager "coord" now has 8 effective direct reports '
                "(direct_report_cap 8); plan a sub-coordinator split before the cap "
                f"forces one: {_split(manager.registry, ['report-a', 'report-b'])}")
@@ -664,6 +664,8 @@ def test_rust_only_delegate_manage_and_takes_reports_by_name(
          "org is implemented only by the Rust"),
         (["--registry", str(registry), "org", "speaker", "list"],
          "org is implemented only by the Rust"),
+        (["--registry", str(registry), "coordinator", "repair-reports", "--apply"],
+         "coordinator is implemented only by the Rust"),
         (["--registry", str(registry), "start", "new-one",
           "--takes-reports", "a,b"], "--takes-reports is implemented only by the Rust"),
     ]
@@ -681,7 +683,8 @@ def test_help_states_cap_and_rust_only_syntax(
     expected = {
         "start": ["direct_report_cap", "default 8", "0 turns the cap off",
                   "warning", "6 or more", "--takes-reports", "at least two",
-                  "delegate --to SUB", "manage NAME --by MANAGER", "exit 1"],
+                  "delegate --to SUB", "manage NAME --by MANAGER", "exit 1",
+                  "three live tree children", "coordinator repair-reports"],
         "adopt": ["direct_report_cap", "default 8", "warns at 6"],
         "manage": ["manage NAME [--by MANAGER | --clear] [--pin | --unpin]", "direct_report_cap",
                    "default 8", "no-increase"],
@@ -690,6 +693,9 @@ def test_help_states_cap_and_rust_only_syntax(
         "org": ["org move --root NAME [--dry-run] [--json]",
                 "org move NAME --under PARENT", "agentctl-org-move/v1",
                 "agentctl-team-speakers/v1", "org speaker list", "exit 1", "75"],
+        "coordinator": ["coordinator repair-reports [--from OLD] [--apply]",
+                        "rewires the old generation's reports first",
+                        "writing nothing by default", "Rust edition only"],
     }
     for command, needles in expected.items():
         with pytest.raises(SystemExit) as raised:
@@ -786,3 +792,68 @@ def test_status_names_the_owner_principal_only_for_the_coordinator(
     manager = Sessions(cast(HerdrClient, FakeManagedClient()), registry)
     assert manager.status("coord")["owner_principal"] == "owner"
     assert "owner_principal" not in manager.status("lane")
+
+
+def test_tree_children_warn_only_when_materially_uncounted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#3129, spelled as the Rust edition spells it: unowned lanes
+    still count for nobody (#3103), so the start succeeds, and only
+    the warning names the load the cap cannot see."""
+    manager, _fake = setup(tmp_path, monkeypatch)
+    registry = manager.registry
+    _record(registry, "coord")
+    _designate(registry, "coord")
+    _record(registry, "free-a")
+    # Two uncounted tree children after the start, the subject this
+    # edition leaves unowned included: no warning.
+    assert manager._check_direct_report_cap("own") == []
+
+    for name in ("lane-a", "lane-b"):
+        _record(registry, name,
+                managed_by=_edge(registry, "coord", token="tok-earlier"))
+    _record(registry, "foreign", managed_by=_edge(
+        registry, "coord", registry_text="/other/registry"))
+    # A token some record still answers to is not stranded, the
+    # lane's own token included.
+    _record(registry, "selfish",
+            managed_by=_edge(registry, "coord", token="tok-selfish"))
+    warnings = manager._check_direct_report_cap("own")
+    assert warnings == [
+        'direct reports: manager "coord" has 6 live tree children, but '
+        "the cap counts only 0 recorded direct reports; 6 lanes hang "
+        "there in the tree without counting (foreign, free-a, lane-a, "
+        "lane-b, own, selfish), because unowned, stale-token and "
+        "other-registry lanes count for nobody and the cap will not "
+        "refuse for them. Record a manager for lanes this team owns "
+        f"('agentctl --registry {registry} manage NAME --by MANAGER'); "
+        "2 of them name this coordinator and this registry with a stale "
+        f"token (lane-a, lane-b), and 'agentctl --registry {registry} "
+        "coordinator repair-reports' audits that stranded set without "
+        f"writing, while 'agentctl --registry {registry} coordinator "
+        "repair-reports --apply' rewires it to the designated coordinator"]
+    # The cap off says nothing about the tree either.
+    _settings(registry, '{"direct_report_cap": 0}')
+    assert manager._check_direct_report_cap("own") == []
+
+
+def test_adopt_carries_the_tree_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Adopt is a named warning path in the guide, in this edition
+    too (#3129 review): the lane it adds hangs at the root unowned,
+    so two free lanes beside it are a materially wider tree."""
+    manager, fake = setup(tmp_path, monkeypatch)
+    sessions = Sessions(cast(HerdrClient, fake), manager.registry)
+    _record(sessions.registry, "coord")
+    _designate(sessions.registry, "coord")
+    _record(sessions.registry, "free-a")
+    _record(sessions.registry, "free-b")
+    result = _adopt_new(sessions, fake, tmp_path, "recovered")
+    warnings = cast(list[str], result["direct_report_warnings"])
+    assert len(warnings) == 1, warnings
+    assert (
+        'direct reports: manager "coord" has 3 live tree children, '
+        "but the cap counts only 0 recorded direct reports; 3 lanes "
+        "hang there in the tree without counting "
+        "(free-a, free-b, recovered)" in warnings[0])

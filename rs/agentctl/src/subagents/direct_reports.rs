@@ -8,35 +8,68 @@
 //! stopped parent keeps its live children, and a
 //! corrupt record counts for nobody and is named. Every change is
 //! judged by simulating the whole graph, because moving one lane can
-//! move a cycle cut and other lanes with it.
+//! move a cycle cut and other lanes with it. Counting only recorded
+//! edges is deliberate, so a success still warns when live tree
+//! children materially exceed the counted span (#3129): the cap will
+//! not refuse for that load, and only a warning can name it. A
+//! coordinator replacement rewires the reports the old generation's
+//! tokens prove, and `coordinator repair-reports` audits or repairs
+//! the stranded set an earlier replacement left, neither of them
+//! claiming an unowned or other-registry lane. A rewire that would
+//! leave the coordinator in a raw cycle clears its own manager edge
+//! first, because the strict cycle checks would otherwise refuse
+//! the very split the warnings print; a repair apply also refuses
+//! while a record is unreadable, since that record might answer to
+//! a token the audit can only call unanswered by any readable one.
 //!
-//! `.direct_reports.lock` is a leaf lock: taken only after lifecycle
-//! lock(s), identity where identity is already held, and the
-//! designation lock where org move or a speaker grant or revoke
-//! holds it (the one global order, #3129 and #3135: chat-binding,
-//! designation, every lifecycle lock sorted, identity where a path
-//! takes it, then this leaf), with no lifecycle,
-//! identity, queue, pane, or designation lock taken inside it, and
-//! dropped after the first record save (start), before the brief
-//! send (delegate), or after org move's read-back. A real delegate first takes the
+//! `.direct_reports.lock` is a leaf lock: taken only after any
+//! lifecycle locks, identity where identity is already held, and
+//! the designation lock where a tree writer holds it (the one
+//! global order, #3129 and #3135: chat-binding, designation,
+//! sorted lifecycle locks, identity where a path takes it, then
+//! this leaf), with no lifecycle, identity, queue, pane, or
+//! designation lock taken inside it. A start drops it after the
+//! first record save and a delegate before the brief send; a
+//! replacement drops it with its binding lock once the designation
+//! lands, before declarations work, while an org move keeps its
+//! whole set through the designation's side effects and its
+//! read-back. A real delegate first takes the
 //! chat-binding lock a rename holds and re-canonicalises its target
 //! and lanes under it, so alias resolution cannot reorder the sorted
 //! lifecycle locks that follow; it drops every lock before the send,
-//! and a dry run takes none. No path holds it under a queue delivery,
+//! and a dry run takes none. A coordinator replacement and a repair
+//! apply take the chat-binding lock before the designation lock —
+//! the one global order, binding, designation, sorted lifecycle,
+//! identity where a path takes it, then the cap leaf, so a tree move
+//! that holds binding while it waits for designation cannot deadlock
+//! against a set holding designation while it waits for binding
+//! (#3135 review) — then that same sorted lifecycle and cap order,
+//! holding the cap
+//! through the edge writes and, for a replacement, the designation
+//! write itself, so no start can record a lane under the old
+//! coordinator in between. Their lane set is dynamic, so a set that
+//! changed while its locks were taken drops them and plans again,
+//! bounded, rather than locking a new name out of sorted order. No
+//! path holds it under a queue delivery,
 //! binding, or pane lock, and nothing inside it waits for or tries
 //! another lock, so a drain's delivery yield and pane retake, a
 //! countermand's second pane, per-item claim tries, and layout
 //! migration's tries inside an agent directory add no edge to or from
 //! it (the queue crate's lock order carries the proof). The cap lock
 //! serialises cap participants
-//! only; stop, rename (outside that delegate and org window), a bare
-//! designation change, adopt, and restore can still move the tree, and adopt and
-//! restore may exceed the cap by design.
+//! only; stop, rename (outside a delegate, rewire, or org window),
+//! clearing a designation, adopt, and restore can still move the
+//! tree, and adopt, restore, a coordinator replacement or repair,
+//! and an org move's pins or root may exceed the cap by design.
+//! The start sentence above does not cover adopt, which holds no
+//! cap lock through its save: an adoption during a replacement can
+//! record an edge to the old coordinator that still resolves, so no
+//! later repair calls that lane stranded.
 
 use super::control::{
     cleaned_purpose, control_nodes, designated_record_from, effective_tree, resolve,
-    start_edge_warning, ControlNode, Edge, EffectiveTree, CREATED_BY, DESIGNATION_FILE, MANAGED_BY,
-    PROOF_ASSIGNED,
+    start_edge_warning, ControlNode, Designation, Edge, EffectiveTree, CREATED_BY,
+    DESIGNATION_FILE, MANAGED_BY, PROOF_ANCESTRY, PROOF_ASSIGNED,
 };
 use super::*;
 use crate::sender_header::Sender;
@@ -124,6 +157,25 @@ impl Snapshot {
     }
 }
 
+/// One coordinator-report rewire, its locks still held (#3129): a
+/// replacement writes the designation before dropping them, so no
+/// start can record a lane under the old coordinator in between, and
+/// a repair reads its final tree under them.
+pub(super) struct ReportRewire {
+    /// The snapshot the writes were planned from, under every lock.
+    snapshot: Snapshot,
+    /// Reports whose edge now names the target, in name order.
+    pub(super) rewired: Vec<String>,
+    /// Whether the target's own manager edge was cleared, because
+    /// the planned edges would have left it in a raw cycle.
+    pub(super) coordinator_edge_cleared: bool,
+    /// Records that could not be written, by name and error: a
+    /// report, or the coordinator's own cycle-clearing write.
+    failed: Vec<Value>,
+    _lanes: Vec<LifecycleLock>,
+    _cap: agent_queue::fsio::HeldLock,
+}
+
 /// Live owned direct reports of `manager`, in name order (#3103):
 /// unmanaged and manager-not-here records count for nobody.
 pub(super) fn live_reports(
@@ -145,6 +197,58 @@ pub(super) fn live_reports(
         .collect();
     reports.sort();
     reports
+}
+
+/// Live children `agentctl tree` hangs under `manager`, in name
+/// order (#3129): the counted reports beside every unmanaged,
+/// stale-token, and other-registry lane the root fallback puts
+/// there. Only the designated coordinator can hold the second kind,
+/// because no other manager gains a child without a resolved edge.
+fn live_tree_children(nodes: &[ControlNode], tree: &EffectiveTree, manager: &str) -> Vec<String> {
+    let mut children: Vec<String> = nodes
+        .iter()
+        .filter(|node| node.reachable && node.name != manager)
+        .filter(|node| tree.parents.get(&node.name).cloned().flatten().as_deref() == Some(manager))
+        .map(|node| node.name.clone())
+        .collect();
+    children.sort();
+    children
+}
+
+/// Whether `edge` is stranded on `from` (#3129): it names that
+/// coordinator and this registry, yet no readable record here
+/// answers to its token, so an earlier generation of that name is
+/// what it meant. The nodes are the readable records only, which is
+/// why a repair apply refuses while any record stands unreadable:
+/// that record might be the very manager that answers to the token,
+/// former tokens included. An unowned lane, another registry's
+/// edge, an edge naming anyone else, and a token some readable
+/// record still answers to — the lane itself included — are not
+/// stranded, and no repair claims them.
+fn stranded_edge(nodes: &[ControlNode], registry: &str, edge: &Edge, from: &str) -> bool {
+    edge.agent == from
+        && Path::new(&edge.registry) == Path::new(registry)
+        && resolve(nodes, Path::new(registry), edge).is_none()
+}
+
+/// The stranded reports of `from` in `snapshot`, in name order,
+/// every readable lifecycle included and `target` itself excluded
+/// (#3129): a stopped lane revived later should not bring a stale
+/// edge back with it, any more than a live one should keep it.
+fn stranded_reports(snapshot: &Snapshot, from: &str, target: &str) -> Vec<String> {
+    let nodes = snapshot.nodes();
+    let mut names: Vec<String> = nodes
+        .iter()
+        .filter(|node| node.name != target)
+        .filter(|node| {
+            node.managed_by
+                .as_ref()
+                .is_some_and(|edge| stranded_edge(&nodes, &snapshot.registry, edge, from))
+        })
+        .map(|node| node.name.clone())
+        .collect();
+    names.sort();
+    names
 }
 
 /// `reports` plus the agent a start or adopt itself adds (#3103): the
@@ -173,8 +277,37 @@ fn raw_cycle(tree: &EffectiveTree, agent: &str) -> bool {
     false
 }
 
+/// Whether rewiring `names` to `target` would leave the target in a
+/// raw cycle (#3129 review), judged on the simulated graph the
+/// strict checks in `--takes-reports` and `delegate` judge. That
+/// covers the shapes a replacement really meets — a nested lane
+/// promoted over its own sub-coordinator, a coordinator whose
+/// recorded manager is a stranded lane — and a cycle already
+/// standing above the target, which would refuse the printed split
+/// just the same. An empty plan still answers for a standing cycle,
+/// because a repeat whose first run moved every lane and failed
+/// only the coordinator's own write must still be able to finish.
+fn rewire_leaves_cycle(
+    snapshot: &Snapshot,
+    names: &[String],
+    target: &str,
+    target_token: &str,
+) -> bool {
+    let changes: BTreeMap<String, Option<Edge>> = names
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                Some(assigned_edge(&snapshot.registry, target, target_token)),
+            )
+        })
+        .collect();
+    let (_, tree) = snapshot.simulate(&changes, None);
+    raw_cycle(&tree, target)
+}
+
 /// The subset a split command names, and whether one sub-coordinator
-/// start can take it (#3128). A `--takes-reports` start adds the
+/// start can take it (#3129). A `--takes-reports` start adds the
 /// sub-coordinator to the manager it relieves, so taking `k` of `n`
 /// counted reports leaves `n - k + 1` and `k`, with `k` at least two;
 /// the count wanted here also leaves `room` slots when one start can,
@@ -203,7 +336,7 @@ fn split_subset(
 }
 
 /// The attempted `--takes-reports` subset corrected to the nearest
-/// count that fits both managers (#3128), keeping the caller's own
+/// count that fits both managers (#3129), keeping the caller's own
 /// names first, or `None` where no subset fits.
 fn fitted_takes(names: &[String], counted: &[String], cap: usize) -> Option<Vec<String>> {
     let before = counted.len();
@@ -350,7 +483,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .to_string()
     }
 
-    /// The split a warning or refusal prints (#3128): the
+    /// The split a warning or refusal prints (#3129): the
     /// sub-coordinator start that takes a fitted counted subset in one
     /// command, beside delegating that subset to one that already
     /// exists. The start names its manager explicitly, so it works
@@ -420,7 +553,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// The warning at six or more (#3015), carrying the same fitted
-    /// split the refusal prints (#3128), so the split can be arranged
+    /// split the refusal prints (#3129), so the split can be arranged
     /// before the cap forces one. `counted` excludes a subject that
     /// counted only for its own check, because an unowned lane cannot
     /// be taken.
@@ -440,6 +573,148 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 self.split_guidance(manager, counted, counted, cap, 1)
             )
         })
+    }
+
+    /// `agentctl --registry REGISTRY coordinator repair-reports`,
+    /// with `--from NAME` where the stranded name is not the
+    /// designated coordinator's own and `--apply` for the repair
+    /// itself (#3129).
+    fn repair_reports_command(&self, from: Option<&str>, apply: bool) -> String {
+        let mut words = vec!["coordinator", "repair-reports"];
+        if let Some(from) = from {
+            words.extend(["--from", from]);
+        }
+        if apply {
+            words.push("--apply");
+        }
+        self.agentctl_command(&words)
+    }
+
+    /// The warning for a tree materially wider than the counted
+    /// span (#3129), judged on the simulated or saved tree a success
+    /// leaves: at least three live tree children the cap does not
+    /// count, named whole, because a coordinator whose counted span
+    /// reads zero under seven running lanes has no other signal that
+    /// the cap is blind to them. It never refuses and never counts
+    /// them — unowned and other-team lanes stay free (#3103) — and a
+    /// refusal does not carry it, because that change did not happen
+    /// and its simulated tree is not the one standing. Where some of
+    /// the lanes are stranded on the designated coordinator's name,
+    /// the warning names that set with its audit and repair commands.
+    fn tree_span_warning(
+        &self,
+        snapshot: &Snapshot,
+        nodes: &[ControlNode],
+        tree: &EffectiveTree,
+        manager: &str,
+        counted: &[String],
+        cap: Option<usize>,
+    ) -> Option<String> {
+        self.tree_span_warning_from(snapshot, nodes, tree, manager, counted, cap, None)
+    }
+
+    /// [`Self::tree_span_warning`] for a repair report (#3129
+    /// review): `repair_from` is the name that report is about, so a
+    /// `--from OLD` document warns about OLD's stranded set with
+    /// OLD's audit and repair commands, never about another set
+    /// standing in the same uncounted tree.
+    #[allow(clippy::too_many_arguments)]
+    fn tree_span_warning_from(
+        &self,
+        snapshot: &Snapshot,
+        nodes: &[ControlNode],
+        tree: &EffectiveTree,
+        manager: &str,
+        counted: &[String],
+        cap: Option<usize>,
+        repair_from: Option<&str>,
+    ) -> Option<String> {
+        self.tree_span_warning_for(
+            snapshot.designated.as_deref(),
+            &snapshot.registry,
+            nodes,
+            tree,
+            manager,
+            counted,
+            cap,
+            repair_from,
+        )
+    }
+
+    /// [`Self::tree_span_warning`] over a tree some other planner
+    /// simulated: `designated` is the coordinator that tree
+    /// designates, never the one it started from, because the
+    /// repair commands only mean anything for that root. An org
+    /// move (#3135) plans from its own complete snapshot and may
+    /// move the designation inside the same move, so it cannot hand
+    /// this warning a cap snapshot taken beforehand.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tree_span_warning_for(
+        &self,
+        designated: Option<&str>,
+        registry: &str,
+        nodes: &[ControlNode],
+        tree: &EffectiveTree,
+        manager: &str,
+        counted: &[String],
+        cap: Option<usize>,
+        repair_from: Option<&str>,
+    ) -> Option<String> {
+        cap?;
+        let children = live_tree_children(nodes, tree, manager);
+        let uncounted: Vec<String> = children
+            .iter()
+            .filter(|name| !counted.contains(name))
+            .cloned()
+            .collect();
+        if uncounted.len() < crate::profiles::DIRECT_REPORT_TREE_WARNING_EXCESS {
+            return None;
+        }
+        let mut text = format!(
+            "direct reports: manager {manager:?} has {} live tree children, but the cap \
+             counts only {} recorded direct reports; {} lanes hang there in the tree \
+             without counting ({}), because unowned, stale-token and other-registry \
+             lanes count for nobody and the cap will not refuse for them. Record a \
+             manager for lanes this team owns ('{}')",
+            children.len(),
+            counted.len(),
+            uncounted.len(),
+            uncounted.join(", "),
+            self.agentctl_command(&["manage", "NAME", "--by", "MANAGER"]),
+        );
+        if designated == Some(manager) {
+            let from = repair_from.unwrap_or(manager);
+            let stranded: Vec<String> = uncounted
+                .iter()
+                .filter(|name| {
+                    nodes
+                        .iter()
+                        .find(|node| &node.name == *name)
+                        .and_then(|node| node.managed_by.as_ref())
+                        .is_some_and(|edge| stranded_edge(nodes, registry, edge, from))
+                })
+                .cloned()
+                .collect();
+            if !stranded.is_empty() {
+                let count = stranded.len();
+                let verb = if count == 1 { "names" } else { "name" };
+                let whose = if from == manager {
+                    "this coordinator".to_owned()
+                } else {
+                    format!("{from:?}")
+                };
+                let explicit = (from != manager).then_some(from);
+                text.push_str(&format!(
+                    "; {count} of them {verb} {whose} and this registry with a \
+                     stale token ({}), and '{}' audits that stranded set without \
+                     writing, while '{}' rewires it to the designated coordinator",
+                    stranded.join(", "),
+                    self.repair_reports_command(explicit, false),
+                    self.repair_reports_command(explicit, true),
+                ));
+            }
+        }
+        Some(text)
     }
 
     /// A cap refusal naming manager, counts, cap, setting, reports,
@@ -732,6 +1007,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
             }
             warnings.extend(self.span_warning(&manager, &counted, after.len(), cap));
+            warnings.extend(self.tree_span_warning(
+                &snapshot,
+                &plain_nodes,
+                &plain_tree,
+                &manager,
+                &counted,
+                cap,
+            ));
             return Ok(warnings);
         };
         // --takes-reports.
@@ -820,7 +1103,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .cloned()
                     .unwrap_or_else(|| "NAME".to_owned());
                 // The attempted subset corrected to the nearest count
-                // that fits (#3128); where none fits, the source's
+                // that fits (#3129); where none fits, the source's
                 // reports plus the new agent exceed two caps and a
                 // different subset cannot help.
                 let fitted = fitted_takes(&names, &source_before, cap);
@@ -887,7 +1170,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .collect(),
         });
         warnings.extend(self.span_warning(&source, &source_counted, source_after.len(), cap));
+        warnings.extend(self.tree_span_warning(
+            &snapshot,
+            &after_nodes,
+            &after_tree,
+            &source,
+            &source_counted,
+            cap,
+        ));
         warnings.extend(self.span_warning(agent_name, &target_after, target_after.len(), cap));
+        warnings.extend(self.tree_span_warning(
+            &snapshot,
+            &after_nodes,
+            &after_tree,
+            agent_name,
+            &target_after,
+            cap,
+        ));
         Ok(warnings)
     }
 
@@ -911,19 +1210,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )),
                 _ => warnings.extend(self.span_warning(&manager, &counted, after, cap)),
             }
+            warnings
+                .extend(self.tree_span_warning(&snapshot, &nodes, &tree, &manager, &counted, cap));
         }
         warnings
     }
 
     /// The warnings for a root just designated (#3015), recomputed
     /// after `--as-coordinator` because the designation is what hangs
-    /// every free-floating agent under it: its own span, over the cap
-    /// included even below the span warning.
+    /// every free-floating agent under it, and carried by every
+    /// `coordinator set` (#3129): its own span, over the cap included
+    /// even below the span warning, and a tree materially wider than
+    /// that span.
     pub(crate) fn designated_direct_report_warnings(&self, agent_name: &str) -> Vec<String> {
         let Ok(snapshot) = self.direct_snapshot() else {
             return Vec::new();
         };
-        let (cap, mut warnings) = self.cap_and_warnings(&snapshot, false);
+        self.designated_warnings_snapshot(&snapshot, agent_name)
+    }
+
+    /// [`Self::designated_direct_report_warnings`] over a snapshot
+    /// already read, so a repair judges the tree its locks hold.
+    fn designated_warnings_snapshot(&self, snapshot: &Snapshot, agent_name: &str) -> Vec<String> {
+        self.designated_warnings_from(snapshot, agent_name, None)
+    }
+
+    /// [`Self::designated_warnings_snapshot`] for a repair report
+    /// about `repair_from`, whose tree warning names that name's set.
+    fn designated_warnings_from(
+        &self,
+        snapshot: &Snapshot,
+        agent_name: &str,
+        repair_from: Option<&str>,
+    ) -> Vec<String> {
+        let (cap, mut warnings) = self.cap_and_warnings(snapshot, false);
         let nodes = snapshot.nodes();
         let tree = snapshot.tree(&nodes);
         let counted = live_reports(&nodes, &tree, agent_name);
@@ -936,7 +1256,511 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             )),
             _ => warnings.extend(self.span_warning(agent_name, &counted, after, cap)),
         }
+        warnings.extend(self.tree_span_warning_from(
+            snapshot,
+            &nodes,
+            &tree,
+            agent_name,
+            &counted,
+            cap,
+            repair_from,
+        ));
         warnings
+    }
+
+    /// Rewire the reports `plan` names in a snapshot to `target`,
+    /// under the locks the module documentation states and with them
+    /// still held on return (#3129). The caller holds the chat-binding
+    /// and designation locks already, in that order — the one global
+    /// order, binding before designation before sorted lifecycle locks
+    /// before the cap leaf, so a tree move that also takes designation
+    /// cannot deadlock against a set (#3135 review). This function
+    /// locks neither itself. The chat-binding lock stands from the
+    /// first plan,
+    /// so a rename cannot move a lane between planning and its lock;
+    /// a start still can, because the cap lock is a leaf taken after
+    /// the lane locks, so a lane set that changed while those locks
+    /// were taken drops them and plans again rather than locking a
+    /// new name out of sorted order. Eight rounds bound that loop: a
+    /// registry changing faster than its locks can be taken is named,
+    /// with nothing written, instead of waited out.
+    ///
+    /// The target generation is proved again in the locked snapshot,
+    /// so a replacement that won a lock wait receives no reports, and
+    /// `plan` itself may refuse a snapshot — a repair does, while a
+    /// record stands unreadable — in the locked round as well as the
+    /// first, so a record that turned corrupt during a lock wait
+    /// still stops the writes. Where the planned edges would leave
+    /// the target in a raw cycle, its own manager edge clears first,
+    /// under the same locks and never by refusing: refusing would
+    /// strand a team on a coordinator it cannot replace, and leaving
+    /// the cycle would make the strict checks refuse the split the
+    /// warnings print. An acyclic target keeps its edge. Edges are
+    /// written in name order with proof `assigned`, as `manage --by`
+    /// writes them, and `created_by` never changes. A record that
+    /// cannot be written is named and the rest still move, the
+    /// coordinator's own clearing write included, because repeating
+    /// either command finishes what is left. The cap never refuses
+    /// here: a replacement or a repair that leaves the root over it
+    /// warns, as an adopt does, rather than stranding a team on a
+    /// coordinator it cannot replace.
+    fn rewire_reports(
+        &self,
+        target: &str,
+        target_token: &str,
+        what: &str,
+        mut plan: impl FnMut(&Snapshot) -> Result<Vec<String>>,
+    ) -> Result<ReportRewire> {
+        for _ in 0..8 {
+            let snapshot = self.direct_snapshot()?;
+            let names = plan(&snapshot)?;
+            // The target locks with its lanes, as a delegate's target
+            // does, so it cannot stop or be replaced under the writes.
+            // Exact names only, as an org write locks (#3135): the
+            // snapshot read records, never old names, and a live
+            // alias beside a live record would make the resolving
+            // lock take the alias target's flock for that record and
+            // then wait on itself when the sorted set reached the
+            // target.
+            let mut lock_names = names.clone();
+            lock_names.push(target.to_owned());
+            lock_names.sort();
+            lock_names.dedup();
+            let mut lanes = Vec::new();
+            for lane in &lock_names {
+                lanes.push(self.lock_exact(lane)?);
+            }
+            let cap = self.direct_reports_lock()?;
+            let snapshot = self.direct_snapshot()?;
+            if snapshot
+                .record(target)
+                .is_none_or(|record| record.token != target_token)
+            {
+                return Err(fail(format!(
+                    "{what} stopped: coordinator {target:?} was replaced or stopped while \
+                     its reports were being locked, so no edge was written; repeat the command"
+                )));
+            }
+            if plan(&snapshot)? != names {
+                drop(cap);
+                drop(lanes);
+                continue;
+            }
+            let edge = assigned_edge(&snapshot.registry, target, target_token);
+            let mut rewired = Vec::new();
+            let mut failed = Vec::new();
+            let mut coordinator_edge_cleared = false;
+            if rewire_leaves_cycle(&snapshot, &names, target, target_token) {
+                let write = match snapshot.record(target) {
+                    Some(record) => {
+                        let mut record = record.clone();
+                        record.set_edge(MANAGED_BY, None);
+                        self.save(&record)
+                    }
+                    None => Err(fail("the record is no longer readable")),
+                };
+                match write {
+                    Ok(()) => coordinator_edge_cleared = true,
+                    Err(error) => failed.push(json!({"name": target, "error": error.to_string()})),
+                }
+            }
+            for lane in &names {
+                let write = match snapshot.record(lane) {
+                    Some(record) => {
+                        let mut record = record.clone();
+                        record.set_edge(MANAGED_BY, Some(&edge));
+                        self.save(&record)
+                    }
+                    None => Err(fail("the record is no longer readable")),
+                };
+                match write {
+                    Ok(()) => rewired.push(lane.clone()),
+                    Err(error) => failed.push(json!({"name": lane, "error": error.to_string()})),
+                }
+            }
+            return Ok(ReportRewire {
+                snapshot,
+                rewired,
+                coordinator_edge_cleared,
+                failed,
+                _lanes: lanes,
+                _cap: cap,
+            });
+        }
+        Err(fail(format!(
+            "{what} stopped: the coordinator's reports kept changing while their locks were \
+             being taken, so no edge was written; repeat the command"
+        )))
+    }
+
+    /// Every token the generation `previous` designated answers to
+    /// (#3129): its readable record's current and former tokens, else
+    /// the archived records that answer to the designation — health
+    /// turnover stops the old coordinator first, and a coordinator
+    /// revived after its designation leaves lanes carrying either
+    /// token — else the designated token alone. An unreadable or
+    /// loose archive entry proves nothing and is skipped, as the
+    /// designated generation's process lookup skips it.
+    fn coordinator_generation_tokens(
+        &self,
+        snapshot: &Snapshot,
+        previous: &Designation,
+    ) -> BTreeSet<String> {
+        let mut tokens = BTreeSet::from([previous.token.clone()]);
+        let current = snapshot
+            .records
+            .iter()
+            .find(|record| record.name == previous.name && record.answers_to(&previous.token))
+            .or_else(|| {
+                snapshot
+                    .records
+                    .iter()
+                    .find(|record| record.answers_to(&previous.token))
+            });
+        if let Some(record) = current {
+            tokens.insert(record.token.clone());
+            tokens.extend(record.former_tokens());
+            return tokens;
+        }
+        let Ok(entries) = fs::read_dir(self.registry.join("archive")) else {
+            return tokens;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path().join("agent.json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Ok(document) = agent::read_private_json(&path) else {
+                continue;
+            };
+            let archived = match nested::decode(&document, &path) {
+                Some(Ok(record)) => Some(record),
+                Some(Err(_)) => None,
+                None => serde_json::from_value::<AgentRecord>(document).ok(),
+            };
+            if let Some(record) = archived
+                .filter(|record| !record.token.is_empty() && record.answers_to(&previous.token))
+            {
+                tokens.insert(record.token.clone());
+                tokens.extend(record.former_tokens());
+            }
+        }
+        tokens
+    }
+
+    /// Rewire a replaced coordinator's reports to `record`, before
+    /// `coordinator_set` writes the designation and with the rewire
+    /// locks still held for that write (#3129). `None` where nobody
+    /// was designated or the record is the generation already
+    /// designated, a rename or revive included, because its edges
+    /// resolve as they stand.
+    ///
+    /// A report is a readable record, the new root excluded, whose
+    /// `managed_by` names this registry and a token the old
+    /// generation answers to. The token is the proof, so a lane from
+    /// before a revive or a rename moves with the rest, and every
+    /// lifecycle moves, a stopped lane included, rather than a revive
+    /// bringing the stale edge back. Nothing else does: an unowned
+    /// lane, another registry's lane, a lane stranded on some other
+    /// name, a sub-coordinator's own reports, and the old coordinator
+    /// itself keep the edges they have, because a shared registry
+    /// never charges one coordinator for another team's lanes
+    /// (#3103). The old coordinator is excluded by its generation,
+    /// not its name, so a self-referential edge stays and a name
+    /// reused since is still a lane like any other. An unreadable
+    /// record does not refuse this path, because the token set comes
+    /// from the designation itself rather than from a token nobody
+    /// readable answers to. A write failure refuses the set before
+    /// the designation moves, naming who moved and who did not, so
+    /// repeating the same command still knows the old generation and
+    /// finishes the rest.
+    pub(super) fn rewire_coordinator_reports(
+        &self,
+        previous: Option<&Designation>,
+        record: &AgentRecord,
+    ) -> Result<Option<ReportRewire>> {
+        let Some(previous) = previous.filter(|previous| !record.answers_to(&previous.token)) else {
+            return Ok(None);
+        };
+        let previous = previous.clone();
+        let target = record.name.clone();
+        let rewire =
+            self.rewire_reports(&target, &record.token, "coordinator set", |snapshot| {
+                let tokens = self.coordinator_generation_tokens(snapshot, &previous);
+                let old: BTreeSet<&str> = snapshot
+                    .records
+                    .iter()
+                    .filter(|record| record.answers_to(&previous.token))
+                    .map(|record| record.name.as_str())
+                    .collect();
+                let mut names: Vec<String> = snapshot
+                    .nodes()
+                    .iter()
+                    .filter(|node| node.name != target && !old.contains(node.name.as_str()))
+                    .filter(|node| {
+                        node.managed_by.as_ref().is_some_and(|edge| {
+                            Path::new(&edge.registry) == Path::new(&snapshot.registry)
+                                && tokens.contains(&edge.token)
+                        })
+                    })
+                    .map(|node| node.name.clone())
+                    .collect();
+                names.sort();
+                Ok(names)
+            })?;
+        if !rewire.failed.is_empty() {
+            let failed: Vec<String> = rewire
+                .failed
+                .iter()
+                .map(|row| {
+                    format!(
+                        "{} ({})",
+                        row["name"].as_str().unwrap_or("?"),
+                        row["error"].as_str().unwrap_or("?")
+                    )
+                })
+                .collect();
+            let cleared = if rewire.coordinator_edge_cleared {
+                format!(
+                    ", and cleared {target:?}'s own manager edge, which would have closed a cycle"
+                )
+            } else {
+                String::new()
+            };
+            return Err(fail(format!(
+                "coordinator set stopped before the designation moved: rewired {}{cleared}, \
+                 could not write {}; the old coordinator is still designated, so repeating \
+                 the command finishes the rest",
+                names_text(&rewire.rewired),
+                failed.join(", ")
+            )));
+        }
+        Ok(Some(rewire))
+    }
+
+    /// `agentctl coordinator repair-reports` (#3129): audit the
+    /// reports an earlier coordinator replacement stranded, and with
+    /// `apply` rewire them to the designated coordinator. The audit
+    /// is the default, as `coordinator prune-index` previews, and it
+    /// takes no lock and writes nothing, lock files included.
+    ///
+    /// A stranded report names `from` — the designated coordinator's
+    /// own name, unless `--from OLD` names the coordinator a
+    /// different-name handover left behind — and this registry, with
+    /// a token no readable record here answers to
+    /// ([`stranded_edge`]). The name and the registry are the whole
+    /// proof, not a designation history, so lanes that reported to an
+    /// earlier ordinary agent of that name are in the set and the
+    /// audit is where the operator judges them. An unowned lane,
+    /// another registry's lane, and a lane whose token still resolves
+    /// are named in the counts where the tree hangs them at the root,
+    /// but no repair claims them, so a shared registry stays safe to
+    /// repair (#3103). `--from` is the literal name the edges were
+    /// written with, never an alias lookup, and it need not be
+    /// registered any more; the report's warning is about that name's
+    /// set, not another one. The audit stays useful beside a corrupt
+    /// record, but `apply` refuses while one stands unreadable,
+    /// because it might answer to a token the audit calls stranded.
+    /// Every readable lifecycle moves, the coordinator's own edge
+    /// clears where the repair would close a cycle, `created_by`
+    /// never changes, the cap refuses nothing, and a record that
+    /// cannot be written is named in `failed` while the rest still
+    /// move, so repeating the command finishes what is left. One JSON
+    /// document either way, with the exact repair command for this
+    /// registry in it and no free text out of a record: a proof
+    /// outside the two an edge can carry prints as `unknown`.
+    pub fn coordinator_repair_reports(&self, from: Option<&str>, apply: bool) -> Result<Value> {
+        if let Some(from) = from {
+            name(from).map_err(|error| {
+                refused(format!(
+                    "coordinator repair-reports refused: --from {from:?} is not an agent \
+                     name ({error})"
+                ))
+            })?;
+        }
+        // The designated coordinator, its generation, and the name
+        // the stranded edges must carry, from one snapshot.
+        let target_of = |snapshot: &Snapshot| -> Result<(String, String, String)> {
+            let Some(target) = snapshot.designated.clone() else {
+                return Err(refused(
+                    "coordinator repair-reports refused: no designated coordinator resolves \
+                     to a readable record of this registry, so stranded reports have nobody \
+                     to answer to; designate one with `agentctl coordinator set NAME` first",
+                ));
+            };
+            let token = snapshot
+                .record(&target)
+                .map(|record| record.token.clone())
+                .ok_or_else(|| {
+                    refused(
+                        "coordinator repair-reports refused: the designated coordinator has \
+                         no readable record",
+                    )
+                })?;
+            Ok((target.clone(), token, from.unwrap_or(&target).to_owned()))
+        };
+        let document = |before: &Snapshot,
+                        target: &str,
+                        token: &str,
+                        from_name: &str,
+                        stranded: &[String],
+                        moved: &[String],
+                        failed: &[Value],
+                        cleared: Option<bool>,
+                        after_snapshot: Option<&Snapshot>|
+         -> Value {
+            let nodes = before.nodes();
+            let tree = before.tree(&nodes);
+            let counted = live_reports(&nodes, &tree, target);
+            let children = live_tree_children(&nodes, &tree, target);
+            let uncounted: Vec<String> = children
+                .iter()
+                .filter(|lane| !counted.contains(lane))
+                .cloned()
+                .collect();
+            // An audit simulates its repair, the coordinator's own
+            // cycle-clearing edge included; an apply reports the tree
+            // its writes actually left, failed lanes included.
+            let would_clear = rewire_leaves_cycle(before, stranded, target, token);
+            let (counted_after, tree_after, warnings) = match after_snapshot {
+                Some(after) => {
+                    let after_nodes = after.nodes();
+                    let after_tree = after.tree(&after_nodes);
+                    (
+                        live_reports(&after_nodes, &after_tree, target).len(),
+                        live_tree_children(&after_nodes, &after_tree, target).len(),
+                        self.designated_warnings_from(after, target, Some(from_name)),
+                    )
+                }
+                None => {
+                    let mut changes: BTreeMap<String, Option<Edge>> = stranded
+                        .iter()
+                        .map(|lane| {
+                            (
+                                lane.clone(),
+                                Some(assigned_edge(&before.registry, target, token)),
+                            )
+                        })
+                        .collect();
+                    if would_clear {
+                        changes.insert(target.to_owned(), None);
+                    }
+                    let (after_nodes, after_tree) = before.simulate(&changes, None);
+                    (
+                        live_reports(&after_nodes, &after_tree, target).len(),
+                        live_tree_children(&after_nodes, &after_tree, target).len(),
+                        self.designated_warnings_from(before, target, Some(from_name)),
+                    )
+                }
+            };
+            let rows: Vec<Value> = stranded
+                .iter()
+                .filter_map(|lane| before.record(lane))
+                .map(|record| {
+                    let edge = record.edge(MANAGED_BY);
+                    json!({
+                        "name": record.name,
+                        "lifecycle": record.lifecycle,
+                        "edge_agent": edge.as_ref().map(|edge| edge.agent.clone()),
+                        "edge_token": edge.as_ref().map(|edge| token_marker(&edge.token)),
+                        // The decode accepts any string, so the report
+                        // bounds it: a hand-edited record cannot put
+                        // free text in this output (#3129 review).
+                        "proof": edge.as_ref().map(|edge| match edge.proof.as_str() {
+                            PROOF_ANCESTRY => PROOF_ANCESTRY,
+                            PROOF_ASSIGNED => PROOF_ASSIGNED,
+                            _ => "unknown",
+                        }),
+                    })
+                })
+                .collect();
+            let explicit = (from_name != target).then_some(from_name);
+            let mut report = json!({
+                "schema": "agentctl-coordinator-repair-reports/v1",
+                "registry": before.registry,
+                "apply": apply,
+                "coordinator": {"name": target, "token": token},
+                "from": from_name,
+                "stranded": rows,
+                "failed": failed,
+                "unreadable": before.unreadable,
+                "counted_reports": counted,
+                "uncounted_tree_children": uncounted,
+                "counts": {
+                    "counted_before": counted.len(),
+                    "counted_after": counted_after,
+                    "tree_children_before": children.len(),
+                    "tree_children_after": tree_after,
+                },
+                "warnings": warnings,
+                "repair_command": self.repair_reports_command(explicit, true),
+            });
+            report[if apply { "rewired" } else { "would_rewire" }] = json!(moved);
+            if apply {
+                report["coordinator_edge_cleared"] = json!(cleared.unwrap_or(false));
+            } else {
+                report["would_clear_coordinator_edge"] = json!(would_clear);
+            }
+            report
+        };
+        if !apply {
+            let snapshot = self.direct_snapshot()?;
+            let (target, token, from_name) = target_of(&snapshot)?;
+            let stranded = stranded_reports(&snapshot, &from_name, &target);
+            return Ok(document(
+                &snapshot,
+                &target,
+                &token,
+                &from_name,
+                &stranded,
+                &stranded,
+                &[],
+                None,
+                None,
+            ));
+        }
+        // Binding before designation, the one global order (#3135
+        // review): a tree move holding binding and waiting for
+        // designation can then never meet a repair holding the other.
+        let _chat_binding = chat_binding_lock(&self.registry)?;
+        let _designation = self.designation_lock()?;
+        let snapshot = self.direct_snapshot()?;
+        let (target, token, from_name) = target_of(&snapshot)?;
+        let rewire =
+            self.rewire_reports(&target, &token, "coordinator repair-reports", |snapshot| {
+                // The audit can only say no readable record answers
+                // to a stale token (#3129 review), and claiming the
+                // set anyway would guess about a corrupt record, as
+                // `every_record_at` refuses to elsewhere. The plan
+                // refuses in every round, the locked one included.
+                if !snapshot.unreadable.is_empty() {
+                    return Err(refused(format!(
+                        "coordinator repair-reports refused --apply: unreadable records \
+                         stand in this registry ({}), and one of them might answer to a \
+                         token this repair would call stranded, former tokens included, \
+                         so nothing was written; the audit without --apply still names \
+                         the set beside them. Run '{}', make those records readable \
+                         again, and repeat --apply",
+                        snapshot.unreadable.join(", "),
+                        self.agentctl_command(&["doctor"]),
+                    )));
+                }
+                Ok(stranded_reports(snapshot, &from_name, &target))
+            })?;
+        let stranded = stranded_reports(&rewire.snapshot, &from_name, &target);
+        let after = self.direct_snapshot()?;
+        Ok(document(
+            &rewire.snapshot,
+            &target,
+            &token,
+            &from_name,
+            &stranded,
+            &rewire.rewired,
+            &rewire.failed,
+            Some(rewire.coordinator_edge_cleared),
+            Some(&after),
+        ))
     }
 
     /// The cap verdict for `manage`, under the leaf lock the caller
@@ -1002,6 +1826,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         warnings.extend(self.span_warning(&destination, &after, after.len(), cap));
+        warnings.extend(self.tree_span_warning(
+            &snapshot,
+            &after_nodes,
+            &after_tree,
+            &destination,
+            &after,
+            cap,
+        ));
         Ok(warnings)
     }
 
@@ -1101,9 +1933,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         // The chat-binding lock first, as a rename takes it: rename
         // holds it while names and aliases move, so re-canonicalising
-        // the requested target and lanes under it means `lock`'s own
-        // alias resolution cannot change the sorted lifecycle order
-        // part way. Then sorted lifecycle locks (target and lanes),
+        // the requested target and lanes under it means no alias can
+        // change the sorted lifecycle order part way. Then sorted
+        // exact lifecycle locks (target and lanes),
         // then the leaf cap lock, all dropped before the send below.
         let binding_lock = chat_binding_lock(&self.registry)?;
         let (to, names) = self.canonical_delegate(call)?;
@@ -1116,7 +1948,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         lock_names.dedup();
         let mut locks = Vec::new();
         for name in &lock_names {
-            locks.push(self.lock(name)?);
+            locks.push(self.lock_exact(name)?);
         }
         let cap_lock = self.direct_reports_lock()?;
         for name in &lock_names {
@@ -1334,10 +2166,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let message_id = delegate_message_id(to, names, &call.brief);
         let text = delegate_message_text(call, to, &roster);
         self.delegate_sendable(&target, &text)?;
+        // A delegate of free-floating lanes to the root itself has
+        // one manager, not two, so its warnings print once.
         if let (Some(source), Some(counted)) = (&source, &source_after) {
-            warnings.extend(self.span_warning(source, counted, counted.len(), cap));
+            if source != to {
+                warnings.extend(self.span_warning(source, counted, counted.len(), cap));
+                warnings.extend(self.tree_span_warning(
+                    &snapshot,
+                    &after_nodes,
+                    &after_tree,
+                    source,
+                    counted,
+                    cap,
+                ));
+            }
         }
         warnings.extend(self.span_warning(to, &target_after, target_after.len(), cap));
+        warnings.extend(self.tree_span_warning(
+            &snapshot,
+            &after_nodes,
+            &after_tree,
+            to,
+            &target_after,
+            cap,
+        ));
         Ok(DelegatePlan {
             to: to.to_owned(),
             source,

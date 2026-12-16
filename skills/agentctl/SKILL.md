@@ -82,8 +82,13 @@ Use the installed command as the authority:
   `agentctl start SUB --file PATH --takes-reports A,B,C` (at least two counted live reports,
   both managers inside the cap after the move). The warning at 6 and every cap refusal print
   that split with the registry, manager and a fitted counted subset filled in, or say no single
-  start can fit both managers; the guide's cap section says which edition
-  offers those split commands, and has the counting, refusals, and JSON
+  start can fit both managers. A success warns when at least three live tree children hang
+  under a manager without counting (#3129), a coordinator replacement rewires the old
+  generation's reports itself (clearing the new root's own edge where the rewire would close a
+  raw cycle), and `agentctl coordinator repair-reports [--from OLD] [--apply]` audits reports an
+  earlier replacement stranded -- writing nothing by default -- and rewires them with `--apply`,
+  which refuses while any record is unreadable and never claims an unowned or other-registry lane; the guide's cap
+  section says which edition offers those commands, and has the counting, refusals, and JSON
 - org move and team speakers (#3135 org-move-team-speaker): `agentctl org move --root NAME
   --dry-run` inserts a new root above the current coordinator without dragging its implicit
   reports along, and `agentctl org move NAME --under PARENT` moves one subtree; always read the
@@ -91,8 +96,10 @@ Use the installed command as the authority:
   counted. `agentctl org speaker grant|revoke|list` manages the root-granted lieutenant who may
   speak for the team through agent-teams. A new root makes grants stale, revocation does not
   recall mail already in an outbox, and restore.json, chat bridges, and watcher units are
-  warnings rather than edits. The guide's org section has the refusals, cap rule, and interim
-  local handoff
+  warnings rather than edits. A root move never rewires the old coordinator's explicit reports
+  to the new root, because that is what a replacement set is for; its cap warnings are the cap's
+  own, fitted split and wider tree included. The guide's org section has the refusals, cap rule,
+  and interim local handoff
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
   like, so `watch-agents` can tell activity from progress)
 - `agentctl read NAME --lines 500`
@@ -173,7 +180,7 @@ implicit report to the new root.
 
 When the registry's designated coordinator changes (a session is retired and a successor takes over), inter-team delivery through `agent-teams` follows the designation — but only declarations that name the registry resolve it. A declaration pinned to the old coordinator's name keeps delivering into its unread queue while every listing shows the new coordinator as live. Hand over in this order:
 
-1. **Designate the new coordinator first**, while the old one is still live: `agentctl coordinator set NEW`. The command checks every agent-teams declaration naming this registry: one pinned to the old name is fixed in place (the pin is dropped, so delivery resolves the designation at send time), and a pinned coordinator process that was the old coordinator's harness becomes the registry designation (in a declaration naming no registry, from `init --coordinator-self`, it moves to NEW's harness), so NEW's sends are not refused as sender-not-coordinator; any other pin is reported under `team_declarations.flagged` — fix it by hand with `agent-teams init TEAM --registry <registry>`.
+1. **Designate the new coordinator first**, while the old one is still live: `agentctl coordinator set NEW`. The set first rewires the reports the old generation's tokens prove, so the counted span and watcher routing survive the replacement, and its report names them in `direct_reports.rewired`; reports an earlier replacement stranded are `agentctl coordinator repair-reports`' audit first, then its `--apply`. The command also checks every agent-teams declaration naming this registry: one pinned to the old name is fixed in place (the pin is dropped, so delivery resolves the designation at send time), and a pinned coordinator process that was the old coordinator's harness becomes the registry designation (in a declaration naming no registry, from `init --coordinator-self`, it moves to NEW's harness), so NEW's sends are not refused as sender-not-coordinator; any other pin is reported under `team_declarations.flagged` — fix it by hand with `agent-teams init TEAM --registry <registry>`.
 2. **Check team declarations**: `agent-teams check` must be green. Every red flag names its fix (pinned agent, target not live, target missing or archived, target not the designated coordinator, target is a child tab, tree-root mismatch, designated coordinator not a root). Do not retire the old coordinator while any flag names it.
 3. **Drain or forward the old inbox**: `agentctl drain OLD` (or read its queue) so nothing already accepted waits in the old queue; messages a sender still holds as `undeliverable` (stored as `deferred`) retry with `agent-teams pump` once step 1 lands, and each sending host's `watch-agents` runs that pump every 10 minutes.
 4. **Retire the old one**: `agentctl stop OLD --handover-to NEW` (the designation moves first and stays on NEW even if the stop then fails; stopping the live designated coordinator is refused without `--handover-to` or an explicit `--force-coordinator`, which warns; a coordinator whose harness is gone and the `--retire-dead-*` paths are not refused). Only then archive or remove it.

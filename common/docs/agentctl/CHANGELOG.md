@@ -5,6 +5,38 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.31.0] - 2026-12-16
+
+### Added
+
+- A replaced coordinator's span counts again, and the lanes an earlier
+  replacement stranded have a supported repair (#3129
+  direct-report-cap-guidance). Nothing rewired a replaced coordinator's
+  reports, so a live registry could show seven running lanes in the tree
+  under a designated coordinator whose counted span read zero, every lane
+  carrying an earlier generation's token. Every replacement now reaches one
+  seam — a plain set, a handover, `stop --handover-to`, health turnover's
+  same-name replacement, and `--as-coordinator` — and the set rewires the
+  reports the old generation's tokens prove before it writes the designation
+  under the same locks. A lane from before a revive or a rename moves with
+  the rest, stopped lanes included, while unowned and other-registry lanes,
+  a sub-coordinator's reports, and the old coordinator itself keep their
+  edges, and a replacement over the cap warns rather than refusing. Where
+  the rewired edges would leave the new root in a raw cycle — a nested lane
+  promoted over its own sub-coordinator — its own manager edge clears first,
+  because the effective tree would hide the cycle while the split commands
+  refused. `agentctl coordinator repair-reports [--from OLD] [--apply]`
+  covers what is already stranded: the default is a dry-run audit that takes
+  no lock and writes nothing, and `--apply` rewires only edges naming that
+  coordinator and this registry with a token no readable record answers to,
+  clearing the coordinator's own edge where the repair would close a cycle.
+  `--apply` refuses while any record is unreadable, since that record might
+  answer to a stale token; the audit still names the set beside it. Cap
+  arithmetic still does not change, so a success also warns in both editions
+  when at least three live tree children hang under a manager without
+  counting, named whole with the repair commands where some are stranded. No
+  harness cell moves.
+
 ## [0.30.1] - 2026-12-16
 
 ### Fixed
@@ -64,7 +96,7 @@ the change that earns it, with every version copy (manifests, runtime constants,
 ### Fixed
 
 - The direct-report cap tells a full coordinator how to create the
-  sub-coordinator that fixes the shape (#3128
+  sub-coordinator that fixes the shape (#3129
   direct-report-cap-guidance). A refusal used to print only a
   `delegate --to SUB` command with the first one or two reports, yet no
   such agent need exist and a plain start of one refuses for the same

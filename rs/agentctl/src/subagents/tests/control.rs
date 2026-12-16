@@ -195,11 +195,28 @@ fn coordinator_set_refuses_a_launch_failed_target() {
 fn handover_designates_the_new_coordinator_before_stopping_the_old() {
     let fixture = Fixture::new();
     let manager = fixture.manager();
-    register(&fixture, "coord-old", 88);
+    let old_token = register(&fixture, "coord-old", 88);
     register(&fixture, "coord-new", 99);
+    register(&fixture, "lane", 100);
     manager.coordinator_set("coord-old").unwrap();
+    // The lane reports to the old generation, and nobody else is
+    // recorded anywhere: a handover used to zero the counted span
+    // while the lane kept reporting here (#3129).
+    let mut lane = record(&fixture, "lane");
+    lane["managed_by"] = json!({
+        "agent": "coord-old", "registry": canonical_registry(&fixture),
+        "token": old_token, "proof": "assigned",
+    });
+    agent::atomic_json(&agent_directory(&fixture, "lane").join("agent.json"), &lane).unwrap();
     let report = manager.handover("coord-old", "coord-new").unwrap();
     assert_eq!(report["new"], "coord-new");
+    assert_eq!(
+        report["designation"]["direct_reports"]["rewired"],
+        json!(["lane"]),
+        "{report}"
+    );
+    assert_eq!(record(&fixture, "lane")["managed_by"]["agent"], "coord-new");
+    assert_eq!(manager.children_count("coord-new"), 1);
     assert_eq!(
         manager.designated_coordinator().unwrap().as_deref(),
         Some("coord-new")

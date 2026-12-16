@@ -259,21 +259,25 @@ def parser() -> argparse.ArgumentParser:
         "and can refuse where a Rust start under a sub-coordinator would allow; with no designated "
         "coordinator there is nobody to cap. A start over the cap refuses with exit 1 before any pane, "
         "record, slot claim, or brief, naming the manager and reports and printing the split that fits "
-        "(#3128): one Rust start that creates a sub-coordinator taking a fitted counted subset "
+        "(#3129): one Rust start that creates a sub-coordinator taking a fitted counted subset "
         "(--managed-by MANAGER --file BRIEF_FILE --takes-reports A,B, with SUB, DIR, an existing "
         "PROFILE and the brief to choose), the same subset delegated to an existing live "
         "sub-coordinator with room, then a stop command; where no single start can fit both "
         "managers it says so, the warning at 6 carries the same split, and both name widening an "
         "existing matching lane instead (set-effort LANE ultra for Muse or Codex, no Claude Code "
         "ultracode switch yet, then one bundled brief for its internal subagents or dynamic "
-        "workflows). There is no per-start "
+        "workflows). A success also warns when at least three live tree children hang under "
+        "the coordinator without counting (#3129), named whole, with the Rust "
+        "`agentctl coordinator repair-reports` audit and --apply commands where some name "
+        "this coordinator and registry with a stale token, because the cap will not refuse "
+        "for that load. There is no per-start "
         "bypass. Retire a report, delegate a subset with the Rust "
         "`agentctl delegate --to SUB NAME... --brief-file PATH [--dry-run]`, start the exit with the "
         "Rust --takes-reports A,B,C, record a manager with the Rust `agentctl manage NAME --by MANAGER`, "
         "or deliberately change the setting. Adopt warns instead of refusing; restore, revive, rename, "
         "stop, and promote are exempt.")
 
-    adopt = command("adopt", "Register an existing Herdr agent without taking ownership of its runtime; Muse requires a pinned foreground process. Adopt never refuses for the direct-report cap (direct_report_cap in REGISTRY/settings.json, default 8, 0 off): on success it warns at 6 or more live effective direct reports under the designated coordinator, and also when it leaves that manager over a smaller cap.",
+    adopt = command("adopt", "Register an existing Herdr agent without taking ownership of its runtime; Muse requires a pinned foreground process. Adopt never refuses for the direct-report cap (direct_report_cap in REGISTRY/settings.json, default 8, 0 off): on success it warns at 6 or more live effective direct reports under the designated coordinator, and also when it leaves that manager over a smaller cap or with at least three live tree children the cap does not count (#3129).",
         "agentctl --registry /work/project/.agentctl adopt reviewer --pane w1:p2 --workspace project --cwd /work/project --harness codex")
     adopt.add_argument("name", metavar="NAME",
         help="new local registry name you choose for this agent (lowercase letters, digits, hyphens); not a Herdr name, and an already-registered name is refused")
@@ -582,8 +586,17 @@ def parser() -> argparse.ArgumentParser:
          "agentctl watch-agents --coordinator coordinator --once --check-only"),
         ("hold", "Record that an agent lands after another, for watch-agents to announce (Rust edition only; this "
          "edition refuses).", "agentctl hold cl-ingest --after cl-dedupe"),
-        ("coordinator", "Show, set, or clear this registry's designated coordinator (Rust edition only; this "
-         "edition refuses).", "agentctl coordinator show"),
+        ("coordinator", "Show, set, or clear this registry's designated coordinator, repair reports an "
+         "earlier replacement stranded, or prune the host coordinator index (Rust edition only; this "
+         "edition refuses): a Rust set that replaces one generation with another rewires the old "
+         "generation's reports first, clearing the new root's own manager edge where those edges "
+         "would close a raw cycle (#3129), and `agentctl coordinator repair-reports [--from OLD] "
+         "[--apply]` audits reports whose managed_by names that coordinator and this registry with a "
+         "token no readable record answers to -- writing nothing by default -- and rewires them with "
+         "--apply, which refuses while any record is unreadable and never claims an unowned or "
+         "other-registry lane.",
+         "agentctl coordinator show\n  agentctl coordinator repair-reports\n"
+         "  agentctl coordinator repair-reports --apply"),
         ("manage", "Change which agent controls a registered agent (Rust edition only; this edition refuses): "
                    "`agentctl manage NAME [--by MANAGER | --clear] [--pin | --unpin]`, where neither "
                    "manager flag means the "

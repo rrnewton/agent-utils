@@ -981,6 +981,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )),
                 _ => warnings.extend(self.span_warning(manager, &reports, reports.len(), cap)),
             }
+            // The wider-tree warning every other success carries
+            // (#3129), judged on the tree this move leaves: pins
+            // make most implicit reports counted, but an `--under`
+            // move leaves the root's unowned and stranded lanes
+            // exactly where they were, and only this warning names
+            // them. `designated_after` is the root that tree
+            // designates, so the repair commands never point at a
+            // coordinator the move replaced.
+            warnings.extend(self.tree_span_warning_for(
+                designated_after.as_deref(),
+                &snapshot.registry,
+                &after_nodes,
+                &after,
+                manager,
+                &reports,
+                cap,
+                None,
+            ));
         }
         let pins: Vec<&OrgWrite> = writes
             .values()
