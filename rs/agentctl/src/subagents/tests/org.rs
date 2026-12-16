@@ -1157,3 +1157,290 @@ fn org_writes_take_designation_before_the_lifecycle_locks() {
         assert_eq!(done["read_back"]["ok"], true, "{done}");
     });
 }
+
+#[test]
+fn a_set_and_an_org_root_move_take_turns_in_both_orders() {
+    // The assembled tree's deadlock gate (#3129, #3135). Each branch
+    // pinned its own half of the global order; here a real set and a
+    // real root move meet in one registry, in both orders, with the
+    // first one stopped part way through its lock set. Holding
+    // lane's lifecycle lock does that: the first writer takes
+    // chat-binding and designation and then waits for lane, so the
+    // second can only queue behind binding. A lock inversion, or a
+    // rewire that had moved into the shared designation half (where
+    // an org move would wait on lifecycle and cap flocks it already
+    // holds), leaves one result missing at the bound below. The
+    // threads are detached and the receives are bounded, because a
+    // scoped join would turn that failure back into a hung suite.
+    fn spawn_org(
+        fixture: Arc<Fixture>,
+        sender: std::sync::mpsc::Sender<std::result::Result<Value, String>>,
+    ) {
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                move_root(&fixture, &fixture.manager(), "liaison", false)
+                    .map_err(|error| error.to_string()),
+            );
+        });
+    }
+    fn spawn_set(
+        fixture: Arc<Fixture>,
+        sender: std::sync::mpsc::Sender<std::result::Result<Value, String>>,
+    ) {
+        std::thread::spawn(move || {
+            let _ = sender.send(
+                fixture
+                    .manager()
+                    .coordinator_set_in("successor", &fixture.root.join("teams-state"))
+                    .map_err(|error| error.to_string()),
+            );
+        });
+    }
+    fn held(fixture: &Fixture, name: &str) -> bool {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(registry(fixture).join(name))
+            .unwrap();
+        FileExt::try_lock_exclusive(&file).is_err()
+    }
+    let template = template();
+    for org_first in [true, false] {
+        let fixture = Arc::new(Fixture::new());
+        for name in ["coord", "lane", "liaison", "successor", "unmanaged"] {
+            put(&fixture, &template, name);
+        }
+        for name in ["lane", "liaison", "successor"] {
+            managed(&fixture, name, "coord");
+        }
+        let manager = fixture.manager();
+        designate(&fixture, &manager, "coord");
+        let holder = manager.lock_exact("lane").unwrap();
+        let (org_sender, org_receiver) = std::sync::mpsc::channel();
+        let mut org_sender = Some(org_sender);
+        let (set_sender, set_receiver) = std::sync::mpsc::channel();
+        let mut set_sender = Some(set_sender);
+        if org_first {
+            spawn_org(Arc::clone(&fixture), org_sender.take().unwrap());
+        } else {
+            spawn_set(Arc::clone(&fixture), set_sender.take().unwrap());
+        }
+        // The first writer is inside its lock set, waiting for lane
+        // with binding and designation already taken.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let report = crate::lock_wait::contention(&registry(&fixture), "lane");
+            if report["waiters"]
+                .as_array()
+                .is_some_and(|list| !list.is_empty())
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "org_first {org_first}: the first writer never waited for lane: {report}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            held(&fixture, ".chat_binding.lock"),
+            "org_first {org_first}: binding was not held first"
+        );
+        assert!(
+            held(&fixture, ".coordinator.lock"),
+            "org_first {org_first}: designation was not held before the lifecycle locks"
+        );
+        if org_first {
+            spawn_set(Arc::clone(&fixture), set_sender.take().unwrap());
+        } else {
+            spawn_org(Arc::clone(&fixture), org_sender.take().unwrap());
+        }
+        // Neither can finish while lane is held out here: the first
+        // waits for lane, and the second holds nothing at all.
+        assert!(org_receiver
+            .recv_timeout(Duration::from_millis(200))
+            .is_err());
+        assert!(set_receiver
+            .recv_timeout(Duration::from_millis(200))
+            .is_err());
+        drop(holder);
+        let org = org_receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                panic!("org_first {org_first}: the org move did not finish inside 30s")
+            })
+            .unwrap_or_else(|error| panic!("org_first {org_first}: org move refused: {error}"));
+        let set = set_receiver
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|_| {
+                panic!("org_first {org_first}: the coordinator set did not finish inside 30s")
+            })
+            .unwrap_or_else(|error| panic!("org_first {org_first}: set refused: {error}"));
+        assert_eq!(org["read_back"]["ok"], true, "org_first {org_first}: {org}");
+        if org_first {
+            // The move kept coord's team and pinned the unmanaged
+            // lane, and the set that followed read that designation:
+            // it rewired liaison's one proved report, coord, and
+            // cleared successor's own edge rather than close a cycle
+            // through it.
+            assert_eq!(parents(&org, "after")["coord"].as_deref(), Some("liaison"));
+            assert_eq!(set["direct_reports"]["previous"], "liaison", "{set}");
+            assert_eq!(set["direct_reports"]["rewired"], json!(["coord"]), "{set}");
+            assert_eq!(
+                set["direct_reports"]["coordinator_edge_cleared"], true,
+                "{set}"
+            );
+            assert_eq!(
+                manager.designated_coordinator().unwrap().as_deref(),
+                Some("successor")
+            );
+            assert_eq!(
+                document(&fixture, "coord")["managed_by"]["agent"],
+                "successor"
+            );
+            assert_eq!(document(&fixture, "lane")["managed_by"]["agent"], "coord");
+            assert_eq!(
+                document(&fixture, "unmanaged")["managed_by"]["agent"],
+                "coord"
+            );
+            assert!(document(&fixture, "successor").get("managed_by").is_none());
+            assert!(document(&fixture, "liaison").get("managed_by").is_none());
+        } else {
+            // The set rewired coord's proved reports first, and the
+            // move that followed re-planned on the tree it left: the
+            // implicit coord and unmanaged lane pinned under
+            // successor, and successor itself now under liaison.
+            assert_eq!(set["direct_reports"]["previous"], "coord", "{set}");
+            assert_eq!(
+                set["direct_reports"]["rewired"],
+                json!(["lane", "liaison"]),
+                "{set}"
+            );
+            assert_eq!(
+                set["direct_reports"]["coordinator_edge_cleared"], false,
+                "{set}"
+            );
+            assert_eq!(
+                manager.designated_coordinator().unwrap().as_deref(),
+                Some("liaison")
+            );
+            let after = parents(&org, "after");
+            assert_eq!(after["liaison"], None, "{org}");
+            assert_eq!(after["successor"].as_deref(), Some("liaison"), "{org}");
+            for name in ["coord", "lane", "unmanaged"] {
+                assert_eq!(after[name].as_deref(), Some("successor"), "{name}: {org}");
+                assert_eq!(
+                    document(&fixture, name)["managed_by"]["agent"],
+                    "successor",
+                    "{name}"
+                );
+            }
+            assert_eq!(
+                document(&fixture, "successor")["managed_by"]["agent"],
+                "liaison"
+            );
+            assert!(document(&fixture, "liaison").get("managed_by").is_none());
+        }
+    }
+}
+
+#[test]
+fn org_cap_warnings_carry_the_fitted_split_and_the_wider_tree() {
+    // The cap's own warnings on the one path the cap branch could
+    // not reach (#3129, #3135): a refusal, the warning at six, and
+    // an over-cap root each print the fitted split, and a manager
+    // whose tree is materially wider than its counted span is named
+    // with the uncounted lanes and the repair commands.
+    let template = template();
+
+    let fixture = Fixture::new();
+    for name in ["coord", "dest", "one", "two", "lane", "unmanaged"] {
+        put(&fixture, &template, name);
+    }
+    for (name, manager_name) in [
+        ("dest", "coord"),
+        ("one", "dest"),
+        ("two", "dest"),
+        ("lane", "coord"),
+    ] {
+        managed(&fixture, name, manager_name);
+    }
+    fs::write(
+        registry(&fixture).join("settings.json"),
+        "{\"direct_report_cap\": 2}",
+    )
+    .unwrap();
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    let refused = move_under(&fixture, &manager, "lane", "dest", false).unwrap_err();
+    let text = refused.to_string();
+    assert!(text.contains("--takes-reports one,two"), "{text}");
+    assert!(text.contains("set-effort LANE ultra"), "{text}");
+    let done = move_root(&fixture, &manager, "dest", false).unwrap();
+    let warnings = done["warnings"].to_string();
+    assert!(warnings.contains("over direct_report_cap 2"), "{warnings}");
+    assert!(warnings.contains("--takes-reports coord,one"), "{warnings}");
+    assert!(warnings.contains("set-effort LANE ultra"), "{warnings}");
+
+    let fixture = Fixture::new();
+    for name in ["coord", "dest", "lane", "r-a", "r-b", "r-c", "r-d", "r-e"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "dest", "coord");
+    managed(&fixture, "lane", "coord");
+    for name in ["r-a", "r-b", "r-c", "r-d", "r-e"] {
+        managed(&fixture, name, "dest");
+    }
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    let done = move_under(&fixture, &manager, "lane", "dest", false).unwrap();
+    let warnings = done["warnings"].to_string();
+    assert!(
+        warnings.contains("now has 6 effective direct reports"),
+        "{warnings}"
+    );
+    assert!(warnings.contains("--takes-reports lane,r-a"), "{warnings}");
+
+    // Pins make most implicit reports counted, but an under move
+    // leaves the root's unowned and stranded lanes where they were.
+    let fixture = Fixture::new();
+    for name in ["coord", "dest", "lane", "free-a", "free-b", "stranded"] {
+        put(&fixture, &template, name);
+    }
+    managed(&fixture, "dest", "coord");
+    managed(&fixture, "lane", "coord");
+    let registry_text = fs::canonicalize(registry(&fixture))
+        .unwrap()
+        .display()
+        .to_string();
+    edit(&fixture, "stranded", |d| {
+        d["managed_by"] = json!({"agent": "coord", "registry": registry_text,
+            "token": "coord-earlier", "proof": "assigned"});
+    });
+    let manager = fixture.manager();
+    designate(&fixture, &manager, "coord");
+    for dry in [true, false] {
+        let done = move_under(&fixture, &manager, "lane", "dest", dry).unwrap();
+        let warnings = done["warnings"].to_string();
+        assert!(
+            warnings.contains("4 live tree children"),
+            "dry {dry}: {warnings}"
+        );
+        assert!(
+            warnings.contains("3 lanes hang there"),
+            "dry {dry}: {warnings}"
+        );
+        assert!(
+            warnings.contains("free-a, free-b, stranded"),
+            "dry {dry}: {warnings}"
+        );
+        assert!(
+            warnings.contains("coordinator repair-reports"),
+            "dry {dry}: {warnings}"
+        );
+        assert!(
+            warnings.contains("coordinator repair-reports --apply"),
+            "dry {dry}: {warnings}"
+        );
+    }
+}
