@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib
 import json
 import logging
 import os
@@ -18,13 +19,66 @@ import sys
 import threading
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Protocol, cast
 
-import jwt
 import pytest
-from cryptography.hazmat.primitives.asymmetric import rsa
+
+
+class _RsaPublicKey(Protocol):
+    """An opaque ``cryptography`` RSA public key: only PyJWT reads it."""
+
+
+class _RsaPrivateKey(Protocol):
+    """The part of a ``cryptography`` RSA private key these tests use."""
+
+    def public_key(self) -> _RsaPublicKey: ...
+
+
+class _RsaModule(Protocol):
+    """The part of ``cryptography``'s ``rsa`` module these tests use."""
+
+    def generate_private_key(self, *, public_exponent: int, key_size: int) -> _RsaPrivateKey: ...
+
+
+class _RsaAlgorithm(Protocol):
+    """The part of PyJWT's ``RSAAlgorithm`` these tests use."""
+
+    @staticmethod
+    def to_jwk(key_obj: _RsaPublicKey) -> str: ...
+
+
+class _JwtAlgorithms(Protocol):
+    """The part of ``jwt.algorithms`` these tests use."""
+
+    RSAAlgorithm: _RsaAlgorithm
+
+
+class _JwtModule(Protocol):
+    """The part of PyJWT these tests use."""
+
+    def encode(
+        self,
+        payload: Mapping[str, object],
+        key: _RsaPrivateKey,
+        *,
+        algorithm: str,
+        headers: dict[str, str],
+    ) -> str: ...
+
+
+# PyJWT and cryptography are real test dependencies here, so a missing installation
+# still fails at collection. Both load by name for the same reason as in auth.py: an
+# environment that only type-checks the repository may have neither package installed
+# (CI doesn't), and the protocols above pin the small surface the tests call either way.
+_jwt = cast(_JwtModule, importlib.import_module("jwt"))
+_jwt_algorithms = cast(_JwtAlgorithms, importlib.import_module("jwt.algorithms"))
+_rsa = cast(
+    _RsaModule,
+    importlib.import_module("cryptography.hazmat.primitives.asymmetric.rsa"),
+)
 
 PORTAL_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PORTAL_DIR))
@@ -48,9 +102,13 @@ def _make_ed25519_pubkey(seed_byte: int = 7, comment: str = "bob@laptop") -> str
     return f"ssh-ed25519 {b64} {comment}".strip()
 
 
-def _make_rsa_jwks(tmp_path: Path, kid: str = "kid-1") -> tuple[Any, Path]:
-    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    jwk_dict = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+def _make_rsa_jwks(tmp_path: Path, kid: str = "kid-1") -> tuple[_RsaPrivateKey, Path]:
+    private_key = _rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk_raw: object = json.loads(_jwt_algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    assert isinstance(jwk_raw, dict)
+    jwk_dict: dict[str, object] = {
+        key: value for key, value in jwk_raw.items() if isinstance(key, str)
+    }
     jwk_dict["kid"] = kid
     jwk_dict["use"] = "sig"
     jwk_dict["alg"] = "RS256"
@@ -60,7 +118,7 @@ def _make_rsa_jwks(tmp_path: Path, kid: str = "kid-1") -> tuple[Any, Path]:
 
 
 def _sign_cf_jwt(
-    private_key: Any,
+    private_key: _RsaPrivateKey,
     *,
     email: str,
     kid: str = "kid-1",
@@ -69,13 +127,11 @@ def _sign_cf_jwt(
     exp: int = 2_000_000_000,
     nbf: int = 1_000_000_000,
 ) -> str:
-    return str(
-        jwt.encode(
-            {"email": email, "aud": [aud], "iss": iss, "exp": exp, "nbf": nbf},
-            private_key,
-            algorithm="RS256",
-            headers={"kid": kid},
-        )
+    return _jwt.encode(
+        {"email": email, "aud": [aud], "iss": iss, "exp": exp, "nbf": nbf},
+        private_key,
+        algorithm="RS256",
+        headers={"kid": kid},
     )
 
 
@@ -136,8 +192,21 @@ def _http_request(
         return exc.code, {k.lower(): v for k, v in exc.headers.items()}, exc.read()
 
 
+@dataclass(frozen=True)
+class PortalEnv:
+    """A running portal on a loopback port, with the key and paths behind it."""
+
+    base_url: str
+    priv_key: _RsaPrivateKey
+    authz_path: Path
+    fake_download: Path
+    allowlist_path: Path
+    fake_farmd: Path
+    state_dir: Path
+
+
 @pytest.fixture()
-def portal_env(tmp_path: Path) -> Iterator[dict[str, Any]]:
+def portal_env(tmp_path: Path) -> Iterator[PortalEnv]:
     allowlist_path = tmp_path / "allowlist.txt"
     allowlist_path.write_text("# starter allowlist\nalice\nbob\n", encoding="utf-8")
     priv_key, jwks_path = _make_rsa_jwks(tmp_path)
@@ -175,15 +244,15 @@ def portal_env(tmp_path: Path) -> Iterator[dict[str, Any]]:
     host = host_raw.decode("ascii") if isinstance(host_raw, bytes) else str(host_raw)
     port = int(port_raw)
     try:
-        yield {
-            "base_url": f"http://{host}:{port}",
-            "priv_key": priv_key,
-            "authz_path": authz_path,
-            "fake_download": fake_download,
-            "allowlist_path": allowlist_path,
-            "fake_farmd": fake_farmd,
-            "state_dir": state_dir,
-        }
+        yield PortalEnv(
+            base_url=f"http://{host}:{port}",
+            priv_key=priv_key,
+            authz_path=authz_path,
+            fake_download=fake_download,
+            allowlist_path=allowlist_path,
+            fake_farmd=fake_farmd,
+            state_dir=state_dir,
+        )
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -218,9 +287,49 @@ def test_auth_rejects_empty_allowlist(tmp_path: Path) -> None:
         portal_auth.Allowlist.from_file(empty)
 
 
-def test_cf_access_auth_fail_closed_and_allowlist(portal_env: dict[str, Any]) -> None:
-    base = portal_env["base_url"]
-    priv_key = portal_env["priv_key"]
+@pytest.mark.parametrize(
+    "jwks_text",
+    ['[1, 2]', '"text"', '{"keys": "abc"}', '{"keys": null}', '{"keys": ["x"]}'],
+)
+def test_malformed_jwks_never_authenticates(tmp_path: Path, jwks_text: str) -> None:
+    # A JWKS document that is not an object of key objects must fail closed
+    # rather than yield a key, however well-formed the token itself is.
+    allowlist_path = tmp_path / "allowlist.txt"
+    allowlist_path.write_text("bob\n", encoding="utf-8")
+    priv_key, jwks_path = _make_rsa_jwks(tmp_path)
+    jwks_path.write_text(jwks_text, encoding="utf-8")
+    authenticator = portal_auth.PortalAuthenticator(
+        allowlist=portal_auth.Allowlist.from_file(allowlist_path),
+        cf_team_domain=TEAM_DOMAIN,
+        cf_audience=AUDIENCE,
+        jwks_file=jwks_path,
+        wall_clock=lambda: 1_500_000_000.0,
+    )
+    token = _sign_cf_jwt(priv_key, email="bob@example.com")
+    with pytest.raises(TypeError, match="JWKS"):
+        authenticator.authenticate({"Cf-Access-Jwt-Assertion": token})
+
+
+def test_jwks_without_keys_is_an_unknown_signing_key(tmp_path: Path) -> None:
+    allowlist_path = tmp_path / "allowlist.txt"
+    allowlist_path.write_text("bob\n", encoding="utf-8")
+    priv_key, jwks_path = _make_rsa_jwks(tmp_path)
+    jwks_path.write_text("{}", encoding="utf-8")
+    authenticator = portal_auth.PortalAuthenticator(
+        allowlist=portal_auth.Allowlist.from_file(allowlist_path),
+        cf_team_domain=TEAM_DOMAIN,
+        cf_audience=AUDIENCE,
+        jwks_file=jwks_path,
+        wall_clock=lambda: 1_500_000_000.0,
+    )
+    token = _sign_cf_jwt(priv_key, email="bob@example.com")
+    with pytest.raises(portal_auth.AuthError, match="Unknown Cloudflare Access signing key"):
+        authenticator.authenticate({"Cf-Access-Jwt-Assertion": token})
+
+
+def test_cf_access_auth_fail_closed_and_allowlist(portal_env: PortalEnv) -> None:
+    base = portal_env.base_url
+    priv_key = portal_env.priv_key
 
     # Missing headers -> 403
     status, _, _ = _http_request(base, "/")
@@ -290,9 +399,9 @@ def test_cf_access_auth_fail_closed_and_allowlist(portal_env: dict[str, Any]) ->
         "ssh-ed25519 AAAA user@host",
     ],
 )
-def test_ssh_pubkey_injection_negative_controls(portal_env: dict[str, Any], bad_key: str) -> None:
-    base = portal_env["base_url"]
-    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="bob@example.com")
+def test_ssh_pubkey_injection_negative_controls(portal_env: PortalEnv, bad_key: str) -> None:
+    base = portal_env.base_url
+    good_jwt = _sign_cf_jwt(portal_env.priv_key, email="bob@example.com")
     status, _, _ = _http_request(
         base,
         "/api/register",
@@ -301,13 +410,13 @@ def test_ssh_pubkey_injection_negative_controls(portal_env: dict[str, Any], bad_
         json_body={"worker_name": "bob-box", "ssh_public_key": bad_key},
     )
     assert status == 400
-    assert not portal_env["authz_path"].exists()
+    assert not portal_env.authz_path.exists()
 
 
 @pytest.mark.parametrize("bad_name", ["../evil", "UPPER", "a", "bad name", "-leading", "a" * 33, "ok\nevil"])
-def test_worker_name_negative_controls(portal_env: dict[str, Any], bad_name: str) -> None:
-    base = portal_env["base_url"]
-    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="bob@example.com")
+def test_worker_name_negative_controls(portal_env: PortalEnv, bad_name: str) -> None:
+    base = portal_env.base_url
+    good_jwt = _sign_cf_jwt(portal_env.priv_key, email="bob@example.com")
     status, _, _ = _http_request(
         base,
         "/api/register",
@@ -316,15 +425,15 @@ def test_worker_name_negative_controls(portal_env: dict[str, Any], bad_name: str
         json_body={"worker_name": bad_name, "ssh_public_key": _make_ed25519_pubkey(3)},
     )
     assert status == 400
-    assert not portal_env["authz_path"].exists()
+    assert not portal_env.authz_path.exists()
 
 
 def test_e2e_registration_idempotent_and_never_logs_token(
-    portal_env: dict[str, Any],
+    portal_env: PortalEnv,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    base = portal_env["base_url"]
-    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="bob@example.com")
+    base = portal_env.base_url
+    good_jwt = _sign_cf_jwt(portal_env.priv_key, email="bob@example.com")
     pub_key = _make_ed25519_pubkey(9, "bob@workstation")
     expected_b64 = pub_key.split()[1]
 
@@ -349,7 +458,7 @@ def test_e2e_registration_idempotent_and_never_logs_token(
         assert data["token"] not in data["install_commands"]["linux"]
         assert data["token"] not in data["install_commands"]["windows_powershell"]
 
-        lines = portal_env["authz_path"].read_text(encoding="utf-8").splitlines()
+        lines = portal_env.authz_path.read_text(encoding="utf-8").splitlines()
         assert lines == [f"restrict,port-forwarding ssh-ed25519 {expected_b64} farmd-tunnel@bob-box"]
 
         # Second registration with the same key must be idempotent
@@ -362,16 +471,16 @@ def test_e2e_registration_idempotent_and_never_logs_token(
         )
         assert status2 == 200
         assert json.loads(body2.decode("utf-8"))["authorized_keys_status"] == "already_present"
-        assert len(portal_env["authz_path"].read_text(encoding="utf-8").splitlines()) == 1
+        assert len(portal_env.authz_path.read_text(encoding="utf-8").splitlines()) == 1
 
     # Secret token must NEVER appear in any server log message
     for record in caplog.records:
         assert "tok_secret_one_time_987654321" not in record.getMessage()
 
 
-def test_download_endpoints_and_sha256_headers(portal_env: dict[str, Any]) -> None:
-    base = portal_env["base_url"]
-    good_jwt = _sign_cf_jwt(portal_env["priv_key"], email="alice@example.com")
+def test_download_endpoints_and_sha256_headers(portal_env: PortalEnv) -> None:
+    base = portal_env.base_url
+    good_jwt = _sign_cf_jwt(portal_env.priv_key, email="alice@example.com")
     for path in ("/downloads/install.sh", "/downloads/install.ps1", "/downloads/farmd"):
         status, headers, body = _http_request(base, path, headers={"Cf-Access-Jwt-Assertion": good_jwt})
         assert status == 200, path

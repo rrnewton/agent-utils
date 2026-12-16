@@ -27,6 +27,9 @@ Self-service worker onboarding portal and interactive CLI pairing installers for
 
 ## Local Tests
 
+The suite needs PyJWT and `cryptography` installed, and no validation step
+runs it yet, so run it by hand from the repository root:
+
 ```bash
-pytest -q multiagent_workspace/farm/portal/test_portal.py
+pytest -q rs/farmd/portal/test_portal.py
 ```

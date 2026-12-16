@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.1] - 2026-12-16
+
+### Fixed
+
+- The registration portal passes the repository's strict Python typing
+  check, and a Python change beside a Rust tool now selects that check
+  instead of the crate gate alone. PyJWT stays optional — only JWT mode
+  needs it, and the portal still refuses to start that mode without it,
+  including a PyJWT installed without cryptography — while both package
+  boundaries are pinned to small typed protocols, so an environment that
+  merely type-checks the repository needs neither package installed.
+  Authentication behaves as before; a malformed JWKS document fails
+  closed with a clearer error instead of an incidental one.
+
 ## [0.25.0] - 2026-12-16
 
 ### Fixed

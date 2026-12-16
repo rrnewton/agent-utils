@@ -17,23 +17,82 @@ from __future__ import annotations
 
 import hmac
 import http.cookies
+import importlib
 import json
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Protocol, cast
 
-try:
-    import jwt
-    from jwt import algorithms as jwt_algorithms
 
-    _HAS_PYJWT = True
-except ImportError:
-    jwt = None  # type: ignore[assignment]
-    jwt_algorithms = None  # type: ignore[assignment]
-    _HAS_PYJWT = False
+class _RsaAlgorithm(Protocol):
+    """The part of PyJWT's ``RSAAlgorithm`` this module uses."""
+
+    @staticmethod
+    def from_jwk(jwk: str) -> object: ...
+
+
+class _JwtAlgorithms(Protocol):
+    """The part of ``jwt.algorithms`` this module uses."""
+
+    RSAAlgorithm: _RsaAlgorithm
+
+
+class _JwtModule(Protocol):
+    """The part of PyJWT this module uses.
+
+    Keys stay opaque (``object``) between :meth:`_RsaAlgorithm.from_jwk` and
+    ``decode``: PyJWT produces them and consumes them, and nothing here inspects one.
+    """
+
+    def get_unverified_header(self, token: str) -> dict[str, object]: ...
+
+    def decode(
+        self,
+        token: str,
+        *,
+        key: object,
+        algorithms: list[str],
+        audience: str,
+        issuer: str,
+        options: Mapping[str, object],
+    ) -> dict[str, object]: ...
+
+
+@dataclass(frozen=True)
+class _PyJwt:
+    module: _JwtModule
+    algorithms: _JwtAlgorithms
+
+
+def _load_pyjwt() -> Optional[_PyJwt]:
+    """Load the optional PyJWT dependency, or return ``None`` when it is absent.
+
+    Only JWT mode needs PyJWT, and an environment that type-checks or runs the portal in
+    another mode may not have it installed at all, so the import happens by name and the
+    result is pinned to the small protocols above rather than to whatever a given
+    environment happens to provide. Both modules load together: a half-importable
+    installation counts as absent, exactly as a missing one does. PyJWT installed
+    without cryptography is that case in disguise — both modules import cleanly, but
+    ``jwt.algorithms`` defines no ``RSAAlgorithm`` — so the check below leaves JWT mode
+    refusing to start rather than dying on its first JWKS refresh.
+    """
+    try:
+        module = importlib.import_module("jwt")
+        algorithms = importlib.import_module("jwt.algorithms")
+    except ImportError:
+        return None
+    if not hasattr(algorithms, "RSAAlgorithm"):
+        return None
+    return _PyJwt(
+        module=cast(_JwtModule, module),
+        algorithms=cast(_JwtAlgorithms, algorithms),
+    )
+
+
+_PYJWT = _load_pyjwt()
 
 
 class AuthError(Exception):
@@ -106,10 +165,10 @@ class _JwksCache:
         self._ttl_seconds = ttl_seconds
         self._clock = clock
         self._lock = threading.Lock()
-        self._keys: dict[str, Any] = {}
+        self._keys: dict[str, object] = {}
         self._expires_at: float = 0.0
 
-    def get_key(self, kid: str) -> Optional[Any]:
+    def get_key(self, kid: str) -> Optional[object]:
         now = self._clock()
         with self._lock:
             if now < self._expires_at and kid in self._keys:
@@ -119,7 +178,8 @@ class _JwksCache:
             return self._keys.get(kid)
 
     def _refresh(self) -> None:
-        if not _HAS_PYJWT:
+        pyjwt = _PYJWT
+        if pyjwt is None:
             raise AuthError(500, "PyJWT/cryptography is required for Cloudflare Access JWT verification")
         if self._jwks_file is not None:
             raw = self._jwks_file.read_text(encoding="utf-8")
@@ -130,13 +190,20 @@ class _JwksCache:
             )
             with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310
                 raw = resp.read().decode("utf-8")
-        data = json.loads(raw)
-        parsed: dict[str, Any] = {}
-        for jwk_entry in data.get("keys", []):
-            kid = jwk_entry.get("kid")
+        data: object = json.loads(raw)
+        if not isinstance(data, dict):
+            raise TypeError("JWKS document must be a JSON object")
+        keys: object = data.get("keys", [])
+        if not isinstance(keys, list):
+            raise TypeError("JWKS keys must be a JSON array")
+        parsed: dict[str, object] = {}
+        for jwk_entry in keys:
+            if not isinstance(jwk_entry, dict):
+                raise TypeError("JWKS key entries must be JSON objects")
+            kid: object = jwk_entry.get("kid")
             if not kid:
                 continue
-            parsed[str(kid)] = jwt_algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk_entry))
+            parsed[str(kid)] = pyjwt.algorithms.RSAAlgorithm.from_jwk(json.dumps(jwk_entry))
         with self._lock:
             self._keys = parsed
             self._expires_at = self._clock() + self._ttl_seconds
@@ -183,7 +250,7 @@ class PortalAuthenticator:
         if cf_team_domain or cf_audience:
             if not cf_team_domain or not cf_audience:
                 raise AuthConfigError("Both --cf-team-domain and --cf-audience are required for JWT mode.")
-            if not _HAS_PYJWT:
+            if _PYJWT is None:
                 raise AuthConfigError("PyJWT + cryptography must be installed for Cloudflare Access JWT mode.")
             domain = cf_team_domain.strip().removeprefix("https://").rstrip("/")
             if not domain.endswith(".cloudflareaccess.com"):
@@ -262,13 +329,15 @@ class PortalAuthenticator:
         assert self._jwks is not None
         assert self._cf_audience is not None
         assert self._cf_issuer is not None
+        pyjwt = _PYJWT
+        assert pyjwt is not None
 
         token = self._extract_jwt_token(ci_headers)
         if not token:
             raise AuthError(403, "Missing Cloudflare Access JWT assertion.")
 
         try:
-            unverified_header = jwt.get_unverified_header(token)
+            unverified_header = pyjwt.module.get_unverified_header(token)
         except Exception as exc:
             raise AuthError(403, f"Malformed Cloudflare Access JWT header: {exc}") from exc
 
@@ -284,7 +353,7 @@ class PortalAuthenticator:
 
         now = self._wall_clock()
         try:
-            claims = jwt.decode(
+            claims = pyjwt.module.decode(
                 token,
                 key=pub_key,
                 algorithms=["RS256"],

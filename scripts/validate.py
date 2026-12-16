@@ -451,19 +451,23 @@ def selection_for(
         best = _longest_prefix_groups(path)
         # Root `make mypy` scans the whole checkout, not only `py/`. A Python helper stored in an
         # otherwise prose-only directory is executable validation input and must not inherit the
-        # directory's exemption. That includes the website's demo recorders under site/demos/.
+        # directory's exemption. That includes the website's demo recorders under site/demos/, and
+        # it includes the Python that lives beside a Rust tool under rs/ (the farmd registration
+        # portal reached main with 17 typing errors because rs/farmd/ selected Rust alone).
         # Vibe-talk's operator scripts are the one explicit exception: its own selected gate runs
-        # the same strict mypy contract over that directory.
+        # the same strict mypy contract over that directory, and the cross gate does the same for
+        # cross/ and examples/.
         root_mypy_observes = (
             Path(path).suffix in {".py", ".pyi"}
-            and path.startswith(("ai_docs/", "reviews/", "skills/", "common/docs/", "site/"))
+            and path.startswith(("ai_docs/", "reviews/", "skills/", "common/docs/", "site/", "rs/"))
             and (best is None or WORKSPACE not in best)
         )
         if root_mypy_observes:
             selected.add(PYTHON)
             because.setdefault(PYTHON, path)
-            if best is None:
-                best = frozenset()
+            # No `best = frozenset()` here. Every other directory above has a prefix rule of its
+            # own, but bare rs/ doesn't, so clearing an absent rule would turn a Python file in an
+            # unclassified Rust tree from "run everything" into "run typing only".
         if path_components:
             # Component ownership answers WHICH tool. These labels cover shared language-level
             # checks that are intentionally not duplicated in every tool fragment.
@@ -2102,6 +2106,29 @@ def self_test() -> int:
         ["common/docs/example.py"],
         {DOCS, PYTHON},
         "a Python file under embedded docs owes both generation and strict typing",
+    )
+    expect(
+        ["rs/farmd/portal/auth.py"],
+        {PYTHON, RUST},
+        "Python beside a Rust tool owes repository-wide strict typing beside the crate gate",
+        {"farmd"},
+    )
+    expect(
+        ["rs/farmd/portal/test_portal.py", "rs/farmd/dashboard-screenshots.py"],
+        {PYTHON, RUST},
+        "root mypy scans every Python file under rs/, tests and scripts included",
+        {"farmd"},
+    )
+    expect(
+        ["rs/local-ci-hub/scripts/acceptance.py"],
+        {PYTHON, RUST},
+        "a Rust tool's Python selects typing even where no prefix rule names the tool",
+        {"local-ci-hub"},
+    )
+    expect(
+        ["rs/something_new/tool.py"],
+        set(ALL_GROUPS),
+        "Python in an unclassified Rust tree still selects EVERYTHING, not typing alone",
     )
     expect([".minibeads/issues/agent-utils-1.md"], set(), "issue metadata is not executable input")
     expect(
