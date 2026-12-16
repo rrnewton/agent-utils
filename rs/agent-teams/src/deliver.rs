@@ -25,7 +25,7 @@ pub enum Handover {
 }
 
 /// Where a ledger claim says its hand-over went (design section 9.2).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct HandoverTarget {
     /// Deliverer kind.
     pub kind: String,
@@ -33,6 +33,12 @@ pub struct HandoverTarget {
     pub queue_dir: Option<PathBuf>,
     /// For `hook-inbox`: the inbox directory.
     pub inbox_dir: Option<PathBuf>,
+    /// For `agentctl-queue`: the agent whose queue it is, recorded
+    /// beside the directory so a claimed or accepted entry rebuilds
+    /// exactly this deliverer (#3135) — a cloud speaker has no local
+    /// queue to be found in, and the directory alone does not say
+    /// whose session to inject into.
+    pub agent: Option<String>,
 }
 
 /// Hand over through the pane sink (#2566 review): the one call every
@@ -144,6 +150,7 @@ impl Deliverer for HookInboxDeliverer {
             kind: self.kind().to_string(),
             queue_dir: None,
             inbox_dir: Some(self.inbox_dir.clone()),
+            agent: None,
         }
     }
     fn handover(&self, id: &str, envelope: &Value, rendered: &str) -> Handover {
@@ -331,6 +338,7 @@ impl Deliverer for AgentctlQueueDeliverer {
             kind: self.kind().to_string(),
             queue_dir: Some(self.queue_dir.clone()),
             inbox_dir: None,
+            agent: Some(self.agent.clone()),
         }
     }
     fn handover(&self, id: &str, envelope: &Value, rendered: &str) -> Handover {
@@ -627,6 +635,7 @@ impl Deliverer for CommandDeliverer {
             kind: self.kind().to_string(),
             queue_dir: None,
             inbox_dir: None,
+            agent: None,
         }
     }
     fn handover(&self, _id: &str, _envelope: &Value, rendered: &str) -> Handover {
@@ -673,6 +682,7 @@ impl Deliverer for FakeDeliverer {
             kind: self.kind().to_string(),
             queue_dir: None,
             inbox_dir: None,
+            agent: None,
         }
     }
     fn handover(&self, id: &str, _envelope: &Value, rendered: &str) -> Handover {
@@ -705,7 +715,66 @@ impl FakeDeliverer {
     }
 }
 
+/// The queue deliverer for one named agent and queue, with the
+/// declaration's own drain settings. Every queue a message can reach
+/// — the coordinator's, a current speaker's, or the one a ledger
+/// claim recorded — is built here, so none of them can drift in how
+/// it drains or what it records.
+fn queue_deliverer(
+    declaration: &crate::model::Declaration,
+    team_state_dir: &Path,
+    ledger_path: &Path,
+    registry: PathBuf,
+    agent: String,
+    queue_dir: PathBuf,
+) -> Box<dyn Deliverer> {
+    let auto_drain = AutoDrain {
+        enabled: declaration
+            .deliverer
+            .get("auto_drain")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        ready_timeout_seconds: declaration
+            .deliverer
+            .get("auto_drain_ready_timeout_seconds")
+            .and_then(Value::as_u64)
+            .unwrap_or(120),
+    };
+    // team_state_dir is <state>/teams.d/<team>; the drain lock and
+    // content-free log belong to the state root.
+    let drain_state_dir = team_state_dir
+        .parent()
+        .and_then(|teams_d| teams_d.parent())
+        .map(|state| state.to_path_buf());
+    Box::new(AgentctlQueueDeliverer {
+        team: team_state_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        queue_dir,
+        ledger_path: ledger_path.to_path_buf(),
+        registry,
+        agent,
+        auto_drain,
+        drain_state_dir,
+        cloud_binary: crate::proof::agentcloudctl_binary(),
+    })
+}
+
+/// The registry an agentctl-queue declaration requires.
+fn queue_registry(declaration: &crate::model::Declaration) -> DataResult<PathBuf> {
+    crate::proof::declaration_registry(declaration).ok_or_else(|| {
+        crate::jsonfile::DataError::new(
+            "declaration",
+            "agentctl-queue deliverer needs a registry path",
+        )
+    })
+}
+
 /// Build the deliverer a declaration names, rooted at the team's state dir.
+/// This is the coordinator's deliverer: alarms, unverified posts and
+/// orphan parts keep it, whatever speakers the team has. A real
+/// envelope goes through [`deliverer_for_envelope`] instead.
 pub fn deliverer_for(
     declaration: &crate::model::Declaration,
     team_state_dir: &Path,
@@ -722,17 +791,7 @@ pub fn deliverer_for(
             ledger_path: ledger_path.to_path_buf(),
         })),
         "agentctl-queue" => {
-            let registry = declaration
-                .deliverer
-                .get("registry")
-                .and_then(Value::as_str)
-                .map(crate::jsonfile::expand_home)
-                .ok_or_else(|| {
-                    crate::jsonfile::DataError::new(
-                        "declaration",
-                        "agentctl-queue deliverer needs a registry path",
-                    )
-                })?;
+            let registry = queue_registry(declaration)?;
             // Until the registry carries its own coordinator designation
             // (phase P0b), a declaration may name the agent explicitly.
             let coordinator = match declaration.deliverer.get("agent").and_then(Value::as_str) {
@@ -747,43 +806,20 @@ pub fn deliverer_for(
                     )
                 })?,
             };
-            let auto_drain = AutoDrain {
-                enabled: declaration
-                    .deliverer
-                    .get("auto_drain")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-                ready_timeout_seconds: declaration
-                    .deliverer
-                    .get("auto_drain_ready_timeout_seconds")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(120),
-            };
             // Either registry layout (#593 registry-agents-subdir); a coordinator not yet
             // registered gets the layout-2 path new agents are created at. A coordinator with a
             // record in both layouts is refused, as agentctl refuses it, rather than guessed.
             let queue_dir = agent_queue::registry::directory(&registry, &coordinator)
                 .map_err(|error| crate::jsonfile::DataError::new("io", error.to_string()))?
                 .join("queue");
-            // team_state_dir is <state>/teams.d/<team>; the drain lock and
-            // content-free log belong to the state root.
-            let drain_state_dir = team_state_dir
-                .parent()
-                .and_then(|teams_d| teams_d.parent())
-                .map(|state| state.to_path_buf());
-            Ok(Box::new(AgentctlQueueDeliverer {
-                team: team_state_dir
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                queue_dir,
-                ledger_path: ledger_path.to_path_buf(),
+            Ok(queue_deliverer(
+                declaration,
+                team_state_dir,
+                ledger_path,
                 registry,
-                agent: coordinator,
-                auto_drain,
-                drain_state_dir,
-                cloud_binary: crate::proof::agentcloudctl_binary(),
-            }))
+                coordinator,
+                queue_dir,
+            ))
         }
         "command" => {
             let argv: Vec<String> = declaration
@@ -804,6 +840,341 @@ pub fn deliverer_for(
             format!("unknown deliverer kind {other:?}"),
         )),
     }
+}
+
+/// The registry a recorded queue belongs to, from either layout
+/// (`REGISTRY/agents/<agent>/queue`, an archived generation, or the
+/// legacy `REGISTRY/<agent>/queue`).
+fn registry_of_queue(queue_dir: &Path) -> Option<PathBuf> {
+    let agent_dir = queue_dir.parent()?;
+    let parent = agent_dir.parent()?;
+    match parent.file_name().and_then(|name| name.to_str()) {
+        Some("agents" | "archive") => parent.parent().map(Path::to_path_buf),
+        _ => Some(parent.to_path_buf()),
+    }
+}
+
+/// The deliverer a ledger entry already recorded for this envelope,
+/// when the entry was claimed for delivery with the same body. A
+/// claimed or accepted entry — and every state that followed one —
+/// rebuilds its deliverer from that target, agent and queue together:
+/// otherwise claim recovery could retype a message into the
+/// coordinator's queue after the first hand-over reached the
+/// lieutenant, and a revocation would break exactly-once instead of
+/// merely stopping new speaker delivery.
+pub(crate) fn recorded_deliverer(
+    state: &Path,
+    declaration: &crate::model::Declaration,
+    team_state_dir: &Path,
+    ledger_path: &Path,
+    envelope: &Value,
+) -> Option<(Box<dyn Deliverer>, Option<String>)> {
+    let raw_id = envelope.get("id").and_then(Value::as_str)?;
+    let id = crate::ledger::resolve_local_id(state, &declaration.team, raw_id);
+    let entry = crate::ledger::read_entry(state, &declaration.team, &id)?;
+    if !matches!(
+        crate::ledger::entry_state(&entry),
+        "claimed"
+            | "accepted"
+            | "typing"
+            | "presented"
+            | "delivered"
+            | "possibly_submitted"
+            | "retracted"
+            | "stranded"
+            | "failed"
+    ) {
+        return None;
+    }
+    if entry.get("body_sha256") != envelope.get("body_sha256") {
+        return None;
+    }
+    // The warning the first routing earned rides the claim, so a
+    // recovered hand-over still says who the mail was meant for.
+    let warning = entry
+        .get("routing_warning")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let target = entry.get("target")?;
+    let deliverer: Option<Box<dyn Deliverer>> = match target.get("kind").and_then(Value::as_str)? {
+        "agentctl-queue" => {
+            let queue_dir = PathBuf::from(target.get("queue_dir").and_then(Value::as_str)?);
+            // Claims written before speakers recorded the queue
+            // alone; its directory still names the agent.
+            let agent = target
+                .get("agent")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    queue_dir
+                        .parent()
+                        .and_then(|dir| dir.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                })?;
+            let registry = registry_of_queue(&queue_dir)
+                .or_else(|| crate::proof::declaration_registry(declaration))?;
+            Some(queue_deliverer(
+                declaration,
+                team_state_dir,
+                ledger_path,
+                registry,
+                agent,
+                queue_dir,
+            ))
+        }
+        "hook-inbox" => Some(Box::new(HookInboxDeliverer {
+            inbox_dir: PathBuf::from(target.get("inbox_dir").and_then(Value::as_str)?),
+            ledger_path: ledger_path.to_path_buf(),
+        }) as Box<dyn Deliverer>),
+        // A command recorded no store to rebuild; the declaration's
+        // own deliverer is the only one it ever had.
+        _ => None,
+    };
+    Some((deliverer?, warning))
+}
+
+/// The speaker who sent the local original this envelope replies to,
+/// when the reply link may be trusted and the outbox proves it.
+///
+/// The outbox proof is the record, not the envelope that went out:
+/// this host proved that person at send time and stored the agent and
+/// grant there. The original must be this team's, and it must have
+/// been sent to this sender at this sender's host, so a known message
+/// ID in another team's hands steers nothing. This is also what lets
+/// a reply from a build with no agent fields at all still reach the
+/// lieutenant.
+fn reply_speaker(
+    state: &Path,
+    declaration: &crate::model::Declaration,
+    envelope: &Value,
+) -> Option<(String, String)> {
+    if !crate::relay::reply_link_trusted(envelope) {
+        return None;
+    }
+    let id = envelope
+        .get("reply_to")
+        .and_then(|reply| reply.get("in_reply_to"))
+        .and_then(Value::as_str)
+        .filter(|id| crate::envelope::valid_message_id(id))?;
+    let entry = crate::sender::read_outbox(state, id)?;
+    let original = entry.get("envelope")?;
+    let field = |value: &Value, section: &str, key: &str| {
+        value
+            .get(section)
+            .and_then(|part| part.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let proof = entry.get("proof")?;
+    let agent = proof
+        .get("agent")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())?;
+    let proved = original.get("id").and_then(Value::as_str) == Some(id)
+        && field(original, "from", "team") == declaration.team
+        && field(original, "to", "team") == field(envelope, "from", "team")
+        && field(original, "to", "host") == field(envelope, "from", "host")
+        && proof.get("proof").and_then(Value::as_str) == Some("team-speaker")
+        && proof.get("sender").and_then(Value::as_str) == Some(declaration.team.as_str())
+        && proof
+            .get("grant_id")
+            .and_then(Value::as_str)
+            .is_some_and(|grant| !grant.is_empty());
+    proved.then(|| (agent.to_string(), id.to_string()))
+}
+
+/// What one routing attempt decided.
+enum SpeakerAttempt {
+    /// Deliver to this speaker.
+    Speaker(Box<dyn Deliverer>),
+    /// The envelope named the coordinator themselves.
+    Coordinator,
+    /// The named person cannot take it; the note says why.
+    Miss,
+}
+
+/// Routing state for one envelope: the speaker view is asked for at
+/// most once, and only when a field or a reply link actually names a
+/// person, so plain mail shells out to nobody new.
+struct EnvelopeRouter<'a> {
+    declaration: &'a crate::model::Declaration,
+    team_state_dir: &'a Path,
+    ledger_path: &'a Path,
+    speakers: Option<Result<crate::proof::TeamSpeakers, String>>,
+    notes: Vec<String>,
+}
+
+impl EnvelopeRouter<'_> {
+    fn roster(&mut self) -> &Result<crate::proof::TeamSpeakers, String> {
+        let declaration = self.declaration;
+        self.speakers.get_or_insert_with(|| {
+            if !crate::proof::speaker_eligible(declaration) {
+                return Err(
+                    if matches!(
+                        declaration.designation,
+                        crate::model::Designation::Pinned { .. }
+                    ) {
+                        "this declaration pins its coordinator's process, so the team has no \
+                     speaker queues"
+                            .to_string()
+                    } else {
+                        format!(
+                            "this team delivers through a {}, so it has no speaker queues",
+                            declaration.deliverer_kind
+                        )
+                    },
+                );
+            }
+            let registry = crate::proof::declaration_registry(declaration)
+                .ok_or_else(|| "this declaration names no registry".to_string())?;
+            crate::proof::team_speakers(&registry)
+        })
+    }
+
+    /// Try one person, in the context that named them. A miss records
+    /// its reason and lets the next rule in the order decide.
+    fn attempt(&mut self, name: &str, context: &str) -> SpeakerAttempt {
+        let miss = |router: &mut Self, reason: String| {
+            router.notes.push(format!("{context}: {reason}"));
+            SpeakerAttempt::Miss
+        };
+        let speakers = match self.roster() {
+            Ok(speakers) => speakers.clone(),
+            Err(reason) => {
+                let reason = reason.clone();
+                return miss(self, reason);
+            }
+        };
+        if speakers.coordinator.as_deref() == Some(name) {
+            return SpeakerAttempt::Coordinator;
+        }
+        if speakers.current(name).is_none() {
+            return miss(
+                self,
+                match speakers.row(name) {
+                    Some(row) => format!(
+                        "{name}'s team-speaker grant is not current ({})",
+                        row.reason
+                            .as_deref()
+                            .unwrap_or("agentctl does not list it as current")
+                    ),
+                    None => format!("{name} is not a current team speaker of this team"),
+                },
+            );
+        }
+        // The name matched a current grant exactly, so this guard is
+        // only about paths: a name that could leave the registry
+        // never reaches a directory join.
+        if name.contains(['/', '\\'])
+            || matches!(name, "." | "..")
+            || name.chars().any(char::is_control)
+        {
+            return miss(self, format!("{name} is not a usable agent name"));
+        }
+        let Some(registry) = crate::proof::declaration_registry(self.declaration) else {
+            return miss(self, "this declaration names no registry".to_string());
+        };
+        match agent_queue::registry::directory(&registry, name) {
+            Ok(directory) => SpeakerAttempt::Speaker(queue_deliverer(
+                self.declaration,
+                self.team_state_dir,
+                self.ledger_path,
+                registry,
+                name.to_string(),
+                directory.join("queue"),
+            )),
+            Err(error) => miss(
+                self,
+                format!("{name} is a current team speaker, but their queue cannot be resolved ({error})"),
+            ),
+        }
+    }
+
+    fn warning(&self, ending: &str) -> Option<String> {
+        (!self.notes.is_empty()).then(|| format!("{}; {ending}", self.notes.join("; ")))
+    }
+}
+
+/// Build the deliverer one real envelope should reach, plus the
+/// warning its routing earned (#3135 org-move-team-speaker).
+///
+/// The order, and why each step outranks the next:
+///
+/// 1. a recorded ledger target, because exactly-once must survive a
+///    revocation and a coordinator handover alike;
+/// 2. `to.agent`, when the agent fields may be trusted and that
+///    person is a current speaker;
+/// 3. a reply whose trusted `in_reply_to` names a local outbox
+///    original a current speaker sent to this sender, which is what
+///    carries replies from builds with no agent fields;
+/// 4. the designated coordinator.
+///
+/// A revoked, unknown or unverifiable speaker address therefore
+/// delivers to the coordinator with a warning, never a loss. Alarms,
+/// unverified posts and orphan parts do not come here at all: they
+/// keep [`deliverer_for`], because nothing in them is proved enough
+/// to name a person.
+pub fn deliverer_for_envelope(
+    state: &Path,
+    declaration: &crate::model::Declaration,
+    team_state_dir: &Path,
+    ledger_path: &Path,
+    envelope: &Value,
+) -> DataResult<(Box<dyn Deliverer>, Option<String>)> {
+    if let Some(recorded) =
+        recorded_deliverer(state, declaration, team_state_dir, ledger_path, envelope)
+    {
+        return Ok(recorded);
+    }
+    let mut router = EnvelopeRouter {
+        declaration,
+        team_state_dir,
+        ledger_path,
+        speakers: None,
+        notes: Vec::new(),
+    };
+    let fields_trusted = crate::relay::agent_fields_trusted(envelope);
+    if !fields_trusted && crate::envelope::has_agent_fields(envelope) {
+        router.notes.push(
+            "its speaker fields lack a valid relay.sig4, so they did not steer this delivery"
+                .to_string(),
+        );
+    }
+    if fields_trusted {
+        if let Some(name) = crate::envelope::to_agent(envelope).map(str::to_string) {
+            match router.attempt(&name, &format!("addressed to {name}")) {
+                SpeakerAttempt::Speaker(deliverer) => {
+                    let warning = router.warning(&format!("delivered to {name}"));
+                    return Ok((deliverer, warning));
+                }
+                // Naming the coordinator is a decision, not a miss:
+                // a reply link must not overrule it.
+                SpeakerAttempt::Coordinator => {
+                    return Ok((
+                        deliverer_for(declaration, team_state_dir, ledger_path)?,
+                        router.warning("delivered to the coordinator"),
+                    ));
+                }
+                SpeakerAttempt::Miss => {}
+            }
+        }
+    }
+    if let Some((name, original)) = reply_speaker(state, declaration, envelope) {
+        match router.attempt(&name, &format!("in reply to {name}'s message {original}")) {
+            SpeakerAttempt::Speaker(deliverer) => {
+                let warning =
+                    router.warning(&format!("delivered to {name}, who sent the original"));
+                return Ok((deliverer, warning));
+            }
+            SpeakerAttempt::Coordinator | SpeakerAttempt::Miss => {}
+        }
+    }
+    Ok((
+        deliverer_for(declaration, team_state_dir, ledger_path)?,
+        router.warning("delivered to the coordinator"),
+    ))
 }
 
 #[cfg(test)]

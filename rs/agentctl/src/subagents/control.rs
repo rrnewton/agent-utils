@@ -1016,6 +1016,36 @@ pub(crate) fn restore_agent_names(registry: &Path) -> BTreeSet<String> {
 }
 
 impl AgentRecord {
+    /// The raw value stored under `key`, from the flat record or a
+    /// nested row's extensions: the one flat-or-nested read the
+    /// additive record fields below share.
+    pub(super) fn field(&self, key: &str) -> Option<&Value> {
+        match &self.nested {
+            Some(nested) => nested.extensions().get(key),
+            None => self.extra.get(key),
+        }
+    }
+
+    /// Store `value` under `key` where [`Self::field`] reads it, or
+    /// remove the key when `value` is `None`, so a record without
+    /// the field carries no key at all.
+    pub(super) fn set_field(&mut self, key: &str, value: Option<Value>) {
+        match (&mut self.nested, value) {
+            (Some(nested), Some(value)) => {
+                nested.extensions_mut().insert(key.to_owned(), value);
+            }
+            (Some(nested), None) => {
+                nested.extensions_mut().remove(key);
+            }
+            (None, Some(value)) => {
+                self.extra.insert(key.to_owned(), value);
+            }
+            (None, None) => {
+                self.extra.remove(key);
+            }
+        }
+    }
+
     /// The edge stored under `key`, from the flat record or a nested row's extensions. A value
     /// that is not a well-formed edge reads as absent.
     pub(super) fn edge(&self, key: &str) -> Option<Edge> {
@@ -1344,6 +1374,14 @@ impl AgentRecord {
         if previous.standing() {
             self.set_standing(true);
         }
+        // A team-speaker grant is the agent's, not the generation's
+        // (#3135): a revive keeps it beside the edges. The raw field
+        // is carried, not the decoded grant, so a value a newer
+        // agentctl wrote survives a revive by this one.
+        if let Some(grant) = previous.field(super::org::TEAM_SPEAKER) {
+            let grant = grant.clone();
+            self.set_field(super::org::TEAM_SPEAKER, Some(grant));
+        }
     }
 
     /// Whether this record is the generation `token` names, or a revival of it.
@@ -1353,7 +1391,7 @@ impl AgentRecord {
 
     /// The pinned process whose descendants act for this agent: its harness, else the runtime
     /// process a pane adapter pins.
-    fn acting_process(&self) -> Option<&CustomProcessIdentity> {
+    pub(super) fn acting_process(&self) -> Option<&CustomProcessIdentity> {
         self.harness_identity
             .as_ref()
             .or(self.custom_process_identity.as_ref())
@@ -2742,6 +2780,107 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
+    /// The registered agent this process acts for, as a `(name,
+    /// token)` pair over `records`, or `None` when neither the host
+    /// relay nor a pinned harness ancestor names one. Shared by
+    /// every decision that admits the owner console only when no
+    /// registered caller can be proved at all (#2838, #3135), so a
+    /// lane cannot borrow the owner's terminal on one of them and
+    /// not the other. The error is the bare reason; each caller
+    /// wraps it in its own refusal and exit class.
+    pub(super) fn registered_caller(
+        &self,
+        records: &[AgentRecord],
+    ) -> std::result::Result<Option<(String, String)>, String> {
+        if let Some(proof) = crate::relay::current_proof() {
+            // The relay proved the sender from its pipe holder; the
+            // snapshot match in `revalidate_registered_caller`
+            // revalidates name and current token, and a delivery
+            // lock re-asserts the proof itself where one is held.
+            return Ok(Some((proof.sender, proof.sender_token)));
+        }
+        let Some(ancestry) = self.caller_ancestry() else {
+            return Ok(None);
+        };
+        // The one nearest-pin check local and relay callers share;
+        // two records pinning that process refuse rather than guess.
+        match nearest_pinned(records, &ancestry) {
+            NearestPinned::None => Ok(None),
+            NearestPinned::One(record) => Ok(Some((record.name.clone(), record.token.clone()))),
+            NearestPinned::Ambiguous => Err(
+                "more than one registered agent pins the nearest harness ancestor of this \
+                 process, so the caller is ambiguous"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    /// Revalidate a proved registered caller against one snapshot,
+    /// shared by the relay and ancestry callers alike: the name must
+    /// still be registered with exactly this current token (a former
+    /// token, or a name reused by a new generation, refuses), no
+    /// other record may answer to the token, current or former, its
+    /// pinned process must be its alone, and it must be running or
+    /// starting. The error is the bare reason, as
+    /// [`Self::registered_caller`] leaves the wrapping to its caller.
+    pub(super) fn revalidate_registered_caller<'r>(
+        &self,
+        records: &'r [AgentRecord],
+        name: &str,
+        token: &str,
+    ) -> std::result::Result<&'r AgentRecord, String> {
+        if records
+            .iter()
+            .filter(|record| record.answers_to(token))
+            .count()
+            > 1
+        {
+            return Err(format!(
+                "more than one registered agent answers to the proved caller {name:?}'s \
+                 current token, so the caller is ambiguous"
+            ));
+        }
+        let Some(record) = records.iter().find(|record| record.name == name) else {
+            return Err(format!(
+                "the proved caller {name:?} is not in the registry snapshot this decision read"
+            ));
+        };
+        if record.token != token {
+            return Err(format!(
+                "the proved caller {name:?}'s token is not its current token (a stale \
+                 generation, or the name was reused)"
+            ));
+        }
+        // The caller's pinned process must be this record's alone in
+        // the snapshot. Local ancestry already refused a tie at the
+        // nearest pin, but a relay proof was captured earlier: a
+        // second record pinning that harness since — a distinct
+        // generation included — makes the captured sender ambiguous
+        // now.
+        if let Some(identity) = record.acting_process() {
+            if records.iter().any(|other| {
+                other.name != name
+                    && other.acting_process().is_some_and(|other| {
+                        other.boot_id == identity.boot_id
+                            && other.pid == identity.pid
+                            && other.starttime_ticks == identity.starttime_ticks
+                    })
+            }) {
+                return Err(format!(
+                    "more than one registered agent pins the proved caller {name:?}'s harness \
+                     process, so the caller is ambiguous"
+                ));
+            }
+        }
+        if !matches!(record.lifecycle.as_str(), "running" | "starting") {
+            return Err(format!(
+                "the proved caller {name:?} is {}, not running or starting",
+                record.lifecycle
+            ));
+        }
+        Ok(record)
+    }
+
     /// Authorize `send --raw-slash` to `target` (#2838
     /// agentctl-model-failure-idle), fail closed, and return the
     /// provenance the queue document records. `owner_console` is the
@@ -2771,28 +2910,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         owner_console: std::result::Result<(String, String), String>,
     ) -> Result<crate::sender_header::RawSlashProvenance> {
         let (target, records, designated) = self.raw_slash_snapshot(target)?;
-        let caller = if let Some(proof) = crate::relay::current_proof() {
-            // The relay proved the sender from its pipe holder; the
-            // snapshot match below revalidates name and current token,
-            // and the delivery lock re-asserts the proof itself.
-            Some((proof.sender, proof.sender_token))
-        } else if let Some(ancestry) = self.caller_ancestry() {
-            // The one nearest-pin check local and relay callers share;
-            // two records pinning that process refuse rather than guess.
-            match nearest_pinned(&records, &ancestry) {
-                NearestPinned::None => None,
-                NearestPinned::One(record) => Some((record.name.clone(), record.token.clone())),
-                NearestPinned::Ambiguous => {
-                    return Err(fail(
-                        "--raw-slash refused: more than one registered agent pins the \
-                         nearest harness ancestor of this process, so the caller is \
-                         ambiguous; nothing was queued",
-                    ));
-                }
-            }
-        } else {
-            None
-        };
+        let caller = self
+            .registered_caller(&records)
+            .map_err(|reason| fail(format!("--raw-slash refused: {reason}; nothing was queued")))?;
         self.authorize_raw_slash_snapshot(
             &target,
             &records,
@@ -2943,65 +3063,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ))),
             };
         };
-        // Revalidate against the snapshot, shared by the relay and
-        // ancestry callers alike: the name must still be registered
-        // with exactly this current token (a former token, or a name
-        // reused by a new generation, refuses), no other record may
-        // answer to the token, current or former, and the caller must
-        // be running or starting.
-        if records
-            .iter()
-            .filter(|record| record.answers_to(&token))
-            .count()
-            > 1
-        {
-            return Err(fail(format!(
-                "--raw-slash refused: more than one registered agent answers to the \
-                 proved caller {name:?}'s current token, so the caller is ambiguous; \
-                 nothing was queued"
-            )));
-        }
-        let Some(record) = records.iter().find(|record| record.name == name) else {
-            return Err(fail(format!(
-                "--raw-slash refused: the proved caller {name:?} is not in the registry \
-                 snapshot this decision read; nothing was queued"
-            )));
-        };
-        if record.token != token {
-            return Err(fail(format!(
-                "--raw-slash refused: the proved caller {name:?}'s token is not its \
-                 current token (a stale generation, or the name was reused); nothing \
-                 was queued"
-            )));
-        }
-        // The caller's pinned process must be this record's alone in the
-        // snapshot. Local ancestry already refused a tie at the nearest
-        // pin, but a relay proof was captured earlier: a second record
-        // pinning that harness since — a distinct generation included —
-        // makes the captured sender ambiguous now.
-        if let Some(identity) = record.acting_process() {
-            if records.iter().any(|other| {
-                other.name != name
-                    && other.acting_process().is_some_and(|other| {
-                        other.boot_id == identity.boot_id
-                            && other.pid == identity.pid
-                            && other.starttime_ticks == identity.starttime_ticks
-                    })
-            }) {
-                return Err(fail(format!(
-                    "--raw-slash refused: more than one registered agent pins the \
-                     proved caller {name:?}'s harness process, so the caller is \
-                     ambiguous; nothing was queued"
-                )));
-            }
-        }
-        if !matches!(record.lifecycle.as_str(), "running" | "starting") {
-            return Err(fail(format!(
-                "--raw-slash refused: the proved caller {name:?} is {}, not running or \
-                 starting; nothing was queued",
-                record.lifecycle
-            )));
-        }
+        self.revalidate_registered_caller(records, &name, &token)
+            .map_err(|reason| fail(format!("--raw-slash refused: {reason}; nothing was queued")))?;
         let nodes = control_nodes(records);
         let registry = PathBuf::from(self.registry_text());
         // The designation resolves by token, former tokens included,
@@ -3232,7 +3295,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         ))
     }
 
-    fn designation_lock(&self) -> Result<File> {
+    pub(super) fn designation_lock(&self) -> Result<File> {
         agent::create_private_directory(&self.registry, "agent registry", true, true)?;
         let path = self.registry.join(DESIGNATION_LOCK);
         let file = agent::open_private_lock(&path, "coordinator designation lock")?;
@@ -3261,13 +3324,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         teams_state: &Path,
         old: Option<&str>,
         old_identity: Option<CustomProcessIdentity>,
-        new: &str,
+        new_record: &AgentRecord,
     ) -> Value {
         let registry = self.registry_text();
-        let new_identity = self
-            .load(new)
-            .ok()
-            .and_then(|record| record.acting_process().cloned());
+        // The record comes from the caller, never a reread by name:
+        // org move holds every lifecycle lock and has already judged
+        // this exact generation, and a `load` here could prune an
+        // expired alias beside a live record instead (#3135).
+        let new = new_record.name.as_str();
+        let new_identity = new_record.acting_process().cloned();
         let mut fixed = Vec::new();
         let mut flagged = Vec::new();
         let mut checked = 0_usize;
@@ -3432,13 +3497,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .zip(previous.as_ref())
             .and_then(|(name, designation)| self.designated_generation_process(name, designation));
         let record = self.load(agent_name)?;
+        self.designate_locked(&record, old.as_deref(), old_identity, teams_state)
+    }
+
+    /// The designation write and its side effects, with the
+    /// designation lock already held and `record` already judged:
+    /// `coordinator.json`, then the team-declaration fixes, then the
+    /// host index. `org move` (#3135) reaches this under its whole
+    /// lock set, where calling [`Self::coordinator_set_in`] would
+    /// wait on its own designation flock, and `record` is the exact
+    /// generation its snapshot read rather than a reread by name.
+    pub(super) fn designate_locked(
+        &self,
+        record: &AgentRecord,
+        old: Option<&str>,
+        old_identity: Option<CustomProcessIdentity>,
+        teams_state: &Path,
+    ) -> Result<Value> {
         // Never designate a target that never started (#747): a half-failed handover
         // would strand inter-team delivery on a launch_failed record. A running record
         // whose harness died stays designatable: the designation follows its revive.
         if record.lifecycle == "launch_failed" {
             return Err(fail(format!(
-                "coordinator target {agent_name:?} is not alive (lifecycle {}); start or revive it first",
-                record.lifecycle
+                "coordinator target {:?} is not alive (lifecycle {}); start or revive it first",
+                record.name, record.lifecycle
             )));
         }
         let designation = Designation {
@@ -3454,12 +3536,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             &serde_json::to_value(&designation).map_err(|error| fail(error.to_string()))?,
         )?;
         let mut report = self.coordinator_show()?;
-        report["team_declarations"] = self.team_declarations_handover(
-            teams_state,
-            old.as_deref(),
-            old_identity,
-            &record.name,
-        );
+        report["team_declarations"] =
+            self.team_declarations_handover(teams_state, old, old_identity, record);
         report["host_index"] = match self.host_index_refresh() {
             Ok(path) => json!({"registered": true, "path": path.to_string_lossy()}),
             Err(error) => json!({"registered": false, "error": error.to_string()}),
@@ -5455,13 +5533,67 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let designated = designation
             .as_ref()
             .and_then(|(_, record)| record.as_ref().map(|record| record.name.clone()));
-        let nodes = Self::control_nodes(&records);
+        Ok(self.tree_document(
+            &records,
+            designation.as_ref().map(|(designation, _)| designation),
+            designated.as_deref(),
+        ))
+    }
+
+    /// The designation `org move` plans to write for `record`, for
+    /// the after tree alone: name and token are what a tree shows,
+    /// and the real write stamps its own time and caller.
+    pub(super) fn planned_designation(&self, record: &AgentRecord) -> Designation {
+        Designation {
+            unknown: Default::default(),
+            schema: DESIGNATION_SCHEMA.to_owned(),
+            name: record.name.clone(),
+            token: record.token.clone(),
+            set_at: 0.0,
+            set_by: None,
+        }
+    }
+
+    /// [`Self::tree`]'s document over records and a designation
+    /// already read, so `org move` prints its before and after trees
+    /// in exactly `tree --json`'s shape (#3135). The after records
+    /// carry the planned edges, which is what makes ordering,
+    /// notes, pinned sources, and team-speaker currency the planned
+    /// ones rather than a re-rendering of the old facts. Reads only:
+    /// ordering facts, the restore list, and nothing else.
+    pub(super) fn tree_document(
+        &self,
+        records: &[AgentRecord],
+        designation: Option<&Designation>,
+        designated: Option<&str>,
+    ) -> Value {
+        let designated = designated.map(str::to_owned);
+        let nodes = Self::control_nodes(records);
         let registry = self.registry_text();
         let boot = agent_queue::identity::current_boot_id().ok();
         let EffectiveTree { parents, notes, .. } =
             effective_tree(&nodes, Path::new(&registry), designated.as_deref());
         let restore_agents = restore_agent_names(&self.registry);
-        let facts = self.ordering_facts_from(&records, designated.clone());
+        let facts = self.ordering_facts_from(records, designated.clone());
+        // The resolved speaker row per agent (#3135), judged against
+        // these records and this root, so a stale grant shows as
+        // stale in the tree that made it stale.
+        let designated_record = designated
+            .as_deref()
+            .and_then(|name| records.iter().find(|record| record.name == name));
+        let speakers: BTreeMap<String, Value> = records
+            .iter()
+            .filter_map(|record| {
+                super::org::team_speaker_row(
+                    record,
+                    records,
+                    designated_record,
+                    designation.is_some(),
+                    &registry,
+                )
+                .map(|row| (record.name.clone(), row))
+            })
+            .collect();
         let counts = facts.counts();
         #[allow(clippy::too_many_arguments)]
         fn build(
@@ -5474,6 +5606,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             restore_agents: &BTreeSet<String>,
             facts: &crate::tab_order::OrderFacts,
             counts: &BTreeMap<String, crate::tab_order::ReportCounts>,
+            speakers: &BTreeMap<String, Value>,
         ) -> Value {
             let record = records.iter().find(|record| record.name == name);
             let mut child_names: Vec<String> = parents
@@ -5499,6 +5632,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         restore_agents,
                         facts,
                         counts,
+                        speakers,
                     )
                 })
                 .collect();
@@ -5517,6 +5651,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "harness_pid": record.and_then(|record| record.current_harness_pid(boot)),
                 "pinned": pinned,
                 "pinned_source": pinned_source,
+                // The grant with its currency, or null (#3135): a
+                // stale grant stays visible, with the reason it
+                // speaks for nobody now.
+                "team_speaker": speakers.get(name),
                 "children": children,
             })
         }
@@ -5535,7 +5673,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map(|name| {
                 build(
                     name,
-                    &records,
+                    records,
                     &parents,
                     &notes,
                     designated.as_deref(),
@@ -5543,24 +5681,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     &restore_agents,
                     &facts,
                     &counts,
+                    &speakers,
                 )
             })
             .collect();
-        Ok(json!({
-            "registry": self.registry_text(),
+        json!({
+            "registry": registry,
             "coordinator": designated,
             // Display only (#2987 owner-principal-marker): not a record, an
             // edge, or a designation change.
             "owner_principal": designated.as_ref().map(|_| "owner"),
-            "designation": designation.map(|(designation, current)| json!({
+            "designation": designation.map(|designation| json!({
                 "name": designation.name,
                 "token": designation.token,
-                "resolved": current.is_some(),
+                "resolved": designated.is_some(),
             })),
             "agents": records.len(),
             "unchecked_bridges": facts.unchecked_bridges,
             "roots": roots,
-        }))
+        })
     }
 }
 
@@ -5573,6 +5712,18 @@ pub fn render_tree(tree: &Value) -> String {
         }
         if node["pinned"] == true {
             facts.push("pinned".to_owned());
+        }
+        // A current speaker speaks for the team; a stale grant is
+        // named as stale, never as authority it no longer holds.
+        if node["team_speaker"]["current"] == true {
+            facts.push("team speaker".to_owned());
+        } else if node["team_speaker"].is_object() {
+            facts.push(format!(
+                "stale team-speaker grant ({})",
+                node["team_speaker"]["reason"]
+                    .as_str()
+                    .unwrap_or("not current")
+            ));
         }
         match node["control"].as_str() {
             Some("unmanaged") if !top => facts.push("no manager recorded".to_owned()),

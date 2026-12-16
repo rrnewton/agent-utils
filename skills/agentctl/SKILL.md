@@ -84,6 +84,15 @@ Use the installed command as the authority:
   that split with the registry, manager and a fitted counted subset filled in, or say no single
   start can fit both managers; the guide's cap section says which edition
   offers those split commands, and has the counting, refusals, and JSON
+- org move and team speakers (#3135 org-move-team-speaker): `agentctl org move --root NAME
+  --dry-run` inserts a new root above the current coordinator without dragging its implicit
+  reports along, and `agentctl org move NAME --under PARENT` moves one subtree; always read the
+  dry run's before and after trees first, because pins make implicit reports explicit and
+  counted. `agentctl org speaker grant|revoke|list` manages the root-granted lieutenant who may
+  speak for the team through agent-teams. A new root makes grants stale, revocation does not
+  recall mail already in an outbox, and restore.json, chat bridges, and watcher units are
+  warnings rather than edits. The guide's org section has the refusals, cap rule, and interim
+  local handoff
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
   like, so `watch-agents` can tell activity from progress)
 - `agentctl read NAME --lines 500`
@@ -155,6 +164,12 @@ and `{cwd}` (the agent's directory); `--cloud-title` sets the title on the
 command line. The session title defaults to the agent name.
 
 ## Coordinator handover: retire a coordinator without losing team messages
+
+When the old coordinator should stay and keep its team, that is an org
+move rather than a handover: run `agentctl org move --root NEW --dry-run`,
+read the trees and warnings, then make the real move. Do not reach for
+`coordinator set` there, because moving the designation alone drags every
+implicit report to the new root.
 
 When the registry's designated coordinator changes (a session is retired and a successor takes over), inter-team delivery through `agent-teams` follows the designation — but only declarations that name the registry resolve it. A declaration pinned to the old coordinator's name keeps delivering into its unread queue while every listing shows the new coordinator as live. Hand over in this order:
 

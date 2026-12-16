@@ -21,8 +21,8 @@
 //!   oldest assembly delivered at once as a partial, never another poster's.
 
 use super::{
-    deliver_raw_unverified, deliverer_for, is_confirmed_sender, load_declarations, lock_store,
-    log_event, record_unparseable_stranger, relay_in_envelope, render_post_with_limit,
+    deliver_raw_unverified, deliverer_for_envelope, is_confirmed_sender, load_declarations,
+    lock_store, log_event, record_unparseable_stranger, relay_in_envelope, render_post_with_limit,
     restore_slack_bullets, result, route_team, sign_envelope_parts, strip_provider_notes,
     undo_slack_link_markup, unverified_deliverer, unverified_record, unverified_record_keys,
     verify_envelope_parts, OnRefusal, RelayInResult, NOT_RECORDED,
@@ -1172,7 +1172,16 @@ fn reconcile_intent(state: &Path, doc: &Value, id: &str) -> Value {
         &declaration.team,
         &crate::ledger::resolve_local_id(state, &declaration.team, id),
     );
-    let Ok(deliverer) = deliverer_for(&declaration, &team_dir, &ledger_path) else {
+    // The queue the first delivery recorded (#3135): asking the
+    // coordinator's queue about a speaker's late parts would answer
+    // absent and retype them.
+    let Ok((deliverer, _warning)) = deliverer_for_envelope(
+        state,
+        &declaration,
+        &team_dir,
+        &ledger_path,
+        &doc["envelope"],
+    ) else {
         return doc.clone();
     };
     // An UNVERIFIED hand-over went to the team serving the post's route
@@ -2063,16 +2072,20 @@ fn deliver_rest(
         &declaration.team,
         &crate::ledger::resolve_local_id(state, &declaration.team, &id),
     );
-    let deliverer = match deliverer_for(&declaration, &team_dir, &ledger_path) {
-        Ok(deliverer) => deliverer,
-        Err(error) => return Ok(deferred(format!("no deliverer: {error}").as_str())),
-    };
+    // Late parts follow the first delivery's recorded queue (#3135),
+    // so a speaker's message is finished in the speaker's queue even
+    // after a revocation.
+    let (deliverer, routing_warning) =
+        match deliverer_for_envelope(state, &declaration, &team_dir, &ledger_path, &rest) {
+            Ok(routed) => routed,
+            Err(error) => return Ok(deferred(format!("no deliverer: {error}").as_str())),
+        };
     let rendered = crate::envelope::render_with_headers(
         &rest,
         &format!("relay:{route}"),
         "parts verified against the sender's signed parts list",
         Some(&head),
-        None,
+        routing_warning.as_deref(),
     );
     // A content hash of the rendered text, so the queue's duplicate
     // check can tell this notice from a different set's (#2566 review).

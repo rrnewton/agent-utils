@@ -2,8 +2,9 @@
 //!
 //! A team is one host's agents under one coordinator; a fleet is all the
 //! teams across hosts on the same repository (`FLEET@HOST`). Only
-//! coordinators (and registered services) send team messages, addressed to
-//! another team's coordinator. Delivery is behind the
+//! coordinators, lieutenants with a current team-speaker grant and
+//! registered services send team messages, addressed to another team's
+//! coordinator or to one of its current speakers. Delivery is behind the
 //! [`deliver::Deliverer`] trait and transport behind the
 //! [`route::Route`] trait, so the tool is independent of Herdr and agentctl:
 //! a hook-inbox team needs neither.

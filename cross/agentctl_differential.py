@@ -5553,6 +5553,138 @@ def _direct_reports(harness: Harness, report: Report) -> None:
         "a delegate dry run, or the Python refusal, wrote registry state")
 
 
+def _org(harness: Harness, report: Report) -> None:
+    """`org move --dry-run` and the speaker list (#3135).
+
+    Org is Rust-only, so this pins the Rust dry run through
+    `_rust_only` and proves neither side wrote: the Python refusal
+    happens before parsing, and the dry run takes no locks. The
+    synthetic registry is cloned per edition as the direct-reports
+    group clones its fleet, with an unmanaged lane the tree only
+    hangs under the lead, because that lane is the whole point. A
+    grant would write only the Rust root, so unit tests own it.
+    """
+    case = harness.case(
+        "org", state={"empty_environment": ["AGENTCTL_CHAT_BRIDGE_INDEX"]})
+    outcomes = _pair(harness, report, case, "org/start-lead", (
+        "start", "lead", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "claude", "--model", "chosen-model",
+        "--resume", "session-lead",
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    if not all(outcome.returncode == 0 for outcome in outcomes):
+        return
+
+    def record(root: Path, name: str) -> dict[str, object]:
+        return cast("dict[str, object]", json.loads(
+            (root / "registry/agents" / name / "agent.json").read_text(encoding="utf-8")))
+
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        template = record(root, "lead")
+        tokens = {"lead": template["token"]}
+        for index, (name, manager) in enumerate((
+                ("lieutenant", "lead"), ("lane", "lieutenant"),
+                ("unmanaged", None))):
+            cloned = dict(template)
+            tokens[name] = f"{name}-generation"
+            cloned.update({
+                "name": name, "token": tokens[name],
+                "pane_id": f"w1:p{200 + index}", "tab_id": f"w1:t{200 + index}",
+                "terminal_id": None, "native_session": None,
+                "session_agent": None, "session_value": None,
+            })
+            cloned.pop("created_by", None)
+            if manager is None:
+                cloned.pop("managed_by", None)
+            else:
+                cloned["managed_by"] = {
+                    "agent": manager, "registry": os.path.realpath(registry),
+                    "token": tokens[manager], "proof": "assigned",
+                }
+            directory = registry / "agents" / name
+            directory.mkdir(mode=0o700)
+            (directory / "agent.json").write_text(json.dumps(cloned), encoding="utf-8")
+            os.chmod(directory / "agent.json", 0o600)
+        (registry / "coordinator.json").write_text(json.dumps({
+            "schema": "agentctl-coordinator/v1", "name": "lead",
+            "token": tokens["lead"], "set_at": 0,
+        }), encoding="utf-8")
+        os.chmod(registry / "coordinator.json", 0o600)
+
+    def snapshot(root: Path) -> dict[str, bytes | None]:
+        registry = root / "registry"
+        return {str(path.relative_to(registry)):
+                path.read_bytes() if path.is_file() else None
+                for path in sorted(registry.rglob("*"))}
+
+    before = {root: snapshot(root) for root in (case.python_root, case.rust_root)}
+    rust = _rust_only(
+        harness, report, case, "org/root-dry-run",
+        ("org", "move", "--root", "lieutenant", "--dry-run", "--json", *_COMMON))
+    document = _json(rust)
+    held = cast("dict[str, object]", document) if isinstance(document, dict) else {}
+
+    def part(source: dict[str, object], name: str) -> dict[str, object]:
+        value = source.get(name)
+        return cast("dict[str, object]", value) if isinstance(value, dict) else {}
+
+    writes = held.get("writes")
+    warnings = held.get("warnings")
+    report.require(
+        "org/root-dry-run/report",
+        rust.returncode == 0 and isinstance(document, dict)
+        and held.get("schema") == "agentctl-org-move/v1"
+        and held.get("dry_run") is True
+        and held.get("operation") == "root"
+        and held.get("root") == "lieutenant"
+        and held.get("previous_coordinator") == "lead"
+        and part(held, "before").get("parents") == {
+            "lane": "lieutenant", "lead": None,
+            "lieutenant": "lead", "unmanaged": "lead"}
+        and part(held, "after").get("parents") == {
+            "lane": "lieutenant", "lead": "lieutenant",
+            "lieutenant": None, "unmanaged": "lead"}
+        and part(part(held, "designation"), "before").get("name") == "lead"
+        and part(part(held, "designation"), "after").get("name") == "lieutenant"
+        and isinstance(writes, list)
+        and [(row.get("kind"), row.get("agent"), row.get("reason"))
+             for row in writes if isinstance(row, dict)] == [
+            ("pin", "unmanaged", "unmanaged"),
+            ("subject", "lieutenant", "requested-root"),
+            ("subject", "lead", "previous-coordinator"),
+            ("designation", "lieutenant", "requested-root")]
+        and part(held, "read_back").get("checked") is False
+        and isinstance(warnings, list)
+        and any("chat bridges" in str(warning) for warning in warnings)
+        and part(part(held, "after"), "tree").get("coordinator") == "lieutenant",
+        f"the Rust org dry run diverged: {rust!r}")
+    rust = _rust_only(
+        harness, report, case, "org/under-dry-run-text",
+        ("org", "move", "lane", "--under", "lead", "--dry-run", *_COMMON))
+    report.require(
+        "org/under-dry-run-text/report",
+        rust.returncode == 0 and "Before" in rust.stdout
+        and "After" in rust.stdout and "Nothing was written" in rust.stdout,
+        f"the Rust org text dry run diverged: {rust!r}")
+    rust = _rust_only(
+        harness, report, case, "org/speaker-list",
+        ("org", "speaker", "list", *_COMMON))
+    document = _json(rust)
+    report.require(
+        "org/speaker-list/report",
+        rust.returncode == 0 and isinstance(document, dict)
+        and document.get("schema") == "agentctl-team-speakers/v1"
+        and document.get("coordinator") == {"name": "lead"}
+        and document.get("speakers") == []
+        and "generation" not in rust.stdout,
+        f"the Rust speaker list diverged: {rust!r}")
+    report.require(
+        "org/writes-nothing",
+        all(snapshot(root) == before[root]
+            for root in (case.python_root, case.rust_root)),
+        "an org dry run, the speaker list, or the Python refusal wrote registry state")
+
+
 def _groups() -> list[tuple[str, object]]:
     # Imported here: the group's module imports this one's helpers.
     from agentctl_nested_records import nested_records
@@ -5577,7 +5709,7 @@ def _groups() -> list[tuple[str, object]]:
         ("identity", _identity_and_rename), ("rename-alias", _rename_alias), ("nested-records", nested_records),
         ("invalid-cli", _invalid_cli), ("watch", _watch_services),
         ("model-override", _model_override_edition),
-        ("raw-slash", _raw_slash_edition), ("direct-reports", _direct_reports),
+        ("raw-slash", _raw_slash_edition), ("direct-reports", _direct_reports), ("org", _org),
         ("restore", _restore_team), ("mcp", _mcp_stdio),
     ]
 

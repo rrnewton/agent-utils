@@ -127,6 +127,7 @@ pub(crate) const SUBCOMMANDS: &[&str] = &[
     "migrate",
     "migrate-layout",
     "move",
+    "org",
     "pause",
     "profiles",
     "progress",

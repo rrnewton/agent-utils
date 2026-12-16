@@ -495,7 +495,11 @@ the identity lock a path already holds, and no lifecycle, identity, queue,
 pane, or designation lock is taken inside it. A real Rust `delegate` first
 takes the chat-binding lock a rename holds, re-canonicalises its target and
 lanes under it, then takes the sorted lifecycle locks and this leaf, so a
-rename's aliases cannot reorder the lifecycle locks part way. It is dropped
+rename's aliases cannot reorder the lifecycle locks part way. A real
+`org move` or speaker grant or revoke (#3135) takes the chat-binding lock,
+every record's lifecycle lock sorted by exact name, identity, the
+designation lock, and then this leaf, so the designation lock sits just
+above it; a bare designation change still takes that lock alone. It is dropped
 before any launch, brief delivery, or delegate send, and no path holds it
 under a queue delivery, binding, or pane lock. A drain's delivery yield and
 pane retake, a countermand's second pane, per-item claim tries, and layout
@@ -2247,7 +2251,7 @@ userguide` documents the whole flow.
 
 The direct-report cap is in both editions, because a start that ignored it
 would be the bypass. Designation, the control commands (`coordinator`,
-`tree`, `manage`), `delegate`, and `start --takes-reports` are Rust edition
+`tree`, `manage`), `delegate`, `org`, and `start --takes-reports` are Rust edition
 only; the Python edition refuses them by name, records no control edge, and
 reads the tree the Rust edition recorded when it orders agents and counts
 the cap.
@@ -2596,6 +2600,98 @@ allows, and batch validation. Fresh context stays the rule for unrelated
 work and an independent review, and a long-term lane is not diverted to
 interrupt work.
 
+#### Move the tree, and name a team speaker (Rust edition, #3135)
+
+```sh
+agentctl org move --root liaison --dry-run
+agentctl org move --root liaison
+agentctl org move lane-a --under lieutenant --dry-run
+agentctl org speaker grant lieutenant
+agentctl org speaker list
+agentctl org speaker revoke lieutenant
+```
+
+The tree forces the designated coordinator to no parent, and it hangs
+every other parentless agent under that root. An agent can therefore look
+like the coordinator's report while recording no manager at all, or a
+stale token, a malformed edge, itself, or one end of a cycle. Moving the
+designation alone drags all of those agents to the new root, which is
+why `org move` exists as one command.
+
+`org move --root NAME` inserts NAME above the current coordinator. The
+old coordinator keeps every implicit and explicit report it had, and it
+then reports to the new root, which keeps its own children. `org move
+NAME --under PARENT` moves one agent and its subtree. Run `--dry-run`
+first: text is the default, with a summary, the Before and After trees,
+every write with its reason, warnings, and the read-back line, while
+`--json` prints one `agentctl-org-move/v1` document with the same facts
+and both parent maps. A dry run takes no locks and writes nothing at
+all, including no alias prune, layout migration, host index, team
+declaration, or tab.
+
+A real run re-canonicalises and re-plans in full under its locks, so the
+dry run is advice rather than a promise about a tree that moved since.
+Those locks cover every record, so a busy send or revive can make the
+real run wait; the dry run never does.
+It writes preservation pins first in name order, then the edges you
+asked for, and the designation last, with the team-declaration fixes
+and host index `coordinator set` makes. It then reads the complete
+registry back before letting the locks go, and a mismatch is exit 75
+rather than a quiet success. A partial write failure is also exit 75:
+the error names who moved, who did not, and the command to repeat, and
+the repeat accepts edges that are already right.
+
+Ambiguous cases refuse by name with exit 1 and change nothing. That
+covers an unreadable record, a pending rename or revive journal, an
+unresolved designation, two records answering to a token an edge or the
+designation names, a name that is both a live alias and a live record,
+a launch-failed new root, a self-move, a descendant cycle, and moving
+the designated root with `--under` instead of `--root`. It also covers
+any report the plan would pin over a manager in another registry,
+because that agent has a real manager elsewhere; clear it or move that
+agent deliberately first. Stale, malformed, self, and cycle-cut reports
+are pinned instead, each named with its reason, including the quieter
+case where moving one cycle member would let the cut node follow it.
+
+The cap treats the two forms differently, on purpose. `--under` follows
+`manage`, so a destination the asked move would increase past
+`direct_report_cap` refuses before any write. Pins and `--root` only
+warn, as adopt and restore do, because the old coordinator's effective
+team did not grow even though its counted span jumps once implicit
+reports become explicit. That jump is real, though: the cap and direct
+children read explicit edges, so counted spans and `--to-children` now
+include the pinned reports.
+
+Restore gets warnings, not edits. The dry run and the result name a
+`restore.json` that names a different coordinator, excludes the new
+root, or holds an agents list that would now leave the old coordinator
+out. Chat bridges and watcher units do not follow an org move either,
+and the result says so. Handover is not this command, because handover
+stops the old coordinator.
+
+A team speaker is a named lieutenant the root has explicitly allowed
+to speak for the team through `agent-teams`, with the speaker's own
+name on the mail. `org speaker grant NAME` and `revoke NAME` need the
+proved designated coordinator or the owner console, and a proved lane
+cannot borrow the owner's terminal. The speaker needs a live effective
+direct report when the grant is made, because a speaker with no team
+is not a lieutenant; eligibility is judged then only, so the grant
+does not flicker as reports move. The grant lives on the speaker's
+record and names the root generation that made it, so a revive keeps
+it, while a new root or the speaker becoming coordinator makes it not
+current. `org speaker list` prints `agentctl-team-speakers/v1` with no
+raw token, and `tree` shows a current speaker in text and JSON and a
+stale grant as stale with its reason. Revocation stops new sends and
+speaker delivery of new arrivals. It does not recall mail already in
+an outbox, because the pump re-proves nobody.
+
+Until a team has this build deployed, the supported interim route is a
+local handoff. The lieutenant sends the exact text to the root with
+`agentctl send`, the root sends it through `agent-teams`, and the root
+forwards replies and receipts back. A registered service is not a
+workaround for an agent, and nobody should rename the lieutenant or
+edit declarations to get around the gate.
+
 **Messaging by relationship (Rust edition only, #1904).** `agentctl send
 --to-manager [--file F | TEXT]` delivers to the calling agent's recorded
 manager without naming it; the caller is proved by process ancestry exactly
@@ -2618,7 +2714,10 @@ so pinned older builds keep reading the records and ignore the header field.
 `agentctl list` and `agentctl status` rows already carry `managed_by` and
 now also `children_count`, the number of direct children in this registry.
 
-**Handing the coordinator role over.** Inter-team delivery (`agent-teams`)
+**Handing the coordinator role over.** When the old coordinator should
+stay and keep its team, use `agentctl org move --root NEW --dry-run`
+first and then the real move above; the steps below are for retiring
+it. Inter-team delivery (`agent-teams`)
 follows the designation, but only through declarations that name the
 registry; one pinned to the old coordinator's name keeps delivering into its
 unread queue. So: designate the successor first (`agentctl coordinator set

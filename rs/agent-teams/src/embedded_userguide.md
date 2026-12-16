@@ -5,10 +5,12 @@ across hosts, exactly once. A **team** is one host's agents under one coordinato
 a **fleet** is all the teams across hosts on the same repository
 (`FLEET@HOST`). Control inside a team is a tree: the registry's
 designated coordinator at the root, lieutenants below it. Cross-team sending
-stays with the root coordinator and registered services; a lieutenant or
-worker that needs another team asks its coordinator. Messages are addressed
-to a team and delivered to its designated coordinator, never to whoever
-happened to start the receiving process.
+stays with the root coordinator, registered services, and a lieutenant the
+root explicitly granted a revocable team-speaker right (see "Team
+speakers" below); everyone else that needs another team asks its
+coordinator. Messages are addressed to a team and delivered to its
+designated coordinator, or to a current team speaker when they name one,
+never to whoever happened to start the receiving process.
 
 ## Files
 
@@ -112,7 +114,9 @@ designated coordinator over the local route.
 
 **Same-host trust.** A sender with no explicit `accepts_from` rule is
 accepted by default when it is another team's designated coordinator
-on this same host, ancestry-proved, sending from its own host. Same
+on this same host, ancestry-proved, sending from its own host, or a
+lieutenant of such a team whose team-speaker grant the sending team's own
+registry still confirms. Same
 user, same host: such a coordinator could already act in this harness
 directly, and the ledger claim, size, TTL and rate limits all still
 apply. An explicit rule for that sender always wins - including one
@@ -136,7 +140,8 @@ explicit rule.
 - `send FLEET[@HOST] (--file FILE | --text TEXT) [--key KEY | --again]
   [--topic SLUG] [--supersedes KEY]... [--ttl DUR | --expires TIME]
   [--kind info|request|hold|resume|reply] [--private]
-  [--from-service NAME] [--from-team FLEET] [--queue-anyway] [--json]`
+  [--from-service NAME] [--from-team FLEET] [--to-agent NAME]
+  [--queue-anyway] [--json]`
   - `--file -` reads the body from stdin. DUR is seconds or `s/m/h/d`;
     TIME is RFC 3339 UTC. Default TTL: the receiving team's
     `default_ttl_seconds`, else 2 hours; never beyond its `max_ttl_seconds`
@@ -228,10 +233,13 @@ explicit rule.
     team keeps the legacy behaviour, and a host declaring several refuses
     rather than attribute the message to the wrong team. The named team
     must have a declaration on this host, and its `may_send_to` applies.
-  - Proof is taken once, at the outbox write, in the sender's process tree:
-    the ancestry must contain the designated coordinator's harness process.
-- `reply ID ... [--queue-anyway]` — replies to the sender's team; key
-  defaults to `reply:<ID>`, so answering twice sends one reply.
+  - Proof is taken once, at the outbox write, in the sender's process tree.
+    The caller resolves to the nearest registered agent in the ancestry (or
+    to an agentcloud session), and that person must be the designated
+    coordinator or a lieutenant with a current team-speaker grant.
+- `reply ID ... [--queue-anyway]` — replies to the sender's team, and to
+  the team speaker who sent the original when one did; key defaults to
+  `reply:<ID>`, so answering twice sends one reply.
 - `retract ID` — cancels a message not yet typed (this host's ledger).
 - `status ID [--json]`, `outbox [--json]` — sender-side views.
 - `body ID [--team FLEET] [--out FILE] [--force]` — the stored body of a message, byte-exact as sent (never the rendered form, whose header-like lines are indented and counted in an `[escaped: ...]` line under the message header). The body comes from the sender outbox, the receiving team's ledger envelope, or an oversize saved body file, and is verified against its stored `body_sha256` before it is printed or written; the command says (on stderr, or in its `--out` line) which copy it printed. If verified copies under different teams disagree, the ID is ambiguous: name `--team`, and nothing is printed. `--out` writes through a temp file plus rename at mode 0600, refuses a symlinked target, and refuses to overwrite without `--force`. Unknown flags, and `--out`/`--team` without a value, are usage errors. When no stored body remains (for example after its ledger entry was pruned), the command refuses by name and prints nothing.
@@ -271,6 +279,113 @@ item is enqueued, accept starts one bounded `agentctl drain
 more than one per queue, content-free entries in `team-log.jsonl`), so a
 message does not wait for some other drain. Turn it off per declaration
 with `"auto_drain": false` (and tune `"auto_drain_ready_timeout_seconds"`).
+
+### Team speakers
+
+The root coordinator can grant a named lieutenant an explicit, revocable
+right to send and receive team messages as themselves (#3135
+org-move-team-speaker): `agentctl org speaker grant NAME`, `revoke NAME`
+and `list` own the grant, and agent-teams reads only the resolved list,
+never the record behind it. The grant applies only to a team with a
+registry designation and an `agentctl-queue` deliverer, because only
+there does a lieutenant have a queue of their own. Pinned declarations,
+hook inboxes, command deliverers and workers stay coordinator-only, and
+each refusal names that rule. An agentctl too old to answer
+`org speaker list` means no speakers can be proved, and the refusal says
+so rather than blaming the lieutenant.
+
+Sender proof resolves the caller to the **nearest** registered agent in
+the process ancestry first, so a lieutenant nested under the
+coordinator's process reads as themselves, never as the coordinator. A
+tie between two records proves nobody. Only a caller no local record
+names falls back to `$AGENTCLOUD_SESSION_ID`, so a cloud lieutenant
+proves themselves the way a cloud coordinator does, and a local
+lieutenant beside a cloud coordinator is not stranded by the
+coordinator having no local process. Whether the lieutenant still
+manages anyone is not re-tested: agentctl's current grant is the whole
+judgement.
+
+A speaker sends with the ordinary command and is named as themselves.
+`send FLEET[@HOST] --to-agent NAME` addresses one agent at the
+destination, and `reply ID` needs no flag: it addresses the speaker who
+sent the original, while still carrying `in_reply_to`. Policy does not
+move. `accepts_from`, `may_send_to`, kinds, size and TTL all still key
+off the team, so a speaker needs no rule of their own anywhere.
+
+**The wire stays `agent-teams-message/v1`, and only additive fields
+move.** A speaker send stamps `from.agent`, `from.role: "team-speaker"`,
+`reply_to.agent` and the proof string `team-speaker`; `--to-agent` and
+replies to a speaker stamp `to.agent`. A plain coordinator or service
+send stamps none of it, so its envelope keeps exactly its old shape.
+Team identity, the ID namespace, the signing key and the team tag do not
+move: the speaker's name rides the receiver-rendered
+`[team message: kind info; team speaker lt; ...]` line, never the tag,
+because relay admission compares a post's tag against its own. The
+message ID and the outbox retry lookup do include the agents involved,
+so a lieutenant's identical message is not a retry of the
+coordinator's; with no agent on either side every existing ID keeps its
+value. Signed envelopes carry a new `relay.sig4` over the agent fields
+and the v2 material, only when an agent field is present, because the
+v1/v2/v3 material is frozen. Tampering with a field fails the envelope.
+Stripping `sig4` costs the fields their authority and nothing more: the
+message still delivers, its signed `in_reply_to` still routes a reply,
+and no unproved name is shown. Unsigned mail is trusted as the route
+already trusts its peer.
+
+Receiving decides in this order, on every envelope path — direct accept,
+serve, relay delivery, quarantine drain, late parts and their
+reconciliation, and retract:
+
+1. **A recorded ledger target wins.** The claim records the agent beside
+   the queue directory, and a claimed or accepted entry rebuilds its
+   deliverer from that target. Exactly-once therefore survives a
+   revocation and a coordinator handover alike, and late parts finish in
+   the queue the first delivery reached.
+2. **`to.agent`**, when the fields may be trusted and that person is a
+   current speaker. Naming the coordinator is honoured as a decision.
+3. **A reply link**: a trusted `in_reply_to` naming a local outbox
+   original that a current speaker sent to this sender. The outbox proof
+   (agent and grant, stored at send time) is the record, so a reply from
+   a build with no agent fields at all still reaches the lieutenant,
+   while a known ID in another team's hands steers nothing.
+4. **The designated coordinator.**
+
+A revoked, unknown or unverifiable speaker address therefore reaches the
+coordinator with a warning line saying who it was meant for and why,
+never a loss. Alarms, unverified posts and orphan parts keep the
+coordinator, because nothing in them is proved enough to name a person.
+The same-host default extends to speakers, but the receiver verifies
+the grant in the sending team's own registry — its declaration names
+that registry, and it's on this host — rather than trusting the proof
+string.
+
+**What revocation and rollout don't do, plainly:**
+
+- Revocation stops new sends and speaker delivery of new arrivals. It
+  doesn't recall mail already in the outbox, because `pump` re-proves
+  nobody, so a queued speaker message may still arrive; mail already
+  claimed at the receiver keeps its recorded queue for the same reason.
+- An **old** same-host receiver with no explicit `accepts_from` rule
+  refuses a `team-speaker` proof, and that refusal is durable: after
+  upgrading it or adding the rule, the message needs a new `--key`,
+  because a refused ID is never reopened.
+- Attribution on a remote team waits for its upgrade, while mail itself
+  never does. An old receiver checks schema, ID and body hash, so it
+  delivers a speaker envelope to its coordinator and loses nothing;
+  direct routes print the `team-speaker` proof, but the name isn't shown
+  and `--to-agent` isn't honoured until that host is upgraded. Replies
+  from that old build still reach the lieutenant here, by the reply link.
+- Topics, supersede, rate limits, backpressure and stranded-mail
+  notices stay team-wide. A lieutenant's topic can supersede the
+  coordinator's, both share one rate and one outbox count, and notices
+  go to the team, which means the coordinator reads them.
+
+**Until this is deployed**, the supported route is local handoff. While
+the liaison stays root and this isn't deployed, the lieutenant sends
+exact text to the root with `agentctl send`, the root sends it through
+agent-teams, and the root forwards replies and receipts back. A
+registered service isn't a workaround for an agent, and nobody should
+rename the lieutenant or edit declarations to get around the gate.
 
 ### Coordinator handover
 

@@ -178,11 +178,25 @@ paste.
 ## Message other teams
 
 When work crosses to a coordinator on another host or in another harness, use `agent-teams`
-(the `agent-teams` skill): coordinator-to-coordinator only, exactly once, with the team tag
-grammar and `reply`/`status` verbs that skill documents. Your workers never send cross-team;
-they ask you, and you decide what goes.
+(the `agent-teams` skill): exactly once, with the team tag grammar and `reply`/`status` verbs
+that skill documents. Your workers never send cross-team on their own; they ask you, and you
+decide what goes. The one exception is a team speaker you explicitly granted with
+`agentctl org speaker grant NAME` (#3135): that lieutenant may speak for the team under its own
+name, replies can return to it, and alarms still come to you. Grant it deliberately, revoke it
+when the role ends, and remember that revocation does not recall mail already in an outbox and
+that a new root makes every grant stale. Until a team has this build deployed, the supported
+interim route is a local handoff: the lieutenant sends you the exact text with `agentctl send`,
+you send it through `agent-teams`, and you forward replies and receipts back. A registered
+service is not a workaround for an agent, and nobody renames the lieutenant or edits declarations
+to get around the gate.
 
 ## Coordinator handover
+
+When a new root should sit above you while you keep your team, use
+`agentctl org move --root NEW --dry-run` first and then the real move; it
+pins implicit reports where they already looked, reads the registry back,
+and warns about restore.json instead of editing it. The steps below are
+for retiring a coordinator.
 
 When you (the coordinator) are being replaced, or you replace another coordinator on a host, inter-team messages follow the registry's designated coordinator only through declarations that name the registry. Hand over in this order, and do not skip ahead:
 

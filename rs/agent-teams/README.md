@@ -10,9 +10,12 @@ agent-teams send other-team --file msg.md
 ```
 
 A team is one host's agents under one coordinator; a fleet is all the
-teams across hosts on the same repository (`FLEET@HOST`). Only the
-root coordinator (proved by process ancestry over the `managed_by` tree) or
-a registered service may send, and only to another team's coordinator.
+teams across hosts on the same repository (`FLEET@HOST`). Only the root
+coordinator, a lieutenant the root granted a revocable team-speaker right
+(`agentctl org speaker`, registry teams with an agentctl queue only), or a
+registered service may send. Senders are proved from the process ancestry,
+nearest registered agent first, and mail goes to the other team's
+coordinator or to a current team speaker.
 Delivery goes through a `Deliverer` trait (agentctl queue, hook inbox,
 command) and transport through a `Route` trait (local, ssh, command), so the
 tool needs neither Herdr nor agentctl: a hook-inbox team works with this one

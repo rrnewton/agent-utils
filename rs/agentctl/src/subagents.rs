@@ -48,6 +48,7 @@ mod idle_rows;
 mod launch_spec;
 mod live_model;
 mod nested;
+mod org;
 mod redact;
 mod retire_registration;
 mod revive;
@@ -74,6 +75,7 @@ pub(crate) use control::{HeadlessViewerProof, ViewerEnsureError, ViewerRecreatio
 pub use headless::{
     headless_refusal, HeadlessApprovals, HeadlessStart, TakeoverOptions, TurnoverOptions,
 };
+pub use org::{render_org_move, OrgMoveRequest};
 pub(crate) use stop_advice::{stop_reason, StopContext};
 pub use stop_advice::{RecoveryAction, StopFailure};
 
@@ -1206,7 +1208,15 @@ impl RenameJournal {
 /// reorder the sorted lifecycle locks that follow, then the leaf
 /// direct-report lock, dropping all three before its brief send; a
 /// dry run takes no lock, and no path takes this lock inside a
-/// lifecycle or direct-report lock. Binds take
+/// lifecycle or direct-report lock. A real org move or speaker
+/// grant or revoke (#3135) also takes this lock first, then every
+/// record's lifecycle lock sorted by exact name, identity, the
+/// designation lock, and the leaf direct-report lock, and nothing
+/// inside that set waits for a queue, pane, or bridge lock; its dry
+/// run and speaker list take none. The designation lock therefore
+/// sits between identity and the leaf, while `coordinator set`,
+/// `coordinator clear`, and a rename's designation follow still
+/// take it alone and wait for no lock inside it. Binds take
 /// this lock and then their bridge's state lock and no name lock;
 /// the dead-binding sweep tries the same two locks in that order and
 /// defers to a later round when either is busy, because an owner
@@ -9945,6 +9955,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             }
             None => agent_name,
         };
+        self.lock_exact_with_runtime(agent_name, runtime)
+    }
+
+    /// [`Self::lock`] for a record by its exact registered name, with
+    /// no alias consulted (#3135). A whole-registry lock set needs
+    /// this: a live alias beside a live record would make the
+    /// alias-resolving lock take the target's flock for the record's
+    /// name, and the sorted set would then wait on itself when it
+    /// reached the target. The caller names the records it read, so
+    /// there is no old name here to resolve.
+    pub(super) fn lock_exact(&self, agent_name: &str) -> Result<LifecycleLock> {
+        name(agent_name)?;
+        self.lock_exact_with_runtime(agent_name, &agent::SystemRuntime::default())
+    }
+
+    fn lock_exact_with_runtime(
+        &self,
+        agent_name: &str,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> Result<LifecycleLock> {
         agent::create_private_directory(&self.registry, "agent registry", true, true)?;
         agent::create_private_directory(
             &agent_queue::registry::locks_directory(&self.registry),
@@ -36537,6 +36567,8 @@ fi
     mod muse_status;
     /// Nested agentctl-session/v2 and v3 rows: decode, write-back and anchor migration.
     mod nested;
+    /// Org move and team speakers (#3135).
+    mod org;
     /// Registry-wide scans beside a directory that holds a queue but no record.
     mod orphan_queue;
     /// Permission-prompt refusals: who can be refused and when not (#2421).
