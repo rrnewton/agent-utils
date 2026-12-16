@@ -604,7 +604,7 @@ async fn an_empty_held_thread_preview_is_pending_at_once_then_holds_the_newest_p
 async fn a_211_message_thread_is_filled_chunked_and_counted() {
     // `#1761`: only the newest page is held; the read fills the rest, then a
     // window over one call's body budget is summarized in ordered chunks and
-    // merged, with the server's own coverage count up front.
+    // merged, its coverage in the window rather than the briefing (`#3232`).
     let messages: Vec<Message> = (0..211)
         .map(|seq| {
             let mut held = message(seq, Some((THREAD_A, seq == 0)), false);
@@ -633,10 +633,9 @@ async fn a_211_message_thread_is_filled_chunked_and_counted() {
     assert_eq!(body["window"]["count"], json!(211), "{body}");
     assert_eq!(body["window"]["truncated"], json!(false), "{body}");
     let text = body["text"].as_str().expect("text");
-    assert!(
-        text.starts_with("Covers all 211 messages of this thread."),
-        "{text}"
-    );
+    // `#3232`: coverage lives in the window, where the page prints one
+    // labelled line; the briefing itself states no count.
+    assert!(!text.contains("Covers all"), "{text}");
     // Chunks plus one merge; the chunk prompts together name every message.
     let calls = summarizer.prompt_calls();
     assert_eq!(calls.len(), 3, "two chunks and a merge: {calls:?}");

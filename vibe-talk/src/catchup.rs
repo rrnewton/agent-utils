@@ -337,7 +337,7 @@ pub fn merge_prompt(chunk_answers: &[String], total: usize) -> String {
          workstream, keep it terse, and copy every citation exactly as \
          [m:<full-id>] from the part summaries — never invent, shorten, or \
          alter an id, and drop a claim rather than keep it without its \
-         citation. Say in the briefing that it covers all {total} messages.\n"
+         citation. Do not state message counts; the page reports coverage itself.\n"
     );
     for (index, answer) in chunk_answers.iter().enumerate() {
         prompt.push_str(&format!(

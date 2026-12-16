@@ -62,7 +62,7 @@ export interface CatchupPreview {
 }
 
 /** The window the server read, as far as the panel reports it. */
-export type CatchupWindow = Pick<WireWindow, "count" | "unread_count"> & {
+export type CatchupWindow = Pick<WireWindow, "count" | "unread_count" | "read_count" | "noise_hidden"> & {
   /** Whether older messages exist outside the window (`#1761`). */
   truncated?: boolean;
   /** Whether fetching those older messages stopped refused (`#1761`). */
@@ -478,6 +478,9 @@ export function asCatchupAnswer(value: unknown): CatchupAnswer {
     window: rawWindow === null ? null : {
       count: numberOrNull(rawWindow.count) ?? 0,
       unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
+      read_count: numberOrNull(rawWindow.read_count)
+        ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
+      noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
       truncated: rawWindow.truncated === true,
       fetch_blocked: rawWindow.fetch_blocked === true,
     },
@@ -541,6 +544,9 @@ function asSavedAnswer(value: unknown): { answer: CatchupAnswer; created_ms: num
       window: rawWindow === null ? null : {
         count: numberOrNull(rawWindow.count) ?? 0,
         unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
+        read_count: numberOrNull(rawWindow.read_count)
+          ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
+        noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
         truncated: rawWindow.truncated === true,
         fetch_blocked: rawWindow.fetch_blocked === true,
       },
@@ -630,6 +636,9 @@ export function asCatchupPreview(value: unknown): CatchupPreview {
     window: rawWindow === null ? null : {
       count: numberOrNull(rawWindow.count) ?? 0,
       unread_count: numberOrNull(rawWindow.unread_count) ?? 0,
+      read_count: numberOrNull(rawWindow.read_count)
+        ?? Math.max(0, (numberOrNull(rawWindow.count) ?? 0) - (numberOrNull(rawWindow.unread_count) ?? 0)),
+      noise_hidden: numberOrNull(rawWindow.noise_hidden) ?? 0,
       truncated: rawWindow.truncated === true,
       fetch_blocked: rawWindow.fetch_blocked === true,
     },
@@ -1690,13 +1699,28 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     return { button, refresh };
   }
 
-  /** `#1912`: the current summary's headed covers line ("Covers N messages"). */
+  /**
+   * `#1912`, `#3232`: one line for what the summary is about. The page used
+   * to print the unread count as "Covers N messages" while a chunked thread
+   * summary also carried a server-written "Covers all M messages" and the
+   * model repeated it, so two real numbers stood unlabelled. The window
+   * already says which is which.
+   */
   function drawCurrentCovers(answer: CatchupAnswer): void {
     const line = maybe("discuss-current-covers");
     if (line === null) return;
-    const count = answer.unread_ids.length > 0 ? answer.unread_ids.length : (answer.window?.count ?? 0);
-    line.textContent = count > 0 ? `Covers ${count} message${count === 1 ? "" : "s"}` : "";
-    line.hidden = count === 0;
+    const unread = answer.unread_ids.length > 0
+      ? answer.unread_ids.length
+      : (answer.window?.unread_count ?? 0);
+    const read = answer.window?.read_count ?? 0;
+    const noise = answer.window?.noise_hidden ?? 0;
+    const parts: string[] = [];
+    if (unread > 0) parts.push(`Summarising ${unread} unread message${unread === 1 ? "" : "s"}`);
+    else if ((answer.window?.count ?? 0) > 0) parts.push(`Summarising ${answer.window?.count} messages, none unread`);
+    if (read > 0 && unread > 0) parts.push(`${read} read one${read === 1 ? " was" : "s were"} context`);
+    if (noise > 0) parts.push(`${noise} noise hidden`);
+    line.textContent = parts.join(" · ");
+    line.hidden = parts.length === 0;
   }
 
   /**
@@ -1749,7 +1773,10 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     drawCurrentCovers(answer);
     if (answer.text_html !== "") {
       setClassWord(box, "discuss-answer--plain", false);
-      insertSanitizedHtml(box, answer.text_html);
+      // `#3232`: saved chunked summaries still carry the old coverage
+      // sentence; the covers line above says it properly now.
+      insertSanitizedHtml(box, answer.text_html.replace(
+        /^<p>Covers all \d+ messages of this thread\.<\/p>\s*/, ""));
       keepCitationsInApp(box);
       // `#1387 discuss-collapsible-sections`: workstream sections fold, all
       // collapsed, with one Expand/Collapse-all bar at the top of the answer.
@@ -1798,7 +1825,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       }
     } else {
       setClassWord(box, "discuss-answer--plain", true);
-      box.textContent = answer.text;
+      box.textContent = answer.text.replace(/^Covers all \d+ messages of this thread\.\n?\n?/, "");
     }
     if (summaryPane !== null && typeof summaryPane.scrollTop === "number" && summaryPane.scrollTop !== summaryScroll) {
       summaryPane.scrollTop = summaryScroll;

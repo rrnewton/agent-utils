@@ -585,6 +585,12 @@ def walk(page: Page, base: str, width: int, height: int, scheme: str = "dark") -
     check(fits, "the hours field cuts off a seven-character value")
     heading = page.locator("#discuss-answer h2").first.text_content() or ""
     check(heading == "Progress", f"the answer did not render its heading: {heading!r}")
+    # `#3232`: one labelled counts line, and the briefing states no count.
+    covers = page.locator("#discuss-current-covers").text_content() or ""
+    check(covers == "Summarising 2 unread messages · 10 read ones were context",
+          f"the counts line: {covers!r}")
+    check("Covers all" not in (page.locator("#discuss-answer").text_content() or ""),
+          "the briefing still states its own count")
     # `#1525 fold-marker-on-heading-line`: the chevron shares the heading's
     # line at the start of a 44px row, the heading element stays inside the
     # summary, a long heading wraps beside the chevron, and tap plus Enter

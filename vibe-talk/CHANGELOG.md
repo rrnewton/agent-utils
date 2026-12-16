@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.8 — 2026-12-16
+
+Discuss prints one line for what a summary is about, naming the unread messages summarised, the read ones that were context and any noise hidden. The briefing no longer states a count of its own, and saved summaries lose the old coverage sentence when they draw (#3232 vibe-talk-discuss-counts).
+
 ## 0.9.7 — 2026-12-16
 
 Label chips carry the thread colour's tint and coloured border, so a label no longer reads as quieter than Pinned beside it. Pinned keeps the gold, which is its own meaning (#3231 vibe-talk-label-chip-tint).

@@ -5383,15 +5383,10 @@ pub async fn catchup(
         ))
     };
     let (mut text, cited_ids) = crate::catchup::shape_answer(&raw, &allowed, cite);
-    // `#1761`: a chunked summary states its whole-thread coverage up front,
-    // server-written so the count is the server's own, not the model's.
-    if chunked {
-        text = format!(
-            "Covers all {} messages of this thread.\n\n{}",
-            fetched.messages.len(),
-            text
-        );
-    }
+    // `#3232`: no coverage sentence here. It counted fetched messages,
+    // noise included, beside the page's unread count, and nothing said
+    // which was which; the window carries both and the page prints one line.
+    let _ = chunked;
     // The addresses `shape_answer` just built, recomputed through the same
     // `cite` (out-of-scope ones with their flag, via
     // `catchup::trusted_cite_address`): exactly the citation hrefs the
