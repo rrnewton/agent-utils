@@ -1706,6 +1706,198 @@ def test_doctor_reports_closed_workspaces_and_panes_per_record(
         manager.doctor()
 
 
+# A bridged team links the chat skill (#3136 chat-skill-link-check). No
+# record stands in these registries, so doctor needs no Herdr census and
+# the registry findings are the whole report.
+
+
+def _team(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+          registry: str = ".agentctl") -> ManagedAgents:
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    # User-level skill directories under the fixture, through the same
+    # overrides the installer honours, so no test reads the real account.
+    monkeypatch.setenv("AGENTCTL_AGENTS_SKILLS_DIR", str(tmp_path / "user/agents"))
+    monkeypatch.setenv("AGENTCTL_CODEX_SKILLS_DIR", str(tmp_path / "user/codex"))
+    monkeypatch.setenv("AGENTCTL_CLAUDE_SKILLS_DIR", str(tmp_path / "user/claude"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    _manager, fake = setup(tmp_path, monkeypatch)
+    (tmp_path / registry).mkdir(parents=True, exist_ok=True)
+    return ManagedAgents(cast(HerdrClient, fake), tmp_path / registry)
+
+
+def _skill(tmp_path: Path, directory: str, name: str) -> Path:
+    path = tmp_path / directory
+    path.mkdir(parents=True)
+    (path / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: a fixture skill\n---\n\nBody.\n",
+        encoding="utf-8")
+    return path
+
+
+def _link(target: Path | str, path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(target)
+
+
+def _skill_problems(manager: ManagedAgents) -> list[tuple[str, str]]:
+    rows = cast(list[dict[str, object]], manager.doctor()["registry"])
+    assert all(row["finding"] == "chat-skill-link" for row in rows)
+    return [(str(row["path"]), str(row["problem"])) for row in rows]
+
+
+def test_doctor_leaves_an_unbridged_team_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    report = _team(tmp_path, monkeypatch).doctor()
+    assert report["registry"] == []
+    assert report["clean"] is True
+
+
+def test_doctor_names_a_bridged_team_without_the_chat_skill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _team(tmp_path, monkeypatch)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    report = manager.doctor()
+    assert report["clean"] is False
+    assert _skill_problems(manager) == [
+        (".agents/skills/agentctl-chat", "missing"),
+        (".claude/skills/agentctl-chat", "missing"),
+    ]
+    row = cast(list[dict[str, object]], report["registry"])[0]
+    assert str(row["detail"]).startswith(
+        "a chat bridge serves this registry, but .agents/skills/agentctl-chat")
+    assert "rerun" in str(row["remedy"])
+
+
+def test_doctor_accepts_both_correct_skill_shapes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Setup's shape, where one link serves both paths.
+    manager = _team(tmp_path, monkeypatch)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    target = _skill(tmp_path, "suite/skills/agentctl-chat", "agentctl-chat")
+    _link(target, tmp_path / ".agents/skills/agentctl-chat")
+    assert _skill_problems(manager) == [(".claude/skills/agentctl-chat", "missing")]
+    _link("../.agents/skills", tmp_path / ".claude/skills")
+    report = manager.doctor()
+    assert report["registry"] == []
+    assert report["clean"] is True
+    # Two real directories, each holding its own link.
+    (tmp_path / ".claude/skills").unlink()
+    _link(target, tmp_path / ".claude/skills/agentctl-chat")
+    assert _skill_problems(manager) == []
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("copy", "not-a-link"),
+    ("broken", "broken-link"),
+    ("loop", "broken-link"),
+    ("wrong", "not-the-chat-skill"),
+    ("file", "not-the-chat-skill"),
+    ("unreadable", "unreadable"),
+])
+def test_doctor_names_each_broken_chat_skill_shape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected: str,
+) -> None:
+    manager = _team(tmp_path, monkeypatch)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    agents = tmp_path / ".agents/skills/agentctl-chat"
+    if case == "copy":
+        source = _skill(tmp_path, "suite/skills/agentctl-chat", "agentctl-chat")
+        agents.mkdir(parents=True)
+        (agents / "SKILL.md").write_bytes((source / "SKILL.md").read_bytes())
+    elif case == "broken":
+        _link(tmp_path / "gone", agents)
+    elif case == "loop":
+        _link(agents, agents)
+    elif case == "wrong":
+        _link(_skill(tmp_path, "suite/skills/other", "agentctl"), agents)
+    elif case == "file":
+        notes = tmp_path / "suite/notes.md"
+        notes.parent.mkdir(parents=True)
+        notes.write_text("not a skill\n", encoding="utf-8")
+        _link(notes, agents)
+    else:
+        target = _skill(tmp_path, "suite/skills/agentctl-chat", "agentctl-chat")
+        (target / "SKILL.md").chmod(0o000)
+        _link(target, agents)
+    # The second path links through the first directory, so it earns the
+    # same verdict rather than hiding behind it.
+    _link("../.agents/skills", tmp_path / ".claude/skills")
+    try:
+        assert _skill_problems(manager) == [
+            (".agents/skills/agentctl-chat", expected),
+            (".claude/skills/agentctl-chat", expected),
+        ]
+    finally:
+        sealed = tmp_path / "suite/skills/agentctl-chat/SKILL.md"
+        if sealed.exists():
+            sealed.chmod(0o600)
+
+
+def test_doctor_owes_no_skill_for_a_registry_that_is_not_a_teams(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _team(tmp_path, monkeypatch, "registry")
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    assert _skill_problems(manager) == []
+
+
+def test_doctor_accepts_user_level_chat_skill_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _team(tmp_path, monkeypatch)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    target = _skill(tmp_path, "suite/skills/agentctl-chat", "agentctl-chat")
+    _link(target, tmp_path / "user/codex/agentctl-chat")
+    assert _skill_problems(manager) == [(".claude/skills/agentctl-chat", "missing")]
+    _link(target, tmp_path / "user/claude/agentctl-chat")
+    report = manager.doctor()
+    assert report["registry"] == []
+    assert report["clean"] is True
+    # Muse's user link covers the shared agents path just as well, so a
+    # team that runs no Codex owes no Codex link.
+    (tmp_path / "user/codex/agentctl-chat").unlink()
+    _link(target, tmp_path / "xdg/muse/skills/agentctl-chat")
+    assert _skill_problems(manager) == []
+    # The shared user directory counts on its own, since harnesses read
+    # it at user level too.
+    (tmp_path / "xdg/muse/skills/agentctl-chat").unlink()
+    _link(target, tmp_path / "user/agents/agentctl-chat")
+    assert _skill_problems(manager) == []
+
+
+def test_doctor_names_a_bad_user_link_rather_than_calling_it_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager = _team(tmp_path, monkeypatch)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    target = _skill(tmp_path, "suite/skills/agentctl-chat", "agentctl-chat")
+    _link(target, tmp_path / "user/codex/agentctl-chat")
+    _link(tmp_path / "gone", tmp_path / "user/claude/agentctl-chat")
+    assert _skill_problems(manager) == [(".claude/skills/agentctl-chat", "broken-link")]
+    row = cast(list[dict[str, object]], manager.doctor()["registry"])[0]
+    assert "user-level" in str(row["detail"])
+    assert "user/claude/agentctl-chat" in str(row["detail"])
+
+
+def test_doctor_does_not_excuse_a_bad_team_path_for_a_good_user_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A copy in the harness can shadow the user link, so doctor still
+    # names it instead of calling the team clean.
+    manager = _team(tmp_path, monkeypatch)
+    _chat_bridge(manager.registry / "bridges" / "bridge-a", None)
+    target = _skill(tmp_path, "suite/skills/agentctl-chat", "agentctl-chat")
+    _link(target, tmp_path / "user/codex/agentctl-chat")
+    _link(target, tmp_path / "user/claude/agentctl-chat")
+    agents = tmp_path / ".agents/skills/agentctl-chat"
+    agents.mkdir(parents=True)
+    (agents / "SKILL.md").write_bytes((target / "SKILL.md").read_bytes())
+    assert _skill_problems(manager) == [(".agents/skills/agentctl-chat", "not-a-link")]
+
+
 def test_harness_identity_refuses_an_ambiguous_foreground(monkeypatch: pytest.MonkeyPatch) -> None:
     def identity(pid: int) -> CustomProcessIdentity:
         return CustomProcessIdentity(

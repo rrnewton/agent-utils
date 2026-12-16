@@ -1609,7 +1609,7 @@ class Harness:
         local = str(REPO_ROOT / "py")
         environment["PYTHONPATH"] = local if not existing else local + os.pathsep + existing
         environment.update({"LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1", "HERDR_WORKSPACE_ID": "w1"})
-        for harness_name in ("CODEX", "CLAUDE"):
+        for harness_name in ("AGENTS", "CODEX", "CLAUDE"):
             environment[f"AGENTCTL_{harness_name}_SKILLS_DIR"] = str(
                 root / "skill-homes" / harness_name.lower()
             )

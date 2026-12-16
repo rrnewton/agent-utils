@@ -164,6 +164,39 @@ fn muse_config_home() -> Result<PathBuf, AgentError> {
     Ok(crate::client::account_home()?.join(".config/muse"))
 }
 
+/// The shared user-level agents directory beside each harness's own,
+/// resolved the way the installer resolves its directories — the
+/// `AGENTCTL_<NAME>_SKILLS_DIR` overrides and `XDG_CONFIG_HOME`
+/// included — so a check that accepts a user-level skill looks where
+/// an install would have put one (#3136). The shared directory earns
+/// its place because harnesses read it at user level too, and some
+/// prefer it. A directory that can't be resolved, a relative
+/// override included, is left out rather than failing the caller:
+/// doctor reports the team it can see.
+fn shared_agents_root() -> Result<PathBuf, AgentError> {
+    if let Some(value) = std::env::var_os("AGENTCTL_AGENTS_SKILLS_DIR") {
+        let root = PathBuf::from(value);
+        if !root.is_absolute() {
+            return Err(fail("agents skill directory override must be absolute"));
+        }
+        return Ok(root);
+    }
+    Ok(crate::client::account_home()?.join(".agents/skills"))
+}
+
+#[cfg_attr(test, allow(dead_code))] // tests pretend the directories
+pub(crate) fn user_skill_directories() -> Vec<(&'static str, PathBuf)> {
+    [
+        ("agents", shared_agents_root()),
+        ("codex", direct_root("codex")),
+        ("claude", direct_root("claude")),
+        ("muse", muse_config_home().map(|home| home.join("skills"))),
+    ]
+    .into_iter()
+    .filter_map(|(harness, directory)| directory.ok().map(|path| (harness, path)))
+    .collect()
+}
+
 fn muse_executable() -> Result<PathBuf, AgentError> {
     let Some(configured) = std::env::var_os("AGENTCTL_MUSE_BIN") else {
         return Ok(crate::client::resolve_harness_executable("muse")?);

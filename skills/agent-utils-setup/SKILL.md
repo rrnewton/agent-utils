@@ -344,6 +344,20 @@ Add the skill of each optional tool the owner chose (`herdr-run`, `tick-hub`, `d
 `farmd`, `pr-landing-planner`, `pr-landing-operations`). Codex reads `.agents/skills`; Claude Code reads
 `.claude/skills`. Muse manages skills through its own installer.
 
+**A team with a chat bridge also links `agentctl-chat`**
+(#3136 chat-skill-link-check). That skill is what teaches the coordinator how to answer the
+requests the bridge types into its pane, and nothing about the bridge fails when it's missing, so a
+team can run bridged for weeks with no agent able to load it. When the owner connects chat now, add
+`agentctl-chat` to the loop above; when chat is deferred, whoever connects it later adds the link
+then, before the bridge first runs, and commits it with the harness. The `.claude/skills` link
+above then serves both paths, while a harness that keeps two real directories links
+`.claude/skills/agentctl-chat` to the same skill. Linking the skill at user level instead, once per
+harness the team runs, is equally good and doctor accepts it: the shared user agents directory or Codex's or Muse's own
+covers the agents path, and Claude's covers its own. `agentctl doctor` reports a bridged team where
+either path has neither form, or holds a copy, a broken link, or another skill — a good user link
+doesn't excuse a wrong team path, which can shadow it — but it only knows a bridge discovery has
+proved, so it can't stand in for linking the skill at setup.
+
 **5.7 Harness `AGENTS.md`.** Copy `agent-utils/skills/agent-utils-setup/templates/AGENTS.md` to
 `$H/AGENTS.md`, replace every `{{PLACEHOLDER}}` from your record. Write no `CLAUDE.md`: Claude Code
 reads `AGENTS.md` natively, and Muse warns when both files exist. (Only for truly Claude-only
@@ -438,6 +452,11 @@ commit.
 Run read-only checks from `$H` and show the results:
 
 - `"$H/agent-utils/bin/agentctl" capabilities` and `"$H/agent-utils/bin/agentctl" profiles --cwd "$H"`
+- With chat configured, both chat skill paths resolve to the skill (5.6):
+  `ls -l "$H/.agents/skills/agentctl-chat" "$H/.claude/skills/agentctl-chat"` shows links, or the
+  user-level directories do where the team installs the skill there, and the linked `SKILL.md`
+  names `agentctl-chat` in its head. Doctor checks the
+  same thing once the bridge has run and registered itself, which is too late to be the only check.
 - `"$H/worktrees/wrkslots" status --all-machines` and `"$H/worktrees/wrkslots" sandbox show-config`
 - `herdr --version`
 - Tab gardening prerequisites: the profiles verify and the workspace label names the workspace

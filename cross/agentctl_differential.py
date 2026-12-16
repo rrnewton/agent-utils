@@ -4301,8 +4301,78 @@ def _chat_binding_id(
     return f"sha256:{hashlib.sha256(raw).hexdigest()}"
 
 
+def _chat_skill_links(harness: Harness, report: Report) -> None:
+    """Doctor's chat skill check (#3136): a bridged team without the
+    skill earns one row per path in both editions, in one wording, and
+    the shape setup writes is clean. No record stands in either
+    registry, so the registry findings are the whole report."""
+    common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/.agentctl")
+    case = harness.case(
+        "chat-skill-links",
+        state={"empty_environment": ["AGENTCTL_CHAT_BRIDGE_INDEX"]})
+    _pair(harness, report, case, "identity/chat-skill-unbridged", ("doctor", *common))
+    for root in (case.python_root, case.rust_root):
+        bridge = root / ".agentctl/bridges/bridge-a"
+        (bridge / "requests").mkdir(parents=True)
+        (bridge / "replies").mkdir()
+        for directory in (bridge, bridge / "requests", bridge / "replies"):
+            directory.chmod(0o700)
+        (bridge / "bridge.json").write_text(json.dumps({
+            "version": 1,
+            "config": {
+                "subscription_plugin": "fixture",
+                "channel_ids": ["spaces/example"],
+                "allowed_senders": ["users/owner"],
+                "agent_name": "coordinator",
+                "agent_label": "coordinator",
+                "outbound_enabled": False,
+                "ack_reaction": None,
+            },
+        }), encoding="utf-8")
+        (bridge / "bridge.json").chmod(0o600)
+    missing = _pair(harness, report, case, "identity/chat-skill-missing",
+                    ("doctor", *common), expected=1)
+    report.require("identity/chat-skill-missing-rows", all(
+        isinstance(document := _json(outcome), dict)
+        and [(row.get("path"), row.get("problem"))
+             for row in cast(list[dict[str, object]], document["registry"])]
+        == [(".agents/skills/agentctl-chat", "missing"),
+            (".claude/skills/agentctl-chat", "missing")]
+        for outcome in missing), f"missing={missing!r}")
+    for root in (case.python_root, case.rust_root):
+        skill = root / "suite/skills/agentctl-chat"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: agentctl-chat\ndescription: a fixture skill\n---\n\nBody.\n",
+            encoding="utf-8")
+        # User-level links alone pass: the harness already points both
+        # skill-directory overrides and XDG_CONFIG_HOME into the case.
+        for home in ("skill-homes/codex", "skill-homes/claude"):
+            (root / home).mkdir(parents=True, exist_ok=True)
+            (root / home / "agentctl-chat").symlink_to(skill)
+    _pair(harness, report, case, "identity/chat-skill-user-linked", ("doctor", *common))
+    for root in (case.python_root, case.rust_root):
+        # A broken user link is named as one, in one wording, rather
+        # than reported as a missing skill. The row carries the user
+        # path, which the harness normalises to the case root.
+        (root / "skill-homes/claude/agentctl-chat").unlink()
+        (root / "skill-homes/claude/agentctl-chat").symlink_to(root / "gone")
+    _pair(harness, report, case, "identity/chat-skill-user-broken",
+          ("doctor", *common), expected=1)
+    for root in (case.python_root, case.rust_root):
+        for home in ("skill-homes/codex", "skill-homes/claude"):
+            (root / home / "agentctl-chat").unlink()
+        skill = root / "suite/skills/agentctl-chat"
+        (root / ".agents/skills").mkdir(parents=True)
+        (root / ".agents/skills/agentctl-chat").symlink_to(skill)
+        (root / ".claude").mkdir()
+        (root / ".claude/skills").symlink_to("../.agents/skills")
+    _pair(harness, report, case, "identity/chat-skill-linked", ("doctor", *common))
+
+
 def _identity_and_rename(harness: Harness, report: Report) -> None:
     """Anchors, per-effect identity checks, rename, doctor, and cross-edition rename recovery."""
+    _chat_skill_links(harness, report)
     common = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry")
     case = harness.case("identity-rename")
     if not _start(harness, report, case, "identity/start", "--harness", "claude"):
@@ -5082,7 +5152,7 @@ def _mcp_invoke(harness: Harness, case: PairCase, payload: str) -> tuple[Outcome
         environment.update({
             "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "NO_COLOR": "1", "HERDR_WORKSPACE_ID": "w1",
         })
-        for harness_name in ("CODEX", "CLAUDE"):
+        for harness_name in ("AGENTS", "CODEX", "CLAUDE"):
             environment[f"AGENTCTL_{harness_name}_SKILLS_DIR"] = str(
                 root / "skill-homes" / harness_name.lower()
             )

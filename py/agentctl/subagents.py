@@ -33,7 +33,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import __version__, agent, launch_spec, registry_layout
+from agentctl import __version__, _chat_skill_links, agent, launch_spec, registry_layout
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -13760,6 +13760,14 @@ class ManagedAgents:
             journals = []
             registry_findings.append({"finding": "rename-journal-unreadable", "detail": str(exc)})
         journal_names = {str(name) for journal in journals for name in (journal["old"], journal["new"])}
+        # #3136: a team a bridge serves links the chat skill where
+        # its agents look for skills. Discovery proves the bridge,
+        # the same pool a chat command finds one through, so an
+        # unbridged team and a registry that isn't a team's owe
+        # nothing and pay no scan for the second of those.
+        root = _chat_skill_links.team_root(self.registry)
+        if root is not None and self._bridge_candidates():
+            registry_findings.extend(_chat_skill_links.findings(root))
         records: list[AgentRecord] = []
         if self.registry.exists():
             for other_name in self._registered_names():

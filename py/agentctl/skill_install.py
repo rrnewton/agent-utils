@@ -29,7 +29,7 @@ def _root(harness: str) -> Path:
             raise AgentDeliveryError(f"{harness} skill directory override must be absolute")
         return root
     home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    return home / {"codex": ".codex", "claude": ".claude"}[harness] / "skills"
+    return home / {"agents": ".agents", "codex": ".codex", "claude": ".claude"}[harness] / "skills"
 
 
 def _ensure_real_directory(path: Path) -> None:
@@ -116,6 +116,26 @@ def _muse_config_home() -> Path:
             raise AgentDeliveryError("XDG_CONFIG_HOME must be absolute for Muse skill installation")
         return root / "muse"
     return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".config" / "muse"
+
+
+def _user_skill_directories() -> dict[str, Path]:
+    """The shared user-level agents directory beside each harness's own,
+    resolved the way the installer resolves its directories — the
+    ``AGENTCTL_<NAME>_SKILLS_DIR`` overrides and ``XDG_CONFIG_HOME``
+    included — so a check that accepts a user-level skill looks where
+    an install would have put one (#3136). The shared directory earns
+    its place because harnesses read it at user level too, and some
+    prefer it. A directory that can't be resolved, a relative override
+    included, is left out rather than failing the caller: doctor
+    reports the team it can see."""
+    directories: dict[str, Path] = {}
+    for harness in ("agents", *HARNESSES):
+        try:
+            directories[harness] = (
+                _muse_config_home() / "skills" if harness == "muse" else _root(harness))
+        except (AgentDeliveryError, KeyError, OSError):
+            continue
+    return directories
 
 
 def _muse_executable_candidates() -> tuple[Path, ...]:

@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.32.0] - 2026-12-16
+
+### Added
+
+- `doctor` names a bridged team whose agents can't load the chat
+  skill (#3136 chat-skill-link-check). When discovery proves a chat
+  bridge serves a registry named `.agentctl`, both editions check
+  `.agents/skills/agentctl-chat` and `.claude/skills/agentctl-chat`
+  under the team root beside it, and each path that isn't a link
+  resolving to a directory whose `SKILL.md` names `agentctl-chat`
+  gets a `chat-skill-link` row under `registry` that makes the report
+  unclean. The row's `problem` separates `missing`, `not-a-link` for
+  a copy that would go stale at the next update, `broken-link`,
+  `not-the-chat-skill`, and `unreadable`, and its `remedy` names the
+  links to make. A valid user-level link covers a team path that
+  doesn't exist — the shared user agents directory or Codex's or Muse's own for the agents path,
+  Claude's for its own, resolved the way the skill installer resolves
+  them — while a bad user link is named rather than called missing
+  and a wrong team path isn't excused, since it can shadow the user
+  one. Setup's shape and two real directories are both
+  clean, an unbridged team and a registry that isn't a team's owe
+  nothing, and a bridge discovery can't see isn't covered, so the
+  setup skill now links the skill when chat is connected and verifies
+  both paths itself. Existing bridged teams with neither form will
+  read unclean until they add a link. No harness cell moves: the check
+  reads the team root and doesn't branch on a harness.
 ## [0.31.0] - 2026-12-16
 
 ### Added

@@ -39,6 +39,7 @@ use crate::error::{launch_failure_class, AdapterError, AdapterErrorKind};
 use crate::sender_header::RawSlashProvenance;
 use crate::submission::{GuardedInput, GuardedPrompt, Submission};
 
+mod chat_skill_links;
 mod cloud;
 pub(crate) use cloud::pane_views_session;
 mod control;
@@ -9178,6 +9179,11 @@ pub struct ManagedAgents<'a, A: ManagedApi + ?Sized> {
     /// registered agent, the default, so fixtures that pin this test process record no edges.
     #[cfg(test)]
     caller_ancestry: Option<Option<agent_queue::identity::Ancestry>>,
+    /// The user-level skill directories as a test pretends them (#3136);
+    /// `None` is an account with none, so a fixture never reads the real
+    /// account a test host happens to run under.
+    #[cfg(test)]
+    chat_skill_user_directories: Option<Vec<(&'static str, PathBuf)>>,
 }
 
 #[cfg(test)]
@@ -9281,6 +9287,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             launch_env_override: None,
             #[cfg(test)]
             caller_ancestry: Some(None),
+            #[cfg(test)]
+            chat_skill_user_directories: None,
         })
     }
 
@@ -9457,6 +9465,31 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 self.project_workspace_override = Some(workspace);
             }
         }
+        self
+    }
+
+    /// Each harness's user-level skill directory, for doctor's chat
+    /// skill check (#3136). Production resolves the account's own,
+    /// the way the skill installer does; a test pretends them, since
+    /// reading the real account would make a missing-skill fixture
+    /// pass on any host where somebody installed the skill.
+    fn chat_skill_user_directories(&self) -> Vec<(&'static str, PathBuf)> {
+        #[cfg(test)]
+        {
+            self.chat_skill_user_directories.clone().unwrap_or_default()
+        }
+        #[cfg(not(test))]
+        {
+            crate::skill_install::user_skill_directories()
+        }
+    }
+
+    #[cfg(test)]
+    fn with_chat_skill_user_directories(
+        mut self,
+        directories: Vec<(&'static str, PathBuf)>,
+    ) -> Self {
+        self.chat_skill_user_directories = Some(directories);
         self
     }
 
@@ -13312,6 +13345,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .iter()
             .flat_map(|journal| [journal.old.as_str(), journal.new.as_str()])
             .collect();
+        // #3136: a team a bridge serves links the chat skill where
+        // its agents look for skills. Discovery proves the bridge,
+        // the same pool a chat command finds one through, so an
+        // unbridged team and a registry that isn't a team's owe
+        // nothing and pay no scan for the second of those.
+        if let Some(root) = chat_skill_links::team_root(&self.registry) {
+            if !crate::chat_lookup::candidates_for_registry(&self.registry).is_empty() {
+                registry_findings.extend(chat_skill_links::findings(
+                    &root,
+                    &self.chat_skill_user_directories(),
+                ));
+            }
+        }
         let mut records = Vec::new();
         if self.registry.exists() {
             // Doctor must also see recordless directories (an orphan queue
@@ -36522,6 +36568,8 @@ fi
         assert!(fixture.client.closed.lock().unwrap().is_empty());
     }
 
+    /// Doctor names a bridged team whose agents can't load the chat skill (#3136).
+    mod chat_skill_links;
     /// A stranded Claude Code prompt proved taken by its pinned session's transcript (#1099).
     mod claude_stranded;
     /// Opt-in command-guard launches, alone and beside lean (#2994).
