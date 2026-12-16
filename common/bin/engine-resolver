@@ -1,4 +1,6 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S -u BASH_ENV bash
+# BASH_ENV is removed before bash starts (#3106): profile startup code must not
+# rewrite the caller PATH this launcher is required to judge.
 # TRACKED, deterministic engine resolver for repository-local tool commands.
 #
 # The paired commands (`dagrun`, `cpuset-alloc`, `tick-hub`, `pr-landing-planner`, `herdr-run`, `herdr-agent`, `herdr-subagents`, and `agentctl`) have tracked Python and Cargo-backed Rust launchers under their respective `*/bin`

@@ -1,4 +1,6 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S -u BASH_ENV bash
+# BASH_ENV is removed before bash starts (#3106): profile startup code must not
+# rewrite the caller PATH this launcher is required to judge.
 # Tracked, source-current launcher for repository-local Rust commands.
 #
 # Every public link beside this file points here. Cargo checks the real workspace dependency graph

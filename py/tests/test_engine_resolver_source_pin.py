@@ -1150,6 +1150,45 @@ def test_cargo_present_without_rustc_refuses_127_before_cargo(
     assert not cargo_log.exists()
 
 
+def test_bash_env_cannot_restore_a_stripped_toolchain(tmp_path: Path) -> None:
+    """#3106: profile startup code isn't the caller's PATH.
+
+    Bash reads BASH_ENV before a script's first line, so a profile that
+    prepends its toolchain there used to undo PATH stripping entirely.
+    The launcher then ran cargo clean and build, and a missing linker
+    answered 3 instead of the named 127. Here the hook offers a usable
+    rustc and a logging cargo, while the caller's PATH has neither.
+    """
+    root = _build_sandbox(tmp_path)
+    shim = _path_without_rust_toolchain(tmp_path)
+    toolchain = tmp_path / "profile-toolchain"
+    toolchain.mkdir()
+    _add_logging_cargo(toolchain)
+    _add_rustc_shim(
+        toolchain, "printf 'rustc 1.0.0\\nhost: x86_64-unknown-linux-gnu\\n'\n"
+    )
+    hook = tmp_path / "profile.sh"
+    hook.write_text(f'PATH="{toolchain}:$PATH"\nexport PATH\n')
+    cargo_log = tmp_path / "cargo-calls.log"
+    env = {
+        "PATH": str(shim),
+        "BASH_ENV": str(hook),
+        "AGENT_UTILS_TEST_CARGO_LOG": str(cargo_log),
+        **_without_build_overrides(),
+    }
+    probe = _run_direct(root, {"AGENT_UTILS_RS_PROBE_ONLY": "1", **env})
+    assert probe.returncode == 75, probe.stderr
+    build = _run_direct(root, env)
+    assert build.returncode == 127, build.stderr
+    assert "requires Rust compiler" in build.stderr
+    # Through the resolver too, whose own startup could otherwise hand the
+    # restored PATH onward before the Cargo launcher ever sees the caller.
+    resolved = _run_launcher(root, extra_env=env)
+    assert resolved.returncode == 127, resolved.stderr
+    assert "requires Rust compiler" in resolved.stderr
+    assert not cargo_log.exists()
+
+
 def test_broken_rustc_refuses_127_before_cargo(tmp_path: Path) -> None:
     """#2952: an unusable rustc is a named 127, not cargo's rc 3.
 

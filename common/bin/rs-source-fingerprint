@@ -1,4 +1,6 @@
-#!/usr/bin/env bash
+#!/usr/bin/env -S -u BASH_ENV bash
+# BASH_ENV is removed before bash starts (#3106): profile startup code must not
+# rewrite the caller PATH this launcher is required to judge.
 # TRACKED helper: print a deterministic fingerprint of the agent-utils Rust SOURCE tree.
 #
 # SINGLE SOURCE OF TRUTH for source<->binary provenance. The tracked rs/bin Cargo launcher uses

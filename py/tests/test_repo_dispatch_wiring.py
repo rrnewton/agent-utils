@@ -144,9 +144,20 @@ def test_tracked_rust_launchers_share_the_cargo_runner() -> None:
     """Every paired Rust command resolves through one tracked source-current launcher."""
     rust_bin = REPO_ROOT / "rs" / "bin"
     runner = rust_bin / "cargo-runner"
-    assert runner.is_file()
-    assert runner.stat().st_mode & stat.S_IXUSR
-    assert runner.read_bytes().startswith(b"#!/usr/bin/env bash\n")
+    # #3106 launcher-bash-env-toolchain: all three dispatch scripts remove
+    # BASH_ENV before bash starts, so profile startup code can't rewrite
+    # the caller PATH each one is required to judge. The exact shebang is
+    # the contract, since a plain `env bash` here would read BASH_ENV first.
+    for script in (
+        runner,
+        REPO_ROOT / "common" / "bin" / "engine-resolver",
+        REPO_ROOT / "common" / "bin" / "rs-source-fingerprint",
+    ):
+        assert script.is_file(), script
+        assert script.stat().st_mode & stat.S_IXUSR, script
+        assert script.read_bytes().startswith(
+            b"#!/usr/bin/env -S -u BASH_ENV bash\n"
+        ), script
     # wrkslotsd, wrkvizd and local-ci-hub are the tracked non-published
     # edition launchers: they ship the wrkslots, wrkviz and local-ci-hub
     # Rust editions behind WRKSLOTS_ENGINE=rust (#562),
