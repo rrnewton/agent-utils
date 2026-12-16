@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.0] - 2026-12-15
+
+### Added
+
+- In-place harness switch covers distinct local Muse, Claude, Codex and
+  agy TUI pairs in the Rust edition (#3090 agentctl-harness-switch-in-place):
+  exact token, journalled exit under the lifecycle lock, composer-draft
+  refusal, observed fresh-session capture, and the same name, pane, queue,
+  slot and chat bindings. Capture retries after the handoff under the
+  lifecycle and identity locks, with the duplicate-owner guard the start
+  path uses, so a late rollout a peer already binds isn't claimed; the
+  handoff journal moves under the live token before any owed work starts.
+  The draft refusal and exit lock also apply to plain restart and the
+  gentle team shutdown. Agy directions are fake-tested only; no real agy
+  proof exists yet.
+
 ## [0.25.1] - 2026-12-15
 
 ### Fixed

@@ -1667,7 +1667,7 @@ fn revive_after_binding_rebuilds_from_the_attached_profile() {
 }
 
 #[test]
-fn harness_switch_plan_keeps_identity_and_refuses_codex() {
+fn harness_switch_plan_keeps_identity() {
     let fixture = Fixture::new();
     write_profiles(
         &fixture,
@@ -1696,11 +1696,13 @@ fn harness_switch_plan_keeps_identity_and_refuses_codex() {
     assert_eq!(plan["pane_id"], json!(before.pane_id));
     assert_eq!(plan["to"]["harness"], "muse");
     assert_eq!(fixture.manager().load("worker").unwrap(), before);
-    let error = fixture
-        .manager()
-        .harness_switch_plan("worker", "codex-fast", &before.token)
-        .unwrap_err();
-    assert!(error.to_string().contains("Codex has no"), "{error}");
+    assert_eq!(
+        fixture
+            .manager()
+            .harness_switch_plan("worker", "codex-fast", &before.token)
+            .unwrap()["to"]["harness"],
+        "codex"
+    );
     let error = fixture
         .manager()
         .harness_switch_plan("worker", "muse-fast", "wrong")
@@ -1753,9 +1755,11 @@ fn harness_switch_applies_in_the_same_pane() {
             "worker",
             "claude-fast",
             &before.token,
+            false,
             Duration::from_secs(30),
             Duration::from_secs(30),
             true,
+            false,
         )
         .unwrap_err();
     assert!(
@@ -1777,9 +1781,11 @@ fn harness_switch_applies_in_the_same_pane() {
             "worker",
             "claude-fast",
             &before.token,
+            false,
             Duration::from_secs(30),
             Duration::from_secs(30),
             true,
+            false,
         )
         .unwrap();
     let after = fixture.manager().load("worker").unwrap();
@@ -1792,4 +1798,415 @@ fn harness_switch_applies_in_the_same_pane() {
         "{:?}",
         after.extra
     );
+}
+
+#[test]
+fn harness_switch_refuses_busy_and_draft_without_a_journal_and_locks_the_exit() {
+    let fixture = Fixture::new();
+    write_profiles(&fixture, &[("muse-fast", "muse", &["--yolo"])]);
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: strings(&["--yolo"]),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    fixture
+        .client
+        .started
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .client
+        .exit_to_shell
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let before = fixture.manager().load("worker").unwrap();
+    let journal = fixture
+        .root
+        .join("registry/.restarts")
+        .join(format!("{}.json", before.token));
+    let switch = |fixture: &Fixture| {
+        fixture.manager().harness_switch(
+            "worker",
+            "muse-fast",
+            &before.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+    };
+    // Codex restores an interrupted queue into its composer, so a draft
+    // there is real input `/exit` would be glued onto.
+    *fixture.client.screen.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} half-typed operator note\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let error = switch(&fixture).unwrap_err();
+    assert!(error.to_string().contains("not idle"), "{error}");
+    assert!(!journal.exists(), "busy refusal left {journal:?}");
+    *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+    let error = switch(&fixture).unwrap_err();
+    assert!(error.to_string().contains("composer draft"), "{error}");
+    assert!(
+        !error.to_string().contains("half-typed"),
+        "draft quoted: {error}"
+    );
+    assert!(!journal.exists(), "draft refusal left {journal:?}");
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run == "/exit"),
+        "a refusal typed /exit"
+    );
+    assert_eq!(fixture.manager().load("worker").unwrap(), before);
+    // The lifecycle lock, which every managed send holds while typing,
+    // is held when `/exit` goes into the pane.
+    let locked = Arc::new(std::sync::Mutex::new(None));
+    let probe = Arc::clone(&locked);
+    let lock_path = fixture.root.join("registry/locks/worker.lock");
+    *fixture.client.on_run.lock().unwrap() = Some(Box::new(move |text: &str| {
+        if text == "/exit" {
+            let file = agent::open_private_lock(&lock_path, "test lifecycle lock").unwrap();
+            *probe.lock().unwrap() = Some(FileExt::try_lock_exclusive(&file).is_err());
+        }
+    }));
+    *fixture.client.screen.lock().unwrap() = Some(
+        "\u{2022} done\n\n\u{bb} Ask Codex to do anything\n\n  model \u{b7} /work\n".to_owned(),
+    );
+    let rule = "\u{2500}".repeat(40);
+    *fixture.client.screen_after_run.lock().unwrap() = Some(format!(
+        "fresh\n{rule}\n\u{276f}\n{rule}\nmodel-a-preview \u{b7} xhigh \u{b7} /work \u{b7} YOLO\n"
+    ));
+    let result = switch(&fixture).unwrap();
+    assert_eq!(*locked.lock().unwrap(), Some(true), "exit was unlocked");
+    let after = fixture.manager().load("worker").unwrap();
+    assert_eq!(after.harness, "muse", "{result}");
+    assert_eq!(after.pane_id, before.pane_id);
+}
+
+fn switch_to_capture_slot(
+    target: &str,
+    mode: &str,
+    slot: bool,
+) -> (Fixture, AgentRecord, Value, AgentRecord) {
+    let fixture = Fixture::new();
+    let profile = format!("{target}-fast");
+    write_profiles(
+        &fixture,
+        &[(
+            profile.as_str(),
+            target,
+            if target == "codex" {
+                &["--yolo"]
+            } else {
+                &["--dangerously-skip-permissions"]
+            },
+        )],
+    );
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                harness: "muse".to_owned(),
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let rule = "\u{2500}".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "old\n{rule}\n\u{276f}\n{rule}\nmodel-a-preview \u{b7} xhigh \u{b7} /work \u{b7} YOLO\n"
+    ));
+    for flag in [
+        &fixture.client.started,
+        &fixture.client.custom_alive,
+        &fixture.client.exit_to_shell,
+    ] {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let ids = [
+        "11111111-1111-4111-8111-111111111111",
+        "22222222-2222-4222-8222-222222222222",
+    ];
+    let held = |count: usize| -> Vec<PathBuf> {
+        ids[..count]
+            .iter()
+            .map(|id| {
+                if target == "codex" {
+                    let dir = fixture.root.join("sessions/2026/12/15");
+                    fs::create_dir_all(&dir).unwrap();
+                    let path = dir.join(format!("rollout-2026-12-15T00-00-00-{id}.jsonl"));
+                    fs::write(
+                        &path,
+                        format!(
+                            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{}\"}}}}\n",
+                            fixture.root.display()
+                        ),
+                    )
+                    .unwrap();
+                    path
+                } else {
+                    let dir = fixture.root.join("antigravity-cli/conversations");
+                    fs::create_dir_all(&dir).unwrap();
+                    let path = dir.join(format!("{id}.db"));
+                    fs::write(&path, "").unwrap();
+                    path
+                }
+            })
+            .collect()
+    };
+    match mode {
+        "reported" => {}
+        "held" | "duplicate" | "absent" | "late" | "late-peer" => {
+            fixture
+                .client
+                .report_session
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            crate::subagents::revive::pretend_held_files(Some(held(match mode {
+                "held" => 1,
+                "duplicate" => 2,
+                _ => 0,
+            })));
+            if mode.starts_with("late") {
+                // Codex writes its rollout only once a turn runs: the
+                // held set is empty through launch and gains it when
+                // the handoff prompt goes in.
+                let late = held(1);
+                *fixture.client.on_run.lock().unwrap() = Some(Box::new(move |text: &str| {
+                    if text.contains("[agentctl harness switch]") {
+                        crate::subagents::revive::pretend_held_files(Some(late.clone()));
+                    }
+                }));
+                if mode == "late-peer" {
+                    fixture
+                        .manager()
+                        .start(
+                            "peer",
+                            &fixture.root,
+                            StartOptions {
+                                harness: "muse".to_owned(),
+                                ..StartOptions::default()
+                            },
+                        )
+                        .unwrap();
+                    let mut peer = fixture.manager().load("peer").unwrap();
+                    peer.harness = target.to_owned();
+                    peer.adapter = "herdr".to_owned();
+                    peer.nested = None;
+                    peer.harness_identity = peer.custom_process_identity.take();
+                    peer.launch_spec = None;
+                    peer.resume = None;
+                    peer.session_agent = None;
+                    peer.session_value = None;
+                    peer.goal_session_id = None;
+                    peer.native_session = Some(NativeSession::new(
+                        target,
+                        "11111111-1111-4111-8111-111111111111",
+                        "observed",
+                    ));
+                    fixture.manager().save(&peer).unwrap();
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+    if slot {
+        let mut record = fixture.manager().load("worker").unwrap();
+        record.paused = true;
+        fixture.manager().save(&record).unwrap();
+    }
+    let before = fixture.manager().load("worker").unwrap();
+    let result = fixture.manager().harness_switch(
+        "worker",
+        &profile,
+        &before.token,
+        false,
+        Duration::from_secs(30),
+        Duration::from_secs(30),
+        true,
+        false,
+    );
+    crate::subagents::revive::pretend_held_files(None);
+    let result = result.unwrap_or_else(|error| panic!("{target}/{mode}: {error}"));
+    let after = fixture.manager().load("worker").unwrap();
+    (fixture, before, result, after)
+}
+
+fn switch_to_capture(target: &str, mode: &str) -> (Fixture, AgentRecord, Value, AgentRecord) {
+    switch_to_capture_slot(target, mode, false)
+}
+
+fn assert_switch_capture(target: &str) {
+    for mode in ["reported", "held", "duplicate", "absent"] {
+        let (fixture, before, result, after) = switch_to_capture(target, mode);
+        assert_eq!(after.harness, target, "{mode}: {result}");
+        assert_eq!(after.pane_id, before.pane_id, "{mode}");
+        let marker = result["harness_switch"]["session"].as_str().unwrap();
+        let selectors = [
+            after.resume.as_deref(),
+            after.native_session.as_ref().map(|n| n.value.as_str()),
+            after.session_value.as_deref(),
+            after.goal_session_id.as_deref(),
+            after
+                .launch_spec
+                .as_ref()
+                .and_then(|spec| spec["native_session"]["value"].as_str()),
+        ];
+        assert!(
+            selectors.iter().all(|value| *value != Some(marker)),
+            "{target}/{mode}: marker {marker} in {selectors:?}"
+        );
+        match mode {
+            "reported" | "held" => {
+                let native = after.native_session.as_ref().expect("captured session");
+                assert_eq!(native.agent, target, "{mode}");
+                assert_eq!(native.source, "observed", "{mode}");
+                if mode == "held" {
+                    assert_eq!(native.value, "11111111-1111-4111-8111-111111111111");
+                }
+            }
+            "duplicate" => {
+                assert!(after.native_session.is_none(), "{after:?}");
+                assert_eq!(
+                    after.extra["native_session_unknown"]["candidates"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    2
+                );
+            }
+            _ => {
+                assert!(after.native_session.is_none(), "{after:?}");
+                assert!(after.resume.is_none());
+                // The next revive of a sessionless record, pinned down
+                // rather than guessed from a light read.
+                fixture
+                    .client
+                    .dead_panes
+                    .lock()
+                    .unwrap()
+                    .insert(after.pane_id.clone().unwrap());
+                fixture
+                    .client
+                    .started
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                fixture
+                    .client
+                    .custom_alive
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                let plan = fixture
+                    .manager()
+                    .revive("worker", true, Some(&after.token), TIMEOUT)
+                    .unwrap();
+                assert!(
+                    result["warnings"].to_string().contains("bind-session"),
+                    "{target}: {result}"
+                );
+                assert_eq!(plan["action"], "blocked", "{target}: {plan}");
+                assert!(
+                    plan["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("no native conversation"),
+                    "{target}: {plan}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn harness_switch_captures_codex_target_sessions() {
+    assert_switch_capture("codex");
+}
+
+#[test]
+fn harness_switch_captures_agy_target_sessions() {
+    assert_switch_capture("agy");
+}
+
+#[test]
+fn harness_switch_handoff_journal_is_reachable_by_the_live_token() {
+    // A paused record refuses the handoff send, so the switch finishes
+    // the harness and owes the notice. The journal must move under the
+    // live record's token, or no rerun can find it.
+    let (fixture, before, result, after) = switch_to_capture_slot("codex", "reported", true);
+    let notes = result["notes"].to_string();
+    assert!(notes.contains("handoff notice not queued"), "{result}");
+    assert!(notes.contains("--expected-token"), "{result}");
+    assert!(after.extra.contains_key("harness_switch"));
+    let restarts = fixture.root.join("registry/.restarts");
+    assert!(!restarts.join(format!("{}.json", before.token)).exists());
+    let journal = restarts.join(format!("{}.json", after.token));
+    assert!(journal.exists(), "no journal under the live token");
+    // The owed work goes away, and the named rerun finishes cleanly
+    // without reviving the live harness again.
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.paused = false;
+    fixture.manager().save(&record).unwrap();
+    let result = fixture
+        .manager()
+        .harness_switch(
+            "worker",
+            "codex-fast",
+            &after.token,
+            false,
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            true,
+            false,
+        )
+        .unwrap();
+    assert_eq!(
+        result["action"], "harness-switch-handoff-retried",
+        "{result}"
+    );
+    assert_eq!(result["notes"], json!([]), "{result}");
+    assert!(!journal.exists());
+    let done = fixture.manager().load("worker").unwrap();
+    assert!(!done.extra.contains_key("harness_switch"));
+    assert_eq!(done.token, after.token);
+    assert_eq!(done.pane_id, before.pane_id);
+}
+
+#[test]
+fn harness_switch_late_rollout_captures_only_when_unbound() {
+    let (_, _, _, after) = switch_to_capture("codex", "late");
+    assert_eq!(
+        after.native_session.as_ref().map(|n| n.value.as_str()),
+        Some("11111111-1111-4111-8111-111111111111"),
+        "the post-handoff retry didn't capture the late rollout"
+    );
+    let (_, _, result, after) = switch_to_capture("codex", "late-peer");
+    assert!(
+        after.native_session.is_none(),
+        "a peer's session was bound: {after:?}"
+    );
+    assert!(
+        after.extra["native_session_unknown"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("already bound"),
+        "{after:?}"
+    );
+    assert!(result["warnings"].to_string().contains("bind-session"));
 }

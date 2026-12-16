@@ -123,6 +123,12 @@ impl HarnessAdapter for Codex {
         Some(Ok((values, rest.to_vec())))
     }
 
+    /// Codex mints a fresh conversation itself; anchor captures the
+    /// observed session from Herdr or held files after launch.
+    fn fresh_arguments(&self, rest: Vec<String>, _conversation: &str) -> Option<Vec<String>> {
+        Some(rest)
+    }
+
     fn replay_arguments(&self, rest: Vec<String>, conversation: &str) -> Vec<String> {
         let mut arguments = vec!["resume".to_owned(), conversation.to_owned()];
         arguments.extend(rest);
@@ -1159,7 +1165,10 @@ mod tests {
             assert!(!idle_composer(screen), "{name}: {screen:?}");
             assert_eq!(Codex.settle_herdr_state("unknown", screen), None, "{name}");
         }
-        // Herdr's own verdict stands whenever it has one.
+        // Herdr's own verdict stands whenever it has one. The native
+        // status path corrects a title-only working verdict only with
+        // Herdr's explanation in hand (#3090); a relay screen has no
+        // such check, so it never overrides working here.
         assert_eq!(Codex.settle_herdr_state("working", idle), None);
     }
 

@@ -1149,10 +1149,35 @@ it only reports records without a profile (owner rule 257).
 
 ### Cross-harness switch (#3090 agentctl-harness-switch-in-place)
 
-- **Claude Code and Muse**: Rust plan only, either direction, exact
-  token and local interactive pane. Apply is not implemented.
-- **Codex**: none — agentctl cannot choose or prove a fresh conversation.
-- **Unknown TUI and headless**: none.
+- **Muse, Claude Code, Codex and agy**: supported in the Rust edition
+  for distinct local interactive Herdr panes, through
+  `restart NAME --switch-profile PROFILE --expected-token TOKEN`
+  (`--dry-run` prints the plan and changes nothing). The name, pane, tab,
+  queue, slot, edges and chat bindings survive by former-token succession,
+  while the target starts a fresh conversation with a handoff. Only Claude
+  Code gets an assigned session id; the others launch with empty selectors
+  and capture the session Herdr or the held files report, so no invented
+  conversation is ever recorded. The lifecycle lock covers the final idle
+  proof through the bare shell, and a composer draft in a Muse, Claude
+  Code or Codex pane refuses before anything is typed (agy draws no
+  composer this read knows, and background panels are named only for
+  Muse). `--when-idle`, `--discard-queued-input` and
+  `--stop-background-tasks` mean what they mean for a restart, and a
+  refusal before typing leaves no journal, and an owed handoff moves its
+  journal under the live token with the rerun named. A target profile
+  naming environment variables refuses, because a same-pane launch can't
+  inject them, and Claude Code targets need workspace trust proved before
+  the old harness exits. Capture retries after the handoff, since Codex
+  writes its rollout only once a turn runs; a still-absent session warns
+  that the next revive blocks until `bind-session` names it. Disposable
+  real proofs cover Muse to Claude Code, Codex to Muse, and Muse to
+  Codex with an observed Codex session, each in the same pane and tab. Agy
+  had no binary or documented installer on the proving host, so its
+  directions are unproved in reality and rest on reported, held,
+  duplicate-held and absent fake capture tests.
+- **Unknown TUI, headless, cloud, tmux, relay and adopted foreign panes**:
+  none, refused by name. The Python edition refuses `--switch-profile`,
+  because it has no same-pane reuse.
 
 ### Effort control
 

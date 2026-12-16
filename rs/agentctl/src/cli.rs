@@ -2063,7 +2063,7 @@ struct Restart {
     /// Relaunch from the launch profile's current definition (argv, environment, model, reasoning effort), keeping the conversation, queue and token. A plain restart already rebuilds this way through its revive (#1928); this flag additionally rewrites the recorded launch before the harness exits. Checked before the harness exits; refused when the profile now names another harness or mode
     #[arg(long, conflicts_with = "team")]
     refresh_profile: bool,
-    /// Plan switching this pane to PROFILE's harness in place, changing nothing (#3090); Muse and Claude only in this slice, and --dry-run is required
+    /// Switch this pane to PROFILE's harness in place (#3090): distinct local interactive Muse, Claude, Codex or agy panes keep their name, pane, tab, queue, slot and chat bindings, and the target starts a fresh conversation with a handoff. The exact --expected-token is required, --dry-run only prints the plan, and --when-idle, --discard-queued-input and --stop-background-tasks mean what they mean for a restart
     #[arg(long, value_name = "PROFILE", conflicts_with_all = ["team", "refresh_profile"], requires = "expected_token")]
     switch_profile: Option<String>,
     /// Print the harness-switch plan without exiting or changing anything (default: perform the restart)
@@ -8622,9 +8622,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             name,
                             profile,
                             value.expected_token.as_deref().expect("token"),
+                            value.when_idle,
                             Duration::from_secs_f64(value.wait_idle),
                             Duration::from_secs_f64(value.startup_timeout),
                             value.stop_background_tasks,
+                            value.discard_queued_input,
                         )?
                     }
                 } else {

@@ -7745,7 +7745,10 @@ const DRAFT_SWEEP_AGE: Duration = Duration::from_secs(60);
 /// recognised, the draft it holds, and the draft's first line (#1546).
 /// Muse has no generic `composer_view`; its draft comes from the Muse
 /// editor reader, so a Muse pane is visible to the sweep like any other.
-fn editor_draft(harness: &str, screen: &str) -> (bool, Option<crate::stale_draft::Draft>, String) {
+pub(crate) fn editor_draft(
+    harness: &str,
+    screen: &str,
+) -> (bool, Option<crate::stale_draft::Draft>, String) {
     if harness == "muse" {
         let plain = crate::harness_tui::plain(screen);
         let readable = crate::client::muse_screen_has_composer(&plain);

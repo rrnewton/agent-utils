@@ -2655,6 +2655,22 @@ pub(super) fn check_queued_ui_input(
     )))
 }
 
+/// A composer draft is not queued UI input, but `/exit` would be
+/// glued onto it and Enter would submit both (#3090). The watcher
+/// sweep's reader recognises Muse, Claude Code and Codex composers;
+/// agy draws no composer this read knows, and an unrecognised screen
+/// names no draft. A person's draft is described, never quoted.
+fn check_composer_draft(agent_name: &str, harness: &str, screen: &str) -> Result<()> {
+    let (_, draft, _) = crate::agent_watch::editor_draft(harness, screen);
+    match draft {
+        Some(draft) => Err(fail(format!(
+            "'{agent_name}' has an unsubmitted composer draft ({}), and exiting would submit it with /exit attached; submit or clear the draft first; nothing was exited",
+            draft.describe()
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// What an exit recorded before it typed `/exit`: queued UI inputs an
 /// explicit discard dropped, and — for a restart, `Some` — the
 /// background panel items an explicit `--stop-background-tasks`
@@ -4049,6 +4065,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map(|native| native.value.as_str())
             .or(record.resume.as_deref());
         let native = revive_conversation(old, pinned)?;
+        // A fresh harness that doesn't assign ids launches with no
+        // selectors (#3090), so its candidate names only what capture
+        // observed after launch — or nothing yet. The marker id is the
+        // attempt's identity, never a conversation to verify against.
+        let observed_fresh = fresh_revive(old).is_some()
+            && !crate::harness::adapter(&old.harness)
+                .is_some_and(|adapter| adapter.assigns_session_id());
+        let selectors_match =
+            if observed_fresh {
+                record.native_session.as_ref().is_none_or(|session| {
+                    session.agent == old.harness && session.source == "observed"
+                }) && record.resume.as_deref().is_none_or(|resume| {
+                    record
+                        .native_session
+                        .as_ref()
+                        .is_some_and(|session| session.value == resume)
+                })
+            } else {
+                record.resume.as_deref() == Some(&native.value)
+                    && record.native_session.as_ref().is_some_and(|session| {
+                        session.agent == native.agent && session.value == native.value
+                    })
+            };
         // A candidate launched by a refreshing revive carries the profile's
         // current policy, not the old generation's (#1928).
         let refreshed = if old.profile.is_some() && old.launch_spec.is_some() {
@@ -4125,10 +4164,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 && self.slot_project_matches(record, old)
                 && record.slot_isolation == old.slot_isolation
                 && record.extra.get("project_box") == old.extra.get("project_box")
-                && record.resume.as_deref() == Some(&native.value)
-                && record.native_session.as_ref().is_some_and(|session| {
-                    session.agent == native.agent && session.value == native.value
-                })
+                && selectors_match
             {
                 return Ok(true);
             }
@@ -5129,6 +5165,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         // Idle twice, seconds apart: Herdr status flaps.
         std::thread::sleep(Duration::from_secs(3));
+        // The agent's lifecycle lock covers the final proof through the
+        // bare shell (#3090). Every managed send and drain holds it
+        // while typing, so no concurrent send can land between the
+        // idle proof and `/exit`. It isn't taken for the idle wait
+        // above, because a queued prompt must still be able to drain
+        // while `--when-idle` waits.
+        let _lock = self.lock(agent_name)?;
         let (stayed, detail) = idle(self)?;
         if !stayed {
             return Err(fail(format!(
@@ -5155,6 +5198,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             discard_queued_input,
             &mut notes.discarded_queued_input,
         )?;
+        check_composer_draft(agent_name, harness, &screen)?;
         // Same screen, same moment: the panel items this exit stops,
         // for a restart (the gentle shutdown captures none).
         if let Some(stopped) = notes.stopped_background_items.as_mut() {
@@ -5263,7 +5307,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent {agent_name:?} was replaced since it was read; nothing changed"
             )));
         }
-        if record.agentcloud.is_some() || record.mode != "interactive" {
+        if record.agentcloud.is_some()
+            || record.mode != "interactive"
+            || !matches!(record.adapter.as_str(), "herdr" | "herdr-pane")
+            || record.backend != "herdr"
+        {
             return Err(fail(
                 "harness switch supports a local interactive pane only",
             ));
@@ -5283,12 +5331,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if profile.cloud.is_some() || profile.mode != "interactive" {
             return Err(fail("target profile must name a local interactive harness"));
         }
-        if !matches!(
-            (record.harness.as_str(), profile.harness.as_str()),
-            ("muse", "claude") | ("claude", "muse")
-        ) {
+        const TUI: [&str; 4] = ["muse", "claude", "codex", "agy"];
+        if !TUI.contains(&record.harness.as_str())
+            || !TUI.contains(&profile.harness.as_str())
+            || record.harness == profile.harness
+        {
             return Err(fail(format!(
-                "harness switch slice supports muse to claude and claude to muse, not {:?} to {:?}; Codex has no agentctl-chosen fresh conversation, so it needs observed-session capture first",
+                "harness switch supports distinct local TUI pairs among muse, claude, codex and agy, not {:?} to {:?}",
                 record.harness, profile.harness
             )));
         }
@@ -5309,21 +5358,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                       "monitors", "session crons", "goal session"],
             "conversation": "fresh with handoff brief",
             "token": "new generation; old token kept in former_tokens",
-            "apply": "not in this slice; restart journal must carry target profile and fresh session before exit",
+            "apply": "rerun without --dry-run; the journal carries the target profile and old record before exit",
         }))
     }
 
     /// Apply a cross-harness switch (#3090). The journal is
     /// written before exit; bare revive and restart refuse it while the
     /// record still names the old harness.
+    #[allow(clippy::too_many_arguments)]
     pub fn harness_switch(
         &self,
         name: &str,
         profile_name: &str,
         expected: &str,
+        when_idle: bool,
         wait_idle: Duration,
         startup_timeout: Duration,
         stop_background: bool,
+        discard_queued_input: bool,
     ) -> Result<Value> {
         let pending = journals(&self.registry)?
             .into_iter()
@@ -5341,7 +5393,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent was replaced since it was read; nothing changed",
             ));
         }
-        let journal_path = self
+        let mut journal_path = self
             .registry
             .join(".restarts")
             .join(format!("{}.json", record.token));
@@ -5360,6 +5412,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if prior.is_none() && journals(&self.registry)?.iter().any(|j| j.name == name) {
             return Err(fail("a revive is already pending; finish it first"));
         }
+        let handoff_pending = prior.as_ref().is_some_and(|doc| doc["phase"] == "handoff");
         let pane = record
             .pane_id
             .clone()
@@ -5455,22 +5508,40 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 &json!({
                 "schema":"agentctl-restart/v1","name":name,"token":record.token,
                 "session":fresh,"phase":phase,"discarded_queued_input":notes.discarded_queued_input,"stopped_background_items":notes.stopped_background_items,"harness_switch":switch,
-                "started_at": unix_seconds()}),
+                "old_record": serde_json::to_value(&record).unwrap_or_default(), "started_at": unix_seconds()}),
             )
         };
         if !record.extra.contains_key("harness_switch") {
-            let mut notes = ExitNotes::default();
+            let mut notes = ExitNotes {
+                discarded_queued_input: Vec::new(),
+                stopped_background_items: Some(Vec::new()),
+            };
             write("planned", &notes)?;
             if self.revive_liveness(&record) != ProcessLiveness::Dead {
-                self.exit_to_shell_stopping(
+                // A refusal before anything is typed (busy, queued UI
+                // input, a composer draft, background items) changes
+                // nothing, so the planned journal doesn't fence bare
+                // revive and plain restart after it (#3090). Once the
+                // exit is journalled at `exiting`, the journal stays.
+                let typing = std::cell::Cell::new(false);
+                let exited = self.exit_to_shell_stopping(
                     &record,
-                    false,
+                    when_idle,
                     wait_idle,
                     stop_background,
-                    false,
+                    discard_queued_input,
                     &mut notes,
-                    &|n| write("exiting", n),
-                )?;
+                    &|n| {
+                        typing.set(true);
+                        write("exiting", n)
+                    },
+                );
+                if let Err(error) = exited {
+                    if !typing.get() {
+                        let _ = fs::remove_file(&journal_path);
+                    }
+                    return Err(error);
+                }
                 write("exited", &notes)?;
             }
             if let Some(id) = if record.anchors_with_harness_identity() {
@@ -5482,7 +5553,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             self.save(&target)?;
         }
-        if journals(&self.registry)?.iter().any(|j| j.name == name) {
+        if handoff_pending {
+            // The harness already runs in the pane; only the slot
+            // rebind or handoff is owed, so nothing is revived again.
+        } else if journals(&self.registry)?.iter().any(|j| j.name == name) {
             // Our own revive journal: revive_with_mode resumes it.
         } else {
             let (plan, _) = self.preflight_revive(&target, startup_timeout, None)?;
@@ -5492,20 +5566,48 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 ));
             }
         }
-        let mut result = self.revive_with_mode(
-            name,
-            false,
-            Some(&record.token),
-            startup_timeout,
-            false,
-            false,
-            None,
-        )?;
+        let mut result = if handoff_pending {
+            json!({"name": name, "action": "harness-switch-handoff-retried"})
+        } else {
+            self.revive_with_mode(
+                name,
+                false,
+                Some(&record.token),
+                startup_timeout,
+                false,
+                false,
+                None,
+            )?
+        };
         let new = self.load(name)?;
         if new.pane_id.as_deref() != Some(&pane) {
             return Err(fail(
                 "switch revive landed in another pane; journal remains",
             ));
+        }
+        if !handoff_pending {
+            // The revive minted a new token, so move the journal under
+            // it before any owed work starts. A crash during the
+            // rebind or handoff then leaves the same reachable rerun a
+            // returned error does, and success deletes it below. A
+            // journal this call just wrote that won't read back is an
+            // error, never a rerun printed over nothing.
+            let retry = self
+                .registry
+                .join(".restarts")
+                .join(format!("{}.json", new.token));
+            if retry != journal_path {
+                let bytes = fs::read(&journal_path).map_err(|error| {
+                    fail(format!("switch journal could not be read back: {error}"))
+                })?;
+                let mut doc: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                    fail(format!("switch journal could not be parsed: {error}"))
+                })?;
+                doc["phase"] = json!("handoff");
+                agent::atomic_json(&retry, &doc)?;
+                let _ = fs::remove_file(&journal_path);
+                journal_path = retry;
+            }
         }
         if let Some(tab) = &new.tab_id {
             let _ = self.client.rename_tab(tab, name);
@@ -5530,7 +5632,53 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         ) {
             notes.push(format!("handoff notice not queued: {e}"));
         }
-        let _ = fs::remove_file(&journal_path);
+        if notes.is_empty() {
+            let mut done = self.load(name)?;
+            done.extra.remove("harness_switch");
+            self.save(&done)?;
+            let _ = fs::remove_file(&journal_path);
+        } else {
+            notes.push(format!(
+                "rerun `agentctl restart {name} --switch-profile {profile_name} --expected-token {}` to finish the owed handoff",
+                token_marker(&new.token)
+            ));
+        }
+        // Some harnesses name their conversation only once a turn
+        // runs: a real fresh Codex had no rollout at launch and one by
+        // the handoff. Retry held capture before judging it absent.
+        {
+            // The post-brief precedent (#916, #2731): the lifecycle
+            // and identity locks cover reload, capture, the
+            // duplicate-owner guard and the save, so a peer's rollout
+            // is never bound and no concurrent claim or record change
+            // is lost under a stale copy.
+            let _lifecycle = self.lock(name)?;
+            let mut live = self.load(name)?;
+            if live.native_session.is_none() && !live.extra.contains_key(NATIVE_SESSION_UNKNOWN) {
+                if let Ok(_identity_lock) = self.identity_lock() {
+                    let before = live.clone();
+                    if let Some(warning) = capture_held_session(&mut live) {
+                        eprintln!("agentctl: warning: {warning}");
+                    }
+                    if let Some(warning) = self.guard_duplicate_capture(&mut live, &before) {
+                        eprintln!("agentctl: warning: {warning}");
+                    }
+                    if live.native_session.is_some()
+                        || live.extra.contains_key(NATIVE_SESSION_UNKNOWN)
+                    {
+                        self.save(&live)?;
+                    }
+                }
+            }
+        }
+        // An absent capture isn't a failed switch, but the next revive
+        // of a sessionless record blocks by name. Say so now, while the
+        // operator can still bind the session the pane is running.
+        if self.load(name)?.native_session.is_none() {
+            result["warnings"] = json!([format!(
+                "no native session was captured for {name}; its next revive will block until `agentctl bind-session {name} <id>` names the running conversation"
+            )]);
+        }
         result["harness_switch"] = switch;
         result["pane_id"] = json!(pane);
         result["notes"] = json!(notes);
@@ -6666,12 +6814,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         candidate.goal_command = None;
         candidate.goal_messages.clear();
         candidate.goal_message_id = None;
-        candidate.resume = Some(plan.native.value.clone());
-        candidate.native_session = Some(NativeSession::new(
-            &plan.native.agent,
-            &plan.native.value,
-            "asserted",
-        ));
+        let observed_fresh = fresh_revive(&record).is_some()
+            && !crate::harness::adapter(&candidate.harness).is_some_and(|a| a.assigns_session_id());
+        candidate.resume = (!observed_fresh).then(|| plan.native.value.clone());
+        candidate.native_session = (!observed_fresh)
+            .then(|| NativeSession::new(&plan.native.agent, &plan.native.value, "asserted"));
         // A healed slot project (#1140) replaces the self-referential
         // recording in the new generation and its launch spec.
         if let Some(healed) = &plan.healed_slot_project {
@@ -6705,7 +6852,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot_project: candidate.slot_project.as_deref(),
             slot_isolation: candidate.slot_isolation.as_deref(),
             workspace_label: previous_label.as_deref(),
-            native_session: Some((&plan.native.value, "asserted")),
+            native_session: (!observed_fresh).then_some((&plan.native.value, "asserted")),
         })?);
         if candidate.args_override.is_some() {
             if let Some(spec) = candidate

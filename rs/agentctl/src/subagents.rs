@@ -7994,7 +7994,7 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<bool> {
         if self.record.harness != "codex"
-            || info.status != "unknown"
+            || !matches!(info.status.as_str(), "unknown" | "working")
             || info.agent.as_deref() != Some("codex")
             || Some(info.pane_id.as_str()) != self.record.pane_id.as_deref()
         {
@@ -8078,6 +8078,18 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
             }
             if self.record.adapter == "herdr-relay" {
                 return self.relay_pane_info(info);
+            }
+            // A proof that can't run keeps Herdr's verdict (#3090):
+            // status used to just report working, and an unreadable
+            // screen or recipient isn't evidence either way.
+            if self.record.harness == "codex"
+                && matches!(info.status.as_str(), "unknown" | "working")
+                && self
+                    .codex_idle_ready_with_runtime(&info, &agent::SystemRuntime::default())
+                    .unwrap_or(false)
+            {
+                info.reported_status = Some(info.status.clone());
+                info.status = "idle".to_owned();
             }
             if self.uses_muse_composer() {
                 self.verify_muse_process(pane_id)?;

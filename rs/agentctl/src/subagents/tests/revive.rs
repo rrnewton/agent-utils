@@ -5934,7 +5934,11 @@ fn a_fresh_revive_reproves_the_stale_report_not_the_fresh_session() {
     // discovery, and a fresh mark then chose another conversation.
     // Re-proving the presentation before launch with the fresh id as
     // the pin made the snapshot compare the report with that id and
-    // refuse its own proof; the proved report is the pin.
+    // refuse its own proof; the proved report is the pin. Muse mints
+    // its own conversation (#3090 agentctl-harness-switch-in-place),
+    // so the fresh mark is only the attempt's identity: when the new
+    // pane reports and holds nothing, no selector may carry the marker
+    // or the stale report it replaced.
     let (fixture, mut old) = recoverable("muse", false);
     no_sessions(&mut old);
     old.pane_reported_by_agentctl = true;
@@ -5970,8 +5974,24 @@ fn a_fresh_revive_reproves_the_stale_report_not_the_fresh_session() {
         .unwrap();
     assert_eq!(result["revived"], true, "{result}");
     let revived = fixture.manager().load("worker").unwrap();
-    assert_eq!(revived.native_session.unwrap().value, fresh);
-    assert_eq!(revived.resume.as_deref(), Some(fresh.as_str()));
+    assert!(revived.native_session.is_none(), "{revived:?}");
+    assert!(revived.resume.is_none());
+    let selectors = [
+        revived.resume.as_deref(),
+        revived.native_session.as_ref().map(|n| n.value.as_str()),
+        revived.session_value.as_deref(),
+        revived.goal_session_id.as_deref(),
+        revived
+            .launch_spec
+            .as_ref()
+            .and_then(|spec| spec["native_session"]["value"].as_str()),
+    ];
+    assert!(
+        selectors
+            .iter()
+            .all(|value| *value != Some(fresh.as_str()) && *value != Some(stale)),
+        "marker {fresh} or stale {stale} in {selectors:?}"
+    );
 }
 
 #[test]
