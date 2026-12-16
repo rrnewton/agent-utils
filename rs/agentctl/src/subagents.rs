@@ -18237,14 +18237,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         agent::pending_prompts(&queue)
     }
 
-    /// Drain every interactive agent's pending queue once, bounded per agent
+    /// Drain every interactive agent's queue once, bounded per agent
     /// (#804 agentctl-queue-only-drain): a queued prompt is typed at once when its
     /// agent is idle, and at the next tool boundary when a Muse or Claude Code
-    /// agent is working (deliver-while-working). With `check_only`, nothing is
-    /// typed and the rows only report. Each row names the agent, how many were
-    /// queued and typed, how many remain, and the oldest prompt's age in seconds;
-    /// `stale` marks a remainder older than `stale`. Headless agents are left to
-    /// their own wake path. This is the one drain both watchers run.
+    /// agent is working (deliver-while-working). A queue holding only `inflight/`
+    /// items is drained too (#1434 inflight-only-queue-recovery), because recovery
+    /// runs inside the drain: a dead claimant's item is quarantined as possibly
+    /// submitted and never retyped, a live claim is left to its owner, and an item
+    /// whose stamps prove it was never typed goes back to pending and is typed by
+    /// this same pass. With `check_only`, nothing is typed, nothing on disk
+    /// changes, and the rows only report. Each row names the agent, how many were
+    /// queued and typed, how many remain, the oldest pending prompt's age in
+    /// seconds, and the inflight items the pass found and left in flight, with
+    /// their ages, the bound those ages are judged against, why the drain left
+    /// them there, and what its drains quarantined and reclassified; the typed,
+    /// quarantined, and reclassified figures come from the drain results
+    /// themselves, never from filenames observed around them. `stale` marks a
+    /// pending remainder older than `stale`, while a claim fails its row only
+    /// past the inflight bound or when the pass couldn't judge it
+    /// ([`queue_drain_row_ok`]). Headless agents are
+    /// left to their own wake path. This is the one drain both watchers run.
     pub fn drain_pending(
         &self,
         stale: std::time::Duration,
@@ -18335,7 +18347,19 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let Ok(pending) = self.pending_prompts(name) else {
                 continue;
             };
-            if pending.is_empty() {
+            // Nothing pending is not nothing to do (#1434): an item a drainer
+            // claimed and then died holding sits in `inflight/` until some drain
+            // recovers it, and recovery is inside the drain this pass would
+            // otherwise skip. Listing the directory is all the selection does.
+            // Whether a claim is live, and what its stamps prove, stays
+            // recovery's judgement under the delivery lock.
+            let Ok(queue) = self.queue(name) else {
+                continue;
+            };
+            let Ok(inflight) = agent::inflight_prompts(&queue) else {
+                continue;
+            };
+            if pending.is_empty() && inflight.is_empty() {
                 if !expired.is_empty() {
                     rows.push(json!({
                         "name": name,
@@ -18347,6 +18371,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         "drain_error": null,
                         "blocked": null,
                         "expired": expired,
+                        "inflight": inflight,
+                        "inflight_ages": {},
+                        "inflight_bound_seconds": INFLIGHT_BOUND_SECONDS,
+                        "inflight_reason": if check_only { "check-only" } else { "nothing-to-drain" },
+                        "inflight_remaining": [],
+                        "quarantined": [],
+                        "reclassified": [],
                     }));
                 }
                 continue;
@@ -18356,8 +18387,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .filter_map(|(_, at)| *at)
                 .min()
                 .map(|at| now_millis.saturating_sub(at) / 1000);
-            let (typed, remaining, drain_error, blocked, blocked_id) = if check_only {
-                (0, pending.len(), None, None, None)
+            let outcome = if check_only {
+                // Reporting only: the inflight items are named as found, and
+                // the queue on disk is exactly as the pass found it.
+                (
+                    0,
+                    pending.len(),
+                    None,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    inflight.clone(),
+                    "check-only",
+                )
             } else {
                 let drained = self.drain(
                     name,
@@ -18370,7 +18413,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         ..DrainOptions::default()
                     },
                 );
-                let (blocked, blocked_id) = match &drained {
+                let (mut blocked, mut blocked_id) = match &drained {
                     Ok(result) => (result.blocked.clone(), result.blocked_id.clone()),
                     Err(_) => (None, None),
                 };
@@ -18387,7 +18430,32 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         }
                     }
                 }
-                let drain_error = drained.err().map(|error| error.to_string());
+                // What the row calls typed, quarantined, and reclassified
+                // comes from these results and nowhere else (#1434). A
+                // filename in processed/ or failed/ can't say which drain
+                // put it there: an earlier filing under the same id, a
+                // filing this drain reclassified on transcript proof, and a
+                // prompt another drainer settled after this pass released
+                // its locks would all read as this pass's own work. A drain
+                // that errors returns no result, so the row claims nothing
+                // for it and names the error instead.
+                let mut results: Option<QueueResult> = None;
+                // Why the claims are still there, from the last drain this
+                // pass made: the retry below can judge what the first drain
+                // couldn't, and it can also be the one that errors.
+                let mut reason;
+                let mut drain_error = match drained {
+                    Ok(result) => {
+                        reason = inflight_reason(&Ok(&result));
+                        results = Some(result);
+                        None
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        reason = inflight_reason(&Err(&error));
+                        Some(error)
+                    }
+                };
                 let mut remaining = self
                     .pending_prompts(name)
                     .map(|left| left.len())
@@ -18408,7 +18476,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         .and_then(|left| left.into_iter().next())
                         .filter(|(identifier, _)| Some(identifier) != digest_id.as_ref())
                     {
-                        let _ = self.drain_one(
+                        // The retry is part of this pass, so what it types
+                        // or quarantines counts for the pass too, and so
+                        // does the reason it leaves behind.
+                        match self.drain_one(
                             name,
                             &identifier,
                             DrainOptions {
@@ -18419,21 +18490,56 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 max_attempts: 1,
                                 ..DrainOptions::default()
                             },
-                        );
+                        ) {
+                            Ok(result) => {
+                                reason = inflight_reason(&Ok(&result));
+                                blocked.clone_from(&result.blocked);
+                                blocked_id.clone_from(&result.blocked_id);
+                                match &mut results {
+                                    Some(earlier) => earlier.absorb(result),
+                                    None => results = Some(result),
+                                }
+                            }
+                            Err(error) => {
+                                let error = error.to_string();
+                                reason = inflight_reason(&Err(&error));
+                                drain_error.get_or_insert(error);
+                            }
+                        }
                         remaining = self
                             .pending_prompts(name)
                             .map(|left| left.len())
                             .unwrap_or(remaining);
                     }
                 }
+                let named = |pick: fn(&QueueResult) -> &[String]| -> Vec<String> {
+                    results
+                        .as_ref()
+                        .map_or_else(Vec::new, |result| pick(result).to_vec())
+                };
                 (
-                    pending.len().saturating_sub(remaining),
+                    results.as_ref().map_or(0, |result| result.typed().len()),
                     remaining,
                     drain_error,
                     blocked,
                     blocked_id,
+                    named(|result| &result.quarantined),
+                    named(|result| &result.reclassified),
+                    agent::inflight_prompts(&queue).unwrap_or_else(|_| inflight.clone()),
+                    reason,
                 )
             };
+            let (
+                typed,
+                remaining,
+                drain_error,
+                blocked,
+                blocked_id,
+                quarantined,
+                reclassified,
+                inflight_left,
+                inflight_reason,
+            ) = outcome;
             // The prompt the drain stopped at, and how long it has waited (#2804): watch names
             // it with the reason. A prompt delivered or filed since has no age here.
             let blocked_age_seconds = blocked_id.as_ref().and_then(|id| {
@@ -18456,6 +18562,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "drain_error": drain_error,
                 "blocked": blocked,
                 "expired": expired,
+                "inflight": inflight,
+                "inflight_ages": inflight_ages(&queue, &inflight_left, now_millis),
+                "inflight_bound_seconds": INFLIGHT_BOUND_SECONDS,
+                "inflight_reason": inflight_reason,
+                "inflight_remaining": inflight_left,
+                "quarantined": quarantined,
+                "reclassified": reclassified,
             }));
         }
         rows
@@ -18611,6 +18724,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 superseded: Vec::new(),
                                 blocked: None,
                                 blocked_id: None,
+                                reclassified: Vec::new(),
                                 outcome: agent::QueueOutcome::Pending,
                             });
                         }
@@ -18752,6 +18866,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             superseded: Vec::new(),
             blocked: None,
             blocked_id: None,
+            reclassified: Vec::new(),
             outcome: agent::QueueOutcome::Delivered,
         })
     }
@@ -21394,6 +21509,7 @@ its drain would also type, so it was not queued",
         let deadline = options
             .deadline
             .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
+        let mut total: Option<QueueResult> = None;
         loop {
             let probe = DrainOptions {
                 // A short in-call wait for a typeable frame (#804), bounded so
@@ -21433,6 +21549,17 @@ its drain would also type, so it was not queued",
                     probe,
                 )?
             };
+            // Every probe runs recovery and the transcript check too, so a
+            // probe that only found the pane unready may still have
+            // quarantined or reclassified something. The answer carries
+            // all of it rather than the last probe alone (#1434).
+            let result = match total.take() {
+                None => result,
+                Some(mut earlier) => {
+                    earlier.absorb(result);
+                    earlier
+                }
+            };
             let retryable = result
                 .blocked
                 .as_deref()
@@ -21464,6 +21591,7 @@ its drain would also type, so it was not queued",
                 });
                 return Ok(result);
             }
+            total = Some(result);
             std::thread::sleep(READINESS_PROBE_INTERVAL);
         }
     }
@@ -21546,6 +21674,7 @@ its drain would also type, so it was not queued",
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
+                reclassified: Vec::new(),
                 outcome: agent::QueueOutcome::Delivered,
             });
         }
@@ -21606,20 +21735,9 @@ its drain would also type, so it was not queued",
             let mut merged = match total.take() {
                 None => result,
                 Some(mut earlier) => {
-                    earlier.delivered.extend(result.delivered);
-                    earlier.quarantined.extend(result.quarantined);
-                    earlier.cancelled.extend(result.cancelled);
-                    earlier.pending = result.pending;
-                    earlier.blocked = result.blocked;
+                    earlier.absorb(result);
                     earlier
                 }
-            };
-            merged.outcome = if merged.blocked.is_some() {
-                agent::QueueOutcome::Pending
-            } else if merged.quarantined.is_empty() {
-                agent::QueueOutcome::Delivered
-            } else {
-                agent::QueueOutcome::PossiblySubmitted
             };
             let typed = merged.delivered.len() + merged.quarantined.len();
             let finished = !merged
@@ -21686,6 +21804,7 @@ its drain would also type, so it was not queued",
                 superseded: Vec::new(),
                 blocked: None,
                 blocked_id: None,
+                reclassified: Vec::new(),
                 outcome: agent::QueueOutcome::Delivered,
             });
         }
@@ -25122,6 +25241,124 @@ fn latest_confirmed_delivery(queue: &Path) -> Option<f64> {
         }
     }
     latest
+}
+
+/// How long a claim may stay in flight before a watch pass calls its queue
+/// unhealthy (#1434 inflight-only-queue-recovery).
+///
+/// Ten minutes, which isn't the pending stale threshold even though the two
+/// share a default. Readiness waits come before a drain claims anything, so a
+/// claim covers only the submission itself, and that submission holds the
+/// pane's locks for at most 196s
+/// ([`crate::submission::in_lock_hold_bound`]) with the default 30s wait for
+/// evidence that the prompt started work on top of it. Six hundred seconds is
+/// also the default whole-send deadline, readiness included. It's therefore
+/// well past any delivery that's merely slow, while a claim whose owner is
+/// stuck, or whose queue nobody can drain, still surfaces within about ten
+/// minutes instead of hiding behind a zero pending remainder. An operator who
+/// sets a much longer `--working-timeout` can outrun it, and a notice is the
+/// right answer there too: the bound judges reports, never recovery, so
+/// nothing is retyped or taken from its owner because of it.
+pub(crate) const INFLIGHT_BOUND_SECONDS: u64 = 600;
+
+/// How old each of `ids` is in `queue`'s `inflight/` at `now_millis`, as an
+/// object of seconds by id, null where no age can be read.
+///
+/// The item's own `inflight_at` stamp decides. An item a drainer claimed
+/// moments ago may not carry it yet, because the baseline reads come between
+/// the claim and the stamp, so the claim file's own time stands in for that
+/// window; the pending file's time wouldn't do, since a prompt that waited
+/// an hour and was claimed a second ago isn't an hour-old claim.
+fn inflight_ages(queue: &Path, ids: &[String], now_millis: u64) -> Value {
+    let mut ages = serde_json::Map::new();
+    for id in ids {
+        let item = queue.join("inflight").join(format!("{id}.json"));
+        let claimed = agent::read_private_json(&item)
+            .ok()
+            .and_then(|document| document["inflight_at"].as_f64())
+            .filter(|at| at.is_finite() && *at > 0.0)
+            .map(|at| (at * 1000.0) as u64)
+            .or_else(|| {
+                let modified = fs::metadata(item.with_extension("json.claim"))
+                    .and_then(|metadata| metadata.modified())
+                    .ok()?;
+                let since = modified.duration_since(UNIX_EPOCH).ok()?;
+                u64::try_from(since.as_millis()).ok()
+            });
+        ages.insert(
+            id.clone(),
+            claimed.map_or(Value::Null, |at| {
+                json!(now_millis.saturating_sub(at) / 1000)
+            }),
+        );
+    }
+    Value::Object(ages)
+}
+
+/// Why a pass left a queue's claims where it found them, as the row's
+/// `inflight_reason`.
+///
+/// A drain that returned ran recovery first, blocked or not, so what it left
+/// in flight it did judge; a cloud agent's drain returns without one, because
+/// it has no queue to recover, and the bound still covers anything that
+/// somehow sits in that queue. A drain that couldn't take a lock judged nothing
+/// itself, but the flock another operation kept proves a live holder, which
+/// is ordinary concurrent delivery rather than a queue nobody can read.
+/// Everything else is unjudged: a paused agent, one with no confirmed pane, a
+/// record or queue that wouldn't load, and recovery or typing that errored.
+/// Those reach this pass with the lifecycle lock already in hand, so no
+/// ordinary delivery was in progress to explain the claim.
+fn inflight_reason(result: &std::result::Result<&QueueResult, &str>) -> &'static str {
+    match result {
+        Ok(result) if result.blocked.is_some() => "blocked",
+        Ok(_) => "drained",
+        Err(error) if agent::classify_pending(error) == agent::PendingReason::LockWait => {
+            "lock-held"
+        }
+        Err(_) => "unjudged",
+    }
+}
+
+/// Whether a `queue_drains` row reads healthy, which is the one judgement both
+/// watchers make of it: `watch` turns it into its queue finding's `ok`, and
+/// `watch-agents` folds it into the pass's `ok`.
+///
+/// Inflight work isn't unhealthy on its own (#1434). A young live claim is
+/// ordinary concurrent delivery, and failing it would turn every overlapping
+/// send into an hourly coordinator alarm and fail a check-only pass on a claim
+/// seconds old. The row fails for a claim in two cases. It's past
+/// [`INFLIGHT_BOUND_SECONDS`], whatever the drain reason was, which is what
+/// catches a blocked recovery, a lock another delivery kept, a check-only
+/// pass, and a claim whose owner is stuck. Or the pass couldn't judge it:
+/// `inflight_reason` is `unjudged`, as a paused agent, a paneless one, and
+/// any other drain error leave it, or no age could be read for it at all. A
+/// lock another operation kept isn't unjudged, because the flock proves a
+/// live holder, so the bound decides that one too.
+///
+/// Unsettled still isn't `stale`. That word is about how long pending work
+/// waited, and the held-queue notices keyed to it shouldn't fire for a claim
+/// that's simply in flight, so the two judgements stay separate.
+pub(crate) fn queue_drain_row_ok(row: &Value) -> bool {
+    if row["stale"] == true {
+        return false;
+    }
+    let Some(left) = row["inflight_remaining"].as_array() else {
+        return true;
+    };
+    if left.is_empty() {
+        return true;
+    }
+    if row["inflight_reason"].as_str() == Some("unjudged") {
+        return false;
+    }
+    let bound = row["inflight_bound_seconds"]
+        .as_u64()
+        .unwrap_or(INFLIGHT_BOUND_SECONDS);
+    left.iter().all(|id| {
+        id.as_str()
+            .and_then(|id| row["inflight_ages"][id].as_u64())
+            .is_some_and(|age| age <= bound)
+    })
 }
 
 #[cfg(test)]
@@ -36266,6 +36503,8 @@ fi
     mod identity;
     /// Row idle clocks, headless ends and the bounded timeline (#2990).
     mod idle_rows;
+    /// Watch-pass recovery of a queue holding only inflight items (#1434).
+    mod inflight_recovery;
     /// Supported launch-argument changes on a registered agent (#2558).
     mod launch_args;
     /// Launch specs written at start, read at adopt and anchor, and replayed by revive.

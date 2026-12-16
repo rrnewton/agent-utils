@@ -4076,6 +4076,28 @@ send does. The watcher that
 types them is `watch-agents` (the unit teams actually run): every pass drains
 each interactive agent's queue and reports `queue_drains`, with a prompt past
 `--queue-stale-minutes` keeping the pass not ok; `watch` runs the same drain.
+A queue holding only `inflight/` items gets that drain too (#1434
+inflight-only-queue-recovery), because recovery runs inside it. An item whose
+claimant died is quarantined as possibly submitted and never retyped, a live
+claim stays with its owner, and an item whose stamps prove no input began
+returns to pending and is typed by the same pass. Each `queue_drains` row
+names the inflight items the pass found and left in flight, along with what its
+drains quarantined and what they reclassified as delivered on transcript
+proof. Those figures, typed included, come from the drain results themselves,
+so an earlier filing under the same id never counts for a pass that sent no
+input. The row also carries each remaining claim's age, the ten-minute bound
+those ages are judged against, and why the drain left the claims there
+(`check-only`, `drained`, `blocked`, `lock-held`, or `unjudged`). A young live
+claim is ordinary concurrent delivery and stays healthy, on a `--check-only`
+pass too, since readiness waits come before a drain claims anything and the
+submission under a claim runs well under the bound. A claim past the bound
+fails its row whatever the reason was, which covers a blocked recovery and a
+lock another delivery kept, and a claim the pass couldn't judge at all — a
+paused agent, one with no confirmed pane, any other drain error — fails at
+once rather than waiting the bound out. `watch` makes that a failing queue
+finding naming the ages, `watch-agents` keeps the pass not ok, and neither
+calls it stale, so the held-queue notices keyed to a pending age don't fire
+for a claim that's simply in flight.
 A stale queue held by a refusal that types nothing (an unreadable composer, a
 refused recipient check, a draft in the editor; not a busy agent) is also
 escalated by `watch-agents`, once per hold, at watcher lock rank.

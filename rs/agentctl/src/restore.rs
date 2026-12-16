@@ -41,7 +41,10 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{AgentError, DrainOptions};
 use crate::profiles::UnknownKeys;
-use crate::subagents::{AdoptOptions, ManagedAgents, ManagedApi, StopOptions};
+use crate::subagents::{
+    queue_drain_row_ok, AdoptOptions, ManagedAgents, ManagedApi, StopOptions,
+    INFLIGHT_BOUND_SECONDS,
+};
 use crate::team_verify::{pin_for, Pin};
 
 /// File name of the restore configuration inside the agent registry.
@@ -8390,7 +8393,9 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
     // Queued prompts must not sit parked (#804 agentctl-queue-only-drain): a
     // queue-only prompt is typed by this pass — at once for an idle agent, at the
     // next tool boundary for a working Muse or Claude Code agent — and one
-    // still pending past the stale threshold is a finding naming its age.
+    // still pending past the stale threshold is a finding naming its age, as
+    // is a claim past the inflight bound or one the pass couldn't judge
+    // (#1434).
     // The re-pin inside is record maintenance, not a duty; only typing/stale
     // reporting (the drain loop) is gated by queue_drain.
     if !duties.queue_drain {
@@ -8420,30 +8425,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
             } else {
                 Vec::new()
             } {
-                let name = row["name"].as_str().unwrap_or("?").to_owned();
-                let age = row["oldest_seconds"]
-                    .as_u64()
-                    .map(|seconds| format!("; oldest {seconds}s"))
-                    .unwrap_or_default();
-                let remaining = row["remaining"].as_u64().unwrap_or(0);
-                let stale = row["stale"] == true;
-                let held_by = held_by_words(&row, remaining);
-                findings.push(finding(
-                    "queue",
-                    &name,
-                    remaining == 0 || !stale,
-                    if options.check_only {
-                        format!("{} prompt(s) queued{age}", row["queued"])
-                    } else {
-                        format!(
-                            "{} prompt(s) queued{age}; typed {} this pass, {remaining} still pending{}{held_by}",
-                            row["queued"],
-                            row["typed"],
-                            if stale { " (past the stale threshold)" } else { "" }
-                        )
-                    },
-                    row,
-                ));
+                findings.push(queue_finding(row, options.check_only));
             }
         }
     }
@@ -11448,6 +11430,96 @@ pub(crate) fn watch_with<A: ManagedApi + ?Sized>(
     }
 }
 
+/// One `queue_drains` row as a watch finding (#804, #1434). A queue with
+/// nothing pending can still hold claimed work, so the detail names what the
+/// pass found in flight, what its drains quarantined and reclassified, and
+/// what stayed in flight with each claim's age, instead of reporting a silent
+/// zero. Each list stands on its own: work can be in flight after the pass
+/// that wasn't there when the pass selected its queues. A young claim keeps
+/// the finding ok, because that's ordinary concurrent delivery; one past the
+/// inflight bound, or one the pass couldn't judge, doesn't
+/// ([`queue_drain_row_ok`]), and the detail says which.
+fn queue_finding(row: Value, check_only: bool) -> Value {
+    let name = row["name"].as_str().unwrap_or("?").to_owned();
+    let age = row["oldest_seconds"]
+        .as_u64()
+        .map(|seconds| format!("; oldest {seconds}s"))
+        .unwrap_or_default();
+    let remaining = row["remaining"].as_u64().unwrap_or(0);
+    let stale = row["stale"] == true;
+    let held_by = held_by_words(&row, remaining);
+    let mut recovered = String::new();
+    let ids = |key: &str| -> Vec<&str> {
+        row[key]
+            .as_array()
+            .map(|items| items.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    };
+    for (key, words) in [
+        ("inflight", "in flight"),
+        ("quarantined", "quarantined"),
+        ("reclassified", "reclassified as delivered"),
+    ] {
+        let named = ids(key);
+        if !named.is_empty() {
+            recovered.push_str(&format!("; {} {words} ({})", named.len(), named.join(", ")));
+        }
+    }
+    let left = ids("inflight_remaining");
+    if !left.is_empty() {
+        let aged: Vec<String> = left
+            .iter()
+            .map(|id| match row["inflight_ages"][id].as_u64() {
+                Some(age) => format!("{id} {age}s"),
+                None => format!("{id} age unknown"),
+            })
+            .collect();
+        recovered.push_str(&format!(
+            "; {} still in flight ({})",
+            left.len(),
+            aged.join(", ")
+        ));
+        let bound = row["inflight_bound_seconds"]
+            .as_u64()
+            .unwrap_or(INFLIGHT_BOUND_SECONDS);
+        let past = left.iter().any(|id| {
+            row["inflight_ages"][id]
+                .as_u64()
+                .is_some_and(|age| age > bound)
+        });
+        if row["inflight_reason"].as_str() == Some("unjudged") {
+            recovered.push_str("; the pass couldn't judge it");
+            if let Some(error) = row["drain_error"].as_str() {
+                let shown = agent_queue::text::show_controls(error);
+                let line: String = shown.text.replace('\n', " ").chars().take(300).collect();
+                recovered.push_str(&format!(": {line}"));
+            }
+        } else if past {
+            recovered.push_str(&format!("; past the {bound}s inflight bound"));
+        }
+    }
+    finding(
+        "queue",
+        &name,
+        queue_drain_row_ok(&row),
+        if check_only {
+            format!("{} prompt(s) queued{age}{recovered}", row["queued"])
+        } else {
+            format!(
+                "{} prompt(s) queued{age}; typed {} this pass, {remaining} still pending{}{held_by}{recovered}",
+                row["queued"],
+                row["typed"],
+                if stale {
+                    " (past the stale threshold)"
+                } else {
+                    ""
+                }
+            )
+        },
+        row,
+    )
+}
+
 /// The words a queue finding adds about the prompt its drain stopped at (#2804): `; held by ID
 /// (queued Ns ago): REASON`, the reason shown under the queue's text rule and cut to one line of
 /// at most 300 characters; empty when nothing is pending or the drain named no prompt.
@@ -11491,6 +11563,89 @@ mod tests {
         );
         assert_eq!(held_by_words(&row, 0), "");
         assert_eq!(held_by_words(&json!({}), 3), "");
+    }
+
+    #[test]
+    fn a_queue_still_holding_inflight_work_is_not_a_clean_finding() {
+        // #1434: a young live claim is ordinary concurrent delivery, so the
+        // finding stays ok and no coordinator alarm follows. Nothing
+        // pending and nothing stale stops being healthy once the claim is
+        // past the bound, or when the pass couldn't judge it at all. The
+        // finding names the age and the reason either way, and it names work
+        // that only came to be in flight during the pass.
+        let live = |age: u64, reason: &str| {
+            json!({
+                "name": "lane", "queued": 0, "typed": 0, "remaining": 0,
+                "oldest_seconds": null, "stale": false, "drain_error": null,
+                "blocked": null, "inflight": ["live-claim"],
+                "inflight_remaining": ["live-claim"], "quarantined": [],
+                "reclassified": [], "inflight_ages": {"live-claim": age},
+                "inflight_bound_seconds": 600, "inflight_reason": reason,
+            })
+        };
+        let found = queue_finding(live(4, "drained"), false);
+        assert_eq!(found["ok"], true, "{found}");
+        assert!(
+            found["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 still in flight (live-claim 4s)"),
+            "{found}"
+        );
+        assert_eq!(queue_finding(live(600, "check-only"), true)["ok"], true);
+        let found = queue_finding(live(601, "check-only"), true);
+        assert_eq!(found["ok"], false, "{found}");
+        assert!(
+            found["detail"]
+                .as_str()
+                .unwrap()
+                .contains("past the 600s inflight bound"),
+            "{found}"
+        );
+        let found = queue_finding(live(4, "unjudged"), false);
+        assert_eq!(found["ok"], false, "{found}");
+        assert!(
+            found["detail"]
+                .as_str()
+                .unwrap()
+                .contains("the pass couldn't judge it"),
+            "{found}"
+        );
+
+        let claimed_midway = json!({
+            "name": "lane", "queued": 1, "typed": 1, "remaining": 0,
+            "oldest_seconds": 3, "stale": false, "drain_error": null,
+            "blocked": null, "inflight": [],
+            "inflight_remaining": ["new-claim"], "quarantined": [],
+            "reclassified": [], "inflight_ages": {"new-claim": 2},
+            "inflight_bound_seconds": 600, "inflight_reason": "drained",
+        });
+        let found = queue_finding(claimed_midway, false);
+        assert_eq!(found["ok"], true, "{found}");
+        assert!(
+            found["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 still in flight (new-claim 2s)"),
+            "{found}"
+        );
+
+        let settled = json!({
+            "name": "lane", "queued": 0, "typed": 0, "remaining": 0,
+            "oldest_seconds": null, "stale": false, "drain_error": null,
+            "blocked": null, "inflight": ["dead-claim"],
+            "inflight_remaining": [], "quarantined": [],
+            "reclassified": ["dead-claim"],
+        });
+        let found = queue_finding(settled, false);
+        assert_eq!(found["ok"], true, "{found}");
+        assert!(
+            found["detail"]
+                .as_str()
+                .unwrap()
+                .contains("1 reclassified as delivered (dead-claim)"),
+            "{found}"
+        );
     }
     use super::*;
     use std::cell::RefCell;

@@ -5,6 +5,48 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.1] - 2026-12-15
+
+### Fixed
+
+- `watch` and `watch-agents` drain a queue holding only `inflight/` items
+  (#1434 inflight-only-queue-recovery). Every pass used to skip an agent
+  with nothing pending, and recovery runs inside the drain, so an item a
+  dead drainer claimed waited in flight until an unrelated send touched
+  the same queue. The selection now lists `inflight/` too and lets the
+  existing drain judge the claims under the delivery lock: a dead
+  claimant's item is quarantined as possibly submitted and never retyped,
+  a live claim stays with its owner, and an item whose stamps prove no
+  input began returns to pending and is typed by the same pass. Each
+  `queue_drains` row gains `inflight`, `inflight_remaining`,
+  `quarantined`, and `reclassified`, and `--check-only` reports the
+  inflight items without changing anything on disk. Rust edition; the
+  Python edition refuses `watch` and `watch-agents` whole, as before. No
+  harness cell moves.
+- The row's `typed`, `quarantined`, and `reclassified` figures come from
+  the drain results themselves, retry included, instead of filenames
+  observed around the drain. A filename can't say which drain put it
+  there, so a recovery the transcript then proved delivered used to count
+  as typed by a pass that sent no input, and an earlier filing under the
+  same id counted the same way. A drain result now names its
+  reclassifications apart from what it typed, an item recovery quarantined
+  and the transcript then proved leaves the quarantined list, and a drain
+  that probes again keeps what its earlier probes settled.
+- A remaining claim is judged by its age and by why the drain left it
+  there, so a young live claim doesn't make its queue unhealthy while a
+  stuck one does. Each row carries its remaining claims' ages, the bound
+  those ages are judged against, and the reason — `check-only`, `drained`,
+  `blocked`, `lock-held`, or `unjudged` — taken from the last drain the
+  pass made, retry included. A claim fails its row past ten minutes
+  whatever the reason was, so a blocked recovery and a lock another
+  delivery kept are covered along with a stuck owner, and a claim the pass
+  couldn't judge fails at once instead; a lock another operation kept
+  isn't one of those, because the flock proves a live holder. Ten minutes
+  isn't the pending stale threshold even though the two share a default,
+  and the held-queue notices stay separate, so they don't fire for a claim
+  that's simply in flight. The bound judges reports only, so recovery
+  never takes a claim from its owner because of its age.
+
 ## [0.25.0] - 2026-12-15
 
 ### Added
