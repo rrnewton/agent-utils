@@ -5,6 +5,16 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.2] - 2026-12-16
+
+### Changed
+
+- `Profile`, `WorkerConfig`, and the storage snapshot types move to
+  `shared` (#3117 farmd-client-core), so the dashboard and health no
+  longer import the worker or the doctor for a struct. The worker
+  re-exports its config, call sites don't move, and behaviour, config
+  shape, and the wire are unchanged; there's still no client crate.
+
 ## [0.24.1] - 2026-12-16
 
 ### Fixed

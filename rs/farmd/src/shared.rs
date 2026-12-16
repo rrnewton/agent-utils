@@ -1,0 +1,174 @@
+//! Types the client surfaces and the worker both need (#3117
+//! farmd-client-core). They live here so dashboard and health don't
+//! import the worker or doctor for a struct, which is the first step
+//! toward a client crate without creating one yet.
+
+use crate::*;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+fn poll_default() -> u64 {
+    500
+}
+fn renew_default() -> u64 {
+    5_000
+}
+fn setup_default() -> u64 {
+    600
+}
+fn network_default() -> String {
+    "none".into()
+}
+
+/// One worker-configured profile.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    /// Argv template; placeholders `{checkout}`, `{work}`, `{job_id}` only.
+    pub argv: Vec<String>,
+    /// Classes allowed.
+    pub classes: Vec<String>,
+    /// Host (default) or a digest-pinned per-job container.
+    #[serde(default)]
+    pub executor: executor::Executor,
+    /// Administrator-configured network: `none` (default), `egress`
+    /// (experimental pinned podman/pasta, unproven live), or `host`.
+    /// Only this file can
+    /// grant `host`; a job merely declares what it needs.
+    #[serde(default = "network_default")]
+    pub network: String,
+    /// Pin each job to `ceil(millicores / 1000)` distinct CPUs
+    /// (default false: quota plus thread-cap environment, and
+    /// `nproc` may still report the host — see `cpuset`). Only an
+    /// enforced profile can honour it: a container, or a governed
+    /// host profile.
+    #[serde(default)]
+    pub cpuset: bool,
+}
+
+/// Strict worker configuration; unknown fields refuse.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerConfig {
+    /// Worker state directory (attempts live under `attempts/`).
+    pub state_dir: PathBuf,
+    /// Concurrent slots.
+    pub slots: u64,
+    /// Total CPUs (legacy whole cores).
+    #[serde(default)]
+    pub cpus: u64,
+    /// Total CPU in millicores; wins over `cpus`.
+    #[serde(default)]
+    pub cpu_millicores: Option<u64>,
+    /// Total memory, bytes.
+    pub memory_bytes: u64,
+    /// Total disk, bytes.
+    pub disk_bytes: u64,
+    /// Labels carried.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Veto file: while it exists, claim nothing.
+    #[serde(default)]
+    pub veto_file: Option<PathBuf>,
+    /// Submitters allowed; empty means any authenticated submitter,
+    /// which a device-granting profile refuses at load.
+    #[serde(default)]
+    pub allowed_submitters: Vec<String>,
+    /// Claim poll interval, milliseconds (default 500).
+    #[serde(default = "poll_default")]
+    pub poll_ms: u64,
+    /// Lease renewal interval, milliseconds (default 5000).
+    #[serde(default = "renew_default")]
+    pub renew_ms: u64,
+    /// Bound on input fetch and checkout, seconds (default 600).
+    #[serde(default = "setup_default")]
+    pub setup_timeout_secs: u64,
+    /// Opt-in pull-worker bundle-cache quota, bytes (default 0 = off,
+    /// at most `disk_bytes`). Plaintext bundles then persist under
+    /// `state_dir/bundles/` until evicted or purged; see the guide.
+    #[serde(default)]
+    pub bundle_cache_bytes: u64,
+    /// Profiles by name.
+    pub profiles: BTreeMap<String, Profile>,
+    /// Foreground governor; absence preserves ungoverned behaviour.
+    #[serde(default)]
+    pub governor: Option<governor::GovernorConfig>,
+}
+
+impl WorkerConfig {
+    /// Configured CPU in millicores.
+    pub fn millicores(&self) -> u64 {
+        self.cpu_millicores
+            .unwrap_or_else(|| self.cpus.saturating_mul(1000))
+    }
+    /// Whether any profile opted into a cpuset — what a governed
+    /// scope must carry the `cpuset` controller for. No profile
+    /// asking means no delegation is refused for lacking it.
+    pub fn cpuset_wanted(&self) -> bool {
+        self.profiles.values().any(|p| p.cpuset)
+    }
+}
+
+/// One worst-case finding as a closed code and numbers, shared by
+/// doctor's lines and the dashboard (#3105 farmd-tray-dashboard):
+/// the dashboard must not show the bounded sum without the finding
+/// doctor would raise beside it, and two derivations would drift.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct StorageFinding {
+    /// `storage-available-under-worst-case|storage-available-unknown`.
+    pub(crate) code: String,
+    /// `attempts|bundles|attempts-and-bundles`: the filesystem the
+    /// need was priced against. A sum is priced only where one
+    /// device was proven.
+    pub(crate) filesystem: String,
+    /// `null` where the available bytes couldn't be read.
+    pub(crate) available_bytes: Option<u64>,
+    pub(crate) need_bytes: u64,
+}
+
+/// One storage tier as the dashboard may see it (#3105
+/// farmd-tray-dashboard): closed codes and numbers only, because
+/// the lines above carry paths and profile names and a web surface
+/// may not. `st_dev` is opaque when a disk fills; `doctor`, in a
+/// terminal the operator already owns, is where the path lives.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct StorageTier {
+    /// `state-dir|bundles|attempts|image-store`.
+    pub(crate) tier: String,
+    /// The probe's closed status, or `runtime-resolved` /
+    /// `not-configured` for a store farmd does not name.
+    pub(crate) status: String,
+    /// `path|nearest-existing-ancestor|none`: where the filesystem
+    /// reading came from, said rather than implied.
+    pub(crate) filesystem_source: String,
+    pub(crate) st_dev: Option<u64>,
+    pub(crate) capacity_bytes: Option<u64>,
+    pub(crate) used_bytes: Option<u64>,
+    pub(crate) available_bytes: Option<u64>,
+    /// What bounds this tier where anything does: the bundle
+    /// cache's quota, or governed attempts' declared `disk_bytes`.
+    /// `null` is unbounded by farmd or off, and `bound_reason`
+    /// says which.
+    pub(crate) bound_bytes: Option<u64>,
+    pub(crate) bound_reason: Option<String>,
+    /// Profiles sharing this tier; names stay in `doctor`.
+    pub(crate) profiles: u64,
+}
+
+/// The tiers, the bounded worst case, and every caveat doctor
+/// would state beside it. The findings ride along because a donor
+/// reading "bounded worst case" beside plenty of available bytes
+/// shouldn't get more reassurance than doctor gives.
+pub(crate) struct StorageSnapshot {
+    pub(crate) tiers: Vec<StorageTier>,
+    pub(crate) worst_case_bytes: Option<u64>,
+    pub(crate) findings: Vec<StorageFinding>,
+    /// Closed codes for what the sum (or, ungoverned, every
+    /// declaration) leaves outside it.
+    pub(crate) worst_case_outside: Vec<String>,
+    /// `state-dir|veto-file|image-store`, for the paths this config
+    /// states relatively. The worker resolves them against its own
+    /// working directory, which needn't be the reader's, so a reader
+    /// that doesn't say so may quietly describe another directory.
+    pub(crate) relative_paths: Vec<String>,
+}

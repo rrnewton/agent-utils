@@ -50,6 +50,8 @@ pub mod quarantine;
 pub mod scheduler;
 /// Queue server and its locked transactions.
 pub mod server;
+/// Types the client surfaces and the worker both need.
+pub mod shared;
 /// Pull worker.
 pub mod worker;
 

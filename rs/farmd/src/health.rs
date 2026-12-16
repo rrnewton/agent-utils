@@ -13,7 +13,7 @@
 //! config, token, address, or path. V1 may gain fields and problem
 //! codes; removing, renaming, retyping, or changing a unit is v2.
 
-use crate::worker::WorkerConfig;
+use crate::shared::WorkerConfig;
 use crate::*;
 use std::collections::BTreeSet;
 

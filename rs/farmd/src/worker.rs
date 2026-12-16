@@ -7,7 +7,6 @@
 //! container per attempt (see `executor`).
 
 use crate::*;
-use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -17,107 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-fn poll_default() -> u64 {
-    500
-}
-fn renew_default() -> u64 {
-    5_000
-}
-fn setup_default() -> u64 {
-    600
-}
-fn network_default() -> String {
-    "none".into()
-}
-
-/// One worker-configured profile.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    /// Argv template; placeholders `{checkout}`, `{work}`, `{job_id}` only.
-    pub argv: Vec<String>,
-    /// Classes allowed.
-    pub classes: Vec<String>,
-    /// Host (default) or a digest-pinned per-job container.
-    #[serde(default)]
-    pub executor: executor::Executor,
-    /// Administrator-configured network: `none` (default), `egress`
-    /// (experimental pinned podman/pasta, unproven live), or `host`.
-    /// Only this file can
-    /// grant `host`; a job merely declares what it needs.
-    #[serde(default = "network_default")]
-    pub network: String,
-    /// Pin each job to `ceil(millicores / 1000)` distinct CPUs
-    /// (default false: quota plus thread-cap environment, and
-    /// `nproc` may still report the host — see `cpuset`). Only an
-    /// enforced profile can honour it: a container, or a governed
-    /// host profile.
-    #[serde(default)]
-    pub cpuset: bool,
-}
-
-/// Strict worker configuration; unknown fields refuse.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkerConfig {
-    /// Worker state directory (attempts live under `attempts/`).
-    pub state_dir: PathBuf,
-    /// Concurrent slots.
-    pub slots: u64,
-    /// Total CPUs (legacy whole cores).
-    #[serde(default)]
-    pub cpus: u64,
-    /// Total CPU in millicores; wins over `cpus`.
-    #[serde(default)]
-    pub cpu_millicores: Option<u64>,
-    /// Total memory, bytes.
-    pub memory_bytes: u64,
-    /// Total disk, bytes.
-    pub disk_bytes: u64,
-    /// Labels carried.
-    #[serde(default)]
-    pub labels: Vec<String>,
-    /// Veto file: while it exists, claim nothing.
-    #[serde(default)]
-    pub veto_file: Option<PathBuf>,
-    /// Submitters allowed; empty means any authenticated submitter,
-    /// which a device-granting profile refuses at load.
-    #[serde(default)]
-    pub allowed_submitters: Vec<String>,
-    /// Claim poll interval, milliseconds (default 500).
-    #[serde(default = "poll_default")]
-    pub poll_ms: u64,
-    /// Lease renewal interval, milliseconds (default 5000).
-    #[serde(default = "renew_default")]
-    pub renew_ms: u64,
-    /// Bound on input fetch and checkout, seconds (default 600).
-    #[serde(default = "setup_default")]
-    pub setup_timeout_secs: u64,
-    /// Opt-in pull-worker bundle-cache quota, bytes (default 0 = off,
-    /// at most `disk_bytes`). Plaintext bundles then persist under
-    /// `state_dir/bundles/` until evicted or purged; see the guide.
-    #[serde(default)]
-    pub bundle_cache_bytes: u64,
-    /// Profiles by name.
-    pub profiles: BTreeMap<String, Profile>,
-    /// Foreground governor; absence preserves ungoverned behaviour.
-    #[serde(default)]
-    pub governor: Option<governor::GovernorConfig>,
-}
-
-impl WorkerConfig {
-    /// Configured CPU in millicores.
-    pub fn millicores(&self) -> u64 {
-        self.cpu_millicores
-            .unwrap_or_else(|| self.cpus.saturating_mul(1000))
-    }
-    /// Whether any profile opted into a cpuset — what a governed
-    /// scope must carry the `cpuset` controller for. No profile
-    /// asking means no delegation is refused for lacking it.
-    pub fn cpuset_wanted(&self) -> bool {
-        self.profiles.values().any(|p| p.cpuset)
-    }
-}
+pub use crate::shared::{Profile, WorkerConfig};
 
 /// Cached host device probes by path (#3066 farmd-device-profiles).
 type DeviceProbes = BTreeMap<String, Result<executor::DeviceSeen, String>>;

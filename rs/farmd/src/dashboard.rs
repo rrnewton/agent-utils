@@ -13,11 +13,10 @@
 //! before the snapshot is touched, so an unauthenticated caller
 //! can't make farmd poll its backend.
 
-use crate::doctor_storage::{
-    storage_snapshot, storage_timeout, StorageFinding, StorageSnapshot, StorageTier,
-};
+use crate::doctor_storage::{storage_snapshot, storage_timeout};
 use crate::health::Health;
-use crate::worker::WorkerConfig;
+use crate::shared::WorkerConfig;
+use crate::shared::{StorageFinding, StorageSnapshot, StorageTier};
 use crate::*;
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

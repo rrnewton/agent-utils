@@ -38,6 +38,7 @@
 //! reference server only; HTCondor coordinator state isn't priced.
 
 use crate::image_gc::FilesystemUsage;
+use crate::shared::{StorageFinding, StorageSnapshot, StorageTier};
 use crate::worker::WorkerConfig;
 use crate::*;
 use std::os::unix::fs::MetadataExt;
@@ -154,23 +155,6 @@ fn probe(path: &Path, usage: &dyn Fn(&Path) -> Result<FilesystemUsage, String>) 
             usage: None,
         },
     }
-}
-
-/// One worst-case finding as a closed code and numbers, shared by
-/// doctor's lines and the dashboard (#3105 farmd-tray-dashboard):
-/// the dashboard must not show the bounded sum without the finding
-/// doctor would raise beside it, and two derivations would drift.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct StorageFinding {
-    /// `storage-available-under-worst-case|storage-available-unknown`.
-    pub(crate) code: String,
-    /// `attempts|bundles|attempts-and-bundles`: the filesystem the
-    /// need was priced against. A sum is priced only where one
-    /// device was proven.
-    pub(crate) filesystem: String,
-    /// `null` where the available bytes couldn't be read.
-    pub(crate) available_bytes: Option<u64>,
-    pub(crate) need_bytes: u64,
 }
 
 /// A named finding when `need` bounded bytes do not fit the
@@ -407,35 +391,6 @@ fn image_stores(cfg: &WorkerConfig) -> ImageStores<'_> {
     (roots, unrooted)
 }
 
-/// One storage tier as the dashboard may see it (#3105
-/// farmd-tray-dashboard): closed codes and numbers only, because
-/// the lines above carry paths and profile names and a web surface
-/// may not. `st_dev` is opaque when a disk fills; `doctor`, in a
-/// terminal the operator already owns, is where the path lives.
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct StorageTier {
-    /// `state-dir|bundles|attempts|image-store`.
-    pub(crate) tier: String,
-    /// The probe's closed status, or `runtime-resolved` /
-    /// `not-configured` for a store farmd does not name.
-    pub(crate) status: String,
-    /// `path|nearest-existing-ancestor|none`: where the filesystem
-    /// reading came from, said rather than implied.
-    pub(crate) filesystem_source: String,
-    pub(crate) st_dev: Option<u64>,
-    pub(crate) capacity_bytes: Option<u64>,
-    pub(crate) used_bytes: Option<u64>,
-    pub(crate) available_bytes: Option<u64>,
-    /// What bounds this tier where anything does: the bundle
-    /// cache's quota, or governed attempts' declared `disk_bytes`.
-    /// `null` is unbounded by farmd or off, and `bound_reason`
-    /// says which.
-    pub(crate) bound_bytes: Option<u64>,
-    pub(crate) bound_reason: Option<String>,
-    /// Profiles sharing this tier; names stay in `doctor`.
-    pub(crate) profiles: u64,
-}
-
 fn tier(
     tier: &str,
     probe: &Probe,
@@ -455,24 +410,6 @@ fn tier(
         bound_reason: reason.map(str::to_string),
         profiles,
     }
-}
-
-/// The tiers, the bounded worst case, and every caveat doctor
-/// would state beside it. The findings ride along because a donor
-/// reading "bounded worst case" beside plenty of available bytes
-/// shouldn't get more reassurance than doctor gives.
-pub(crate) struct StorageSnapshot {
-    pub(crate) tiers: Vec<StorageTier>,
-    pub(crate) worst_case_bytes: Option<u64>,
-    pub(crate) findings: Vec<StorageFinding>,
-    /// Closed codes for what the sum (or, ungoverned, every
-    /// declaration) leaves outside it.
-    pub(crate) worst_case_outside: Vec<String>,
-    /// `state-dir|veto-file|image-store`, for the paths this config
-    /// states relatively. The worker resolves them against its own
-    /// working directory, which needn't be the reader's, so a reader
-    /// that doesn't say so may quietly describe another directory.
-    pub(crate) relative_paths: Vec<String>,
 }
 
 fn relative_paths(cfg: &WorkerConfig) -> Vec<String> {
