@@ -1582,6 +1582,27 @@ no execute box writes the store. Governor, cpuset, exclusive jobs, and
 non-safe-id labels refuse by name in this cut. Wiring, the loopback
 demo, and every gap are in common/docs/farmd/HTCONDOR.md.
 
+## Cache custody
+
+`farmd accept-cache --journal FILE --slot DIR --store DIR` proves one
+wrkslots cache custody transfer, and it's the proof that transfer
+deletes on. The command reads the journal strictly, checks it against
+the slot and explicit custody store you pinned, and re-hashes both
+the current slot and `STORE/objects/<sha256>`. Both trees matter,
+because a stale journal over a recreated slot still has its old
+destination hashing correctly; that refuses as
+`cache-custody-stale-journal`, while a torn or tampered destination
+refuses as `cache-not-proved`. The tree identity carries raw path
+bytes, kinds, modes, modification times, lengths, contents and
+symlink targets, with unreadable and special files refusing instead
+of vanishing, and Python and farmd pin it to one shared vector.
+
+Acceptance doesn't serve anything. The custody core isn't wired to
+slot reclaim or to a live compiler-cache store, no job mounts the
+copied tree, and nothing claims the tree is warm. That wiring belongs
+with the caller that stops a slot's builds first and can show a real
+warm build against what it moved.
+
 ## Wire, and what is not claimed
 
 One request per connection: a small single-line strict JSON header

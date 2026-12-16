@@ -5,6 +5,21 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.0] - 2026-12-16
+
+### Added
+
+- A journaled cache custody core in `wrkslots.cache_custody` (#3114
+  distributed-dag-partitioning), not yet wired to reclaim or to a live
+  Kache store. Every retry re-hashes the current slot against its
+  journal before it touches the destination, so a stale journal over a
+  recreated or changed slot refuses with the new contents intact. The
+  transfer holds slot, journal and store locks, writes the journal
+  atomically with fsync, repairs a destination that doesn't match its
+  content address into a named quarantine, names the farmd binary by
+  absolute path rather than finding it on PATH, and deletes only a
+  fenced tree it hashed again after the rename.
+
 ## [0.14.1] - 2026-12-15
 
 ### Fixed

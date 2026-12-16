@@ -78,6 +78,8 @@ fn client_verbs_are_exactly_the_cli_client_commands() {
         "unit-templates",
         // Execute-box wrapper and startd attributes: provisioning.
         "htcondor",
+        // Local proof over a custody journal: provisioning, not a job verb.
+        "accept-cache",
     ];
     // #3105 farmd-tray-dashboard: local read surfaces over one health
     // snapshot. The dashboard serves a read-only loopback page and

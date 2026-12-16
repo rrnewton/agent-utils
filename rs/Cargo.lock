@@ -586,7 +586,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "farmd"
-version = "0.25.3"
+version = "0.26.0"
 dependencies = [
  "ed25519-dalek",
  "libc",
@@ -1951,7 +1951,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wrkslotsd"
-version = "0.14.1"
+version = "0.15.0"
 dependencies = [
  "chrono",
  "clap",

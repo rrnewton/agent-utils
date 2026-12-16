@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.26.0] - 2026-12-16
+
+### Added
+
+- `farmd accept-cache --journal FILE --slot DIR --store DIR`, the
+  accepting half of a wrkslots cache custody transfer (#3114
+  distributed-dag-partitioning). It reads the journal strictly, checks
+  it against the slot and store the caller pinned, and re-hashes both
+  the current slot and `STORE/objects/<sha256>`, because a stale
+  journal over a recreated slot still has its old destination hashing
+  correctly. That case refuses as `cache-custody-stale-journal`, and
+  the acceptance carries only values farmd proved itself. Acceptance
+  doesn't serve the tree or claim it's warm.
 ## [0.25.3] - 2026-12-16
 
 ### Fixed
@@ -16,7 +29,6 @@ the change that earns it, with every version copy (manifests, runtime constants,
   an active key, then at most a pending one. Nothing calls the contract
   yet, so the wire, records, and every command behave exactly as they did.
 
-## [0.24.1] - 2026-12-16
 ## [0.25.2] - 2026-12-16
 
 ### Added

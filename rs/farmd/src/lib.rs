@@ -26,6 +26,8 @@
 //! a worker without a governor block admits from its config, veto file,
 //! and accounting alone.
 
+/// Cache custody acceptance: prove the slot and the destination.
+pub(crate) mod cache_custody;
 /// Command-line interface.
 pub mod cli;
 /// Per-job CPU width: thread caps by default, opt-in CPU sets.
