@@ -1315,8 +1315,10 @@ fn advertise(
 
 /// Git with no operator environment or config (a submitted `.gitattributes`
 /// cannot name a locally configured filter, inherited `GIT_*` cannot
-/// redirect it), bounded by the setup deadline.
-fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
+/// redirect it), bounded by the setup deadline. Auto-maintenance is off:
+/// a background gc outliving a fetch would write a retained checkout's
+/// `.git` while a job has it mounted, outside every bound here.
+pub(crate) fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
     if Instant::now() >= deadline {
         return Err("setup-timeout: past setup bound".into());
     }
@@ -1328,6 +1330,10 @@ fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
         "core.attributesFile=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
     ])
     .args(args)
     .env_clear()

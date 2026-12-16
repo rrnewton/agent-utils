@@ -28,6 +28,8 @@
 
 /// Cache custody acceptance: prove the slot and the destination.
 pub(crate) mod cache_custody;
+/// Checkout-plus-target custody: one exclusive lease over the pair.
+pub mod checkout_target_lease;
 /// Command-line interface.
 pub mod cli;
 /// Per-job CPU width: thread caps by default, opt-in CPU sets.

@@ -1544,6 +1544,35 @@ pub struct TargetProvenance {
     /// Cargo doesn't rebuild when the wrapper toggles, so a receipt
     /// whose marker disagrees with what ran refuses.
     pub marker_mode: String,
+    /// Logical repository the pair belongs to. A pair never crosses
+    /// repositories, so the row names the one it was keyed to rather
+    /// than leaving a reader to infer it from the profile.
+    pub repository: String,
+    /// How the checkout beside the target was materialised:
+    /// `cold-clone`, `reused-in-place`, `reflink-snapshot`, or
+    /// `quiesced`. This is the half that makes the target worth
+    /// anything — the #410 farm-ci-local-cross-host measurement put a
+    /// retained target under fresh clones at 97% of plain, because
+    /// every source mtime was newer than the target, while the same
+    /// target beside a checkout whose mtimes survived ran the real
+    /// commits in about half the wall time. A receipt therefore
+    /// refuses a retained target under a cold clone outright: the
+    /// two are wired together or not at all.
+    pub checkout: String,
+    /// `empty` or `retained`: what the target held when the lease
+    /// began. A cold pair, and a pair whose target was discarded
+    /// over its ceiling between attempts, start empty.
+    pub target_state: String,
+    /// The commit the checkout was proved at, which must be the
+    /// job's own `/checkout` commit. Without it a receipt could
+    /// ride a ledger row for a commit the pair never held.
+    pub commit: String,
+    /// The commit the checkout held before this lease moved it,
+    /// absent exactly for a cold clone. Equal to `commit` for a
+    /// rerun, which is how a reader tells a rerun's seconds from a
+    /// delta's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_commit: Option<String>,
 }
 
 /// Which kache store answered, and on what evidence the worker
@@ -1889,7 +1918,24 @@ impl CacheReceipt {
                 self.holes()
             ));
         }
-        self.validate_receipt()
+        self.validate_receipt()?;
+        // The pair held this job's commit, proved against the job
+        // rather than echoed from the receipt. A target without a
+        // git checkout beside it isn't a pair at all.
+        if let Some(t) = &self.target {
+            let proved = job.inputs.iter().any(|i| {
+                i.mount == "/checkout"
+                    && i.kind == "git-bundle"
+                    && i.commit.as_deref() == Some(t.commit.as_str())
+            });
+            if !proved {
+                return Err(format!(
+                    "cache-receipt-checkout: pair {} was proved at {} and the job's /checkout doesn't name that commit",
+                    t.id, t.commit
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Everything the receipt owes on its own, without a job or a
@@ -1996,10 +2042,39 @@ impl CacheReceipt {
                 || !["quiesced", "reflink-snapshot", "farmd-root"].contains(&t.handoff.as_str())
                 || (t.handoff == "farmd-root" && t.origin != "farmd")
                 || !["kache", "plain"].contains(&t.marker_mode.as_str())
+                || !safe_id(&t.repository)
+                || !full_oid(&t.commit)
+                || !["empty", "retained"].contains(&t.target_state.as_str())
+                // Checkout shape, handoff, previous commit, and
+                // target state have to tell one story. The load-
+                // bearing clause is the cold one: a retained target
+                // under a fresh clone is the shape the measurement
+                // rejected, so no wiring gets to record it as a
+                // cached run and call the result warm.
+                || !matches!(
+                    (t.checkout.as_str(), t.handoff.as_str(), &t.previous_commit),
+                    ("cold-clone", "farmd-root", None)
+                        | ("reused-in-place", "farmd-root", Some(_))
+                        | ("reflink-snapshot", "reflink-snapshot", Some(_))
+                        | ("quiesced", "quiesced", Some(_))
+                )
+                || (t.checkout == "cold-clone" && t.target_state != "empty")
+                || t.previous_commit.as_deref().is_some_and(|c| !full_oid(c))
             {
                 return Err(format!(
-                    "cache-receipt-target: id {:?} origin {:?} owners {:?}->{:?} lease {:?} handoff {:?} marker {:?}",
-                    t.id, t.origin, t.owner_before, t.job_owner, t.lease_id, t.handoff, t.marker_mode
+                    "cache-receipt-target: id {:?} origin {:?} owners {:?}->{:?} lease {:?} handoff {:?} marker {:?} repository {:?} checkout {:?} target {:?} commit {:?} previous {:?}",
+                    t.id,
+                    t.origin,
+                    t.owner_before,
+                    t.job_owner,
+                    t.lease_id,
+                    t.handoff,
+                    t.marker_mode,
+                    t.repository,
+                    t.checkout,
+                    t.target_state,
+                    t.commit,
+                    t.previous_commit
                 ));
             }
             // Cargo can't see a wrapper toggle over a populated

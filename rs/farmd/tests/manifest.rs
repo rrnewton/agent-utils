@@ -928,6 +928,11 @@ fn warm_receipt() -> CacheReceipt {
             lease_id: "lease-7".into(),
             handoff: "quiesced".into(),
             marker_mode: "kache".into(),
+            repository: "repo-a".into(),
+            checkout: "quiesced".into(),
+            target_state: "retained".into(),
+            commit: "a".repeat(40),
+            previous_commit: Some("c".repeat(40)),
         }),
         target_unused_reason: None,
         kache: Some(KacheProvenance {
@@ -1348,6 +1353,146 @@ fn cache_receipt_carries_the_assumptions_and_refuses_the_rest() {
     assert!(err(&bad).starts_with("cache-receipt-toolchain"));
     assert!(bad.check_profile(&cached_profile()).is_err());
     assert!(bad.check_profile(&target_only_profile()).is_err());
+}
+
+#[test]
+fn a_target_receipt_tells_one_pair_story() {
+    let j = mode_job(&cached_profile());
+    // Every shape the lease can actually hand a job: a cold pair, a
+    // reused one (retained, or empty after its ceiling discarded the
+    // target), a reflink reserve, and the quiesced slot pair the
+    // fixture already carries. All count the same for ordinary CI.
+    let shapes = [
+        ("farmd", "farmd-root", "cold-clone", "empty", None),
+        (
+            "farmd",
+            "farmd-root",
+            "reused-in-place",
+            "retained",
+            Some("c".repeat(40)),
+        ),
+        (
+            "farmd",
+            "farmd-root",
+            "reused-in-place",
+            "empty",
+            Some("c".repeat(40)),
+        ),
+        (
+            "farmd",
+            "reflink-snapshot",
+            "reflink-snapshot",
+            "retained",
+            Some("c".repeat(40)),
+        ),
+        (
+            "slot",
+            "quiesced",
+            "quiesced",
+            "retained",
+            Some("c".repeat(40)),
+        ),
+        // A rerun names its own commit as the previous one.
+        (
+            "farmd",
+            "farmd-root",
+            "reused-in-place",
+            "retained",
+            Some("a".repeat(40)),
+        ),
+    ];
+    for (origin, handoff, checkout, state, previous) in &shapes {
+        let mut r = warm_receipt();
+        let t = r.target.as_mut().unwrap();
+        t.origin = (*origin).into();
+        t.handoff = (*handoff).into();
+        t.checkout = (*checkout).into();
+        t.target_state = (*state).into();
+        t.previous_commit = previous.clone();
+        assert!(
+            j.earns_full_ci_credit(Some(&r)).unwrap(),
+            "{checkout}/{state}"
+        );
+    }
+    // The rejected shape can't be recorded as a cached run at all:
+    // a retained target under a fresh clone measured at 97% of plain,
+    // and crediting it as warm would hide exactly that. The rest are
+    // stories no lease can have lived.
+    let bad = [
+        ("farmd", "farmd-root", "cold-clone", "retained", None),
+        (
+            "farmd",
+            "farmd-root",
+            "cold-clone",
+            "empty",
+            Some("c".repeat(40)),
+        ),
+        ("farmd", "farmd-root", "reused-in-place", "retained", None),
+        (
+            "farmd",
+            "farmd-root",
+            "reflink-snapshot",
+            "retained",
+            Some("c".repeat(40)),
+        ),
+        (
+            "slot",
+            "quiesced",
+            "reused-in-place",
+            "retained",
+            Some("c".repeat(40)),
+        ),
+        (
+            "farmd",
+            "farmd-root",
+            "reused-in-place",
+            "warm",
+            Some("c".repeat(40)),
+        ),
+        (
+            "farmd",
+            "farmd-root",
+            "reused-in-place",
+            "retained",
+            Some("short".into()),
+        ),
+    ];
+    for (origin, handoff, checkout, state, previous) in &bad {
+        let mut r = warm_receipt();
+        let t = r.target.as_mut().unwrap();
+        t.origin = (*origin).into();
+        t.handoff = (*handoff).into();
+        t.checkout = (*checkout).into();
+        t.target_state = (*state).into();
+        t.previous_commit = previous.clone();
+        assert!(
+            r.validate(&j)
+                .unwrap_err()
+                .starts_with("cache-receipt-target"),
+            "{checkout}/{state} refused"
+        );
+    }
+    // The pair held this job's commit, judged against the job. A
+    // receipt copied from another commit, or a target with no git
+    // checkout beside it, doesn't ride the row.
+    let mut r = warm_receipt();
+    r.target.as_mut().unwrap().commit = "d".repeat(40);
+    assert!(r
+        .validate(&j)
+        .unwrap_err()
+        .starts_with("cache-receipt-checkout"));
+    let mut no_checkout = j.clone();
+    no_checkout.inputs.retain(|i| i.mount != "/checkout");
+    assert!(warm_receipt()
+        .validate(&no_checkout)
+        .unwrap_err()
+        .starts_with("cache-receipt-checkout"));
+    let mut r = warm_receipt();
+    r.target.as_mut().unwrap().repository = "../escape".into();
+    assert!(r
+        .validate(&j)
+        .unwrap_err()
+        .starts_with("cache-receipt-target"));
 }
 
 #[test]

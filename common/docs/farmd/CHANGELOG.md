@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.0] - 2026-12-16
+
+### Added
+
+- The checkout-plus-target lease core (#410 farm-ci-local-cross-host,
+  #3008 job-farm-prototype), built from the measurement that rejected a
+  target on its own: a retained target under a fresh clone ran at about
+  97% of plain, while the same target beside a checkout whose mtimes
+  survived ran the real commits in about half the wall time. One
+  exclusive lease covers the pair, keyed by profile fingerprint,
+  submitter, and repository. The ordinary job reuses an idle pair where
+  it sits, concurrent jobs take reflinked reserves made from idle pairs
+  between attempts, and a crashed, dirty, or corrupt pair is quarantined
+  for an operator rather than trusted or deleted. Nothing passes
+  `checkout -f`, because forcing a checkout over a reflinked index
+  rewrites every file and costs the whole benefit. The cache receipt now
+  carries the pair's story and refuses a retained target under a cold
+  clone, which is breaking for the unwired manifest contract where no
+  stored record exists. Nothing is wired yet: no worker configuration
+  names a lease root and no executor mounts a pair.
+
+
 ## [0.29.0] - 2026-12-16
 
 ### Fixed

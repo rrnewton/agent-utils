@@ -232,19 +232,28 @@ mount under the runtime's uid mapping is a wiring-spike proof, not an
 assumption here.
 
 The target lives on the host's central caching filesystem, under one
-owner at a time. A slot or agent hands its directory to farmd under an
-exclusive lease — the checkout quiesced beside it, or a reflinked
-snapshot the job owns outright — and farmd may keep roots of its own
-beside them. Which directory a job gets is derived at wiring from worker
-configuration, the profile fingerprint, and the submitter credential,
-never a payload, so there's never a second live writer and the job still
-verifies the exact commit, tree, and cleanliness it was handed.
-`max_bytes` is required and
-enforced between attempts (a persistent root with no ceiling is a disk
-leak; whether enforcement is a hard quota or a between-attempts trim is
-wiring — the landed hard quota is the governed host's ext4 image and
-containers have no enforced disk quota, so it cannot simply be reused —
-and admission must count resident roots). Kache and target mounts
+owner at a time, and it never travels without its checkout. The #410
+farm-ci-local-cross-host measurement settled that much: a retained
+target under a fresh clone ran at about 97% of plain, because every
+source was newer than the target, while the same target beside a
+checkout whose mtimes survived ran the real commits in about half the
+wall time. The receipt therefore refuses a retained target under a cold
+clone, and it carries the pair's story beside the lease — repository,
+checkout shape, empty or retained target, the commit proved, and the
+commit before it. `checkout_target_lease` is the tested core: farmd's
+own pairs keyed by profile fingerprint, submitter, and repository, reuse
+in place for the ordinary job, reflinked reserves made from idle pairs
+for concurrent ones, and quarantine rather than reuse for anything a
+crash or a dirty tree left behind. Its design note,
+`2026-12-16-farmd-checkout-target-lease.md`, records the trap the
+measurement found the hard way — `checkout -f` after a reflink rewrites
+every file — and sequences the wiring, which still hasn't happened.
+Slot and agent imports come last there, since a target built at host
+paths wouldn't match the container mounts cargo fingerprinted.
+`max_bytes` is required and enforced between attempts by discarding the
+target whole, since cargo targets don't trim safely artifact by
+artifact, and admission counts the resident pairs the lease inventory
+names. Kache and target mounts
 are disjoint under `/cache/`, and job inputs mount only at `/checkout`
 or under `/inputs/` in every mode, so submitter content shadows no
 store, system tree, or output root; declared outputs may not name a
