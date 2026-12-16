@@ -513,3 +513,19 @@ measured because correct cargo and kache should match, and credit policy
 records non-hermetic mode as itself rather than refusing it unquestioned.
 A hermetic receipt still matters where the receipt is the product, such as
 release and acceptance evidence.
+
+## Owner replan: HTCondor is the scheduler
+
+Cooperation is assumed; adversarial lying isn't the current worry. The live
+network design puts HTCondor server and clients in Podman containers, with
+Condor owning network, queue, ranking and dispatch. Farmd keeps profiles,
+the executor and records behind the one Scheduler trait. Warm cache state
+feeds Rank, and data classification becomes Requirements enforced before
+transfer, because two worker tiers differ by what private data they may
+receive. The reference backend stays only as local fallback where that
+earns its keep.
+
+Migration keeps the live reference farm running. A Condor pool starts beside
+it with disposable profiles, then one worker tier and one job class move at
+a time, with records compared before the reference queue drains. Nothing
+cuts over on a flag day.
