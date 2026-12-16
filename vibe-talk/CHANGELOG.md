@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.9 — 2026-12-16
+
+The generated element ids module gains the push banner's two ids, which its commit hand-wrote into the markup without regenerating it. The async gate caught the stale module in both page suites (#3226 vibe-talk-push-delivery-banner).
+
 ## 0.9.8 — 2026-12-16
 
 Discuss prints one line for what a summary is about, naming the unread messages summarised, the read ones that were context and any noise hidden. The briefing no longer states a count of its own, and saved summaries lose the old coverage sentence when they draw (#3232 vibe-talk-discuss-counts).

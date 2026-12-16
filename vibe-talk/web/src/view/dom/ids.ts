@@ -569,6 +569,8 @@ export interface ElementById {
   "prompts-open-label": HTMLSpanElement;
   "prompts-tray": HTMLDivElement;
   "pull-refresh": HTMLDivElement;
+  "push-delivery-banner": HTMLDivElement;
+  "push-delivery-detail": HTMLSpanElement;
   "quick-reply": HTMLDivElement;
   "quick-reply-cancel": HTMLButtonElement;
   "quick-reply-discard": HTMLDivElement;
