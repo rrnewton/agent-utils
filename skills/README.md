@@ -47,6 +47,9 @@ copying its manual.
   no posting, and no copy of the cache.
 - `tick-hub` — evaluate recurring reminders and health checks from one scheduled tick.
 - `local-ci-hub` — run validation under host-wide admission and read its ledger and receipt.
+- `farmd` — submit, inspect, and collect controlled jobs on trusted pull workers, starting from
+  the installed binary rather than the checkout, with tokens, profiles, images, and vetoes left
+  to the operator.
 - `dagrun` — schedule a dependency graph under CPU, memory, and named-resource limits.
 - `cpuset-alloc` — reserve disjoint host CPU sets with stale-owner reclamation.
 - `parallel-experiment-runner` — run boxed, resource-bounded concurrent seed sweeps.

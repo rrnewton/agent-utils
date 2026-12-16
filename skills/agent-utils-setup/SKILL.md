@@ -49,7 +49,7 @@ the harness ignores it.
 **Core tools**, always set up: `agentctl` (named agents in Herdr tabs), `wrkslots` (one isolated
 worktree slot per agent), and the **chat bridge** (`agentctl chat`, so the owner can reach the
 coordinator from chat; it may be deferred). **Optional tools** are offered, not pushed:
-`herdr-run`, `tick-hub`, `dagrun`, `wrkviz`, `gh-paced`, `minibeads`, `vibe-talk`,
+`herdr-run`, `tick-hub`, `dagrun`, `wrkviz`, `gh-paced`, `minibeads`, `vibe-talk`, `farmd`,
 `pr-landing-planner`.
 
 ## Phase 0: Orient (detect; ask nothing)
@@ -170,6 +170,9 @@ none; each can be added later by asking):
   project already has a tracker; nothing else in the suite needs it.
 - `vibe-talk`: a deployable voice and phone front end for chat-bridged sessions (a service with
   its own deployment; see `agent-utils/vibe-talk/README.md`).
+- `farmd`: controlled jobs on trusted pull workers, for a project that already has a farm or an
+  operator standing one up. Setup links the skill and records the wiring the operator names; it
+  doesn't deploy workers or mint tokens.
 - `pr-landing-planner`: an advisory plan for landing a queue of pull requests (experimental).
 - **Recovery agent** (recommended after a reboot-prone setup): the always-on recovery supervisor
   that brings the team back when nobody is there to run the team-restore protocol by hand. Ask for
@@ -338,7 +341,7 @@ ln -s ../.agents/skills "$H/.claude/skills"
 ```
 
 Add the skill of each optional tool the owner chose (`herdr-run`, `tick-hub`, `dagrun`, `wrkviz`,
-`pr-landing-planner`, `pr-landing-operations`). Codex reads `.agents/skills`; Claude Code reads
+`farmd`, `pr-landing-planner`, `pr-landing-operations`). Codex reads `.agents/skills`; Claude Code reads
 `.claude/skills`. Muse manages skills through its own installer.
 
 **5.7 Harness `AGENTS.md`.** Copy `agent-utils/skills/agent-utils-setup/templates/AGENTS.md` to
@@ -603,6 +606,12 @@ link to `.agents/skills/` if it has one, and commit the harness. For each tool, 
   `mb init` in the primary checkout if it has no `.minibeads/` yet. Record in the harness
   `AGENTS.md` that dispatched tasks are filed and claimed there and closed by the worker that
   lands them.
+- **farmd**: link the `farmd` skill, then record in the harness `AGENTS.md` which farm the project
+  uses and the wiring the operator names (the server address, where the pinned server key and the
+  mode-600 token file live, and which profiles the project may submit to). Never record a token
+  value, and don't deploy a server or a worker here: tokens, digest-pinned images, profiles, and
+  vetoes belong to the operator, which `agent-utils/common/docs/farmd/OPERATIONS.md` covers. The
+  skill itself starts from the installed binary, since a checkout can be newer than the farm.
 - **vibe-talk**: a separately deployed web service; `agent-utils/vibe-talk/SETUP.md` is the
   first-run guide (install, the connection routes, phone installation and pairing, checked by
   `vibe-talk doctor`), and its QUICKSTART and README are the reference behind it. What a first
