@@ -179,8 +179,9 @@ pub const KACHE_UNUSED_REASONS: [&str; 4] = [
 ];
 /// Why a cached attempt built in its own work instead of a persistent
 /// target, closed on the same terms. `wrapped-target-store-down` is
-/// the case cargo can't see for itself: the target's marker says
-/// kache, the store isn't answering, and the honest run is a fresh
+/// the case cargo can't see for itself: the profile fingerprint
+/// the pair is keyed to carries the kache wrapper, the store isn't
+/// answering, and the honest run is a fresh
 /// plain target rather than a wrapper toggle over the old one.
 pub const TARGET_UNUSED_REASONS: [&str; 4] = [
     "lease-unavailable",
@@ -1540,9 +1541,12 @@ pub struct TargetProvenance {
     /// `quiesced` (the origin stopped writing), `reflink-snapshot`
     /// (the job owned its own copy outright), or `farmd-root`.
     pub handoff: String,
-    /// `kache` or `plain`: the mode the target's marker records.
-    /// Cargo doesn't rebuild when the wrapper toggles, so a receipt
-    /// whose marker disagrees with what ran refuses.
+    /// `kache` or `plain`: whether the profile fingerprint the pair
+    /// is keyed to carries the wrapper. There is no marker file,
+    /// whatever this field's name suggests — a wrapper toggle changes
+    /// the fingerprint, so it's a different pair rather than a label
+    /// to disagree with. Cargo doesn't rebuild on a toggle, which is
+    /// why a receipt whose mode disagrees with what ran still refuses.
     pub marker_mode: String,
     /// Logical repository the pair belongs to. A pair never crosses
     /// repositories, so the row names the one it was keyed to rather
@@ -1557,11 +1561,22 @@ pub struct TargetProvenance {
     /// target beside a checkout whose mtimes survived ran the real
     /// commits in about half the wall time. A receipt therefore
     /// refuses a retained target under a cold clone outright: the
-    /// two are wired together or not at all.
+    /// two are wired together or not at all. Every farmd shape here
+    /// also carries the same `.git`: a detached HEAD and exactly the
+    /// job's bundle's branch and tag refs, proved at the lease, so
+    /// the materialisation word doesn't change what a job may rely
+    /// on. The object store can still hold unreachable objects from
+    /// earlier bundles of the same submitter and repository.
+    /// `quiesced` has no producer yet and owes the same proof before
+    /// it gets one.
     pub checkout: String,
     /// `empty` or `retained`: what the target held when the lease
-    /// began. A cold pair, and a pair whose target was discarded
-    /// over its ceiling between attempts, start empty.
+    /// began, measured at the lease rather than remembered from
+    /// release. A target whose entry fingerprint isn't the one
+    /// release recorded quarantines instead of reaching a receipt,
+    /// so an emptied target can't earn a warm row. A cold pair, and a
+    /// pair whose target was discarded over its ceiling between
+    /// attempts, start empty.
     pub target_state: String,
     /// The commit the checkout was proved at, which must be the
     /// job's own `/checkout` commit. Without it a receipt could
@@ -1906,7 +1921,7 @@ impl CacheReceipt {
     /// works from the job and the receipt alone: an actual mode that
     /// agrees with the holes, closed vocabularies, versions for
     /// exactly the tools that ran, an allowlisted environment, and a
-    /// marker that agrees with the wrapper. [`Self::check_profile`]
+    /// target mode that agrees with the wrapper. [`Self::check_profile`]
     /// is the worker's own half, where the profile is.
     pub fn validate(&self, job: &JobManifest) -> Result<(), String> {
         job.validate()?;
@@ -2082,7 +2097,7 @@ impl CacheReceipt {
             // a receipt worth crediting.
             if (t.marker_mode == "kache") != self.kache.is_some() {
                 return Err(format!(
-                    "cache-receipt-marker: target marker {:?} but kache {} run",
+                    "cache-receipt-marker: target mode {:?} but kache {} run",
                     t.marker_mode,
                     if self.kache.is_some() {
                         "did"

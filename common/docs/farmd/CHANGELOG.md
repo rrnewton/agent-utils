@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.30.1] - 2026-12-16
+
+### Fixed
+
+- The unwired lease core now proves the target it hands out, rather than
+  trusting the journal release wrote (#410 farm-ci-local-cross-host,
+  #3008 job-farm-prototype). Release fingerprints every target entry's
+  path, kind, mode, mtime, size, and symlink destination, and the next
+  lease measures the tree again: a target emptied or repopulated between
+  attempts quarantines the pair instead of earning a warm receipt for a
+  cold build, and `target_state` comes from that fresh measurement. The
+  checkout's refs are canonicalised to the job's own bundle at every
+  lease, cold pairs included, so a reused checkout can't answer a job
+  reading a base ref from the pool's history; a leased checkout carries
+  a detached HEAD and exactly the bundle's branch and tag refs, with the
+  object store's unreachable objects named as the boundary. A failed
+  delta also costs the pair rather than the job, a busy pool answers
+  inside its setup bound, admission sees pairs above a shrunken width,
+  and the words stop citing a marker file that doesn't exist.
+
 ## [0.30.0] - 2026-12-16
 
 ### Added

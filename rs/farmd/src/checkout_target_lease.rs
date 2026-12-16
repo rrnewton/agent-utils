@@ -28,10 +28,34 @@
 //! before judgement, a strict atomic journal, proof of the current
 //! tree rather than trust in an old record, and a corrupt tree moved
 //! to a named quarantine instead of deleted on a stale journal's
-//! word. What doesn't carry over is the tree hash. Hashing a
+//! word. What doesn't carry over is the content hash. Hashing a
 //! multi-gigabyte target on every lease would spend the saving, and
 //! the checkout has a better proof already — git itself, at the exact
-//! commit and tree, with ignored files counted as dirt.
+//! commit and tree, with ignored files counted as dirt. The target
+//! gets the cheaper half of that proof: a fingerprint of every
+//! entry's path, kind, mode, mtime, size, and symlink target,
+//! measured at release and measured again before the next lease
+//! calls the target anything. An operator who emptied a target
+//! between attempts therefore costs the pair its warmth, loudly,
+//! instead of earning a warm receipt for a cold build. What that
+//! fingerprint can't see, it shouldn't be read as claiming: a file
+//! rewritten in place with its size and mtime restored looks
+//! untouched, and only reading the bytes would tell.
+//!
+//! The checkout's `.git` is canonicalised to the job's own bundle at
+//! every lease, cold pairs included. The manifest keys a bundle by
+//! its bytes precisely because refs and history are observable, so a
+//! reused checkout still naming the first bundle's branches would
+//! answer a validation-shaped job from the pool's history rather
+//! than its input. A leased checkout carries a detached HEAD and
+//! exactly the bundle's branch and tag refs — no origin, no
+//! `FETCH_HEAD`, no reflogs, no other namespaces — and the lease
+//! proves that set before handing the pair out. The object store is
+//! the stated boundary: it keeps unreachable objects from earlier
+//! bundles of the same submitter and repository, so a job may rely
+//! on what its refs reach and on nothing about what else is lying
+//! around. Pruning that store per lease would spend the saving the
+//! pair exists for.
 //!
 //! Concurrency is a reserve pool, not a live snapshot. A leased
 //! pair's checkout mounts read-only, but its target is being written,
@@ -52,7 +76,8 @@
 
 use crate::manifest::{ProfileManifest, TargetProvenance};
 use crate::*;
-use std::collections::{HashMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -69,6 +94,11 @@ const WALK_CAP: u64 = 2_000_000;
 /// Pairs one identity may hold. The width is worker configuration;
 /// this is only the bound that keeps a typo from becoming a disk.
 pub const MAX_PAIRS: u64 = 32;
+/// Branch and tag refs one bundle may carry into a checkout. A farm
+/// bundle names a commit and perhaps its base; thousands of refs is
+/// a repository export wearing a job's clothes, and the lease refuses
+/// it by name rather than spending setup on it.
+const REF_CAP: usize = 4096;
 
 /// What a pair is keyed to, derived from the profile manifest rather
 /// than asserted field by field.
@@ -176,7 +206,7 @@ pub struct LeaseRequest {
 /// point rather than a missing measurement.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeaseSetup {
-    /// Cold clone.
+    /// Cold materialisation: init plus the bundle fetch.
     pub clone_ms: u64,
     /// Fetching the bundle's commit into a retained checkout.
     pub fetch_ms: u64,
@@ -212,6 +242,10 @@ pub struct Reserve {
     pub commit: String,
     /// Reflink time for checkout and target together.
     pub reflink_ms: u64,
+    /// Pairs this snapshot quarantined on its way to a donor it could
+    /// prove, so housekeeping doesn't tidy broken custody away
+    /// without saying so.
+    pub recovered: Vec<String>,
 }
 
 /// One pair as its journal describes it, for admission arithmetic.
@@ -265,6 +299,11 @@ struct Journal {
     job_owner: Option<String>,
     released_ms: u64,
     target_bytes: u64,
+    /// Fingerprint of the target's entries as release (or the cold
+    /// start, or the donor) measured them. The next lease measures
+    /// the tree again and quarantines on any difference, which is
+    /// what keeps `target_state` a statement about the current tree.
+    target_fingerprint: String,
     checkout_bytes: u64,
 }
 
@@ -313,6 +352,17 @@ fn verify_checkout(
     tree: &str,
     deadline: Instant,
 ) -> Result<(), String> {
+    // Detached, and detached at this commit. A HEAD naming a branch
+    // that happens to stand here would let the fetch refuse its own
+    // checked-out branch, and no lease here ever leaves one.
+    let head_file = std::fs::read_to_string(checkout.join(".git/HEAD"))
+        .map_err(|e| format!("checkout-verification: HEAD can't be read: {e}"))?;
+    if head_file.trim() != commit {
+        return Err(format!(
+            "checkout-verification: HEAD {:?} isn't detached at {commit}",
+            head_file.trim()
+        ));
+    }
     let c = checkout.to_string_lossy().into_owned();
     let head = worker::git(&["-C", &c, "rev-parse", "HEAD"], deadline)?;
     let proved_tree = worker::git(&["-C", &c, "rev-parse", "HEAD^{tree}"], deadline)?;
@@ -384,6 +434,355 @@ fn tree_bytes(root: &Path, deadline: Instant) -> Result<u64, String> {
         }
     }
     Ok(total)
+}
+
+/// One target as it currently stands: allocated bytes for the ceiling
+/// and admission, entries for the empty/retained call, and a
+/// fingerprint the journal can be judged against.
+struct TargetMeasure {
+    bytes: u64,
+    entries: u64,
+    fingerprint: String,
+}
+
+/// Measure a target's shape without reading its bytes.
+///
+/// Every entry contributes its relative path, kind, mode, and mtime,
+/// plus a regular file's size and a symlink's destination; the root
+/// contributes its own mode and mtime, so emptying the directory
+/// shows even where nothing else would. Allocated blocks are
+/// deliberately not part of the identity, since a filesystem can
+/// compress or defragment a tree nobody touched, and inodes aren't
+/// either, since a reflink reserve has to prove as the donor it was
+/// copied from. Special files refuse by name, on the reflink's
+/// terms, rather than vanishing from the fingerprint.
+fn measure_target(root: &Path, deadline: Instant) -> Result<TargetMeasure, String> {
+    let root_meta =
+        std::fs::symlink_metadata(root).map_err(|e| format!("measure {}: {e}", root.display()))?;
+    if !root_meta.is_dir() {
+        return Err(format!(
+            "checkout-target-lease: {} isn't a directory",
+            root.display()
+        ));
+    }
+    let mtime_ns = |m: &std::fs::Metadata| m.mtime() * 1_000_000_000 + m.mtime_nsec();
+    struct Entry {
+        rel: Vec<u8>,
+        kind: u8,
+        mode: u32,
+        mtime_ns: i64,
+        /// A file's size in big-endian bytes, or a symlink's destination.
+        extra: Vec<u8>,
+    }
+    let mut found: Vec<Entry> = Vec::new();
+    let mut bytes: u64 = 0;
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut stack = vec![(root.to_path_buf(), Vec::<u8>::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        for child in
+            std::fs::read_dir(&dir).map_err(|e| format!("measure {}: {e}", dir.display()))?
+        {
+            let path = child.map_err(|e| e.to_string())?.path();
+            if found.len() as u64 >= WALK_CAP {
+                return Err(format!(
+                    "checkout-target-lease: {} holds more than {WALK_CAP} entries",
+                    root.display()
+                ));
+            }
+            if found.len() % 1024 == 0 {
+                check_deadline(deadline, "measuring a target")?;
+            }
+            let name = path
+                .file_name()
+                .ok_or("checkout-target-lease: target entry with no name")?
+                .as_bytes();
+            let child_rel = if rel.is_empty() {
+                name.to_vec()
+            } else {
+                [rel.as_slice(), b"/", name].concat()
+            };
+            let meta = std::fs::symlink_metadata(&path)
+                .map_err(|e| format!("measure {}: {e}", path.display()))?;
+            let (kind, extra) = if meta.is_dir() {
+                stack.push((path.clone(), child_rel.clone()));
+                (b'd', Vec::new())
+            } else if meta.is_file() {
+                if seen.insert((meta.dev(), meta.ino())) {
+                    bytes = bytes
+                        .checked_add(meta.blocks().saturating_mul(512))
+                        .ok_or("checkout-target-lease: pair bytes overflow")?;
+                }
+                (b'f', meta.len().to_be_bytes().to_vec())
+            } else if meta.file_type().is_symlink() {
+                let dest = std::fs::read_link(&path)
+                    .map_err(|e| format!("measure {}: {e}", path.display()))?;
+                (b'l', dest.as_os_str().as_bytes().to_vec())
+            } else {
+                return Err(format!(
+                    "checkout-target-lease: {} is a special file; only directories, \
+                     regular files and symlinks can be proved",
+                    path.display()
+                ));
+            };
+            found.push(Entry {
+                rel: child_rel,
+                kind,
+                mode: meta.mode() & 0o7777,
+                mtime_ns: mtime_ns(&meta),
+                extra,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.rel.cmp(&b.rel));
+    let mut digest = Sha256::new();
+    digest.update(b"farmd/checkout-target-fingerprint/v1\0");
+    digest.update((root_meta.mode() & 0o7777).to_be_bytes());
+    digest.update(mtime_ns(&root_meta).to_be_bytes());
+    for entry in &found {
+        digest.update((entry.rel.len() as u64).to_be_bytes());
+        digest.update(&entry.rel);
+        digest.update([entry.kind]);
+        digest.update(entry.mode.to_be_bytes());
+        digest.update(entry.mtime_ns.to_be_bytes());
+        digest.update((entry.extra.len() as u64).to_be_bytes());
+        digest.update(&entry.extra);
+    }
+    Ok(TargetMeasure {
+        bytes,
+        entries: found.len() as u64,
+        fingerprint: digest
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    })
+}
+
+/// The branch and tag refs a bundle carries, as the bundle itself
+/// advertises them.
+///
+/// Only `refs/heads/*` and `refs/tags/*` come across, which is what a
+/// clone would have brought: replace refs, notes, and another
+/// repository's remotes stay out however the bundle was made, and
+/// `HEAD` is the job's declared commit rather than the bundle's
+/// opinion about it. Ref names are submitter content, so the shape
+/// is judged here even though git will judge it again at the fetch.
+fn bundle_refs(bundle: &Path, deadline: Instant) -> Result<BTreeMap<String, String>, String> {
+    let raw = worker::git(
+        &["bundle", "list-heads", &bundle.to_string_lossy()],
+        deadline,
+    )?;
+    // The git helper caps output at a megabyte; a list near the cap
+    // may be a longer one cut short, and a cut ref set must not pass
+    // as canonical.
+    if raw.len() >= (1 << 20) - 4096 {
+        return Err("checkout-target-lease: the bundle's ref list is too large to prove".into());
+    }
+    let mut refs = BTreeMap::new();
+    for line in raw.lines() {
+        let Some((oid, name)) = line.split_once(' ') else {
+            return Err(format!(
+                "checkout-target-lease: the bundle advertises {line:?}, which isn't a ref"
+            ));
+        };
+        if !(name.starts_with("refs/heads/") || name.starts_with("refs/tags/")) {
+            continue;
+        }
+        let bad = !full_oid(oid)
+            || name.len() > 512
+            || name.contains("..")
+            || name.contains("//")
+            || name.ends_with('/')
+            || name.ends_with(".lock")
+            || name
+                .split('/')
+                .any(|c| c.starts_with('.') || c.ends_with(".lock"))
+            || name
+                .chars()
+                .any(|c| c.is_control() || " ~^:?*[\\".contains(c));
+        if bad || refs.insert(name.to_string(), oid.to_string()).is_some() {
+            return Err(format!(
+                "checkout-target-lease: the bundle advertises {name:?} at {oid:?}, \
+                 which isn't a ref a checkout can carry once"
+            ));
+        }
+        if refs.len() > REF_CAP {
+            return Err(format!(
+                "checkout-target-lease: the bundle carries more than {REF_CAP} \
+                 branch and tag refs"
+            ));
+        }
+    }
+    Ok(refs)
+}
+
+/// Every ref a checkout currently carries, symbolic ones named as
+/// such so they can't pass as the direct refs a bundle advertises.
+fn current_refs(checkout: &Path, deadline: Instant) -> Result<BTreeMap<String, String>, String> {
+    let c = checkout.to_string_lossy().into_owned();
+    let raw = worker::git(
+        &[
+            "-C",
+            &c,
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(symref)",
+        ],
+        deadline,
+    )?;
+    let mut refs = BTreeMap::new();
+    for line in raw.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        match fields[..] {
+            [name, oid] => {
+                refs.insert(name.to_string(), oid.to_string());
+            }
+            [name, _, symref] => {
+                refs.insert(name.to_string(), format!("ref: {symref}"));
+            }
+            _ => {
+                return Err(format!(
+                    "checkout-target-lease: for-each-ref answered {line:?}"
+                ))
+            }
+        }
+    }
+    Ok(refs)
+}
+
+/// Fetch the job's commit and exactly its bundle's refs into a
+/// checkout, whatever refs the pair carried before.
+///
+/// The old ref store goes first, loose and packed together, because
+/// pruning one refspec at a time leaves the namespaces nobody named
+/// — an origin, notes, a stash — still answering for the pool's
+/// history. Deleting farmd's own `.git/refs` under the slot lock is
+/// the smaller claim: objects all stay, the detached HEAD still
+/// names its commit, and a fetch that then fails leaves an idle pair
+/// with no refs, which the next lease canonicalises like any other.
+fn fetch_bundle(
+    checkout: &Path,
+    bundle: &Path,
+    commit: &str,
+    deadline: Instant,
+) -> Result<(), String> {
+    let git_dir = checkout.join(".git");
+    if !is_dir_not_link(&git_dir) {
+        return Err(format!(
+            "checkout-target-lease: {} isn't a git directory",
+            git_dir.display()
+        ));
+    }
+    for name in ["refs", "packed-refs"] {
+        let at = git_dir.join(name);
+        if std::fs::symlink_metadata(&at).is_ok() {
+            delete_tree(&at)?;
+        }
+    }
+    for name in ["heads", "tags"] {
+        std::fs::create_dir_all(git_dir.join("refs").join(name)).map_err(|e| e.to_string())?;
+    }
+    let (c, b) = (
+        checkout.to_string_lossy().into_owned(),
+        bundle.to_string_lossy().into_owned(),
+    );
+    worker::git(
+        &[
+            "-C",
+            &c,
+            "-c",
+            "protocol.file.allow=always",
+            "fetch",
+            "-q",
+            "--no-tags",
+            &b,
+            "+refs/heads/*:refs/heads/*",
+            "+refs/tags/*:refs/tags/*",
+            commit,
+        ],
+        deadline,
+    )?;
+    Ok(())
+}
+
+/// Take the pool's history out of a checkout's `.git`: no fetch or
+/// merge leftovers, no reflogs, no remote or branch configuration.
+///
+/// A cold pair is initialised rather than cloned, so it never earns
+/// an origin in the first place; this scrub is what makes that a
+/// property of every lease instead of a property of how the pair
+/// happened to be made, reflogs a checkout delta wrote included.
+fn scrub_git(checkout: &Path, deadline: Instant) -> Result<(), String> {
+    let git_dir = checkout.join(".git");
+    if !is_dir_not_link(&git_dir) {
+        return Err(format!(
+            "checkout-target-lease: {} isn't a git directory",
+            git_dir.display()
+        ));
+    }
+    for name in [
+        "FETCH_HEAD",
+        "ORIG_HEAD",
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "logs",
+    ] {
+        let at = git_dir.join(name);
+        if std::fs::symlink_metadata(&at).is_ok() {
+            delete_tree(&at)?;
+        }
+    }
+    let c = checkout.to_string_lossy().into_owned();
+    let keys = worker::git(
+        &["-C", &c, "config", "--local", "--name-only", "--list"],
+        deadline,
+    )?;
+    let mut done: HashSet<&str> = HashSet::new();
+    for key in keys.lines() {
+        if (key.starts_with("remote.") || key.starts_with("branch.")) && done.insert(key) {
+            worker::git(
+                &["-C", &c, "config", "--local", "--unset-all", key],
+                deadline,
+            )?;
+        }
+    }
+    worker::git(
+        &[
+            "-C",
+            &c,
+            "config",
+            "--local",
+            "core.logAllRefUpdates",
+            "false",
+        ],
+        deadline,
+    )?;
+    Ok(())
+}
+
+/// Prove a leased checkout names only its job's input: a detached
+/// HEAD at the declared commit, and the bundle's branch and tag refs
+/// with nothing beside them.
+fn verify_refs(
+    checkout: &Path,
+    commit: &str,
+    wanted: &BTreeMap<String, String>,
+    deadline: Instant,
+) -> Result<(), String> {
+    let head = std::fs::read_to_string(checkout.join(".git/HEAD"))
+        .map_err(|e| format!("checkout-verification: HEAD can't be read: {e}"))?;
+    let current = current_refs(checkout, deadline)?;
+    if head.trim() != commit || &current != wanted {
+        return Err(format!(
+            "checkout-verification: HEAD {:?} want detached {commit}, refs {:?} want the bundle's {:?}",
+            head.trim(),
+            current.keys().collect::<Vec<_>>(),
+            wanted.keys().collect::<Vec<_>>()
+        ));
+    }
+    Ok(())
 }
 
 fn set_times(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
@@ -574,25 +973,34 @@ impl CheckoutTargetLease {
                 at.display()
             ));
         }
-        let mut target_bytes = tree_bytes(&self.target, deadline)?;
+        let mut measured = measure_target(&self.target, deadline)?;
         let checkout_bytes = tree_bytes(&self.checkout, deadline)?;
-        let target_discarded = target_bytes > self.journal.max_bytes;
+        let target_discarded = measured.bytes > self.journal.max_bytes;
         if target_discarded {
             delete_tree(&self.target)?;
             std::fs::create_dir(&self.target).map_err(|e| e.to_string())?;
-            target_bytes = 0;
+            // The fingerprint names the empty directory that actually
+            // stands there, so anything repopulating it between
+            // attempts is a mismatch rather than a free warm target.
+            measured = measure_target(&self.target, deadline)?;
         }
+        let target_bytes = measured.bytes;
         self.journal.state = "idle".into();
         // However this lease materialised the pair, the next one
         // reuses it where it sits.
         self.journal.materialisation = "reused-in-place".into();
         self.journal.previous_commit = None;
+        // The reserve has diverged under a job of its own now; the
+        // donor belongs to the lease that snapshot it, not to every
+        // journal the pair writes afterwards.
+        self.journal.source_pair = None;
         self.journal.lease_id = None;
         self.journal.job_id = None;
         self.journal.generation = None;
         self.journal.job_owner = None;
         self.journal.released_ms = now_ms();
         self.journal.target_bytes = target_bytes;
+        self.journal.target_fingerprint = measured.fingerprint;
         self.journal.checkout_bytes = checkout_bytes;
         store.write_journal(&pair, &self.journal)?;
         Ok(LeaseRelease {
@@ -639,7 +1047,7 @@ impl LeaseStore {
     /// it. The lock file outlives every pair in the slot, since a
     /// lock on a directory that gets quarantined and recreated would
     /// be two locks wearing one name.
-    fn try_lock(&self, pair_id: &str) -> Result<Option<std::fs::File>, String> {
+    fn try_lock(&self, pair_id: &str, deadline: Instant) -> Result<Option<std::fs::File>, String> {
         let at = self.root.join("locks").join(format!("{pair_id}.lock"));
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -654,8 +1062,10 @@ impl LeaseStore {
         // included. The tests caught exactly that: a released pair
         // looked leased for the length of a git spawn. A job holds
         // its pair for minutes, so half a second separates a real
-        // lease from a fork window without a lock queue.
-        let grace = Instant::now() + Duration::from_millis(500);
+        // lease from a fork window without a lock queue. The setup
+        // deadline caps the grace, since a busy pool shouldn't spend
+        // longer saying so than the attempt had for all of setup.
+        let grace = (Instant::now() + Duration::from_millis(500)).min(deadline);
         loop {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
                 return Ok(Some(file));
@@ -715,6 +1125,7 @@ impl LeaseStore {
             || !["idle", "leased"].contains(&j.state.as_str())
             || !["cold-clone", "reused-in-place", "reflink-snapshot"]
                 .contains(&j.materialisation.as_str())
+            || !sha256_id(&j.target_fingerprint)
             || !full_oid(&j.commit)
             || !full_oid(&j.tree)
             || j.previous_commit.as_deref().is_some_and(|c| !full_oid(c))
@@ -794,13 +1205,23 @@ impl LeaseStore {
 
     /// Move an idle pair onto the job's commit, or say why it can't.
     ///
-    /// The journal is judged against the current tree first, on the
+    /// The journal is judged against both current trees first, on the
     /// custody slice's terms: an idle record over a dirty or moved
-    /// checkout quarantines the pair instead of letting the delta
-    /// hide the dirt. A bundle that doesn't hold the commit, or holds
+    /// checkout, or over a target whose fingerprint isn't the one
+    /// release measured, quarantines the pair instead of letting the
+    /// delta hide the dirt or the receipt call an emptied target warm.
+    /// `target_state` comes from that fresh measurement and from
+    /// nowhere else. A bundle that doesn't hold the commit, or holds
     /// it under another tree than the job declared, is the job's input
     /// being wrong rather than the pair's fault, so those refusals
-    /// leave the pair idle exactly as it stood.
+    /// leave the pair idle — its refs may already name that bundle,
+    /// which is safe only because no lease ever trusts the refs it
+    /// finds: every lease canonicalises them to its own bundle and
+    /// proves the set before handing the pair out.
+    ///
+    /// A delta or a final proof that fails is broken custody in this
+    /// slot, not a failed job. The pair quarantines and the caller
+    /// keeps looking, with the note riding whatever lease recovers.
     fn lease_idle(
         &self,
         mut journal: Journal,
@@ -827,29 +1248,61 @@ impl LeaseStore {
                 .map_err(Miss::Fatal)?;
             return Err(Miss::Recovered(note));
         }
+        // The target, measured now rather than remembered. The walk
+        // isn't free, but `git status` above already rehashed the
+        // checkout in this same call, so this isn't a new order of
+        // cost — and it's the only thing standing between an operator
+        // reclaiming build output and a warm receipt for a cold build.
+        let at = Instant::now();
+        let measured = measure_target(&pair.join("target"), req.deadline);
+        setup.verify_ms += elapsed_ms(at);
+        let measured = match measured {
+            Ok(m) if m.fingerprint == journal.target_fingerprint => m,
+            Ok(m) => {
+                let note = self
+                    .quarantine_note(
+                        &pair,
+                        &journal.pair_id,
+                        &format!(
+                            "{} was idle in its journal and unproved in its target \
+                             (release measured {} bytes at {}, the tree now holds {} \
+                             entries and {} bytes at {}); a target emptied or \
+                             repopulated between attempts isn't one cargo should trust",
+                            journal.pair_id,
+                            journal.target_bytes,
+                            &journal.target_fingerprint[..12],
+                            m.entries,
+                            m.bytes,
+                            &m.fingerprint[..12]
+                        ),
+                    )
+                    .map_err(Miss::Fatal)?;
+                return Err(Miss::Recovered(note));
+            }
+            Err(e) if e.starts_with("setup-timeout") => return Err(Miss::Fatal(e)),
+            Err(e) => {
+                let note = self
+                    .quarantine_note(
+                        &pair,
+                        &journal.pair_id,
+                        &format!("{} target couldn't be measured ({e})", journal.pair_id),
+                    )
+                    .map_err(Miss::Fatal)?;
+                return Err(Miss::Recovered(note));
+            }
+        };
         let previous = journal.commit.clone();
-        let target_state = if journal.target_bytes == 0 {
+        let target_state = if measured.entries == 0 {
             "empty"
         } else {
             "retained"
         };
+        journal.target_bytes = measured.bytes;
+        let wanted = bundle_refs(&req.bundle, req.deadline).map_err(Miss::Fatal)?;
         if previous != req.commit {
             let c = checkout.to_string_lossy().into_owned();
-            let bundle = req.bundle.to_string_lossy().into_owned();
             let at = Instant::now();
-            let fetched = worker::git(
-                &[
-                    "-C",
-                    &c,
-                    "-c",
-                    "protocol.file.allow=always",
-                    "fetch",
-                    "-q",
-                    &bundle,
-                    &req.commit,
-                ],
-                req.deadline,
-            );
+            let fetched = fetch_bundle(&checkout, &req.bundle, &req.commit, req.deadline);
             setup.fetch_ms = elapsed_ms(at);
             fetched.map_err(Miss::Fatal)?;
             // The declared tree is checked before anything moves, so a
@@ -885,35 +1338,54 @@ impl LeaseStore {
                     .quarantine_note(
                         &pair,
                         &journal.pair_id,
-                        &format!("{} delta failed ({e})", journal.pair_id),
+                        &format!(
+                            "checkout-target-lease-delta: {} delta failed ({e})",
+                            journal.pair_id
+                        ),
                     )
                     .map_err(Miss::Fatal)?;
-                return Err(Miss::Fatal(format!("checkout-target-lease-delta: {note}")));
+                return Err(Miss::Recovered(note));
             }
         } else {
-            // A rerun. The checkout already proved at the job's commit,
-            // so fetching the bundle again would only prove the bundle.
+            // A rerun of the commit, which isn't necessarily a rerun of
+            // the bundle: the same commit can arrive with a moved base
+            // branch or a new tag, and the manifest keys those as
+            // different inputs. The checkout already proved at the
+            // job's commit, so an identical ref set fetches nothing,
+            // while any difference — a corrupt ref store included —
+            // fetches this bundle's refs before the pair goes out.
             if journal.tree != req.tree {
                 return Err(Miss::Fatal(format!(
                     "checkout-verification: commit {} has tree {}, and the job declared {}",
                     req.commit, journal.tree, req.tree
                 )));
             }
+            if current_refs(&checkout, req.deadline).ok().as_ref() != Some(&wanted) {
+                let at = Instant::now();
+                let fetched = fetch_bundle(&checkout, &req.bundle, &req.commit, req.deadline);
+                setup.fetch_ms = elapsed_ms(at);
+                fetched.map_err(Miss::Fatal)?;
+            }
             self.mark_leased(&mut journal, req, Some(previous));
             self.write_journal(&pair, &journal).map_err(Miss::Fatal)?;
         }
         let at = Instant::now();
-        let proved = verify_checkout(&checkout, &req.commit, &req.tree, req.deadline);
+        let proved = scrub_git(&checkout, req.deadline)
+            .and_then(|()| verify_checkout(&checkout, &req.commit, &req.tree, req.deadline))
+            .and_then(|()| verify_refs(&checkout, &req.commit, &wanted, req.deadline));
         setup.verify_ms += elapsed_ms(at);
         if let Err(e) = proved {
             let note = self
                 .quarantine_note(
                     &pair,
                     &journal.pair_id,
-                    &format!("{} didn't prove after its delta ({e})", journal.pair_id),
+                    &format!(
+                        "checkout-target-lease-delta: {} didn't prove after its delta ({e})",
+                        journal.pair_id
+                    ),
                 )
                 .map_err(Miss::Fatal)?;
-            return Err(Miss::Fatal(format!("checkout-target-lease-delta: {note}")));
+            return Err(Miss::Recovered(note));
         }
         Ok(CheckoutTargetLease {
             checkout,
@@ -928,9 +1400,17 @@ impl LeaseStore {
     }
 
     /// A cold pair in staging, renamed into its slot only once the
-    /// checkout proves. The target starts empty beside the clone, so
-    /// the first job is a plain build that leaves a warm pair behind
+    /// checkout proves. The target starts empty beside it, so the
+    /// first job is a plain build that leaves a warm pair behind
     /// rather than a retained target looking for mtimes it can't have.
+    ///
+    /// The checkout is initialised and fetched rather than cloned,
+    /// because a clone brings an origin pointing at the bundle's path,
+    /// a local branch git picked by guessing at `HEAD`, and remote
+    /// refs — a shape no reused pair could be canonicalised to
+    /// honestly. Init plus the same fetch every lease makes means cold
+    /// and reused checkouts differ in their object stores and in
+    /// nothing a job may rely on.
     fn lease_cold(
         &self,
         identity: &PairIdentity,
@@ -970,31 +1450,32 @@ impl LeaseStore {
             job_owner: None,
             released_ms: 0,
             target_bytes: 0,
+            // Set from the empty target below, before the journal is
+            // written anywhere.
+            target_fingerprint: String::new(),
             checkout_bytes: 0,
         };
         self.mark_leased(&mut journal, req, None);
         let made = (|| -> Result<LeaseSetup, String> {
+            std::fs::create_dir(staging.join("target")).map_err(|e| e.to_string())?;
+            journal.target_fingerprint =
+                measure_target(&staging.join("target"), req.deadline)?.fingerprint;
             self.write_journal(&staging, &journal)?;
             let checkout = staging.join("checkout");
-            let (b, c) = (
-                req.bundle.to_string_lossy().into_owned(),
-                checkout.to_string_lossy().into_owned(),
-            );
+            let c = checkout.to_string_lossy().into_owned();
             let mut setup = LeaseSetup::default();
+            let wanted = bundle_refs(&req.bundle, req.deadline)?;
             let at = Instant::now();
-            let cloned = worker::git(
-                &[
-                    "-c",
-                    "protocol.file.allow=always",
-                    "clone",
-                    "--no-checkout",
-                    &b,
-                    &c,
-                ],
-                req.deadline,
-            );
+            let made = worker::git(&["init", "-q", &c], req.deadline).and_then(|_| {
+                // Detached before the fetch, by writing farmd's own
+                // HEAD: git refuses to fetch into the branch init
+                // guessed at, and the bundle may well carry that name.
+                std::fs::write(checkout.join(".git/HEAD"), format!("{}\n", req.commit))
+                    .map_err(|e| e.to_string())?;
+                fetch_bundle(&checkout, &req.bundle, &req.commit, req.deadline)
+            });
             setup.clone_ms = elapsed_ms(at);
-            cloned?;
+            made?;
             let tree = worker::git(
                 &["-C", &c, "rev-parse", &format!("{}^{{tree}}", req.commit)],
                 req.deadline,
@@ -1013,10 +1494,11 @@ impl LeaseStore {
             setup.checkout_ms = elapsed_ms(at);
             moved?;
             let at = Instant::now();
-            let proved = verify_checkout(&checkout, &req.commit, &req.tree, req.deadline);
+            let proved = scrub_git(&checkout, req.deadline)
+                .and_then(|()| verify_checkout(&checkout, &req.commit, &req.tree, req.deadline))
+                .and_then(|()| verify_refs(&checkout, &req.commit, &wanted, req.deadline));
             setup.verify_ms = elapsed_ms(at);
             proved?;
-            std::fs::create_dir(staging.join("target")).map_err(|e| e.to_string())?;
             Ok(setup)
         })();
         let setup = match made {
@@ -1074,12 +1556,13 @@ impl LeaseStore {
         }
         if req.kache_running != (identity.marker_mode == "kache") {
             return Err(if identity.marker_mode == "kache" {
-                "wrapped-target-store-down: the target's marker says kache and the \
-                 store isn't answering, so this attempt builds plain in its own work"
+                "wrapped-target-store-down: the profile fingerprint this pair is \
+                 keyed to carries the kache wrapper and the store isn't \
+                 answering, so this attempt builds plain in its own work"
                     .into()
             } else {
                 "checkout-target-lease: kache answered for a target-only profile, \
-                 which no marker here can record honestly"
+                 whose fingerprint records no wrapper"
                     .into()
             });
         }
@@ -1098,9 +1581,18 @@ impl LeaseStore {
             }
         }
         candidates.sort();
+        // A slot found busy stays busy for this scan. Walking the
+        // candidates and then every slot again would otherwise pay
+        // the lock grace twice per busy pair, and a full pool at
+        // MAX_PAIRS would spend well past any setup bound before it
+        // said lease-unavailable; the deadline is checked between
+        // slots besides, and caps each grace.
+        let mut busy: HashSet<u64> = HashSet::new();
         for (_, _, slot) in candidates {
+            check_deadline(req.deadline, "leasing a pair")?;
             let pair_id = identity.pair_id(slot);
-            let Some(lock) = self.try_lock(&pair_id)? else {
+            let Some(lock) = self.try_lock(&pair_id, req.deadline)? else {
+                busy.insert(slot);
                 continue;
             };
             let Slot::Journal(journal) = self.read_slot(&pair_id, identity) else {
@@ -1116,8 +1608,12 @@ impl LeaseStore {
             }
         }
         for slot in 0..req.max_pairs {
+            if busy.contains(&slot) {
+                continue;
+            }
+            check_deadline(req.deadline, "leasing a pair")?;
             let pair_id = identity.pair_id(slot);
-            let Some(lock) = self.try_lock(&pair_id)? else {
+            let Some(lock) = self.try_lock(&pair_id, req.deadline)? else {
                 continue;
             };
             match self.read_slot(&pair_id, identity) {
@@ -1127,7 +1623,7 @@ impl LeaseStore {
                         Ok(lease) => return Ok(lease),
                         Err(Miss::Recovered(note)) => {
                             recovered.push(note);
-                            if let Some(lock) = self.try_lock(&pair_id)? {
+                            if let Some(lock) = self.try_lock(&pair_id, req.deadline)? {
                                 return self.lease_cold(identity, &pair_id, req, lock, recovered);
                             }
                         }
@@ -1194,11 +1690,14 @@ impl LeaseStore {
             return Err(format!("checkout-target-lease: max_pairs {max_pairs}"));
         }
         self.dirs()?;
+        check_deadline(deadline, "snapshotting a reserve")?;
+        let mut recovered: Vec<String> = Vec::new();
         let mut free = None;
         for slot in 0..max_pairs {
+            check_deadline(deadline, "snapshotting a reserve")?;
             let pair_id = identity.pair_id(slot);
             if matches!(self.read_slot(&pair_id, identity), Slot::Absent) {
-                if let Some(lock) = self.try_lock(&pair_id)? {
+                if let Some(lock) = self.try_lock(&pair_id, deadline)? {
                     if matches!(self.read_slot(&pair_id, identity), Slot::Absent) {
                         free = Some((pair_id, lock));
                         break;
@@ -1221,8 +1720,9 @@ impl LeaseStore {
         }
         donors.sort();
         for (_, slot) in donors {
+            check_deadline(deadline, "snapshotting a reserve")?;
             let source_id = identity.pair_id(slot);
-            let Some(_donor_lock) = self.try_lock(&source_id)? else {
+            let Some(_donor_lock) = self.try_lock(&source_id, deadline)? else {
                 continue;
             };
             let Slot::Journal(donor) = self.read_slot(&source_id, identity) else {
@@ -1232,26 +1732,55 @@ impl LeaseStore {
                 continue;
             }
             let source = self.pair_dir(&source_id);
-            if let Err(e) = verify_checkout(
+            // Both trees, on the lease's terms: a donor whose target
+            // was emptied between attempts would otherwise reflink an
+            // empty reserve wearing a retained journal. A bad donor
+            // quarantines and the next one gets its chance, with the
+            // note riding the reserve — or the error, where no donor
+            // proved at all.
+            let proved = verify_checkout(
                 &source.join("checkout"),
                 &donor.commit,
                 &donor.tree,
                 deadline,
-            ) {
-                let note = self.quarantine_note(
+            )
+            .and_then(|()| measure_target(&source.join("target"), deadline))
+            .and_then(|m| {
+                if m.fingerprint == donor.target_fingerprint && m.entries > 0 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "target holds {} entries and {} bytes at {}, and release \
+                         measured {} bytes at {}",
+                        m.entries,
+                        m.bytes,
+                        &m.fingerprint[..12],
+                        donor.target_bytes,
+                        &donor.target_fingerprint[..12]
+                    ))
+                }
+            });
+            if let Err(e) = proved {
+                if e.starts_with("setup-timeout") {
+                    return Err(e);
+                }
+                recovered.push(self.quarantine_note(
                     &source,
                     &source_id,
-                    &format!("{source_id} was idle in its journal and unproved in its tree ({e})"),
-                )?;
-                return Err(format!("checkout-target-lease-dirty: {note}"));
+                    &format!(
+                        "checkout-target-lease-dirty: {source_id} was idle in its \
+                         journal and unproved in its trees ({e})"
+                    ),
+                )?);
+                continue;
             }
             let staging = self.root.join("staging").join(&pair_id);
             if std::fs::symlink_metadata(&staging).is_ok() {
-                self.quarantine_note(
+                recovered.push(self.quarantine_note(
                     &staging,
                     &pair_id,
                     &format!("{pair_id} staging a crash left behind"),
-                )?;
+                )?);
             }
             std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
             let at = Instant::now();
@@ -1262,6 +1791,20 @@ impl LeaseStore {
                     deadline,
                 )?;
                 reflink_tree(&source.join("target"), &staging.join("target"), deadline)?;
+                // The reserve's journal will carry the donor's
+                // fingerprint, so the copy earns it here rather than
+                // the first lease discovering a reflink that dropped
+                // or restamped something.
+                let copied = measure_target(&staging.join("target"), deadline)?;
+                if copied.fingerprint != donor.target_fingerprint {
+                    return Err(format!(
+                        "checkout-target-lease: the reflinked target holds {} \
+                         entries at {}, and the donor proved at {}",
+                        copied.entries,
+                        &copied.fingerprint[..12],
+                        &donor.target_fingerprint[..12]
+                    ));
+                }
                 let journal = Journal {
                     pair_id: pair_id.clone(),
                     materialisation: "reflink-snapshot".into(),
@@ -1285,15 +1828,24 @@ impl LeaseStore {
                 source_pair: source_id,
                 commit: journal.commit,
                 reflink_ms: elapsed_ms(at),
+                recovered,
             }));
         }
-        Ok(None)
+        if recovered.is_empty() {
+            Ok(None)
+        } else {
+            Err(recovered.join("; "))
+        }
     }
 
     /// Every pair this identity holds, for admission. Resident roots
     /// are what a worker has to count before it promises disk to
     /// attempts, so a corrupt journal refuses the inventory rather
-    /// than quietly pricing the pool without it.
+    /// than quietly pricing the pool without it. Every slot is
+    /// scanned, not only the caller's current width: shrinking
+    /// `max_pairs` in configuration doesn't free the disk a pair in a
+    /// higher slot is holding, and admission that can't see it would
+    /// promise that disk twice.
     pub fn pairs(
         &self,
         identity: &PairIdentity,
@@ -1304,7 +1856,8 @@ impl LeaseStore {
         }
         self.dirs()?;
         let mut out = Vec::new();
-        for slot in 0..max_pairs {
+        let _ = max_pairs;
+        for slot in 0..MAX_PAIRS {
             match self.read_slot(&identity.pair_id(slot), identity) {
                 Slot::Absent => {}
                 Slot::Corrupt(why) => return Err(format!("checkout-target-lease: {why}")),

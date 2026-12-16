@@ -354,13 +354,17 @@ fn a_reflink_reserve_lets_two_jobs_diverge() {
     // A third job finds the pool busy and falls back plain by name.
     let e = f.store.acquire(&id, &f.request(0, 4, 2)).err().unwrap();
     assert!(e.contains("lease-unavailable"), "{e}");
-    let b_pair = b.provenance.id.clone();
+    let a_pair = a.provenance.id.clone();
     a.finish(deadline()).unwrap();
+    // Released clearly later, so recency alone would pick b. The
+    // earlier version of this assertion asked for b's own commit,
+    // which either rule satisfied.
+    std::thread::sleep(Duration::from_millis(10));
     b.finish(deadline()).unwrap();
     // Exact beats recent: the pair already at the job's commit wins
-    // even where the other one released beside it.
-    let lease = f.store.acquire(&id, &f.request(2, 5, 2)).unwrap();
-    assert_eq!(lease.provenance.id, b_pair);
+    // even though the other one released after it.
+    let lease = f.store.acquire(&id, &f.request(1, 5, 2)).unwrap();
+    assert_eq!(lease.provenance.id, a_pair);
     assert_eq!(
         (lease.setup.fetch_ms, lease.setup.checkout_ms),
         (0, 0),
@@ -369,6 +373,9 @@ fn a_reflink_reserve_lets_two_jobs_diverge() {
     lease.finish(deadline()).unwrap();
     let pairs = f.store.pairs(&id, 2).unwrap();
     assert_eq!(pairs.len(), 2);
+    // Shrinking the configured width doesn't free a higher slot's
+    // disk, so admission still sees both pairs.
+    assert_eq!(f.store.pairs(&id, 1).unwrap().len(), 2);
     assert!(pairs
         .iter()
         .all(|p| p.state == "idle" && p.target_bytes > 0));
@@ -496,4 +503,257 @@ fn identity_separates_pairs_and_the_ceiling_discards_the_target_whole() {
     assert_eq!(lease.provenance.target_state, "empty");
     assert_eq!(mtime_ns(&lease.checkout.join("untouched.txt")), untouched);
     lease.finish(deadline()).unwrap();
+}
+
+fn refs(lease: &CheckoutTargetLease) -> Vec<(String, String)> {
+    git(
+        &lease.checkout,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    )
+    .lines()
+    .filter(|l| !l.is_empty())
+    .map(|l| {
+        let (name, oid) = l.split_once(' ').unwrap();
+        (name.to_string(), oid.to_string())
+    })
+    .collect()
+}
+
+#[test]
+fn a_target_changed_between_attempts_isnt_warm() {
+    let f = Fixture::new("target-proof");
+    let id = identity();
+    let lease = f.store.acquire(&id, &f.request(0, 1, 1)).unwrap();
+    std::fs::create_dir_all(lease.target.join("debug")).unwrap();
+    std::fs::write(lease.target.join("debug/kept"), "x".repeat(4096)).unwrap();
+    let target = lease.target.clone();
+    lease.finish(deadline()).unwrap();
+
+    // An operator reclaiming build output is the ordinary version of
+    // this. The journal still remembers a retained target, and the
+    // lease has to judge the tree in front of it instead.
+    std::fs::remove_dir_all(target.join("debug")).unwrap();
+    let lease = f.store.acquire(&id, &f.request(1, 2, 1)).unwrap();
+    assert_eq!(lease.provenance.checkout, "cold-clone");
+    assert_eq!(lease.provenance.target_state, "empty");
+    assert!(
+        lease
+            .recovered
+            .iter()
+            .any(|n| n.contains("unproved in its target") && n.contains("quarantined")),
+        "{:?}",
+        lease.recovered
+    );
+    let target = lease.target.clone();
+    lease.finish(deadline()).unwrap();
+
+    // The reverse: something repopulated a target the journal calls
+    // empty, which must not arrive as a free retained target.
+    std::fs::write(target.join("planted"), "stale").unwrap();
+    let lease = f.store.acquire(&id, &f.request(1, 3, 1)).unwrap();
+    assert_eq!(lease.provenance.checkout, "cold-clone");
+    assert_eq!(lease.provenance.target_state, "empty");
+    assert!(!lease.target.join("planted").exists());
+    std::fs::write(lease.target.join("kept"), "x".repeat(4096)).unwrap();
+    let target = lease.target.clone();
+    lease.finish(deadline()).unwrap();
+
+    // Same size, same allocation, different moment: bytes alone
+    // wouldn't have caught this one.
+    std::thread::sleep(Duration::from_millis(10));
+    std::fs::write(target.join("kept"), "y".repeat(4096)).unwrap();
+    let lease = f.store.acquire(&id, &f.request(1, 4, 1)).unwrap();
+    assert_eq!(lease.provenance.checkout, "cold-clone");
+    assert!(
+        lease
+            .recovered
+            .iter()
+            .any(|n| n.contains("unproved in its target")),
+        "{:?}",
+        lease.recovered
+    );
+    std::fs::write(lease.target.join("kept"), "z".repeat(4096)).unwrap();
+    let target = lease.target.clone();
+    lease.finish(deadline()).unwrap();
+
+    // A donor gets the same judgement, or housekeeping would reflink
+    // an emptied reserve wearing a retained journal.
+    std::fs::remove_file(target.join("kept")).unwrap();
+    let e = f.store.snapshot_reserve(&id, 2, deadline()).unwrap_err();
+    assert!(e.contains("unproved"), "{e}");
+}
+
+#[test]
+fn a_leased_checkout_names_only_its_own_bundle() {
+    let f = Fixture::new("refs");
+    let id = identity();
+    let repo = f.dir.join("repo");
+    let (c1, c2) = (f.jobs[0].1.clone(), f.jobs[1].1.clone());
+    let bundle = |name: &str, refs: &[&str]| {
+        let at = f.dir.join(name);
+        let mut args = vec!["bundle", "create", at.to_str().unwrap()];
+        args.extend(refs);
+        git(&repo, &args);
+        at
+    };
+    let ask = |job: usize, generation: u64, bundle: PathBuf| {
+        let mut req = f.request(job, generation, 1);
+        req.bundle = bundle;
+        req
+    };
+
+    git(&repo, &["branch", "-f", "base", "one"]);
+    git(&repo, &["tag", "-f", "-a", "-m", "pinned", "pinned", "one"]);
+    let tag_a = git(&repo, &["rev-parse", "pinned"]);
+    let a = bundle("refs-a.bundle", &["one", "base", "pinned"]);
+    let lease = f.store.acquire(&id, &ask(0, 1, a)).unwrap();
+    assert_eq!(lease.provenance.checkout, "cold-clone");
+    assert_eq!(
+        refs(&lease),
+        vec![
+            ("refs/heads/base".into(), c1.clone()),
+            ("refs/heads/one".into(), c1.clone()),
+            ("refs/tags/pinned".into(), tag_a),
+        ],
+        "a cold pair carries its bundle's refs and no origin git guessed at"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lease.checkout.join(".git/HEAD"))
+            .unwrap()
+            .trim(),
+        c1
+    );
+    // Pool history a job must never be able to read back. A container
+    // mounts the checkout read-only, so this is custody damage rather
+    // than a job's doing, and canonicalisation has to clear it anyway.
+    git(
+        &lease.checkout,
+        &["update-ref", "refs/remotes/origin/main", &c1],
+    );
+    git(&lease.checkout, &["update-ref", "refs/notes/n", &c1]);
+    git(
+        &lease.checkout,
+        &["config", "remote.origin.url", "/elsewhere.bundle"],
+    );
+    std::fs::write(lease.checkout.join(".git/FETCH_HEAD"), "stale\n").unwrap();
+    std::fs::create_dir_all(lease.checkout.join(".git/logs")).unwrap();
+    std::fs::write(lease.checkout.join(".git/logs/HEAD"), "stale\n").unwrap();
+    std::fs::write(lease.target.join("kept"), "x".repeat(4096)).unwrap();
+    lease.finish(deadline()).unwrap();
+
+    // The next bundle moved its base and its tag, dropped `one`, and
+    // added a branch. A validation-shaped job reading a base ref has
+    // to get this bundle's answer, not the pool's.
+    git(&repo, &["branch", "-f", "base", "docs"]);
+    git(
+        &repo,
+        &["tag", "-f", "-a", "-m", "pinned", "pinned", "docs"],
+    );
+    let tag_b = git(&repo, &["rev-parse", "pinned"]);
+    git(&repo, &["branch", "-f", "extra", "docs"]);
+    let b = bundle("refs-b.bundle", &["docs", "base", "pinned", "extra"]);
+    let lease = f.store.acquire(&id, &ask(1, 2, b)).unwrap();
+    assert_eq!(lease.provenance.checkout, "reused-in-place");
+    assert_eq!(
+        refs(&lease),
+        vec![
+            ("refs/heads/base".into(), c2.clone()),
+            ("refs/heads/docs".into(), c2.clone()),
+            ("refs/heads/extra".into(), c2.clone()),
+            ("refs/tags/pinned".into(), tag_b),
+        ]
+    );
+    for gone in ["FETCH_HEAD", "logs"] {
+        assert!(
+            !lease.checkout.join(".git").join(gone).exists(),
+            "{gone} survived the lease"
+        );
+    }
+    let config = std::fs::read_to_string(lease.checkout.join(".git/config")).unwrap();
+    assert!(!config.contains("remote"), "{config}");
+    lease.finish(deadline()).unwrap();
+
+    // The same commit under a different bundle is a different input,
+    // so a rerun still canonicalises even though it checks out nothing.
+    git(&repo, &["branch", "-f", "base", "one"]);
+    let c = bundle("refs-c.bundle", &["docs", "base"]);
+    let lease = f.store.acquire(&id, &ask(1, 3, c)).unwrap();
+    assert_eq!(lease.setup.checkout_ms, 0);
+    assert_eq!(
+        refs(&lease),
+        vec![
+            ("refs/heads/base".into(), c1.clone()),
+            ("refs/heads/docs".into(), c2.clone()),
+        ]
+    );
+    lease.finish(deadline()).unwrap();
+
+    // And a HEAD-only bundle, the farm's ordinary shape, leases with
+    // no refs at all rather than whatever the pair saw last.
+    git(&repo, &["checkout", "-q", "docs"]);
+    let d = bundle("refs-d.bundle", &["HEAD"]);
+    git(&repo, &["checkout", "-q", "main"]);
+    let lease = f.store.acquire(&id, &ask(1, 4, d)).unwrap();
+    assert_eq!(refs(&lease), Vec::<(String, String)>::new());
+    assert_eq!(
+        std::fs::read_to_string(lease.checkout.join(".git/HEAD"))
+            .unwrap()
+            .trim(),
+        c2
+    );
+    lease.finish(deadline()).unwrap();
+}
+
+#[test]
+fn a_failed_delta_costs_the_pair_and_not_the_job() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("delta");
+    let id = identity();
+    let lease = f.store.acquire(&id, &f.request(0, 1, 1)).unwrap();
+    std::fs::write(lease.target.join("kept"), "x".repeat(4096)).unwrap();
+    let checkout = lease.checkout.clone();
+    lease.finish(deadline()).unwrap();
+
+    // A checkout git can verify but can't move: the delta leaves a
+    // dirty tree, which the final proof catches. Another pair can
+    // serve this job, so broken custody in one slot must not fail it.
+    std::fs::set_permissions(
+        checkout.join("README.md"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::set_permissions(&checkout, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let lease = f.store.acquire(&id, &f.request(1, 2, 1)).unwrap();
+    assert_eq!(lease.provenance.checkout, "cold-clone");
+    assert_eq!(lease.provenance.commit, f.jobs[1].1);
+    assert!(
+        lease
+            .recovered
+            .iter()
+            .any(|n| n.contains("checkout-target-lease-delta")),
+        "{:?}",
+        lease.recovered
+    );
+    // A busy pool answers inside the setup bound it was given,
+    // rather than paying the full lock grace past it.
+    let mut req = f.request(1, 3, 1);
+    req.deadline = Instant::now() + Duration::from_millis(50);
+    let at = Instant::now();
+    let e = f.store.acquire(&id, &req).err().unwrap();
+    assert!(
+        e.contains("lease-unavailable") || e.contains("setup-timeout"),
+        "{e}"
+    );
+    assert!(
+        at.elapsed() < Duration::from_millis(400),
+        "a busy slot spent {:?} against a 50ms bound",
+        at.elapsed()
+    );
+    lease.finish(deadline()).unwrap();
+    for entry in std::fs::read_dir(f.dir.join("leases/quarantine")).unwrap() {
+        let _ = std::fs::set_permissions(
+            entry.unwrap().path().join("checkout"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+    }
 }

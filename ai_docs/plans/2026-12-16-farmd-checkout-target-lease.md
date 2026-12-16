@@ -28,8 +28,8 @@ index stays valid and the delta is only the files the commit changed.
 Two floors bound the gain and neither belongs to this design. Thirteen
 crates embed HEAD through their build scripts, so a commit touching no
 Rust still costs about 83 s of rebuilding them and their dependents, and
-agentctl commits cost about what plain costs because the changed crate
-is the critical path. Selection and a smaller provenance stamp are worth
+commits to the largest crate cost about what plain costs because the
+changed crate is the critical path. Selection and a smaller provenance stamp are worth
 more than anything else here. The lease is still worth building, since
 half the build wall time on most commits isn't small, but nobody should
 sell it as fixing those floors.
@@ -70,8 +70,8 @@ The core doesn't pass `-f` anywhere and doesn't run `git clean` either.
 Without `-f`, git rehashes the stat-dirty files, finds them clean, and
 touches only what the commit changed — 14 of 20,063 files in the
 measured transition, where the forced version touched all of them. A
-retained checkout's delta is a fetch of the bundle's commit, a check
-that the commit's tree is the tree the job declared, a plain
+retained checkout's delta is a fetch of the bundle's commit and refs, a
+check that the commit's tree is the tree the job declared, a plain
 `checkout --detach`, and a verification at the exact HEAD and tree with
 ignored files counted as dirt. The ignored clause matters here in a way
 it doesn't for a fresh clone, because `.gitignore` is submitter content
@@ -85,7 +85,44 @@ the job's input being wrong, and those refusals leave the pair idle
 exactly as it stood. The journal goes to `leased` on disk before the
 tree moves, which is what stops the next job trusting a half-moved
 checkout after a crash. A rerun of the commit a pair already holds
-fetches and checks out nothing.
+checks out nothing, and fetches nothing either where the bundle's refs
+are the ones already standing.
+
+### What `.git` names, and what it merely holds
+
+Every lease canonicalises the checkout's refs to its own bundle, cold
+pairs included, because the manifest keys a bundle by its bytes
+precisely on the grounds that refs and history are observable. Without
+that, a reused checkout would still name whichever bundle cloned the
+pair first, and a validation-shaped job reading a base ref would get an
+answer from the pool's history. A cold pair is therefore initialised and
+fetched rather than cloned — a clone brings an origin pointing at a host
+path, a local branch git picked by guessing, and remote refs, which is
+no shape to canonicalise a reused pair to.
+
+What a job may rely on is then small enough to say. HEAD is detached at
+the declared commit, and `refs/heads/*` and `refs/tags/*` are exactly
+what this job's bundle advertises, proved before the pair goes out. No
+origin, `FETCH_HEAD`, reflog, notes, replace refs, or remote
+configuration survives a lease, and a HEAD-only bundle — the farm's
+ordinary shape — leases with no refs at all. The object store is the
+boundary, and it's a real one: unreachable objects from earlier bundles
+of the same submitter and repository stay where they are, since pruning
+per lease would spend the saving the pair exists for. A job that goes
+looking for objects its refs don't reach is reading the pool, not its
+input, and neither their presence nor their absence is promised.
+
+The target gets judged on the same terms as the checkout. Release
+records a fingerprint of every entry's path, kind, mode, mtime, size,
+and symlink destination, and the next lease measures the tree again
+before it calls the target anything. An operator who emptied a target
+between attempts costs the pair its warmth loudly, through quarantine,
+rather than earning a warm receipt for a cold build; something
+repopulating a discarded target doesn't arrive as a free retained one
+either. Reading the bytes would tell more, and hashing a multi-gigabyte
+target per lease would also spend the saving, so a file rewritten in
+place with its size and mtime restored stays invisible. That's the
+stated limit, not an oversight.
 
 ## Concurrency is a reserve pool
 
@@ -141,16 +178,19 @@ artifact by artifact. Measurement counts allocated blocks with hardlinks
 once, while reflinked extents still count in full for each pair, which is
 conservative and honest about what admission can't know without asking
 the filesystem which blocks pairs share. `pairs()` gives admission the
-resident roots, and a corrupt journal refuses the inventory rather than
-pricing the pool without it.
+resident roots across every slot, not only the configured width, since
+shrinking the width doesn't free a higher slot's disk. A corrupt journal
+refuses the inventory rather than pricing the pool without it.
 
 One lock rule came out of the tests rather than the design. A child
 forked by another thread holds every descriptor until it execs,
 close-on-exec included, so a released pair looked leased for the length
 of a git spawn and the next job started cold in another slot. The lock
 therefore gets a half-second grace before it counts as busy. A job holds
-its pair for minutes, which makes that an easy line to draw, and a busy
-pool pays the grace once per slot before falling back plain.
+its pair for minutes, which makes that an easy line to draw. A busy slot
+stays busy for the whole scan, the deadline caps each grace and is
+checked between slots, so a full pool says `lease-unavailable` inside
+the setup bound it was given rather than well past it.
 
 ## Credit and provenance
 
