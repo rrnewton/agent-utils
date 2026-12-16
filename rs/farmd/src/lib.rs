@@ -70,16 +70,17 @@ pub(crate) mod health;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
 
-/// Wire schema name. v2 breaks v1 on purpose: millicores, network
-/// modes, governor advertisements, and admission-refusal reports are
-/// strict-schema fields a v1 peer cannot parse, so a mixed pair must
-/// refuse by schema rather than regrant work it cannot read. Stored
-/// job records stay readable, and default fields skip serializing, so
-/// a retained v1 idempotency key still hashes its identical body.
-/// The added `health` diagnostics verb stays v2: it breaks no old
-/// client, and a new client against an old server gets
-/// `unknown-verb`, reported as `backend-health-unsupported`.
-pub const WIRE: &str = "farmd/wire/v2";
+/// Wire schema name. v3 breaks v2 on purpose, as v2 broke v1
+/// (millicores, network modes, governor advertisements, and
+/// admission-refusal reports): a governed report and the records it
+/// lands in carry strict-schema `peaks` a v2 peer cannot parse, so a
+/// mixed pair must refuse by schema at the handshake rather than run
+/// work whose terminal report it cannot read and then regrant it.
+/// The new binary reads old records, and default fields skip
+/// serializing, so a retained v1 idempotency key still hashes its
+/// identical body; rollback past a peaks-bearing record needs the
+/// pre-upgrade state copy.
+pub const WIRE: &str = "farmd/wire/v3";
 /// Smallest ext4 image the hard disk quota can mount, bytes. One
 /// constant for submit fit, local admission, and the mount itself.
 pub const DISK_QUOTA_MIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -317,6 +318,40 @@ pub struct SubmitBody {
     pub network: String,
 }
 
+/// What a governed attempt that spawned cost, for sizing: memory and
+/// pids high-water marks plus cumulative CPU, read from the job cgroup
+/// root when custody settles, before the final log push and collection
+/// can grow them. The root is shared, so the counters include the
+/// storage daemon and runtime beside the payload, and memory includes
+/// page cache. Each counter is absent where the kernel doesn't offer
+/// it or it won't parse, never guessed; where custody couldn't be
+/// proven gone, the record is final even though the cgroup may grow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peaks {
+    /// `memory.peak` bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
+    /// `pids.peak`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pids: Option<u64>,
+    /// `cpu.stat` `usage_usec`: cumulative, not a peak.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_usec: Option<u64>,
+}
+
+impl Peaks {
+    /// The one bound the report verb and record validation share: at
+    /// least one counter, each absurd-but-finite (the `1 << 55`
+    /// resources get; the root's own `pids.max` cannot pass a million).
+    pub(crate) fn valid(&self) -> bool {
+        (self.memory_bytes.is_some() || self.pids.is_some() || self.cpu_usec.is_some())
+            && self.memory_bytes.is_none_or(|n| n <= 1 << 55)
+            && self.cpu_usec.is_none_or(|n| n <= 1 << 55)
+            && self.pids.is_none_or(|n| n <= 1_000_000)
+    }
+}
+
 /// One attempt in a job's history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -333,6 +368,9 @@ pub struct Attempt {
     pub outcome: Option<String>,
     /// Reason naming the numbers, once known.
     pub reason: Option<String>,
+    /// Governed peaks, absent unless a governed payload spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peaks: Option<Peaks>,
 }
 
 /// One returned declared artifact.
@@ -685,6 +723,13 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
             || a.outcome.as_deref().is_some_and(|o| !outcomes.contains(&o))
             // Only the live attempt of a running job may lack an outcome.
             || (a.outcome.is_none() && !(last && j.state == "running"))
+            // Only an attempt that spawned may carry peaks, and only
+            // in bounds: a refusal, a could-not-run, a lost lease, and
+            // the live attempt record none, whoever wrote the file.
+            || a.peaks.as_ref().is_some_and(|p| {
+                !matches!(a.outcome.as_deref(), Some("succeeded" | "failed" | "aborted"))
+                    || !p.valid()
+            })
         {
             return Err(bad(&format!("job {} attempt {}", j.id, a.generation)));
         }
@@ -1468,6 +1513,66 @@ mod tests {
         assert!(serde_json::to_string(&host)
             .unwrap()
             .contains(r#""network":"host""#));
-        assert_eq!(WIRE, "farmd/wire/v2");
+        assert_eq!(WIRE, "farmd/wire/v3");
+        let a: Attempt = serde_json::from_str(r#"{"worker":"w","generation":1,"lease_expires_ms":0,"started_ms":0,"outcome":null,"reason":null}"#).unwrap();
+        assert!(a.peaks.is_none() && !serde_json::to_string(&a).unwrap().contains("peaks"));
+        // A counter the kernel didn't offer stays absent, never null
+        // or a guessed zero, and the partial record round-trips.
+        let p = Peaks {
+            memory_bytes: Some(123),
+            pids: None,
+            cpu_usec: Some(456),
+        };
+        let text = serde_json::to_string(&p).unwrap();
+        assert_eq!(text, r#"{"memory_bytes":123,"cpu_usec":456}"#);
+        assert_eq!(serde_json::from_str::<Peaks>(&text).unwrap(), p);
+        assert!(serde_json::from_str::<Peaks>(r#"{"gpu":1}"#).is_err());
+        // The shared bound: empty refuses, the edges themselves pass.
+        let at = |m, p, c| Peaks {
+            memory_bytes: m,
+            pids: p,
+            cpu_usec: c,
+        };
+        assert!(!at(None, None, None).valid());
+        assert!(at(Some(1 << 55), Some(1_000_000), Some(1 << 55)).valid());
+        assert!(!at(Some((1 << 55) + 1), None, None).valid());
+        assert!(!at(None, Some(1_000_001), None).valid());
+        assert!(!at(None, None, Some(u64::MAX)).valid());
+    }
+    #[test]
+    fn peaks_parser_keeps_what_it_can_read() {
+        let d = std::env::temp_dir().join(format!("farmd-peaks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert_eq!(crate::governor::read_peaks(&d), None, "nothing to read");
+        // Every filename and the real cpu.stat shape, so a typo in any
+        // counter reddens this rather than silently dropping it.
+        std::fs::write(d.join("memory.peak"), "123456\n").unwrap();
+        std::fs::write(d.join("pids.peak"), "42\n").unwrap();
+        std::fs::write(
+            d.join("cpu.stat"),
+            "usage_usec 789\nuser_usec 700\nsystem_usec 89\n",
+        )
+        .unwrap();
+        assert_eq!(
+            crate::governor::read_peaks(&d),
+            Some(Peaks {
+                memory_bytes: Some(123456),
+                pids: Some(42),
+                cpu_usec: Some(789),
+            })
+        );
+        // One missing and one malformed counter cost only themselves.
+        std::fs::remove_file(d.join("pids.peak")).unwrap();
+        std::fs::write(d.join("cpu.stat"), "usage_usec nope\n").unwrap();
+        assert_eq!(
+            crate::governor::read_peaks(&d),
+            Some(Peaks {
+                memory_bytes: Some(123456),
+                pids: None,
+                cpu_usec: None,
+            })
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

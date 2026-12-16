@@ -1323,7 +1323,24 @@ pub struct JobCgroup {
     pub storage: PathBuf,
     runtime: Arc<Runtime>,
 }
+/// Read what counters a cgroup root offers.
+pub fn read_peaks(root: &Path) -> Option<crate::Peaks> {
+    let n = |f: &str| cg_read(&root.join(f)).trim().parse().ok();
+    let p = crate::Peaks {
+        memory_bytes: n("memory.peak"),
+        pids: n("pids.peak"),
+        cpu_usec: cg_read(&root.join("cpu.stat"))
+            .lines()
+            .find_map(|l| l.strip_prefix("usage_usec "))
+            .and_then(|v| v.trim().parse().ok()),
+    };
+    (p.memory_bytes.is_some() || p.pids.is_some() || p.cpu_usec.is_some()).then_some(p)
+}
 impl JobCgroup {
+    /// Root peaks; None where no counter can be read, never a guessed zero.
+    pub fn peaks(&self) -> Option<crate::Peaks> {
+        read_peaks(&self.root)
+    }
     /// `memory.events oom_kill` so far.
     pub fn oom_kills(&self) -> u64 {
         cg_read(&self.root.join("memory.events"))

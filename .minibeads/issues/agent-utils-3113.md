@@ -38,6 +38,15 @@ whole grant (schema v4, sandbox 7).
   and the probe record below names what became readable.
 - [ ] Disposable proof both ways: default fails the inherited-filter probe
   and unconfined passes it. No standing worker changes before that.
+- [ ] A live governed job returns plausible peaks, and an ungoverned one
+  carries none. Farmd 0.22.0 records memory and pids high-water marks
+  plus cumulative CPU in `attempts[].peaks` for sizing declarations
+  from what an attempt actually used, on breaking `farmd/wire/v3`; the
+  parser, wire, bounds, and record are tested, but the cgroup read
+  itself is unproven and the delegated-cgroup hook is a separate,
+  unapproved change that this didn't carry. The need came from the
+  measured validate run, whose poller found no payload cgroup and
+  left the caps generous for want of numbers.
 
 Systempaths probe record: on the validate host, seccomp unconfined plus
 unmask moved nested failure 10 to 11; unmask=/sys/*, ALL, cgroupns host,

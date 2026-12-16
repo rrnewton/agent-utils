@@ -24,6 +24,7 @@ Older changes are in the git history. If your team went down, start with the
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
 **farmd**
+- farmd 0.22.0: governed attempts that spawned carry memory and pids high-water marks plus cumulative CPU for sizing, read before collection; breaking `farmd/wire/v3`, so server, workers and clients upgrade together (#3113 farmd-seccomp-field).
 - farmd 0.21.0: trusted profiles may unconfine system paths so fresh sysfs mounts; schema v5, sandbox 8 (#3113 farmd-seccomp-field).
 - farmd 0.20.0: `unmask_proc` lets a trusted nested namespace mount fresh proc, proved in a disposable container; schema v4 and sandbox 7 (#3113 farmd-seccomp-field).
 - farmd 0.19.0: a trusted network-none Podman profile may name unconfined seccomp, since a tracing workload can't work under an inherited filter; defaults and records don't move, sandbox 6 separates the policies, and the disposable proof remains (#3113 farmd-seccomp-field).

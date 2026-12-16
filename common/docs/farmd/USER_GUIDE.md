@@ -882,6 +882,41 @@ keeps the reasons. Declared outputs that exist upload individually under
 the total cap; missing ones are named in the record. Undeclared files stay
 on the worker.
 
+### What a governed attempt cost
+
+A governed attempt whose payload spawned may carry `peaks` in the
+record `status` prints and `collect` writes as `job.json`, at
+`attempts[].peaks`. It's there for sizing the next declaration from
+what the last one actually used, and unlike the setup timings below
+it's structured:
+
+- `memory_bytes` and `pids` are the kernel's `memory.peak` and
+  `pids.peak` high-water marks; `cpu_usec` is `cpu.stat`'s
+  `usage_usec`, cumulative CPU rather than a peak.
+- The worker reads them from the job cgroup root when custody settles,
+  before the final log push, collection, and uploads, so artifact size
+  doesn't move the numbers. The root is still shared, though: the
+  storage daemon and runtime count beside the payload, and memory
+  includes page cache, so treat the figures as the attempt's cost
+  rather than the payload's alone.
+- Each counter appears only where the kernel offers it and it parses.
+  A missing counter is absent, never zero, and it doesn't cost the
+  others.
+- Only `succeeded`, `failed`, and `aborted` attempts carry peaks, and
+  only when a payload spawned. Admission refusals, disk, preparation,
+  planning, and spawn failures, cancellation before spawn, a lost
+  lease, ungoverned and HTCondor attempts, and old records have no
+  field at all. A cancellation that lands after the run keeps the
+  numbers the run really produced.
+
+The server bounds every counter before it stores one, since a worker
+can lie about an outcome but sizing shouldn't inherit absurd numbers.
+Where custody couldn't be proven gone, the record is final even though
+the cgroup can still grow behind it; the reason names that case. No
+live governed job has returned these yet — the parser, the wire, and
+the record are tested, and the cgroup read itself waits on the same
+disposable proof as the rest of this cut.
+
 ### Setup timings and the opt-in bundle cache
 
 Every attempt whose input setup ran carries one bounded suffix in its terminal
@@ -1486,7 +1521,7 @@ demo, and every gap are in common/docs/farmd/HTCONDOR.md.
 ## Wire, and what is not claimed
 
 One request per connection: a small single-line strict JSON header
-(`farmd/wire/v2`, at most 64 KiB, verb, token, body/blob lengths and blob
+(`farmd/wire/v3`, at most 64 KiB, verb, token, body/blob lengths and blob
 SHA-256), then the JSON body, then raw blob bytes; the response has the
 same framing, so no record rides inside a header. `queue` paginates at
 most 100 rows and 8 MiB of serialized rows per page; the CLI follows
@@ -1494,16 +1529,22 @@ sequence/worker cursors (a raw `offset` page remains), so a maximal record
 cannot pass the client cap and a pruned record skips nothing. Verbs: `submit`,
 `claim`, `renew`, `append-log`, `upload`, `get-blob`, `get-log`, `report`,
 `cancel`, `status`, `queue`, `ping`, `health` (the read-only snapshot
-above; an old server answers `unknown-verb`), and `have-blob` (reference-wire
+above), and `have-blob` (reference-wire
 submit have/want: own stored inputs only, hash re-proved server-side). Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
 Malformed, oversize, or hash-mismatched input is refused before its
-transaction (an expired-lease sweep may still run). v2 breaks v1 on
-purpose — millicores, network modes, governor advertisements, and
-refusal reports are strict-schema fields a v1 peer cannot parse, so a
-mixed pair refuses by schema; upgrade server and workers together.
-Stored job records stay readable, and default fields skip serializing,
-so a retained v1 idempotency key still hashes its identical body.
+transaction (an expired-lease sweep may still run). v3 breaks v2 on
+purpose, as v2 broke v1 over millicores, network modes, governor
+advertisements, and refusal reports: a governed report and the record
+it lands in carry strict-schema `peaks` that a v2 peer cannot parse.
+A mixed pair therefore refuses by schema at the handshake, instead of
+claiming work, running it, and losing the terminal report to a field
+nobody could read; upgrade the server, the workers, and the clients
+together. The new binary reads old records, and default fields skip
+serializing, so a retained v1 idempotency key still hashes its
+identical body. The other direction doesn't hold — once a governed
+result with peaks has landed, an old binary can't read that state, so
+rollback needs the pre-upgrade state copy.
 
 Named gaps: static worker capacity/profiles are advertised, not bound at
 enrollment (running work is server-derived; a leaked worker token can

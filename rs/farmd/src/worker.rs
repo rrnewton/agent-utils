@@ -2281,21 +2281,22 @@ fn report(
     reason: &str,
     exit: Option<i64>,
     missing: Vec<String>,
+    peaks: Option<crate::Peaks>,
 ) {
     // Transient failures retry with the lease renewed between attempts,
     // so one dropped response does not become a duplicate execution.
     // The gate still serialises each attempt against renewal.
+    let mut body = json!({"job_id": lease.job_id, "generation": lease.generation,
+                         "outcome": outcome,
+                         "reason": truncate_str(&clean_text(reason), 4000),
+                         "exit_code": exit, "missing_outputs": missing});
+    if let Some(peaks) = peaks {
+        body["peaks"] = json!(peaks);
+    }
     for attempt in 0..4 {
         let result = {
             let _g = lease.gate.lock().unwrap_or_else(|e| e.into_inner());
-            ctx.call_deadline(
-                "report",
-                json!({"job_id": lease.job_id, "generation": lease.generation, "outcome": outcome,
-                       "reason": truncate_str(&clean_text(reason), 4000), "exit_code": exit,
-                       "missing_outputs": missing}),
-                &[],
-                lease.deadline(),
-            )
+            ctx.call_deadline("report", body.clone(), &[], lease.deadline())
         };
         match result {
             Ok(_) => break,
@@ -2564,7 +2565,7 @@ fn execute(
     let generation = grant.generation;
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
     if let Err(e) = lease.start_renewal(ctx.clone()) {
-        return report(ctx, &lease, "could_not_run", &e, None, vec![]);
+        return report(ctx, &lease, "could_not_run", &e, None, vec![], None);
     }
     let attempt = ctx
         .cfg
@@ -2588,6 +2589,7 @@ fn execute(
             "cannot create attempt directory",
             None,
             vec![],
+            None,
         );
     }
     // Filled by `prepare`, success or failure; every terminal reason
@@ -2600,7 +2602,7 @@ fn execute(
             format!("[farmd could-not-run] {}\n", truncate_str(&e, 4000)),
         );
         let _ = log.push(ctx, job, generation, Duration::from_secs(30));
-        report(ctx, &lease, "could_not_run", &e, None, vec![]);
+        report(ctx, &lease, "could_not_run", &e, None, vec![], None);
     };
     // The job cgroup first, then the hard disk size over work before
     // anything writes there: the storage daemon is the job's, and
@@ -2658,6 +2660,7 @@ fn execute(
                 &reason_with_setup("cancelled before spawn", &setup.borrow()),
                 None,
                 vec![],
+                None,
             );
         }
         Err(e) if lease.stale.load(Ordering::SeqCst) => {
@@ -2757,6 +2760,7 @@ fn execute(
             &reason_with_setup("cancelled before spawn", &setup.borrow()),
             None,
             vec![],
+            None,
         );
     }
     let container = plan.container;
@@ -2991,6 +2995,7 @@ fn execute(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    let peaks = job_cg.as_ref().and_then(|cg| cg.peaks());
     // No cgroup cleanup here: the storage daemon serves collection,
     // and the guards drop in order at the end of the attempt.
     *lease.phase.lock().unwrap() = "collecting".into();
@@ -3045,7 +3050,7 @@ fn execute(
         }
     }
     let reason = reason_with_setup(&reason, &setup.borrow());
-    report(ctx, &lease, outcome, &reason, exit, missing);
+    report(ctx, &lease, outcome, &reason, exit, missing, peaks);
 }
 
 #[cfg(test)]

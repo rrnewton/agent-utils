@@ -1225,7 +1225,7 @@ fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
     let raw = |h: Value| {
         let mut s = std::net::TcpStream::connect(&f.addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let c = json!({"schema": "farmd/wire/v2", "challenge": "0".repeat(64)});
+        let c = json!({"schema": "farmd/wire/v3", "challenge": "0".repeat(64)});
         s.write_all(format!("{c}\n").as_bytes()).unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut proof = String::new();
@@ -1237,7 +1237,7 @@ fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
         line
     };
     let h = |token: &str, verb: &str, blob: u64| {
-        json!({"schema": "farmd/wire/v2", "verb": verb,
+        json!({"schema": "farmd/wire/v3", "verb": verb,
         "token": token, "body_len": 2, "blob_len": blob, "blob_sha256": "0".repeat(64)})
     };
     assert!(raw(h("nope", "submit", 512 << 20)).contains("bad-token"));
@@ -1526,7 +1526,7 @@ fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut got = String::new();
         r.read_line(&mut got).unwrap();
-        let bogus = json!({"schema": "farmd/wire/v2", "signature": "0".repeat(128)});
+        let bogus = json!({"schema": "farmd/wire/v3", "signature": "0".repeat(128)});
         s.write_all(format!("{bogus}\n").as_bytes()).unwrap();
         let mut rest = String::new();
         use std::io::Read as _;
@@ -1577,13 +1577,13 @@ fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
     let (addr, token) = (f.addr.clone(), f.tokens["me"].clone());
     let bulk = std::thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
-        let c = json!({"schema": "farmd/wire/v2", "challenge": "0".repeat(64)});
+        let c = json!({"schema": "farmd/wire/v3", "challenge": "0".repeat(64)});
         s.write_all(format!("{c}\n").as_bytes()).unwrap();
         let mut proof = String::new();
         BufReader::new(s.try_clone().unwrap())
             .read_line(&mut proof)
             .unwrap();
-        let h = json!({"schema": "farmd/wire/v2", "verb": "submit", "token": token,
+        let h = json!({"schema": "farmd/wire/v3", "verb": "submit", "token": token,
             "body_len": 2, "blob_len": 2 << 20, "blob_sha256": "0".repeat(64)});
         s.write_all(format!("{h}\n{{}}").as_bytes()).unwrap();
         for _ in 0..15 {
@@ -1770,7 +1770,7 @@ fn background_members_and_symlink_outputs_do_not_escape() {
 fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream>) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let c = json!({"schema": "farmd/wire/v2", "challenge": "0".repeat(64)});
+    let c = json!({"schema": "farmd/wire/v3", "challenge": "0".repeat(64)});
     s.write_all(format!("{c}\n").as_bytes()).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut proof = String::new();
@@ -1780,7 +1780,7 @@ fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream
 }
 
 fn raw_header(s: &mut std::net::TcpStream, token: &str, verb: &str, body: &Value, blob: &[u8]) {
-    let h = json!({"schema": "farmd/wire/v2", "verb": verb, "token": token,
+    let h = json!({"schema": "farmd/wire/v3", "verb": verb, "token": token,
         "body_len": body.to_string().len(), "blob_len": blob.len(),
         "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(blob)) }});
     s.write_all(format!("{h}\n").as_bytes()).unwrap();
@@ -1828,7 +1828,7 @@ fn stub(handler: StubHandler) -> Stub {
                             .unwrap()
                     })
                     .collect();
-                let mut msg = b"farmd/wire/v2 server-auth\n".to_vec();
+                let mut msg = b"farmd/wire/v3 server-auth\n".to_vec();
                 msg.extend_from_slice(&nonce);
                 let sig: String = signing
                     .sign(&msg)
@@ -1837,7 +1837,7 @@ fn stub(handler: StubHandler) -> Stub {
                     .map(|b| format!("{b:02x}"))
                     .collect();
                 let _ = s.write_all(
-                    format!("{}\n", json!({"schema": "farmd/wire/v2", "signature": sig}))
+                    format!("{}\n", json!({"schema": "farmd/wire/v3", "signature": sig}))
                         .as_bytes(),
                 );
                 let mut line = String::new();
@@ -1858,7 +1858,7 @@ fn stub(handler: StubHandler) -> Stub {
                     Err(e) => (false, json!(e), json!({}), vec![]),
                 };
                 let body = body.to_string();
-                let resp = json!({"schema": "farmd/wire/v2", "ok": ok, "error": error,
+                let resp = json!({"schema": "farmd/wire/v3", "ok": ok, "error": error,
                     "body_len": body.len(), "blob_len": blob.len(),
                     "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(&blob)) }});
                 let _ = s.write_all(format!("{resp}\n{body}").as_bytes());
@@ -2056,6 +2056,90 @@ fn relayed_claim_cannot_override_veto_slots_or_collect_id() {
     assert!(!out.exists());
     let e = farmd::request(&st.addr, &st.key, Some("t"), "queue", json!({}), &[]).unwrap_err();
     assert!(e.contains("blob-too-large"), "{e}");
+}
+
+#[test]
+fn peaks_persist_only_on_a_fenced_post_spawn_report() {
+    let f = Farm::new("peaks", &["--lease-ms", "30000"]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let claim = |key: &str| {
+        let id = f.submit(spec(key, "check"), &[])["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+            .as_u64()
+            .unwrap();
+        (id, gen)
+    };
+    let report = |id: &str, gen: u64, outcome: &str, peaks: Value| {
+        f.call(
+            "w1",
+            "report",
+            json!({"job_id": id, "generation": gen, "outcome": outcome,
+                   "reason": "exit 0", "exit_code": 0, "peaks": peaks}),
+            &[],
+        )
+    };
+    let real = json!({"memory_bytes": 123456, "pids": 42, "cpu_usec": 789});
+
+    // Fencing comes first, and every bad shape refuses by name at the
+    // write boundary, leaving the attempt running rather than bricked.
+    let (id, gen) = claim("a");
+    let e = report(&id, gen + 9, "succeeded", real.clone()).unwrap_err();
+    assert!(e.starts_with("stale-generation"), "{e}");
+    for (peaks, name) in [
+        (json!({}), "bad-peaks"),
+        (json!({"pids": 1_000_001}), "bad-peaks"),
+        (json!({"memory_bytes": (1u64 << 55) + 1}), "bad-peaks"),
+        (json!({"cpu_usec": u64::MAX}), "bad-peaks"),
+        (json!({"gpu": 1}), "malformed-report"),
+    ] {
+        let e = report(&id, gen, "succeeded", peaks).unwrap_err();
+        assert!(e.starts_with(name), "{name}: {e}");
+        let job = &f.status(&id)["job"];
+        assert_eq!(job["state"], "running");
+        assert!(job["attempts"][0].get("peaks").is_none(), "{job}");
+    }
+    report(&id, gen, "succeeded", real.clone()).unwrap();
+    let job = &f.status(&id)["job"];
+    assert_eq!(job["state"], "succeeded");
+    assert_eq!(job["attempts"][0]["peaks"], real, "reloaded from disk");
+
+    // Nothing that failed to spawn carries numbers, and the report
+    // still lands: a could-not-run with peaks used to fail the save as
+    // a corrupt record, which the worker retries instead of accepting.
+    let (id, gen) = claim("b");
+    report(&id, gen, "could_not_run", real.clone()).unwrap();
+    let job = &f.status(&id)["job"];
+    assert_eq!(job["state"], "queued");
+    assert!(job["attempts"][0].get("peaks").is_none(), "{job}");
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    report(&id, gen, "refused", real.clone()).unwrap();
+    let job = &f.status(&id)["job"];
+    assert_eq!(job["state"], "queued");
+    assert!(job["attempts"][1].get("peaks").is_none(), "{job}");
+
+    // A cancellation tombstone judges peaks on what was reported: a
+    // payload that really ran keeps its numbers as it aborts...
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    report(&id, gen, "succeeded", real.clone()).unwrap();
+    let job = &f.status(&id)["job"];
+    assert_eq!(job["state"], "aborted");
+    assert_eq!(job["attempts"][2]["peaks"], real, "{job}");
+
+    // ...while a cancelled refusal doesn't gain any in the conversion.
+    let (id, gen) = claim("c");
+    f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    report(&id, gen, "refused", real).unwrap();
+    let job = &f.status(&id)["job"];
+    assert_eq!(job["state"], "aborted");
+    assert!(job["attempts"][0].get("peaks").is_none(), "{job}");
 }
 
 #[test]

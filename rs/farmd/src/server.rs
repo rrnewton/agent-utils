@@ -637,6 +637,8 @@ struct ReportBody {
     exit_code: Option<i64>,
     #[serde(default)]
     missing_outputs: Vec<String>,
+    #[serde(default)]
+    peaks: Option<crate::Peaks>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1255,6 +1257,7 @@ fn handle(
                 started_ms: now,
                 outcome: None,
                 reason: None,
+                peaks: None,
             });
             j.state = "running".into();
             j.updated_ms = now;
@@ -1413,6 +1416,9 @@ fn handle_rest(
                 ));
             }
             let i = find(all, &b.job_id)?;
+            if b.peaks.as_ref().is_some_and(|p| !p.valid()) {
+                return Err("bad-peaks: empty, or a counter over its bound".into());
+            }
             if b.missing_outputs
                 .iter()
                 .any(|o| !all[i].spec.outputs.contains(o))
@@ -1424,6 +1430,18 @@ fn handle_rest(
             }
             let j = &mut all[i];
             fenced(state, j, who, b.generation, "report")?;
+            // Peaks belong to a payload that spawned, judged on the
+            // outcome the worker reported: clearing only `refused`
+            // left a could-not-run to fail the save as a corrupt
+            // record (which the worker retries, losing the attempt),
+            // and judging after the tombstone below would let a
+            // cancelled refusal keep numbers for work that never ran,
+            // while a cancelled success must keep its real ones.
+            let peaks = if matches!(b.outcome.as_str(), "succeeded" | "failed" | "aborted") {
+                b.peaks.clone()
+            } else {
+                None
+            };
             let (b_outcome, b_reason) = if j.cancel_requested && b.outcome != "aborted" {
                 (
                     "aborted".to_string(),
@@ -1440,6 +1458,7 @@ fn handle_rest(
             let a = j.attempts.last_mut().unwrap();
             a.outcome = Some(b.outcome.clone());
             a.reason = Some(b.reason.clone());
+            a.peaks = peaks;
             if b.outcome == "refused" {
                 // Local admission ran nothing, so it consumes no
                 // attempt; keep only this newest refusal (its

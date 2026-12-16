@@ -5,6 +5,26 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.22.0] - 2026-12-16
+
+### Added
+
+- A governed attempt that spawned records `peaks` for sizing:
+  `memory.peak`, `pids.peak`, and cumulative `cpu.stat` `usage_usec`
+  from the job cgroup root, read when custody settles and before
+  collection so artifact size can't move them. Each counter is absent
+  where the kernel doesn't offer it, and refusals, could-not-runs,
+  ungoverned, HTCondor, and old records omit the field. No live
+  governed job has returned these yet.
+
+### Changed
+
+- **Breaking:** `farmd/wire/v3`. Peaks are a strict-schema field in
+  reports and records, so a mixed pair refuses by schema rather than
+  running work whose terminal report nobody can read. Upgrade server,
+  workers, and clients together; rollback past a peaks-bearing record
+  needs the pre-upgrade state copy.
+
 ## [0.21.0] - 2026-12-16
 
 ### Added
