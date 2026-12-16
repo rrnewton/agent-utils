@@ -429,14 +429,25 @@ governed-only. A prestart hook widens Podman's payload cgroup before
 job code, so nested code can create case cgroups of its own and move
 processes between them; an annotation only this grant emits gates the
 hook, and the hook refuses unless the payload it resolves sits
-strictly inside the leaf farmd planned for this attempt. Config load,
+strictly inside the leaf farmd planned for this attempt. Widening
+alone wasn't enough, because the cgroup mount Podman leaves in the box
+is read-only and a wrapper that mounted a fresh one from a nested user
+namespace lost the job uid to mapped root. The hook therefore forks a
+child that opens the container's user, mount, and cgroup namespaces
+before joining any of them — after `setns` into the user namespace,
+`/proc/<pid>` stops being ours — fresh-mounts cgroup2, and binds it
+over `/sys/fs/cgroup` before job code starts (#3120
+farmd-cgroup-mount). The temporary mount never outlives that judgment,
+and any failure refuses the attempt rather than running it
+undelegated, naming the step that refused. Config load,
 admission, plan, doctor, manifest validation, and recorded reaping
 all require the same shape: rootless Podman at network none, governed,
 named trusted submitters, no identity or device, no Podman service,
-and unconfined seccomp and systempaths beside it. Those siblings
-aren't decoration — the in-box cgroup mount stays read-only, so
-reaching the delegated cgroup takes the fresh mount they exist for,
-and a delegated-only profile would promise nesting it can't use.
+and unconfined seccomp and systempaths beside it. The siblings stay
+required even though the hook does the mounting now, because that's
+the shape that was probed and nobody has re-probed delegation without
+them; dropping a grant on the strength of an argument would promise
+nesting that hasn't been shown to work.
 HTCondor refuses the grant by name in its attributes and its wrapper.
 
 The price is worth saying plainly. The hook makes the payload
@@ -452,15 +463,20 @@ declared, but the 128 MiB runtime reserve and the profile's pids
 limit become advisory for that job. Custody doesn't change: the
 payload stays under the root, so freeze, `cgroup.kill`, and tree
 removal already cover whatever nested code creates. Farmd exports no
-delegated-cgroup environment, either; the job reaches its cgroup
-through its own fresh mount, not through a path farmd promises.
+delegated-cgroup environment, either; the job finds its cgroup at
+`/sys/fs/cgroup`, where the hook mounted it, and it runs as itself
+with no wrapper.
 
-A disposable container proved case creation and process migration,
-but through a hand-built hook rather than this code, and that
-distinction is why a live governed delegated job still owes proof.
-What the shipped path has today is the pin rendered and read back
+A disposable container proved the fresh-mount shape — job uid
+preserved, a case cgroup created, a process migrated — and an earlier
+disposable proof did the same for delegation through a hand-built
+hook. Neither ran this code on a deployed worker, and that distinction
+is why a live governed validate job with Nextest cgroups as the job
+uid still owes proof, with #3120 farmd-cgroup-mount staying open for
+it. What the shipped path has today is the pin rendered and read back
 through the trampoline, the hook JSON and annotation pinned, the
-hook's boundary judged case by case, and every refusal named.
+hook's boundary judged case by case, and every refusal named; the
+mount child itself isn't unit-testable as written.
 
 ### Subordinate identity profiles
 
@@ -1187,9 +1203,11 @@ The in-box cgroup mount is read-only (`EROFS`), so an ordinary
 container gets quota and thread caps only, and no
 `FARMD/DAGRUN_DELEGATED_CGROUP` is promised in any of them. A
 `delegated_cgroup` profile is the one exception to the nesting half:
-its prestart hook widens the payload cgroup, which the job then
-reaches through a fresh mount under its sibling grants (see the
-grant above), and a live governed job still owes that proof. Custody is both sides: cancel is the cgroup SIGKILL
+its prestart hook widens the payload cgroup and then fresh-mounts
+cgroup2 over `/sys/fs/cgroup` in the container's own namespaces, so
+the job nests cases as its own uid and a failed mount refuses the
+attempt (see the grant above). A live governed validate job still
+owes that proof. Custody is both sides: cancel is the cgroup SIGKILL
 (no graceful `podman stop`, as host), then removal by cidfile ID or,
 where a frozen trampoline never exec'd Podman or a crash left no
 cidfile, the exact deterministic name recorded before spawn; proven

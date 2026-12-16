@@ -30,6 +30,7 @@ Older changes are in the git history. If your team went down, start with the
 
 **farmd**
 - [Farm consolidation audit](ai_docs/reports/research/2026-12-16-farm-consolidation-audit.md) names one owner per contract and the proof gates retirements wait for.
+- farmd 0.25.0: the delegated cgroup hook fresh-mounts cgroup2 over `/sys/fs/cgroup` in the container's namespaces before job code, so nested cases keep the job uid where a widened payload behind a read-only mount couldn't be used at all, and any failure refuses the attempt rather than running it undelegated; a disposable container proved the shape, while a live governed validate job still owes proof (#3120 farmd-cgroup-mount).
 - farmd 0.24.1: the static musl target builds, since one ioctl request now uses the portable `libc::Ioctl`, and a dedicated workflow builds that target, proves the binary is static, and runs its help; the local release proof ran, while the workflow still owes its first CI run (#3116 farmd-static-binary).
 - farmd 0.24.0: attempts carry bounded typed phase timings for partitioning, with absence kept distinct from zero and refusals carrying none; breaking `farmd/wire/v4`, so server, workers and clients upgrade together (#3114 distributed-dag-partitioning).
 - farmd 0.23.0: trusted governed profiles may delegate the payload cgroup for nested cases, beside unconfined seccomp and system paths; schema v6, sandbox 9, and a live governed job still owes proof (#3113 farmd-seccomp-field).

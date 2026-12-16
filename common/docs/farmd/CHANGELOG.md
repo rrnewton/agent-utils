@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.0] - 2026-12-16
+
+### Fixed
+
+- The delegated cgroup hook fresh-mounts cgroup2 over
+  `/sys/fs/cgroup` before job code, preserving the job uid (#3120
+  farmd-cgroup-mount). Widening the payload wasn't enough on its own,
+  since Podman's in-box mount is read-only and a wrapper in a nested
+  user namespace lost the uid to mapped root, so a forked child opens
+  the container's user, mount, and cgroup namespaces before joining
+  any of them, mounts, binds, and detaches its temporary mount
+  whatever happened. Every failure refuses the attempt by the step
+  that refused, the sibling grants stay required because that's the
+  shape that was probed, and a live governed validate job with Nextest
+  cgroups as the job uid still owes proof.
+
 ## [0.24.2] - 2026-12-16
 
 ### Changed

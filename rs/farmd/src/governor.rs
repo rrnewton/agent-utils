@@ -2674,11 +2674,11 @@ fn block_ip_sockets() -> Result<(), String> {
 /// exec the Podman CLI with no seccomp (Podman needs netlink to build
 /// the network namespace; the container's `none` is that namespace,
 /// not the CLI's socket filter) and no delegated-cgroup environment
-/// (the in-box cgroup is read-only, so exporting one would promise
-/// delegation EROFS refuses — inherited values go too). A delegated
-/// profile gets no environment either: its hook widens the payload
-/// cgroup, and the job reaches that cgroup through the fresh mount
-/// its sibling grants allow, not through a path farmd promises.
+/// (an ordinary container's in-box cgroup is read-only, so exporting
+/// one would promise delegation EROFS refuses — inherited values go
+/// too). A delegated profile gets no environment either: its hook
+/// widens the payload cgroup and fresh-mounts cgroup2 over
+/// `/sys/fs/cgroup`, which is where the job finds it.
 pub fn exec_helper(args: &[String]) -> Result<(), String> {
     let (mut network, mut leaf, mut root, mut custody, mut runtime, mut i) =
         ("none".to_string(), None, None, None, false, 0usize);

@@ -606,10 +606,12 @@ pub fn systempaths_shape_error(
 /// Why a delegated payload cgroup refuses in this shape (#3113).
 /// Governed only, because only a job root gives custody over the
 /// children nested code creates, and only beside unconfined seccomp
-/// and system paths: the in-box cgroup is read-only, so reaching the
-/// delegated one takes the fresh mount those two grants exist for,
-/// and a delegated-only profile would promise nesting it cannot
-/// use. The combination lives here rather than at config load, so
+/// and system paths. The hook does the mounting itself now (#3120
+/// farmd-cgroup-mount), but the combination is the shape that was
+/// probed and nobody has re-probed delegation without either grant,
+/// so a delegated-only profile would still promise nesting that
+/// hasn't been shown to work. The combination lives here rather than
+/// at config load, so
 /// admission, plan, doctor, manifest validation, and reaping all
 /// refuse the same shape by the same name.
 #[allow(clippy::too_many_arguments)]
@@ -646,7 +648,7 @@ pub fn delegated_cgroup_shape_error(
         return Some("delegated-cgroup-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could create the payload elsewhere; unset it".into());
     }
     if seccomp != "unconfined" || !systempaths_unconfined {
-        return Some("delegated-cgroup-combination-unproven: the in-box cgroup is read-only, and the probed shape that reaches the delegated one also names unconfined seccomp and systempaths".into());
+        return Some("delegated-cgroup-combination-unproven: the probed shape also names unconfined seccomp and systempaths, and delegation hasn't been re-probed without them".into());
     }
     None
 }
@@ -2019,7 +2021,7 @@ impl Executor {
                     healthy = false;
                 }
                 None => lines.push(format!(
-                    "  governed podman (network none): --cgroups=split named by run --help, runtime+payload+storage in the job cgroup, payload memory is the declaration minus a {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve, read-only in-box cgroup (delegated nesting only under the trusted grant), setup/checkout outside caps, /work FUSE allow_other (needs user_allow_other in /etc/fuse.conf; state root stays 700)"
+                    "  governed podman (network none): --cgroups=split named by run --help, runtime+payload+storage in the job cgroup, payload memory is the declaration minus a {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve, read-only in-box cgroup except under the trusted delegated grant, whose hook fresh-mounts cgroup2 over /sys/fs/cgroup, setup/checkout outside caps, /work FUSE allow_other (needs user_allow_other in /etc/fuse.conf; state root stays 700)"
                 )),
             }
         }
@@ -3088,7 +3090,10 @@ fn hook_payload(text: &str, leaf: &Path) -> Result<PathBuf, String> {
     Ok(cg)
 }
 
-/// Prestart hook: delegate the exact payload cgroup before job code.
+/// Prestart hook: delegate the exact payload cgroup before job code,
+/// then fresh-mount cgroup2 over `/sys/fs/cgroup` in the container's
+/// namespaces so the job can use it as its own uid (#3120
+/// farmd-cgroup-mount). Any failure refuses the attempt.
 /// Mode 777 inside a mode-700 job root, because chown and ACLs
 /// returned Invalid argument in the probe and a bind mount couldn't
 /// translate pids; ancestry is what keeps other local users away.
@@ -3113,6 +3118,94 @@ pub fn cgroup_hook() -> Result<(), String> {
     ] {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o777))
             .map_err(|e| format!("cgroup-hook {p:?}: {e}"))?;
+    }
+    // The in-box cgroup can be read-only, and job code can't fix that
+    // without a nested user namespace that loses its own uid. This
+    // hook still can: it runs before job code, so a child joins the
+    // container's user, mount and cgroup namespaces, fresh-mounts
+    // cgroup2 and binds it over /sys/fs/cgroup. The job then runs as
+    // itself, with no wrapper. Any failure refuses the attempt.
+    let child = unsafe { libc::fork() };
+    if child < 0 {
+        return Err(format!(
+            "cgroup-hook fork: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if child == 0 {
+        let code = (|| -> i32 {
+            // Open every namespace before joining any: after setns
+            // into the user namespace, /proc/<pid> is no longer ours.
+            let mut fds = Vec::new();
+            for ns in ["user", "mnt", "cgroup"] {
+                let Ok(f) = std::fs::File::open(format!("/proc/{pid}/ns/{ns}")) else {
+                    return 3;
+                };
+                fds.push(f);
+            }
+            for f in &fds {
+                if unsafe { libc::setns(f.as_raw_fd(), 0) } < 0 {
+                    return 4;
+                }
+            }
+            let mut tmp = b"/tmp/farmd-cgroup-XXXXXX\0".to_vec();
+            if unsafe { libc::mkdtemp(tmp.as_mut_ptr().cast()) }.is_null() {
+                return 5;
+            }
+            let tmp = std::ffi::CString::from_vec_with_nul(tmp).unwrap();
+            let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC | libc::MS_RELATIME;
+            if unsafe {
+                libc::mount(
+                    c"cgroup2".as_ptr(),
+                    tmp.as_ptr(),
+                    c"cgroup2".as_ptr(),
+                    flags,
+                    std::ptr::null(),
+                )
+            } < 0
+            {
+                unsafe { libc::rmdir(tmp.as_ptr()) };
+                return 6;
+            }
+            let bound = (unsafe {
+                libc::mount(
+                    tmp.as_ptr(),
+                    c"/sys/fs/cgroup".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            }) >= 0;
+            // The temporary mount never outlives the judgment, bound or not.
+            let detached = unsafe { libc::umount2(tmp.as_ptr(), libc::MNT_DETACH) } >= 0;
+            unsafe { libc::rmdir(tmp.as_ptr()) };
+            if !bound {
+                7
+            } else if !detached {
+                8
+            } else {
+                0
+            }
+        })();
+        unsafe { libc::_exit(code) };
+    }
+    let mut status = 0;
+    if unsafe { libc::waitpid(child, &mut status, 0) } < 0 {
+        return Err(format!(
+            "cgroup-hook: waiting for the fresh cgroup mount failed: {}; the job won't run undelegated",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if !libc::WIFEXITED(status) {
+        return Err(format!(
+            "cgroup-hook: the fresh cgroup mount child died on signal {}; the job won't run undelegated",
+            libc::WTERMSIG(status)
+        ));
+    }
+    if libc::WEXITSTATUS(status) != 0 {
+        return Err(
+            format!("cgroup-hook: fresh cgroup mount refused at step {} (3 open ns, 4 setns, 5 mkdtemp, 6 mount, 7 bind, 8 detach); the job won't run undelegated", libc::WEXITSTATUS(status)),
+        );
     }
     Ok(())
 }
@@ -3311,8 +3404,9 @@ mod tests {
                 ),
                 "delegated-cgroup-runtime-service-unproven",
             ),
-            // The in-box cgroup is read-only, so delegation without
-            // either sibling grant promises nesting it can't use.
+            // The hook mounts the cgroup itself, but the combination
+            // is what was probed, so delegation without either sibling
+            // grant still promises nesting nobody has shown.
             (
                 (
                     false,
