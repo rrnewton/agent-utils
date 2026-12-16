@@ -152,6 +152,36 @@ const proxyLinesOf = (text: unknown): string[] =>
 const foldedCardText = (text: unknown): string =>
   String(text).split("\n").map((line) => line.replace(/\s+/g, " ").trim()).filter(Boolean).join("\n");
 
+/**
+ * `#3222 vibe-talk-thread-snippet-full-width`: `line` without a leading
+ * "[who am i]" tag. Agents open with one by convention — "[opus 5]",
+ * "[devbig449 hermit]", "[from x via agentctl · reply: …]" — and a snippet
+ * has one line to spend, so the tag is the worst of it: the page already
+ * knows who is speaking from its identity mapping. At most two tags go, each
+ * short enough to be a tag rather than a sentence in brackets, and only
+ * where words stand after them.
+ */
+function withoutSpeakerTag(line: string): string {
+  let rest = line;
+  for (let taken = 0; taken < 2; taken += 1) {
+    const tag = rest.match(/^\[[^\]\n]{1,80}\]\s+/);
+    if (!tag || rest.slice(tag[0].length).trim() === "") break;
+    rest = rest.slice(tag[0].length);
+  }
+  return rest;
+}
+
+/**
+ * `#3222`: the one line a snippet shows of `text`, whole. Where it ends is
+ * the box's business — CSS cuts it with an ellipsis at the edge it actually
+ * has — so nothing here counts characters: the old 38-character cap left a
+ * wide rounded box mostly whitespace, whatever the screen. A leading quote
+ * block is skipped as a title skips it, and the speaker tag goes.
+ */
+function snippetLineOf(text: unknown): string {
+  return withoutSpeakerTag(titleLineOf(text));
+}
+
 /** The first line of `text` that says anything, cut to `chars` with an ellipsis; "" when none. */
 function firstLineOf(text: unknown, chars: number): string {
   const line = String(text || "").split("\n").map((part) => part.trim()).find((part) => part !== "") || "";
@@ -229,7 +259,7 @@ function threadFacts(choice: Pick<ThreadChoice, "at" | "started" | "count" | "su
   return parts.filter((part) => part !== "").join(" · ");
 }
 
-export { BINDING_TEXT_CHARS, CARD_INDENTED_CHARS, CARD_LINE_CHARS, bindingKey, bindingSentence, bindingText, cardBindingOf, cardProxyLines, choiceBinding, firstLineOf, foldedCardText, proxyLinesOf, threadChoice, threadFacts, titleLineOf, validCardAgentName, wrapCardLine };
+export { BINDING_TEXT_CHARS, CARD_INDENTED_CHARS, CARD_LINE_CHARS, bindingKey, bindingSentence, bindingText, cardBindingOf, cardProxyLines, choiceBinding, firstLineOf, foldedCardText, snippetLineOf, withoutSpeakerTag, proxyLinesOf, threadChoice, threadFacts, titleLineOf, validCardAgentName, wrapCardLine };
 
 /** Longest filed thread slug, in characters: src/summarize/threads.rs `MAX_SLUG_CHARS`. */
 export const MAX_THREAD_SLUG_CHARS = 40;

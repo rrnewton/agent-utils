@@ -12198,11 +12198,14 @@ SCENES: tuple[Scene, ...] = (
                 ".includes('Migration fixed')",
             ),
             (
-                "the reply row is on one line (`#2148`)",
+                "the counts share a line and the preview takes the whole box under them (`#3222`)",
                 f"(() => {{ const card = document.querySelector('#discord-log > li[data-id=\"{REPLY_SURFACE_ROOT}\"]'); "
-                "const parts = ['.thread-replies', '.thread-unread', '.thread-unread-preview']"
+                "const row = card.querySelector('.thread-reply-row').getBoundingClientRect(); "
+                "const counts = ['.thread-replies', '.thread-unread']"
                 ".map((one) => card.querySelector(one)?.getBoundingClientRect()); "
-                "return parts.every((box) => box && Math.abs(box.top - parts[0].top) < 1); })()",
+                "const preview = card.querySelector('.thread-unread-preview').getBoundingClientRect(); "
+                "return counts.every((box) => box && Math.abs(box.top - counts[0].top) < 1) "
+                "&& preview.top >= counts[0].bottom - 1 && Math.abs(preview.width - row.width) < 1; })()",
             ),
             (
                 "and the preview is one truncated line, not wrapped (`#2148`)",

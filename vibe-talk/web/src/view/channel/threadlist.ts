@@ -7,7 +7,7 @@
 
 import type { Message } from "../../contract/index.ts";
 import { namedRecord, threadOf } from "../../core/channels/index.ts";
-import { bindingKey, filedThreadSlug, firstLineOf, threadChoice, threadFacts, titleLineOf } from "../../present/rows/index.ts";
+import { bindingKey, filedThreadSlug, firstLineOf, snippetLineOf, threadChoice, threadFacts, withoutSpeakerTag } from "../../present/rows/index.ts";
 import type { ThreadChoice } from "../../present/rows/index.ts";
 import { nodeWithin, replyRowOf } from "../../view/dom/index.ts";
 import { noteRowBuilt } from "./rows.ts";
@@ -236,10 +236,11 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       ? summary.title : "";
     const slug = threadSlug(choice);
     if (titled) {
-      const title = firstLineOf(titled, Infinity);
+      const title = withoutSpeakerTag(firstLineOf(titled, Infinity));
       if (title && title !== slug) return title;
     }
-    const title = titleLineOf(choice.root ? deps.messageText(choice.root) : "");
+    // `#3222`: a card's title starts with the subject, not "[opus 5]".
+    const title = snippetLineOf(choice.root ? deps.messageText(choice.root) : "");
     return title && title !== slug ? title : "";
   }
 

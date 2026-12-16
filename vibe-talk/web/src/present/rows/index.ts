@@ -41,6 +41,8 @@ export {
   choiceBinding,
   filedThreadSlug,
   firstLineOf,
+  snippetLineOf,
+  withoutSpeakerTag,
   foldedCardText,
   proxyLinesOf,
   threadChoice,

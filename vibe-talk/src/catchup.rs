@@ -1338,7 +1338,10 @@ mod tests {
             "A sentence doesn't need a citation of its own",
             "do not pad the briefing by restating what the owner just said",
         ] {
-            assert!(prompt.contains(wanted), "prompt must say {wanted:?}: {prompt}");
+            assert!(
+                prompt.contains(wanted),
+                "prompt must say {wanted:?}: {prompt}"
+            );
         }
         assert!(
             !prompt.contains("a citation may point to it like any other"),

@@ -2692,15 +2692,16 @@ test("THE UNREAD COUNT AND N REPLIES never break inside themselves on a narrow r
   assert.match(cssBlock(".thread-replies"), /white-space:\s*nowrap/);
 });
 
-test("`#2148`: THE REPLY ROW stays on one line while its parts fit, and the preview gives first", () => {
-  // This suite lays nothing out, so it pins the frame that keeps the row on one line;
-  // scene 81 measures the tops in Chromium at phone and desktop sizes.
+test("`#2148`, `#3222`: THE COUNTS share a line, and the preview takes the whole box under them", () => {
+  // This suite lays nothing out, so it pins the frame; scene 81 measures it in
+  // Chromium at phone and desktop sizes, and the snippet walk counts the
+  // characters a reader actually sees.
   assert.match(cssBlock(".thread-reply-row"), /display:\s*flex/);
   assert.match(cssBlock(".thread-reply-row"), /flex-wrap:\s*wrap/,
     "the row may wrap only when the viewport is genuinely too narrow");
   assert.match(cssBlock(".thread-reply-row > .thread-replies"), /flex:\s*none/);
   assert.match(cssBlock(".thread-reply-row > .thread-unread"), /flex:\s*none/);
-  assert.match(cssBlock(".thread-reply-row > .thread-unread-preview"), /flex:\s*1 1 /);
+  assert.match(cssBlock(".thread-reply-row > .thread-unread-preview"), /flex:\s*1 1 100%/,\n    "the preview shares the counts' line, so the message gets whatever is left over");
   assert.match(cssBlock(".thread-reply-row > .thread-unread-preview"), /min-width:\s*0/,
     "the preview cannot shrink below its words, so the counts would wrap instead");
   assert.match(cssBlock(".thread-unread-preview"), /text-overflow:\s*ellipsis/);

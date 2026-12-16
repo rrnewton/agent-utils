@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.8.1 — 2026-12-16
+
+The Main thread box shows its whole line of the newest message, cut where the box truly ends rather than at 38 characters in code. The agent's name and a leading speaker tag don't spend that line any more, since the page already knows who is speaking; a person's name stays, and thread card titles lose the tag too (#3222 vibe-talk-thread-snippet-full-width).
+
 ## 0.8.0 — 2026-12-16
 
 A summary link inside a thread jumps inside that thread again, with the summary standing as the index you're working from; the jump had fallen through to the root-message branch and opened All. Summaries now cite unread messages only, never a read one or your own, and a heading's prose runs one to five sentences instead of one sentence a link. The page doesn't take that on trust: a link whose target is read shows crossed out wherever it stands, and a link to your own message shows crossed out in red (#3225 vibe-talk-discuss-summary-links).

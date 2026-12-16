@@ -813,10 +813,10 @@
   white-space: nowrap;
 }
 
-/* `#2148 vibe-talk-thread-card-reply-row-wrap`: the reply row — N replies, M unread and the
-   newest reply's preview — is one flex line. The counts keep their size; the preview is the
-   part that gives, cut with an ellipsis, and the row wraps only when even a short preview
-   cannot stand beside the counts. */
+/* `#2148 vibe-talk-thread-card-reply-row-wrap`: the reply row's counts — N replies, M unread —
+   are one flex line. `#3222`: the newest reply's preview takes a line of its own under them,
+   the whole width of the thread's box, because sharing the counts' line gave the message
+   whatever was left over and the owner asked for as much of one line as the box can show. */
 .thread-reply-row {
   display: flex;
   flex-wrap: wrap;
@@ -832,7 +832,7 @@
 }
 
 .thread-reply-row > .thread-unread-preview {
-  flex: 1 1 6rem;
+  flex: 1 1 100%;
   min-width: 0;
   margin-top: 0;
 }

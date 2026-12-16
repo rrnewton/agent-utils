@@ -6,7 +6,7 @@
 
 import { allReachesThread, emptyTally, exactReplyCount, forgetRepliesLeftOut, replyTallyOf, repliesLeftOut, tallyRecord, threadOf, threadUnreadOf, unseenRepliesIn } from "../../core/channels/index.ts";
 import type { ChannelCanon, ReplyTally } from "../../core/channels/index.ts";
-import { countOf, filedThreadSlug, firstLineOf, replyMarkerName } from "../../present/rows/index.ts";
+import { countOf, filedThreadSlug, replyMarkerName, snippetLineOf } from "../../present/rows/index.ts";
 import { childByClass, replyRowOf } from "../../view/dom/index.ts";
 import type { Message, ThreadSummary } from "../../contract/index.ts";
 import { QUOTE_REPLY_TITLE } from "./quoting.ts";
@@ -57,6 +57,8 @@ export interface ReplyCountsDependencies {
   stillToDo(message: Message, done?: Set<string>): boolean;
   /** Whether `message` is one of the reader's own that starts read (`startsRead`). Optional. */
   startsRead?(message: Message): boolean;
+  /** `#3222`: who a message is from, by the identity mapping ("me", "coder", …). */
+  whoBucket?(message: Message): string;
   threadCount(count: number | null, exact: boolean): string;
   threadHue(id: string): string;
   threadReplyCount(id: string, message: unknown): number | null;
@@ -581,13 +583,20 @@ export function createReplyCounts(deps: ReplyCountsDependencies): ReplyCounts {
       preview.addEventListener("click", deps.inThisColumn(() => deps.guardQuietly(() => deps.openThread(id))()));
       replyRowOf(row, ["thread-replies", "thread-unread", "thread-unread-preview"]).append(preview);
     }
-    const author = typeof newest.author === "string" && newest.author ? `${newest.author}: ` : "";
-    // One line, the chip's own footprint: a taller preview would take a reader who is
-    // following the foot off it as it appears. The full first line is the label.
-    const said = firstLineOf(`${author}${newest.content}`, 38);
+    // `#3222 vibe-talk-thread-snippet-full-width`: the message itself, whole, and
+    // the box decides where the line ends. The coding agent's name doesn't lead
+    // it — the identity mapping already says who is speaking, and
+    // "herdr-chat-bridge: [devbig449 hermit …" was all the owner got of a
+    // message — while a person's or an unclassified bot's name is the only
+    // thing that says who they are, so theirs stays. The label keeps the name
+    // either way, since a screen reader has no colour to go by.
+    const bucket = deps.whoBucket ? deps.whoBucket(newest) : "";
+    const name = typeof newest.author === "string" ? newest.author : "";
+    const line = snippetLineOf(newest.content);
+    const said = bucket === "coder" || bucket === "me" || !name ? line : `${name}: ${line}`;
     if (preview.textContent !== said) {
       preview.textContent = said;
-      preview.setAttribute("aria-label", `Open this thread at its first unread reply. Newest reply: ${author}${firstLineOf(newest.content, 90)}`);
+      preview.setAttribute("aria-label", `Open this thread at its first unread reply. Newest reply: ${name ? `${name}: ` : ""}${line}`);
     }
     if (preview.hidden) preview.hidden = false;
   }
