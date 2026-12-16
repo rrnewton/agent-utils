@@ -243,7 +243,7 @@ renaming. That asymmetry is why migration happens quiesced.
 
 ## 9. Trial (a) results — throwaway, devbig014, 2026-11-05
 
-Project: `/home/newton/temp/wtimg-trial/` (`host/worktrees.img`,
+Project: `~/temp/wtimg-trial/` (`host/worktrees.img`,
 20 GiB sparse, mounted at `mnt/`; left unmounted, available for
 inspection). Host `/data`: btrfs zstd:3, 649 GiB available.
 

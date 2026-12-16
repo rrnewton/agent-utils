@@ -12,7 +12,7 @@ this drill while it is red.
 The drill touches exactly one registry, supplied by the operator as the
 single `--registry` value. For this host's own harness that value is:
 
-    OUR_REGISTRY=/home/newton/work/dev-agent-utils/.agentctl
+    OUR_REGISTRY=~/work/dev-agent-utils/.agentctl
 
 Every other team on the host is out of scope. This runbook calls the
 nearest one `consumer-a`; the operator supplies its registry path

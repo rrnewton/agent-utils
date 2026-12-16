@@ -1380,7 +1380,7 @@ def test_root_slot_starts_the_harness_behind_the_relay(tmp_path: Path, monkeypat
     record = json.loads((sessions.registry / "agents" / "worker" / "agent.json").read_text(encoding="utf-8"))
     assert record["adapter"] == "herdr-relay" and record["pane_reported_by_agentctl"] is True
     assert record["custom_process_identity"]["pid"] == 4242
-    # REGRESSION 2026-10-25 (devbig014): root slots kept owner null, so finished ones were
+    # REGRESSION 2026-10-25 (host-a): root slots kept owner null, so finished ones were
     # judged only by agent name and refused removal. The relayed program now owns the slot.
     assert status["slot_owner"] == {
         "slot": "s1", "action": "transferred", "owner_pid": 4242, "generation": 3,

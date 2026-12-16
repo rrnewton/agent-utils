@@ -16,14 +16,13 @@ Two receipt defects hide why a validation did not run or stopped early:
   `Store::report`). A wrapper that logs cleanup after refusing
   (`validate-lock RELEASED`, `box FREE`) buries the actual refusal
   (`REFUSED: pinned image not present`), so the consumer's "pinned
-  image not present" failure read as "box FREE" (consumer tracker
-  dh-dv6ja).
+  image not present" failure read as "box FREE" (consumer tracker).
 - A donor runs the same early-red watches as the queue host, but its
   receipt carried no early-red flag, so queue-side `receipt_ran`
   hardcoded `early_red: false` for donor ejects. The queue therefore
   lost the early-red record and event for a donor validation and
   re-required tests the donor deliberately never reported (consumer
-  tracker dh-4pn71, remaining half).
+  tracker, remaining half).
 
 # Design
 
@@ -51,7 +50,7 @@ Two receipt defects hide why a validation did not run or stopped early:
 # Notes
 
 Reported from a consuming project's merge-queue operation on
-2026-11-07 (consumer trackers dh-dv6ja and dh-4pn71). Consumers are
+2026-11-07 (two consumer tracker reports). Consumers are
 named generically here, as everywhere in this tree.
 
 ## Resolution

@@ -12,7 +12,7 @@ closed_at: 2026-11-09T23:45:03.424010704+00:00
 
 ## Bug
 
-From inside a wrkslots slot directory (for example /home/newton/work/dev-agent-utils/worktrees/slots/<slot>, a btrfs subvolume bind-mounted under the harness root, and itself a linked git worktree), a bare agentctl command without --registry cannot find the harness registry at /home/newton/work/dev-agent-utils/.agentctl. list silently reads an empty local registry and status fails with: agentctl: cannot inspect agent registry <slot>/.agentctl: No such file or directory. The lane had to pass --registry explicitly.
+From inside a wrkslots slot directory (for example ~/work/dev-agent-utils/worktrees/slots/<slot>, a btrfs subvolume bind-mounted under the harness root, and itself a linked git worktree), a bare agentctl command without --registry cannot find the harness registry at ~/work/dev-agent-utils/.agentctl. list silently reads an empty local registry and status fails with: agentctl: cannot inspect agent registry <slot>/.agentctl: No such file or directory. The lane had to pass --registry explicitly.
 
 ## Why
 

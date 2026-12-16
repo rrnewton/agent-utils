@@ -796,9 +796,9 @@ def test_cli_human_gates_plan_and_root_proof(
     assert "timestamp_timeout=0" in out and "nosuid,nodev" in out
     plan = install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
                         Path("/mnt/agent-scratch"), 256 * GIB,
-                        Path("/home/newton/.local/state/agent-scratch"),
-                        None, 212630, user="newton",
-                        home=Path("/home/newton"))
+                        Path("/home/person/.local/state/agent-scratch"),
+                        None, 212630, user="person",
+                        home=Path("/home/person"))
     assert [line.strip() for line in plan.splitlines()
             if "Defaults!" in line or "ALL=(root)" in line] == [
         "Defaults!/usr/local/libexec/agent-scratch-helper "
@@ -825,9 +825,9 @@ def test_cli_human_gates_plan_and_root_proof(
     assert "/usr/local/bin/agent-scratch (root:root 0755):" in lines
     assert "from agent_scratch.cli import main" in lines
     assert "from agent_scratch.helper import run_helper" in lines
-    assert "User=newton" in lines
-    assert "Environment=HOME=/home/newton" in lines
-    assert "Environment=PATH=/home/newton/.local/bin:/home/newton/bin:" \
+    assert "User=person" in lines
+    assert "Environment=HOME=/home/person" in lines
+    assert "Environment=PATH=/home/person/.local/bin:/home/person/bin:" \
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" in lines
     assert "ExecStart=/usr/local/bin/agent-scratch reap " \
         "--apply --format json" in lines
@@ -861,7 +861,7 @@ def test_cli_human_gates_plan_and_root_proof(
         "image": "/var/lib/agent-scratch-proof/scratch.btrfs",
         "mount": "/mnt/agent-scratch-proof", "fs_uuid": None,
         "budget_bytes": 4 * GIB, "uid": 212630,
-        "state_dir": "/home/newton/.local/state/agent-scratch-proof",
+        "state_dir": "/home/person/.local/state/agent-scratch-proof",
         "coordinator": None, "lane_quota_bytes": 4 * GIB,
         "max_lifetime_seconds": 90 * DAY, "quota_mode": "simple"}
     assert "sudo env PYTHONPATH=/usr/local/lib/agent-scratch " \
@@ -871,17 +871,17 @@ def test_cli_human_gates_plan_and_root_proof(
     other = install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
                          Path("/mnt/agent-scratch"), 256 * GIB, Path("/s"),
                          None, 212630, python=Path("/opt/py312/bin/python3"),
-                         user="newton", home=Path("/home/newton"))
+                         user="person", home=Path("/home/person"))
     assert other.count("#!/opt/py312/bin/python3 -I") == 2
     assert "#!/usr/local/bin/python3" not in other
     for bad in ({"python": Path("python3")},
                 {"python": Path("/opt/my python/python3")},
-                {"user": "newton;root"}, {"home": Path("/home/a b")}):
+                {"user": "person;root"}, {"home": Path("/home/a b")}):
         with pytest.raises(ScratchError):
             install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
                          Path("/mnt/agent-scratch"), 256 * GIB, Path("/s"),
                          None, 212630,
-                         **{"user": "newton", "home": Path("/home/newton"),
+                         **{"user": "person", "home": Path("/home/person"),
                             **bad})  # type: ignore[arg-type]
     # The image lands unquoted in the mount unit's shell guard.
     for image in ("/var/lib/my scratch.btrfs", "/var/lib/%i.btrfs",
@@ -889,7 +889,7 @@ def test_cli_human_gates_plan_and_root_proof(
         with pytest.raises(ScratchError):
             install_plan(Path(image), Path("/mnt/agent-scratch"),
                          256 * GIB, Path("/s"), None, 212630,
-                         user="newton", home=Path("/home/newton"))
+                         user="person", home=Path("/home/person"))
     assert main(["init", "--mount", "/etc/scratch"]) == 1
     assert main(["init", "--apply"], service=h.service, now=NOW) == 1
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)

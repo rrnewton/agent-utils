@@ -39,7 +39,7 @@ Related: #1302 wrkslots-ignored-evidence-salvage (same remove path). Numbered fr
 
 Observed 2026-11-12 on devbig030: `wrkslots heartbeat` refuses the same way for a slot holding a nested worktree (there, mu-ignsalv's own `.muse/worktrees/ign1400` design worktree inside slot ignsalv):
 
-    wrkslotsd: source repository /home/newton/work/dev-agent-utils/agent-utils (Git common directory /home/newton/work/dev-agent-utils/agent-utils/.git) registers /home/newton/work/dev-agent-utils/worktrees/slots/ignsalv/.muse/worktrees/ign1400 inside the managed agent root, but no active checkout row for that repository names it
+    wrkslotsd: source repository ~/work/dev-agent-utils/agent-utils (Git common directory ~/work/dev-agent-utils/agent-utils/.git) registers ~/work/dev-agent-utils/worktrees/slots/ignsalv/.muse/worktrees/ign1400 inside the managed agent root, but no active checkout row for that repository names it
 
 Heartbeat is the same gap on another surface, but it is **out of scope here**: #1492 wrkslots-heartbeat-refuses-nested-worktree (with P0 #1491) makes heartbeat warn and record instead of refusing. This note stays only as a cross-reference to #1492; #1400 covers remove, retire and write-handoff. The slot was left as it is; nothing was moved or forced.
 

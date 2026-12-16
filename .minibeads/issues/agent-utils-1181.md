@@ -54,7 +54,7 @@ isolated by the #1170 environment guard.
 
 Approved by the lead coordinator on 2026-11-09 before the reader soak is
 restarted on devbig014. The first listed project is
-`/home/newton/work/dev-agent-utils`.
+`~/work/dev-agent-utils`.
 
 ## Resolution
 

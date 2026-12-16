@@ -3653,15 +3653,15 @@ mod tests {
     }
     #[test]
     fn home_falls_back_to_the_password_database_when_unset() {
-        let passwd = "root:x:0:0::/root:/bin/sh\nnewton:x:1000:1000::/home/newton:/bin/bash\n";
+        let passwd = "root:x:0:0::/root:/bin/sh\nperson:x:1000:1000::/home/person:/bin/bash\n";
         assert_eq!(
             passwd_home(passwd, 1000),
-            Some(PathBuf::from("/home/newton"))
+            Some(PathBuf::from("/home/person"))
         );
         assert_eq!(passwd_home(passwd, 4242), None);
         assert_eq!(
             home_from(None, passwd_home(passwd, 1000)),
-            Some(PathBuf::from("/home/newton"))
+            Some(PathBuf::from("/home/person"))
         );
         assert_eq!(
             home_from(Some("/elsewhere".into()), passwd_home(passwd, 1000)),
@@ -3669,11 +3669,11 @@ mod tests {
         );
         assert_eq!(
             home_from(Some("".into()), passwd_home(passwd, 1000)),
-            Some(PathBuf::from("/home/newton"))
+            Some(PathBuf::from("/home/person"))
         );
         assert_eq!(
             home_from(Some("relative".into()), passwd_home(passwd, 1000)),
-            Some(PathBuf::from("/home/newton"))
+            Some(PathBuf::from("/home/person"))
         );
         // The guard the empty path used to bypass: a root containing
         // the real home refuses.
@@ -3681,7 +3681,7 @@ mod tests {
         assert!(validate_validate_root_guarded(
             &json!("/home"),
             &root,
-            &[PathBuf::from("/home/newton")],
+            &[PathBuf::from("/home/person")],
             None,
         )
         .is_err());

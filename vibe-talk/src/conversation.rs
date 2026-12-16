@@ -412,7 +412,7 @@ mod tests {
             backend: ConversationBackend::S2s,
             websocket_url: Some(url.to_owned()),
             label: "voice (S2S)".to_owned(),
-            s2s_client_id: Some("vibe-talk-devbig014".to_owned()),
+            s2s_client_id: Some("vibe-talk-host-a".to_owned()),
             s2s_tier: Some("realtimeai.llm.test_v2".to_owned()),
             ask_before_send: true,
             explicit_send_only: true,
@@ -502,7 +502,7 @@ mod tests {
         let provider = S2sConversationProvider::new(&config);
         assert_eq!(
             provider.client_id.as_deref(),
-            Some("vibe-talk-devbig014"),
+            Some("vibe-talk-host-a"),
             "the deployment's own Cosmos client_id"
         );
         let session = provider.open_session().await.expect("s2s session");

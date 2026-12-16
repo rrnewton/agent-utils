@@ -13621,7 +13621,7 @@ def prove_browser(playwright: Playwright) -> None:
 
     `executable_path` names the full Chromium, but a headless launch runs the
     headless shell when only that is installed — so requiring the full binary
-    to exist refused hosts whose screenshots would have run (devbig030,
+    to exist refused hosts whose screenshots would have run (host-b,
     chromium_headless_shell-1228 without chromium-1228). Launching is the
     only check that tells those apart.
     """

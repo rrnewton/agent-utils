@@ -53,7 +53,7 @@ def _nested(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def test_linked_worktree_nested_absolute_core_worktree(tmp_path: Path) -> None:
-    """The devbig014 layout (#788): a linked worktree whose nested
+    """The host-a layout (#788): a linked worktree whose nested
     submodule gitdirs live under the main repo, with absolute
     core.worktree, repaired after a fence rename."""
 

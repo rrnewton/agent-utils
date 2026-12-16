@@ -9,7 +9,7 @@ updated_at: 2026-11-07T06:20:00.000000000+00:00
 
 # Description
 
-Consumer report: dh-da7cz (filed in the consumer harness, with event diffs
+Consumer tracker report (filed in the consumer harness, with event diffs
 and cli.py references).
 
 Wrkslots writes every scoped operation journal event-first: `_write_journal`

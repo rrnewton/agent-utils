@@ -6684,7 +6684,7 @@ mod unit {
         descendant.ran_tools = [("ci-hub".to_owned(), vec![t2.clone()])].into();
         store.report(&job.id, &token, descendant).unwrap();
         assert_eq!(store.read(&job.id).unwrap().state, JobState::Done);
-        // Stamp t2 (fresh): the devbig176 shape — validator ran the stale
+        // Stamp t2 (fresh): the host-c shape — validator ran the stale
         // ancestor t1. And a refused receipt (validation never ran) owes no
         // attestation at all.
         let mut store = Store::new(&temp("receipt-ran-stale-store"));

@@ -8,7 +8,7 @@ run read-only on 2026-11-10 (ET).
 ## Survey: Eden on this host
 
 - One daemon (pid 91202 at survey time) serves every checkout:
-  `edenfs --edenDir /home/newton/local/.eden`. `eden list` shows 3
+  `edenfs --edenDir ~/local/.eden`. `eden list` shows 3
   checkouts, which is already the owner's per-host cap of 3.
 - `eden config` reports `edenDirectory = "${HOME}/local/.eden"`. Client
   state lives in `~/local/.eden/clients/<name>/` (`config.toml`,

@@ -1600,7 +1600,7 @@ fn dead_native_retirement_refuses_a_wrong_record_digest() {
 
 #[test]
 fn dead_native_retirement_archives_a_launch_failed_record_whose_agent_is_gone() {
-    // The devbig014 dead records are launch_failed: no Herdr agent ever
+    // The host-a dead records are launch_failed: no Herdr agent ever
     // existed, so the same agent_not_found proof archives them.
     let fixture = Fixture::new();
     fixture.start(None);

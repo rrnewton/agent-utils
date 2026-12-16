@@ -480,7 +480,7 @@ def test_stray_absence_proof_refuses_an_unreadable_mount_table(
 
 
 def _slots_config(root: Path) -> wrkslots_cli.Config:
-    """The devbig014 layout: slots under worktrees/slots, validate beside it."""
+    """The host-a layout: slots under worktrees/slots, validate beside it."""
 
     (root / ".wrkslots.yml").write_text(
         "schema: 2\n"

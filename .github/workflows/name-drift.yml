@@ -1,0 +1,14 @@
+name: project-name drift (weekly)
+on:
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Drift table
+        run: python3 scripts/check_client_names.py --drift-report >> "$GITHUB_STEP_SUMMARY"

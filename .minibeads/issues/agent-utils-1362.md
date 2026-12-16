@@ -17,7 +17,7 @@ shared admission at /tmp/dev-agent-utils-gate-admission, GATE_SLOTS=3, owner-pri
 tier) and lands with bin/land-main (descends-from-main check, overlap refusal, replay).
 Our own rs/merge-queue (#732/#733, closed) already runs another team's queue on this
 host; its bench measured 1.6-3.7x over serial landing. Phase 1 is the plan (no code
-until approved): /home/newton/work/dev-agent-utils/ai_docs/plans/2026-11-12-agent-utils-merge-queue-dogfood.md
+until approved): ~/work/dev-agent-utils/ai_docs/plans/2026-11-12-agent-utils-merge-queue-dogfood.md
 (dev-agent-utils harness repo). The plan's core finding: the queue is ready; the
 consumer adapter is not. validate.py and gate.py emit none of the queue's refusal
 signals (could-not-run scope, admission line, early-red cause), assume a fresh

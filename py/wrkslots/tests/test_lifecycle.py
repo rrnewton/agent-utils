@@ -51338,7 +51338,7 @@ def test_remote_containment_search_in_a_blobless_clone_fetches_commits_only(
     # remote tip edits a file those commits already reach, so a remote
     # answering the have-refs negotiated from them sends the new blob as a
     # delta against an old one the clone lacks, and the fetch failed with
-    # "unresolved deltas" (dh-6a8rf). The search and its confirmation must
+    # "unresolved deltas" (the consumer tracker). The search and its confirmation must
     # still find the remote branch, commits only, and leave the clone's refs
     # and configuration as they were.
     producer = tmp_path / "producer"

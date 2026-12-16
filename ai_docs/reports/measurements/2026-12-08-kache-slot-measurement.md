@@ -3,7 +3,7 @@
 Measured 2026-12-08 on this host, `cargo test -p wrkslotsd --no-run`
 (debug) in fresh target roots under the scratch image. Remeasured
 2026-12-09 under the shared setup only (`LANE_KACHE=1` +
-`~/bin/kache-lane-env.sh`: wrapper `/home/newton/bin/kache`,
+`~/bin/kache-lane-env.sh`: wrapper `~/bin/kache`,
 `KACHE_RUSTC_PATH_NORMALIZE=0`, `KACHE_CC_PATH_NORMALIZE=0`, store
 `~/agent_scratch/kache-store`; `KACHE_BASE_DIR` never set), replacing
 the 2026-12-08 numbers, which predated the shared-setup correction.

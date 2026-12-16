@@ -28311,7 +28311,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// REGRESSION 2026-10-25 (devbig014): slots started with `--slot S --slot-isolation root`
+    /// REGRESSION 2026-10-25 (host-a): slots started with `--slot S --slot-isolation root`
     /// kept `owner: null`, so wrkslots could judge them only by agent name and the four
     /// finished ones (inplace, inplacepoc, li2plan, parallel) refused removal.
     #[test]

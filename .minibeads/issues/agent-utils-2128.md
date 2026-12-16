@@ -32,7 +32,7 @@ The census then runs once as a reference scan: a completed scan's
 matches refuse as before, but a census that cannot close under host
 churn no longer blocks recovery. No persisted-format change and no
 new event kind or key. Scoped auto-recovery of seals whose remover
-is unprovable by PID (consumer bead dh-wmd22n) was rejected in cold
+is unprovable by PID (consumer tracker) was rejected in cold
 review and is not implemented; auto-recovery remains proven-dead
 operator only. The Rust port follows this Python spec separately.
 

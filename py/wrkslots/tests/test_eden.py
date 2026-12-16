@@ -553,7 +553,7 @@ def test_storage_consistency_skips_eden_backing(tmp_path: Path) -> None:
 
     The backing repo lives outside the project by design, so the
     storage check must not judge it by the Git sibling rule that
-    refused Eden slot removal on devbig030.
+    refused Eden slot removal on host-b.
     """
 
     slot_dir = tmp_path / "worktrees" / "validate" / "edentrial"

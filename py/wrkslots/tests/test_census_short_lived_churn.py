@@ -1,6 +1,6 @@
 """Same-UID census under SHORT-LIVED unrelated churn (consumer red controls).
 
-Vendored from the consumer's dh-ceywa3 diagnosis (2026-11-22): on a busy
+Vendored from the consumer's tracker diagnosis (2026-11-22): on a busy
 host, same-UID processes start at 27-50/s and nearly all exit within
 0.3 s, so a newborn is typically LISTED by one inventory and GONE before
 its own scan. The existing churn test in test_census_late_fork.py lets

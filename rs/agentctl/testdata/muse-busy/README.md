@@ -6,7 +6,9 @@ started on 2026-10-25 for #505 agentctl-muse-followup, launched with `--trust-wo
 --approval-judge off` for the approval screen. Only the launcher banner above the versioned
 header (or, where Muse had scrolled the header away, everything above the last 24 rows) was
 dropped, trailing blanks were trimmed, and the session directory was replaced by
-`~/work/project` or `/work/project`; no other text changed.
+`~/work/project` or `/work/project`. A later redaction replaced the owner's
+absolute home path in one panel with a same-length placeholder, so widths hold;
+no other text changed.
 
 | File | What the session was doing |
 |---|---|

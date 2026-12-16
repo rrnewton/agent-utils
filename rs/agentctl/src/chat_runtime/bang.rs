@@ -1668,7 +1668,7 @@ mod tests {
             coordinator: Some("coordb".to_owned()),
             designation: None,
             registry: std::path::PathBuf::new(),
-            host: "devbig014".to_owned(),
+            host: "host-a".to_owned(),
             agents: vec![
                 agent("coordb", None, true),
                 agent("lieutenant", Some("coordb"), true),
@@ -2014,7 +2014,7 @@ mod tests {
             coordinator: None,
             designation: None,
             registry: std::path::PathBuf::new(),
-            host: "devbig014".to_owned(),
+            host: "host-a".to_owned(),
             agents: vec![
                 agent("aa-small", "bb-mid"),
                 agent("bb-mid", "aa-small"),
@@ -2224,7 +2224,7 @@ mod tests {
             coordinator: None,
             designation: None,
             registry: std::path::PathBuf::new(),
-            host: "devbig014".to_owned(),
+            host: "host-a".to_owned(),
             agents,
             facts: crate::tab_order::OrderFacts::default(),
         };
@@ -2268,7 +2268,7 @@ mod tests {
             coordinator: None,
             designation: None,
             registry: std::path::PathBuf::new(),
-            host: "devbig014".to_owned(),
+            host: "host-a".to_owned(),
             agents: vec![
                 agent("mm-worker-root", None),
                 agent("aa-pinned-root", None),

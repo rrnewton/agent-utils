@@ -513,8 +513,8 @@ enabled = true
 # The Cosmos client_id the S2S deployment presents. Use this deployment's OWN id; it is checked
 # against realtimeai/cosmos/client_registry (per-client rate limits, rejection when enforcement
 # is on). Registration is an RTAI-owned configerator change; this repo does not make it.
-# s2s_client_id = "vibe-talk-devbig014"
-# The ServiceRouter tier serving the S2S checkpoint. The devbig014 prototype was validated
+# s2s_client_id = "vibe-talk-host-a"
+# The ServiceRouter tier serving the S2S checkpoint. The host-a prototype was validated
 # against a test checkpoint tier; the production tier for a devserver tool is unconfirmed.
 # s2s_tier = "realtimeai.llm.<checkpoint>_v2"
 #

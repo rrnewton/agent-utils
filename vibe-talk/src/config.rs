@@ -1944,8 +1944,8 @@ pub struct ConversationConfig {
     /// ([`ConversationBackend::S2s`] only). Cosmos checks this against
     /// `realtimeai/cosmos/client_registry` (per-client rate limits; rejection
     /// when the registry's enforcement JK is on for the client). A deployment
-    /// must use its OWN registered id (for the devbig014 prototype:
-    /// `vibe-talk-devbig014`); never borrow another service's. Registration is
+    /// must use its OWN registered id (for the host-a prototype:
+    /// `vibe-talk-host-a`); never borrow another service's. Registration is
     /// an RTAI-owned configerator change and is NOT done by this codebase.
     /// Unset: the deployment's bridge uses its own default identity.
     #[serde(default)]
@@ -7410,14 +7410,14 @@ github_allowed_repositories = ["Octo/Notes", "Widgets/Docs"]
     fn an_s2s_conversation_backend_carries_its_own_identity_and_tier() {
         let text = format!(
             "{FULL}\n[conversation]\nbackend = \"s2s\"\nwebsocket_url = \
-             \"ws://127.0.0.1:9000/ws\"\ns2s_client_id = \"vibe-talk-devbig014\"\n\
+             \"ws://127.0.0.1:9000/ws\"\ns2s_client_id = \"vibe-talk-host-a\"\n\
              s2s_tier = \"realtimeai.llm.test_v2\"\n"
         );
         let cfg = Config::from_toml_and_env(&text, &env(&[])).expect("valid config");
         assert_eq!(cfg.conversation.backend, ConversationBackend::S2s);
         assert_eq!(
             cfg.conversation.s2s_client_id.as_deref(),
-            Some("vibe-talk-devbig014")
+            Some("vibe-talk-host-a")
         );
         assert_eq!(
             cfg.conversation.s2s_tier.as_deref(),

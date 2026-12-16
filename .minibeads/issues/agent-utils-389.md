@@ -12,7 +12,7 @@ closed_at: 2026-10-20T12:06:52.199282060+00:00
 
 [muse watermelon] On 2026-10-19 scripts/validate.py gates on a loaded host (load 30-130, several gates at once) failed again and again on tests unrelated to the change being landed, each passing alone; one lane needed 16 gate runs. The ci-repair lane (#359-#366) fixed the message-cache flakes and CI masking. These remain. Make each deterministic under load without weakening what it checks: wait on the condition asserted, not a fixed sleep or deadline. Do not raise timeouts as the fix unless the timeout is the thing under test.
 
-Checklist (survey of /home/newton/agent_scratch/*-work/ gate logs from 2026-10-19):
+Checklist (survey of ~/agent_scratch/*-work/ gate logs from 2026-10-19):
 - [ ] agentctl chat_service::tests::the_acknowledgement_worker (moved to #394 ack-delivered-empty: not reproduced in 529 loaded runs; assert now prints the whole CycleReport)_adds_the_receipt_reaction_a_printed_prompt_earned panicked at agentctl/src/chat_service.rs:6349 (left [] vs expected hash) in census-audit-work/coord-gate.log.
 - [x] vibe-talk tests/message_cache_access.rs a_revoked_credential_erases_at_once_and_a_refusal_lasting_a_day_erases panicked at :1314 (Suspended vs Verified) in census-audit-work/coord-gate2.log and search-load-older-work/gate-flake1.log. Check whether #364 message-cache-test-flakes (settle_until) already covers it; if so, close with evidence.
 - [x] gh-paced tests/cli.rs a_reader_stopped_after_gh_exits_still_scans_what_gh_wrote panicked at :2089 (no pause in the banner; test.lock still held after 3s) in census-audit validate-final, ci-repair gate12, pidfd-ownership validate-land2/3, val-timing-mem validate6/8 (6 gate logs).
