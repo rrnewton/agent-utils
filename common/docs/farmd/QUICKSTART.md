@@ -204,7 +204,7 @@ not wide-area proof.
 - A Podman profile runs one recorded, digest-pinned container per attempt.
   The job must declare CPU and at least 8 MiB of memory. Network `none` is
   the default, no runtime socket is mounted, `/work` is writable,
-  `/checkout` is read-only, the image root is read-only, and `/tmp` is a
+  `/checkout` is read-only, the image root is read-only by default, and `/tmp` is a
   bounded tmpfs. Ungoverned container disk has no hard quota. The shipped worker
   never pulls or prunes an image (the image-GC policy module is unwired),
   so the operator seeds the exact digest first. Docker is unproved live,

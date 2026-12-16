@@ -1596,6 +1596,49 @@ fn external_percent(busy_us: u64, farm_us: u64, elapsed_us: u64, online: u64) ->
     (busy_us.saturating_sub(farm_us) * 100 / (elapsed_us * online).max(1)).min(100)
 }
 
+/// A governor with a published envelope and no cgroup behind it, for
+/// admission tests elsewhere in the crate. The jobs directory is an
+/// ordinary directory, so nothing here proves enforcement; it only
+/// lets a test reach the governed refusals, which an ungoverned
+/// worker can't express at all.
+#[cfg(test)]
+pub(crate) fn test_runtime(state_dir: &Path) -> Arc<Runtime> {
+    let r = serde_json::from_str::<GovernorConfig>(
+        r#"{"profile":"devserver","disk_quota":"ext4-image"}"#,
+    )
+    .unwrap()
+    .resolve()
+    .unwrap();
+    std::fs::create_dir_all(state_dir.join("jobs-cgroup")).unwrap();
+    Arc::new(Runtime {
+        snapshot: Mutex::new(GovernorAd {
+            profile: r.profile.clone(),
+            state: "idle".into(),
+            presence: "idle".into(),
+            source: "test".into(),
+            cpu_percent: 100,
+            memory_percent: 100,
+            envelope_cpu_millicores: 4_000,
+            envelope_memory_bytes: 1_000_000_000,
+            frozen: false,
+            memory_shedding: false,
+            external_cpu_percent: 0,
+            disk_quota: r.disk_quota.clone(),
+            reason: "test".into(),
+        }),
+        r,
+        base_milli: 4_000,
+        base_memory: 1_000_000_000,
+        scope: state_dir.to_path_buf(),
+        jobs: state_dir.join("jobs-cgroup"),
+        state_dir: state_dir.to_path_buf(),
+        registered: Mutex::new(vec![]),
+        declared: Mutex::new(BTreeMap::new()),
+        cpuset: false,
+        _lock: std::fs::File::create(state_dir.join("governor-test.lock")).unwrap(),
+    })
+}
+
 /// Start the governor in its promised scope, at the floor, then poll.
 /// No scope, controllers, or lock is a named refusal, never unboxed.
 pub fn start(

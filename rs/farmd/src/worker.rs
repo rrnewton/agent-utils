@@ -121,6 +121,23 @@ impl WorkerConfig {
 
 /// Cached host device probes by path (#3066 farmd-device-profiles).
 type DeviceProbes = BTreeMap<String, Result<executor::DeviceSeen, String>>;
+/// Cached subordinate-range probes by mapping size (#3112
+/// farmd-executor-idmap). The size is the whole question the host
+/// files answer, so profiles that share one share a probe.
+type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
+
+/// What one poll learned about this host, taken before admission
+/// touches the accounting lock. A device open and an NSS lookup are
+/// both unbounded in a way a veto check isn't, and neither belongs
+/// in front of every other refusal, so admission only reads this.
+#[derive(Clone, Default)]
+struct HostProbes {
+    devices: DeviceProbes,
+    identities: IdentityProbes,
+    /// `CONTAINER_HOST` as the snapshot found it, carried along so
+    /// the probes and the shape checks can't disagree about it.
+    container_host: bool,
+}
 
 /// Distinct allowlisted grants across every profile, by path.
 fn configured_devices(cfg: &WorkerConfig) -> Vec<executor::DeviceGrant> {
@@ -178,6 +195,29 @@ fn device_refusal(
         }
     }
     None
+}
+/// Why this profile refuses a job over its subordinate identity, if
+/// so: the shape first, so a service keeps its own name, then the
+/// cached range probe. A missing probe refuses rather than guessing,
+/// exactly as a missing device probe does.
+fn identity_refusal(profile: &Profile, governed: bool, probes: &HostProbes) -> Option<String> {
+    executor::identity_shape_error(
+        &profile.executor.identity_grant(),
+        &profile.executor.kind,
+        &profile.network,
+        governed,
+        probes.container_host,
+    )
+    .or_else(|| {
+        profile.executor.identity.as_ref().and_then(|i| match probes.identities.get(&i.size) {
+            Some(Ok(_)) => None,
+            Some(Err(e)) => Some(e.clone()),
+            None => Some(format!(
+                "identity-unprobed: mapping size {} has no cached host probe; refusing rather than guessing",
+                i.size
+            )),
+        })
+    })
 }
 
 /// A configured tier resolved as far as the filesystem allows at load:
@@ -419,6 +459,15 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ) {
             return Err(format!("{e} (profile {name})"));
         }
+        if let Some(e) = executor::identity_shape_error(
+            &p.executor.identity_grant(),
+            &p.executor.kind,
+            &p.network,
+            cfg.governor.is_some(),
+            false,
+        ) {
+            return Err(format!("{e} (profile {name})"));
+        }
         // An opt-in nothing can honour refuses the config, never a
         // silently unpinned job: an ungoverned host profile has no
         // cgroup to pin, and an oci-runner's limits are unenforced.
@@ -446,6 +495,16 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         {
             return Err(format!(
                 "device-trusted-submitters-required: profile {name} grants a device but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
+            ));
+        }
+        if let Some(name) = cfg
+            .profiles
+            .iter()
+            .find(|(_, p)| p.executor.identity.is_some())
+            .map(|(name, _)| name)
+        {
+            return Err(format!(
+                "identity-trusted-submitters-required: profile {name} names a subordinate identity but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
             ));
         }
     }
@@ -508,6 +567,9 @@ struct Ctx {
     /// behaviour nobody chose. Refreshed at most every 60 s, and
     /// invalidated by a per-attempt preflight failure.
     devices: Arc<Mutex<(Option<Instant>, DeviceProbes)>>,
+    /// The subordinate ranges on the same terms, in their own cache
+    /// so a stale one doesn't also re-open every device.
+    identities: Arc<Mutex<(Option<Instant>, IdentityProbes)>>,
 }
 
 /// Probe every configured device, unless a Podman service would run
@@ -529,26 +591,70 @@ fn probe_configured_devices(cfg: &WorkerConfig, container_host: bool) -> DeviceP
         .collect()
 }
 
-/// The cached probes, refreshed when stale. No configured device
-/// probes nothing at all. `CONTAINER_HOST` is read on every snapshot,
-/// ahead of the cache: it is known before a claim, so a
-/// service-configured worker advertises no device label and admission
-/// refuses a device job without consuming an attempt, rather than
-/// `plan` burning one could-not-run per routed job. Non-device
-/// profiles are untouched.
-fn device_snapshot(ctx: &Ctx) -> DeviceProbes {
-    if executor::container_host_set() {
-        return probe_configured_devices(&ctx.cfg, true);
+/// Probe the subordinate ranges once per configured mapping size.
+/// No identity configured means no file read and no NSS lookup at all.
+fn probe_configured_identities(cfg: &WorkerConfig) -> IdentityProbes {
+    let mut out = IdentityProbes::new();
+    for p in cfg.profiles.values() {
+        if let Some(i) = &p.executor.identity {
+            out.entry(i.size)
+                .or_insert_with(|| executor::probe_identity(i));
+        }
     }
-    let mut cache = lock_recover(&ctx.devices);
-    if cache
-        .0
-        .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
-    {
-        cache.1 = probe_configured_devices(&ctx.cfg, false);
-        cache.0 = Some(Instant::now());
+    out
+}
+
+/// The cached probes, refreshed when stale. Nothing configured probes
+/// nothing at all. `CONTAINER_HOST` is read on every snapshot, ahead
+/// of the caches: it is known before a claim, so a service-configured
+/// worker advertises no device label and admission refuses a device
+/// or identity job without consuming an attempt, rather than `plan`
+/// burning one could-not-run per routed job. Under a service the
+/// ranges aren't probed either, since the service would resolve them
+/// itself and the shape check refuses the job by that name first.
+/// Plain profiles are untouched either way.
+///
+/// The poll loop takes this before it claims, which is the point:
+/// admission decides under the accounting lock and only reads the
+/// maps, so a slow directory service can't hold that lock. It still
+/// refreshes on a vetoed or full worker's poll, at most once a
+/// minute, which is what the device cache already did.
+fn host_snapshot(ctx: &Ctx) -> HostProbes {
+    let container_host = executor::container_host_set();
+    if container_host {
+        return HostProbes {
+            devices: probe_configured_devices(&ctx.cfg, true),
+            identities: IdentityProbes::new(),
+            container_host,
+        };
     }
-    cache.1.clone()
+    let devices = {
+        let mut cache = lock_recover(&ctx.devices);
+        if cache
+            .0
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            cache.1 = probe_configured_devices(&ctx.cfg, false);
+            cache.0 = Some(Instant::now());
+        }
+        cache.1.clone()
+    };
+    let identities = {
+        let mut cache = lock_recover(&ctx.identities);
+        if cache
+            .0
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            cache.1 = probe_configured_identities(&ctx.cfg);
+            cache.0 = Some(Instant::now());
+        }
+        cache.1.clone()
+    };
+    HostProbes {
+        devices,
+        identities,
+        container_host,
+    }
 }
 
 impl Ctx {
@@ -718,7 +824,7 @@ fn admit(
     running: &mut Running,
     job: &Job,
     generation: u64,
-    probes: &DeviceProbes,
+    probes: &HostProbes,
 ) -> Admission {
     if running.iter().any(|j| j.key.0 == job.id) {
         return Admission::Duplicate;
@@ -750,9 +856,21 @@ fn admit(
     // The generated label is worker-global, so it is necessary but
     // not sufficient: this profile's own grants, against the cached
     // probe, decide. Refusal requeues and burns no attempt.
-    let generated = generated_labels(cfg, probes);
-    let device =
-        profile.and_then(|p| device_refusal(&job.spec.profile, p, &job.spec.requirements, probes));
+    let generated = generated_labels(cfg, &probes.devices);
+    let device = profile.and_then(|p| {
+        device_refusal(
+            &job.spec.profile,
+            p,
+            &job.spec.requirements,
+            &probes.devices,
+        )
+    });
+    // The mapping gets the device treatment, cached snapshot
+    // included: a box that can't cover it, or a service that would
+    // resolve the ranges itself, refuses here and burns no attempt,
+    // and no NSS lookup happens under this lock or in front of the
+    // veto below.
+    let identity = profile.and_then(|p| identity_refusal(p, gov.is_some(), probes));
     let refusal = if cfg.veto_file.as_ref().is_some_and(|p| p.exists()) {
         Some("vetoed here: the local veto stands".to_string())
     } else if running.len() as u64 >= cfg.slots {
@@ -772,6 +890,8 @@ fn admit(
         Some(format!("submitter {} not allowed here", job.submitter))
     } else if device.is_some() {
         device
+    } else if identity.is_some() {
+        identity
     } else if !job
         .spec
         .requirements
@@ -932,6 +1052,7 @@ pub fn run(
         governor,
         bundles,
         devices: Arc::new(Mutex::new((None, BTreeMap::new()))),
+        identities: Arc::new(Mutex::new((None, BTreeMap::new()))),
     };
     executor::reap_recorded(&ctx.cfg.state_dir)?;
     host_custody::reap_recorded(&ctx.cfg.state_dir)?;
@@ -939,12 +1060,12 @@ pub fn run(
     let running: Arc<Mutex<Running>> = Arc::new(Mutex::new(vec![]));
     let mut claim_errors: u32 = 0;
     loop {
-        let probes = device_snapshot(&ctx);
+        let probes = host_snapshot(&ctx);
         let ad = advertise(
             &ctx.cfg,
             &running.lock().unwrap(),
             ctx.governor.as_ref(),
-            &generated_labels(&ctx.cfg, &probes),
+            &generated_labels(&ctx.cfg, &probes.devices),
         );
         match ctx.call_deadline("claim", json!({"ad": ad}), &[], Duration::from_secs(10)) {
             Ok((body, _)) if !body["job"].is_null() => {
@@ -2479,6 +2600,12 @@ fn execute(
                 // re-probes instead of advertising it for a minute.
                 lock_recover(&ctx.devices).0 = None;
             }
+            if e.starts_with("identity-") {
+                // Ranges removed after admission, on the same terms:
+                // the next poll re-reads them instead of admitting
+                // another job into the same could-not-run.
+                lock_recover(&ctx.identities).0 = None;
+            }
             // Plan records custody only on its success path.
             unproven.store(false, Ordering::SeqCst);
             log_stop.store(true, Ordering::SeqCst);
@@ -3253,6 +3380,11 @@ mod tests {
             ["fast"],
             "CONTAINER_HOST advertised a device label"
         );
+        let host = |devices: &DeviceProbes| HostProbes {
+            devices: devices.clone(),
+            ..Default::default()
+        };
+        let (ok_host, bad_host, service_host) = (host(&ok), host(&bad), host(&service));
         // Probe-positive, the generated requirement admits.
         let mut running = vec![];
         assert!(matches!(
@@ -3262,7 +3394,7 @@ mod tests {
                 &mut running,
                 &job("kvm", vec!["dev-kvm".into()]),
                 1,
-                &ok
+                &ok_host
             ),
             Admission::Admitted(_, _)
         ));
@@ -3270,25 +3402,35 @@ mod tests {
         // and inserts no accounting; a required device on a profile
         // that never granted it is a third named outcome.
         for (profile, req, probes, why) in [
-            ("kvm", vec!["dev-kvm".to_string()], &bad, "device-denied"),
-            ("kvm", vec![], &bad, "device-denied"),
+            (
+                "kvm",
+                vec!["dev-kvm".to_string()],
+                &bad_host,
+                "device-denied",
+            ),
+            ("kvm", vec![], &bad_host, "device-denied"),
             (
                 "plain",
                 vec!["dev-kvm".to_string()],
-                &ok,
+                &ok_host,
                 "device-not-granted",
             ),
-            ("kvm", vec![], &DeviceProbes::new(), "device-unprobed"),
+            ("kvm", vec![], &HostProbes::default(), "device-unprobed"),
             // Known before the claim, so admission refuses it (the
             // refusal report requeues, no attempt consumed) instead
             // of plan burning a could-not-run per routed job.
             (
                 "kvm",
                 vec!["dev-kvm".to_string()],
-                &service,
+                &service_host,
                 "device-runtime-service-unproven",
             ),
-            ("kvm", vec![], &service, "device-runtime-service-unproven"),
+            (
+                "kvm",
+                vec![],
+                &service_host,
+                "device-runtime-service-unproven",
+            ),
         ] {
             let mut running = vec![];
             match admit(&cfg, None, &mut running, &job(profile, req), 1, probes) {
@@ -3301,9 +3443,103 @@ mod tests {
         // profile still admits under CONTAINER_HOST.
         let mut running = vec![];
         assert!(matches!(
-            admit(&cfg, None, &mut running, &job("plain", vec![]), 1, &service),
+            admit(
+                &cfg,
+                None,
+                &mut running,
+                &job("plain", vec![]),
+                1,
+                &service_host
+            ),
             Admission::Admitted(_, _)
         ));
+    }
+
+    #[test]
+    fn identity_admission_refuses_from_the_snapshot_without_accounting() {
+        // A box whose subordinate ranges can't cover the mapping
+        // refuses at admission, where the refusal report requeues
+        // the job and consumes no attempt. Only an admitted job gets
+        // accounting, a thread, or a directory, so empty accounting
+        // is the whole claim admission can make here. The probe
+        // arrives in the snapshot: this test needs no host files,
+        // which is also how admission keeps NSS out of its lock.
+        let state = cache_state("identity-admission");
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let mut cfg: WorkerConfig = serde_json::from_value(json!({
+            "state_dir": state.join("w"), "slots": 2, "cpus": 4,
+            "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+            "allowed_submitters": ["me"],
+            "profiles": {"build": {"argv": ["/guest"], "classes": ["ci"],
+                "executor": {"kind": "podman", "image": image,
+                    "identity": {"uid": 0, "gid": 0},
+                    "capabilities": ["CHOWN", "SETGID", "SETUID"],
+                    "build_mount": true, "writable_rootfs": true}}}}))
+        .unwrap();
+        let job: Job = serde_json::from_value(json!({
+            "schema": "farmd/job/v1", "id": "j1", "sequence": 1, "submitter": "me",
+            "body_sha256": "0".repeat(64), "state": "running", "submitted_ms": 0,
+            "updated_ms": 0, "attempts": [], "cancel_requested": false, "log_bytes": 0,
+            "log_truncated": false, "artifacts": [], "missing_outputs": [],
+            "stale_rejections": [], "result_reason": null, "exit_code": null, "progress": null,
+            "spec": {"idempotency_key": "k", "label": "k", "class": "ci", "profile": "build",
+                "input": {"kind": "none"},
+                "resources": {"cpus": 1, "cpu_millicores": 1000, "memory_bytes": 67_108_864u64,
+                    "disk_bytes": 33_554_432u64, "exclusive": false},
+                "requirements": [], "timeout_secs": 60, "max_attempts": 1, "outputs": []}}))
+        .unwrap();
+        let gov = governor::test_runtime(&state);
+        let probed = |result: Result<executor::IdentitySeen, String>| HostProbes {
+            identities: [(65_536, result)].into(),
+            ..Default::default()
+        };
+        let short = probed(Err(
+            "identity-subordinate-range: size 65536 needs that many subordinate IDs, the worker has 0 uids and 0 gids".into(),
+        ));
+        let overlap = probed(Err(
+            "identity-subordinate-overlap: subuid range 100000:32768 overlaps an earlier range"
+                .into(),
+        ));
+        let service = HostProbes {
+            container_host: true,
+            ..Default::default()
+        };
+        for (probes, why) in [
+            (&short, "identity-subordinate-range"),
+            (&overlap, "identity-subordinate-overlap"),
+            (&HostProbes::default(), "identity-unprobed"),
+            // The shape speaks first under a service, whose snapshot
+            // deliberately probed nothing.
+            (&service, "identity-runtime-service-unproven"),
+        ] {
+            let mut running = vec![];
+            match admit(&cfg, Some(&gov), &mut running, &job, 1, probes) {
+                Admission::Refused(e) => assert!(e.starts_with(why), "{why}: {e}"),
+                _ => panic!("admitted over {why}"),
+            }
+            assert!(running.is_empty(), "{why}: accounting inserted");
+            assert!(
+                !state.join("w/attempts").exists(),
+                "{why}: an attempt directory appeared"
+            );
+        }
+        // A veto still outranks the mapping, and a good probe leaves
+        // the identity check with nothing to say. Enforcement behind
+        // an admitted governed job is the governor suite's proof,
+        // not a test runtime with no cgroup.
+        std::fs::write(state.join("veto"), "").unwrap();
+        cfg.veto_file = Some(state.join("veto"));
+        let mut running = vec![];
+        match admit(&cfg, Some(&gov), &mut running, &job, 1, &short) {
+            Admission::Refused(e) => assert!(e.starts_with("vetoed here"), "{e}"),
+            _ => panic!("a vetoed worker admitted"),
+        }
+        let good = probed(Ok(executor::IdentitySeen {
+            uids: 65_536,
+            gids: 65_536,
+        }));
+        assert!(identity_refusal(&cfg.profiles["build"], true, &good).is_none());
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -3458,5 +3694,37 @@ mod tests {
         std::os::unix::fs::symlink(s.join("bundles"), s.join("bundles")).unwrap();
         load(&s).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_config_needs_a_governor_and_named_submitters() {
+        let state = cache_state("identity-config");
+        let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+        let write = |governor: bool, allowed: Vec<&str>| {
+            let f = state.join("worker.json");
+            let mut cfg = json!({"state_dir": state.join("w"), "slots": 1, "cpus": 4,
+                "memory_bytes": 1_000_000_000u64, "disk_bytes": 1_000_000_000u64,
+                "allowed_submitters": allowed,
+                "profiles": {"build": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image, "pids": 128,
+                        "identity": {"uid": 0, "gid": 0},
+                        "capabilities": ["CHOWN", "SETGID", "SETUID"],
+                        "build_mount": true, "writable_rootfs": true}}}});
+            if governor {
+                cfg["governor"] = json!({"profile": "devserver",
+                    "disk_quota": "ext4-image"});
+            }
+            std::fs::write(&f, cfg.to_string()).unwrap();
+            f
+        };
+        let cfg = load_config(&write(true, vec!["me"])).unwrap();
+        let ex = &cfg.profiles["build"].executor;
+        assert_eq!(ex.identity.as_ref().unwrap().size, 65_536, "size defaults");
+        assert!(ex.build_mount && ex.writable_rootfs);
+        let e = load_config(&write(true, vec![])).unwrap_err();
+        assert!(e.starts_with("identity-trusted-submitters-required"), "{e}");
+        let e = load_config(&write(false, vec!["me"])).unwrap_err();
+        assert!(e.starts_with("identity-ungoverned-unproven"), "{e}");
+        let _ = std::fs::remove_dir_all(&state);
     }
 }

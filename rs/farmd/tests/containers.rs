@@ -234,6 +234,20 @@ static void dump(FILE *f, const char *dir, const char *name) {
     buf[strcspn(buf, "\n")] = 0;
     fprintf(f, "%s=%s\n", name, buf);
 }
+static void cgroup_dir(char *dir, size_t n) {
+    /* The container's own cgroup: its private root, or the path
+       /proc/self/cgroup names where the namespace is shared. */
+    char line[512] = "";
+    snprintf(dir, n, "/sys/fs/cgroup");
+    FILE *c = fopen("/proc/self/cgroup", "r");
+    if (c && fgets(line, sizeof line, c) && !strncmp(line, "0::", 3)) {
+        line[strcspn(line, "\n")] = 0;
+        if (strcmp(line + 3, "/")) snprintf(dir, n, "/sys/fs/cgroup%s", line + 3);
+    }
+    if (c) fclose(c);
+    char probe[640]; snprintf(probe, sizeof probe, "%s/cpu.max", dir);
+    if (access(probe, R_OK)) snprintf(dir, n, "/sys/fs/cgroup");
+}
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "heart")) {
         for (long n = 0;; n++) {
@@ -258,17 +272,7 @@ int main(int argc, char **argv) {
         for (;;) sleep(60);
     }
     if (argc > 1 && !strcmp(argv[1], "nproc")) {
-        /* The container's own cgroup: its private root, or the path
-           /proc/self/cgroup names where the namespace is shared. */
-        char dir[512] = "/sys/fs/cgroup", line[512] = "";
-        FILE *c = fopen("/proc/self/cgroup", "r");
-        if (c && fgets(line, sizeof line, c) && !strncmp(line, "0::", 3)) {
-            line[strcspn(line, "\n")] = 0;
-            if (strcmp(line + 3, "/")) snprintf(dir, sizeof dir, "/sys/fs/cgroup%s", line + 3);
-        }
-        if (c) fclose(c);
-        char probe[640]; snprintf(probe, sizeof probe, "%s/cpu.max", dir);
-        if (access(probe, R_OK)) strcpy(dir, "/sys/fs/cgroup");
+        char dir[512]; cgroup_dir(dir, sizeof dir);
         FILE *f = fopen("/work/out.txt", "w");
         dump(f, dir, "cpu.max"); dump(f, dir, "cpuset.cpus");
         dump(f, dir, "cpuset.cpus.effective");
@@ -290,9 +294,47 @@ int main(int argc, char **argv) {
                 ? "set" : "unset",
             access("/etc/hosts", F_OK) == 0);
         fputs("nproc=", f); fflush(f);
-        if (!fork()) { dup2(fileno(f), 1); execl("/nproc", "nproc", (char *)0); _exit(127); }
+        if (!fork()) { dup2(fileno(f), 1);
+            /* The bundled loader, since the host paths nproc was
+               linked against don't exist in the scratch image. */
+            execl("/guest-ld.so", "guest-ld.so", "--library-path", "/guest-lib",
+                  "/nproc", (char *)0); _exit(127); }
         int st = 0; wait(&st); fclose(f);
         return WIFEXITED(st) && !WEXITSTATUS(st) ? 0 : 3;
+    }
+    if (argc > 1 && !strcmp(argv[1], "planted")) {
+        FILE *f = fopen("/work/out.txt", "w");
+        const char *ns[] = {"pid", "ipc", "uts", "cgroup", "net", "user", 0};
+        for (int i = 0; ns[i]; i++) {
+            char path[64], link[128] = "unreadable";
+            snprintf(path, sizeof path, "/proc/self/ns/%s", ns[i]);
+            ssize_t n = readlink(path, link, sizeof link - 1);
+            if (n >= 0) link[n] = 0;
+            fprintf(f, "ns.%s=%s\n", ns[i], link);
+        }
+        FILE *ro = fopen("/escape", "w");
+        fprintf(f, "pid=%d planted=%d planted2=%d planted_dev=%d root_writable=%d\n",
+            (int)getpid(), access("/planted", F_OK) == 0,
+            access("/planted2", F_OK) == 0, access("/dev/planted-dev", F_OK) == 0,
+            ro != 0);
+        fprintf(f, "env_planted=%s\nenv_host=%s\nproxy=%s\npath=%s\nomp=%s\n",
+            getenv("FARMD_PLANTED") ?: "unset",
+            getenv("FARMD_PLANTED_HOST") ?: "unset",
+            (getenv("http_proxy") || getenv("HTTP_PROXY")) ? "set" : "unset",
+            getenv("PATH") ?: "unset", getenv("OMP_NUM_THREADS") ?: "unset");
+        FILE *s = fopen("/proc/self/status", "r"); char line[256];
+        while (s && fgets(line, sizeof line, s))
+            if (!strncmp(line, "CapEff:", 7) || !strncmp(line, "CapBnd:", 7)
+                || !strncmp(line, "NoNewPrivs:", 11)) fputs(line, f);
+        if (s) fclose(s);
+        char dir[512]; cgroup_dir(dir, sizeof dir);
+        dump(f, dir, "cpu.max"); dump(f, dir, "memory.max");
+        dump(f, dir, "memory.high"); dump(f, dir, "pids.max");
+        char ifs[256] = "";
+        struct if_nameindex *ix = if_nameindex();
+        if (ix) { for (int i = 0; ix[i].if_index; i++) { strcat(ifs, ix[i].if_name); strcat(ifs, ","); } }
+        fprintf(f, "ifs=%s\nhosts=%d\n", ifs, access("/etc/hosts", F_OK) == 0);
+        fclose(f); return 0;
     }
     if (argc > 1 && !strcmp(argv[1], "kvm")) {
         FILE *f = fopen("/work/out.txt", "w");
@@ -359,16 +401,92 @@ fn host_nproc() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// The linker's ambient environment is the toolchain's, not the
+/// test's: an inherited `LD_LIBRARY_PATH` sends `ldd` to a libc
+/// outside the loader's search path, and copying that host path
+/// verbatim builds an image whose loader can't find its own libc.
+fn clean_linker_env(c: &mut Command) -> &mut Command {
+    for k in [
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_RUN_PATH",
+        "LIBRARY_PATH",
+    ] {
+        c.env_remove(k);
+    }
+    c
+}
+
+/// `ldd` output as (name, host path) pairs. The vDSO has no file and
+/// drops out; an unresolved library is a broken closure, not a line
+/// to step over, because stepping over it builds an image that only
+/// fails when the guest starts.
+fn ldd_closure(ldd: &str) -> Vec<(String, PathBuf)> {
+    assert!(!ldd.contains("not found"), "ldd closure:\n{ldd}");
+    ldd.lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            if let Some((name, rest)) = line.split_once(" => ") {
+                let path = rest.split_whitespace().next()?;
+                path.starts_with('/')
+                    .then(|| (name.to_string(), PathBuf::from(path)))
+            } else {
+                // A binary's own interpreter stands alone, with no
+                // arrow; anything else here is the vDSO.
+                let path = line.split_whitespace().next()?;
+                path.starts_with('/')
+                    .then(|| (path.to_string(), PathBuf::from(path)))
+            }
+        })
+        .collect()
+}
+
+/// Where one closure entry lands in the image, or None for a host
+/// interpreter the bundled loader replaces (nproc's). Names decide
+/// the destination, never the host path, so the layout inside can't
+/// drift with the host's library directories.
+fn bundle_dest(name: &str) -> Option<PathBuf> {
+    if name == "/guest-ld.so" {
+        Some(PathBuf::from("guest-ld.so"))
+    } else if name.starts_with('/') {
+        None
+    } else {
+        assert!(
+            Path::new(name).file_name().is_some_and(|f| f == name),
+            "ldd name {name:?} isn't a library name"
+        );
+        Some(Path::new("guest-lib").join(name))
+    }
+}
+
 /// Build a scratch image locally; None (with the reason printed) where
 /// Podman, a compiler, or rootless builds are unavailable. No pull.
+///
+/// The guest carries its loader and libraries at fixed in-image
+/// paths rather than mirroring the host's. A static guest would be
+/// simpler still, but static libc isn't installed everywhere this
+/// runs, and a fallback would leave the dynamic path — the one that
+/// broke — as the untested one on exactly those boxes. Naming
+/// `/guest-ld.so` as the interpreter and `/guest-lib` as the rpath
+/// means nothing at runtime consults a search path, a cache, or the
+/// host's layout, and the real host `nproc` runs through that same
+/// loader.
 fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
     let ctx = dir.join("ctx");
-    std::fs::create_dir_all(&ctx).unwrap();
+    std::fs::create_dir_all(ctx.join("guest-lib")).unwrap();
     std::fs::write(dir.join("guest.c"), GUEST).unwrap();
-    let cc = run(Command::new("cc")
-        .args(["-O2", "-o"])
-        .arg(ctx.join("guest"))
-        .arg(dir.join("guest.c")));
+    let mut cmd = Command::new("cc");
+    cmd.args([
+        "-O2",
+        "-Wl,--dynamic-linker,/guest-ld.so",
+        "-Wl,-rpath,/guest-lib",
+        "-Wl,--disable-new-dtags",
+        "-o",
+    ])
+    .arg(ctx.join("guest"))
+    .arg(dir.join("guest.c"));
+    let cc = run(clean_linker_env(&mut cmd));
     if !cc.status.success() {
         eprintln!(
             "SKIP container proof: cc: {}",
@@ -376,8 +494,6 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
         );
         return None;
     }
-    // Dynamically linked guest (and nproc where the host has one)
-    // plus their loader and libc, at host paths.
     if let Some(n) = host_nproc() {
         std::fs::copy(&n, ctx.join("nproc")).unwrap();
     }
@@ -385,13 +501,43 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
         if !ctx.join(bin).exists() {
             continue;
         }
-        let ldd = run(Command::new("ldd").arg(ctx.join(bin)));
-        for word in String::from_utf8_lossy(&ldd.stdout).split_whitespace() {
-            if word.starts_with('/') {
-                let dst = ctx.join(word.trim_start_matches('/'));
-                std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-                std::fs::copy(word, &dst).unwrap();
+        let mut cmd = Command::new("ldd");
+        cmd.arg(ctx.join(bin));
+        let ldd = run(clean_linker_env(&mut cmd));
+        let text = String::from_utf8_lossy(&ldd.stdout).into_owned();
+        assert!(
+            ldd.status.success(),
+            "ldd {bin}: {text}{}",
+            String::from_utf8_lossy(&ldd.stderr)
+        );
+        let mut bundled = 0;
+        for (name, src) in ldd_closure(&text) {
+            let Some(rel) = bundle_dest(&name) else {
+                continue;
+            };
+            let dst = ctx.join(&rel);
+            // The guest goes first and wins a shared name: its loader
+            // and libc are one matched pair, and an nproc whose rpath
+            // resolves a different libc mustn't replace half of it.
+            if dst.exists() {
+                continue;
             }
+            std::fs::copy(&src, &dst).unwrap();
+            assert!(
+                std::fs::metadata(&dst).unwrap().len() > 0,
+                "bundled {} is empty",
+                rel.display()
+            );
+            bundled += 1;
+        }
+        // The guest's closure is the image's contract: its loader
+        // plus at least libc. Anything less refuses here, with the
+        // ldd text, instead of inside a container assertion.
+        if bin == "guest" {
+            assert!(
+                ctx.join("guest-ld.so").is_file() && bundled >= 2,
+                "guest closure bundled {bundled} files:\n{text}"
+            );
         }
     }
     std::fs::write(ctx.join("Containerfile"), "FROM scratch\nCOPY . /\n").unwrap();
@@ -431,6 +577,48 @@ fn scratch_image(dir: &Path, storage: &Path) -> Option<String> {
     let digest = String::from_utf8(d.stdout).unwrap().trim().to_string();
     assert!(digest.starts_with("sha256:"), "{digest}");
     Some(format!("localhost/farmd-guest@{digest}"))
+}
+
+/// The bundle layout doesn't follow the host (#3112
+/// farmd-executor-idmap): a libc `ldd` found through an ambient
+/// library path, a multiarch directory, and nproc's own interpreter
+/// all land where the guest's interpreter and rpath already point,
+/// which is the case that used to start a container with a loader
+/// and no findable libc.
+#[test]
+fn guest_bundle_ignores_host_library_paths() {
+    let guest = "\tlinux-vdso.so.1 (0x00007f0000000000)\n\
+        \tlibc.so.6 => /opt/elsewhere/lib/libc.so.6 (0x00007f0000000000)\n\
+        \t/guest-ld.so => /lib64/ld-linux-x86-64.so.2 (0x00007f0000000000)\n";
+    assert_eq!(
+        ldd_closure(guest)
+            .iter()
+            .map(|(name, src)| (bundle_dest(name), src.clone()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                Some(PathBuf::from("guest-lib/libc.so.6")),
+                PathBuf::from("/opt/elsewhere/lib/libc.so.6")
+            ),
+            (
+                Some(PathBuf::from("guest-ld.so")),
+                PathBuf::from("/lib64/ld-linux-x86-64.so.2")
+            ),
+        ]
+    );
+    // nproc keeps its host interpreter in ldd's output, and the
+    // bundle drops that line rather than recreating the host path.
+    let nproc = "\tlinux-vdso.so.1 (0x00007f0000000000)\n\
+        \tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000000000)\n\
+        \t/lib64/ld-linux-x86-64.so.2 (0x00007f0000000000)\n";
+    assert_eq!(
+        ldd_closure(nproc)
+            .iter()
+            .filter_map(|(name, _)| bundle_dest(name))
+            .collect::<Vec<_>>(),
+        vec![PathBuf::from("guest-lib/libc.so.6")]
+    );
+    assert!(std::panic::catch_unwind(|| { ldd_closure("\tlibc.so.6 => not found\n") }).is_err());
 }
 
 fn containers_left(storage: &Path) -> String {
@@ -1126,6 +1314,114 @@ fn container_config_refusals() {
         let e = farmd::worker::load_config(&f).unwrap_err();
         assert!(e.contains(why), "{name}: {e} want {why}");
     }
+
+    // Empty mounts (#3112 farmd-executor-idmap): default empty, the
+    // one allowlisted path loads on Podman, and every other spelling
+    // or executor refuses by name. The mount carries no host bytes
+    // and no device, so the network, the governor, and an empty
+    // allowed_submitters don't narrow it the way they narrow a device
+    // or an identity.
+    let mount = |kind: &str, mounts: Value| {
+        profile(
+            vec!["/g".into()],
+            json!({"kind": kind, "image": image, "binary": "/bin/true", "pids": 128,
+                   "empty_mounts": mounts}),
+        )
+    };
+    let f = farm.config(json!({"p": mount("podman", json!(["/test"]))}));
+    let cfg = farmd::worker::load_config(&f).unwrap();
+    assert_eq!(cfg.profiles["p"].executor.empty_mounts, ["/test"]);
+    assert!(
+        cfg.allowed_submitters.is_empty(),
+        "no submitter rule rode along"
+    );
+    for (name, g) in [
+        (
+            "egress",
+            (|v: &mut Value| v["profiles"]["p"]["network"] = json!("egress")) as fn(&mut Value),
+        ),
+        ("host network", |v| {
+            v["profiles"]["p"]["network"] = json!("host")
+        }),
+        (
+            "governed",
+            |v| v["governor"] = json!({"profile": "devserver", "disk_quota": "ext4-image"}),
+        ),
+        ("explicitly empty", |v| {
+            v["profiles"]["p"]["executor"]["empty_mounts"] = json!([])
+        }),
+    ] {
+        let f = farm.config(json!({"p": mount("podman", json!(["/test"]))}));
+        edit(&f, &g);
+        farmd::worker::load_config(&f).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for (name, p, why) in [
+        (
+            "system tree",
+            mount("podman", json!(["/etc"])),
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            "farmd mount",
+            mount("podman", json!(["/work"])),
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            "nested",
+            mount("podman", json!(["/test/nested"])),
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            "trailing slash",
+            mount("podman", json!(["/test/"])),
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            "persistent results",
+            mount("podman", json!(["/results"])),
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            "duplicate",
+            mount("podman", json!(["/test", "/test"])),
+            "empty-mount-duplicate",
+        ),
+        (
+            "too many",
+            mount("podman", json!(vec!["/test"; 5])),
+            "empty-mount-too-many",
+        ),
+        (
+            "docker",
+            mount("docker", json!(["/test"])),
+            "empty-mount-executor-unproven",
+        ),
+        (
+            "oci-runner",
+            mount("oci-runner", json!(["/test"])),
+            "empty-mount-executor-unproven",
+        ),
+        (
+            "host",
+            profile(
+                vec!["/bin/true".into()],
+                json!({"kind": "host", "empty_mounts": ["/test"]}),
+            ),
+            "empty-mount-executor-unproven",
+        ),
+        (
+            "options",
+            profile(
+                vec!["/g".into()],
+                json!({"kind": "podman", "image": image, "tmpfs": ["/test"]}),
+            ),
+            "tmpfs",
+        ),
+    ] {
+        let f = farm.config(json!({"p": p}));
+        let e = farmd::worker::load_config(&f).unwrap_err();
+        assert!(e.contains(why), "{name}: {e} want {why}");
+    }
 }
 
 fn amd64() -> bool {
@@ -1364,6 +1660,77 @@ fn reap_retains_unparsable_idless_and_absent_runtime_records() {
         assert!(dir.join("container.json").exists(), "{name}: record deleted");
         assert_eq!(dir.join("container.id").exists(), cid.is_some(), "{name}");
     }
+    // A record farmd couldn't have written isn't reaped on trust,
+    // even where the runtime would happily prove removal: /build is
+    // Podman-only, an empty mount is allowlisted and Podman-only, and
+    // an identity never rides beside a device.
+    let (bin, log) = fake_cli(&farm.dir, "reap-fake", "ok", &image);
+    for (name, executor) in [
+        (
+            "docker-build-g1",
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy(),
+                "build_mount": true}),
+        ),
+        (
+            "docker-empty-mount-g1",
+            json!({"kind": "docker", "image": image, "binary": bin.to_string_lossy(),
+                "empty_mounts": ["/test"]}),
+        ),
+        (
+            "unlisted-empty-mount-g1",
+            json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy(),
+                "empty_mounts": ["/etc"]}),
+        ),
+        (
+            "duplicate-empty-mount-g1",
+            json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy(),
+                "empty_mounts": ["/test", "/test"]}),
+        ),
+        (
+            "identity-device-g1",
+            json!({"kind": "podman", "image": image, "binary": bin.to_string_lossy(),
+                "identity": {"uid": 0, "gid": 0},
+                "devices": [{"path": "/dev/kvm", "access": "rw"}]}),
+        ),
+    ] {
+        let state = farm.dir.join(name);
+        let dir = state.join("attempts").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("container.json"),
+            json!({"executor": executor}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("container.id"), "c".repeat(64)).unwrap();
+        let e = farmd::executor::reap_recorded(&state).unwrap_err();
+        assert!(e.contains("container-custody-unproven"), "{name}: {e}");
+        assert!(
+            dir.join("container.json").exists(),
+            "{name}: record deleted"
+        );
+    }
+    assert!(
+        calls(&log).is_empty(),
+        "a refused record reached the runtime"
+    );
+    // The valid shape farmd does write still reaps, so the check
+    // above isn't retaining every record that names a mount.
+    let state = farm.dir.join("empty-mount-g1");
+    let dir = state.join("attempts").join("empty-mount-g1");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("container.json"),
+        json!({"executor": {"kind": "podman", "image": image,
+            "binary": bin.to_string_lossy(), "empty_mounts": ["/test"]}})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("container.id"), "c".repeat(64)).unwrap();
+    farmd::executor::reap_recorded(&state).unwrap();
+    assert!(
+        !dir.join("container.json").exists(),
+        "proven removal kept its record"
+    );
 }
 
 const RUNTIME_ENV: [&str; 9] = [
@@ -1557,9 +1924,15 @@ fn remote_runtime_env_refuses_local_unix_and_conf_scrub() {
     )
     .unwrap();
     let xdg = xdg.to_string_lossy().into_owned();
-    // pasta_options and the containers grants empty too: settled
-    // config cannot widen egress, devices, or mounts (#3066).
-    let pin = "[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n[containers]\ndevices=[]\nvolumes=[]\nprivileged=false\nannotations=[]\ncgroup_conf=[]\n";
+    // The list grants clear too, and they're spelled
+    // [{append=false}] rather than []: a settled list carrying
+    // {append=true} keeps its entries through a later empty list
+    // (checked against Podman 5.8.5), so an empty pin wouldn't
+    // clear a planted mount at all. Container env keeps Podman's
+    // own PATH. There's no default_capabilities line, because an
+    // empty one means the engine defaults get added and
+    // --cap-drop=ALL is the one doing that work.
+    let pin = "[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n";
     let (ok, text) = doctor(
         &cfg,
         &[
@@ -1683,7 +2056,7 @@ fn governed_split_plan_custody_and_doctor() {
         binary: Some(bin.to_string_lossy().into_owned()),
         pids: 128,
         storage_root: Some(farm.dir.join("storage")),
-        devices: vec![],
+        ..Default::default()
     };
     let dirs = |name: &str| {
         let attempt = farm.dir.join(name);
@@ -2299,7 +2672,17 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
         "--security-opt",
         "no-new-privileges",
         "--network=none",
+        // Sandbox 3 moved default Podman argv once, on purpose:
+        // every flag here is a settled containers.conf key farmd
+        // names itself, identity or not. Seccomp isn't among them.
         "--http-proxy=false",
+        "--env-host=false",
+        "--privileged=false",
+        "--pid=private",
+        "--ipc=private",
+        "--uts=private",
+        "--cgroupns=private",
+        "--cgroups=enabled",
         "--no-hosts",
         "--cpus=2.000",
         "--memory=67108864",
@@ -2353,19 +2736,26 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
     ]);
     let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();
     assert_eq!(runs, vec![want.clone()], "default argv changed");
-    // The pin empties what settled config could grant behind farmd.
+    // The pin clears the lists settled config could grant behind
+    // farmd, append mode included; the scalars are on argv above.
     let envs = std::fs::read_to_string(format!("{}.env", log.display())).unwrap();
     for k in [
-        "devices=[]",
-        "volumes=[]",
+        "devices=[{append=false}]",
+        "volumes=[{append=false}]",
+        "mounts=[{append=false}]",
         "privileged=false",
-        "annotations=[]",
-        "cgroup_conf=[]",
+        "env_host=false",
+        "annotations=[{append=false}]",
+        "cgroup_conf=[{append=false}]",
         "remote=false",
-        "pasta_options=[]",
+        "pasta_options=[{append=false}]",
     ] {
         assert!(envs.contains(k), "pin missing {k}: {envs}");
     }
+    assert!(
+        !envs.contains("default_capabilities"),
+        "the pin claims work --cap-drop=ALL is doing: {envs}"
+    );
     let grant = farmd::executor::DeviceGrant {
         path: "/dev/kvm".into(),
         access: "rw".into(),
@@ -2391,12 +2781,12 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
             assert!(text.contains("doctor starts no container"), "{text}");
             let mut p = plan(&dev).unwrap();
             assert!(p.program.output().unwrap().status.success());
-            want.insert(9, "--device=/dev/kvm:/dev/kvm:rw".into());
+            want.insert(16, "--device=/dev/kvm:/dev/kvm:rw".into());
             let runs: Vec<Vec<String>> =
                 calls(&log).into_iter().filter(|c| c[0] == "run").collect();
             assert_eq!(runs[1], want, "device argv is not one flag more");
             for banned in [
-                "--privileged",
+                "--privileged=true",
                 "--cap-add",
                 "seccomp=unconfined",
                 "--group-add",
@@ -2513,4 +2903,553 @@ fn rootless_kvm_granted_exactly_and_absent_without_it() {
     };
     assert_eq!(listing(&granted).replace("kvm,", ""), listing(&plain));
     assert_eq!(containers_left(&storage), "");
+}
+
+/// A planted settled containers.conf against a real Podman (#3112
+/// farmd-executor-idmap), through farmd's own `plan` argv. Every list
+/// carries `{append=true}`, because that's the case an empty pin
+/// wouldn't clear, and every scalar a flag now names is planted the
+/// other way; seccomp isn't planted, because it stays the
+/// operator's settled default. Ungoverned and plain on purpose: the flags aren't
+/// identity-only, and this box may have no governor scope. The
+/// writable direction of `--read-only=false`, split cgroups, and the
+/// identity itself belong to the disposable governed proof the issue
+/// names. Skips by name where Podman can't build or preflight refuses.
+#[test]
+fn planted_settled_config_cannot_undo_the_profile() {
+    if Command::new("podman").arg("--version").output().is_err() {
+        eprintln!("SKIP planted containers.conf: no podman");
+        return;
+    }
+    let farm = Farm::new("planted");
+    let storage = farm.dir.join("storage");
+    let Some(image) = scratch_image(&farm.dir, &storage) else {
+        return;
+    };
+    let src = farm.dir.join("planted-src");
+    std::fs::create_dir_all(&src).unwrap();
+    let xdg = farm.dir.join("xdg");
+    std::fs::create_dir_all(xdg.join("containers")).unwrap();
+    std::fs::write(
+        xdg.join("containers/containers.conf"),
+        format!(
+            "[engine]\nremote=true\n\
+             env=[\"CONTAINER_HOST=tcp://192.0.2.1:8080\", {{append=true}}]\n\
+             [network]\npasta_options=[\"-t,8080\", {{append=true}}]\n\
+             [containers]\n\
+             devices=[\"/dev/null:/dev/planted-dev:rw\", {{append=true}}]\n\
+             volumes=[\"{}:/planted:ro\", {{append=true}}]\n\
+             mounts=[\"type=bind,source={},destination=/planted2,ro\", {{append=true}}]\n\
+             annotations=[\"run.oci.keep_original_groups=1\", {{append=true}}]\n\
+             cgroup_conf=[\"memory.high=12345678\", {{append=true}}]\n\
+             env=[\"FARMD_PLANTED=1\", {{append=true}}]\n\
+             env_host=true\nhttp_proxy=true\nprivileged=true\n\
+             default_capabilities=[\"SYS_ADMIN\", \"CHOWN\"]\n\
+             pidns=\"host\"\nipcns=\"host\"\nutsns=\"host\"\ncgroupns=\"host\"\n\
+             cgroups=\"disabled\"\nread_only=false\npids_limit=9999\n\
+             userns=\"host\"\nnetns=\"host\"\nno_hosts=false\n",
+            src.display(),
+            src.display()
+        ),
+    )
+    .unwrap();
+    let ex = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image),
+        pids: 64,
+        storage_root: Some(storage.clone()),
+        ..Default::default()
+    };
+    let attempt = farm.dir.join("planted-g1");
+    for d in ["work", "checkout"] {
+        std::fs::create_dir_all(attempt.join(d)).unwrap();
+    }
+    let mut p = match farmd::executor::plan(
+        &ex,
+        &["/guest".to_string(), "planted".into()],
+        &governed_job(256 << 20),
+        &farmd::executor::AttemptDirs {
+            attempt: &attempt,
+            work: &attempt.join("work"),
+            checkout: &attempt.join("checkout"),
+        },
+        "none",
+        None,
+        None,
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("SKIP planted containers.conf: {e}");
+            return;
+        }
+    };
+    // Only the settled-config home moves, plus the host environment
+    // env_host would copy in if it won. farmd's own endpoint and
+    // override pin on the command stands.
+    p.program
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("FARMD_PLANTED_HOST", "1")
+        .env("http_proxy", "http://user:secret@proxy.invalid:8080");
+    let out = p.program.output().unwrap();
+    assert!(out.status.success(), "planted run: {}", text_of(&out));
+    let custody = p.container.as_ref().unwrap().finish();
+    assert!(custody.proven, "{}", custody.text);
+    let text = std::fs::read_to_string(attempt.join("work/out.txt")).unwrap();
+    println!("MEASURED planted containers.conf:\n{text}");
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .unwrap_or_else(|| panic!("{k} missing in {text:?}"))
+            .trim()
+            .to_string()
+    };
+    // Private namespaces, judged against this process rather than a
+    // spelling: a host namespace would be the same inode.
+    for ns in ["pid", "ipc", "uts", "cgroup", "net", "user"] {
+        let host = std::fs::read_link(format!("/proc/self/ns/{ns}")).unwrap();
+        assert_ne!(
+            field(&format!("ns.{ns}=")),
+            host.to_string_lossy(),
+            "{ns} namespace is the host's:\n{text}"
+        );
+    }
+    for want in [
+        "pid=1 planted=0 planted2=0 planted_dev=0 root_writable=0",
+        "env_planted=unset",
+        "env_host=unset",
+        "proxy=unset",
+        "omp=2",
+        "CapEff:\t0000000000000000",
+        "CapBnd:\t0000000000000000",
+        "NoNewPrivs:\t1",
+        "ifs=lo,",
+        "hosts=0",
+    ] {
+        assert!(text.contains(want), "missing {want:?}:\n{text}");
+    }
+    // Cgroups weren't disabled behind farmd, and no planted write
+    // landed in the container's own.
+    let quota: Vec<u64> = field("cpu.max=")
+        .split_whitespace()
+        .map(|v| v.parse().unwrap_or_else(|_| panic!("cpu.max in {text:?}")))
+        .collect();
+    assert_eq!(quota[0] * 1000, 2000 * quota[1], "{text}");
+    assert_eq!(field("memory.max="), (256 << 20).to_string(), "{text}");
+    assert_eq!(field("pids.max="), "64", "{text}");
+    assert_ne!(field("memory.high="), "12345678", "{text}");
+    assert_eq!(containers_left(&storage), "");
+}
+
+/// The subordinate identity as argv (#3112 farmd-executor-idmap): the
+/// generator's mapping exactly, caps sorted after the drop, /build as
+/// one bind, the writable root named rather than omitted, and the
+/// same isolation flags the plain governed run carries. Default
+/// Podman argv moved once in sandbox 3 for those flags, which the
+/// device test's exact vector pins; the record didn't move. The
+/// range probe reads this host's files, so a box without the ranges
+/// skips by name; the in-container mapping is a disposable live
+/// proof, not this test.
+#[test]
+fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
+    if !amd64() {
+        return;
+    }
+    let identity = farmd::executor::Identity {
+        size: 65_536,
+        uid: 0,
+        gid: 0,
+    };
+    if let Err(e) = farmd::executor::probe_identity(&identity) {
+        eprintln!("SKIP identity argv: {e}");
+        return;
+    }
+    let farm = Farm::new("identityfake");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let base = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image.clone()),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        pids: 128,
+        ..Default::default()
+    };
+    let dirs = |name: &str| {
+        let attempt = farm.dir.join(name);
+        for d in ["work", "checkout", "leaf"] {
+            std::fs::create_dir_all(attempt.join(d)).unwrap();
+        }
+        attempt
+    };
+    let plan = |ex: &farmd::executor::Executor, attempt: &Path, governed: bool| {
+        farmd::executor::plan(
+            ex,
+            &["/guest".to_string()],
+            &governed_job(384 << 20),
+            &farmd::executor::AttemptDirs {
+                attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            "none",
+            None,
+            governed
+                .then(|| farmd::executor::GovernedJob {
+                    leaf: attempt.join("leaf"),
+                    generation: 1,
+                    exe: PathBuf::from(BIN),
+                })
+                .as_ref(),
+        )
+    };
+    // Default governed argv still keeps the worker's own ID.
+    let attempt = dirs("plain-g1");
+    let mut p = plan(&base, &attempt, true).unwrap();
+    assert!(p.program.output().unwrap().status.success());
+    let runs: Vec<Vec<String>> = calls(&log)
+        .into_iter()
+        .filter(|a| a.iter().any(|x| x == "--cgroups=split"))
+        .collect();
+    let plain = runs[0].clone();
+    assert!(plain.iter().any(|x| x == "--userns=keep-id"), "{plain:?}");
+    assert!(plain.iter().any(|x| x == "--read-only"), "{plain:?}");
+    assert!(
+        !plain.iter().any(|x| x.starts_with("--uidmap")
+            || x.starts_with("--cap-add")
+            || x.contains(":/build:")),
+        "{plain:?}"
+    );
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(!record.contains("\"identity\""), "{record}");
+
+    let ex = farmd::executor::Executor {
+        identity: Some(identity),
+        capabilities: [
+            "SETUID",
+            "CHOWN",
+            "SETGID",
+            "DAC_OVERRIDE",
+            "FOWNER",
+            "FSETID",
+            "KILL",
+        ]
+        .map(String::from)
+        .into(),
+        build_mount: true,
+        writable_rootfs: true,
+        ..base.clone()
+    };
+    // Ungoverned refuses before any record or runtime call.
+    let attempt = dirs("ungov-g1");
+    let e = plan(&ex, &attempt, false).err().unwrap();
+    assert!(e.starts_with("identity-ungoverned-unproven"), "{e}");
+    assert!(!attempt.join("container.json").exists());
+
+    let attempt = dirs("id-g1");
+    let mut p = plan(&ex, &attempt, true).unwrap();
+    assert!(
+        attempt.join("work/build").is_dir(),
+        "farmd makes /work/build"
+    );
+    assert!(p.program.output().unwrap().status.success());
+    let runs: Vec<Vec<String>> = calls(&log)
+        .into_iter()
+        .filter(|a| a.iter().any(|x| x == "--cgroups=split"))
+        .collect();
+    let run = &runs[1];
+    for want in [
+        "--uidmap=0:1:65536",
+        "--gidmap=0:1:65536",
+        "--user=0:0",
+        "--cap-drop=ALL",
+        "no-new-privileges",
+        "--network=none",
+        // Named, never omitted: a settled read_only=true would
+        // otherwise keep this root read-only.
+        "--read-only=false",
+    ] {
+        assert!(run.iter().any(|x| x == want), "{want} in {run:?}");
+    }
+    // The isolation flags ride on either shape, and they aren't
+    // identity-only; seccomp stays the settled default.
+    for argv in [&plain, run] {
+        for want in [
+            "--http-proxy=false",
+            "--env-host=false",
+            "--privileged=false",
+            "--pid=private",
+            "--ipc=private",
+            "--uts=private",
+            "--cgroupns=private",
+            "--cgroups=split",
+            "--no-hosts",
+        ] {
+            assert!(argv.iter().any(|x| x == want), "{want} in {argv:?}");
+        }
+    }
+    assert!(!run.iter().any(|x| x == "--read-only"), "{run:?}");
+    assert!(!run.iter().any(|x| x.starts_with("--userns")), "{run:?}");
+    let caps: Vec<&String> = run.iter().filter(|x| x.starts_with("--cap-add=")).collect();
+    assert_eq!(
+        caps,
+        [
+            "--cap-add=CHOWN",
+            "--cap-add=DAC_OVERRIDE",
+            "--cap-add=FOWNER",
+            "--cap-add=FSETID",
+            "--cap-add=KILL",
+            "--cap-add=SETGID",
+            "--cap-add=SETUID"
+        ],
+        "{run:?}"
+    );
+    let a = std::fs::canonicalize(&attempt).unwrap();
+    assert!(
+        run.iter()
+            .any(|x| *x == format!("{}:/build:rw,nosuid,nodev", a.join("work/build").display())),
+        "{run:?}"
+    );
+    for banned in [
+        "--privileged=true",
+        "seccomp=unconfined",
+        "--group-add",
+        "SYS_ADMIN",
+    ] {
+        assert!(!run.join(" ").contains(banned), "{banned}");
+    }
+    // The pin clears the settled lists, mounts and environment
+    // included. It doesn't claim default_capabilities: an empty
+    // list there means the engine defaults, and --cap-drop=ALL
+    // above is what actually holds the line.
+    let envs = std::fs::read_to_string(format!("{}.env", log.display())).unwrap();
+    for k in [
+        "mounts=[{append=false}]",
+        "devices=[{append=false}]",
+        "volumes=[{append=false}]",
+        "env_host=false",
+    ] {
+        assert!(envs.contains(k), "pin missing {k}: {envs}");
+    }
+    assert!(!envs.contains("default_capabilities"), "{envs}");
+    let (lines, healthy) = ex.doctor("boxed", "none", false, true);
+    let text = lines.join("\n");
+    assert!(healthy, "{text}");
+    for want in [
+        "writable root",
+        "cap-drop ALL plus CHOWN,DAC_OVERRIDE,FOWNER,FSETID,KILL,SETGID,SETUID",
+        "identity subordinate 0:1:65536 starting 0:0",
+        "outside the governed disk declaration",
+        "/build is the attempt's own /work/build",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    // A symlinked build directory is never bound through.
+    let attempt = dirs("link-g1");
+    std::os::unix::fs::symlink("/etc", attempt.join("work/build")).unwrap();
+    let e = plan(&ex, &attempt, true).err().unwrap();
+    assert!(e.starts_with("build-mount-unmountable"), "{e}");
+}
+
+#[test]
+fn empty_mount_argv_is_one_flag_and_default_is_unchanged() {
+    if !amd64() {
+        return;
+    }
+    let farm = Farm::new("emptymountfake");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let base = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image.clone()),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        pids: 128,
+        ..Default::default()
+    };
+    let dirs = |name: &str| {
+        let attempt = farm.dir.join(name);
+        for d in ["work", "checkout", "leaf"] {
+            std::fs::create_dir_all(attempt.join(d)).unwrap();
+        }
+        attempt
+    };
+    let plan = |ex: &farmd::executor::Executor,
+                attempt: &Path,
+                network: &str,
+                memory: u64,
+                governed: bool| {
+        farmd::executor::plan(
+            ex,
+            &["/guest".to_string()],
+            &governed_job(memory),
+            &farmd::executor::AttemptDirs {
+                attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            network,
+            None,
+            governed
+                .then(|| farmd::executor::GovernedJob {
+                    leaf: attempt.join("leaf"),
+                    generation: 1,
+                    exe: PathBuf::from(BIN),
+                })
+                .as_ref(),
+        )
+    };
+    let runs = |log: &Path| -> Vec<Vec<String>> {
+        calls(log)
+            .into_iter()
+            .filter(|c| c.iter().any(|x| x == "--cidfile"))
+            .collect()
+    };
+    // The device test pins the default vector whole; here the default
+    // carries no field and no mount, and the named shape differs from
+    // it by exactly one flag.
+    let attempt = dirs("plain-g1");
+    let mut p = plan(&base, &attempt, "none", 67_108_864, false).unwrap();
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(!record.contains("empty_mounts"), "{record}");
+    assert!(p.program.output().unwrap().status.success());
+    let plain = runs(&log)[0].clone();
+    assert!(
+        !plain.iter().any(|x| x.starts_with("--tmpfs=/test")),
+        "{plain:?}"
+    );
+
+    let ex = farmd::executor::Executor {
+        empty_mounts: vec!["/test".into()],
+        ..base.clone()
+    };
+    let mut p = plan(&ex, &attempt, "none", 67_108_864, false).unwrap();
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(record.contains(r#""empty_mounts":["/test"]"#), "{record}");
+    assert!(p.program.output().unwrap().status.success());
+    let flag = "--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=33554432";
+    let run = runs(&log)[1].clone();
+    assert_eq!(
+        run.iter().filter(|x| *x == flag).count(),
+        1,
+        "one flag at half the payload memory, and no noexec in it: {run:?}"
+    );
+    assert_eq!(
+        run.iter()
+            .filter(|x| *x != flag)
+            .cloned()
+            .collect::<Vec<_>>(),
+        plain,
+        "the mount changed something beside itself"
+    );
+
+    // Governed, the size comes from the payload the runtime reserve
+    // left rather than the declaration: 384 MiB declared, 256 MiB of
+    // payload, 128 MiB of tmpfs. /run and /var/tmp keep noexec beside
+    // a /test that hasn't got it, and the root stays read-only.
+    let attempt = dirs("gov-g1");
+    let mut p = plan(&ex, &attempt, "none", 384 << 20, true).unwrap();
+    assert!(p.program.output().unwrap().status.success());
+    let run = runs(&log)[2].clone();
+    for want in [
+        "--tmpfs=/test:rw,nosuid,nodev,mode=1777,size=134217728",
+        "--memory=268435456",
+        "--read-only",
+        "--cgroups=split",
+        "--network=none",
+    ] {
+        assert!(run.iter().any(|x| x == want), "{want} in {run:?}");
+    }
+    for bounded in ["/tmp", "/run", "/var/tmp"] {
+        let f = run
+            .iter()
+            .find(|x| x.starts_with(&format!("--tmpfs={bounded}:")))
+            .unwrap_or_else(|| panic!("{bounded} in {run:?}"));
+        assert!(f.contains(",noexec,"), "{f}");
+    }
+    // No network narrowing either: egress carries the same flag.
+    let attempt = dirs("egress-g1");
+    let mut p = plan(&ex, &attempt, "egress", 67_108_864, false).unwrap();
+    assert!(p.program.output().unwrap().status.success());
+    assert!(
+        runs(&log)[3].iter().any(|x| x == flag),
+        "{:?}",
+        runs(&log)[3]
+    );
+
+    // plan rechecks the shared validation, so a hand-built executor
+    // grants nothing config load would have refused, and it writes
+    // no record on the way out.
+    for (name, kind, mounts, why) in [
+        (
+            "etc",
+            "podman",
+            vec!["/etc".to_string()],
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            "dup",
+            "podman",
+            vec!["/test".into(), "/test".into()],
+            "empty-mount-duplicate",
+        ),
+        (
+            "many",
+            "podman",
+            vec!["/test".to_string(); 5],
+            "empty-mount-too-many",
+        ),
+        (
+            "docker",
+            "docker",
+            vec!["/test".into()],
+            "empty-mount-executor-unproven",
+        ),
+        (
+            "host",
+            "host",
+            vec!["/test".into()],
+            "empty-mount-executor-unproven",
+        ),
+        (
+            "oci",
+            "oci-runner",
+            vec!["/test".into()],
+            "empty-mount-executor-unproven",
+        ),
+    ] {
+        let bad = farmd::executor::Executor {
+            kind: kind.into(),
+            empty_mounts: mounts,
+            ..base.clone()
+        };
+        let attempt = dirs(name);
+        let e = plan(&bad, &attempt, "none", 67_108_864, false)
+            .err()
+            .unwrap();
+        assert!(e.starts_with(why), "{name}: {e}");
+        assert!(!attempt.join("container.json").exists(), "{name}");
+    }
+
+    // Doctor names the profile and the ledger the bytes come out of,
+    // without claiming a container it never started.
+    let (lines, healthy) = ex.doctor("boxed", "none", false, true);
+    let text = lines.join("\n");
+    assert!(healthy, "{text}");
+    for want in [
+        "empty mounts /test",
+        "rw,nosuid,nodev,mode=1777, no noexec",
+        "half the payload memory",
+        "spending declared memory, not declared disk",
+        "doctor starts no container",
+    ] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    let bad = farmd::executor::Executor {
+        empty_mounts: vec!["/etc".into()],
+        ..base.clone()
+    };
+    let (lines, healthy) = bad.doctor("boxed", "none", false, false);
+    let text = lines.join("\n");
+    assert!(
+        !healthy && text.contains("empty-mount-not-allowlisted"),
+        "{text}"
+    );
 }

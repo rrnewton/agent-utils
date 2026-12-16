@@ -864,6 +864,24 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
             "device-scheduler-unproven: profile {name} grants a device; HTCondor is the untrusted tier and no device grant is proven there"
         ));
     }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| p.executor.identity.is_some() || p.executor.build_mount)
+    {
+        return Err(format!(
+            "identity-scheduler-unproven: profile {name} names a subordinate identity or a writable /build; HTCondor is the untrusted tier and neither is proven in its wrapper"
+        ));
+    }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| !p.executor.empty_mounts.is_empty())
+    {
+        return Err(format!(
+            "empty-mount-scheduler-unproven: profile {name} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in its wrapper"
+        ));
+    }
     if cfg.labels.iter().any(|l| !safe_id(l)) {
         return Err(format!(
             "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
@@ -1985,9 +2003,6 @@ fn wrapper_run(
         ));
     }
     let cfg = worker::load_config(worker_config)?;
-    if cfg.governor.is_some() {
-        return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
-    }
     if cfg.veto_file.as_ref().is_some_and(|v| v.exists()) {
         return Err("vetoed: the local veto file exists".into());
     }
@@ -2004,6 +2019,25 @@ fn wrapper_run(
             "device-scheduler-unproven: profile {} grants a device; HTCondor is the untrusted tier and no device grant is proven there",
             job.spec.profile
         ));
+    }
+    if profile.executor.identity.is_some() || profile.executor.build_mount {
+        return Err(format!(
+            "identity-scheduler-unproven: profile {} names a subordinate identity or a writable /build; HTCondor is the untrusted tier and neither is proven in its wrapper",
+            job.spec.profile
+        ));
+    }
+    if !profile.executor.empty_mounts.is_empty() {
+        return Err(format!(
+            "empty-mount-scheduler-unproven: profile {} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in this wrapper",
+            job.spec.profile
+        ));
+    }
+    // After the profile's own refusals, deliberately: an identity
+    // requires a governor, so checking the governor first would make
+    // the identity refusal above unreachable and report the wrong
+    // name for the shape the operator actually configured.
+    if cfg.governor.is_some() {
+        return Err("governor-scheduler-unproven: the landed governor admits for the reference worker; startd START-policy integration is a named gap, so a governed box runs no HTCondor job".into());
     }
     let r = &job.spec.resources;
     if (!cfg.allowed_submitters.is_empty() && !cfg.allowed_submitters.contains(&job.submitter))

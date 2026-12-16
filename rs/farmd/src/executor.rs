@@ -8,7 +8,15 @@
 //! Containers get the profile's network mode (`none` by default), no runtime
 //! socket, a read-only root, a bounded tmpfs `/tmp`, and exactly two
 //! host bind mounts: the attempt work directory (writable) and the
-//! verified checkout (read-only). A profile may also name explicit
+//! verified checkout (read-only). A governed profile may instead name
+//! a subordinate identity (the worker unmapped, root setup that drops
+//! to a builder), allowlisted capabilities, a writable root
+//! filesystem, and a writable `/build` bind of its own `/work/build`;
+//! none of that is a submitter's to ask for. A Podman profile may
+//! also name an empty tmpfs mount from a closed allowlist (default
+//! empty; today `/test`), for a test working directory that asserts
+//! its literal path rather than accepting one under `/work`. A
+//! profile may also name explicit
 //! allowlisted devices (default empty; today `/dev/kvm` `rw`,
 //! ungoverned rootless Podman at network none only, host-probed per
 //! attempt) — never a privileged flag. Ungoverned container disk has no
@@ -40,7 +48,9 @@ fn pids_default() -> u64 {
 /// farmd-device-profiles). The operator selects from a closed in-code
 /// allowlist, never invents a path: today exactly `/dev/kvm` with
 /// access `rw`. Default empty everywhere; there is no privileged,
-/// capability, seccomp, or group field beside it.
+/// seccomp, or group field beside it, and the capability list a
+/// subordinate identity may name (#3112 farmd-executor-idmap) never
+/// rides with a device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceGrant {
@@ -270,6 +280,402 @@ pub fn probe_device(g: &DeviceGrant) -> Result<DeviceSeen, String> {
     })
 }
 
+fn identity_size_default() -> u32 {
+    65_536
+}
+
+/// A subordinate user namespace a profile may name (#3112
+/// farmd-executor-idmap). farmd derives `--uidmap=0:1:<size>
+/// --gidmap=0:1:<size> --user=<uid>:<gid>` and accepts no mapping
+/// string from config. The worker's own ID isn't mapped at all, so
+/// container root is the first subordinate ID rather than the host
+/// account, and the system groups an image knows about exist inside.
+/// Absent means today's `--userns=keep-id` at the worker's own ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// IDs mapped, starting at container 0 (default 65536, at most
+    /// that, and the worker needs that many subordinate IDs).
+    #[serde(default = "identity_size_default")]
+    pub size: u32,
+    /// Starting uid inside the container, below `size`. Root setup
+    /// that drops to a builder starts at 0; capabilities need that.
+    pub uid: u32,
+    /// Starting gid inside the container, below `size`.
+    pub gid: u32,
+}
+
+/// The capabilities a profile may name beside `--cap-drop=ALL`. A
+/// closed list in code, like `DEVICES`: each addition is its own
+/// probe and security call. These are what root setup needs to own
+/// the build tree, keep set-id bits on files it installs, and drop
+/// to the builder — `SYS_ADMIN`, `MKNOD`, `SETFCAP`,
+/// `SETPCAP`, and the `NET_*` family stay out.
+const CAPABILITIES: &[&str] = &[
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "SETGID",
+    "SETUID",
+];
+
+/// Validate an identity and its capabilities on their own terms,
+/// shared verbatim by worker config, the recorded container, and the
+/// profile manifest so the three cannot drift.
+pub fn validate_identity(
+    identity: Option<&Identity>,
+    capabilities: &[String],
+) -> Result<(), String> {
+    if let Some(i) = identity {
+        if !(2..=65_536).contains(&i.size) || i.uid >= i.size || i.gid >= i.size {
+            return Err(format!(
+                "identity-range-invalid: size {} uid {} gid {}, want size in 2..=65536 and both IDs below it",
+                i.size, i.uid, i.gid
+            ));
+        }
+    }
+    if capabilities.len() > CAPABILITIES.len() {
+        return Err(format!(
+            "capabilities-too-many: {} named, at most {}",
+            capabilities.len(),
+            CAPABILITIES.len()
+        ));
+    }
+    for (n, c) in capabilities.iter().enumerate() {
+        if !CAPABILITIES.contains(&c.as_str()) {
+            return Err(format!(
+                "capabilities-not-allowlisted: {c:?} (uppercase, no CAP_ prefix, one of {})",
+                CAPABILITIES.join(", ")
+            ));
+        }
+        if capabilities[..n].contains(c) {
+            return Err(format!("capabilities-duplicate: {c}"));
+        }
+    }
+    if !capabilities.is_empty() && identity.is_none() {
+        return Err(
+            "capabilities-without-identity: capabilities need an identity, so their subject isn't whoever the worker happens to be"
+                .into(),
+        );
+    }
+    if !capabilities.is_empty() && identity.is_some_and(|i| i.uid != 0) {
+        // Capabilities don't survive exec for a non-root process
+        // unless they're ambient, and farmd has no binary inside the
+        // image to raise them with. A field that silently does
+        // nothing is worse than a refusal.
+        return Err(format!(
+            "capabilities-non-root-unproven: starting uid {} (capabilities are for root setup that drops; a non-root start may not keep them across exec)",
+            identity.map(|i| i.uid).unwrap_or(0)
+        ));
+    }
+    Ok(())
+}
+
+/// An identity grant and the devices beside it. The worker isn't mapped, so only the governed
+/// shape can serve it: `/work` is an ext4 image the worker deletes
+/// whole whatever ownership is inside, while a host directory would
+/// strand outputs and residue under subordinate IDs cleanup can't
+/// reach. Rootless Podman at network none, no service, and never
+/// beside a device, whose grant was probed ungoverned at the
+/// worker's own ID.
+pub struct IdentityGrant<'a> {
+    /// The mapping, if named.
+    pub identity: Option<&'a Identity>,
+    /// Named capabilities.
+    pub capabilities: &'a [String],
+    /// `--read-only=false`, named rather than omitted.
+    pub writable_rootfs: bool,
+    /// Device grants beside it, which refuse in combination.
+    pub devices: &'a [DeviceGrant],
+}
+
+/// Why one identity grant refuses in this shape, if so.
+pub fn identity_shape_error(
+    grant: &IdentityGrant<'_>,
+    kind: &str,
+    network: &str,
+    governed: bool,
+    container_host: bool,
+) -> Option<String> {
+    let (identity, capabilities, writable_rootfs, devices) = (
+        grant.identity,
+        grant.capabilities,
+        grant.writable_rootfs,
+        grant.devices,
+    );
+    if writable_rootfs && identity.is_none() {
+        return Some(
+            "writable-rootfs-without-identity: a writable root filesystem is for subordinate root setup, not a general loosening"
+                .into(),
+        );
+    }
+    if identity.is_none() && capabilities.is_empty() {
+        return None;
+    }
+    if let Err(e) = validate_identity(identity, capabilities) {
+        return Some(e);
+    }
+    if kind != "podman" {
+        return Some(format!(
+            "identity-executor-unproven: {kind} (a subordinate mapping is governed rootless podman only; no host fallback)"
+        ));
+    }
+    if network != "none" {
+        return Some(format!(
+            "identity-network-unproven: network {network:?} (only network none is proven over a subordinate mapping)"
+        ));
+    }
+    if !governed {
+        return Some(
+            "identity-ungoverned-unproven: the worker isn't mapped, so a host work directory would strand outputs and residue under subordinate IDs; governed ext4-image /work only"
+                .into(),
+        );
+    }
+    if !devices.is_empty() {
+        return Some(
+            "identity-device-unproven: a device grant was probed ungoverned at the worker's own ID, not over a subordinate mapping"
+                .into(),
+        );
+    }
+    container_host.then(|| {
+        "identity-runtime-service-unproven: CONTAINER_HOST names a podman service, which would resolve the subordinate ranges and apply its own settled config; unset it"
+            .to_string()
+    })
+}
+
+/// Why a writable `/build` refuses in this shape, if so. The bytes
+/// are the attempt's own `/work/build`, so Podman at any network,
+/// governed or not, service or not, can serve it; the service
+/// already resolves `/work` on the same box.
+pub fn build_mount_shape_error(build_mount: bool, kind: &str) -> Option<String> {
+    (build_mount && kind != "podman").then(|| {
+        format!(
+            "build-mount-executor-unproven: {kind} (a writable /build bind is podman only; no host fallback)"
+        )
+    })
+}
+
+/// The empty mounts a profile may name (#3112 farmd-executor-idmap).
+/// A closed list in code, like `DEVICES`: a new entry is its own probe
+/// and security call, not a config edit, so nobody can name `/etc`,
+/// `/work`, `/checkout`, `/proc`, a nested path, or a spelling like
+/// `/test/` and have it normalised into something the code didn't
+/// agree to. `/test` is the one entry because a test working
+/// directory can assert that literal path, an empty tmpfs, and a
+/// writable marker, which a directory under `/work` doesn't satisfy
+/// however empty it starts. A path whose bytes have to persist back
+/// into `/work` isn't an entry waiting to happen, either; that's a
+/// bind decision of its own.
+const EMPTY_MOUNTS: &[&str] = &["/test"];
+
+/// Validate empty mounts against the allowlist, shared verbatim by
+/// worker config, the recorded container, and the profile manifest so
+/// the three cannot drift. The cap is four rather than the list's own
+/// length, as with devices, so a duplicate and an over-long list each
+/// keep a name a test can reach.
+pub fn validate_empty_mounts(mounts: &[String]) -> Result<(), String> {
+    if mounts.len() > 4 {
+        return Err(format!(
+            "empty-mount-too-many: {} named, at most 4",
+            mounts.len()
+        ));
+    }
+    for (n, m) in mounts.iter().enumerate() {
+        if !EMPTY_MOUNTS.contains(&m.as_str()) {
+            return Err(format!(
+                "empty-mount-not-allowlisted: {m:?} (exact allowlisted paths only: {})",
+                EMPTY_MOUNTS.join(", ")
+            ));
+        }
+        if mounts[..n].contains(m) {
+            return Err(format!("empty-mount-duplicate: {m}"));
+        }
+    }
+    Ok(())
+}
+
+/// Why an empty mount refuses in this shape, if so. Podman only: a
+/// host grant would mean mounting over the host's own `/test`, and
+/// Docker and the OCI runner haven't proven the shape. Network, the
+/// governor, and a Podman service don't narrow it further, since the
+/// mount carries no host bytes and no device and the flag is on argv
+/// wherever that argv lands.
+pub fn empty_mount_shape_error(mounts: &[String], kind: &str) -> Option<String> {
+    if mounts.is_empty() {
+        return None;
+    }
+    if let Err(e) = validate_empty_mounts(mounts) {
+        return Some(e);
+    }
+    (kind != "podman").then(|| {
+        format!(
+            "empty-mount-executor-unproven: {kind} (an empty tmpfs mount is podman only; no host fallback)"
+        )
+    })
+}
+
+/// Subordinate IDs the host files give this worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentitySeen {
+    /// Total subordinate uids.
+    pub uids: u64,
+    /// Total subordinate gids.
+    pub gids: u64,
+}
+
+/// One subordinate file's total for `owner` (by name or numeric ID).
+/// Other users' lines aren't farmd's business; a malformed own line
+/// fails closed, and so do a range starting at the host root and
+/// own ranges that overlap each other. A
+/// range spelled by name and again by number is still one owner's,
+/// and summing it twice would pass a box `newuidmap` then refuses,
+/// which would surface as the job's failure instead of could-not-run.
+fn subordinate_total(text: &str, name: Option<&str>, id: u32, label: &str) -> Result<u64, String> {
+    let mut ranges: Vec<(u64, u64)> = vec![];
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split(':');
+        let owner = fields.next().unwrap_or("");
+        if Some(owner) != name && owner != id.to_string() {
+            continue;
+        }
+        let bad = || format!("identity-subordinate-malformed: {label} line {line:?}");
+        let start: u64 = fields.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+        let count: u64 = fields.next().and_then(|s| s.parse().ok()).ok_or_else(bad)?;
+        if start == 0 {
+            return Err(format!(
+                "identity-subordinate-malformed: {label} range {start}:{count} starts at the host root; the mapping helper would refuse it"
+            ));
+        }
+        if fields.next().is_some()
+            || count == 0
+            || start
+                .checked_add(count)
+                .is_none_or(|e| e > u64::from(u32::MAX) + 1)
+        {
+            return Err(bad());
+        }
+        ranges.push((start, count));
+    }
+    // Adjacent ranges are ordinary; any real overlap refuses, however
+    // the lines were ordered or which spelling named the owner.
+    ranges.sort_unstable();
+    let mut total = 0u64;
+    let mut end = 0u64;
+    for (start, count) in ranges {
+        if start < end {
+            return Err(format!(
+                "identity-subordinate-overlap: {label} range {start}:{count} overlaps an earlier range for the same worker; newuidmap would refuse the mapping"
+            ));
+        }
+        end = start + count;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| format!("identity-subordinate-malformed: {label} total overflows"))?;
+    }
+    Ok(total)
+}
+
+fn probe_identity_files(
+    identity: &Identity,
+    subuid: &Path,
+    subgid: &Path,
+    name: Option<&str>,
+    uid: u32,
+) -> Result<IdentitySeen, String> {
+    let read = |p: &Path, label: &str| {
+        // Bounded: these files are small, and a huge one is not a
+        // reason to spend the claim loop reading it.
+        let f = std::fs::File::open(p)
+            .map_err(|e| format!("identity-subordinate-absent: {}: {e}", p.display()))?;
+        let mut text = String::new();
+        f.take((1 << 20) + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| format!("identity-subordinate-absent: {}: {e}", p.display()))?;
+        if text.len() > 1 << 20 {
+            return Err(format!(
+                "identity-subordinate-malformed: {label} over 1048576 bytes"
+            ));
+        }
+        Ok(text)
+    };
+    let seen = IdentitySeen {
+        uids: subordinate_total(&read(subuid, "subuid")?, name, uid, "subuid")?,
+        // Both files key on the user, by name or numeric uid.
+        gids: subordinate_total(&read(subgid, "subgid")?, name, uid, "subgid")?,
+    };
+    // `--uidmap=0:1:<size>` spends intermediate IDs 1..=size, and
+    // the worker itself is intermediate 0, so the whole size has to
+    // come from subordinate ranges.
+    if seen.uids < u64::from(identity.size) || seen.gids < u64::from(identity.size) {
+        return Err(format!(
+            "identity-subordinate-range: size {} needs that many subordinate IDs, the worker has {} uids and {} gids in /etc/subuid and /etc/subgid (ranges held only in a directory service aren't read)",
+            identity.size, seen.uids, seen.gids
+        ));
+    }
+    Ok(seen)
+}
+
+/// The worker's account name, where NSS has one. `getpwuid_r`, never
+/// `getpwuid`: admission's snapshot and attempt threads probe at the
+/// same time, and glibc's static buffer would hand one of them the
+/// other's answer. A lookup that finds nothing, or fails, leaves the
+/// numeric entries to speak for themselves, as the old code had it.
+fn worker_name(uid: u32) -> Option<String> {
+    // NSS entries are usually a few hundred bytes; grow on ERANGE
+    // rather than trusting a fixed buffer, with a ceiling so a
+    // broken directory service can't size this allocation.
+    let mut buf = vec![0u8; 1024];
+    loop {
+        let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pw,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1 << 20 {
+            buf.resize(buf.len() * 4, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() || pw.pw_name.is_null() {
+            return None;
+        }
+        return Some(
+            unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+}
+
+/// Probe the host subordinate ranges for one identity. Doctor,
+/// admission's cached snapshot, and each attempt share this, so a
+/// box that can't cover the mapping refuses by one name rather than
+/// leaving Podman to exit as a job failure. The files are bounded,
+/// but the NSS lookup in front of them isn't, which is why admission
+/// never runs this under its accounting lock.
+pub fn probe_identity(identity: &Identity) -> Result<IdentitySeen, String> {
+    let uid = unsafe { libc::getuid() };
+    let name = worker_name(uid);
+    probe_identity_files(
+        identity,
+        Path::new("/etc/subuid"),
+        Path::new("/etc/subgid"),
+        name.as_deref(),
+        uid,
+    )
+}
+
 /// How one worker profile runs. `host` (default), `podman`, `docker`, or
 /// `oci-runner` (doctor/inspect only; jobs refuse, limits unenforced).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +704,31 @@ pub struct Executor {
     /// than mis-reaping it (`deny_unknown_fields`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub devices: Vec<DeviceGrant>,
+    /// A subordinate mapping and starting user, absent by default.
+    /// Skipped when absent, like `devices`, so a default record is
+    /// byte-identical and an old farmd retains a new one unparsable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    /// Named capabilities beside `--cap-drop=ALL`, from the closed
+    /// allowlist, default empty. Root identity only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// Bind the attempt's own `/work/build` at `/build`, writable,
+    /// under the otherwise read-only root (default false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build_mount: bool,
+    /// Empty writable tmpfs mounts from the closed allowlist, default
+    /// empty. Config carries no source, options, or size; the entry in
+    /// code fixes all three. Skipped when empty, like `devices`, so a
+    /// default record is byte-identical and an old farmd retains a new
+    /// one as unparsable rather than mis-reaping it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub empty_mounts: Vec<String>,
+    /// `--read-only=false` for subordinate root setup (default
+    /// false). The overlay upper layer is outside the governed disk
+    /// declaration, which doctor says in words.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writable_rootfs: bool,
 }
 
 impl Default for Executor {
@@ -309,6 +740,11 @@ impl Default for Executor {
             pids: pids_default(),
             storage_root: None,
             devices: vec![],
+            identity: None,
+            capabilities: vec![],
+            build_mount: false,
+            empty_mounts: vec![],
+            writable_rootfs: false,
         }
     }
 }
@@ -434,20 +870,36 @@ fn podman_pin() -> Result<i32, String> {
             return Err(bad(std::io::Error::last_os_error()));
         }
         let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
-        // pasta_options empty too: settled config must not widen the
-        // egress shape farmd pins on the command line (port forwarding
-        // or a host mapping included). Client-side only, which is why
-        // egress and devices refuse under CONTAINER_HOST. The
-        // containers keys are the same rule for the grant itself
-        // (#3066 farmd-device-profiles): settled config naming
-        // default devices, volumes, privileged, annotations (which
-        // can carry keep-original-groups), or cgroup writes would
-        // hand a profile exactly what farmd never declared, so the
-        // override empties them and only farmd's own argv grants.
-        // Seccomp stays the settled runtime default, said as such:
-        // no override value here is proven to mean the builtin.
+        // The list keys are the same rule for the grant itself
+        // (#3066 farmd-device-profiles, #3112 farmd-executor-idmap):
+        // settled config naming default devices, volumes, mounts,
+        // annotations (which can carry keep-original-groups), cgroup
+        // writes, pasta options, or container environment would hand
+        // a profile exactly what farmd never declared, and none of
+        // them has a CLI flag that clears a list. They aren't spelled
+        // empty, either. Checked against Podman 5.8.5 by reading
+        // `run --help` defaults under a planted config: a settled
+        // list carrying `{append=true}` keeps its entries through a
+        // later `[]`, because appending nothing changes nothing,
+        // while `[{append=false}]` goes back to overriding and really
+        // does clear it. Container `env` keeps the one entry Podman's
+        // own default carries, its PATH, so clearing a planted
+        // variable doesn't also take the path an image without one
+        // was getting.
+        //
+        // The scalar keys beside them do have flags, and the flag is
+        // where each belongs: private namespaces, cgroups,
+        // privileged, the host environment, and the read-only root
+        // ride on farmd's argv (see `podman_isolation_args`), which a
+        // Podman service also receives, where this pin can't reach.
+        // `default_capabilities` is deliberately absent. Podman's
+        // shipped containers.conf says an empty list means the engine
+        // defaults get added, so a pin line for it would claim work
+        // `--cap-drop=ALL` is the one doing. Seccomp stays the settled
+        // runtime default, said as such: no override value here is
+        // proven to mean the builtin.
         f.write_all(
-            b"[engine]\nremote=false\nenv=[]\n[network]\npasta_options=[]\n[containers]\ndevices=[]\nvolumes=[]\nprivileged=false\nannotations=[]\ncgroup_conf=[]\n",
+            b"[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n",
         )
         .map_err(&bad)?;
         let seals =
@@ -466,6 +918,15 @@ impl Executor {
     /// Runtime binary name or path.
     pub fn binary(&self) -> String {
         self.binary.clone().unwrap_or_else(|| self.kind.clone())
+    }
+    /// This executor's identity grant, for the shared shape check.
+    pub fn identity_grant(&self) -> IdentityGrant<'_> {
+        IdentityGrant {
+            identity: self.identity.as_ref(),
+            capabilities: &self.capabilities,
+            writable_rootfs: self.writable_rootfs,
+            devices: &self.devices,
+        }
     }
     /// Validate one profile's executor at config load.
     pub fn validate(&self, profile: &str, argv: &[String]) -> Result<(), String> {
@@ -518,6 +979,21 @@ impl Executor {
                 "device-executor-unproven: {} (devices are ungoverned rootless podman only; no host fallback)",
                 self.kind
             ));
+        }
+        if let Err(e) = validate_identity(self.identity.as_ref(), &self.capabilities) {
+            return bad(e);
+        }
+        if self.writable_rootfs && self.identity.is_none() {
+            return bad(
+                "writable-rootfs-without-identity: a writable root filesystem is for subordinate root setup, not a general loosening"
+                    .into(),
+            );
+        }
+        if let Some(e) = build_mount_shape_error(self.build_mount, &self.kind) {
+            return bad(e);
+        }
+        if let Some(e) = empty_mount_shape_error(&self.empty_mounts, &self.kind) {
+            return bad(e);
         }
         Ok(())
     }
@@ -601,7 +1077,7 @@ impl Executor {
             },
             "podman" => {
                 // An inherited containers.conf can add default volumes
-                // (a third mount farmd never declared) or a remote
+                // (a mount farmd never declared) or a remote
                 // service behind the profile's back, and an inherited
                 // connections file names services farmd never chose;
                 // the operator's settled config files still apply,
@@ -888,15 +1364,17 @@ impl Executor {
                 }
             ));
         }
-        // An image VOLUME is a third, writable, persistent mount the
-        // read-only root does not bound and attempt retention cannot
-        // see; refusing it here works for both runtimes.
+        // An image VOLUME is a writable, persistent mount the
+        // read-only root does not bound, attempt retention cannot
+        // see, and no profile named — `/build` and an empty mount are
+        // the profile's to name, with their shapes fixed in code.
+        // Refusing it here works for both runtimes.
         if d["Config"]["Volumes"]
             .as_object()
             .is_some_and(|v| !v.is_empty())
         {
             return Err(format!(
-                "image-volumes: {image} declares volumes {:?}; an attempt gets exactly /work and /checkout",
+                "image-volumes: {image} declares volumes {:?}; an attempt gets only the mounts farmd names",
                 d["Config"]["Volumes"]
                     .as_object()
                     .map(|v| v.keys().collect::<Vec<_>>())
@@ -1052,8 +1530,20 @@ impl Executor {
                         match info.limits_error(&self.kind, cpuset) {
                             Some(e) => lines.push(format!("  {e}: jobs refuse")),
                             None => lines.push(format!(
-                                "  capabilities: {}, read-only root, cap-drop ALL{}, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; {}, farmd never pulls or prunes",
+                                "  capabilities: {}, {} root, cap-drop ALL{}{}, CPU quota{}+thread-cap env/memory (no swap)/pids limits{}; {}, farmd never pulls or prunes",
                                 network_capability(network),
+                                if self.writable_rootfs {
+                                    "writable"
+                                } else {
+                                    "read-only"
+                                },
+                                if self.capabilities.is_empty() {
+                                    String::new()
+                                } else {
+                                    let mut c = self.capabilities.clone();
+                                    c.sort();
+                                    format!(" plus {}", c.join(","))
+                                },
                                 if self.devices.is_empty() {
                                     String::new()
                                 } else {
@@ -1129,6 +1619,67 @@ impl Executor {
                             s.api_version
                                 .map(|v| format!(", KVM API {v}"))
                                 .unwrap_or_default()
+                        )),
+                        Err(e) => {
+                            lines.push(format!("  {e}: jobs refuse"));
+                            healthy = false;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = build_mount_shape_error(self.build_mount, &self.kind) {
+            lines.push(format!("  {e}: jobs refuse"));
+            healthy = false;
+        } else if self.build_mount {
+            lines.push(
+                "  /build is the attempt's own /work/build, writable (nosuid,nodev), spending the same declared disk governed"
+                    .into(),
+            );
+        }
+        // What the profile names, not what a container saw: doctor
+        // starts none, so an empty, executable /test inside one stays
+        // the recorded acceptance probe and the job's own assertion.
+        if let Some(e) = empty_mount_shape_error(&self.empty_mounts, &self.kind) {
+            lines.push(format!("  {e}: jobs refuse"));
+            healthy = false;
+        } else if !self.empty_mounts.is_empty() {
+            let mut mounts = self.empty_mounts.clone();
+            mounts.sort();
+            lines.push(format!(
+                "  empty mounts {}: a fresh writable tmpfs per attempt (rw,nosuid,nodev,mode=1777, no noexec, capped at half the payload memory), spending declared memory, not declared disk; doctor starts no container",
+                mounts.join(",")
+            ));
+        }
+        // The subordinate ranges, read on the host: doctor starts no
+        // container, so the mapping inside one is the acceptance
+        // probe and the job's own assertion.
+        match identity_shape_error(
+            &self.identity_grant(),
+            &self.kind,
+            network,
+            governed,
+            container_host,
+        ) {
+            Some(e) => {
+                lines.push(format!("  {e}: jobs refuse"));
+                healthy = false;
+            }
+            None => {
+                if let Some(i) = &self.identity {
+                    match probe_identity(i) {
+                        Ok(s) => lines.push(format!(
+                            "  identity subordinate 0:1:{} starting {}:{} (the worker isn't mapped; {} subordinate uids and {} gids read){}; in-container mapping is the recorded acceptance probe and the job's own assertion, doctor starts no container",
+                            i.size,
+                            i.uid,
+                            i.gid,
+                            s.uids,
+                            s.gids,
+                            if self.writable_rootfs {
+                                "; the writable root filesystem's overlay is outside the governed disk declaration"
+                            } else {
+                                ""
+                            }
                         )),
                         Err(e) => {
                             lines.push(format!("  {e}: jobs refuse"));
@@ -1406,6 +1957,16 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
             matches!(r.executor.kind.as_str(), "podman" | "docker")
                 && validate_devices(&r.executor.devices).is_ok()
                 && (r.executor.devices.is_empty() || r.executor.kind == "podman")
+                && validate_identity(r.executor.identity.as_ref(), &r.executor.capabilities).is_ok()
+                && (r.executor.identity.is_none() || r.executor.kind == "podman")
+                && (!r.executor.writable_rootfs || r.executor.identity.is_some())
+                // A record farmd couldn't have written isn't one it
+                // reaps on trust: /build is Podman-only, an empty
+                // mount is allowlisted and Podman-only, and an
+                // identity never rides beside a device.
+                && build_mount_shape_error(r.executor.build_mount, &r.executor.kind).is_none()
+                && empty_mount_shape_error(&r.executor.empty_mounts, &r.executor.kind).is_none()
+                && (r.executor.identity.is_none() || r.executor.devices.is_empty())
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -1468,13 +2029,37 @@ fn network_capability(network: &str) -> &'static str {
     }
 }
 
-/// Podman arguments that keep the worker's ambient network identity
-/// out of a job. `--http-proxy=false` unconditionally: Podman
-/// defaults it true, so without this an ambient proxy environment
-/// — credential-bearing URL and `NO_PROXY` names included — is
-/// copied into even a networkless container, and farmd runs no
-/// proxy of its own. (Docker has no such run flag; a daemon-level
-/// proxy is the operator's, said in the guide.)
+/// Podman arguments that name a job's namespaces, limits, and
+/// environment rather than leaving them to settled containers.conf.
+/// Seccomp isn't named here, so it stays the operator's settled
+/// runtime default. Every Podman job
+/// gets them, not just a subordinate identity: a planted host PID
+/// namespace was never an identity-only hole, and root with
+/// capabilities is only where it stopped being theoretical (#3112
+/// farmd-executor-idmap). `SANDBOX_VERSION` 3 is the bump that pays
+/// for the argv moving once.
+///
+/// `--http-proxy=false` unconditionally: Podman defaults it true, so
+/// without this an ambient proxy environment — credential-bearing
+/// URL and `NO_PROXY` names included — is copied into even a
+/// networkless container, and farmd runs no proxy of its own.
+/// (Docker has no such run flag; a daemon-level proxy is the
+/// operator's, said in the guide.) The namespaces are private by
+/// name, because settled `pidns`, `ipcns`, `utsns`, and `cgroupns`
+/// could each hand a job the host's instead; IPC private is a shade
+/// tighter than Podman's shareable default, since no farmd container
+/// has a neighbour to share with, and preflight already wants cgroup
+/// v2, where a private cgroup namespace is the ordinary shape.
+/// `--cgroups` is named in both shapes for the same reason: split
+/// inside the governed leaf, enabled elsewhere, where a settled
+/// `disabled` would leave the declared limits with nothing to
+/// enforce them. `--env-host=false` rides only on a local call,
+/// because the remote client hasn't got the flag at all — checked
+/// against Podman 5.8.5, which answers "unknown flag" — and the
+/// shapes that matter here, identity, devices, egress, and governed,
+/// already refuse a service. A plain profile under one still trusts
+/// that service's own settled lists, which no client pin can reach;
+/// these flags at least arrive.
 ///
 /// Hosts, deliberately split rather than flipped for all: a `none`
 /// job gets `--no-hosts`, the image's own `/etc/hosts` if it carries
@@ -1485,11 +2070,34 @@ fn network_capability(network: &str) -> &'static str {
 /// profile may rely on — because the administrator configured that
 /// network; the host entries it copies are the named cost, and a
 /// profile-level choice is future work, not a silent default.
-fn podman_isolation_args(kind: &str, network: &str) -> Vec<String> {
+fn podman_isolation_args(
+    kind: &str,
+    network: &str,
+    governed: bool,
+    container_host: bool,
+) -> Vec<String> {
     if kind != "podman" {
         return vec![];
     }
     let mut args = vec!["--http-proxy=false".to_string()];
+    if !container_host {
+        args.push("--env-host=false".into());
+    }
+    args.extend(
+        [
+            "--privileged=false",
+            "--pid=private",
+            "--ipc=private",
+            "--uts=private",
+            "--cgroupns=private",
+            if governed {
+                "--cgroups=split"
+            } else {
+                "--cgroups=enabled"
+            },
+        ]
+        .map(String::from),
+    );
     if network == "none" {
         args.push("--no-hosts".into());
     }
@@ -1534,8 +2142,9 @@ pub fn plan(
             })
             .collect()
     };
-    // Rechecked here so no construction path grants a device by
-    // accident: config load is not the only caller.
+    // Rechecked here so no construction path grants a device, an
+    // identity, or a mount by accident: config load is not the only
+    // caller.
     if let Some(e) = device_shape_error(
         &ex.devices,
         &ex.kind,
@@ -1543,6 +2152,21 @@ pub fn plan(
         governed.is_some(),
         container_host_set(),
     ) {
+        return Err(e);
+    }
+    if let Some(e) = identity_shape_error(
+        &ex.identity_grant(),
+        &ex.kind,
+        network,
+        governed.is_some(),
+        container_host_set(),
+    ) {
+        return Err(e);
+    }
+    if let Some(e) = build_mount_shape_error(ex.build_mount, &ex.kind) {
+        return Err(e);
+    }
+    if let Some(e) = empty_mount_shape_error(&ex.empty_mounts, &ex.kind) {
         return Err(e);
     }
     if ex.kind == "host" {
@@ -1562,7 +2186,8 @@ pub fn plan(
     if r.millicores() == 0 || r.memory_bytes < 8 * 1024 * 1024 {
         return Err(format!(
             "container-limits-undeclared: cpu_millicores {} memory_bytes {} (want millicores >= 1, memory >= 8 MiB)",
-            r.millicores(), r.memory_bytes
+            r.millicores(),
+            r.memory_bytes
         ));
     }
     // egress: podman/pasta with every widening default pinned off.
@@ -1603,6 +2228,12 @@ pub fn plan(
     for g in &ex.devices {
         probe_device(g)?;
     }
+    // The same rule for the mapping: ranges removed after admission
+    // are could-not-run here, never a Podman exit reported as the
+    // job's own failure.
+    if let Some(i) = &ex.identity {
+        probe_identity(i)?;
+    }
     if let Some(e) = ex.ambient_error() {
         return Err(e);
     }
@@ -1620,6 +2251,25 @@ pub fn plan(
         .any(|p| p.to_string_lossy().contains([':', ',']))
     {
         return Err("container-path-unmountable: attempt path contains ':' or ','".into());
+    }
+    // farmd makes the build directory itself, in the attempt's own
+    // work tree, and refuses a symlink or a non-directory that's
+    // somehow already there rather than binding through it.
+    let build = work.join("build");
+    if ex.build_mount {
+        match std::fs::symlink_metadata(&build) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(
+                    "build-mount-unmountable: /work/build is a symlink or not a directory".into(),
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&build)
+                    .map_err(|e| format!("build-mount-unmountable: /work/build: {e}"))?;
+            }
+            Err(e) => return Err(format!("build-mount-unmountable: /work/build: {e}")),
+        }
     }
     let cidfile = attempt.join("container.id");
     let _ = std::fs::remove_file(&cidfile);
@@ -1653,38 +2303,55 @@ pub fn plan(
     // Sized from payload memory, not the declaration: tmpfs pages
     // are charged to the payload cgroup the reserve already left.
     let tmpfs = (memory / 4).clamp(8 * 1024 * 1024, 256 * 1024 * 1024);
-    let mut args: Vec<String> = [
-        "run",
-        "--pull=never",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt",
-        "no-new-privileges",
-    ]
-    .map(String::from)
-    .into();
+    let mut args: Vec<String> = vec!["run".into(), "--pull=never".into()];
+    // Named in both shapes, never omitted: a writable root that
+    // merely left `--read-only` out would let a settled
+    // `read_only=true` keep it read-only while doctor said writable.
+    // A writable root is Podman-only, so Docker keeps its spelling.
+    args.push(
+        if ex.writable_rootfs {
+            "--read-only=false"
+        } else {
+            "--read-only"
+        }
+        .into(),
+    );
+    args.push("--cap-drop=ALL".into());
+    // Sorted, so config order can't change argv. The drop stands in
+    // front of them either way, which is what makes an empty list
+    // mean no capabilities whatever settled config defaults say.
+    let mut capabilities = ex.capabilities.clone();
+    capabilities.sort();
+    for c in &capabilities {
+        args.push(format!("--cap-add={c}"));
+    }
+    args.extend(["--security-opt".into(), "no-new-privileges".into()]);
     args.push(network_arg);
-    args.extend(podman_isolation_args(&ex.kind, network));
+    args.extend(podman_isolation_args(
+        &ex.kind,
+        network,
+        governed.is_some(),
+        container_host,
+    ));
     // Exactly one flag per grant, sorted, and nothing else changed:
     // `--cap-drop=ALL` above stands unamended, no capability,
-    // seccomp, group, or device-cgroup flag rides along. Empty
-    // grants leave the vector byte-identical.
+    // seccomp, group, or device-cgroup flag rides along.
     let mut devices: Vec<&DeviceGrant> = ex.devices.iter().collect();
     devices.sort_by(|a, b| a.path.cmp(&b.path));
     for g in devices {
         args.push(format!("--device={}:{}:{}", g.path, g.path, g.access));
     }
     if let Some(name) = &name {
-        // Split, never the default: default Podman asks the user
-        // manager for a scope outside the worker entirely. Split
-        // divides the leaf the CLI entered into `runtime` (CLI and
-        // conmon) and the payload carrying the limits below, so the
-        // job root's quota, shed, freeze, and kill reach all of it
-        // and a payload OOM leaves the CLI to report 137. The other
-        // writable tmpfs a read-only root still offers are pinned
-        // small and bounded, charged to the same payload memory.
+        // Split rides in the isolation flags above, never the
+        // default: default Podman asks the user manager for a scope
+        // outside the worker entirely. Split divides the leaf the CLI
+        // entered into `runtime` (CLI and conmon) and the payload
+        // carrying the limits below, so the job root's quota, shed,
+        // freeze, and kill reach all of it and a payload OOM leaves
+        // the CLI to report 137. The other writable tmpfs a read-only
+        // root still offers are pinned small and bounded, charged to
+        // the same payload memory.
         args.extend([
-            "--cgroups=split".to_string(),
             "--name".into(),
             name.clone(),
             format!(
@@ -1716,9 +2383,39 @@ pub fn plan(
         format!("{}:/work:rw", work.display()),
         "-v".into(),
         format!("{}:/checkout:ro", checkout.display()),
-        "--workdir".into(),
-        "/work".into(),
     ]);
+    // Exactly one flag per mount, sorted, with the options fixed in
+    // code. It isn't noexec, unlike /tmp and /run, because a test
+    // working directory is where programs get compiled and run, and
+    // mode 1777 lets parallel steps under different mapped IDs share
+    // it without owning each other's files. The size is a ceiling
+    // rather than a reservation — tmpfs pages already charge against
+    // the payload cgroup — and deriving it from payload memory keeps
+    // it out of config while the job manifest already keys that
+    // figure, so the statfs size a job can read isn't an undeclared
+    // input. A tmpfs rather than a /work subdirectory, too: no alias
+    // under /work, no residue for retention to keep, and chown,
+    // set-id, and ctime checks don't land on the FUSE-served ext4
+    // image with the most interesting answers.
+    let mut empty_mounts = ex.empty_mounts.clone();
+    empty_mounts.sort();
+    for m in &empty_mounts {
+        args.push(format!(
+            "--tmpfs={m}:rw,nosuid,nodev,mode=1777,size={}",
+            memory / 2
+        ));
+    }
+    if ex.build_mount {
+        // One named bind, no source or options from config, and no
+        // recursive chown: the same bytes /work already exposes,
+        // which is also why nosuid,nodev here isn't a boundary
+        // anyone should lean on.
+        args.extend([
+            "-v".into(),
+            format!("{}:/build:rw,nosuid,nodev", build.display()),
+        ]);
+    }
+    args.extend(["--workdir".into(), "/work".into()]);
     // Quota above, width here: the thread caps every enforced job
     // gets, and the visible set only where the profile opted in
     // (--cpus alone bounds CPU time while affinity still reports
@@ -1731,7 +2428,16 @@ pub fn plan(
     for (k, v) in cpuset::thread_env(r.millicores()) {
         args.extend(["--env".into(), format!("{k}={v}")]);
     }
-    if ex.kind == "podman" {
+    if let Some(i) = &ex.identity {
+        // The worker isn't mapped: container root is the first
+        // subordinate ID, so per-user kernel accounting is the
+        // build's own and the image's system groups exist.
+        args.extend([
+            format!("--uidmap=0:1:{}", i.size),
+            format!("--gidmap=0:1:{}", i.size),
+            format!("--user={}:{}", i.uid, i.gid),
+        ]);
+    } else if ex.kind == "podman" {
         // The work directory stays owned by the worker's user.
         let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
         args.extend(["--userns=keep-id".into(), format!("--user={uid}:{gid}")]);
@@ -1813,21 +2519,71 @@ mod tests {
 
     #[test]
     fn podman_proxy_never_hosts_only_when_networked() {
+        // The whole vector, because each flag is one settled
+        // containers.conf key farmd names itself.
+        assert_eq!(
+            podman_isolation_args("podman", "none", false, false),
+            [
+                "--http-proxy=false",
+                "--env-host=false",
+                "--privileged=false",
+                "--pid=private",
+                "--ipc=private",
+                "--uts=private",
+                "--cgroupns=private",
+                "--cgroups=enabled",
+                "--no-hosts"
+            ]
+        );
         for network in ["none", "egress", "host"] {
-            let a = podman_isolation_args("podman", network);
-            assert!(
-                a.contains(&"--http-proxy=false".to_string()),
-                "{network}: {a:?}"
-            );
-            assert_eq!(
-                a.contains(&"--no-hosts".to_string()),
-                network == "none",
-                "{network}: {a:?}"
-            );
+            for governed in [false, true] {
+                let a = podman_isolation_args("podman", network, governed, false);
+                for want in [
+                    "--http-proxy=false",
+                    "--env-host=false",
+                    "--privileged=false",
+                    "--pid=private",
+                    "--ipc=private",
+                    "--uts=private",
+                    "--cgroupns=private",
+                ] {
+                    assert!(a.contains(&want.to_string()), "{network} {want}: {a:?}");
+                }
+                assert_eq!(
+                    a.contains(&"--no-hosts".to_string()),
+                    network == "none",
+                    "{network}: {a:?}"
+                );
+                // Named in both shapes, so a settled `disabled`
+                // never leaves the declared limits unenforced.
+                assert!(
+                    a.contains(
+                        &if governed {
+                            "--cgroups=split"
+                        } else {
+                            "--cgroups=enabled"
+                        }
+                        .to_string()
+                    ),
+                    "{network} governed={governed}: {a:?}"
+                );
+                assert_eq!(
+                    a.iter().filter(|x| x.starts_with("--cgroups=")).count(),
+                    1,
+                    "{a:?}"
+                );
+            }
         }
-        // Docker has no such run flag; nothing is invented for it.
+        // The remote client hasn't got --env-host at all, and a flag
+        // it answers "unknown flag" to would break every plain
+        // profile under a local service. The rest still arrives.
+        let a = podman_isolation_args("podman", "none", false, true);
+        assert!(!a.contains(&"--env-host=false".to_string()), "{a:?}");
+        assert!(a.contains(&"--pid=private".to_string()), "{a:?}");
+        assert!(a.contains(&"--cgroups=enabled".to_string()), "{a:?}");
+        // Docker has no such run flags; nothing is invented for it.
         for network in ["none", "host"] {
-            assert!(podman_isolation_args("docker", network).is_empty());
+            assert!(podman_isolation_args("docker", network, false, false).is_empty());
         }
     }
 
@@ -2018,9 +2774,9 @@ mod tests {
         assert!(validate_devices(&vec![kvm.clone(); 5])
             .unwrap_err()
             .starts_with("device-too-many"));
-        // No privileged/capability/seccomp/group field exists, and
+        // No privileged/seccomp/group field exists, and
         // the serde error names the one that was typed.
-        for field in ["privileged", "capabilities", "seccomp", "group_add"] {
+        for field in ["privileged", "seccomp", "group_add"] {
             let e =
                 serde_json::from_str::<Executor>(&format!(r#"{{"kind":"podman","{field}":true}}"#))
                     .unwrap_err()
@@ -2082,5 +2838,336 @@ mod tests {
                 .starts_with("device-denied")
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn identity_allowlist_shape_and_range_refusals() {
+        let root = Identity {
+            size: 65_536,
+            uid: 0,
+            gid: 0,
+        };
+        let caps: Vec<String> = ["CHOWN", "SETUID", "SETGID"].map(String::from).into();
+        assert!(validate_identity(Some(&root), &caps).is_ok());
+        assert!(validate_identity(None, &[]).is_ok());
+        for (i, c, why) in [
+            (None, vec!["CHOWN".into()], "capabilities-without-identity"),
+            (
+                Some(Identity {
+                    size: 65_536,
+                    uid: 1000,
+                    gid: 1000,
+                }),
+                vec!["CHOWN".into()],
+                "capabilities-non-root-unproven",
+            ),
+            (
+                Some(root.clone()),
+                vec!["CAP_CHOWN".into()],
+                "capabilities-not-allowlisted",
+            ),
+            (
+                Some(root.clone()),
+                vec!["SYS_ADMIN".into()],
+                "capabilities-not-allowlisted",
+            ),
+            (
+                Some(root.clone()),
+                vec!["CHOWN".into(), "CHOWN".into()],
+                "capabilities-duplicate",
+            ),
+            (
+                Some(Identity {
+                    size: 65_537,
+                    uid: 0,
+                    gid: 0,
+                }),
+                vec![],
+                "identity-range-invalid",
+            ),
+            (
+                Some(Identity {
+                    size: 1000,
+                    uid: 1000,
+                    gid: 0,
+                }),
+                vec![],
+                "identity-range-invalid",
+            ),
+        ] {
+            let e = validate_identity(i.as_ref(), &c).unwrap_err();
+            assert!(e.starts_with(why), "{why}: {e}");
+        }
+        // No privileged, seccomp, group, or raw mapping field exists.
+        for field in ["privileged", "seccomp", "group_add", "uidmap", "userns"] {
+            let e =
+                serde_json::from_str::<Executor>(&format!(r#"{{"kind":"podman","{field}":true}}"#))
+                    .unwrap_err()
+                    .to_string();
+            assert!(e.contains(field), "{field}: {e}");
+        }
+        let kvm = [DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }];
+        let grant = |identity, capabilities, writable_rootfs, devices| IdentityGrant {
+            identity,
+            capabilities,
+            writable_rootfs,
+            devices,
+        };
+        assert!(identity_shape_error(
+            &grant(Some(&root), &caps, true, &[]),
+            "podman",
+            "none",
+            true,
+            false
+        )
+        .is_none());
+        assert!(
+            identity_shape_error(&grant(None, &[], false, &[]), "host", "host", false, true)
+                .is_none()
+        );
+        for (kind, net, gov, host, dev, why) in [
+            (
+                "host",
+                "none",
+                true,
+                false,
+                &[][..],
+                "identity-executor-unproven",
+            ),
+            (
+                "docker",
+                "none",
+                true,
+                false,
+                &[],
+                "identity-executor-unproven",
+            ),
+            (
+                "podman",
+                "egress",
+                true,
+                false,
+                &[],
+                "identity-network-unproven",
+            ),
+            (
+                "podman",
+                "none",
+                false,
+                false,
+                &[],
+                "identity-ungoverned-unproven",
+            ),
+            (
+                "podman",
+                "none",
+                true,
+                false,
+                &kvm,
+                "identity-device-unproven",
+            ),
+            (
+                "podman",
+                "none",
+                true,
+                true,
+                &[],
+                "identity-runtime-service-unproven",
+            ),
+        ] {
+            let e =
+                identity_shape_error(&grant(Some(&root), &caps, true, dev), kind, net, gov, host)
+                    .unwrap();
+            assert!(e.starts_with(why), "{kind} {net} {gov} {host}: {e}");
+        }
+        assert!(
+            identity_shape_error(&grant(None, &[], true, &[]), "podman", "none", true, false)
+                .unwrap()
+                .starts_with("writable-rootfs-without-identity")
+        );
+        assert!(build_mount_shape_error(true, "podman").is_none());
+        assert!(build_mount_shape_error(false, "host").is_none());
+        assert!(build_mount_shape_error(true, "docker")
+            .unwrap()
+            .starts_with("build-mount-executor-unproven"));
+
+        // Range fixtures: several ranges sum, name and numeric entries
+        // both count, other users don't, and the boundary is the
+        // whole size because intermediate 0 is the worker.
+        let dir = std::env::temp_dir().join(format!(
+            "farmd-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (su, sg) = (dir.join("subuid"), dir.join("subgid"));
+        let probe = |u: &str, g: &str| {
+            std::fs::write(&su, u).unwrap();
+            std::fs::write(&sg, g).unwrap();
+            probe_identity_files(&root, &su, &sg, Some("worker"), 4242)
+        };
+        let seen = probe(
+            "# mine\nworker:100000:65535\n4242:300000:1\nother:0:999999\nbroken\n",
+            "worker:100000:65536\n",
+        )
+        .unwrap();
+        assert_eq!((seen.uids, seen.gids), (65_536, 65_536));
+        // Adjacent is ordinary, whatever order the lines came in.
+        let seen = probe(
+            "worker:132768:32768\n4242:100000:32768\n",
+            "worker:100000:65536\n",
+        )
+        .unwrap();
+        assert_eq!(seen.uids, 65_536);
+        for (u, g, why) in [
+            (
+                "worker:100000:65535\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-range",
+            ),
+            ("worker:100000:65536\n", "", "identity-subordinate-range"),
+            (
+                "worker:nope:65536\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-malformed",
+            ),
+            (
+                "worker:4294967295:2\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-malformed",
+            ),
+            (
+                "worker:100000:0\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-malformed",
+            ),
+            // Starting at the host root sums fine and then dies in
+            // the mapping helper, in either file.
+            (
+                "worker:0:65536\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-malformed",
+            ),
+            (
+                "worker:100000:65536\n",
+                "worker:0:65536\n",
+                "identity-subordinate-malformed",
+            ),
+            // The double count that used to pass: one range spelled
+            // by name and again by number is 32768 IDs, not 65536,
+            // and newuidmap would have refused it after admission.
+            (
+                "worker:100000:32768\n4242:100000:32768\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-overlap",
+            ),
+            (
+                "worker:120000:65536\nworker:100000:30000\n",
+                "worker:100000:65536\n",
+                "identity-subordinate-overlap",
+            ),
+            (
+                "worker:100000:65536\n",
+                "worker:100000:40000\n4242:130000:40000\n",
+                "identity-subordinate-overlap",
+            ),
+        ] {
+            let e = probe(u, g).unwrap_err();
+            assert!(e.starts_with(why), "{why}: {e}");
+        }
+        let e = probe_identity_files(&root, &dir.join("absent"), &sg, Some("worker"), 4242)
+            .unwrap_err();
+        assert!(e.starts_with("identity-subordinate-absent"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Admission's snapshot and attempt threads look the worker up
+        // at the same time, so the lookup itself has to be thread-safe
+        // and every thread has to come back with the same answer.
+        let uid = unsafe { libc::getuid() };
+        let want = worker_name(uid);
+        assert!(want.as_deref().is_none_or(|n| !n.is_empty()), "{want:?}");
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(move || (0..32).map(|_| worker_name(uid)).collect::<Vec<_>>())
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().unwrap().iter().all(|n| *n == want));
+        }
+    }
+
+    #[test]
+    fn empty_mount_allowlist_and_shape_refusals() {
+        let test = vec!["/test".to_string()];
+        assert!(validate_empty_mounts(&test).is_ok());
+        assert!(validate_empty_mounts(&[]).is_ok());
+        // Exact strings only. Nothing is normalised, so a system tree,
+        // a farmd mount, a nested path, a path that has to persist
+        // back into /work, and near spellings of the one entry all
+        // refuse by the same name.
+        for m in [
+            "/etc",
+            "/work",
+            "/checkout",
+            "/proc",
+            "/tmp",
+            "/results",
+            "/test/nested",
+            "/test/",
+            "/test/../test",
+            "test",
+            "",
+            "/Test",
+        ] {
+            let e = validate_empty_mounts(&[m.to_string()]).unwrap_err();
+            assert!(e.starts_with("empty-mount-not-allowlisted"), "{m:?}: {e}");
+        }
+        assert!(validate_empty_mounts(&["/test".into(), "/test".into()])
+            .unwrap_err()
+            .starts_with("empty-mount-duplicate"));
+        assert!(validate_empty_mounts(&vec!["/test".to_string(); 5])
+            .unwrap_err()
+            .starts_with("empty-mount-too-many"));
+        // No mount, tmpfs, or volume field exists beside it, and the
+        // serde error names the one that was typed.
+        for field in ["mounts", "tmpfs", "volumes", "empty_mount_options"] {
+            let e =
+                serde_json::from_str::<Executor>(&format!(r#"{{"kind":"podman","{field}":[]}}"#))
+                    .unwrap_err()
+                    .to_string();
+            assert!(e.contains(field), "{field}: {e}");
+        }
+        assert!(empty_mount_shape_error(&test, "podman").is_none());
+        assert!(empty_mount_shape_error(&[], "host").is_none());
+        for kind in ["host", "docker", "oci-runner"] {
+            let e = empty_mount_shape_error(&test, kind).unwrap();
+            assert!(
+                e.starts_with("empty-mount-executor-unproven"),
+                "{kind}: {e}"
+            );
+        }
+        // An unlisted path keeps its own name on an executor that
+        // would refuse the shape anyway, so the operator fixes the
+        // path rather than the kind.
+        assert!(empty_mount_shape_error(&["/etc".into()], "docker")
+            .unwrap()
+            .starts_with("empty-mount-not-allowlisted"));
+        // An old record carries no field and still parses, and an
+        // empty list serialises to that record byte for byte.
+        let r: Recorded = serde_json::from_str(
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#,
+        )
+        .unwrap();
+        assert!(r.executor.empty_mounts.is_empty());
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
     }
 }

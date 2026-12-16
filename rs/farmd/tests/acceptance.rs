@@ -3158,3 +3158,64 @@ fn exec_custody_refuses_a_cgroup_and_a_record_it_cannot_write() {
     );
     assert!(!marker.exists(), "a refused trampoline ran the payload");
 }
+
+/// Detail logs are declared outputs (#3112 farmd-executor-idmap): a
+/// failed job still returns them, and compression is what keeps a log
+/// bigger than the whole artifact cap from being dropped as
+/// `artifact-cap` the way an oversized plain build log was.
+#[test]
+fn failed_job_returns_declared_compressed_detail_logs() {
+    let mut f = Farm::new("detail-logs", &["--artifact-cap-bytes", "4096"]);
+    // The wrapper shape the guide names: copy the named logs after any
+    // exit code, compress the ones that can approach the cap, and
+    // keep the build's own exit.
+    let s = f.script(
+        "build.sh",
+        "mkdir -p \"$2/out\"; i=0; while [ $i -lt 4000 ]; do echo \"configure check: the same long line again and again\"; i=$((i+1)); done > \"$2/build.log\"; echo 'FAIL: testsuite/panic-tests' > \"$2/test-suite.log\"; echo 'checking mknod... no' > \"$2/config.log\"; rc=2; gzip -n -c \"$2/build.log\" > \"$2/out/build.log.gz\"; cp \"$2/test-suite.log\" \"$2/config.log\" \"$2/out/\"; exit $rc",
+    );
+    f.worker("w1", 1, vec![("check", argv(&s, "w1"))]);
+    f.wait_workers(1);
+    let mut job = spec("logs", "check");
+    job["max_attempts"] = json!(1);
+    job["outputs"] = json!(["out/build.log.gz", "out/test-suite.log", "out/config.log"]);
+    let id = f.submit(job, &[])["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let done = f.wait_state(&id, &["failed", "succeeded", "could_not_run"]);
+    assert_eq!(done["job"]["state"], "failed", "{done}");
+    assert_eq!(done["job"]["missing_outputs"], json!([]), "{done}");
+    let out = f.dir.join("collected-logs");
+    let r = f.cli(&[
+        "collect",
+        "--job",
+        &id,
+        "--out",
+        out.to_str().unwrap(),
+        "--server",
+        &f.addr,
+        "--server-key",
+        &f.key,
+        "--token-file",
+        f.dir.join("me.token").to_str().unwrap(),
+    ]);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let gz = std::fs::read(out.join("out/build.log.gz")).unwrap();
+    assert!(
+        gz.len() < 4096 && gz.starts_with(&[0x1f, 0x8b]),
+        "{} bytes",
+        gz.len()
+    );
+    let plain = Command::new("gzip")
+        .args(["-dc"])
+        .arg(out.join("out/build.log.gz"))
+        .output()
+        .unwrap();
+    assert!(plain.stdout.len() > 100_000, "the whole log came back");
+    assert!(std::fs::read_to_string(out.join("out/test-suite.log"))
+        .unwrap()
+        .contains("panic-tests"));
+    assert!(std::fs::read_to_string(out.join("out/config.log"))
+        .unwrap()
+        .contains("mknod"));
+}

@@ -28,17 +28,30 @@
 use crate::*;
 use std::collections::BTreeSet;
 
-/// Profile manifest schema, and its hash domain. v2 adds devices,
-/// capabilities, and seccomp: same-domain encodings of two shapes is
-/// a collision argument nobody should have to make.
-pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v2";
-/// The one containment recipe this farmd runs. 2 is the device flag
-/// and the widened containers.conf pin (#3066
-/// farmd-device-profiles); validation requires it exactly, so every
-/// fingerprint changed once, empty grants included, and no
-/// conditional encoding spares the default. Nothing was wired to a
-/// cache when this bumped, so no live result was invalidated.
-pub const SANDBOX_VERSION: u64 = 2;
+/// Profile manifest schema, and its hash domain. v3 adds the
+/// subordinate identity, the writable root and `/build`, the empty
+/// tmpfs mounts, and whether the profile is governed, over v2's
+/// devices, capabilities, and seccomp: same-domain encodings of two
+/// shapes is a collision argument nobody should have to make. The
+/// empty mounts folded in before v3 landed and before anything was
+/// wired to a cache, so the version didn't move again for them.
+pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
+/// The one containment recipe this farmd runs. 3 is the subordinate
+/// mapping, named capabilities, the `/build` bind, and the empty
+/// tmpfs mounts (#3112 farmd-executor-idmap), plus the isolation
+/// flags and the widened pin that name every Podman job's
+/// namespaces, limits, mounts, and environment rather than leaving
+/// them to settled containers.conf (seccomp stays the operator's
+/// settled default),
+/// over 2's device flag and containers.conf pin. Default Podman
+/// argv moved with those flags, which is exactly the change this
+/// bump is for; validation requires it exactly, so every fingerprint
+/// changed once, default profiles included, and no conditional
+/// encoding spares the default. The empty mounts themselves didn't
+/// move default argv — an empty list emits no flag — but they encode
+/// unconditionally beside the rest. Nothing was wired to a cache when
+/// this bumped, so no live result was invalidated.
+pub const SANDBOX_VERSION: u64 = 3;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -515,6 +528,16 @@ impl SeccompPolicy {
     }
 }
 
+/// Serde gives a missing `Option` a `None` for free, which would let
+/// an old record hash under the new scheme; this field has to be
+/// present, null included.
+fn required_identity<'de, D>(d: D) -> Result<Option<executor::Identity>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::deserialize(d)
+}
+
 /// Everything about a worker profile that can change what a job computes.
 /// Built and kept on the worker; [`Self::fingerprint`] is what travels.
 ///
@@ -564,13 +587,35 @@ pub struct ProfileManifest {
     /// cacheability (a repeated `devices` term on [`JobManifest`],
     /// uncacheable, is the recommendation) before it caches one.
     pub devices: Vec<executor::DeviceGrant>,
-    /// Named capabilities beside `--cap-drop=ALL`: must be empty
-    /// today, since no named workload needs one and a speculative
-    /// capability surface is the privileged flag one field at a
-    /// time. Canonical spelling settled now so the follow-up does
-    /// not re-decide identity: uppercase, no `CAP_` prefix, sorted
-    /// by the encoder, distinct.
+    /// Named capabilities beside `--cap-drop=ALL`, from the
+    /// executor's closed allowlist and empty by default. Uppercase,
+    /// no `CAP_` prefix, sorted by the encoder, distinct.
     pub capabilities: Vec<String>,
+    /// The subordinate mapping and starting user, the executor's
+    /// shared type, required in the record (`None` encodes as a
+    /// false, never omitted). The host's subordinate ranges, the FUSE
+    /// stack's chown and ACL answers, and whether overlay ID-maps or
+    /// copies stay undeclared, so cache wiring must settle that
+    /// before it credits a result across boxes, as with devices.
+    #[serde(deserialize_with = "required_identity")]
+    pub identity: Option<executor::Identity>,
+    /// The attempt's `/work/build` bound writable at `/build`.
+    pub build_mount: bool,
+    /// Empty writable tmpfs mounts from the executor's closed
+    /// allowlist, required in the record (empty encodes as a zero
+    /// count, never omitted). A job with `/test` observes a different
+    /// filesystem from one without it, so it can't inherit that job's
+    /// result. The mount's size stays out: farmd derives it from
+    /// payload memory, and the job manifest already keys the memory
+    /// declaration the payload comes from.
+    pub empty_mounts: Vec<String>,
+    /// `--read-only=false`: subordinate root setup may write the
+    /// image tree, outside the governed disk declaration.
+    pub writable_rootfs: bool,
+    /// Inside a job cgroup over the ext4-image `/work`. Keyed because
+    /// the filesystem a job observes differs, and because an identity
+    /// only runs governed.
+    pub governed: bool,
     /// Syscall policy; `runtime-default` today.
     pub seccomp: SeccompPolicy,
     /// Hermetic, cached-dev, or buck-re, with the worker-only payload.
@@ -637,16 +682,47 @@ impl ProfileManifest {
         }
         // The manifest must not hash a shape the executor refuses:
         // the shared allowlist and shape check, verbatim.
-        if let Some(e) =
-            executor::device_shape_error(&self.devices, &self.executor, &self.network, false, false)
-        {
+        if let Some(e) = executor::device_shape_error(
+            &self.devices,
+            &self.executor,
+            &self.network,
+            self.governed,
+            false,
+        ) {
             return Err(e);
         }
-        if !self.capabilities.is_empty() {
-            return Err(format!(
-                "capabilities-unproven: {:?} (cap-drop ALL stands; a capability knob waits for a named workload)",
-                self.capabilities
-            ));
+        if let Some(e) = executor::identity_shape_error(
+            &executor::IdentityGrant {
+                identity: self.identity.as_ref(),
+                capabilities: &self.capabilities,
+                writable_rootfs: self.writable_rootfs,
+                devices: &self.devices,
+            },
+            &self.executor,
+            &self.network,
+            self.governed,
+            false,
+        ) {
+            return Err(e);
+        }
+        if let Some(e) = executor::build_mount_shape_error(self.build_mount, &self.executor) {
+            return Err(e);
+        }
+        if let Some(e) = executor::empty_mount_shape_error(&self.empty_mounts, &self.executor) {
+            return Err(e);
+        }
+        // Governed on its own, too: the checks above only refuse a
+        // device, an identity, or a mount riding along, so a governed Docker
+        // profile, or governed Podman at egress, host, or re-gateway,
+        // would otherwise hash a shape `plan` refuses before any
+        // runtime call. Host profiles have no manifest at all, which
+        // is why there's no governed-host case to spare here.
+        if self.governed {
+            if let Some(e) =
+                executor::governed_container_error(&self.executor, &self.network, false)
+            {
+                return Err(e);
+            }
         }
         if self.seccomp != SeccompPolicy::runtime_default() {
             return Err(format!(
@@ -706,6 +782,28 @@ impl ProfileManifest {
         for c in capabilities {
             e.str(c);
         }
+        match &self.identity {
+            None => {
+                e.bool(false);
+            }
+            Some(i) => {
+                e.bool(true)
+                    .u64(u64::from(i.size))
+                    .u64(u64::from(i.uid))
+                    .u64(u64::from(i.gid));
+            }
+        }
+        e.bool(self.build_mount);
+        // Unconditional and sorted, empty included, like the devices
+        // above: config order isn't identity, and an omitted empty
+        // list would be a second scheme to get wrong.
+        let mut empty_mounts: Vec<&String> = self.empty_mounts.iter().collect();
+        empty_mounts.sort();
+        e.count(empty_mounts.len());
+        for m in empty_mounts {
+            e.str(m);
+        }
+        e.bool(self.writable_rootfs).bool(self.governed);
         e.str(&self.seccomp.kind);
         match &self.seccomp.sha256 {
             None => {

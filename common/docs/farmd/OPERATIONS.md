@@ -275,8 +275,9 @@ farmd doctor --config "$WORKER_CONFIG"
 ```
 
 Toolchains and dependencies must be in the image or the checkout:
-`--pull=never`, no network by default, two host bind mounts (`/work`
-writable, `/checkout` read-only), a read-only image root, and a bounded
+`--pull=never`, no network by default, two host bind mounts by default
+(`/work` writable, `/checkout` read-only), a read-only image root unless
+a subordinate identity profile names otherwise, and a bounded
 tmpfs `/tmp`. A container job must declare CPU and at least 8 MiB of
 memory, and ungoverned container disk has no hard quota (a governed
 `/work` is a sized ext4 image, below). Use a versioned
@@ -741,7 +742,15 @@ Before touching the box:
       and allowlisted (`/dev/kvm` only, ungoverned rootless Podman),
       and a workload that needs one is its own go/no-go on this box —
       named workload, owner security call, and the recorded probe
-      re-run here — not a flag flipped because the field exists.
+      re-run here — not a flag flipped because the field exists. A
+      subordinate identity profile is the same kind of call: governed
+      Podman for named submitters, subordinate ranges that cover the
+      size on this box, and the disposable mapping proof re-run here
+      before a standing worker carries one. The writable root's overlay
+      sits outside the disk declaration, so enabling one also wants a
+      quota or a recorded decision with the image store on its own
+      filesystem, and a checkout the builder can actually read under
+      this worker's umask.
 
 Standing it up, each step from the sections above:
 

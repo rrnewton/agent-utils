@@ -690,6 +690,73 @@ fn device_profile_refuses_in_attrs_and_wrapper() {
 }
 
 #[test]
+fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
+    // #3112 farmd-executor-idmap: a subordinate identity needs the
+    // governed worker HTCondor hasn't got, and neither /build nor an
+    // empty /test has been proven in its wrapper. The identity and
+    // /build refuse by the identity name on both surfaces, the empty
+    // mount by its own. The wrapper checks the profile before the
+    // governor for exactly this reason, since an identity requires a
+    // governor and the other order would report the wrong name.
+    for (name, governor, executor, why) in [
+        (
+            "identity",
+            true,
+            json!({"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+                "identity": {"uid": 0, "gid": 0},
+                "capabilities": ["CHOWN", "SETGID", "SETUID"],
+                "build_mount": true, "writable_rootfs": true}),
+            "identity-scheduler-unproven",
+        ),
+        (
+            "build-mount",
+            false,
+            json!({"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+                    "build_mount": true}),
+            "identity-scheduler-unproven",
+        ),
+        (
+            "empty-mount",
+            false,
+            json!({"kind": "podman",
+                "image": format!("localhost/x@sha256:{}", "a".repeat(64)),
+                    "empty_mounts": ["/test"]}),
+            "empty-mount-scheduler-unproven",
+        ),
+    ] {
+        let f = Farm::new(name);
+        f.submit(name);
+        let mut cfg: Value =
+            serde_json::from_str(&std::fs::read_to_string(&f.worker).unwrap()).unwrap();
+        cfg["allowed_submitters"] = json!(["me"]);
+        if governor {
+            cfg["governor"] = json!({"profile": "devserver", "disk_quota": "ext4-image"});
+        }
+        cfg["profiles"]["check"] =
+            json!({"argv": ["/guest"], "classes": ["ci", "batch"], "executor": executor});
+        std::fs::write(&f.worker, cfg.to_string()).unwrap();
+        let e = farmd::htcondor::startd_attrs(&f.worker, "ep1").unwrap_err();
+        assert!(e.starts_with(why), "{name}: {e}");
+        f.run_wrapper("job-000001", 0);
+        assert!(
+            !f.dir.join("scratch-job-000001/farmd-attempt").exists(),
+            "{name} ran on the untrusted tier"
+        );
+        f.schedd("job-000001", 4, 1);
+        let st = f.ok(&["status", "--job", "job-000001"]);
+        assert_eq!(st["job"]["state"], "could_not_run", "{name}: {st}");
+        let reason = st["job"]["result_reason"].as_str().unwrap();
+        assert!(reason.contains(why), "{name}: {st}");
+        assert!(
+            !reason.contains("governor-scheduler-unproven"),
+            "{name}: the governor spoke for the identity: {st}"
+        );
+    }
+}
+
+#[test]
 fn exhausted_starts_run_nothing_and_verified_upload_recovers() {
     // periodic_remove evaluates periodically: an extra start must run
     // nothing in the wrapper and honour no upload at the coordinator.

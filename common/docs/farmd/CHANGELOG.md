@@ -5,6 +5,68 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.16.0] - 2026-12-16
+
+### Added
+
+- Subordinate identity profiles, #3112 farmd-executor-idmap. A governed
+  profile may name `identity` (farmd derives `--uidmap=0:1:<size>` and
+  the gid map itself, so the worker isn't mapped and container root is
+  a subordinate ID), allowlisted `capabilities` for root setup,
+  `writable_rootfs`, and a writable `/build` bind of the attempt's own
+  `/work/build`. Everything defaults to the keep-id, read-only,
+  cap-drop-ALL container with its record unchanged; default Podman
+  argv moves once, below. The subordinate ranges are probed before
+  admission and again per attempt; host, Docker, egress, ungoverned,
+  devices, HTCondor, and a Podman service refuse an identity by name,
+  and empty `allowed_submitters` refuses the config. The in-container
+  mapping is a disposable live proof still to run, which the issue
+  names rather than claiming here.
+- Empty mounts, folded into this release before it landed. A Podman
+  profile may name `empty_mounts`, default empty and closed in code to
+  `["/test"]` today, and farmd gives each attempt a fresh writable
+  tmpfs there (`rw,nosuid,nodev,mode=1777`, no `noexec`, capped at
+  half the payload memory) with no source, options, or size in config.
+  The path matters literally to a test graph that asserts an empty
+  tmpfs working directory, so a directory under `/work` and a
+  read-only directory baked into the image both fail it. The bytes
+  spend declared memory, not declared disk, which doctor says in
+  words. An unlisted, duplicated, or over-long list refuses by name at
+  config load and again in `plan`; host, Docker, and the OCI runner
+  refuse the shape, HTCondor refuses it in `attrs` and the wrapper,
+  and reaping retains a record farmd couldn't have written. The
+  network and the governor don't narrow it, and a default profile's
+  argv and record didn't move. In-container use is still a disposable
+  proof to run, not a claim here.
+- The declared detail-log contract in the guide and submit help, with a
+  test that a failed job returns a compressed build log bigger than the
+  artifact cap beside its plain test logs.
+
+### Changed
+
+- The profile manifest is schema v3 with `SANDBOX_VERSION` 3. It
+  carries the identity, the writable root and `/build`, the empty
+  mounts, and whether the profile is governed unconditionally, so
+  every fingerprint changed once, default profiles included. The
+  empty mounts absorbed into v3 rather than taking a v4, since they
+  folded in before this landed and nothing was wired to a cache, so no
+  live result was invalidated either way.
+- Settled containers.conf can't quietly undo a Podman profile's
+  namespaces, limits, mounts, or environment. farmd names private
+  PID, IPC, UTS, and cgroup namespaces,
+  `--cgroups` in both shapes, `--privileged=false`, the host
+  environment off on a local call, and the read-only root in both
+  shapes on argv, while the sealed pin clears the settled lists —
+  mounts and container environment included — with `[{append=false}]`,
+  since an empty list doesn't clear one that was appended to. That
+  moves default Podman argv once, which sandbox 3 pays for; Docker and
+  host argv didn't move. A planted-config test covers each key against
+  a real Podman. Seccomp stays the operator's settled runtime default,
+  so a box that settles `seccomp_profile="unconfined"` runs every job
+  that way, root setup included; settled `shm_size` and
+  `default_sysctls` are honoured too, with the memory cgroup still
+  bounding what shm can spend and the sysctls namespaced.
+
 ## [0.15.0] - 2026-12-15
 
 ### Added

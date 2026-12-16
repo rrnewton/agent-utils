@@ -29,6 +29,11 @@ fn profile() -> ProfileManifest {
         pids: 512,
         devices: vec![],
         capabilities: vec![],
+        identity: None,
+        build_mount: false,
+        empty_mounts: vec![],
+        writable_rootfs: false,
+        governed: false,
         seccomp: SeccompPolicy::runtime_default(),
         mode: RunMode::hermetic(),
     }
@@ -114,14 +119,15 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v2 / sandbox 2, recomputed by the independent encoder (first
-    // checked against the v1 vectors it replaces): the empty grant
-    // encodes count(0), count(0), "runtime-default", false, so the
-    // default fingerprint changed exactly once too.
-    assert_eq!(SANDBOX_VERSION, 2);
+    // v3 / sandbox 3, recomputed by the independent encoder (first
+    // checked against the v2 vectors it replaces, and again against
+    // the v3 vectors the empty mounts superseded before v3 landed):
+    // the default encodes no identity, three falses, and a zero
+    // empty-mount count, so its fingerprint changed exactly once too.
+    assert_eq!(SANDBOX_VERSION, 3);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "3283592a5c71414d2e35827ed5667c8f7cd18386dc1e2a5df2515cb77c024378"
+        "a2718965a9093292a02970eca31441c96e36ce5dec447110a40607651eb8b6a7"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -130,12 +136,34 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "a8d08d849e54f32192deaed19b2f946b42127f6527c33b323ebd23fa8b5de784",
+        "3e7bf106cfb595831bbe007906d65e22b67e089d0409c2051b18de56d0b1283a",
         "a device job can never inherit a non-device result"
+    );
+    let mut p = profile();
+    p.identity = Some(farmd::executor::Identity {
+        size: 65_536,
+        uid: 0,
+        gid: 0,
+    });
+    p.capabilities = vec!["SETUID".into(), "CHOWN".into()];
+    p.build_mount = true;
+    p.writable_rootfs = true;
+    p.governed = true;
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "9cb514ee40b0b1ee5e5f3165e0770c2d2719e0827b7ef124f612d9087cbe89db",
+        "an identity job can never inherit a keep-id result"
+    );
+    let mut p = profile();
+    p.empty_mounts = vec!["/test".into()];
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "7f44e184142cd985fa4b4f43a8bd6ff2b3eb9304e7d9a37523b3f9fc1d928733",
+        "a job with /test can never inherit a result run without it"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "1eeea49ef384a65ae436ec956b4c48d609e858a23a8b52a1a7065a7c3fb24985"
+        "cc743bec3d6e05140bf6be3c15b3865f06e5266c6c9b265178ad85fca5361638"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -293,7 +321,85 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
         (|p| p.devices = vec![kvm(), kvm()], "device-duplicate"),
         (
             |p| p.capabilities = vec!["SYS_ADMIN".into()],
-            "capabilities-unproven",
+            "capabilities-not-allowlisted",
+        ),
+        (
+            |p| {
+                p.identity = Some(farmd::executor::Identity {
+                    size: 65_536,
+                    uid: 0,
+                    gid: 0,
+                })
+            },
+            "identity-ungoverned-unproven",
+        ),
+        (
+            |p| p.writable_rootfs = true,
+            "writable-rootfs-without-identity",
+        ),
+        (
+            |p| {
+                p.build_mount = true;
+                p.executor = "docker".into();
+            },
+            "build-mount-executor-unproven",
+        ),
+        // The executor's shared check verbatim, so an unlisted,
+        // duplicated, over-long, or wrong-executor empty mount has no
+        // hash under a manifest-only promise.
+        (
+            |p| p.empty_mounts = vec!["/etc".into()],
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            |p| p.empty_mounts = vec!["/test/".into()],
+            "empty-mount-not-allowlisted",
+        ),
+        (
+            |p| p.empty_mounts = vec!["/test".into(), "/test".into()],
+            "empty-mount-duplicate",
+        ),
+        (
+            |p| p.empty_mounts = vec!["/test".to_string(); 5],
+            "empty-mount-too-many",
+        ),
+        (
+            |p| {
+                p.empty_mounts = vec!["/test".into()];
+                p.executor = "docker".into();
+            },
+            "empty-mount-executor-unproven",
+        ),
+        // Governed on its own, with no device or identity riding
+        // along to refuse it first: the manifest must not hash a
+        // shape the executor refuses.
+        (
+            |p| {
+                p.governed = true;
+                p.executor = "docker".into();
+            },
+            "governor-container-nesting-unproven",
+        ),
+        (
+            |p| {
+                p.governed = true;
+                p.network = "egress".into();
+            },
+            "governor-container-network-unproven",
+        ),
+        (
+            |p| {
+                p.governed = true;
+                p.network = "host".into();
+            },
+            "governor-container-network-unproven",
+        ),
+        (
+            |p| {
+                p.governed = true;
+                p.network = "re-gateway".into();
+            },
+            "governor-container-network-unproven",
         ),
         (
             |p| {
@@ -314,9 +420,10 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
             "seccomp-unproven",
         ),
         (|p| p.sandbox_version = 1, "bad-manifest"),
-        (|p| p.sandbox_version = 3, "bad-manifest"),
+        (|p| p.sandbox_version = 2, "bad-manifest"),
+        (|p| p.sandbox_version = 4, "bad-manifest"),
         (
-            |p| p.schema = "farmd/profile-manifest/v1".into(),
+            |p| p.schema = "farmd/profile-manifest/v2".into(),
             "bad-manifest",
         ),
     ] {
@@ -325,10 +432,33 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
         let e = p.fingerprint().unwrap_err();
         assert!(e.starts_with(why), "{why}: {e}");
     }
+    // The governed shape the executor does run still hashes, and
+    // apart from the ungoverned one.
+    let mut p = profile();
+    p.governed = true;
+    assert_ne!(p.fingerprint().unwrap(), profile().fingerprint().unwrap());
+    // An empty mount narrows neither the network nor the governor,
+    // so the governed, network-none shape hashes with one, apart
+    // from both the governed default and the ungoverned mount.
+    let mut q = p.clone();
+    q.empty_mounts = vec!["/test".into()];
+    assert_ne!(q.fingerprint().unwrap(), p.fingerprint().unwrap());
+    let mut r = profile();
+    r.empty_mounts = vec!["/test".into()];
+    assert_ne!(q.fingerprint().unwrap(), r.fingerprint().unwrap());
     // No serde default lets an old record hash under the new scheme.
     let mut v: serde_json::Value =
         serde_json::from_str(&serde_json::to_string(&profile()).unwrap()).unwrap();
-    for field in ["devices", "capabilities", "seccomp"] {
+    for field in [
+        "devices",
+        "capabilities",
+        "identity",
+        "build_mount",
+        "empty_mounts",
+        "writable_rootfs",
+        "governed",
+        "seccomp",
+    ] {
         let mut old = v.clone();
         old.as_object_mut().unwrap().remove(field);
         assert!(
