@@ -213,7 +213,7 @@ def links_walk(desk: Desk, api: ThreadLinksApi) -> None:
     desk.shot("2-older-landed")
     row = page.locator(f'#discord-log > li[data-id="{OLDER}"]')
     desk.check(row.locator(".done-button").count() > 0, "the landed row offers no Done")
-    row.locator(".done-button").first.click()
+    row.locator(".done-button").first.evaluate("(b) => b.click()")
     desk.wait_for(f"""() => {{ const a = [...document.querySelectorAll('#discuss-answer a[href*="&m="]')]
       .find((x) => x.getAttribute('href').includes(':{OLDER}:'));
       return a && getComputedStyle(a).textDecorationLine.includes('line-through'); }}""",

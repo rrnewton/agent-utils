@@ -13,7 +13,6 @@ drawn text, against what the old cap left.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import tempfile
 import threading
@@ -28,7 +27,7 @@ from offline_cache_browser import CHANNEL, OWNER_ID, TOKEN, FakeApi, Json, check
 from two_column_browser import Desk
 
 if TYPE_CHECKING:
-    from playwright.sync_api import BrowserType, Page, Route
+    from playwright.sync_api import BrowserType, Page
 
 
 AGENT_THREAD, HUMAN_THREAD = "spaces/A/threads/farm", "spaces/A/threads/queue"
@@ -44,7 +43,7 @@ class SnippetApi(FakeApi):
 
     def __init__(self) -> None:
         super().__init__()
-        def thread(tid, root_id, root=True):
+        def thread(tid: str, root_id: str, root: bool = True) -> dict[str, object]:
             return {"id": tid, "root_message_id": root_id, "is_root": root,
                     "reply_count": 2, "reply_count_exact": True}
         self.messages = [
@@ -101,7 +100,7 @@ def snippet_walk(desk: Desk, api: SnippetApi) -> None:
     human = page.evaluate(VISIBLE_JS, "203")
     desk.check(str(agent["text"]).startswith("The migration finished"),
                f"the agent snippet doesn't start with the message: {agent['text']!r}")
-    desk.check("ci-bot" not in str(agent["text"]) and "worker" not in str(agent["text"]),
+    desk.check("ci-bot" not in str(agent["text"]) and "[host-a" not in str(agent["text"]),
                f"the speaker or the tag survived: {agent['text']!r}")
     desk.check("ci-bot" in str(agent["label"]), "the label lost who is speaking")
     desk.check(str(human["text"]).startswith("alice: "),
@@ -139,71 +138,6 @@ def link_for(page: "Page", target: str) -> dict[str, object]:
         if f":{target}:" in str(one["href"]):
             return one
     raise AssertionError(f"no summary link to {target}: {links(page)}")
-
-
-def links_walk(desk: Desk, api: ThreadLinksApi) -> None:
-    page = desk.page
-    browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
-    desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0",
-                  "the channel did not open")
-    page.locator(f'#discord-log > li[data-id="{ROOT}"] .thread-badge').first.click()
-    desk.wait_for("() => !document.getElementById('thread-heading').hidden",
-                  "the thread did not open")
-    desk.settled()
-    held = desk.rows("discord-log")
-    desk.check(OLDER not in held and len(held) <= PAGE + 1,
-               f"fixture: the thread loaded {held}, so the older citation isn't older than the window")
-    if page.locator("#discuss-open").is_visible():
-        page.click("#discuss-open")
-    else:
-        page.click("#action-menu-open")
-        page.wait_for_selector("#discuss-menu-open", state="visible",
-                               timeout=browser_waits.HANG_BACKSTOP_MS)
-        page.click("#discuss-menu-open")
-    page.wait_for_selector("#discuss-panel", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
-    desk.wait_for("() => document.getElementById('discuss-answer').textContent.includes('Farm workers')",
-                  "the saved thread summary did not show")
-    if page.locator("#discuss-current-head .discuss-toggle").count():
-        page.locator("#discuss-current-head .discuss-toggle").click()
-        page.wait_for_function(
-            "() => [...document.querySelectorAll('#discuss-answer details')].every((d) => d.open)",
-            timeout=browser_waits.HANG_BACKSTOP_MS)
-    desk.settled()
-    own, read, older, recent = (link_for(page, t) for t in (OWN, READ_ONE, OLDER, RECENT))
-    desk.check("line-through" in str(own["line"]), f"the owner's link isn't crossed out: {own}")
-    desk.check(own["color"] != recent["color"], f"the owner's link is the ordinary colour: {own} vs {recent}")
-    desk.check("line-through" in str(read["line"]),
-               f"a read target's link isn't crossed out beside an unread one: {read}")
-    desk.check("line-through" not in str(older["line"]) and "line-through" not in str(recent["line"]),
-               f"an unread target's link is crossed out: {older} {recent}")
-    desk.shot("1-summary-in-thread")
-    desk.notes.append(f"the owner's link {own['color']} crossed out, the read one crossed out, "
-                      f"the unread ones plain ({recent['color']})")
-
-    page.evaluate(f"""() => [...document.querySelectorAll('#discuss-answer a[href*="&m="]')]
-      .find((x) => x.getAttribute('href').includes(':{OLDER}:')).click()""")
-    desk.wait_for(f"""() => {{ const r = document.querySelector('#discord-log > li[data-id="{OLDER}"]');
-      if (!r) return false; const b = r.getBoundingClientRect();
-      return b.bottom > 0 && b.top < innerHeight; }}""",
-                  "the older citation never landed in the thread")
-    desk.settled()
-    place = page.evaluate("""() => ({view: document.getElementById('thread-select').value,
-      heading: !document.getElementById('thread-heading').hidden,
-      panel: !document.getElementById('discuss-panel').hidden,
-      summary: document.getElementById('discuss-answer').textContent.includes('Farm workers')})""")
-    desk.check(place == {"view": f"thread:{THREAD}", "heading": True, "panel": True, "summary": True},
-               f"the jump left the thread or took the summary away: {place}")
-    desk.shot("2-older-landed")
-    row = page.locator(f'#discord-log > li[data-id="{OLDER}"]')
-    desk.check(row.locator(".done-button").count() > 0, "the landed row offers no Done")
-    row.locator(".done-button").first.click()
-    desk.wait_for(f"""() => {{ const a = [...document.querySelectorAll('#discuss-answer a[href*="&m="]')]
-      .find((x) => x.getAttribute('href').includes(':{OLDER}:'));
-      return a && getComputedStyle(a).textDecorationLine.includes('line-through'); }}""",
-                  "Done on the landed row didn't cross its summary link out")
-    desk.shot("3-done-crossed")
-    desk.notes.append("the citation older than the window landed in the thread with the summary "
-                      "standing, and Done crossed its link out live")
 
 
 def walk(chromium: "BrowserType", args: argparse.Namespace, label: str, width: int, height: int,

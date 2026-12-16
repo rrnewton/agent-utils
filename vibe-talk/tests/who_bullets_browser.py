@@ -45,7 +45,7 @@ def check(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def call(base: str, method: str, path: str, token: str, body=None):
+def call(base: str, method: str, path: str, token: str, body: dict[str, object] | None = None) -> object:
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(base + path, data=data, method=method)
     req.add_header("Authorization", f"Bearer {token}")
@@ -82,7 +82,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
     check(len(items) == 8, f"{label}: {len(items)} items, not eight agents: {items}")
     depths = [one["depth"] for one in items]
     check(depths == [1, 2, 3, 3, 4, 4, 2, 3], f"{label}: depths {depths}: {items}")
-    lefts = {}
+    lefts: dict[int, int] = {}
     for one in items:
         lefts.setdefault(one["depth"], one["left"])
     check(lefts[1] < lefts[2] < lefts[3] < lefts[4],
@@ -127,7 +127,7 @@ def main() -> int:
                 for label, width, height, scheme, touch in SIZES:
                     context = browser.new_context(
                         viewport={"width": width, "height": height}, has_touch=touch,
-                        is_mobile=touch, color_scheme=scheme)
+                        is_mobile=touch, color_scheme="light" if scheme == "light" else "dark")
                     browser_waits.hot_host_timeouts(context)
                     walk(context.new_page(), base, label, args.screenshots)
                     context.close()

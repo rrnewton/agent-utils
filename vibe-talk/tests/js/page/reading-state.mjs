@@ -2701,7 +2701,8 @@ test("`#2148`, `#3222`: THE COUNTS share a line, and the preview takes the whole
     "the row may wrap only when the viewport is genuinely too narrow");
   assert.match(cssBlock(".thread-reply-row > .thread-replies"), /flex:\s*none/);
   assert.match(cssBlock(".thread-reply-row > .thread-unread"), /flex:\s*none/);
-  assert.match(cssBlock(".thread-reply-row > .thread-unread-preview"), /flex:\s*1 1 100%/,\n    "the preview shares the counts' line, so the message gets whatever is left over");
+  assert.match(cssBlock(".thread-reply-row > .thread-unread-preview"), /flex:\s*1 1 100%/,
+    "the preview shares the counts' line, so the message gets whatever is left over");
   assert.match(cssBlock(".thread-reply-row > .thread-unread-preview"), /min-width:\s*0/,
     "the preview cannot shrink below its words, so the counts would wrap instead");
   assert.match(cssBlock(".thread-unread-preview"), /text-overflow:\s*ellipsis/);
