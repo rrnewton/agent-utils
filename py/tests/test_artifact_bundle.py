@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import pytest
 from dagrun.io import dag_from_path
 from tests import adapter_cache, artifact_bundle
 
 
-def _spec(name: str = "tool", binaries: tuple[str, ...] = ("tool",)) -> adapter_cache.Spec:
-    return adapter_cache.Spec(name, (name,), binaries, ("build",), {})
+def _spec(name: str = "tool", binaries: tuple[str, ...] = ("tool",),
+          stamp_package: str | None = None) -> adapter_cache.Spec:
+    return adapter_cache.Spec(name, (name,), binaries, ("build",), {},
+                              stamp_package=stamp_package)
 
 
 def _bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str | None = "k") -> tuple[Path, Path]:
@@ -194,3 +198,77 @@ def test_executable_outside_the_target_exports_and_signals_nothing(
     assert {p.relative_to(bundle): p.read_bytes()
             for p in bundle.rglob("*") if p.is_file()} == delivered
     assert list(bundle.parent.iterdir()) == [bundle]
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(root), *args], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+def _checkout(root: Path) -> str:
+    """A real checkout around a delivered bundle, with the stamp table's tool row.
+
+    The cache key stays faked, as it is above, because what needs proving
+    here is the arrival: a bundle this checkout's key describes gets this
+    checkout's commit, and one that doesn't verify gets nothing.
+    """
+    files = {
+        "rs/Cargo.toml": "[workspace]\n",
+        "rs/Cargo.lock": "# lock\n",
+        "rs/build-stamp/inputs.tsv": "tool\ttool\trs/tool rs/build-stamp rs/Cargo.toml rs/Cargo.lock\n",
+        "rs/tool/src/lib.rs": "pub fn tool() {}\n",
+        ".gitignore": "rs/target/\n",
+    }
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "user.name", "test")
+    _git(root, "add", "-A")
+    _git(root, "commit", "-q", "-m", "initial")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def _fields(binary: Path) -> dict[str, str]:
+    stamp = binary.with_name(binary.name + ".provenance")
+    return dict(line.split("=", 1) for line in stamp.read_text().splitlines())
+
+
+def test_a_restore_into_a_fresh_target_stamps_the_current_commit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle, binary = _bundle(tmp_path, monkeypatch)
+    head = _checkout(tmp_path)
+    # The bundle itself carries no stamp, in its files or its manifest:
+    # one stored there would name the producer's commit, and the key
+    # leaves HEAD out precisely so unrelated commits share these bytes.
+    assert not list(bundle.rglob("*.provenance"))
+    assert "stamp" not in (bundle / "manifest.json").read_text()
+    target = tmp_path / "rs/target/x"
+    shutil.rmtree(target)  # a consumer that has never built anything
+    restored = artifact_bundle.restore("a", _spec(stamp_package="tool"), target, root=tmp_path)
+    assert restored == {"tool": binary}
+    assert _fields(binary)["git_head"] == head
+    assert _fields(binary)["dirty"] == "0"
+    assert _fields(binary)["binary_sha256"] == hashlib.sha256(binary.read_bytes()).hexdigest()
+    (tmp_path / "NOTES.txt").write_text("no input of tool\n")
+    _git(tmp_path, "add", "-A")
+    _git(tmp_path, "commit", "-q", "-m", "unrelated")
+    shutil.rmtree(target)
+    assert artifact_bundle.restore("a", _spec(stamp_package="tool"), target, root=tmp_path)
+    assert _fields(binary)["git_head"] == _git(tmp_path, "rev-parse", "HEAD") != head
+
+
+def test_a_bundle_that_doesnt_hash_as_recorded_stamps_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bundle, binary = _bundle(tmp_path, monkeypatch)
+    _checkout(tmp_path)
+    next((bundle / "files").iterdir()).write_bytes(b"tampered!!")
+    target = tmp_path / "rs/target/x"
+    shutil.rmtree(target)
+    assert artifact_bundle.restore(
+        "a", _spec(stamp_package="tool"), target, root=tmp_path) is None
+    assert not binary.exists()
+    assert not binary.with_name("tool.provenance").exists()

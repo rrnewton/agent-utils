@@ -1687,13 +1687,18 @@ release.
 
 Identify a tool by the revision it was built from, never by a hash of its binary: two builds of
 one revision on different hosts are not byte-identical, so binary hashes never match. merge-queue
-records its own revision at build time and prints it as the second line of `--version`
-(`commit <sha>`, with ` (dirty)` after it when the build had uncommitted changes):
-- A build inside a Git checkout records that checkout's `HEAD`. It is dirty when this crate, its
-  path dependency, or the workspace manifest or lock file has uncommitted or untracked changes.
+prints its own revision as the second line of `--version` (`commit <sha>`, with ` (dirty)`
+after it when the build had uncommitted changes):
+- A checkout build carries the revision in a hash-bound stamp beside the executable, so an
+  unrelated commit doesn't recompile the crate for its commit line. Build with
+  `python3 scripts/build_stamped.py merge-queue`, which runs Cargo first and then stamps the
+  exact `HEAD`, dirty when this crate, its path dependencies, or the workspace manifest or lock
+  file has uncommitted or untracked changes. Copy the `.provenance` stamp beside the binary when
+  it travels; the binary hashes itself before believing the stamp, so a stamp left under a
+  different build reads as no revision.
 - A build outside a checkout (from an archive) records nothing unless the builder sets
   `MERGE_QUEUE_SOURCE_COMMIT` (the full commit) and optionally `MERGE_QUEUE_SOURCE_DIRTY` (`0` or
-  `1`).
+  `1`), which the build script embeds instead.
 
 A binary that recorded no revision, or a dirty one, cannot be matched. A queue host with such a
 binary publishes nothing: `compare` mode runs with donors off and a warning, and `decide` mode

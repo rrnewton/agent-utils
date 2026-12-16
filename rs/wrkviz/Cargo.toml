@@ -1,6 +1,6 @@
 [package]
 name = "wrkviz"
-version = "0.1.4"
+version = "0.1.5"
 description = "Durable agent-team timeline archives: the Rust edition, growing subcommand by subcommand behind the wrkviz CLI"
 publish = false
 edition.workspace = true
@@ -10,6 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+build-stamp = { version = "0.1.0", path = "../build-stamp" }
 agent-harness = { version = "0.1.0", path = "../agent-harness" }
 regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }

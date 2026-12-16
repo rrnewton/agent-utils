@@ -397,6 +397,18 @@ steps:
   # #2340: the content-keyed host cache the three adapter helpers (agentctl, wrkslots, wrkviz)
   # share; its manifest entry names those components as reverse dependencies, so a change to
   # the cache also runs the differentials that use it.
+  # #3199: the stamped checkout build and the input table behind its dirty flag; the
+  # manifest entry names every stamped tool as a reverse dependency.
+  - group: build-stamp
+    job: test
+    desc: the stamped build script's refusal, dirty-flag and input-table tests
+    cmd: python3 scripts/run_component_tests.py --component build-stamp -- -q
+    jobs_flag: ""
+    labels: [validation-workspace, validation-python-component-tests, component-build-stamp]
+    timeout: 1800
+    cpu_timeout: 300
+    hint: *python_test_hint
+
   - group: validation-adapters
     job: test
     desc: the validation adapter executable cache's key, verification, publish and prune tests

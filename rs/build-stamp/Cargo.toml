@@ -1,0 +1,22 @@
+[package]
+name = "build-stamp"
+version = "0.1.0"
+description = "Exact source revision for a binary, read from a hash-bound stamp beside it instead of compiled in"
+readme = "README.md"
+keywords = ["provenance", "version", "build", "revision"]
+categories = ["development-tools::build-utils"]
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+sha2 = "0.10"
+
+[lib]
+name = "build_stamp"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

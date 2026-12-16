@@ -19,7 +19,10 @@ current.
 
 When the build's inputs are committed and match an earlier build on this host,
 the executable comes from the content-keyed cache in ``tests.adapter_cache``
-without running Cargo (#2340).
+without running Cargo (#2340). However it arrives — a bundle, the cache, or
+Cargo — it carries this checkout's provenance stamp beside it, since the
+binary reads its commit from there and the cache key deliberately leaves
+HEAD out.
 """
 
 from __future__ import annotations
@@ -49,6 +52,7 @@ def _spec(env: dict[str, str] | None = None) -> adapter_cache.Spec:
         binaries=("wrkvizd",),
         cargo_args=("build", "--release", "--locked", "-p", "wrkviz", "--bin", "wrkvizd"),
         env=env,
+        stamp_package="wrkviz",
     )
 
 

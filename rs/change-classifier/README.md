@@ -6,7 +6,7 @@ nothing to go on), with the components it touches and each path's class. Test se
 merge queue share it, so both read the same buckets.
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p change-classifier
+python3 scripts/build_stamped.py change-classifier
 change-classify classify --policy ci/test-footprints.json --base origin/main
 change-classify check-vectors      # the golden glob and rule-order contract
 ```

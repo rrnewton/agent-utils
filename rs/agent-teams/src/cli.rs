@@ -298,7 +298,10 @@ fn run_inner(args: &[String]) -> Result<i32, DataError> {
                 println!(
                     "agent-teams {}\ncommit {}",
                     env!("CARGO_PKG_VERSION"),
-                    option_env!("AGENT_TEAMS_BUILD_COMMIT").unwrap_or("unknown")
+                    build_stamp::commit_text(
+                        option_env!("AGENT_TEAMS_BUILD_COMMIT"),
+                        option_env!("AGENT_TEAMS_BUILD_DIRTY")
+                    )
                 );
                 return Ok(0);
             }

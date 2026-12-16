@@ -71,3 +71,14 @@ steps:
     timeout: 9600
     cpu_timeout: 1200
     hint: *rust_package_hint
+
+  - group: rust
+    job: build-stamp
+    desc: package and smoke the build-stamp Rust crate the stamped tools depend on
+    cmd: python3 scripts/check_rust_packages.py --crate build-stamp
+    jobs_flag: ""
+    jobs_env: CARGO_BUILD_JOBS
+    labels: [validation-packages, validation-rust-packages, component-build-stamp]
+    timeout: 9600
+    cpu_timeout: 1200
+    hint: *rust_package_hint

@@ -32,7 +32,7 @@ for Codex); without one the tool says so and still reports local tokens.
 ## Install
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p agent-usage
+python3 scripts/build_stamped.py agent-usage
 install -m 0755 rs/target/release/agent-usage ~/bin/agent-usage
 ```
 

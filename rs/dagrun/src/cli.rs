@@ -5282,7 +5282,10 @@ fn run_inner(argv: &[String]) -> i32 {
         "--version" => {
             println!(
                 "{PROG} {VERSION}\ncommit {}",
-                option_env!("DAGRUN_BUILD_COMMIT").unwrap_or("unknown")
+                build_stamp::commit_text(
+                    option_env!("DAGRUN_BUILD_COMMIT"),
+                    option_env!("DAGRUN_BUILD_DIRTY")
+                )
             );
             0
         }

@@ -30,7 +30,7 @@ Build it in the agent-utils checkout, and copy `rs/target/release/gh-paced`
 into a directory on your `PATH` if you want to call it by name elsewhere:
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p gh-paced
+python3 scripts/build_stamped.py gh-paced
 ```
 
 agent-utils' own tools that call GitHub find this build without an install

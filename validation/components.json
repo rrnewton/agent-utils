@@ -140,6 +140,32 @@
         "py/tests/test_tab_gardening.py"
       ]
     },
+    "build-stamp": {
+      "source_prefixes": [
+        "common/docs/build-stamp/",
+        "rs/build-stamp/",
+        "scripts/build_stamped.py"
+      ],
+      "reverse_dependencies": [
+        "agent-teams",
+        "agent-usage",
+        "change-classifier",
+        "dagrun",
+        "dirsize",
+        "gh-paced",
+        "herdr-run",
+        "local-ci-hub",
+        "merge-queue",
+        "planner",
+        "repository-infrastructure",
+        "tick-hub",
+        "wrkslots",
+        "wrkviz"
+      ],
+      "test_files": [
+        "py/tests/test_build_stamped.py"
+      ]
+    },
     "change-classifier": {
       "source_prefixes": [
         "common/docs/change-classifier/",

@@ -1,6 +1,6 @@
 [package]
 name = "wrkslotsd"
-version = "0.17.0"
+version = "0.17.1"
 description = "Read-only observer and disposable index for hash-linked slot event logs"
 publish = false
 edition.workspace = true
@@ -10,6 +10,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+build-stamp = { version = "0.1.0", path = "../build-stamp" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"

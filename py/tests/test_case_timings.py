@@ -15,6 +15,7 @@ fixtures cannot drift from what the runners actually print.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -708,3 +709,153 @@ def test_run_cargo_tags_a_target_dir_parent_it_creates(tmp_path: Path) -> None:
     existing.mkdir()
     case_timings._tag_created_target_parent(["--target-dir", str(existing / "validation-tests")])
     assert list(existing.iterdir()) == []
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"},
+    ).stdout.strip()
+
+
+def _stamped_cargo(
+    tmp_path: Path, name: str = "repo", *, donors: int = 1
+) -> tuple[Path, Path, dict[str, Path], Path]:
+    """A checkout and a fake Cargo reporting a donor beside its tests.
+
+    The binary's unit test shares the donor's target name and manifest,
+    as Cargo really reports it, and a dependency's test rides along in
+    the same stream. Each test binary records what stamps it saw, so a
+    stamp that landed after the first ``--list`` can't pass for one that
+    landed before it.
+    """
+    repo = tmp_path / name
+    files = {
+        "rs/Cargo.toml": "[workspace]\n",
+        "rs/Cargo.lock": "# lock\n",
+        "rs/build-stamp/inputs.tsv": (
+            "tool\ttool\trs/tool rs/dep rs/build-stamp rs/Cargo.toml rs/Cargo.lock\n"
+        ),
+        "rs/tool/Cargo.toml": "[package]\nname = 'tool'\n",
+        "rs/tool/src/lib.rs": "pub fn tool() {}\n",
+        "rs/dep/Cargo.toml": "[package]\nname = 'dep'\n",
+        "rs/dep/src/lib.rs": "pub fn dep() {}\n",
+        ".gitignore": "rs/target/\n",
+    }
+    for relative, text in files.items():
+        (repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (repo / relative).write_text(text, encoding="utf-8")
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.invalid")
+    _git(repo, "config", "user.name", "test")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "initial")
+    release = repo / "rs/target/validation-tests/release"
+    paths = {
+        "donor": release / "tool",
+        "unit": release / "deps/tool-0123456789abcdef",
+        "cli": release / "deps/cli_donor-0123456789abcdef",
+        "dep": release / "deps/dep-0123456789abcdef",
+    }
+    log = repo / "runs.log"
+    stamps = " ".join(
+        f'"{paths[key]}.provenance"' for key in ("donor", "unit", "cli")
+    )
+    for key, path in paths.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if key == "donor":
+            path.write_text("#!/bin/sh\necho donor\n", encoding="utf-8")
+        else:
+            path.write_text(
+                "#!/bin/sh\n"
+                f'for stamp in {stamps}; do [ -f "$stamp" ] || echo "missing $stamp" >> "{log}"; done\n'
+                f'echo "ran {key} $1" >> "{log}"\n'
+                'if [ "$1" = "--list" ]; then echo "alpha: test"; exit 0; fi\n'
+                'echo \'{"type":"test","event":"started","name":"alpha"}\'\n'
+                'echo \'{"type":"test","event":"ok","name":"alpha"}\'\n',
+                encoding="utf-8",
+            )
+        path.chmod(0o755)
+    tool_manifest = str(repo / "rs/tool/Cargo.toml")
+    reported: list[dict[str, object]] = []
+
+    def artifact(
+        package: str, target: str, kind: list[str], manifest: str, test: bool, key: str
+    ) -> dict[str, object]:
+        return {
+            "reason": "compiler-artifact",
+            "package_id": f"{package} 0.1.0",
+            "manifest_path": manifest,
+            "target": {"name": target, "kind": kind},
+            "profile": {"test": test},
+            "executable": str(paths[key]),
+        }
+
+    reported.append(artifact("dep", "dep", ["lib"], str(repo / "rs/dep/Cargo.toml"), True, "dep"))
+    reported.append(artifact("tool", "tool", ["bin"], tool_manifest, True, "unit"))
+    reported.extend(
+        artifact("tool", "tool", ["bin"], tool_manifest, False, "donor")
+        for _ in range(donors)
+    )
+    reported.append(artifact("tool", "cli_donor", ["test"], tool_manifest, True, "cli"))
+    cargo = tmp_path / f"{name}-bin/cargo"
+    cargo.parent.mkdir(parents=True)
+    cargo.write_text(
+        "#!/bin/sh\n"
+        'for arg in "$@"; do if [ "$arg" = "--doc" ]; then exit 0; fi; done\n'
+        + "".join(
+            f"printf '%s\\n' '{json.dumps(item)}'\n" for item in reported
+        ),
+        encoding="utf-8",
+    )
+    cargo.chmod(0o755)
+    return repo, cargo, paths, log
+
+
+def test_run_cargo_stamps_the_donor_and_its_tests_before_any_of_them_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv(case_timings.TIMING_DIR_ENV, raising=False)
+    repo, cargo, paths, log = _stamped_cargo(tmp_path)
+    head = _git(repo, "rev-parse", "HEAD")
+    status = case_timings._run_cargo(
+        [str(cargo), "test"], gate="rust.tool.test",
+        stamp_package="tool", stamp_root=repo,
+    )
+    assert status == 0
+    # Real HEAD, hash-bound, on the donor and on both of the package's
+    # test binaries. A donor refuses to start without one (#3199), and
+    # no environment variable or test revision stands in for it.
+    for key in ("donor", "unit", "cli"):
+        stamp = paths[key].with_name(paths[key].name + ".provenance")
+        fields = dict(line.split("=", 1) for line in stamp.read_text().splitlines())
+        assert fields["git_head"] == head and fields["dirty"] == "0", key
+        assert fields["binary_sha256"] == hashlib.sha256(
+            paths[key].read_bytes()
+        ).hexdigest(), key
+    # The dependency's test describes other inputs, so it isn't stamped
+    # with this package's, even though the suite ran it.
+    assert not paths["dep"].with_name(paths["dep"].name + ".provenance").exists()
+    runs = log.read_text()
+    assert "missing" not in runs  # every stamp was there at the first --list
+    assert "ran dep --list" in runs and "ran cli --list" in runs
+    assert f"stamped 3 tool binar(ies) at commit {head}" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("donors", [0, 2])
+def test_run_cargo_without_one_donor_refuses_before_running_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], donors: int,
+) -> None:
+    monkeypatch.delenv(case_timings.TIMING_DIR_ENV, raising=False)
+    repo, cargo, paths, log = _stamped_cargo(tmp_path, donors=donors)
+    status = case_timings._run_cargo(
+        [str(cargo), "test"], gate="rust.tool.test",
+        stamp_package="tool", stamp_root=repo,
+    )
+    assert status == 1
+    assert f"Cargo reported {donors} non-test tool binaries" in capsys.readouterr().err
+    assert not log.exists()  # the refusal came before the first --list
+    assert not any(
+        path.with_name(path.name + ".provenance").exists() for path in paths.values()
+    )

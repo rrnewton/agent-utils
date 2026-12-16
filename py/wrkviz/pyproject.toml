@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wrkviz"
-version = "0.1.4"
+version = "0.1.5"
 description = "An agent timeline reconstruction, visualisation and summary tool: durable, multi-resolution timelines built from coordinator and subagent transcripts."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -1,29 +1,21 @@
-//! Records the source revision for `agent-usage --version` and the donor tool identity.
+//! Records a source revision a deliberate build named, for `agent-usage --version`.
 //!
-//! Builds of one revision are not byte-identical across hosts, so donors and the queue host
-//! compare the revision a binary was built from, never a hash of the binary. It comes from,
-//! in order:
+//! `AGENT_USAGE_SOURCE_COMMIT` (a 40-character lowercase hexadecimal Git commit) and
+//! `AGENT_USAGE_SOURCE_DIRTY` (`0` or `1`, which requires the commit) cover builds that have no
+//! checkout to stamp, such as one from an archive. A malformed value fails the build
+//! rather than publishing a revision nobody can match.
 //!
-//! - `AGENT_USAGE_SOURCE_COMMIT` (40-character lowercase hexadecimal Git commit) and
-//!   `AGENT_USAGE_SOURCE_DIRTY` (`0` or `1`, which requires the commit), for builds outside a
-//!   checkout such as one from an archive. A malformed value fails the build rather than
-//!   publishing a revision nobody can match.
-//! - Otherwise, when this crate's manifest is tracked by the Git checkout it is built in, that
-//!   checkout's `HEAD`, dirty when the build's own inputs (this crate, its path dependency
-//!   and the workspace manifest and lock file) have uncommitted or untracked changes.
-//!
-//! When neither is available (no Git, a packaged or vendored copy), the binary records no
-//! revision; it says so in `--version` and is refused as a donor tool.
+//! Nothing is read from Git here, and that's the point (#3199 head-provenance-stamping).
+//! A build script that watches HEAD makes every commit a rebuild of its package and
+//! everything above it, including commits that touch nothing this binary is built from.
+//! A checkout build gets its exact commit from the hash-bound stamp the builder leaves
+//! beside the executable, which `build_stamp` reads at runtime; builds stay reproducible
+//! either way, because nothing time-dependent is recorded.
 
 use std::env::{self, VarError};
-use std::path::Path;
-use std::process::Command;
 
 const SOURCE_COMMIT: &str = "AGENT_USAGE_SOURCE_COMMIT";
 const SOURCE_DIRTY: &str = "AGENT_USAGE_SOURCE_DIRTY";
-
-/// Paths, relative to this crate's directory, whose changes make a build dirty.
-const INPUTS: [&str; 3] = [".", "../Cargo.toml", "../Cargo.lock"];
 
 fn commit_hex(value: &str) -> bool {
     value.len() == 40
@@ -43,49 +35,6 @@ fn read(name: &str) -> Option<String> {
     }
 }
 
-/// Trimmed standard output of a successful `git` command run in `dir`.
-fn git(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-/// `HEAD` and the dirty flag of the checkout tracking this crate, with the files whose
-/// change must run this script again.
-fn from_git(dir: &Path) -> Option<(String, bool)> {
-    git(dir, &["ls-files", "--error-unmatch", "Cargo.toml"])?;
-    let commit = git(dir, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    if !commit_hex(&commit) {
-        return None;
-    }
-    let mut status = vec!["status", "--porcelain", "--untracked-files=all", "--"];
-    status.extend(INPUTS);
-    let dirty = !git(dir, &status)?.is_empty();
-    // A commit moves HEAD or the branch it names; an edit touches an input. A branch whose
-    // ref is packed has no file of its own until the next commit writes one, so its
-    // directory is watched; a missing path would rerun this script on every build.
-    let mut watched = vec![dir.join(git(dir, &["rev-parse", "--git-path", "HEAD"])?)];
-    if let Some(branch) = git(dir, &["symbolic-ref", "-q", "HEAD"]) {
-        let path = dir.join(git(dir, &["rev-parse", "--git-path", &branch])?);
-        watched.extend(path.parent().map(Path::to_path_buf));
-    }
-    watched.push(dir.join(git(dir, &["rev-parse", "--git-path", "packed-refs"])?));
-    for path in watched.iter().filter(|path| path.exists()) {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
-    for input in INPUTS {
-        println!("cargo:rerun-if-changed={}", dir.join(input).display());
-    }
-    Some((commit, dirty))
-}
-
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let commit = read(SOURCE_COMMIT);
@@ -100,24 +49,19 @@ fn main() {
             "{SOURCE_DIRTY} describes {SOURCE_COMMIT}; set both or neither"
         );
     }
-    let revision = match commit {
-        Some(commit) => {
-            assert!(
-                commit_hex(&commit),
-                "{SOURCE_COMMIT} must be a 40-character lowercase hexadecimal Git commit, got {commit:?}"
-            );
-            Some((commit, dirty.as_deref() == Some("1")))
-        }
-        None => {
-            let dir = env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-            from_git(Path::new(&dir))
-        }
-    };
-    if let Some((commit, dirty)) = revision {
+    if let Some(commit) = commit {
+        assert!(
+            commit_hex(&commit),
+            "{SOURCE_COMMIT} must be a 40-character lowercase hexadecimal Git commit, got {commit:?}"
+        );
         println!("cargo:rustc-env=AGENT_USAGE_BUILD_COMMIT={commit}");
         println!(
             "cargo:rustc-env=AGENT_USAGE_BUILD_DIRTY={}",
-            if dirty { "1" } else { "0" }
+            if dirty.as_deref() == Some("1") {
+                "1"
+            } else {
+                "0"
+            }
         );
     }
 }

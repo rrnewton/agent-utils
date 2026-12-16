@@ -75,8 +75,9 @@ def _run_launcher(
 def _build_sandbox(tmp_path: Path, *, stamped: bool = False) -> Path:
     """Create a dependency-free workspace that uses the repository's real launchers.
 
-    `stamped` also copies tick-hub's real build script, so the binary embeds the commit
-    and dirty flag its build saw exactly as a shipped tool does.
+    `stamped` also copies tick-hub's real build script, the stamp reader and the input
+    table, so the binary reports the commit and dirty flag beside it exactly as a
+    shipped tool does.
     """
     root = tmp_path / "au"
     common_bin = root / "common" / "bin"
@@ -103,13 +104,25 @@ def _build_sandbox(tmp_path: Path, *, stamped: bool = False) -> Path:
     (python_bin / "tick-hub").write_text("#!/bin/sh\necho PYTHON_FALLBACK_RAN\n")
     _chmod_x(python_bin / "tick-hub")
 
+    members = '"tick-hub", "build-stamp"' if stamped else '"tick-hub"'
     (root / "rs" / "Cargo.toml").write_text(
-        '[workspace]\nmembers = ["tick-hub"]\nresolver = "2"\n'
+        f"[workspace]\nmembers = [{members}]\nresolver = \"2\"\n"
+        '[workspace.package]\nedition = "2021"\nrust-version = "1.85"\n'
+        'license = "MIT"\nrepository = "https://example.invalid/au"\n'
+        'authors = ["Test"]\n[workspace.lints.rust]\nmissing_docs = "deny"\n'
     )
     (crate / "Cargo.toml").write_text(
         '[package]\nname = "tick-hub"\nversion = "0.1.0"\nedition = "2021"\n'
         '[lib]\nname = "tick_hub"\npath = "src/lib.rs"\n'
         '[[bin]]\nname = "tick-hub"\npath = "src/main.rs"\n'
+        + ('[dependencies]\nbuild-stamp = { path = "../build-stamp" }\n' if stamped else "")
+    )
+    commit = (
+        'build_stamp::revision(option_env!("TICK_HUB_BUILD_COMMIT"), '
+        'option_env!("TICK_HUB_BUILD_DIRTY"))'
+        '.map(|r| format!("{} {}", r.commit, u8::from(r.dirty)))'
+        '.unwrap_or_else(|| "unknown unknown".to_owned())'
+        if stamped else '"unknown unknown".to_owned()'
     )
     (source / "lib.rs").write_text('pub fn message() -> &\'static str { "v1" }\n')
     (source / "main.rs").write_text(
@@ -124,9 +137,7 @@ def _build_sandbox(tmp_path: Path, *, stamped: bool = False) -> Path:
         '    } else if std::env::var_os("AGENT_UTILS_TEST_PRINT_CWD").is_some() {\n'
         '        println!("{}", std::env::current_dir().unwrap().display());\n'
         '    } else if std::env::var_os("AGENT_UTILS_TEST_PRINT_COMMIT").is_some() {\n'
-        '        println!("{} {} {}", tick_hub::message(), '
-        'option_env!("TICK_HUB_BUILD_COMMIT").unwrap_or("unknown"), '
-        'option_env!("TICK_HUB_BUILD_DIRTY").unwrap_or("unknown"));\n'
+        '        println!("{} {}", tick_hub::message(), ' + commit + ');\n'
         "    } else {\n"
         '        println!("{}", tick_hub::message());\n'
         "    }\n"
@@ -134,6 +145,7 @@ def _build_sandbox(tmp_path: Path, *, stamped: bool = False) -> Path:
     )
     if stamped:
         shutil.copy2(AU_ROOT / "rs" / "tick-hub" / "build.rs", crate / "build.rs")
+        shutil.copytree(AU_ROOT / "rs" / "build-stamp", root / "rs" / "build-stamp")
     (root / ".gitignore").write_text(
         "/rs/target/\n/rs/.agent-utils-locks/\n/rs/.agent-utils-snapshots/\n"
     )
@@ -240,8 +252,8 @@ def test_fast_warm_path_skips_cargo_and_notices_pin_moves(
 
     Any rs/ dirt (tracked edit or untracked file), a replaced snapshot, or a HEAD move (a
     pinned submodule's pin moving) misses the fast path and re-verifies on the slow path.
-    The stamped build script makes HEAD a build input, so even a docs-only commit must
-    rebuild rather than restamp bytes that embed the old commit.
+    No build script reads Git, so a docs-only commit recompiles nothing: Cargo considers
+    the build, finds it fresh, and the stamp beside the same bytes moves to the new HEAD.
     """
     monkeypatch.delenv("TICK_HUB_SOURCE_COMMIT", raising=False)
     monkeypatch.delenv("TICK_HUB_SOURCE_DIRTY", raising=False)
@@ -249,8 +261,8 @@ def test_fast_warm_path_skips_cargo_and_notices_pin_moves(
     assert _run_launcher(root).stdout == "v1\n"
     _git_commit(root, "pin v1")
 
-    # The first committed call rebuilds -- the uncommitted build left no HEAD trigger --
-    # so the binary itself names the new commit, not just the stamp beside it.
+    # The first committed call takes the slow path, where Cargo considers the build and
+    # the stamp beside the binary learns the new commit.
     first_head = _git_stdout(root, "rev-parse", "HEAD")
     committed = _run_launcher(root, extra_env={"AGENT_UTILS_TEST_PRINT_COMMIT": "1"})
     assert committed.stdout == f"v1 {first_head} 0\n"
@@ -327,8 +339,8 @@ def test_fast_warm_path_skips_cargo_and_notices_pin_moves(
     extra.unlink()
     cargo_log.unlink()
 
-    # An uncommitted edit rebuilds; committing it (the pin move) rebuilds again, because
-    # the embedded commit and dirty flag changed; then warm is fast.
+    # An uncommitted edit rebuilds; committing it (the pin move) changes only the stamp,
+    # from dirty at the old HEAD to clean at the new one; then warm is fast.
     print_commit = {**logged_env, "AGENT_UTILS_TEST_PRINT_COMMIT": "1"}
     library = root / "rs" / "tick-hub" / "src" / "lib.rs"
     library.write_text('pub fn message() -> &\'static str { "v2" }\n')
@@ -345,9 +357,10 @@ def test_fast_warm_path_skips_cargo_and_notices_pin_moves(
     assert warm_v2.stdout == "v2\n"
     assert not cargo_log.exists()
 
-    # A docs-only commit leaves rs/ byte-identical, but the binary embeds HEAD. The
-    # launcher must run Cargo and publish the new commit, never restamp the old bytes;
-    # the call after that is fast again.
+    # A docs-only commit leaves rs/ byte-identical. The launcher still runs Cargo, because
+    # only Cargo can judge files embedded from outside rs/, but nothing recompiles: the
+    # same binary bytes get a stamp naming the new commit, and the call after is fast again.
+    binary_before_docs = target.read_bytes()
     (root / "NOTES.txt").write_text("unrelated\n")
     _git_commit(root, "docs only")
     docs_head = _git_stdout(root, "rev-parse", "HEAD")
@@ -358,6 +371,10 @@ def test_fast_warm_path_skips_cargo_and_notices_pin_moves(
     assert any(
         line.startswith("build ") for line in cargo_log.read_text().splitlines()
     ), cargo_log.read_text()
+    assert not any(
+        line.startswith("clean ") for line in cargo_log.read_text().splitlines()
+    ), cargo_log.read_text()
+    assert target.read_bytes() == binary_before_docs
     stamp = provenance.read_text()
     assert stamp.split("git_head=")[1].splitlines()[0] == docs_head
     cargo_log.unlink()
@@ -367,7 +384,7 @@ def test_fast_warm_path_skips_cargo_and_notices_pin_moves(
     assert "cache=verified" in warm_docs.stderr
     assert not cargo_log.exists()
 
-    # Provenance from the environment is a build input too: setting the source commit
+    # Provenance from the environment is a real build input: setting the source commit
     # and dirty flag rebuilds with those values, and removing them rebuilds back.
     env_commit = "1" * 40
     from_env = _run_launcher(

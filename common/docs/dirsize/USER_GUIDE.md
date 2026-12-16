@@ -19,7 +19,7 @@ copy `rs/target/release/dirsize` into a directory on your `PATH`:
 
 ```bash
 common/bin/dirsize quickstart
-cargo build --release --manifest-path rs/Cargo.toml -p dirsize
+python3 scripts/build_stamped.py dirsize
 ```
 
 There are no run-time dependencies and no configuration. `dirsize --help` and

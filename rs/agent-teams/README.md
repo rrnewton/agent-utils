@@ -3,7 +3,7 @@
 Message another team's coordinator, across hosts, exactly once.
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p agent-teams
+python3 scripts/build_stamped.py agent-teams
 agent-teams quickstart   # the operator documentation
 agent-teams check        # verify declarations, contacts and routes
 agent-teams send other-team --file msg.md

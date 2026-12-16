@@ -8,6 +8,7 @@ build writes the executable plus the dep-info and build-script output Cargo woul
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -21,6 +22,9 @@ import pytest
 from tests import adapter_cache
 from tests.adapter_cache import Spec
 
+# adapter_cache puts scripts/ on the path, where the stamping machinery lives.
+import build_stamped  # noqa: E402
+
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
@@ -29,6 +33,18 @@ def _git(repo: Path, *args: str) -> None:
 def _commit(repo: Path, message: str = "change") -> None:
     _git(repo, "add", "-A")
     _git(repo, "commit", "-q", "-m", message)
+
+
+def _head(repo: Path) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _fields(binary: Path) -> dict[str, str]:
+    stamp = binary.with_name(binary.name + ".provenance")
+    return dict(line.split("=", 1) for line in stamp.read_text().splitlines())
 
 
 @pytest.fixture
@@ -43,6 +59,9 @@ def repo(tmp_path: Path) -> Path:
         "rs/b/src/main.rs": "fn main() {}\n",
         "rs/c/Cargo.toml": "[package]\nname = 'c'\n",
         "rs/c/src/lib.rs": "pub fn c() {}\n",
+        "rs/build-stamp/inputs.tsv": (
+            "b\tb\trs/b rs/a rs/build-stamp py/extra.txt rs/Cargo.toml rs/Cargo.lock\n"
+        ),
         "py/extra.txt": "embedded\n",
         ".gitignore": "rs/target/\n",
     }
@@ -117,6 +136,12 @@ class FakeBuild:
 def _spec(**env: str) -> Spec:
     return Spec(name="b", packages=("b",), binaries=("b",),
                 cargo_args=("build", "--release", "--locked", "-p", "b"), env=env)
+
+
+def _stamped_spec(**env: str) -> Spec:
+    return Spec(name="b", packages=("b",), binaries=("b",),
+                cargo_args=("build", "--release", "--locked", "-p", "b"), env=env,
+                stamp_package="b")
 
 
 def _fetch(repo: Path, root: Path, build: FakeBuild, spec: Spec | None = None) -> dict[str, Path]:
@@ -220,7 +245,7 @@ def test_an_executable_holding_its_worktree_path_is_reused_only_there(
 
 
 class StampedBuild(FakeBuild):
-    """A build script declaring B_SOURCE_COMMIT, as the #3064 stamps do."""
+    """A build script declaring B_SOURCE_COMMIT: provenance from the environment only."""
 
     def __call__(self) -> dict[str, Path]:
         built = super().__call__()
@@ -229,17 +254,131 @@ class StampedBuild(FakeBuild):
         return built
 
 
-def test_a_commit_stamped_executable_is_not_reused_at_another_commit(
+def test_an_unrelated_commit_reuses_the_executable_but_a_named_commit_does_not(
     repo: Path, tmp_path: Path,
 ) -> None:
     root, build = tmp_path / "cache", StampedBuild(repo)
-    _fetch(repo, root, build)
-    _fetch(repo, root, build)
-    assert build.count == 1  # same commit: the stamp matches, so a hit
+    built = _fetch(repo, root, build, _stamped_spec())
+    first_head = _head(repo)
+    assert _fields(built["b"])["git_head"] == first_head
+    assert _fields(built["b"])["dirty"] == "0"
+    [entry] = _entries(root)
+    # The entry carries no stamp at all. One stored there would name the
+    # commit that happened to build the bytes, which is exactly the
+    # commit the next checkout must not inherit.
+    assert not (entry / "b.provenance").exists()
+    assert "stamp" not in (entry / "manifest.json").read_text()
     (repo / "unrelated.txt").write_text("no input of b\n")
     _commit(repo, "unrelated")
-    _fetch(repo, root, build)
-    assert build.count == 2  # identical inputs, but --version would name the old commit
+    hit = _fetch(repo, root, build, _stamped_spec())
+    # HEAD isn't a build input any more: the commit lives in the stamp beside the
+    # executable, so identical inputs are the same executable (#3199).
+    assert build.count == 1
+    assert hit["b"].read_bytes() == (entry / "b").read_bytes()
+    # Same bytes, new commit. The key came from this HEAD's own Git
+    # objects, so restamping the arrival is honest rather than hopeful.
+    assert _head(repo) != first_head
+    assert _fields(hit["b"])["git_head"] == _head(repo)
+    assert _fields(hit["b"])["dirty"] == "0"
+    assert _fields(hit["b"])["binary_sha256"] == hashlib.sha256(
+        hit["b"].read_bytes()
+    ).hexdigest()
+    _fetch(repo, root, build, _spec(B_SOURCE_COMMIT="1" * 40))
+    assert build.count == 2  # a commit the build itself named really is compiled in
+
+
+def test_a_dirty_or_uncached_build_is_stamped_before_it_returns(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, build = tmp_path / "cache", FakeBuild(repo)
+    (repo / "rs/a/src/lib.rs").write_text("pub fn dirty() {}\n")
+    built = _fetch(repo, root, build, _stamped_spec())
+    # No key, so nothing is published, and the binary Cargo just built
+    # here still names this checkout and admits the tree was dirty.
+    assert build.count == 1 and not list(root.glob("b/*/manifest.json"))
+    assert _fields(built["b"])["git_head"] == _head(repo)
+    assert _fields(built["b"])["dirty"] == "1"
+    (repo / "rs/a/src/lib.rs").write_text("pub fn a() {}\n")
+    monkeypatch.setattr(adapter_cache, "ROOT", None)
+    uncached = adapter_cache.fetch_or_build(_stamped_spec(), build, build.target, repo=repo)
+    assert build.count == 2
+    assert _fields(uncached["b"])["dirty"] == "0"
+    assert _fields(uncached["b"])["binary_sha256"] == hashlib.sha256(
+        uncached["b"].read_bytes()
+    ).hexdigest()
+
+
+def test_a_tree_that_moved_during_an_arrival_refuses_instead_of_rebuilding(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, build = tmp_path / "cache", FakeBuild(repo)
+    built = _fetch(repo, root, build, _stamped_spec())
+    real_place = adapter_cache._place
+
+    def place_then_edit(
+        spec: Spec, entry: Path, target_dir: Path,
+    ) -> tuple[dict[str, Path], dict[str, str]] | None:
+        placed = real_place(spec, entry, target_dir)
+        (repo / "rs/b/src/main.rs").write_text("fn main() { /* raced */ }\n")
+        return placed
+
+    monkeypatch.setattr(adapter_cache, "_place", place_then_edit)
+    with pytest.raises(build_stamped.Refusal, match="moved during the build"):
+        _fetch(repo, root, build, _stamped_spec())
+    # The cache didn't fail here, the proof did, so nothing quietly
+    # rebuilt over the race and no older stamp survived it.
+    assert build.count == 1
+    assert not built["b"].with_name("b.provenance").exists()
+
+    def racing() -> dict[str, Path]:
+        made = build()
+        (repo / "rs/a/src/lib.rs").write_text("pub fn raced() {}\n")
+        return made
+
+    with pytest.raises(build_stamped.Refusal, match="moved during the build"):
+        adapter_cache.fetch_or_build(_stamped_spec(), racing, build.target, repo=repo, root=root)
+    assert not built["b"].with_name("b.provenance").exists()
+
+
+def test_bytes_that_no_longer_hash_as_recorded_are_not_stamped(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, build = tmp_path / "cache", FakeBuild(repo)
+    built = _fetch(repo, root, build, _stamped_spec())
+    real_place = adapter_cache._place
+
+    def place_then_tamper(
+        spec: Spec, entry: Path, target_dir: Path,
+    ) -> tuple[dict[str, Path], dict[str, str]] | None:
+        placed = real_place(spec, entry, target_dir)
+        assert placed is not None
+        placed[0]["b"].write_text("#!/bin/sh\necho tampered\n")
+        return placed
+
+    monkeypatch.setattr(adapter_cache, "_place", place_then_tamper)
+    with pytest.raises(build_stamped.Refusal, match="doesn't hash as recorded"):
+        _fetch(repo, root, build, _stamped_spec())
+    assert build.count == 1
+    assert not built["b"].with_name("b.provenance").exists()
+
+
+def test_a_checkout_without_a_head_gets_no_stamp_and_loses_the_stale_one(
+    tmp_path: Path,
+) -> None:
+    bare = tmp_path / "bare"
+    (bare / "rs/build-stamp").mkdir(parents=True)
+    (bare / "rs/build-stamp/inputs.tsv").write_text(
+        "b\tb\trs/b rs/build-stamp rs/Cargo.toml rs/Cargo.lock\n"
+    )
+    (bare / "rs/b/src").mkdir(parents=True)
+    (bare / "rs/b/src/main.rs").write_text("fn main() {}\n")
+    _git(bare, "init", "-q")
+    build = FakeBuild(bare)
+    stale = build.target / "release/b.provenance"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("a stamp from some other checkout\n")
+    built = _fetch(bare, tmp_path / "cache", build, _stamped_spec())
+    assert built["b"].is_file() and not stale.exists()
 
 
 def test_the_worktree_path_scan_is_conservative(repo: Path, tmp_path: Path) -> None:

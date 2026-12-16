@@ -75,6 +75,7 @@ DEFAULT_MANIFEST = REPO_ROOT / "validation" / "components.json"
 EXPECTED_COMPONENTS = frozenset(
     {
         "agentctl",
+        "build-stamp",
         "agent-teams",
         "change-classifier",
         "agent-usage",

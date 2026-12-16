@@ -670,24 +670,104 @@ def _sha256_file(path: str) -> str:
     return digest.hexdigest()
 
 
-def _read_provenance(path: str) -> tuple[str, str] | None:
+@dataclass(frozen=True)
+class _Provenance:
+    """One launcher stamp: the exact bytes read, and the fields those bytes name.
+
+    The snapshot carries ``raw`` itself rather than a second read of the
+    file, because the launcher's target is mutable and only the bytes
+    that were parsed and checked here may travel beside the copy.
+    """
+
+    raw: bytes
+    source_fp: str
+    binary_sha256: str
+    git_head: str
+    dirty: str
+
+
+def _read_provenance(path: str) -> _Provenance | None:
     try:
-        lines = Path(path).read_text(encoding="utf-8").splitlines()
+        raw = Path(path).read_bytes()
+        lines = raw.decode("utf-8").splitlines()
     except (OSError, UnicodeError):
         return None
-    source_values = [line.removeprefix("source_fp=") for line in lines if line.startswith("source_fp=")]
-    binary_values = [
-        line.removeprefix("binary_sha256=")
-        for line in lines
-        if line.startswith("binary_sha256=")
-    ]
-    if len(source_values) != 1 or len(binary_values) != 1:
-        return None
-    if not re.fullmatch(r"[0-9a-f]{64}", source_values[0]) or not re.fullmatch(
-        r"[0-9a-f]{64}", binary_values[0]
+    fields: dict[str, str] = {}
+    for name in ("source_fp", "binary_sha256", "git_head", "dirty"):
+        values = [
+            line.removeprefix(f"{name}=") for line in lines if line.startswith(f"{name}=")
+        ]
+        if len(values) != 1:
+            return None
+        fields[name] = values[0]
+    if not re.fullmatch(r"[0-9a-f]{64}", fields["source_fp"]) or not re.fullmatch(
+        r"[0-9a-f]{64}", fields["binary_sha256"]
     ):
         return None
-    return source_values[0], binary_values[0]
+    # The launcher stamps a commit with its dirty flag, or neither when the
+    # checkout has no HEAD to name. Half of that pair is a stamp nothing
+    # here wrote, so it reads as no stamp at all.
+    if fields["git_head"]:
+        if not re.fullmatch(r"[0-9a-f]{40,64}", fields["git_head"]) or fields["dirty"] not in (
+            "0",
+            "1",
+        ):
+            return None
+    elif fields["dirty"]:
+        return None
+    return _Provenance(
+        raw, fields["source_fp"], fields["binary_sha256"], fields["git_head"], fields["dirty"]
+    )
+
+
+#: The Git pointers ``rs/bin/cargo-runner`` drops before any verdict about this checkout.
+_GIT_POINTER_ENV = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_PREFIX", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM",
+})
+
+
+def _checkout_head() -> str | None:
+    """The commit HEAD names, in the launcher's own terms, or ``None``.
+
+    ``rs/bin/cargo-runner`` stamps an empty ``git_head`` whenever Git is
+    missing, HEAD doesn't resolve to a commit, or the answer isn't a
+    commit id. This reader has to draw the line in exactly the same
+    place, or it would retry forever over a stamp the launcher considers
+    finished. That includes the launcher's environment: it drops every
+    repository, index and config pointer a caller inside a Git hook or
+    wrapper may export, because git discovery from the checkout is the
+    only authority either side may use. Keeping ``GIT_DIR`` here would
+    let a caller point this reader at another repository, and the copy
+    would then be judged against a HEAD the stamp never described.
+    """
+    environment = {
+        name: value
+        for name, value in os.environ.items()
+        if name not in _GIT_POINTER_ENV
+        and not name.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))
+    }
+    environment["GIT_OPTIONAL_LOCKS"] = "0"
+    try:
+        result = subprocess.run(
+            ["git", "-C", REPO_ROOT, "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env=environment,
+        )
+    except OSError:
+        return None
+    head = result.stdout.strip()
+    return head if result.returncode == 0 and re.fullmatch(r"[0-9a-f]{40,64}", head) else None
+
+
+def _head_matches(stamped: str, current: str | None) -> bool:
+    """Whether a stamp's commit is the checkout's, absence included."""
+    return stamped == (current or "")
 
 
 def rs_command(tool: str) -> list[str]:
@@ -730,7 +810,11 @@ def rs_command(tool: str) -> list[str]:
 
         # The launcher releases its lock before returning. Reacquire the same outside-target lock,
         # then revalidate source + provenance around a private copy. A concurrent clean or raw Cargo
-        # write either precedes this critical section or produces a hash mismatch and a retry.
+        # write either precedes this critical section or produces a hash mismatch and a retry. HEAD
+        # is revalidated beside the fingerprint, before and after: an unrelated commit leaves the
+        # source fingerprint alone, so the fingerprint by itself can't tell that the stamp now names
+        # a commit this checkout has moved past. A mismatch retries rather than copying, and the
+        # next launcher call takes its build branch and restamps the same bytes.
         with open(os.path.join(lock_root, "cache.lock"), "a+b") as lock_file:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
             provenance = _read_provenance(candidate_real + ".provenance")
@@ -742,14 +826,23 @@ def rs_command(tool: str) -> list[str]:
                 check=False,
                 timeout=30,
             )
+            head_before = _checkout_head()
             if provenance is None or source_before.returncode != 0:
                 last_error = "artifact or provenance disappeared before it could be copied"
                 continue
-            stamped_source, stamped_binary = provenance
+            if not _head_matches(provenance.git_head, head_before):
+                last_error = "the stamp names a commit other than this checkout's HEAD"
+                continue
             snapshot = tempfile.TemporaryDirectory(prefix=f"agent-utils-{tool}-")
             snapshot_path = os.path.join(snapshot.name, tool)
             try:
                 shutil.copy2(candidate_real, snapshot_path)
+                # The stamp travels with the binary, because the binary reads its commit from
+                # beside itself and a bare copy can only answer `unknown`. These are the bytes
+                # that were parsed above, never a second read of a file another build may have
+                # replaced since. Writing it here, before the checks below, means a failed
+                # attempt cleans the pair up together.
+                Path(snapshot_path + ".provenance").write_bytes(provenance.raw)
                 copied_binary = _sha256_file(snapshot_path)
             except OSError as exc:
                 snapshot.cleanup()
@@ -763,11 +856,13 @@ def rs_command(tool: str) -> list[str]:
                 check=False,
                 timeout=30,
             )
+            head_after = _checkout_head()
             if (
                 source_after.returncode == 0
-                and source_before.stdout.strip() == stamped_source
-                and source_after.stdout.strip() == stamped_source
-                and copied_binary == stamped_binary
+                and source_before.stdout.strip() == provenance.source_fp
+                and source_after.stdout.strip() == provenance.source_fp
+                and _head_matches(provenance.git_head, head_after)
+                and copied_binary == provenance.binary_sha256
                 and os.access(snapshot_path, os.X_OK)
             ):
                 _RUST_SNAPSHOTS.append(snapshot)

@@ -1,0 +1,23 @@
+# What each Rust package's binaries are built from, for provenance stamping (#3199).
+# Columns, tab-separated: package, its binaries (comma-separated), and the paths whose
+# uncommitted or untracked changes make a build dirty (space-separated, checkout-relative).
+# The paths are the package, its transitive path dependencies, every symlink target
+# under those paths (embedded guides and templates most of all, since git status on a
+# crate can't see an edit to the file its symlink names), files embedded directly from
+# outside the crate, and the workspace manifest and lock file. scripts/build_stamped.py
+# and rs/bin/cargo-runner both read this one table, and a test holds it against the
+# manifests and the symlinks, so neither can quietly leave the dirty flag behind.
+agent-teams	agent-teams	rs/agent-teams rs/agent-queue rs/build-stamp common/docs/agent-queue/README.md LICENSE common/docs/build-stamp/README.md rs/Cargo.toml rs/Cargo.lock
+agent-usage	agent-usage	rs/agent-usage rs/build-stamp common/docs/agent-usage/QUICKSTART.md common/docs/agent-usage/USER_GUIDE.md common/docs/build-stamp/README.md LICENSE rs/Cargo.toml rs/Cargo.lock
+agentctl	agentctl,herdr-agent,herdr-subagents	rs/agentctl rs/agent-harness rs/agent-queue rs/chat-subscription rs/chat-subscription-plugin rs/claude-stream-session rs/term-backend py/agentctl/README.md LICENSE py/agentctl/QUICKSTART.md skills/agentctl/SKILL.md py/agentctl/USER_GUIDE.md common/docs/agentctl/services.md common/docs/agent-harness/README.md common/docs/agent-queue/README.md common/docs/chat-subscription/README.md common/docs/chat-subscription-plugin/README.md common/docs/claude-stream-session/README.md common/docs/term-backend/README.md rs/Cargo.toml rs/Cargo.lock
+change-classifier	change-classify	rs/change-classifier rs/build-stamp common/docs/change-classifier/QUICKSTART.md common/docs/change-classifier/USER_GUIDE.md common/docs/build-stamp/README.md LICENSE rs/Cargo.toml rs/Cargo.lock
+dagrun	dagrun,cpuset-alloc	rs/dagrun rs/dagrun-model rs/testrun-core rs/build-stamp common/docs/dagrun/rendered/rust/README.md LICENSE common/docs/dagrun/rendered/rust/USER_GUIDE.md common/docs/dagrun-model/README.md common/docs/testrun-core/README.md common/docs/build-stamp/README.md rs/Cargo.toml rs/Cargo.lock
+dirsize	dirsize	rs/dirsize rs/build-stamp common/docs/dirsize/QUICKSTART.md common/docs/dirsize/USER_GUIDE.md common/docs/build-stamp/README.md LICENSE rs/Cargo.toml rs/Cargo.lock
+gh-paced	gh-paced	rs/gh-paced rs/build-stamp common/docs/gh-paced/QUICKSTART.md common/docs/gh-paced/USER_GUIDE.md common/docs/build-stamp/README.md LICENSE rs/Cargo.toml rs/Cargo.lock
+herdr-run	herdr-run	rs/herdr-run rs/build-stamp common/docs/herdr-run/rendered/rust/README.md LICENSE common/docs/herdr-run/QUICKSTART.md common/docs/herdr-run/rendered/rust/USER_GUIDE.md common/docs/herdr-run/CONFIG_TEMPLATE.yaml common/docs/build-stamp/README.md rs/Cargo.toml rs/Cargo.lock
+local-ci-hub	local-ci-hub	rs/local-ci-hub rs/build-stamp common/docs/build-stamp/README.md LICENSE rs/Cargo.toml rs/Cargo.lock
+merge-queue	merge-queue	rs/merge-queue rs/change-classifier rs/pr-landing-planner rs/build-stamp common/docs/merge-queue/QUICKSTART.md common/docs/merge-queue/USER_GUIDE.md common/docs/change-classifier/QUICKSTART.md common/docs/change-classifier/USER_GUIDE.md common/docs/pr-landing-planner/rendered/rust/README.md LICENSE common/docs/pr-landing-planner/rendered/rust/USER_GUIDE.md common/docs/build-stamp/README.md rs/Cargo.toml rs/Cargo.lock
+pr-landing-planner	pr-landing-planner	rs/pr-landing-planner rs/build-stamp common/docs/pr-landing-planner/rendered/rust/README.md LICENSE common/docs/pr-landing-planner/rendered/rust/USER_GUIDE.md common/docs/build-stamp/README.md rs/Cargo.toml rs/Cargo.lock
+tick-hub	tick-hub	rs/tick-hub rs/build-stamp common/docs/tick-hub/rendered/rust/README.md LICENSE common/docs/tick-hub/rendered/rust/USER_GUIDE.md common/docs/build-stamp/README.md rs/Cargo.toml rs/Cargo.lock
+wrkslotsd	wrkslotsd	rs/wrkslotsd rs/build-stamp common/docs/build-stamp/README.md LICENSE rs/Cargo.toml rs/Cargo.lock
+wrkviz	wrkvizd	rs/wrkviz rs/agent-harness rs/build-stamp py/wrkviz common/docs/wrkviz/USER_GUIDE.md common/docs/agent-harness/README.md LICENSE common/docs/build-stamp/README.md common/docs/wrkviz/README.md rs/Cargo.toml rs/Cargo.lock

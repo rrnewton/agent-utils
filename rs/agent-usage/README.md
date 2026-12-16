@@ -3,7 +3,7 @@
 Plan usage, reset times and burn rate for the Claude Code, Codex and Antigravity (`agy`) CLIs, without a model call.
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p agent-usage
+python3 scripts/build_stamped.py agent-usage
 agent-usage               # report (polls when the newest reading is over 2 minutes old)
 agent-usage --json        # for agents and scripts
 agent-usage daemon --detach   # 15-minute history for burn rates

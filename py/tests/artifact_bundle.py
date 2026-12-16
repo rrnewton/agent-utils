@@ -5,6 +5,12 @@ spec carries the adapter cache's own input key and learned index, so a
 consumer inherits its platform, toolchain, environment, closure, and
 worktree terms exactly. Any mismatch, disabled cache, dirty input, or
 missing git identity falls back to the cache or Cargo.
+
+The bundle doesn't carry a provenance stamp, for the same reason a cache
+entry doesn't: the stamp names the checkout the executable arrives in,
+not the one that built it (#3199 head-provenance-stamping). A spec that
+names a ``stamp_package`` gets stamped here once the bundle has matched
+this checkout's key and every file has hashed as recorded.
 """
 
 from __future__ import annotations
@@ -205,7 +211,11 @@ def restore(
     Every file verifies before any is placed, so a rejected bundle
     touches nothing; an I/O failure partway through placing can still
     leave earlier files in place, and the caller falls back either way.
+    A stamp refusal is the exception, as it is in the cache: the bundle
+    matched, so a tree that moved underneath it or bytes that no longer
+    hash as recorded raise rather than quietly rebuilding.
     """
+    before = adapter_cache.stamp_before(spec, root)
     source = bundle_dir(name, root)
     try:
         manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
@@ -261,4 +271,11 @@ def restore(
         except OSError:
             return None
         placed[binary] = destination
+    # Past every fallback above, holding the destinations to the hashes
+    # the manifest recorded: what arrived here is what this checkout's
+    # key describes, so this checkout's commit is the honest stamp.
+    adapter_cache.apply_stamp(
+        spec, root, before, placed,
+        {binary: expected for binary, _copied, _destination, expected in verified},
+    )
     return placed

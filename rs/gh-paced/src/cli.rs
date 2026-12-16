@@ -785,7 +785,10 @@ pub fn main(args: impl Iterator<Item = OsString>) -> i32 {
             println!(
                 "gh-paced {}\ncommit {}",
                 env!("CARGO_PKG_VERSION"),
-                option_env!("GH_PACED_BUILD_COMMIT").unwrap_or("unknown")
+                build_stamp::commit_text(
+                    option_env!("GH_PACED_BUILD_COMMIT"),
+                    option_env!("GH_PACED_BUILD_DIRTY")
+                )
             );
             return 0;
         }

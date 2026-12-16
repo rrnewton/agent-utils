@@ -514,7 +514,10 @@ where
                 output::stdout(&format!(
                     "herdr-run {}\ncommit {}\n",
                     env!("CARGO_PKG_VERSION"),
-                    option_env!("HERDR_RUN_BUILD_COMMIT").unwrap_or("unknown")
+                    build_stamp::commit_text(
+                        option_env!("HERDR_RUN_BUILD_COMMIT"),
+                        option_env!("HERDR_RUN_BUILD_DIRTY")
+                    )
                 ))?;
                 return Ok(ParseResult::Exit(0));
             }

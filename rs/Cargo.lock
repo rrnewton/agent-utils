@@ -23,9 +23,10 @@ dependencies = [
 
 [[package]]
 name = "agent-teams"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "agent-queue",
+ "build-stamp",
  "ed25519-dalek",
  "fs2",
  "libc",
@@ -36,8 +37,9 @@ dependencies = [
 
 [[package]]
 name = "agent-usage"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "build-stamp",
  "libc",
  "serde",
  "serde_json",
@@ -179,6 +181,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "build-stamp"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -223,8 +232,9 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "change-classifier"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "build-stamp",
  "clap",
  "serde",
  "serde_json",
@@ -452,8 +462,9 @@ dependencies = [
 
 [[package]]
 name = "dagrun"
-version = "0.21.0"
+version = "0.21.1"
 dependencies = [
+ "build-stamp",
  "dagrun-model",
  "libc",
  "serde",
@@ -500,8 +511,9 @@ dependencies = [
 
 [[package]]
 name = "dirsize"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "build-stamp",
  "clap",
  "libc",
  "serde",
@@ -704,8 +716,9 @@ dependencies = [
 
 [[package]]
 name = "gh-paced"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "build-stamp",
  "libc",
  "serde",
  "serde_json",
@@ -749,9 +762,10 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "herdr-run"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "base64",
+ "build-stamp",
  "fs2",
  "libc",
  "regex",
@@ -876,8 +890,9 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "local-ci-hub"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "build-stamp",
  "clap",
  "fs2",
  "libc",
@@ -904,8 +919,9 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "merge-queue"
-version = "0.1.4"
+version = "0.2.0"
 dependencies = [
+ "build-stamp",
  "change-classifier",
  "chrono",
  "clap",
@@ -1055,8 +1071,9 @@ dependencies = [
 
 [[package]]
 name = "pr-landing-planner"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
+ "build-stamp",
  "regex",
  "serde",
  "serde_json",
@@ -1559,8 +1576,9 @@ dependencies = [
 
 [[package]]
 name = "tick-hub"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
+ "build-stamp",
  "glob",
  "indexmap",
  "libc",
@@ -1951,8 +1969,9 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wrkslotsd"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
+ "build-stamp",
  "chrono",
  "clap",
  "libc",
@@ -1966,10 +1985,11 @@ dependencies = [
 
 [[package]]
 name = "wrkviz"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "agent-harness",
  "base64",
+ "build-stamp",
  "chrono",
  "chrono-tz",
  "ctrlc",

@@ -361,6 +361,19 @@ steps:
     cpu_timeout: 1200
     hint: *rust_test_hint
 
+  - group: build-stamp
+    job: test
+    desc: build-stamp Rust tests (the hash-bound stamp a binary reads its commit from)
+    cmd: >-
+      host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
+      python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      --target "$host_target" --target-dir rs/target/validation-tests -p build-stamp ${DAGRUN_EXTRA_ARGS}
+    cmdtype: cargo-test
+    labels: [validation-workspace, validation-rust-workspace-tests, component-build-stamp]
+    timeout: 600
+    cpu_timeout: 1200
+    hint: *rust_test_hint
+
   - group: change-classifier
     job: test
     desc: change-classifier Rust tests, including the golden glob and rule-order vectors
@@ -396,9 +409,14 @@ steps:
     # solo tests-alone) 4000 CPU-s needs about 1930 s wall, so 3600 keeps
     # starvation headroom without letting a real hang hold a gate slot
     # for 5+ hours.
+    # The suite spawns real donors, and a donor refuses to start without
+    # the commit it was built from (#3199 head-provenance-stamping), so
+    # the runner stamps the donor and the test binaries with this
+    # checkout's HEAD between Cargo's build and the first test. No
+    # environment variable and no test revision is involved.
     cmd: >-
       host_target="$(rustc -vV | sed -n 's/^host: //p')" && test -n "$host_target" &&
-      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
+      RUST_TEST_THREADS=4 python3 scripts/case_timings.py run-cargo --stamp-package merge-queue -- cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml
       --target "$host_target" --target-dir rs/target/validation-tests -p merge-queue ${DAGRUN_EXTRA_ARGS}
     cmdtype: cargo-test
     labels: [validation-workspace, validation-rust-workspace-tests, component-merge-queue]

@@ -24,9 +24,18 @@ The key is a SHA-256 over everything that decides the executable:
 - the worktree's own path, only for a build whose executable holds that path (learned the same
   way, per cache name). wrkvizd does: it finds a built gh-paced through
   ``env!("CARGO_MANIFEST_DIR")``, so an executable built in another worktree would look there.
-- ``HEAD``, only when a learned ``<TOOL>_SOURCE_COMMIT`` variable is unset: that build script
-  then stamps the checkout's commit into the executable, so an unrelated commit is a
-  different executable however identical the inputs above are.
+HEAD isn't in the key. No build script reads Git (#3199 head-provenance-stamping): a set
+``<TOOL>_SOURCE_COMMIT`` is keyed by value above, and an unset one means the commit lives
+in the stamp beside the executable, so an unrelated commit is the same executable. That
+stamp is never stored in an entry either, because it would name the commit that happened
+to build the bytes rather than this checkout's. A spec that names a ``stamp_package``
+gets the stamp written when the executable arrives here instead, through
+``scripts/build_stamped.py``: a hit has already been proven against this checkout (the
+key is computed from HEAD's own Git objects and refuses uncommitted inputs, and the copy
+hashes as the manifest recorded), a miss has just been built by Cargo, and either way a
+snapshot taken before anything else proves HEAD and the package's inputs didn't move in
+between. The dirty flag comes from the shared input table, so it can say dirty for a file
+the key doesn't cover; that's the conservative answer a hand build gives too.
 
 If any of those paths has uncommitted changes, including untracked files, there is no key: the
 helper builds exactly as before and nothing is published.
@@ -74,6 +83,14 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+# The stamping machinery lives with the other checkout scripts, and this
+# module is imported as ``tests.adapter_cache`` with only ``py/`` promised
+# on the path.
+if str(REPO_ROOT / "scripts") not in sys.path:
+    sys.path.append(str(REPO_ROOT / "scripts"))
+
+import build_stamped  # noqa: E402
+
 #: 2: entries record each executable's place in the target and a hit runs a copy there.
 VERSION = 2
 MANIFEST = "manifest.json"
@@ -115,13 +132,21 @@ def _note(message: str) -> None:
 
 @dataclass(frozen=True)
 class Spec:
-    """One cached build: the Cargo packages it builds and the executables it must produce."""
+    """One cached build: the Cargo packages it builds and the executables it must produce.
+
+    ``stamp_package`` names this build's row in ``rs/build-stamp/inputs.tsv``
+    when its executables should carry a provenance stamp for this checkout.
+    It stays out of the key document, the manifest and ``VERSION`` on
+    purpose: the stamp is written on arrival and names the receiving
+    checkout, so it isn't part of what the cached bytes are.
+    """
 
     name: str
     packages: tuple[str, ...]
     binaries: tuple[str, ...]
     cargo_args: tuple[str, ...]
     env: Mapping[str, str]
+    stamp_package: str | None = None
 
 
 @dataclass(frozen=True)
@@ -267,13 +292,6 @@ def inputs(
     if index["worktree_bound"]:
         # An executable that holds its build worktree's path is reused only in that worktree.
         document["worktree"] = str(repo.resolve())
-    if any(name.endswith("_SOURCE_COMMIT") and not spec.env.get(name)
-           for name in index["env"]):
-        # A build script declaring <TOOL>_SOURCE_COMMIT stamps HEAD into the
-        # executable when the variable is unset (#3064 semver-enforcement:
-        # --version's commit line), so identical inputs at another commit
-        # are a different executable; a set variable is keyed in "env".
-        document["head"] = _git(repo, "rev-parse", "HEAD").strip()
     digest = hashlib.sha256(json.dumps(document, sort_keys=True).encode()).hexdigest()
     return Inputs(key=digest, extras=tuple(extras))
 
@@ -284,6 +302,64 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def stamp_before(spec: Spec, repo: Path) -> tuple[str, bool, str] | None:
+    """The snapshot an arrival is stamped against, taken before anything else.
+
+    ``None`` means the spec asks for no stamp, or the checkout has no HEAD
+    to name. The arrival paths take this first, ahead of computing a key,
+    reading a bundle or running Cargo, so the window the stamp later
+    proves unmoved covers every proof in between.
+    """
+    if spec.stamp_package is None:
+        return None
+    return build_stamped.package_snapshot(repo, spec.stamp_package)
+
+
+def apply_stamp(
+    spec: Spec,
+    repo: Path,
+    before: tuple[str, bool, str] | None,
+    paths: Mapping[str, Path],
+    expected: Mapping[str, str] | None = None,
+) -> None:
+    """Stamp executables that have just arrived here, or refuse out loud.
+
+    ``expected`` carries the hashes a cache entry or a bundle recorded for
+    these bytes. They're checked again at the destination, right before
+    stamping, because placing a file and stamping it are two moments and
+    only the second one gets to name a commit. Callers run this outside
+    their broad cache-failure handlers: a refusal here means the tree
+    moved or the bytes aren't the proven ones, and quietly rebuilding
+    over that would hide exactly the race the stamp exists to catch.
+
+    Without a HEAD there's no honest commit, so the executables stay
+    unstamped and any stamp an earlier checkout left at the destination
+    goes, rather than being believed for bytes it never described.
+    """
+    if spec.stamp_package is None:
+        return
+    missing = [binary for binary in spec.binaries if binary not in paths]
+    if missing:
+        raise build_stamped.Refusal(
+            f"{spec.name}: no {', '.join(missing)} arrived to stamp"
+        )
+    binaries = [paths[binary] for binary in spec.binaries]
+    if before is None:
+        for path in binaries:
+            path.with_name(path.name + ".provenance").unlink(missing_ok=True)
+        return
+    if expected is not None:
+        for binary in spec.binaries:
+            if binary in paths and _sha256(paths[binary]) != expected.get(binary):
+                for path in binaries:
+                    path.with_name(path.name + ".provenance").unlink(missing_ok=True)
+                raise build_stamped.Refusal(
+                    f"{spec.name}: {binary} at {paths[binary]} doesn't hash as recorded, "
+                    "so nothing here can stamp it with this checkout's commit"
+                )
+    build_stamped.stamp_after_build(repo, spec.stamp_package, binaries, before)
 
 
 def _verified(spec: Spec, key: str, entry: Path) -> dict[str, Path] | None:
@@ -327,13 +403,14 @@ def lookup(spec: Spec, key: str, root: Path) -> dict[str, Path] | None:
     return found
 
 
-def place(spec: Spec, entry: Path, target_dir: Path) -> dict[str, Path] | None:
-    """Copy a verified entry's executables to where the build wrote them under ``target_dir``.
+def _place(
+    spec: Spec, entry: Path, target_dir: Path
+) -> tuple[dict[str, Path], dict[str, str]] | None:
+    """Place an entry's executables, with the hashes its manifest recorded for them.
 
-    Returns those paths, or ``None`` when the manifest names no place inside ``target_dir`` or a
-    copy does not hash as recorded. A file already there that hashes the same is kept. Each copy
-    is written beside its destination and renamed over it, so a process that runs the path sees
-    the old executable or the new one, never a partial file.
+    The hashes come back beside the paths so the caller can hold the
+    destination to them again at the moment it stamps, instead of
+    trusting that nothing replaced the file in between.
     """
     try:
         manifest: object = json.loads((entry / MANIFEST).read_text())
@@ -345,6 +422,7 @@ def place(spec: Spec, entry: Path, target_dir: Path) -> dict[str, Path] | None:
     if not isinstance(paths, dict) or not isinstance(hashes, dict):
         return None
     placed: dict[str, Path] = {}
+    recorded: dict[str, str] = {}
     for binary in spec.binaries:
         relative, expected = paths.get(binary), hashes.get(binary)
         if (
@@ -352,6 +430,7 @@ def place(spec: Spec, entry: Path, target_dir: Path) -> dict[str, Path] | None:
             or Path(relative).is_absolute() or ".." in Path(relative).parts
         ):
             return None
+        recorded[binary] = expected
         destination = target_dir / relative
         try:
             if os.access(destination, os.X_OK) and _sha256(destination) == expected:
@@ -374,7 +453,19 @@ def place(spec: Spec, entry: Path, target_dir: Path) -> dict[str, Path] | None:
             _note(f"{spec.name}: cannot place {binary} at {destination}: {error}")
             return None
         placed[binary] = destination
-    return placed
+    return placed, recorded
+
+
+def place(spec: Spec, entry: Path, target_dir: Path) -> dict[str, Path] | None:
+    """Copy a verified entry's executables to where the build wrote them under ``target_dir``.
+
+    Returns those paths, or ``None`` when the manifest names no place inside ``target_dir`` or a
+    copy does not hash as recorded. A file already there that hashes the same is kept. Each copy
+    is written beside its destination and renamed over it, so a process that runs the path sees
+    the old executable or the new one, never a partial file.
+    """
+    placed = _place(spec, entry, target_dir)
+    return None if placed is None else placed[0]
 
 
 def _embeds_worktree(executable: Path, repo: Path) -> bool:
@@ -680,8 +771,11 @@ def fetch_or_build(
 
     ``root`` defaults to :data:`ROOT` (``None`` there disables the cache). Any failure of the
     cache itself is reported and falls back to building; a failed build raises as before and
-    publishes nothing, and neither does a build during which HEAD moved.
+    publishes nothing, and neither does a build during which HEAD moved. A spec that names a
+    ``stamp_package`` is the one exception to falling back: its stamp refusal raises, since
+    the cache didn't fail there, the proof did.
     """
+    before = stamp_before(spec, repo)
     cache = ROOT if root is None else root
     keyed: Inputs | None = None
     head = ""
@@ -695,19 +789,29 @@ def fetch_or_build(
             keyed = None
             EVENTS.append(f"{spec.name} built (no key: {error})")
         if keyed is not None:
-            placed: dict[str, Path] | None = None
+            placed: tuple[dict[str, Path], dict[str, str]] | None = None
             try:
                 if lookup(spec, keyed.key, cache) is not None:
-                    placed = place(spec, cache / spec.name / keyed.key, target_dir)
+                    placed = _place(spec, cache / spec.name / keyed.key, target_dir)
                     if placed is None:
                         EVENTS.append(f"{spec.name} built (entry {keyed.key[:12]} not placed)")
             except Exception as error:  # noqa: BLE001 - the cache must never fail a build
                 EVENTS.append(f"{spec.name} built (entry not placed: {error})")
             if placed is not None:
+                # Out here, past the handler above: the key came from HEAD's
+                # own Git objects with no uncommitted inputs, and the copy
+                # hashed as recorded, so these bytes are this checkout's.
+                # Only the stamp can still refuse, and it must be heard.
+                apply_stamp(spec, repo, before, placed[0], placed[1])
                 EVENTS.append(f"{spec.name} hit {keyed.key[:12]}")
                 _note(EVENTS[-1])
-                return placed
+                return placed[0]
     built = build()
+    # Before publishing, and whether or not there's a cache or a key: a
+    # dirty tree and a disabled cache still return a binary Cargo just
+    # built here, and that binary gets this checkout's stamp like any
+    # other. The entry itself never carries one.
+    apply_stamp(spec, repo, before, built)
     if cache is not None and keyed is not None:
         outcome = "not published"
         try:

@@ -1,6 +1,6 @@
 [package]
 name = "agent-teams"
-version = "0.6.0"
+version = "0.6.1"
 description = "Message another team's coordinator, across hosts, exactly once"
 readme = "README.md"
 keywords = ["agents", "messaging", "coordination"]
@@ -13,6 +13,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+build-stamp = { version = "0.1.0", path = "../build-stamp" }
 agent-queue = { version = "0.1.0", path = "../agent-queue" }
 fs2 = "0.4"
 libc = "0.2"

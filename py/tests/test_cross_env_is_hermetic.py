@@ -1144,8 +1144,18 @@ def test_a_case_cannot_empty_the_editions_git_variables(tmp_path: Path) -> None:
     assert not ran.exists()
 
 
-def test_the_cross_harness_runs_git_only_to_create_a_case_repository() -> None:
-    """A fixture `git init` with the caller's environment would take the caller's template."""
+def test_the_cross_harness_runs_git_only_for_a_case_repository_and_the_checkout_head() -> None:
+    """Git creates case repositories, and reads this checkout's HEAD; it does nothing else.
+
+    A fixture `git init` with the caller's environment would take the caller's template, so
+    that one site gets the case Git environment. The second site arrived with provenance
+    stamping (#3199): the private snapshot of a Rust executable carries the launcher's
+    hash-bound stamp beside it, and only `git rev-parse` can say whether the commit that
+    stamp names is still this checkout's, since an unrelated commit leaves the source
+    fingerprint alone. It reads the harness's own checkout rather than any case, and it
+    drops the caller's Git pointers exactly as the launcher does. The constants of each
+    argument vector are pinned here, so a write can't later hide behind either site's name.
+    """
     import ast
 
     def runs_git(argument: ast.expr) -> bool:
@@ -1159,18 +1169,68 @@ def test_the_cross_harness_runs_git_only_to_create_a_case_repository() -> None:
             return first.id.endswith("SYSTEM_GIT")
         return isinstance(first, ast.Attribute) and first.attr.endswith("SYSTEM_GIT")
 
-    found: list[tuple[str, str]] = []
+    found: list[tuple[str, str, tuple[str, ...]]] = []
     for path in sorted((REPO_ROOT / "cross").glob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         functions = [node for node in ast.walk(tree)
                      if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and node.args and runs_git(node.args[0]):
+                assert isinstance(node.args[0], (ast.List, ast.Tuple))
                 enclosing = [function for function in functions
                              if function.lineno <= node.lineno <= (function.end_lineno or 0)]
                 innermost = max(enclosing, key=lambda function: function.lineno, default=None)
-                found.append((path.name, innermost.name if innermost else "<module>"))
-    assert found == [("herdr_agent_differential.py", "init_case_repository")]
+                found.append((
+                    path.name,
+                    innermost.name if innermost else "<module>",
+                    tuple(elt.value for elt in node.args[0].elts
+                          if isinstance(elt, ast.Constant) and isinstance(elt.value, str)),
+                ))
+    assert found == [
+        ("differential.py", "_checkout_head",
+         ("git", "-C", "rev-parse", "--verify", "HEAD^{commit}")),
+        ("herdr_agent_differential.py", "init_case_repository", ("init", "-q")),
+    ]
+
+
+def test_the_checkout_head_ignores_git_pointers_the_caller_exports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The stamp reader and the launcher must judge the same checkout, pointers and all.
+
+    `rs/bin/cargo-runner` drops GIT_DIR and its relatives before it stamps. A reader that
+    kept them would compare that stamp with another repository's HEAD, so a caller inside a
+    Git hook would have every private snapshot refuse to stabilize.
+    """
+    import subprocess
+
+    if not os.access(_SYSTEM_GIT, os.X_OK):
+        pytest.skip(f"{_SYSTEM_GIT} is not installed")
+    differential = _differential()
+    baseline = differential._checkout_head()
+    other = tmp_path / "other"
+    clean = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    clean.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
+    for arguments in (
+        ["init", "-q", str(other)],
+        ["-C", str(other), "config", "user.email", "test@example.invalid"],
+        ["-C", str(other), "config", "user.name", "test"],
+        ["-C", str(other), "commit", "-q", "--allow-empty", "-m", "another checkout"],
+    ):
+        subprocess.run([_SYSTEM_GIT, *arguments], check=True, env=clean,
+                       stdin=subprocess.DEVNULL, capture_output=True)
+    other_head = subprocess.run(
+        [_SYSTEM_GIT, "-C", str(other), "rev-parse", "HEAD"], check=True, env=clean,
+        capture_output=True, text=True,
+    ).stdout.strip()
+    assert other_head != baseline
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.repositoryformatversion")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "99")
+    assert differential._checkout_head() == baseline
 
 
 # Invocations whose refusal is checked against what the Python parsers actually select.

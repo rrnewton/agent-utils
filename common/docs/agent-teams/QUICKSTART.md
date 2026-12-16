@@ -25,7 +25,7 @@ deliverer enqueues into the recipient's queue and wakes idle agents.
 ## Install
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p agent-teams
+python3 scripts/build_stamped.py agent-teams
 mkdir -p ~/.local/lib/agent-teams ~/.local/bin
 install -m 0755 rs/target/release/agent-teams ~/.local/lib/agent-teams/agent-teams
 ln -sf ~/.local/lib/agent-teams/agent-teams ~/.local/bin/agent-teams

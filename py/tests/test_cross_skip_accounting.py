@@ -26,6 +26,7 @@ These tests pin the replacement contract without running the minutes-long harnes
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -2582,3 +2583,140 @@ def test_the_live_scope_node_runs_both_tools_outside_the_delegated_cgroup() -> N
     assert validate._is_timing_gate(node.cmd)
     preferred = node.hint.preferred_inner_jobs
     assert preferred is not None and preferred >= 2
+
+
+# The Rust snapshot and its provenance stamp (#3199 head-provenance-stamping).
+# These drive the real ``rs_command`` against a fake tracked launcher, because
+# the contract is about the whole window: which stamp bytes travel beside the
+# private copy, and when the harness asks the launcher again instead.
+
+
+def _git(root: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+        env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"},
+    ).stdout.strip()
+
+
+def _stamp_bytes(binary: Path, head: str, dirty: str = "0") -> bytes:
+    return (
+        f"source_fp={'a' * 64}\n"
+        f"binary_sha256={hashlib.sha256(binary.read_bytes()).hexdigest()}\n"
+        f"git_head={head}\n"
+        f"dirty={dirty}\n"
+        f"git_rs_tree={'b' * 40}\n"
+        f"toolchain_fp={'c' * 64}\n"
+    ).encode()
+
+
+def _launcher_repo(
+    tmp_path: Path, name: str, *, committed: bool = True
+) -> tuple[Path, Path, str]:
+    root = tmp_path / name
+    binary = root / "rs/target/release/tool"
+    binary.parent.mkdir(parents=True)
+    binary.write_text("#!/bin/sh\necho tool\n")
+    binary.chmod(0o755)
+    fingerprint = root / "common/bin/rs-source-fingerprint"
+    fingerprint.parent.mkdir(parents=True)
+    fingerprint.write_text(f"#!/bin/sh\necho {'a' * 64}\n")
+    fingerprint.chmod(0o755)
+    (root / "README").write_text("a checkout\n")
+    _git(root, "init", "-q")
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "user.name", "test")
+    if not committed:
+        return root, binary, ""
+    _git(root, "add", "README")
+    _git(root, "commit", "-q", "-m", "initial")
+    return root, binary, _git(root, "rev-parse", "HEAD")
+
+
+def _install_launcher(root: Path, stamps: list[bytes]) -> Path:
+    """A launcher that leaves ``stamps[n-1]`` on its nth call, then the last one."""
+    for number, stamp in enumerate(stamps, 1):
+        (root / f"stamp-{number}").write_bytes(stamp)
+    launcher = root / "rs/bin/tool"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text(
+        "#!/bin/sh\n"
+        "n=0; [ -f attempts ] && n=$(cat attempts); n=$((n + 1)); echo \"$n\" > attempts\n"
+        f'stamp="stamp-$n"; [ -f "$stamp" ] || stamp="stamp-{len(stamps)}"\n'
+        'cp "$stamp" rs/target/release/tool.provenance\n'
+        'echo "$(pwd -P)/rs/target/release/tool"\n'
+    )
+    launcher.chmod(0o755)
+    return root / "attempts"
+
+
+def test_the_rust_snapshot_carries_the_launchers_own_stamp_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    differential = _differential()
+    root, binary, head = _launcher_repo(tmp_path, "repo")
+    stamp = _stamp_bytes(binary, head)
+    attempts = _install_launcher(root, [stamp])
+    monkeypatch.setattr(differential, "REPO_ROOT", str(root))
+    [snapshot] = differential.rs_command("tool")
+    # Byte for byte, bookkeeping fields and all: the binary reads its
+    # commit from beside itself, so a bare copy could only say `unknown`,
+    # and a rewritten stamp wouldn't be the one that was checked.
+    assert Path(snapshot + ".provenance").read_bytes() == stamp
+    assert Path(snapshot).read_bytes() == binary.read_bytes()
+    assert attempts.read_text().strip() == "1"
+
+
+def test_a_stamp_for_another_commit_retries_instead_of_travelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    differential = _differential()
+    root, binary, head = _launcher_repo(tmp_path, "repo")
+    # The source fingerprint can't see this one. An unrelated commit
+    # leaves it alone while the stamp goes on naming the old HEAD, which
+    # is why HEAD is revalidated beside it.
+    stale = _stamp_bytes(binary, "0" * 40)
+    fresh = _stamp_bytes(binary, head)
+    attempts = _install_launcher(root, [stale, fresh])
+    monkeypatch.setattr(differential, "REPO_ROOT", str(root))
+    [snapshot] = differential.rs_command("tool")
+    assert attempts.read_text().strip() == "2"  # asked again, not copied as it was
+    assert Path(snapshot + ".provenance").read_bytes() == fresh
+
+
+def test_an_empty_stamp_is_accepted_only_without_a_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    differential = _differential()
+    root, binary, head = _launcher_repo(tmp_path, "committed")
+    empty = _stamp_bytes(binary, "", dirty="")
+    attempts = _install_launcher(root, [empty, _stamp_bytes(binary, head)])
+    monkeypatch.setattr(differential, "REPO_ROOT", str(root))
+    differential.rs_command("tool")
+    assert attempts.read_text().strip() == "2"
+    # With no commit to name, that same stamp is the launcher's finished
+    # answer, and retrying over it would never end anywhere better.
+    bare, bare_binary, _head = _launcher_repo(tmp_path, "bare", committed=False)
+    bare_stamp = _stamp_bytes(bare_binary, "", dirty="")
+    bare_attempts = _install_launcher(bare, [bare_stamp])
+    monkeypatch.setattr(differential, "REPO_ROOT", str(bare))
+    [snapshot] = differential.rs_command("tool")
+    assert bare_attempts.read_text().strip() == "1"
+    assert Path(snapshot + ".provenance").read_bytes() == bare_stamp
+
+
+def test_a_stamp_with_a_duplicate_or_missing_field_is_no_stamp(tmp_path: Path) -> None:
+    differential = _differential()
+    binary = tmp_path / "tool"
+    binary.write_bytes(b"tool\n")
+    good = _stamp_bytes(binary, "d" * 40)
+    for stamp in (
+        good + f"git_head={'e' * 40}\n".encode(),
+        good.replace(b"dirty=0\n", b""),
+        good.replace(b"dirty=0", b"dirty="),
+        _stamp_bytes(binary, "", dirty="0"),
+    ):
+        (tmp_path / "tool.provenance").write_bytes(stamp)
+        assert differential._read_provenance(str(tmp_path / "tool.provenance")) is None
+    (tmp_path / "tool.provenance").write_bytes(good)
+    read = differential._read_provenance(str(tmp_path / "tool.provenance"))
+    assert read is not None and read.raw == good and read.git_head == "d" * 40

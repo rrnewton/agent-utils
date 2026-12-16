@@ -1,6 +1,6 @@
 [package]
 name = "dagrun"
-version = "0.21.0"
+version = "0.21.1"
 description = "Run a DAG of CI/build steps with independent step and total-CPU limits, nested cgroup boxing, and resource profiling."
 readme = "README.md"
 keywords = ["ci", "dag", "cgroup", "scheduler"]
@@ -12,6 +12,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+build-stamp = { version = "0.1.0", path = "../build-stamp" }
 # JSON parsing only (no `#[derive(Deserialize)]`): the strict reader in io.rs applies the format's
 # exact type narrowing by hand, and serialization is hand-rolled to preserve the public wire
 # contract byte-for-byte (key order, 2-space indent, and float formatting), which a derive plus

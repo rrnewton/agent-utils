@@ -49,7 +49,7 @@ Build it in the agent-utils checkout. agent-utils' own tools find this build
 there, so no install step is needed for them:
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p gh-paced
+python3 scripts/build_stamped.py gh-paced
 ```
 
 To call it by name elsewhere, copy `rs/target/release/gh-paced` into any

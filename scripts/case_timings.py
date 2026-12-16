@@ -44,8 +44,10 @@ Who emits, and how:
   ``run-cargo`` below: it builds with ``cargo test --no-run``, executes each
   test binary's JSON event stream (timestamped on arrival, so durations are
   real per-case intervals), inventories each binary with ``--list``, and runs
-  doctests as their own cases. ``ingest-libtest-json`` remains for ad-hoc
-  streams.
+  doctests as their own cases. ``--stamp-package`` also stamps that package's
+  donor and test binaries between the build and the first ``--list``, for a
+  suite whose binaries must name the commit they were built from.
+  ``ingest-libtest-json`` remains for ad-hoc streams.
 
 A record whose cases were produced by a nested alternate-environment rerun
 carries ``"nested": true``. The verifier checks every record's cases against
@@ -81,6 +83,12 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# Loaded by path as often as it's run as a script, so its own directory
+# isn't promised on the path; the stamping machinery lives beside it.
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
+
+import build_stamped  # noqa: E402
 
 SCHEMA = "agent-utils-case-timing/v1"
 TIMING_DIR_ENV = "AGENT_UTILS_CASE_TIMING_DIR"
@@ -778,12 +786,88 @@ def _surfaced_test_lines(stdout: str) -> list[str]:
     return lines[:20]
 
 
-def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
+@dataclass(frozen=True)
+class _CargoExecutable:
+    """One executable Cargo reported, in the terms that tell a donor from a test.
+
+    A package's binary and the unit test built from that same binary share
+    a target name and a manifest, so neither field separates them on its
+    own. ``profile.test`` does: Cargo sets it only for the harness builds,
+    and the real binary it built for ``CARGO_BIN_EXE_*`` isn't one.
+    """
+
+    manifest_path: str
+    name: str
+    kind: tuple[str, ...]
+    test: bool
+    executable: str
+
+
+def _stamp_cargo_executables(
+    root: Path,
+    package: str,
+    before: tuple[str, bool, str],
+    reported: Sequence[_CargoExecutable],
+) -> int:
+    """Stamp ``package``'s donor binaries and its test binaries; how many.
+
+    Donors are the non-test ``bin`` targets the shared input table names
+    for the package, each of which Cargo must have reported exactly once.
+    Anything else means the suite would run against a donor this build
+    didn't produce, or can't pick out of two candidates, so it refuses
+    before a single test runs. The test binaries are the harness builds
+    sharing a donor's manifest, which keeps a dependency's tests out of
+    a stamp that describes this package's inputs.
+    """
+    table = build_stamped.read_inputs(root)
+    if package not in table:
+        raise build_stamped.Refusal(
+            f"no input table entry for {package}; "
+            f"known packages: {', '.join(sorted(table))}"
+        )
+    wanted = table[package][0]
+    donors = [
+        item for item in reported
+        if not item.test and item.kind == ("bin",) and item.name in wanted
+        and item.manifest_path
+    ]
+    for name in wanted:
+        found = [item for item in donors if item.name == name]
+        if len(found) != 1:
+            raise build_stamped.Refusal(
+                f"Cargo reported {len(found)} non-test {name} binaries for {package}, "
+                "so there's no one donor this build can stamp"
+            )
+    manifests = {item.manifest_path for item in donors}
+    chosen = [*donors, *(item for item in reported
+                          if item.test and item.manifest_path in manifests)]
+    # One stamp per path, in Cargo's own order, however often a path was
+    # reported; the count printed for the gate log is files stamped.
+    paths = list(dict.fromkeys(Path(item.executable) for item in chosen))
+    build_stamped.stamp_after_build(root, package, paths, before)
+    return len(paths)
+
+
+def _run_cargo(
+    argv: Sequence[str],
+    *,
+    gate: str | None,
+    stamp_package: str | None = None,
+    stamp_root: Path | None = None,
+) -> int:
     """Run ``cargo test`` with per-case timings; see the module docstring.
 
     ``argv`` is the full cargo command after ``--``. Test-binary filters
     after a second ``--`` are forwarded to every binary (and to ``--list``,
     so the inventory is exactly what was selected to run).
+
+    ``stamp_package`` stamps that package's donor and test binaries with
+    this checkout's real commit once Cargo has built them and before any
+    of them runs. It belongs here rather than in a step of its own
+    because only this runner sees both moments: Cargo decides freshness
+    first, then the snapshot it took before spawning Cargo proves the
+    tree didn't move under the build. ``stamp_root`` is the checkout,
+    named only by tests.
     """
 
     if not argv or Path(argv[0]).name != "cargo" or list(argv[1:2]) != ["test"]:
@@ -796,6 +880,21 @@ def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
     else:
         cargo_args, test_args = rest, []
     resolved_gate = gate if gate is not None else current_gate()
+    root = Path(__file__).resolve().parent.parent if stamp_root is None else stamp_root
+    before: tuple[str, bool, str] | None = None
+    if stamp_package is not None:
+        try:
+            before = build_stamped.package_snapshot(root, stamp_package)
+        except (build_stamped.Refusal, OSError) as error:
+            print(f"case-timings run-cargo: {error}", file=sys.stderr)
+            return 1
+        if before is None:
+            print(
+                f"case-timings run-cargo: {root} has no HEAD, so {stamp_package}'s "
+                "binaries have no commit to be stamped with",
+                file=sys.stderr,
+            )
+            return 1
     _tag_created_target_parent(cargo_args)
 
     build = subprocess.Popen(
@@ -805,6 +904,7 @@ def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
         text=True,
     )
     artifacts: list[tuple[str, str, str]] = []
+    reported: list[_CargoExecutable] = []
     assert build.stdout is not None
     for line in build.stdout:
         try:
@@ -820,21 +920,52 @@ def _run_cargo(argv: Sequence[str], *, gate: str | None) -> int:
         executable = message.get("executable")
         profile = message.get("profile")
         target = message.get("target")
-        if (
+        if not (
             isinstance(executable, str)
             and isinstance(profile, dict)
-            and profile.get("test") is True
             and isinstance(target, dict)
             and isinstance(target.get("name"), str)
         ):
-            target_name = target["name"]
-            assert isinstance(target_name, str)
+            continue
+        target_name = target["name"]
+        assert isinstance(target_name, str)
+        # Every executable, not just the harness builds below: the donor
+        # a suite spawns through CARGO_BIN_EXE_* is in this stream too,
+        # and stamping has to find it here rather than guess a path.
+        # Cargo puts manifest_path on the artifact, not inside target.
+        manifest = message.get("manifest_path")
+        kind = target.get("kind")
+        reported.append(
+            _CargoExecutable(
+                manifest_path=manifest if isinstance(manifest, str) else "",
+                name=target_name,
+                kind=tuple(item for item in kind if isinstance(item, str))
+                if isinstance(kind, list)
+                else (),
+                test=profile.get("test") is True,
+                executable=executable,
+            )
+        )
+        if profile.get("test") is True:
             artifacts.append(
                 (_crate_name(message.get("package_id"), target_name), target_name, executable)
             )
     build.wait()
     if build.returncode != 0:
         return build.returncode
+    if stamp_package is not None:
+        assert before is not None  # the snapshot above, or this returned already
+        try:
+            stamped = _stamp_cargo_executables(root, stamp_package, before, reported)
+        except (build_stamped.Refusal, OSError) as error:
+            print(f"case-timings run-cargo: {error}", file=sys.stderr)
+            return 1
+        dirty = " (dirty)" if before[1] else ""
+        print(
+            f"case-timings run-cargo: stamped {stamped} {stamp_package} "
+            f"binar(ies) at commit {before[0]}{dirty}",
+            flush=True,
+        )
 
     cases: list[CaseRecord] = []
     inventory: list[str] = []
@@ -1137,8 +1268,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     weights.add_argument("--dir", type=Path, required=True)
     weights.add_argument("--out", type=Path, required=True)
-    cargo = sub.add_parser("run-cargo", help="run cargo test with per-case timings", description="Run the cargo test command after -- with per-case timings for gate --gate: build with cargo test --no-run, execute each test binary's JSON event stream timed on arrival, inventory with --list, and run doctests as their own cases.")
+    cargo = sub.add_parser("run-cargo", help="run cargo test with per-case timings", description="Run the cargo test command after -- with per-case timings for gate --gate: build with cargo test --no-run, stamp --stamp-package's donor and test binaries with this checkout's commit when it's named, execute each test binary's JSON event stream timed on arrival, inventory with --list, and run doctests as their own cases.")
     cargo.add_argument("--gate", default=None, help="owning validation gate")
+    cargo.add_argument("--stamp-package", metavar="PACKAGE", default=None, help="stamp this package's donor and test binaries between the build and the run")
     cargo.add_argument("cargo_argv", nargs=argparse.REMAINDER, help="cargo test ... after --")
     for name, help_text, description_text in (
         ("ingest-junit", "normalize a JUnit XML file",
@@ -1172,7 +1304,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cargo_argv = list(args.cargo_argv)
         if cargo_argv[:1] == ["--"]:
             cargo_argv = cargo_argv[1:]
-        return _run_cargo(cargo_argv, gate=args.gate)
+        return _run_cargo(cargo_argv, gate=args.gate, stamp_package=args.stamp_package)
     if args.command == "report":
         verified = verify_directory(args.dir, expected_gates=args.expected_gate)
         for line in render_report(verified, slowest=args.slowest):

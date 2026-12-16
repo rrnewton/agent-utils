@@ -12,7 +12,7 @@ import json
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 
 import pytest
 from wrkslots import cli as wrkslots_cli
@@ -20,6 +20,35 @@ from wrkslots import cli as wrkslots_cli
 from tests import adapter_cache
 from wrkslots.tests.rust_binary import main as rust_binary_main
 from wrkslots.tests.rust_binary import rust_wrkslotsd
+
+
+class _CargoFake(Protocol):
+    def __call__(
+        self, command: list[str], **kwargs: object
+    ) -> subprocess.CompletedProcess[str]: ...
+
+
+def _fake_cargo(monkeypatch: pytest.MonkeyPatch, cargo: _CargoFake) -> None:
+    """Fake Cargo only; the provenance stamp's Git reads stay real.
+
+    ``adapter_cache.ROOT = None`` is the disabled cache, not a stamp
+    opt-out: a binary Cargo just built here still gets this checkout's
+    commit (#3199), so the helper snapshots HEAD and the package's inputs
+    around the build. Sending those Git calls to the Cargo fake would
+    either break on its arguments or, worse, answer with something that
+    isn't a commit and quietly leave the binary unstamped. Real Git
+    keeps the stamp honest, and anything that is neither Cargo nor Git
+    is a subprocess this test never meant to allow.
+    """
+    real_run = subprocess.run
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[0] == "cargo":
+            return cargo(command, **kwargs)
+        assert command[0] == "git", f"unexpected subprocess {command!r}"
+        return real_run(command, **kwargs)  # type: ignore[call-overload, no-any-return]
+
+    monkeypatch.setattr(subprocess, "run", run)
 
 
 def test_rust_adapter_build_is_checked_once_per_session(
@@ -42,7 +71,7 @@ def test_rust_adapter_build_is_checked_once_per_session(
         }))
 
     monkeypatch.setattr(adapter_cache, "ROOT", None)  # these fake Cargo; #2340 has its own tests
-    monkeypatch.setattr(subprocess, "run", build)
+    _fake_cargo(monkeypatch, build)
     rust_wrkslotsd.cache_clear()
     try:
         assert rust_wrkslotsd() == binary
@@ -64,7 +93,7 @@ def test_rust_adapter_failed_build_cannot_use_an_old_binary(
         raise subprocess.CalledProcessError(1, command, stderr="compile failed")
 
     monkeypatch.setattr(adapter_cache, "ROOT", None)  # these fake Cargo; #2340 has its own tests
-    monkeypatch.setattr(subprocess, "run", fail)
+    _fake_cargo(monkeypatch, fail)
     rust_wrkslotsd.cache_clear()
     try:
         with pytest.raises(subprocess.CalledProcessError):
@@ -92,7 +121,7 @@ def test_build_step_builds_the_adapter_and_names_it(
         }))
 
     monkeypatch.setattr(adapter_cache, "ROOT", None)  # these fake Cargo; #2340 has its own tests
-    monkeypatch.setattr(subprocess, "run", build)
+    _fake_cargo(monkeypatch, build)
     rust_wrkslotsd.cache_clear()
     try:
         assert rust_binary_main() == 0
@@ -119,7 +148,7 @@ def test_build_step_failure_shows_the_compiler_diagnostics(
         )
 
     monkeypatch.setattr(adapter_cache, "ROOT", None)  # these fake Cargo; #2340 has its own tests
-    monkeypatch.setattr(subprocess, "run", fail)
+    _fake_cargo(monkeypatch, fail)
     rust_wrkslotsd.cache_clear()
     try:
         assert rust_binary_main() == 1

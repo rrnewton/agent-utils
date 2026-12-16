@@ -1,6 +1,6 @@
 [package]
 name = "pr-landing-planner"
-version = "0.1.1"
+version = "0.1.2"
 description = "Conflict-graph and CI-aware advisory pull-request landing planner"
 readme = "README.md"
 keywords = ["pull-request", "ci", "git", "planning"]
@@ -12,6 +12,7 @@ repository = "https://github.com/rrnewton/agent-utils"
 authors = ["Ryan Newton"]
 
 [dependencies]
+build-stamp = { version = "0.1.0", path = "../build-stamp" }
 regex = "1"
 serde = "1"
 serde_json = "1"

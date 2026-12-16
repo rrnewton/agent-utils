@@ -228,7 +228,10 @@ fn run(args: &Args) -> Result<i32, String> {
             println!(
                 "agent-usage {}\ncommit {}",
                 env!("CARGO_PKG_VERSION"),
-                option_env!("AGENT_USAGE_BUILD_COMMIT").unwrap_or("unknown")
+                build_stamp::commit_text(
+                    option_env!("AGENT_USAGE_BUILD_COMMIT"),
+                    option_env!("AGENT_USAGE_BUILD_DIRTY")
+                )
             );
             return Ok(0);
         }

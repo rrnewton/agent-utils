@@ -105,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="local-ci-hub", description="Validation on a dev box: run, ledger, receipt, remote, health, land.")
     p.add_argument("--config", type=Path)
     p.add_argument("--json", action="store_true")
-    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.3.0\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
+    p.add_argument("--version", action=_VersionAction, dest=argparse.SUPPRESS, version=f"local-ci-hub 0.3.1\ncommit {_build_commit('LOCAL_CI_HUB_SOURCE_COMMIT')}")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("quickstart", help="print the five-minute local-only quickstart", description="Print the toy local-only quickstart (config, doctor, run start --wait, receipt show, ledger query) and exit 0 without reading config or running anything.")
     sub.add_parser("userguide", help="print the local-ci-hub user guide", description="Print the full user guide (objects, config file, host limits, exit codes) and exit 0 without reading config or running anything.")

@@ -1,6 +1,6 @@
 [package]
 name = "tick-hub"
-version = "0.2.1"
+version = "0.2.2"
 description = "Run one scheduled tick that evaluates cadenced reminders and emits machine-readable health and action lines."
 readme = "README.md"
 keywords = ["scheduler", "automation", "reminders", "health-checks"]
@@ -12,6 +12,7 @@ repository = "https://github.com/rrnewton/agent-utils"
 authors = ["Ryan Newton"]
 
 [dependencies]
+build-stamp = { version = "0.1.0", path = "../build-stamp" }
 glob = "0.3"
 indexmap = "2"
 serde = "1"

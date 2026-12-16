@@ -8,7 +8,7 @@ same buckets.
 Build it from this repository (it needs only Git at run time):
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p change-classifier
+python3 scripts/build_stamped.py change-classifier
 ```
 
 Write a policy, a resolved test-footprint file (version 2):

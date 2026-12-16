@@ -16,7 +16,7 @@ use clap::{Parser, Subcommand};
 /// inert), `selective` (the selected nodes) or `full`, with the components touched and each
 /// path's class.
 #[derive(Parser)]
-#[command(name = "change-classify", version = concat!(env!("CARGO_PKG_VERSION"), "\ncommit ", env!("CHANGE_CLASSIFIER_BUILD_COMMIT")))]
+#[command(name = "change-classify", version = build_stamp::version_text(env!("CARGO_PKG_VERSION"), option_env!("CHANGE_CLASSIFIER_BUILD_COMMIT"), option_env!("CHANGE_CLASSIFIER_BUILD_DIRTY")))]
 struct Cli {
     #[command(subcommand)]
     command: Command,

@@ -45,6 +45,7 @@ class Crate:
 
 
 CRATES: tuple[Crate, ...] = (
+    Crate("build-stamp", (), "build_stamp", ()),
     Crate("agent-queue", (), "agent_queue", ()),
     Crate("claude-stream-session", (), "claude_stream_session", ()),
     Crate("agent-harness", (), "agent_harness", ()),
@@ -85,7 +86,10 @@ CRATES: tuple[Crate, ...] = (
 # precedes their registry availability. Dependents are patched to sources extracted from the exact
 # already-inspected dependency archives, never to the live checkout.
 LOCAL_PACKAGE_PATCHES: dict[str, tuple[str, ...]] = {
-    "dagrun": ("dagrun-model", "testrun-core"),
+    "dagrun": ("build-stamp", "dagrun-model", "testrun-core"),
+    "tick-hub": ("build-stamp",),
+    "pr-landing-planner": ("build-stamp",),
+    "herdr-run": ("build-stamp",),
     "dagrun-model": ("testrun-core",),
     "chat-subscription-plugin": ("chat-subscription",),
     "agentctl": (

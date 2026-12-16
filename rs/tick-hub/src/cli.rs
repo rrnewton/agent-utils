@@ -612,7 +612,10 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         let _ = writeln!(
             stdout,
             "{PROG} {VERSION}\ncommit {}",
-            option_env!("TICK_HUB_BUILD_COMMIT").unwrap_or("unknown")
+            build_stamp::commit_text(
+                option_env!("TICK_HUB_BUILD_COMMIT"),
+                option_env!("TICK_HUB_BUILD_DIRTY")
+            )
         );
         return 0;
     }
@@ -779,7 +782,7 @@ mod tests {
         let (_, version, _) = invoke(&["--version"]);
         assert!(version.starts_with(&format!("tick-hub {VERSION}\ncommit ")));
         // G2: literal golden so a version bump without a golden update fails.
-        assert!(version.starts_with("tick-hub 0.2.1\n"));
+        assert!(version.starts_with("tick-hub 0.2.2\n"));
         let (_, guide, _) = invoke(&["--userguide"]);
         assert_eq!(guide, USER_GUIDE);
         // G3: guide invariants (Rust half of compare_package_guides).

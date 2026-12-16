@@ -1,5 +1,11 @@
-//! The source revision this binary was built from (see `build.rs`), reported by `--version`
-//! and compared between the queue host and its donors.
+//! The source revision this binary was built from, reported by `--version` and compared
+//! between the queue host and its donors.
+//!
+//! A deliberate build may name the commit in its environment (see `build.rs`), which is
+//! what an archive build has. A checkout build carries it in the hash-bound stamp beside
+//! the executable instead, so moving HEAD never recompiles this crate for a commit line
+//! (#3199 head-provenance-stamping). Either way the answer is the exact commit and dirty
+//! flag of these bytes, or an honest absence that donor matching refuses.
 
 use serde::{Deserialize, Serialize};
 
@@ -30,11 +36,12 @@ impl Revision {
     }
 }
 
-/// This binary's revision, when the build recorded one.
+/// This binary's revision, when a deliberate build named one or the stamp beside the
+/// executable records one for these exact bytes.
 pub fn revision() -> Option<Revision> {
-    COMMIT.map(|commit| Revision {
-        commit: commit.to_owned(),
-        dirty: DIRTY == Some("1"),
+    build_stamp::revision(COMMIT, DIRTY).map(|revision| Revision {
+        commit: revision.commit,
+        dirty: revision.dirty,
     })
 }
 
@@ -51,8 +58,10 @@ fn allow_dirty() -> bool {
 pub fn unusable(revision: Option<&Revision>) -> Option<String> {
     match revision {
         None => Some(
-            "this merge-queue binary records no source revision (built outside a Git checkout \
-             without MERGE_QUEUE_SOURCE_COMMIT); rebuild it from a checkout"
+            "this merge-queue binary records no source revision (no stamp beside it, and the \
+             build named no MERGE_QUEUE_SOURCE_COMMIT); build it with \
+             `python3 scripts/build_stamped.py merge-queue` in a checkout, and copy the \
+             .provenance stamp beside the binary when it travels"
                 .to_owned(),
         ),
         Some(revision) if revision.dirty && !allow_dirty() => Some(format!(

@@ -8,7 +8,7 @@ suite, and a red batch's culprit is found by rerunning only the tests that faile
 with a report while the rest lands.
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p merge-queue
+python3 scripts/build_stamped.py merge-queue
 merge-queue init --remote origin --base main
 merge-queue submit 42 --head feature/x --tested-with all
 merge-queue plan            # batches, held changes and why, conflict clusters
