@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.7 — 2026-12-16
+
+Label chips carry the thread colour's tint and coloured border, so a label no longer reads as quieter than Pinned beside it. Pinned keeps the gold, which is its own meaning (#3231 vibe-talk-label-chip-tint).
+
 ## 0.9.6 — 2026-12-16
 
 Shorthand links in the forms people actually send. The renderer now reads the emoji a client makes of a tag, 🧵060 and ✉️1847, and narrow bare forms such as my 063, thread 216 and reply 216, linking only where a bridge file names the number in that channel. A number that is both a message and a thread isn't guessed at, versions, dates, ranges, fractions, small counts and code stay plain, and an unknown tagged reference stays dotted rather than becoming a wrong link (#3230 vibe-talk-short-ref-forms).

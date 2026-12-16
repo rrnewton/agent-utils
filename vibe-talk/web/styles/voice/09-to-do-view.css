@@ -158,17 +158,20 @@
 }
 
 /*
- * `#1825 vibe-talk-hashtag-labels`. A message's labels beside Pinned in the meta
- * line: the pin chip's geometry, never its gold (the gold edge budget is spent
- * on Pinned alone). A button, because tapping one filters to that label.
+ * `#1825 vibe-talk-hashtag-labels`, `#3231`. A message's labels beside Pinned
+ * in the meta line: the pin chip's geometry and a tint of their own, so a label
+ * doesn't read as quieter than Pinned beside it. The tint is the thread's
+ * colour where the row carries one and the same resting hue the thread badge
+ * falls back to where it doesn't; Pinned keeps the gold, which is its own
+ * meaning. A button, because tapping one filters to that label.
  */
 .label-chip {
   flex: 0 0 auto;
   padding: 0.05rem 0.45rem;
-  border: 1px solid var(--line);
+  border: 1px solid hsl(var(--thread-hue, 210) var(--thread-sat, 55%) var(--thread-light, 50%));
   border-radius: 999px;
-  background: var(--chip-bg, transparent);
-  color: var(--ink-2, inherit);
+  background: color-mix(in srgb, hsl(var(--thread-hue, 210) var(--thread-sat, 55%) var(--thread-light, 50%)) 14%, var(--panel));
+  color: var(--ink);
   font-size: 0.72rem;
   font-weight: 600;
   letter-spacing: 0.02em;
