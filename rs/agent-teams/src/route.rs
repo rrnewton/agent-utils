@@ -196,6 +196,67 @@ impl Route for LocalRoute {
     }
 }
 
+/// Default `link.ping_seconds`: the runner pings this often, and a
+/// health record is current for twice as long (design section 10.3).
+pub const DEFAULT_LINK_PING_SECONDS: u64 = 30;
+/// Default `link.down_after_failures`.
+pub const DEFAULT_LINK_DOWN_AFTER_FAILURES: u32 = 3;
+
+/// When a link health record was last checked, in Unix milliseconds.
+/// `checked_at` is the stamp; a record from before that field carries
+/// only `since`, which the old writer rewrote on every ping, so that
+/// stamp is the same fact for those files. A `checked_at` that is
+/// present but unusable doesn't fall back to `since`, which says when
+/// the state began rather than when anyone last looked.
+pub fn link_checked_at_ms(state: &Value) -> Option<i64> {
+    let field = if state.get("checked_at").is_some() {
+        "checked_at"
+    } else {
+        "since"
+    };
+    state
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(crate::timeutil::parse_rfc3339_ms)
+}
+
+/// Whether an operator put this link down with `link down`. That is a
+/// decision, not an observation, so it does not go stale. The legacy
+/// spelling is down with no failures, which only `link down` wrote:
+/// the runner's down always counted its failures first.
+pub fn link_is_manual_down(state: &Value) -> bool {
+    state.get("state").and_then(Value::as_str) == Some("down")
+        && match state.get("manual").and_then(Value::as_bool) {
+            Some(manual) => manual,
+            None => state.get("consecutive_failures").and_then(Value::as_u64) == Some(0),
+        }
+}
+
+/// Whether a health record still says anything about the link
+/// (#3115). A supervisor that died leaves its last record behind, and
+/// that record used to skip the route forever; now it counts only
+/// while it is fresher than twice the ping interval, as section 10.3
+/// specified. A missing, unparseable or future stamp proves nothing,
+/// so the sender tries the route and learns from the attempt.
+pub fn link_health_is_current(state: &Value, ping_seconds: u64, now_ms: i64) -> bool {
+    if link_is_manual_down(state) {
+        return true;
+    }
+    let Some(checked_ms) = link_checked_at_ms(state) else {
+        return false;
+    };
+    let age_ms = now_ms.saturating_sub(checked_ms);
+    let window_ms = (ping_seconds as i64).saturating_mul(2_000);
+    (0..window_ms).contains(&age_ms)
+}
+
+/// Whether this record lets a sender skip the route without trying
+/// it: down, and still current.
+pub fn link_known_down(state: &Value, ping_seconds: u64, now_ms: i64) -> bool {
+    state.get("state").and_then(Value::as_str) == Some("down")
+        && link_health_is_current(state, ping_seconds, now_ms)
+}
+
 /// The `ssh` driver (design section 10.3). With `use_user_ssh_config` it runs
 /// OpenSSH as the owner does; otherwise it runs with `-F none`, a dedicated
 /// identity and its own known-hosts file.
@@ -224,6 +285,12 @@ pub struct SshRoute {
     pub link_mode: String,
     /// Link health file (for the known-down skip).
     pub link_state: Option<PathBuf>,
+    /// How often `link run` pings, in seconds (`link.ping_seconds`,
+    /// default 30). Health counts as current for twice this long.
+    pub link_ping_seconds: u64,
+    /// Failures before the link reads down (`link.down_after_failures`,
+    /// default 3); fewer read degraded.
+    pub link_down_after_failures: u32,
     /// Maximum envelope bytes this route accepts.
     pub max_envelope_bytes: Option<usize>,
 }
@@ -282,6 +349,22 @@ impl SshRoute {
             control_path,
             link_mode,
             link_state: Some(links_dir.join(format!("{name}.json"))),
+            // The example routes have carried both fields since the
+            // design; the runner used to ignore them and hard-code
+            // 30 and 3, which no freshness window could then follow.
+            link_ping_seconds: raw
+                .get("link")
+                .and_then(|l| l.get("ping_seconds"))
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=3_600).contains(n))
+                .unwrap_or(DEFAULT_LINK_PING_SECONDS),
+            link_down_after_failures: raw
+                .get("link")
+                .and_then(|l| l.get("down_after_failures"))
+                .and_then(Value::as_u64)
+                .filter(|n| (1..=100).contains(n))
+                .unwrap_or(u64::from(DEFAULT_LINK_DOWN_AFTER_FAILURES))
+                as u32,
             max_envelope_bytes: raw
                 .get("capabilities")
                 .and_then(|c| c.get("max_envelope_bytes"))
@@ -356,7 +439,11 @@ impl Route for SshRoute {
         if let Some(state_path) = &self.link_state {
             if let Ok(text) = std::fs::read_to_string(state_path) {
                 if let Ok(state) = serde_json::from_str::<Value>(&text) {
-                    if state.get("state").and_then(Value::as_str) == Some("down") {
+                    if link_known_down(
+                        &state,
+                        self.link_ping_seconds,
+                        crate::timeutil::now_unix_ms(),
+                    ) {
                         return Some("link known down".to_string());
                     }
                 }
@@ -1200,5 +1287,96 @@ mod tests {
         let argv = route.ssh_argv();
         assert!(argv.iter().any(|a| a.starts_with("ControlPath=")));
         assert!(argv.iter().any(|a| a == "ControlMaster=auto"));
+    }
+
+    #[test]
+    fn only_fresh_link_health_skips_a_route() {
+        // #3115 mesh-relay-auth: a dead supervisor's last "down" used
+        // to skip the route forever. Health is current only while it
+        // is fresher than twice the ping interval; a manual down is an
+        // operator decision and does not go stale.
+        let dir =
+            std::env::temp_dir().join(format!("agent-teams-link-health-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("links dir");
+        let raw = json!({
+            "driver": "ssh",
+            "target": "host-b.example.net",
+            "link": {"mode": "persistent", "ping_seconds": 30, "down_after_failures": 3}
+        });
+        let route = SshRoute::from_def("ssh-b", &raw, "host-a", "agent-teams", &dir);
+        let now_ms = crate::timeutil::now_unix_ms();
+        let at = |offset_ms: i64| crate::timeutil::format_rfc3339_ms(now_ms + offset_ms);
+        let write = |state: Value| {
+            std::fs::write(dir.join("ssh-b.json"), state.to_string()).expect("link state");
+        };
+        write(
+            json!({"state": "down", "since": at(-30_000), "checked_at": at(-30_000),
+                     "consecutive_failures": 3}),
+        );
+        assert_eq!(route.skip_reason(1).as_deref(), Some("link known down"));
+        write(
+            json!({"state": "down", "since": at(-61_000), "checked_at": at(-61_000),
+                     "consecutive_failures": 3}),
+        );
+        assert_eq!(route.skip_reason(1), None, "stale down still skipped");
+        // A legacy file has no checked_at: its since was rewritten on
+        // every ping, so that stamp judges it.
+        write(json!({"state": "down", "since": at(-3_600_000), "consecutive_failures": 3}));
+        assert_eq!(route.skip_reason(1), None);
+        // No usable stamp proves nothing, and neither does a future one.
+        write(json!({"state": "down", "consecutive_failures": 3}));
+        assert_eq!(route.skip_reason(1), None);
+        write(json!({"state": "down", "checked_at": at(3_600_000), "consecutive_failures": 3}));
+        assert_eq!(route.skip_reason(1), None);
+        // An unusable checked_at doesn't borrow a fresh since: that
+        // stamp says when the state began, not when anyone looked.
+        for checked in [json!("soon"), json!(0), json!(null)] {
+            write(
+                json!({"state": "down", "since": at(0), "checked_at": checked,
+                         "consecutive_failures": 3}),
+            );
+            assert_eq!(route.skip_reason(1), None);
+        }
+        // Manual down stays down, in the new spelling and the legacy
+        // one (down with no failures, which only `link down` wrote).
+        write(
+            json!({"state": "down", "since": at(-86_400_000), "checked_at": at(-86_400_000),
+                     "consecutive_failures": 0, "manual": true}),
+        );
+        assert_eq!(route.skip_reason(1).as_deref(), Some("link known down"));
+        write(json!({"state": "down", "since": at(-86_400_000), "consecutive_failures": 0}));
+        assert_eq!(route.skip_reason(1).as_deref(), Some("link known down"));
+        // The window follows the route's own interval, and its edge
+        // belongs to stale: fresher than twice the interval counts,
+        // exactly twice does not.
+        let down = |age_ms: i64| {
+            json!({"state": "down", "checked_at": crate::timeutil::format_rfc3339_ms(1_000_000 - age_ms),
+                   "consecutive_failures": 3, "manual": false})
+        };
+        assert!(link_known_down(&down(59_999), 30, 1_000_000));
+        assert!(!link_known_down(&down(60_000), 30, 1_000_000));
+        assert!(link_known_down(&down(599_999), 300, 1_000_000));
+        // Degraded never skips, however fresh, and an unusable
+        // configured interval falls back to the default rather than
+        // making every record stale or none.
+        assert!(!link_known_down(
+            &json!({"state": "degraded", "checked_at": crate::timeutil::format_rfc3339_ms(1_000_000),
+                    "consecutive_failures": 1}),
+            30,
+            1_000_000
+        ));
+        for ping in [json!(0), json!("30"), json!(99_999)] {
+            let raw = json!({"driver": "ssh", "target": "x",
+                             "link": {"mode": "persistent", "ping_seconds": ping,
+                                      "down_after_failures": 0}});
+            let route = SshRoute::from_def("ssh-b", &raw, "host-a", "agent-teams", &dir);
+            assert_eq!(route.link_ping_seconds, DEFAULT_LINK_PING_SECONDS);
+            assert_eq!(
+                route.link_down_after_failures,
+                DEFAULT_LINK_DOWN_AFTER_FAILURES
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

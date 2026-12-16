@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.5.0] - 2026-12-16
+
+### Changed
+
+- The hub-relay gate is real before the hub is (#3115 mesh-relay-auth,
+  mesh foundation slice 1). The ledger reads the whole `relay_trace` on
+  every path in and honours exactly one well-formed hop whose hub is the
+  key-authenticated peer in `accepts_relay_from` and whose `from_peer`
+  is the envelope's origin, so a second hop, a malformed trace, a
+  private body, a hop that is not three hosts, and any asserted peer
+  all route-refuse before a claim. `ssh enroll` writes `--peer-auth key`
+  into the forced command and routes never pass it, which means a hub
+  pushing over an owner's ssh configuration or a command route cannot
+  relay, and a line enrolled earlier needs the flag before that peer
+  relays anything. Nothing produces a trace yet, so no live traffic
+  moves. Link health also goes stale: a sender skips a down link only
+  while `checked_at` is fresher than twice `link.ping_seconds` (default
+  30, with `link.down_after_failures` default 3, both now honoured by
+  the runner), a manual down stays down, and `link status` names a stale
+  record. Spools, pull, unique node identities and link supervision
+  remain later slices.
+
 ## [0.4.2] - 2026-12-16
 
 ### Fixed

@@ -314,9 +314,13 @@ with `--strict`.
 
 ### Receiving host (run by routes)
 
-- `serve --stdio --peer HOST` — the forced-command protocol endpoint. It
-  prints a ready banner before reading a length-prefixed frame; verbs:
-  `accept`, `receipt`, `fence`, `probe`, `ping`.
+- `serve --stdio --peer HOST [--peer-auth key|asserted]` — the protocol
+  endpoint. It prints a ready banner before reading a length-prefixed
+  frame; verbs: `accept`, `receipt`, `fence`, `probe`, `ping`. Routes
+  never pass `--peer-auth`, so their peer stays asserted: the caller ran
+  the command and named itself. Only the forced command `ssh enroll`
+  prints passes `--peer-auth key`, and only a peer authenticated that
+  way may carry an envelope claiming a hub hop.
 - `accept --protocol 1 (--envelope - | --envelope-base64 B)` — claims the ID
   in the ledger (`O_EXCL`, naming the hand-over target), applies policy,
   hands to the deliverer. A second arrival returns the recorded state; a
@@ -336,13 +340,25 @@ with `--strict`.
 
 - `ssh enroll --peer HOST [--from ADDR]` — creates a dedicated key under
   `~/.local/state/agent-teams/ssh/` (host state, never synced config) and prints the restricted `authorized_keys`
-  line (`command="... serve --stdio --peer <this host>",restrict`).
-  agent-teams never edits `authorized_keys`. Dedicated keys are optional.
+  line (`command="... serve --stdio --peer <this host> --peer-auth key",restrict`).
+  The key's holder chooses neither flag, which is what makes the peer
+  authenticated rather than asserted. A line enrolled before
+  `--peer-auth` existed still carries direct mail; add the flag to it
+  before that peer relays anything. agent-teams never edits
+  `authorized_keys`. Dedicated keys are optional.
 - `link run ROUTE | up ROUTE | down ROUTE | status [ROUTE]` — managed
   persistent links (OpenSSH ControlMaster). Health lands in
-  `links/<route>.json`; a link known down is skipped definitely. Run
+  `links/<route>.json` with `checked_at`, `since` (when the state began,
+  kept while it holds), `last_ok` and `manual`. A sender skips a down
+  link only while the record is fresher than twice `link.ping_seconds`,
+  so a supervisor that died does not skip the route forever; a missing,
+  unparseable or future stamp proves nothing and the route is tried.
+  `link down` is a decision rather than an observation, so a manual
+  down stays down however old it is, legacy records included. `status`
+  names a stale record instead of presenting it as current. Run
   `link run` under a user service you install; agent-teams never runs
-  `systemctl`.
+  `systemctl`. The runner pings and writes health; it does not start or
+  supervise an ssh master, back off, or fail over.
 
 ## Routes
 
@@ -354,7 +370,10 @@ Drivers are built in (`local`, `ssh`, `command`); routes are data.
   `link.mode` (`none` default, `on-demand`, `persistent`; with
   `use_user_ssh_config` the owner's own master and `Control*` settings
   apply and are never overridden — agent-teams' managed socket is only for
-  dedicated-key routes), `capabilities.max_envelope_bytes`. Without `use_user_ssh_config` the driver uses
+  dedicated-key routes), `link.ping_seconds` (default 30),
+  `link.down_after_failures` (default 3), `capabilities.max_envelope_bytes`.
+  The runner honours both link fields, and an unusable value falls back
+  to its default. Without `use_user_ssh_config` the driver uses
   `-F none`, `BatchMode`, `IdentitiesOnly`, `StrictHostKeyChecking` with its
   own known-hosts file, and no forwarding. With `use_user_ssh_config: true`
   (allowed permanently) it uses the owner's configuration and agent; the
@@ -730,12 +749,35 @@ name (`#relay-<fleet>`), tells the owner exactly what to create and whom
 to invite on Slack or Discord, and prints the bridge, declaration, and
 route snippets to apply. Agents never create channels.
 
-**Topology.** Name hubs under `topology.hubs`: spokes dial one persistent
-link to the hub (n-1 links, not n²), pushing and pulling over it. Spoke to
-spoke goes direct when an on-demand route exists. One relay at most (hub
-relay is a later phase; a relayed envelope is already honoured only when
-its claimed hub is the non-empty route peer and that hub is in
-`accepts_relay_from`, because the trace itself is envelope-supplied).
+**Topology.** Name hubs under `topology.hubs`. Today that list only lets
+`check` report `no-hub-link` when this host has no route to the first hub;
+direct routes still carry every message, and spoke to spoke goes direct
+when a route exists.
+
+Hub relay, pull and the hub spool are not built yet, and nothing produces
+a `relay_trace` today. The receiving gate they will build on is built, and
+the ledger applies it on every path in — serve, local accept, chat relay
+and quarantine drain alike — because the trace itself is envelope-supplied.
+An absent or empty trace is direct mail. Anything else must be exactly one
+well-formed hop (`relay`, `from_peer`, `peer_auth` of `key` or `asserted`,
+and a `received_at` timestamp), so a second hop refuses in either order and
+a malformed trace no longer reads as no trace. That hop's hub must be the
+peer a dedicated key authenticated and must appear in `accepts_relay_from`;
+the hop must name the host the envelope claims as its origin; origin, hub
+and destination must differ; and a private envelope may not arrive by hub
+relay. Every failure is a route refusal before any ledger claim, so a forged
+second copy of a delivered ID is refused rather than answered `known`.
+Sender policy still applies afterwards, and the same-host coordinator
+default does not: a hub cannot hand this host its own coordinator back. What
+the coordinator reads says who vouched for whom, for example "proved on
+host-b (harness-ancestry), relayed by hub-a (host-b authenticated to hub-a
+by its key)".
+
+The practical consequence is worth stating plainly. A hub that pushes over
+an owner's ssh configuration or a command route cannot relay, because that
+caller names its own peer. Such a hub needs a dedicated key on the
+destination, or the destination pulls from it once pull exists and the
+pulling host knows which configured hub it dialled.
 
 ## Exactly-once rules
 

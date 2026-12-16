@@ -18,6 +18,7 @@ Older changes are in the git history. If your team went down, start with the
 - agentctl 0.17.1: a Codex spinner beside faint, unknown, or foreign composer text no longer reads as empty and idle, so a drain won't paste over it or press Enter on it in either edition; every composer-shaped key path attributes the whole composer, while a braille spinner beside only the drain's own prompt still submits it (#3089 codex-spinner-drain).
 
 **agent-teams**
+- agent-teams 0.5.0: the hub-relay gate lands before the hub, so the ledger honours exactly one well-formed relay hop only from the key-authenticated peer a dedicated forced command named, with the hop bound to the envelope's origin and every other trace route-refused before a claim on every path in, while link health skips a route only while it's fresher than twice `link.ping_seconds` and a manual down stays down; nothing produces a trace yet, so no live traffic moves, and spool, pull and link supervision remain (#3115 mesh-relay-auth, mesh foundation slice 1).
 - agent-teams 0.4.2: a refused attempt in the sender's outbox keeps the receiver's exact `accepts_from` reason beside the state, the resend after an unknown receipt included, while successes keep their bare state (#3118 agent-teams-refusal-detail).
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).
 

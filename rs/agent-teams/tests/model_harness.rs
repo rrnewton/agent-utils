@@ -8,11 +8,11 @@
 
 use agent_teams::deliver::FakeDeliverer;
 use agent_teams::envelope::build_envelope;
-use agent_teams::ledger::{accept, entry_path, read_entry, AcceptContext};
+use agent_teams::ledger::{accept, entry_path, read_entry, AcceptContext, PeerAuth};
 use agent_teams::model::{Contact, Entry, Host};
 use agent_teams::route::{AttemptOutcome, Route};
 use agent_teams::sender::{walk, write_outbox};
-use agent_teams::serve::handle_verb;
+use agent_teams::serve::{handle_verb, handle_verb_with_peer_auth};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -382,8 +382,8 @@ fn claimed_entry_recovers_once() {
         declaration,
         via: "local",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     // Simulate the crash: write the claim but never hand over.
@@ -655,8 +655,8 @@ fn a_claim_whose_not_after_passed_is_recovered_late_not_expired() {
         declaration,
         via: "local",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let claim = json!({
@@ -1254,8 +1254,8 @@ fn reconcile_folds_queue_terminal_state_into_the_ledger() {
         declaration,
         via: "test",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
@@ -1449,8 +1449,8 @@ fn reconcile_covers_drain_gaps_a_to_d() {
         declaration,
         via: "test",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
@@ -1590,8 +1590,8 @@ fn per_sender_rate_limit_warns_beyond_the_hour_and_paces_a_runaway() {
         declaration,
         via: "test",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let fake = FakeDeliverer::default();
@@ -1731,8 +1731,8 @@ fn host_scoped_accepts_from_pins_the_sending_host() {
             declaration: &declaration,
             via: "test",
             proof_note: "proved",
-            relayed_by: None,
             peer_host: "host-b",
+            peer_auth: PeerAuth::Asserted,
             via_chat_relay: false,
         };
         let fake = FakeDeliverer::default();
@@ -1786,9 +1786,9 @@ fn host_scoped_accepts_from_pins_the_sending_host() {
 
 /// #779: `relay_trace` is envelope-supplied, so naming an accepted hub
 /// must not let another peer skip the direct peer check and claim a
-/// host-scoped sender. Through serve, which reads the trace: a relayed
-/// envelope is honoured only when its claimed hub is the non-empty route
-/// peer, and that hub is still in `accepts_relay_from`.
+/// host-scoped sender. Through serve with a key-authenticated peer: a
+/// relayed envelope is honoured only when its claimed hub is that
+/// non-empty peer, and that hub is still in `accepts_relay_from`.
 #[test]
 fn relayed_envelope_is_honoured_only_from_the_claimed_hub() {
     let state = temp_state("relay-peer");
@@ -1824,8 +1824,13 @@ fn relayed_envelope_is_honoured_only_from_the_claimed_hub() {
             None,
             "body",
         );
-        envelope["relay_trace"] = json!([{"relay": hub}]);
-        handle_verb(&state, "host-a", peer, "accept", &envelope)
+        envelope["relay_trace"] = json!([{
+            "relay": hub,
+            "from_peer": "lead-host",
+            "peer_auth": "key",
+            "received_at": agent_teams::timeutil::format_rfc3339_ms(now_ms),
+        }]);
+        handle_verb_with_peer_auth(&state, "host-a", peer, PeerAuth::Key, "accept", &envelope)
     };
     // An authenticated non-lead peer naming the accepted hub: route-refused,
     // with nothing delivered and no ledger entry.
@@ -1862,6 +1867,209 @@ fn relayed_envelope_is_honoured_only_from_the_claimed_hub() {
     let answer = attempt(relayed, "hub-host", "hub-host");
     assert_eq!(answer["outcome"], "accepted", "{answer}");
     assert_eq!(paste_count(&state, "tools", relayed), 1);
+    let _ = std::fs::remove_dir_all(&state);
+}
+
+/// #3115 mesh-relay-auth: the whole trace is judged, not its first hop.
+/// A second hop, a malformed trace, a hop that does not name the origin
+/// it received from, and a well-formed hop from a peer who only asserted
+/// the hub's name all route-refuse before any ledger claim.
+#[test]
+fn relay_trace_must_be_exactly_one_authenticated_hop() {
+    let state = temp_state("relay-one-hop");
+    let path = state.join("teams.d").join("tools").join("declaration.json");
+    let declaration = json!({
+        "schema": "agent-teams-declaration/v1",
+        "team": "tools",
+        "deliverer": {"kind": "hook-inbox"},
+        "coordinator": {"designation": "pinned", "harness_identity": {"boot_id": "x", "pid": 1, "starttime_ticks": 1}},
+        "accepts_from": [{"sender": "sim@lead-host", "kinds": ["info"]}, {"sender": "sim@host-a", "kinds": ["info"]}],
+        "accepts_relay_from": ["hub-host"],
+        "limits": {"max_bytes": 8192, "max_ttl_seconds": 604800},
+        "default_ttl_seconds": 7200,
+    });
+    agent_teams::jsonfile::write_json_atomic(&path, &declaration).expect("declaration");
+    let now_ms = agent_teams::timeutil::now_unix_ms();
+    let hop = |relay: &str, from_peer: &str| {
+        json!({
+            "relay": relay,
+            "from_peer": from_peer,
+            "peer_auth": "key",
+            "received_at": agent_teams::timeutil::format_rfc3339_ms(now_ms),
+        })
+    };
+    let attempt = |id: &str, peer: &str, trace: Value| {
+        let mut envelope = build_envelope(
+            id,
+            "k",
+            "sim",
+            "lead-host",
+            1,
+            "harness-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            false,
+            now_ms,
+            now_ms + 7_200_000,
+            None,
+            "body",
+        );
+        envelope["relay_trace"] = trace;
+        handle_verb(&state, "host-a", peer, "accept", &envelope)
+    };
+    let cases: [(&str, &str, Value); 7] = [
+        // The accepted hub first, then another hop: reading only the
+        // first record used to honour this as one relay.
+        (
+            "tm-sim-3115000000000001",
+            "hub-host",
+            json!([hop("hub-host", "lead-host"), hop("other-host", "hub-host")]),
+        ),
+        (
+            "tm-sim-3115000000000002",
+            "hub-host",
+            json!([
+                hop("other-host", "lead-host"),
+                hop("hub-host", "other-host")
+            ]),
+        ),
+        // Malformed traces used to read as no trace, so the direct peer
+        // check alone admitted them.
+        ("tm-sim-3115000000000003", "lead-host", json!("hub-host")),
+        ("tm-sim-3115000000000004", "lead-host", json!([{}])),
+        (
+            "tm-sim-3115000000000005",
+            "hub-host",
+            json!([{"relay": "hub-host"}]),
+        ),
+        // The hub says it received the copy from a host the envelope
+        // does not claim as its origin.
+        (
+            "tm-sim-3115000000000006",
+            "hub-host",
+            json!([hop("hub-host", "other-host")]),
+        ),
+        // One well-formed hop, but `handle_verb` is the asserted peer:
+        // naming the hub through an ordinary shell is not the hub's key.
+        (
+            "tm-sim-3115000000000007",
+            "hub-host",
+            json!([hop("hub-host", "lead-host")]),
+        ),
+    ];
+    for (id, peer, trace) in cases {
+        let answer = attempt(id, peer, trace);
+        assert_eq!(answer["outcome"], "route-refused", "{id}: {answer}");
+        assert_eq!(paste_count(&state, "tools", id), 0, "{id} delivered");
+        assert!(!entry_path(&state, "tools", id).exists(), "{id} claimed");
+    }
+    // An empty trace stays a direct envelope, judged against its peer.
+    let direct = "tm-sim-3115000000000008";
+    let answer = attempt(direct, "lead-host", json!([]));
+    assert_eq!(answer["outcome"], "accepted", "{answer}");
+    assert_eq!(paste_count(&state, "tools", direct), 1);
+
+    // The same one hop from the key-authenticated hub is accepted, and
+    // what the coordinator reads says who vouched for whom rather than
+    // claiming the sender was proved on the hub.
+    let relayed = "tm-sim-3115000000000009";
+    let mut envelope = build_envelope(
+        relayed,
+        "k",
+        "sim",
+        "lead-host",
+        1,
+        "harness-ancestry",
+        "tools",
+        "host-a",
+        "info",
+        None,
+        &[],
+        false,
+        now_ms,
+        now_ms + 7_200_000,
+        None,
+        "body",
+    );
+    envelope["relay_trace"] = json!([hop("hub-host", "lead-host")]);
+    let answer = handle_verb_with_peer_auth(
+        &state,
+        "host-a",
+        "hub-host",
+        PeerAuth::Key,
+        "accept",
+        &envelope,
+    );
+    assert_eq!(answer["outcome"], "accepted", "{answer}");
+    let text = delivered_text(&state, "tools", relayed).expect("delivered text");
+    assert!(
+        text.contains(
+            "proved on lead-host (harness-ancestry), relayed by hub-host \
+             (lead-host authenticated to hub-host by its key)"
+        ),
+        "{text}"
+    );
+    // A forged second copy of a delivered ID is refused on its trace,
+    // not answered `known`: the gate runs before the ledger lookup.
+    let mut forged = envelope.clone();
+    forged["relay_trace"] = json!([hop("hub-host", "lead-host"), hop("other-host", "hub-host")]);
+    let answer = handle_verb_with_peer_auth(
+        &state,
+        "host-a",
+        "hub-host",
+        PeerAuth::Key,
+        "accept",
+        &forged,
+    );
+    assert_eq!(answer["outcome"], "route-refused", "{answer}");
+    assert_eq!(paste_count(&state, "tools", relayed), 1);
+
+    // A private body may not rest on a hub, and a hop needs three
+    // hosts: the hub's own mail is direct mail, and a hub may not
+    // hand this host its own mail back even though an explicit rule
+    // accepts that sender.
+    for (id, mutate, origin) in [
+        ("tm-sim-311500000000000a", "private", "lead-host"),
+        ("tm-sim-311500000000000b", "own", "hub-host"),
+        ("tm-sim-311500000000000c", "self", "host-a"),
+    ] {
+        let mut envelope = build_envelope(
+            id,
+            "k",
+            "sim",
+            origin,
+            1,
+            "harness-ancestry",
+            "tools",
+            "host-a",
+            "info",
+            None,
+            &[],
+            mutate == "private",
+            now_ms,
+            now_ms + 7_200_000,
+            None,
+            "body",
+        );
+        envelope["relay_trace"] = json!([hop("hub-host", origin)]);
+        let answer = handle_verb_with_peer_auth(
+            &state,
+            "host-a",
+            "hub-host",
+            PeerAuth::Key,
+            "accept",
+            &envelope,
+        );
+        assert_eq!(answer["outcome"], "route-refused", "{mutate}: {answer}");
+        assert_eq!(paste_count(&state, "tools", id), 0, "{mutate} delivered");
+        assert!(
+            !entry_path(&state, "tools", id).exists(),
+            "{mutate} claimed"
+        );
+    }
     let _ = std::fs::remove_dir_all(&state);
 }
 
@@ -1920,8 +2128,8 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
             declaration: &declaration,
             via: "test",
             proof_note: "proved",
-            relayed_by: None,
             peer_host: "host-a",
+            peer_auth: PeerAuth::Asserted,
             via_chat_relay: false,
         };
         let fake = FakeDeliverer::default();
@@ -1999,12 +2207,69 @@ fn same_host_designated_coordinators_are_accepted_by_default() {
     );
     assert_eq!(answer.state.as_deref(), Some("refused"), "{answer:?}");
     assert_eq!(delivered, 0);
+    // #3115: a hub may not hand this host its own coordinator back.
+    // The hop is well formed and the hub authenticated and accepted,
+    // but origin and destination are one host, so the trace gate
+    // route-refuses it before any claim; the same-host default, which
+    // rests on same user, same host, never sees a relayed copy.
+    let state4 = temp_state("same-host-relayed");
+    let declaration = agent_teams::model::parse_declaration(json!({
+        "schema": "agent-teams-declaration/v1",
+        "team": "tools",
+        "deliverer": {"kind": "hook-inbox"},
+        "coordinator": {"designation": "pinned", "harness_identity": {"boot_id": "x", "pid": 1, "starttime_ticks": 1}},
+        "accepts_from": [],
+        "accepts_relay_from": ["hub-host"],
+        "limits": {"max_bytes": 8192, "max_ttl_seconds": 604800},
+        "default_ttl_seconds": 7200,
+    }))
+    .expect("declaration");
+    let ctx = AcceptContext {
+        state: &state4,
+        this_host: "host-a",
+        declaration: &declaration,
+        via: "serve:hub-host",
+        proof_note: "proved",
+        peer_host: "hub-host",
+        peer_auth: PeerAuth::Key,
+        via_chat_relay: false,
+    };
+    let fake = FakeDeliverer::default();
+    let mut envelope = build_envelope(
+        "tm-alpha-3115000000000001",
+        "k",
+        "alpha",
+        "host-a",
+        1,
+        "harness-ancestry",
+        "tools",
+        "host-a",
+        "info",
+        None,
+        &[],
+        false,
+        now_ms,
+        now_ms + 7_200_000,
+        None,
+        "body",
+    );
+    envelope["relay_trace"] = json!([{
+        "relay": "hub-host",
+        "from_peer": "host-a",
+        "peer_auth": "key",
+        "received_at": agent_teams::timeutil::format_rfc3339_ms(now_ms),
+    }]);
+    let answer = accept(&ctx, &envelope, &fake).expect("accept");
+    assert_eq!(answer.outcome, "route-refused", "{answer:?}");
+    assert_eq!(answer.state, None, "{answer:?}");
+    assert_eq!(fake.pastes.lock().expect("pastes").len(), 0);
     unsafe {
         std::env::remove_var("AGENTCTL_COORDINATOR_INDEX_DIR");
     }
     let _ = std::fs::remove_dir_all(&state);
     let _ = std::fs::remove_dir_all(&state2);
     let _ = std::fs::remove_dir_all(&state3);
+    let _ = std::fs::remove_dir_all(&state4);
 }
 
 /// #721: accept to a missing delivery target in a populated registry
@@ -2068,8 +2333,8 @@ fn accept_to_missing_target_is_undeliverable_and_claims_nothing() {
         declaration,
         via: "test",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let now_ms = agent_teams::timeutil::now_unix_ms();
@@ -2407,8 +2672,8 @@ fn a_second_delivery_of_a_huge_body_gets_its_own_file_and_never_overwrites_the_f
         declaration,
         via: "local",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let answer = accept(&ctx, &envelope, &fake).expect("accept");
@@ -2476,8 +2741,8 @@ fn hostile_peer_ids_are_delivered_under_a_safe_local_id() {
             declaration,
             via: "local",
             proof_note: "proved",
-            relayed_by: None,
             peer_host: "host-a",
+            peer_auth: PeerAuth::Asserted,
             via_chat_relay: false,
         };
         let answer = accept(&ctx, &envelope, &fake).expect("accept");
@@ -2562,8 +2827,8 @@ fn hostile_not_after_payload_is_delivered_without_raw_controls() {
         declaration,
         via: "local",
         proof_note: "proved",
-        relayed_by: None,
         peer_host: "host-a",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let answer = accept(&ctx, &envelope, &fake).expect("accept");

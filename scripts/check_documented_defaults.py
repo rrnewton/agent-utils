@@ -1550,6 +1550,57 @@ PINS: tuple[Pin, ...] = (
         ),
     ),
     Pin(
+        "agent-teams-link-ping-seconds",
+        "how often the link runner pings by default, in seconds (#3115)",
+        code=(
+            Site(
+                "rs/agent-teams/src/route.rs",
+                r"(?m)^pub const DEFAULT_LINK_PING_SECONDS: u64 = (?P<value>[\d_]+);$",
+                "the Rust link ping interval",
+            ),
+        ),
+        docs=(
+            Site(
+                "rs/agent-teams/src/embedded_userguide.md",
+                r"`link\.ping_seconds`\s+\(default\s+(?P<value>\d+)\)",
+                "the ping interval the agent-teams guide states",
+            ),
+            Site(
+                "common/docs/agent-teams/USER_GUIDE.md",
+                r"`link\.ping_seconds`\s+\(default\s+(?P<value>\d+)\)",
+                "the ping interval the common guide states",
+            ),
+            Site(
+                "rs/agent-teams/src/cli.rs",
+                r"fresher than twice link\.ping_seconds\s+\(default (?P<value>\d+)\);",
+                "the ping interval `link --help` states",
+            ),
+        ),
+    ),
+    Pin(
+        "agent-teams-link-down-after-failures",
+        "how many link ping failures read as down by default (#3115)",
+        code=(
+            Site(
+                "rs/agent-teams/src/route.rs",
+                r"(?m)^pub const DEFAULT_LINK_DOWN_AFTER_FAILURES: u32 = (?P<value>[\d_]+);$",
+                "the Rust link failure bound",
+            ),
+        ),
+        docs=(
+            Site(
+                "rs/agent-teams/src/embedded_userguide.md",
+                r"`link\.down_after_failures`\s+\(default\s+(?P<value>\d+)\)",
+                "the failure bound the agent-teams guide states",
+            ),
+            Site(
+                "common/docs/agent-teams/USER_GUIDE.md",
+                r"`link\.down_after_failures`\s+\(default\s+(?P<value>\d+)\)",
+                "the failure bound the common guide states",
+            ),
+        ),
+    ),
+    Pin(
         "agent-teams-saved-body-preview-lines",
         "how many first lines of a saved body the coordinator is shown inline (#2420)",
         code=(

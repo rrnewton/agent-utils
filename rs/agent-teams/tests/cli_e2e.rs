@@ -1200,3 +1200,59 @@ fn send_backpressure_queues_nothing_until_queue_anyway() {
     assert_eq!(outbox_count(), 4);
     assert_eq!(world.hook_inbox_count("tools"), 1);
 }
+
+/// #3115 mesh-relay-auth, through the real binary: the forced command
+/// `ssh enroll` prints is the only thing that names a key-authenticated
+/// peer, and `link status` does not present a dead supervisor's last
+/// record as the link's state now.
+#[test]
+fn enroll_names_the_authenticated_peer_and_link_status_names_stale_health() {
+    let world = World::new();
+    let (code, out, err) = world.run(&["ssh", "enroll", "--peer", "host-b"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(
+        out.contains("serve --stdio --peer host-a --peer-auth key"),
+        "{out}"
+    );
+    let (code, _, err) = world.run(&[
+        "serve",
+        "--stdio",
+        "--peer",
+        "host-b",
+        "--peer-auth",
+        "trusted",
+    ]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--peer-auth is key or asserted"), "{err}");
+
+    let routes = world.config.join("agent-teams/routes.d");
+    std::fs::write(
+        routes.join("ssh.json"),
+        r#"{"schema": "agent-teams-routes/v1", "routes": {"link-b": {
+            "driver": "ssh", "target": "host-b.example.net",
+            "link": {"mode": "persistent", "ping_seconds": 30, "down_after_failures": 3}}}}"#,
+    )
+    .expect("routes");
+    let links = world.state.join("links");
+    std::fs::create_dir_all(&links).expect("links");
+    std::fs::write(
+        links.join("link-b.json"),
+        r#"{"state": "down", "since": "2020-01-01T00:00:00Z", "checked_at": "2020-01-01T00:00:00Z", "consecutive_failures": 3, "manual": false}"#,
+    )
+    .expect("stale health");
+    let (code, out, err) = world.run(&["link", "status", "link-b"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(out.contains("stale: last checked"), "{out}");
+    assert!(out.contains("a sender tries the route"), "{out}");
+
+    // A manual down is a decision, so status does not call it stale
+    // however old it is.
+    std::fs::write(
+        links.join("link-b.json"),
+        r#"{"state": "down", "since": "2020-01-01T00:00:00Z", "checked_at": "2020-01-01T00:00:00Z", "consecutive_failures": 0, "manual": true}"#,
+    )
+    .expect("manual down");
+    let (code, out, err) = world.run(&["link", "status", "link-b"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(!out.contains("stale"), "{out}");
+}

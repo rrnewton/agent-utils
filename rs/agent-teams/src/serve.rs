@@ -4,16 +4,32 @@
 
 use crate::deliver::deliverer_for;
 use crate::jsonfile::DataResult;
-use crate::ledger::{accept, receipt, AcceptContext};
+use crate::ledger::{accept, receipt, AcceptContext, PeerAuth};
 use crate::proof::{coordinator_liveness, load_declarations, CoordinatorLiveness};
 use serde_json::{json, Value};
 use std::path::Path;
 
-/// Handle one serve verb. `peer` is the authenticated (or asserted) origin host.
+/// Handle one serve verb for a peer the caller named itself. Direct
+/// mail is judged against that name; a relayed envelope is refused,
+/// because no hub has been authenticated (#3115).
 pub fn handle_verb(
     state: &Path,
     this_host: &str,
     peer: &str,
+    verb: &str,
+    payload: &Value,
+) -> Value {
+    handle_verb_with_peer_auth(state, this_host, peer, PeerAuth::Asserted, verb, payload)
+}
+
+/// Handle one serve verb, saying how strongly the route named `peer`.
+/// Only a dedicated key's forced command passes `PeerAuth::Key`, and
+/// only that peer may carry the one hub hop section 11.6 allows.
+pub fn handle_verb_with_peer_auth(
+    state: &Path,
+    this_host: &str,
+    peer: &str,
+    peer_auth: PeerAuth,
     verb: &str,
     payload: &Value,
 ) -> Value {
@@ -121,7 +137,7 @@ pub fn handle_verb(
                 Err(e) => json!({"outcome": "error", "detail": e.to_string()}),
             }
         }
-        "accept" => match handle_accept(state, this_host, peer, payload) {
+        "accept" => match handle_accept(state, this_host, peer, peer_auth, payload) {
             Ok(answer) => answer,
             Err(e) => json!({"outcome": "error", "detail": e.to_string()}),
         },
@@ -129,7 +145,13 @@ pub fn handle_verb(
     }
 }
 
-fn handle_accept(state: &Path, this_host: &str, peer: &str, envelope: &Value) -> DataResult<Value> {
+fn handle_accept(
+    state: &Path,
+    this_host: &str,
+    peer: &str,
+    peer_auth: PeerAuth,
+    envelope: &Value,
+) -> DataResult<Value> {
     let to_team = envelope["to"]["team"].as_str().unwrap_or_default();
     let declarations = load_declarations(state)?;
     let Some((_, _, declaration)) = declarations.iter().find(|(team, _, _)| team == to_team) else {
@@ -145,20 +167,16 @@ fn handle_accept(state: &Path, this_host: &str, peer: &str, envelope: &Value) ->
     let deliverer = deliverer_for(declaration, &team_state_dir, &ledger_path)?;
     let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");
     let proof_note = format!("sender proved on {peer} ({proof})");
-    let relayed_by = envelope
-        .get("relay_trace")
-        .and_then(Value::as_array)
-        .and_then(|trace| trace.first())
-        .and_then(|hop| hop.get("relay"))
-        .and_then(Value::as_str);
+    // The ledger reads the whole relay trace (#3115); serve only says
+    // who the route named, and how strongly.
     let ctx = AcceptContext {
         state,
         this_host,
         declaration,
         via: &format!("serve:{peer}"),
         proof_note: &proof_note,
-        relayed_by,
         peer_host: peer,
+        peer_auth,
         via_chat_relay: false,
     };
     let answer = accept(&ctx, envelope, deliverer.as_ref())?;

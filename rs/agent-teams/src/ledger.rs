@@ -66,6 +66,91 @@ fn unlock(file: fs::File) {
     let _ = fs2::FileExt::unlock(&file);
 }
 
+/// How strongly the route named the peer (#3115 mesh-relay-auth).
+///
+/// `Key` is a dedicated key's forced command: `ssh enroll` writes both
+/// `--peer` and `--peer-auth key` into the `authorized_keys` line, so
+/// the key's holder chooses neither. Every other route is `Asserted`,
+/// including an owner's ssh configuration and a command route, because
+/// the caller runs `serve` through an ordinary shell or its equivalent
+/// and names the peer itself. That distinction is not a boundary
+/// against shell access, which is already account access; it is what
+/// stops a peer who holds only a restricted key, or only a route, from
+/// vouching for a third host by naming it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAuth {
+    /// A dedicated key's forced command named the peer.
+    Key,
+    /// The caller named the peer itself.
+    Asserted,
+}
+
+impl PeerAuth {
+    /// Parse `serve --peer-auth`; anything else is not a spelling here.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "key" => Some(Self::Key),
+            "asserted" => Some(Self::Asserted),
+            _ => None,
+        }
+    }
+}
+
+/// One hub hop, as section 11.6 records it. The trace is
+/// envelope-supplied, so the fields say only what the hub claims; the
+/// receiver binds them to its authenticated peer before it believes
+/// any of them.
+#[derive(Debug, Clone)]
+struct RelayHop {
+    relay: String,
+    from_peer: String,
+    peer_auth: PeerAuth,
+}
+
+/// Read `relay_trace` whole (#3115). Absent and empty both mean a
+/// direct envelope. Anything else must be exactly one well-formed
+/// record: reading only the first hop, as `serve` used to, honoured a
+/// two-hop trace whose first hop was the accepted hub, and a trace
+/// that did not parse read as no trace at all.
+fn relay_hop(envelope: &Value) -> Result<Option<RelayHop>, String> {
+    let Some(trace) = envelope.get("relay_trace") else {
+        return Ok(None);
+    };
+    let Some(hops) = trace.as_array() else {
+        return Err("relay_trace is not a list of hops".to_string());
+    };
+    if hops.is_empty() {
+        return Ok(None);
+    }
+    if hops.len() != 1 {
+        return Err(format!(
+            "relay_trace has {} hops; exactly one relay is allowed",
+            hops.len()
+        ));
+    }
+    let hop = &hops[0];
+    if !hop.is_object() {
+        return Err("relay_trace hop is not a record".to_string());
+    }
+    let field = |name: &str| -> Result<String, String> {
+        hop.get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| format!("relay_trace hop has no {name}"))
+    };
+    let received_at = field("received_at")?;
+    if parse_rfc3339_ms(&received_at).is_none() {
+        return Err("relay_trace hop received_at is not a timestamp".to_string());
+    }
+    Ok(Some(RelayHop {
+        relay: field("relay")?,
+        from_peer: field("from_peer")?,
+        peer_auth: PeerAuth::parse(&field("peer_auth")?)
+            .ok_or_else(|| "relay_trace hop peer_auth is not key or asserted".to_string())?,
+    }))
+}
+
 /// Context for one `accept` on the receiving host.
 pub struct AcceptContext<'a> {
     /// State directory root.
@@ -78,13 +163,15 @@ pub struct AcceptContext<'a> {
     pub via: &'a str,
     /// How the sender was proved, as rendered.
     pub proof_note: &'a str,
-    /// Hub the envelope claims relayed it, when any (section 11.6). The
-    /// trace is envelope-supplied, so it is honoured only when this equals
-    /// the non-empty `peer_host` and is in `accepts_relay_from` (#779).
-    pub relayed_by: Option<&'a str>,
-    /// Host the route authenticated (or asserted) as the peer; empty when
-    /// unknown. A non-relayed envelope must claim this host as `from.host`.
+    /// Host the route named as the peer; empty when unknown. A direct
+    /// envelope must claim this host as `from.host`. The ledger reads
+    /// `relay_trace` itself on every path in, so no caller can drop or
+    /// truncate a trace by forgetting to pass it along (#3115).
     pub peer_host: &'a str,
+    /// How strongly the route named that peer. Only `Key` may carry a
+    /// relayed envelope, because only then did something other than
+    /// the caller choose the hub's name.
+    pub peer_auth: PeerAuth,
     /// Arrived by the chat relay: the same-host coordinator fallback never
     /// applies, because a relay peer's asserted `from.host` must not turn
     /// it into a local coordinator.
@@ -719,36 +806,87 @@ fn accept_checked_with(
             "message ID does not belong to its sender",
         ));
     }
-    if ctx.relayed_by.is_none() {
-        let from_host = envelope["from"]["host"].as_str().unwrap_or_default();
-        if !ctx.peer_host.is_empty() && from_host != ctx.peer_host {
+    let relay = match relay_hop(envelope) {
+        Ok(relay) => relay,
+        Err(reason) => return Ok(AcceptAnswer::route_refused(reason)),
+    };
+    let from_host = envelope["from"]["host"].as_str().unwrap_or_default();
+    if relay.is_none() && !ctx.peer_host.is_empty() && from_host != ctx.peer_host {
+        return Ok(AcceptAnswer::route_refused(format!(
+            "envelope claims host {from_host}, route peer is {}",
+            ctx.peer_host
+        )));
+    }
+    if let Some(hop) = &relay {
+        // `relay_trace` is envelope-supplied (#779, #3115), so naming
+        // an accepted hub proves nothing by itself. The hub must be
+        // the peer a dedicated key authenticated, the declaration
+        // must accept that hub, and the hop must name the origin the
+        // envelope claims; that hub is then the one vouching for
+        // `from.host`. Otherwise any peer could skip the direct peer
+        // check above and claim a host-scoped sender, and a chat or
+        // local copy carrying a trace has no hub present at all.
+        let escape = crate::envelope::escape_field;
+        if ctx.peer_auth != PeerAuth::Key {
             return Ok(AcceptAnswer::route_refused(format!(
-                "envelope claims host {from_host}, route peer is {}",
-                ctx.peer_host
+                "relayed envelope needs an authenticated hub peer; route peer {} is asserted",
+                escape(ctx.peer_host)
             )));
         }
-    }
-    if let Some(hub) = ctx.relayed_by {
-        // `relay_trace` is envelope-supplied (#779), so naming an accepted
-        // hub proves nothing by itself. One relay at most, so a relayed
-        // envelope is honoured only when the claimed hub is the non-empty
-        // route peer itself; that peer is then the one vouching for
-        // `from.host`. Otherwise any peer could skip the direct peer check
-        // above and claim a host-scoped sender.
-        if ctx.peer_host.is_empty() || hub != ctx.peer_host {
+        if ctx.peer_host.is_empty() || hop.relay != ctx.peer_host {
             return Ok(AcceptAnswer::route_refused(format!(
                 "envelope claims relay from {}, route peer is {}",
-                crate::envelope::escape_field(hub),
-                crate::envelope::escape_field(ctx.peer_host)
+                escape(&hop.relay),
+                escape(ctx.peer_host)
             )));
         }
-        if !ctx.declaration.accepts_relay_from.iter().any(|h| h == hub) {
+        if !ctx
+            .declaration
+            .accepts_relay_from
+            .iter()
+            .any(|h| h == &hop.relay)
+        {
             return Ok(AcceptAnswer::route_refused(format!(
-                "relay from {hub} not accepted by team {team}"
+                "relay from {} not accepted by team {team}",
+                escape(&hop.relay)
             )));
+        }
+        if hop.from_peer != from_host {
+            return Ok(AcceptAnswer::route_refused(format!(
+                "relay hop says the hub received it from {}, envelope claims host {}",
+                escape(&hop.from_peer),
+                escape(from_host)
+            )));
+        }
+        // A star hop joins three hosts. The hub's own mail goes to
+        // `accept` directly, a copy relayed by its destination never
+        // travelled, and a hub may not hand this host its own mail
+        // back, explicit sender rule or not.
+        if hop.relay == from_host || hop.relay == ctx.this_host || from_host == ctx.this_host {
+            return Ok(AcceptAnswer::route_refused(format!(
+                "relay hop is not three hosts: origin {}, hub {}, this host {}",
+                escape(from_host),
+                escape(&hop.relay),
+                escape(ctx.this_host)
+            )));
+        }
+        if envelope.get("private").and_then(Value::as_bool) == Some(true) {
+            return Ok(AcceptAnswer::route_refused(
+                "private envelope may not arrive by hub relay",
+            ));
         }
     }
-
+    let relay_proof = relay.as_ref().map(|hop| {
+        let proof = envelope["from"]["proof"].as_str().unwrap_or("asserted");
+        let vouched = match hop.peer_auth {
+            PeerAuth::Key => format!("{from_host} authenticated to {} by its key", hop.relay),
+            PeerAuth::Asserted => format!("{from_host} asserted to {}", hop.relay),
+        };
+        format!(
+            "proved on {from_host} ({proof}), relayed by {} ({vouched})",
+            hop.relay
+        )
+    });
     let dir = ledger_dir(ctx.state, team);
     let lock = lock_ledger(&dir)?;
     // A fence written before arrival under the sender-unknown mint bars
@@ -886,6 +1024,7 @@ fn accept_checked_with(
             // delivered (#2420 R4): it is recovered late, with the late warning first. Its
             // ledger entry exists, so a replay is ruled out whatever the age.
             let mut warnings = DeliveryWarnings::from_body_warning(body_warning);
+            warnings.proof_note = relay_proof.clone();
             if let Some(warning) = &peer_id_warning {
                 warnings.head.push(warning.clone());
             }
@@ -955,9 +1094,8 @@ fn accept_checked_with(
     // `from.host` needs no second proof here (#779): a direct route has
     // already checked it against the peer, a chat relay admitted the
     // envelope under a signed team@host or its legacy poster mapping, and
-    // a relayed envelope reached here only from the accepted hub named in
-    // its trace, which vouches for it.
-    let from_host = envelope["from"]["host"].as_str().unwrap_or_default();
+    // a relayed envelope reached here only from the authenticated,
+    // accepted hub its one hop names, which vouches for it.
     let kind = envelope["kind"].as_str().unwrap_or("info");
     let now_ms = now_unix_ms();
     let not_after_raw = envelope["not_after"].as_str().unwrap_or_default();
@@ -994,6 +1132,7 @@ fn accept_checked_with(
         // instead of reopening this default.
         let explicit = ctx.declaration.has_accept_rule_for(&sender);
         let same_host_coordinator = !explicit
+            && relay.is_none()
             && !ctx.via_chat_relay
             && envelope["from"]["proof"].as_str() == Some("harness-ancestry")
             && envelope["from"]["host"].as_str() == Some(ctx.this_host)
@@ -1010,6 +1149,7 @@ fn accept_checked_with(
     // relay-never-lossy, owner decision 2026-11-27: a warning at most, never a lossy
     // transport); each failed check is one short warning on the delivered text.
     let mut warnings = DeliveryWarnings::from_body_warning(body_warning);
+    warnings.proof_note = relay_proof;
     if let Some(warning) = &peer_id_warning {
         warnings.head.push(warning.clone());
     }

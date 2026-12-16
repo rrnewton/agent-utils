@@ -3,7 +3,9 @@
 use crate::deliver::deliverer_for;
 use crate::envelope::{build_envelope, derived_key, message_id, team_tag};
 use crate::jsonfile::{read_json, write_json_atomic, DataError};
-use crate::ledger::{accept, fence, list_entries, read_entry, receipt, retract, AcceptContext};
+use crate::ledger::{
+    accept, fence, list_entries, read_entry, receipt, retract, AcceptContext, PeerAuth,
+};
 use crate::model::{
     load_declaration, load_routes, load_teams, route_dirs, Declaration, RoutesFile, TeamsFile,
 };
@@ -15,7 +17,7 @@ use crate::route::{banner, read_frame, route_for, AttemptOutcome, Route};
 use crate::sender::{
     exit_code_for, find_by_key, is_terminal, log_event, next_seq, read_outbox, write_outbox,
 };
-use crate::serve::{handle_verb, probe};
+use crate::serve::{handle_verb_with_peer_auth, probe};
 use crate::timeutil::{
     format_rfc3339_ms, now_unix, now_unix_ms, parse_duration_seconds, parse_rfc3339_ms,
 };
@@ -108,7 +110,14 @@ MESSAGING
   hook [--team FLEET]                   Harness hook for the hook-inbox deliverer.
 
 RECEIVING HOST (run by routes, not by hand)
-  serve --stdio --peer HOST            Forced-command protocol endpoint.
+  serve --stdio --peer HOST [--peer-auth key|asserted]
+                                       Protocol endpoint. Only the
+                                       forced command `ssh enroll` prints
+                                       passes --peer-auth key, and only an
+                                       authenticated peer may carry the one
+                                       hub hop a relayed envelope claims;
+                                       routes never pass it, so their peer
+                                       stays asserted.
   accept --protocol 1 [--team T] (--envelope - | --envelope-base64 B)
   receipt ID [--team T]                Pure read of the ledger.
   fence ID --team T --not-after TIME   Bar an ID before it arrives.
@@ -118,7 +127,11 @@ RECEIVING HOST (run by routes, not by hand)
 SSH AND LINKS
   ssh enroll --peer HOST [--from ADDR] Make a key; print the authorized_keys line.
   link run ROUTE | up/down ROUTE | status [ROUTE]
-                                       Managed persistent ssh links.
+                                       Managed persistent ssh links. Health
+                                       skips a route only while it is
+                                       fresher than twice link.ping_seconds
+                                       (default 30); status names a stale
+                                       record, and a manual down stays down.
 
 CHAT RELAY (provider-neutral; Slack, Discord, or any bridge that reports
 the poster's sender ID and can post into a channel)
@@ -376,6 +389,7 @@ fn positional(args: &[String]) -> Vec<String> {
         "--coordinator-pid",
         "--coordinators-file",
         "--peer",
+        "--peer-auth",
         "--not-after",
         "--envelope",
         "--envelope-base64",
@@ -3351,6 +3365,19 @@ fn cmd_drain_one(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
 
 fn cmd_serve(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     let peer = flag_value(args, "--peer").unwrap_or_else(|| "unknown".to_string());
+    // Only the forced command `ssh enroll` prints passes `key`, and
+    // the key's holder can choose neither flag (#3115). Routes send no
+    // --peer-auth at all, including dedicated-key ones, because the
+    // forced command replaces whatever they asked ssh to run.
+    let peer_auth = match flag_value(args, "--peer-auth") {
+        None => PeerAuth::Asserted,
+        Some(text) => PeerAuth::parse(&text).ok_or_else(|| {
+            err(
+                "usage",
+                format!("--peer-auth is key or asserted, not {text:?}"),
+            )
+        })?,
+    };
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     writeln!(out, "{}", banner(&globals.host)).map_err(|e| err("io", e.to_string()))?;
@@ -3361,7 +3388,14 @@ fn cmd_serve(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
     // still carries verb and payload, and the frame wins.
     let _ = std::env::var("SSH_ORIGINAL_COMMAND");
     if let Some((verb, payload)) = read_frame(&mut reader) {
-        let answer = handle_verb(&globals.state, &globals.host, &peer, &verb, &payload);
+        let answer = handle_verb_with_peer_auth(
+            &globals.state,
+            &globals.host,
+            &peer,
+            peer_auth,
+            &verb,
+            &payload,
+        );
         writeln!(out, "{}", answer).map_err(|e| err("io", e.to_string()))?;
         out.flush().map_err(|e| err("io", e.to_string()))?;
     }
@@ -3416,8 +3450,8 @@ fn cmd_accept(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         declaration,
         via: "local",
         proof_note: &format!("sender proved on {} ({proof})", globals.host),
-        relayed_by: None,
         peer_host: &globals.host,
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: false,
     };
     let answer = accept(&ctx, &envelope, deliverer.as_ref())?;
@@ -4614,12 +4648,13 @@ fn cmd_ssh(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
         .unwrap_or_default();
     println!("# Add this line to the peer account's authorized_keys on {peer} (agent-teams never edits it):");
     println!(
-        "{from}command=\"{} serve --stdio --peer {}\",restrict {public}",
+        "{from}command=\"{} serve --stdio --peer {} --peer-auth key\",restrict {public}",
         binary.display(),
         globals.host
     );
     println!("# Private key: {} (mode 0600)", key.display());
     println!("# Dedicated keys are optional; use_user_ssh_config routes need no enroll.");
+    println!("# --peer-auth key is what lets this peer carry a relayed envelope: the key's holder chooses neither flag. A line enrolled before that flag existed still carries direct mail; add the flag to it before this peer relays anything.");
     Ok(0)
 }
 
@@ -4645,9 +4680,49 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                 }
                 any = true;
                 let state_file = dir.join(format!("{name}.json"));
-                let state_text = std::fs::read_to_string(&state_file)
-                    .unwrap_or_else(|_| "{\"state\":\"unknown\"}".to_string());
-                println!("{name}: {}", state_text.trim());
+                let recorded = std::fs::read_to_string(&state_file).ok();
+                let state_text = recorded
+                    .clone()
+                    .unwrap_or_else(|| "{\"state\":\"unknown\"}".to_string());
+                // A record nobody has refreshed says nothing about the
+                // link now (#3115), and status is where an operator
+                // would otherwise believe it.
+                let route = crate::route::SshRoute::from_def(
+                    name,
+                    &def.raw,
+                    &globals.host,
+                    "agent-teams",
+                    &dir,
+                );
+                let parsed = recorded
+                    .as_deref()
+                    .and_then(|text| serde_json::from_str::<Value>(text).ok());
+                let stale = if recorded.is_some() && parsed.is_none() {
+                    " (stale: unreadable health record; a sender tries the route)".to_string()
+                } else {
+                    parsed
+                        .filter(|state| {
+                            !crate::route::link_health_is_current(
+                                state,
+                                route.link_ping_seconds,
+                                now_unix_ms(),
+                            )
+                        })
+                        .map(|state| match crate::route::link_checked_at_ms(&state) {
+                            Some(at) if at > now_unix_ms() => {
+                                " (stale: check stamp is in the future; a sender tries the route)"
+                                    .to_string()
+                            }
+                            Some(at) => format!(
+                                " (stale: last checked {} ago; a sender tries the route)",
+                                crate::timeutil::age_text(now_unix_ms().saturating_sub(at))
+                            ),
+                            None => " (stale: no usable check stamp; a sender tries the route)"
+                                .to_string(),
+                        })
+                        .unwrap_or_default()
+                };
+                println!("{name}: {}{stale}", state_text.trim());
             }
             if !any {
                 println!("no ssh routes");
@@ -4691,7 +4766,7 @@ fn cmd_link(globals: &Globals, args: &[String]) -> Result<i32, DataError> {
                     "x",
                 ])
                 .status();
-            write_link_state(globals, &name, "down", None, 0);
+            write_link_state(globals, &name, "down", None, 0, true);
             println!("{name}: down");
             Ok(0)
         }
@@ -4705,18 +4780,44 @@ fn write_link_state(
     state: &str,
     boot_id: Option<&str>,
     failures: u32,
+    manual: bool,
 ) {
+    // `checked_at` is the stamp freshness is judged by (#3115). The
+    // old writer rewrote `since` on every ping, so `since` could not
+    // say how long a state had held and `last_ok` vanished on the
+    // first failure; both are carried over while they stay true.
+    let path = globals.links_dir().join(format!("{route}.json"));
+    let before = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let now = format_rfc3339_ms(now_unix_ms());
+    let since = before
+        .as_ref()
+        .filter(|old| {
+            old.get("state").and_then(Value::as_str) == Some(state)
+                && crate::route::link_is_manual_down(old) == (manual && state == "down")
+        })
+        .and_then(|old| old.get("since").and_then(Value::as_str))
+        .map(str::to_string)
+        .unwrap_or_else(|| now.clone());
+    let last_ok = if state == "up" {
+        json!(now)
+    } else {
+        before
+            .as_ref()
+            .and_then(|old| old.get("last_ok").cloned())
+            .unwrap_or(Value::Null)
+    };
     let value = json!({
         "state": state,
-        "since": format_rfc3339_ms(now_unix_ms()),
-        "last_ok": if state == "up" { json!(format_rfc3339_ms(now_unix_ms())) } else { Value::Null },
+        "since": since,
+        "checked_at": now,
+        "last_ok": last_ok,
         "peer_boot_id": boot_id,
         "consecutive_failures": failures,
+        "manual": manual,
     });
-    let _ = crate::jsonfile::write_json_atomic_bounded(
-        &globals.links_dir().join(format!("{route}.json")),
-        &value,
-    );
+    let _ = crate::jsonfile::write_json_atomic_bounded(&path, &value);
 }
 
 fn link_run(
@@ -4741,10 +4842,18 @@ fn link_run(
     }
     let mut failures: u32 = 0;
     loop {
+        let started = std::time::Instant::now();
         match route.run_verb("ping", &json!({})) {
             AttemptOutcome::Answered(answer) => {
                 failures = 0;
-                write_link_state(globals, &route.name, "up", answer["boot_id"].as_str(), 0);
+                write_link_state(
+                    globals,
+                    &route.name,
+                    "up",
+                    answer["boot_id"].as_str(),
+                    0,
+                    false,
+                );
                 if once {
                     println!(
                         "{}: up (peer boot {})",
@@ -4756,15 +4865,23 @@ fn link_run(
             }
             _ => {
                 failures += 1;
-                let state = if failures >= 3 { "down" } else { "degraded" };
-                write_link_state(globals, &route.name, state, None, failures);
+                let state = if failures >= route.link_down_after_failures {
+                    "down"
+                } else {
+                    "degraded"
+                };
+                write_link_state(globals, &route.name, state, None, failures, false);
                 if once {
                     println!("{}: {state}", route.name);
                     return Ok(1);
                 }
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(30));
+        // Ping on the route's own interval, measured from the start
+        // of the check: a slow ping must not push the next one past
+        // the window its own health record stays current for.
+        let interval = std::time::Duration::from_secs(route.link_ping_seconds);
+        std::thread::sleep(interval.saturating_sub(started.elapsed()));
     }
 }
 

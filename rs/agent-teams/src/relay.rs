@@ -24,7 +24,7 @@ pub use parts::{
 use crate::deliver::deliverer_for;
 use crate::envelope::{check_envelope, sha256_hex, team_tag};
 use crate::jsonfile::{write_json_atomic, DataError, DataResult};
-use crate::ledger::{accept, AcceptContext};
+use crate::ledger::{accept, AcceptContext, PeerAuth};
 use crate::model::Declaration;
 use crate::proof::load_declarations;
 use crate::sender::{log_event, read_outbox};
@@ -2639,8 +2639,8 @@ fn relay_deliver(
         declaration,
         via: &format!("relay:{route}"),
         proof_note: &proof_note,
-        relayed_by: None,
         peer_host: "",
+        peer_auth: PeerAuth::Asserted,
         via_chat_relay: true,
     };
     let answer = if let Some(head) = chunk_head {
@@ -4540,8 +4540,8 @@ pub fn drain_quarantine(state: &Path, this_host: &str) -> DataResult<DrainOutcom
                 declaration,
                 via: "relay:quarantine",
                 proof_note: &proof_note,
-                relayed_by: None,
                 peer_host: "",
+                peer_auth: PeerAuth::Asserted,
                 via_chat_relay: true,
             };
             match accept(&ctx, &envelope, deliverer.as_ref()) {
