@@ -91,6 +91,22 @@ fn record_attempt(
     }
 }
 
+/// What an answered accept attempt records as its detail (#3118
+/// agent-teams-refusal-detail). Only a refusal carries the receiver's
+/// reason beside the state, because that's the rule an operator has
+/// to amend; a success or a detail-free refusal keeps the bare state
+/// it always recorded, so this doesn't reshape every attempt.
+fn answered_attempt_detail(answer: &Value, answered_state: &str) -> String {
+    let detail = (answer.get("outcome").and_then(Value::as_str) == Some("refused"))
+        .then(|| answer.get("detail").and_then(Value::as_str))
+        .flatten()
+        .filter(|detail| !detail.is_empty());
+    match detail {
+        Some(detail) => format!("{answered_state}: {detail}"),
+        None => answered_state.to_string(),
+    }
+}
+
 /// One step of the walk, printed by `send`.
 #[derive(Debug, Clone)]
 pub struct WalkStep {
@@ -311,13 +327,14 @@ pub fn walk(
                         .and_then(Value::as_str)
                         .unwrap_or(answered_outcome)
                         .to_string();
+                    let attempt_detail = answered_attempt_detail(&answer, &answered_state);
                     record_attempt(
                         entry_value,
                         &label,
                         route.name(),
                         "accept",
                         "answered",
-                        &answered_state,
+                        &attempt_detail,
                     );
                     steps.push(WalkStep {
                         contact: label.clone(),
@@ -468,6 +485,18 @@ pub fn walk(
                             match route.run_verb("accept", &envelope) {
                                 AttemptOutcome::Answered(answer) => {
                                     let st = answer["state"].as_str().unwrap_or("accepted");
+                                    // The resend is an attempt like any
+                                    // other, and a refusal here needs its
+                                    // reason as much as the first one did.
+                                    let attempt_detail = answered_attempt_detail(&answer, st);
+                                    record_attempt(
+                                        entry_value,
+                                        &label,
+                                        route.name(),
+                                        "accept",
+                                        "answered",
+                                        &attempt_detail,
+                                    );
                                     entry_value["pinned_contact"] = json!(label);
                                     direct_handover_this_walk = !route.is_relay()
                                         && answer.get("outcome").and_then(Value::as_str)
@@ -1046,7 +1075,7 @@ mod outcome_tests {
         script: Vec<(&'static str, AttemptOutcome)>,
         expected_state: &str,
         expected_mirrors: u64,
-    ) {
+    ) -> Value {
         let state = temp_state(name);
         let now_ms = now_unix_ms();
         let envelope = crate::envelope::build_envelope(
@@ -1101,6 +1130,78 @@ mod outcome_tests {
             "{name}: mirror posts"
         );
         let _ = fs::remove_dir_all(&state);
+        entry
+    }
+
+    fn answered_details(entry: &Value) -> Vec<String> {
+        entry["attempts"]
+            .as_array()
+            .expect("attempts")
+            .iter()
+            .filter(|a| a["verb"] == "accept" && a["classification"] == "answered")
+            .map(|a| a["detail"].as_str().expect("detail").to_string())
+            .collect()
+    }
+
+    #[test]
+    fn only_a_refused_attempt_carries_the_receiver_reason() {
+        // #3118 agent-teams-refusal-detail: the sender has to name the
+        // accepts_from rule to amend, while successes and detail-free
+        // refusals keep the bare state they always recorded.
+        let refused = |state: &str, detail: &str| {
+            AttemptOutcome::Answered(json!({
+                "outcome": "refused", "state": state,
+                "detail": detail, "findings": [],
+            }))
+        };
+        let reason = "accepts_from has no rule for sim@host-a (kind info)";
+        let entry = assert_mirror_case(
+            "refusal-detail",
+            vec![("accept", refused("refused", reason))],
+            "refused",
+            0,
+        );
+        assert_eq!(answered_details(&entry), [format!("refused: {reason}")]);
+        // A fence answers refused under its own state; its reason rides too.
+        let entry = assert_mirror_case(
+            "refusal-fenced",
+            vec![("accept", refused("fenced", "fenced before arrival"))],
+            "refused",
+            0,
+        );
+        assert_eq!(answered_details(&entry), ["fenced: fenced before arrival"]);
+        let entry = assert_mirror_case(
+            "refusal-bare",
+            vec![("accept", refused("refused", ""))],
+            "refused",
+            0,
+        );
+        assert_eq!(answered_details(&entry), ["refused"]);
+        let entry = assert_mirror_case(
+            "refusal-success",
+            vec![("accept", accepted_answer())],
+            "accepted",
+            1,
+        );
+        assert_eq!(answered_details(&entry), ["accepted"]);
+        // The resend after an unknown receipt recorded no answered
+        // attempt at all, so a refusal there lost its reason entirely.
+        let entry = assert_mirror_case(
+            "refusal-resend",
+            vec![
+                ("accept", AttemptOutcome::Ambiguous("answer lost".into())),
+                (
+                    "receipt",
+                    AttemptOutcome::Answered(
+                        json!({"known": false, "id": MIRROR_ID, "state": "unknown"}),
+                    ),
+                ),
+                ("accept", refused("refused", reason)),
+            ],
+            "refused",
+            0,
+        );
+        assert_eq!(answered_details(&entry), [format!("refused: {reason}")]);
     }
 
     #[test]

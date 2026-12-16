@@ -1,6 +1,6 @@
 [package]
 name = "agent-teams"
-version = "0.4.1"
+version = "0.4.2"
 description = "Message another team's coordinator, across hosts, exactly once"
 readme = "README.md"
 keywords = ["agents", "messaging", "coordination"]
