@@ -18,7 +18,7 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
-## 0.6.0 - 2026-12-15
+## 0.6.0 — 2026-12-15
 
 Autoplay is a three-way toggle now — off, forward (Auto ↓), and reverse (Auto ↑), which reads the unread above you newest first while each message still plays forwards from its top. When a sweep runs out with unread still standing the other way, a banner at the foot of the list offers the turn in one click, so you can sweep through a few recent messages and switch backwards without stopping; the oldest end offers its mirror (#3220).
 

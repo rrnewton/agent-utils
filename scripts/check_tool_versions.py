@@ -48,7 +48,9 @@ def is_code(p: str) -> bool:
         or (name.startswith("test_") and name.endswith(".py"))
         or p.startswith(("common/docs/","cross/","skills/")) or "CHANGELOG" in p)
 def headings(t: str) -> set[str]:
-    return set(re.findall(r"(?m)^## \[?(\d+\.\d+\.\d+)\]? - \d{4}-\d{2}-\d{2}",t))
+    # Both dashes: most changelogs write "## [x] - date", vibe-talk's writes an em dash and its
+    # own test pins that form (#2856), so reading only one made every vibe-talk bump fail one check or the other.
+    return set(re.findall(r"(?m)^## \[?(\d+\.\d+\.\d+)\]? [-—] \d{4}-\d{2}-\d{2}",t))
 def evaluate(changed: list[str], prefixes: dict[str,list[str]], old: dict[str,str],
              new: dict[str,str], trailers: set[str]) -> tuple[list[str],list[str]]:
     errors=[f"unknown No-Version-Bump tool {t}" for t in sorted(trailers-set(TOOLS))]; exempt=[]
@@ -80,6 +82,8 @@ def main() -> int:
         assert not evaluate(["rs/dirsize/src/lib.rs"],prefs,old,old,{"dirsize"})[0]
         new={"rs/dirsize/Cargo.toml":'version = "0.1.1"\n',"common/docs/dirsize/CHANGELOG.md":"## [0.1.1] - 2026-12-14\n## [0.1.0] - 2026-12-13"}
         assert not evaluate(["rs/dirsize/src/lib.rs","common/docs/dirsize/CHANGELOG.md"],prefs,old,new,set())[0]
+        em=dict(new,**{"common/docs/dirsize/CHANGELOG.md":"## 0.1.1 — 2026-12-14\n## 0.1.0 — 2026-12-13"})
+        assert not evaluate(["rs/dirsize/src/lib.rs"],prefs,old,em,set())[0]
         assert not evaluate(["rs/dirsize/tests/x.rs"],prefs,old,old,set())[0]
         assert not evaluate(["rs/dirsize/src/tests.rs","rs/dirsize/src/x_tests.rs"],prefs,old,old,set())[0]
         assert evaluate(["rs/dirsize/Cargo.toml"],prefs,old,old,set())[0]
