@@ -87,6 +87,9 @@ fn git_run_bytes(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
     command.env("GIT_CONFIG_GLOBAL", "/dev/null");
     command.env("GIT_CONFIG_SYSTEM", "/dev/null");
     command.env("GIT_NO_REPLACE_OBJECTS", "1");
+    // Recycle's boundary covers this runner too (#3137); every other
+    // command sees the flag down and runs exactly as before.
+    crate::finish_write::judge_git_network(&mut command, args)?;
     let output = command
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;

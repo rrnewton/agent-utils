@@ -100,6 +100,16 @@ Use the installed command as the authority:
   to the new root, because that is what a replacement set is for; its cap warnings are the cap's
   own, fitted split and wider tree included. The guide's org section has the refusals, cap rule,
   and interim local handoff
+- `agentctl replace NAME --file BRIEF` (a finished lane gets a new task in a fresh session:
+  its old session ends, it relaunches in its slot on the same harness or
+  another through `--profile`, and the brief is the new session's first prompt. This is the
+  send you shouldn't make, since unrelated work sent to a running lane makes every later turn
+  carry context that doesn't help. A lane that isn't idle refuses, `--when-idle` waits, and
+  `--force` interrupts the turn and stops its background items. Prompts queued for the old
+  task refuse until `--cancel-pending` or `--finish-pending-first`, chat bindings and children
+  don't follow unless `--keep-bindings`, and a slotted lane's slot is recycled through
+  wrkslots with caches kept and a fresh branch, though that path still needs its real-lane proof.
+  Name the new lane for its harness (`mu-…`, `cl-…`, `cx-…`). #3137)
 - `agentctl progress NAME --file STATUS --matching TEXT --hours H` (declare what progress looks
   like, so `watch-agents` can tell activity from progress)
 - `agentctl read NAME --lines 500`

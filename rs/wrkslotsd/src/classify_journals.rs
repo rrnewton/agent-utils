@@ -1221,7 +1221,24 @@ fn standalone_mismatch(
     let pending =
         crate::journal_state::pending_journal_for_path(cfg, &events_by_machine, path).ok()?;
     let pending = pending?;
-    if crate::journal_state::json_equal(&Value::Object(raw.clone()), &Value::Object(pending)) {
+    // The writer shrinks the event copy and the file identically
+    // (#1757), while a reader may already have expanded one of them, so
+    // expand clones of both before comparing, as Python's provenance
+    // check does. A sidecar that won't expand falls back to the stored
+    // forms: the shape check has already refused a recycle that way.
+    let mut expanded_raw = raw.clone();
+    let mut expanded_pending = pending.clone();
+    let equal = if expand_finish_sidecars(cfg, &mut expanded_raw).is_ok()
+        && expand_finish_sidecars(cfg, &mut expanded_pending).is_ok()
+    {
+        crate::journal_state::json_equal(
+            &Value::Object(expanded_raw),
+            &Value::Object(expanded_pending),
+        )
+    } else {
+        crate::journal_state::json_equal(&Value::Object(raw.clone()), &Value::Object(pending))
+    };
+    if equal {
         return None;
     }
     if let Some(holder) = registry_writer_lock_holder(cfg) {
@@ -1420,7 +1437,10 @@ fn expand_containing_refs_sidecar(
             sidecar.display()
         )
     })?;
-    let canonical = serde_json::to_string(&Value::Array(refs.clone())).unwrap_or_default();
+    // Python hashes `json.dumps(..., ensure_ascii=True)`, which is the
+    // canonical encoding rather than serde's raw UTF-8.
+    let canonical =
+        crate::canonical::canonical_json(&Value::Array(refs.clone())).unwrap_or_default();
     let actual = {
         use sha2::{Digest as _, Sha256};
         format!("{:x}", Sha256::digest(canonical.as_bytes()))
@@ -1436,17 +1456,38 @@ fn expand_containing_refs_sidecar(
     Ok(())
 }
 
-/// Restore every sidecarred inventory in a finish journal (#1757).
-fn expand_finish_sidecars(cfg: &Cfg, raw: &mut Map<String, Value>) -> Result<()> {
-    if let Some(checkouts) = raw
-        .get_mut("record")
-        .and_then(Value::as_object_mut)
-        .and_then(|record| record.get_mut("checkouts"))
-        .and_then(Value::as_array_mut)
-    {
-        for checkout in checkouts {
-            if let Some(holder) = checkout.as_object_mut() {
-                expand_containing_refs_sidecar(cfg, holder, "finish journal.record checkout")?;
+/// Restore every sidecarred inventory in one finish or recycle journal
+/// (#1757), mirroring Python's `_expand_finish_sidecars`.
+///
+/// A recycle embeds the old row and later its final one, so it needs the
+/// same treatment: an unexpanded sidecar key would load as an unknown
+/// checkout field beside a truncated ref list. Any other kind comes
+/// back untouched, as in Python, and the missing-or-mismatched refusal
+/// text keeps Python's `finish journal` spelling for both kinds.
+pub(crate) fn expand_finish_sidecars(cfg: &Cfg, raw: &mut Map<String, Value>) -> Result<()> {
+    let Some(kind) = raw
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| matches!(*kind, "finish" | "recycle"))
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    for record_key in ["record", "final_record"] {
+        if let Some(checkouts) = raw
+            .get_mut(record_key)
+            .and_then(Value::as_object_mut)
+            .and_then(|record| record.get_mut("checkouts"))
+            .and_then(Value::as_array_mut)
+        {
+            for checkout in checkouts {
+                if let Some(holder) = checkout.as_object_mut() {
+                    expand_containing_refs_sidecar(
+                        cfg,
+                        holder,
+                        &format!("{kind} journal.{record_key} checkout"),
+                    )?;
+                }
             }
         }
     }
@@ -1498,9 +1539,8 @@ fn classify_one(
     }
     let (bytes, identity) = read_identity(path)?;
     let mut raw = strict_obj(&bytes)?;
-    if raw.get("kind").and_then(Value::as_str) == Some("finish") {
-        expand_finish_sidecars(cfg, &mut raw)?;
-    }
+    // Kind-gated inside: finish and recycle expand, the rest don't.
+    expand_finish_sidecars(cfg, &mut raw)?;
     let (machine_s, kind, _slot_s) = validate_journal_shape(
         cfg,
         path.file_name()

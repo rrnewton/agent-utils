@@ -74,10 +74,17 @@ class Sessions(ManagedAgents):
                           else ("drain", "goal", "bind-session"))
         if record.adapter == "herdr":
             result.append("move")
-        if record.adapter in ("herdr", "herdr-foreign"):
+        if record.adapter in ("herdr", "herdr-foreign", "herdr-pane"):
+            # A custom pane's anchor only records the launch spec of its pinned process,
+            # and its name is the registry entry and the tab label (#3137).
             result.extend(("anchor", "rename"))
-        elif record.adapter in ("herdr-pane", "herdr-relay"):
-            # A custom pane's anchor only records the launch spec of its pinned process.
+            if record.adapter in ("herdr", "herdr-pane"):
+                # This list names the record's interface (#3137), not what the edition
+                # reporting it can run: replace is Rust-only, and this edition still
+                # refuses it by name (_RUST_ONLY). An adopted or relayed pane has no
+                # same-pane reuse to build on, so neither lists it.
+                result.append("replace")
+        elif record.adapter == "herdr-relay":
             result.append("anchor")
         # An adopted agent becomes revivable once a launch spec records what it runs.
         if record.mode == "interactive" and (

@@ -1181,6 +1181,29 @@ it only reports records without a profile (owner rule 257).
   none, refused by name. The Python edition refuses `--switch-profile`,
   because it has no same-pane reuse.
 
+### Replace with a new task (#3137 agentctl-replace-new-task)
+
+- **Muse, Claude Code, Codex and agy**: supported in the Rust edition
+  for local interactive Herdr panes, through `replace NAME --file BRIEF`,
+  which generalizes the cross-harness switch above to the same harness and
+  delivers the caller's brief first instead of a canned notice. A lane that
+  isn't idle refuses in every harness, because idle is the verified pane
+  status; `--when-idle` waits, and `--force` interrupts through the urgent
+  path's guards, so an approval prompt or a composer draft still refuses
+  where that harness draws one. Restart is the only mechanism, since no
+  harness here has a proved in-harness clear: raw-slash delivery proves a
+  command was taken, not that it worked, and background panels are named
+  only for Muse. A launch carrying profile environment gets a fresh tab
+  rather than a refusal, and Muse ultra refuses when the launch doesn't
+  carry its experimental gate. The slot doesn't depend on the harness:
+  every one of the four recycles it through wrkslots by default, preflighted
+  under the exit's idle-and-empty-queue proof, with caches kept and a fresh
+  branch at the journalled plan's exact base commit.
+- **Unknown TUI, headless, cloud, tmux, relay and adopted foreign panes**:
+  none, refused by name; headless work that should continue under a handoff
+  is `turnover`.
+  The Python edition refuses `replace`, because it has no same-pane reuse.
+
 ### Effort control
 
 `--effort` at launch and `agentctl set-effort` on a live agent (#1216

@@ -2129,13 +2129,19 @@ fn rename_journals_validate_like_the_python_edition() {
     let mut newer = valid.clone();
     newer["future_field"] = json!({"also": "rename this"});
     assert_eq!(RenameJournal::parse(&newer, path).unwrap(), journal);
+    // A Muse pane renames by its tab label (#3137), in both editions,
+    // so its journal is a journal either one may have to finish. A
+    // relayed pane still can't rename, which is the mutation below.
+    let mut pane = valid.clone();
+    pane["adapter"] = json!("herdr-pane");
+    assert_eq!(RenameJournal::parse(&pane, path).unwrap().document(), pane);
     let mutations: Vec<(&str, Option<Value>)> = vec![
         ("terminal_id", None),
         ("schema", Some(json!("agentctl-rename/v2"))),
         ("token", Some(json!("other-token"))),
         ("new", Some(json!("worker"))),
         ("old", Some(json!("Worker"))),
-        ("adapter", Some(json!("herdr-pane"))),
+        ("adapter", Some(json!("herdr-relay"))),
         ("pane_id", Some(json!(""))),
         ("tab_id", Some(Value::Null)),
         ("terminal_id", Some(json!(5))),

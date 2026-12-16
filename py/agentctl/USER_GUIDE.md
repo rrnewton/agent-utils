@@ -1310,6 +1310,41 @@ rather than invented. Codex and agy draw no panel this read knows.
 items is reported failed by name, and the gentle shutdown is
 unchanged.
 
+### Give a finished lane a new task
+
+`agentctl replace NAME --file brief.md` ends that lane's session and
+starts a fresh one in its slot, with your brief as its
+first prompt (#3137). It's the send you shouldn't make: unrelated work
+sent to a running lane makes every later turn carry context that doesn't
+help, and finished lanes leak panes, slots and caches while they wait.
+
+Replace means what deleting and starting new would mean. The conversation,
+goal, background work, progress metric and landing hold are gone, the
+purpose comes from the new brief, and chat bindings and children don't
+follow unless you pass `--keep-bindings`. The pane and slot are reused as
+an optimisation inside that contract, and a launch carrying profile
+environment always gets a fresh tab, which is the normal case because a reused shell can't receive those
+values.
+
+Only finished lanes by default. A lane that isn't idle refuses and names
+the status, `--when-idle` waits for the turn, and `--force` interrupts it,
+stops its background items and discards its queued UI input. Force never
+answers an approval prompt. Prompts queued for the old task refuse until
+`--cancel-pending` sets them aside untyped or `--finish-pending-first`
+lets the old session drain its own queue, so nothing written for one task
+reaches another.
+
+`--profile` changes harness or model, `--model` and `--effort` set the new
+session's overrides, and `--handoff-file` carries a handoff you already
+have. Without one the old conversation is discarded. A slotted lane's slot is
+recycled through wrkslots by default, caches kept and a fresh branch at
+the landed ref, though that path still needs its real-lane proof. A
+recycle that crashed halfway recovers on a rerun only when its journal
+matches the plan the replace recorded, so somebody else's interrupted
+recycle of the same slot refuses by name instead of being finished for
+them, and a journal status couldn't read refuses too. A fresh,
+harness-prefixed lane is for a different repository set or a second lane.
+
 ### Promote a launch that timed out but runs
 
 Herdr's startup wait expects an idle prompt. A Codex harness resuming a

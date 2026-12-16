@@ -286,6 +286,13 @@ enum Commands {
         after_help = "Example: agentctl restart reviewer --when-idle\n\nExits the harness gracefully at an idle turn boundary, relaunches it in the same pane/tab resuming its recorded session, re-pins it, restores its Herdr name, transfers its wrkslots slot ownership, and queues a re-arm notice (background shells, monitors and session crons do not survive a restart). Refuses with nothing changed when the session is unknown or contradicts the running argv, when input is queued, when Muse's panel lists background items (a running shell, a watching monitor, a live sub-agent, or an unrecognised non-finished row; each is named, and --stop-background-tasks, whose consent covers the items listed at the moment of exit, stops them recorded in the report and re-arm notice), or when Claude Code, whose screen counts background work without naming it, shows its background-task exit dialog."
     )]
     Restart(Restart),
+    /// Give a finished lane a new task in a fresh session: end its old session and relaunch it in
+    /// its slot, optionally on another harness or model, with your brief as
+    /// the new session's first prompt (#3137)
+    #[command(
+        after_help = "Examples:\n  agentctl replace mu-foo --file brief.md\n  agentctl replace mu-foo 'Review the parser change' --profile claude-worker\n  agentctl replace mu-foo --file brief.md --handoff-file notes.md --cancel-pending\n  agentctl replace mu-foo --file brief.md --dry-run\n\nThis is the send you shouldn't make. Unrelated work sent to a running lane makes every later turn carry context that doesn't help, so replace ends that session instead and starts a fresh one under a brief that stands on its own. Only finished lanes by default: a lane that isn't already idle refuses and names the status, --when-idle waits for the turn, and --force interrupts it, stops its background items and discards its queued UI input. Force never answers an approval prompt, and it doesn't decide agentctl's queue, because prompts there are other senders' work.\n\nThe slot and working directory survive, recycled onto a fresh branch; chat bindings, children and the coordinator designation do not, exactly as deleting and starting new would leave them, unless you pass --keep-bindings. The conversation, goal, background shells, monitors, crons, progress metric and landing hold don't; the old generation stays archived and its transcript stays on disk. A launch carrying profile environment always gets a fresh tab and the old pane closes, because a reused shell can't receive those values; that's the normal case, since our Muse profiles all carry it, and the result says so in its presentation field. --name renames the lane for its new task.\n\nHeadless, cloud, tmux, relay, adopted foreign and unrecognised panes refuse by name. Headless work that should continue under a handoff is `agentctl turnover`."
+    )]
+    Replace(Replace),
     /// Exit every running agent at an idle turn boundary, recording sessions and panes for restore
     #[command(
         after_help = "Example: agentctl shutdown --wait 600\n\nGentle Herdr-server shutdown: every running local agent is exited at an idle turn boundary (never the caller), and the report records each lane's pane and session so `agentctl restore` can bring the identical layout back. Run it from an external helper, not from a session it would exit."
@@ -2237,6 +2244,90 @@ struct Restart {
     expected_token: Option<String>,
     /// How long --when-idle may wait in seconds, greater than 0 and at most 3600 (default: 3600)
     #[arg(long, default_value = "3600", value_name = "SECONDS")]
+    wait_idle: f64,
+    /// Startup-readiness deadline in seconds, greater than 0 and at most 300 (default: 30)
+    #[arg(long, default_value = "30", value_parser = startup_seconds, value_name = "SECONDS")]
+    startup_timeout: f64,
+}
+
+#[derive(Args)]
+struct Replace {
+    /// Registered name of the finished lane to give a new task
+    #[arg(value_name = "NAME")]
+    name: String,
+    #[command(flatten)]
+    prompt: Prompt,
+    /// A handoff you already have, put between the preamble and the brief. Without it the old conversation is discarded, which is the point of a new task
+    #[arg(long, value_name = "PATH")]
+    handoff_file: Option<PathBuf>,
+    /// Local interactive profile for the fresh session, the same harness or another. Without it the recorded profile and per-agent overrides stay, rebuilt as the profile stands now
+    #[arg(long, value_name = "PROFILE")]
+    profile: Option<String>,
+    /// Model for the fresh session, recorded as its override
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+    /// Reasoning effort for the fresh session (alias: --reasoning-effort); validated against its harness, and ultra refuses when the launch doesn't carry its gate
+    #[arg(long, alias = "reasoning-effort", value_name = "LEVEL")]
+    effort: Option<String>,
+    /// What the lane is for now (default: the brief's first meaningful line)
+    #[arg(long, value_name = "TEXT")]
+    purpose: Option<String>,
+    /// Set prompts queued for the old task aside untyped in cancelled/, with the reason recorded. Without this or --finish-pending-first, a replace refuses while any prompt waits and lists them
+    #[arg(long, conflicts_with = "finish_pending_first")]
+    cancel_pending: bool,
+    /// Let the old session drain its own queue before it ends, so those prompts go to the context they were written for and never to the new one
+    #[arg(long)]
+    finish_pending_first: bool,
+    /// Wait for the running turn to end instead of refusing a lane that isn't idle
+    #[arg(long, conflicts_with = "force")]
+    when_idle: bool,
+    /// Interrupt a running turn, stop its background items and discard its queued UI input, all recorded. An approval prompt or a composer draft still refuses, and prompts in agentctl's queue still need --cancel-pending or --finish-pending-first
+    #[arg(long)]
+    force: bool,
+    /// Stop the background items the panel lists at the moment of exit, as a restart's flag does
+    #[arg(long)]
+    stop_background_tasks: bool,
+    /// Discard the harness's queued UI inputs that the exit would drop without replay, recorded in the journal
+    #[arg(long)]
+    discard_queued_input: bool,
+    /// The new lane's name, with the harness prefix its fresh session deserves. Unrelated work should always pass one; a lane holding a slot recycles it under the new name, so --keep-checkout can't join a slotted rename
+    #[arg(long = "name", value_name = "NEW")]
+    new_name: Option<String>,
+    /// Carry active chat bindings to the new name inside the rename journal, as a rename's flag does
+    #[arg(long, conflicts_with = "end_bindings", requires = "new_name")]
+    move_bindings: bool,
+    /// End active chat bindings with the rename, which is usually right for unrelated work
+    #[arg(long, requires = "new_name")]
+    end_bindings: bool,
+    /// Keep chat channel and thread bindings, children and the coordinator designation routing to the fresh session. Deleting and starting new wouldn't, so this deviation is opt-in
+    #[arg(long)]
+    keep_bindings: bool,
+    /// Keep the checkout as it is. By default a slotted lane's slot is recycled through wrkslots: cruft archived, caches kept, a fresh branch at the landed ref
+    #[arg(long)]
+    keep_checkout: bool,
+    /// The new task's slug, for the slot and its default branch
+    #[arg(long, value_name = "SLUG")]
+    task: Option<String>,
+    /// Base ref for one repository, as REPO=REF (default: its recorded landed ref)
+    #[arg(long, value_name = "REPO=REF")]
+    base: Vec<String>,
+    /// Branch for one repository, as REPO=BRANCH
+    #[arg(long, value_name = "REPO=BRANCH")]
+    branch: Vec<String>,
+    /// You inspected the pane after a quarantined or lost brief, so an interrupted replace's journal may close
+    #[arg(long)]
+    brief_inspected: bool,
+    /// Print what would survive, what the fresh session would launch as, and what still waits for the old task, changing nothing
+    #[arg(long)]
+    dry_run: bool,
+    /// Require this exact record generation: raw token or its sha256 marker (default: the generation the command reads, bound in its journal)
+    #[arg(long, value_name = "TOKEN")]
+    expected_token: Option<String>,
+    /// Stable caller-supplied ID for the brief (default: derived from the fresh session, so a rerun queues nothing twice)
+    #[arg(long, value_name = "ID")]
+    message_id: Option<String>,
+    /// How long --when-idle or --finish-pending-first may wait in seconds, greater than 0 and at most 3600 (default: 3600)
+    #[arg(long, default_value = "3600", value_parser = wait_idle_seconds, value_name = "SECONDS")]
     wait_idle: f64,
     /// Startup-readiness deadline in seconds, greater than 0 and at most 300 (default: 30)
     #[arg(long, default_value = "30", value_parser = startup_seconds, value_name = "SECONDS")]
@@ -4241,6 +4332,13 @@ fn startup_seconds(value: &str) -> Result<f64, String> {
     }
     Ok(value)
 }
+fn wait_idle_seconds(value: &str) -> Result<f64, String> {
+    let value = seconds(value)?;
+    if value <= 0.0 || value > 3600.0 {
+        return Err("wait-idle seconds must be greater than zero and at most 3600".to_owned());
+    }
+    Ok(value)
+}
 fn chat_delivery_seconds(value: &str) -> Result<f64, String> {
     let value = seconds(value)?;
     if value > 30.0 {
@@ -5298,6 +5396,9 @@ fn lineage_action(command: &Commands) -> Option<crate::lineage::Action> {
         Commands::BindProfile(value) => Action::Bind(value.agent.name.clone()),
         Commands::RebindSlot(value) => Action::Bind(value.name.clone()),
         Commands::Anchor(value) => Action::Bind(value.agent.name.clone()),
+        Commands::Replace(value) if !value.dry_run => {
+            Action::Replace(value.name.clone(), value.new_name.clone())
+        }
         _ => return None,
     })
 }
@@ -6146,6 +6247,7 @@ fn writes_registry(command: &Commands) -> bool {
                 && !((value.migrate_reports || value.migrate_watch_settings) && !value.apply)
         }
         Commands::Revive(value) => !value.dry_run,
+        Commands::Replace(value) => !value.dry_run,
         Commands::Delegate(value) => !value.dry_run,
         // A dry-run move and the speaker list write nothing, layout
         // migration included; a real move and grant or revoke write.
@@ -8990,6 +9092,90 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 }
             }
         }
+        Commands::Replace(value) => {
+            let brief = value
+                .prompt
+                .read()
+                .map_err(Failure::Usage)?
+                .ok_or_else(|| {
+                    Failure::Usage(
+                        "replace requires the new task's brief, as text or --file".to_owned(),
+                    )
+                })?;
+            let handoff = value
+                .handoff_file
+                .as_ref()
+                .map(|path| {
+                    fs::read_to_string(path).map_err(|error| {
+                        Failure::Usage(format!("cannot read {}: {error}", path.display()))
+                    })
+                })
+                .transpose()?;
+            if handoff.as_deref().is_some_and(|t| t.trim().is_empty()) {
+                return Err(Failure::Usage(
+                    "--handoff-file is empty; omit it to discard the old conversation".to_owned(),
+                ));
+            }
+            if let Some(refusal) = interactive_prompt_size(&format!(
+                "{brief}{}",
+                handoff.as_deref().unwrap_or_default()
+            )) {
+                return Err(refusal);
+            }
+            // The brief is a prompt like any other, so it opens with the
+            // sender header nothing suppresses (#609).
+            let sender = crate::relay::proved_sender().unwrap_or_else(|| {
+                sender_header::resolve_current(
+                    manager.caller_edge().map(|edge| edge.agent),
+                    environment("AGENTCTL_AGENT"),
+                )
+            });
+            let options = crate::subagents::ReplaceOptions {
+                brief,
+                sender_header: sender_header::render(&sender, sender_header::ROUTE),
+                handoff,
+                profile: value.profile.clone(),
+                model: value.model.clone(),
+                effort: value.effort.clone(),
+                purpose: value.purpose.clone(),
+                pending: if value.cancel_pending {
+                    crate::subagents::ReplacePending::Cancel
+                } else if value.finish_pending_first {
+                    crate::subagents::ReplacePending::FinishFirst
+                } else {
+                    crate::subagents::ReplacePending::Refuse
+                },
+                when_idle: value.when_idle,
+                force: value.force,
+                wait_idle: Duration::from_secs_f64(value.wait_idle),
+                startup_timeout: Duration::from_secs_f64(value.startup_timeout),
+                stop_background_tasks: value.stop_background_tasks,
+                discard_queued_input: value.discard_queued_input,
+                keep_bindings: value.keep_bindings,
+                new_name: value.new_name.clone(),
+                bindings: if value.move_bindings {
+                    crate::subagents::RenameBindings::Move
+                } else if value.end_bindings {
+                    crate::subagents::RenameBindings::End
+                } else {
+                    crate::subagents::RenameBindings::Refuse
+                },
+                brief_inspected: value.brief_inspected,
+                keep_checkout: value.keep_checkout,
+                task: value.task.clone(),
+                bases: value.base.clone(),
+                branches: value.branch.clone(),
+                expected_token: value.expected_token.clone(),
+                message_id: value.message_id.clone(),
+            };
+            if value.dry_run {
+                manager.replace_plan(&value.name, &options)?
+            } else {
+                let result = manager.replace(&value.name, &options)?;
+                manager.bring_coordinator_tab_forward(&value.name, tab_socket);
+                result
+            }
+        }
         Commands::Shutdown(value) => {
             let caller = std::env::var("AGENTCTL_AGENT").unwrap_or_default();
             manager.shutdown_team(&caller, Duration::from_secs_f64(value.wait))?
@@ -11412,11 +11598,18 @@ fn add_capabilities(value: &mut serde_json::Value) {
             }
             if matches!(
                 adapter,
-                Some("herdr" | "herdr-foreign" | "tmux" | "tmux-foreign")
+                Some("herdr" | "herdr-foreign" | "herdr-pane" | "tmux" | "tmux-foreign")
             ) {
+                // A custom pane's anchor only records the launch spec of its
+                // pinned process, and its name is the tab label (#3137).
                 capabilities.extend(["anchor", "rename"]);
-            } else if matches!(adapter, Some("herdr-pane" | "herdr-relay")) {
-                // A custom pane's anchor only records the launch spec of its pinned process.
+                if matches!(adapter, Some("herdr" | "herdr-pane")) {
+                    // Replace reuses a local interactive Herdr pane (#3137,
+                    // `fresh_pane`), so an adopted, relayed or tmux record,
+                    // which replace refuses by name, doesn't list it.
+                    capabilities.push("replace");
+                }
+            } else if adapter == Some("herdr-relay") {
                 capabilities.push("anchor");
             }
             // An adopted agent becomes revivable once a launch spec records what it runs.
@@ -15660,6 +15853,41 @@ mod tests {
                 "rename"
             ])
         );
+    }
+
+    #[test]
+    fn replace_capability_matches_the_local_herdr_pane_scope() {
+        // #3137: replace reuses a local interactive Herdr pane, which is
+        // all `fresh_pane` accepts. An adopted, relayed or tmux record
+        // mustn't advertise an operation replace refuses by name, while
+        // rename really does cover every one of these but the relay.
+        for (adapter, backend, replace, rename) in [
+            ("herdr", "herdr", true, true),
+            ("herdr-pane", "herdr", true, true),
+            ("herdr-foreign", "herdr", false, true),
+            ("herdr-relay", "herdr", false, false),
+            ("tmux", "tmux", false, true),
+            ("tmux-foreign", "tmux", false, true),
+        ] {
+            let mut record = json!({
+                "name": "worker",
+                "adapter": adapter,
+                "mode": "interactive",
+                "backend": backend,
+            });
+            add_capabilities(&mut record);
+            let capabilities = record["capabilities"].as_array().unwrap();
+            assert_eq!(
+                capabilities.contains(&json!("replace")),
+                replace,
+                "{adapter}: {record}"
+            );
+            assert_eq!(
+                capabilities.contains(&json!("rename")),
+                rename,
+                "{adapter}: {record}"
+            );
+        }
     }
 }
 #[test]

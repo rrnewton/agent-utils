@@ -55,6 +55,7 @@ mod retire_registration;
 mod revive;
 mod session_follow;
 pub use retire_registration::RetireStaleOptions;
+pub use revive::{ReplaceOptions, ReplacePending};
 mod stop_advice;
 mod turn_runner;
 
@@ -1117,7 +1118,10 @@ impl RenameJournal {
             || !name_pattern(old)
             || !name_pattern(new)
             || old == new
-            || !matches!(adapter, "herdr" | "herdr-foreign" | "tmux" | "tmux-foreign")
+            || !matches!(
+                adapter,
+                "herdr" | "herdr-foreign" | "herdr-pane" | "tmux" | "tmux-foreign"
+            )
             || pane_id.is_empty()
             || tab_id.is_empty()
             || !journal_id_pattern(journal_id)
@@ -12917,15 +12921,23 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         self.refuse_live_alias(new)?;
         let record = self.load(old)?;
         record.refuse_nested_rename()?;
-        if !record.anchors_with_harness_identity() || record.lifecycle != "running" {
+        // A Muse pane (#3137) anchors on its pinned custom process
+        // rather than a native harness identity, and Herdr holds no agent
+        // name for it, so its name is the registry entry and the tab label.
+        if !(record.anchors_with_harness_identity() || record.adapter == "herdr-pane")
+            || record.lifecycle != "running"
+        {
             return Err(fail(
-                "rename supports running native and adopted Herdr and tmux agents",
+                "rename supports running native, adopted and Muse Herdr agents, and tmux agents",
             ));
         }
         let (Some(pane), Some(tab)) = (record.pane_id.clone(), record.tab_id.clone()) else {
             return Err(fail(format!("agent '{old}' has no confirmed pane and tab")));
         };
-        if record.harness_anchor().is_none() && record.session_value.is_none() {
+        if record.harness_anchor().is_none()
+            && record.custom_process_identity.is_none()
+            && record.session_value.is_none()
+        {
             return Err(fail(format!(
                 "agent '{old}' pins no harness process or observed session; check its pane, run `agentctl anchor {old}`, then rename"
             )));
@@ -13015,7 +13027,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if self.client.agent_names()?.contains_key(new) {
             return Err(fail(format!("an agent is already named '{new}'")));
         }
-        if record.is_owned_native() {
+        if record.is_owned_native() || record.adapter == "herdr-pane" {
             if let Some(workspace) = record.workspace_id.as_deref() {
                 if self
                     .client
@@ -13133,8 +13145,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     self.client.rename_tab(tab, new)?;
                 }
             }
-            if journal.adapter == "tmux" {
-                // A tmux agent's name is only its tab label.
+            if matches!(journal.adapter.as_str(), "tmux" | "herdr-pane") {
+                // A tmux or Muse agent's name is only its tab label:
+                // Herdr reports no agent name for a pane agentctl reported
+                // itself (#3137).
                 let label = self.client.tab_label(tab)?;
                 if label != new {
                     if label != old {
@@ -13441,6 +13455,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if !self.client.verify_harness_identity(pane, identity)? {
                 failures
                     .push("the anchored harness process is no longer in the foreground".to_owned());
+            }
+        } else if record.adapter == "herdr-pane" {
+            // The pinned custom process is the whole proof a Muse pane
+            // offers, so a pane it no longer holds isn't renamed.
+            if self
+                .client
+                .verify_custom_harness(
+                    pane,
+                    &record.harness,
+                    record.custom_process_identity.as_ref(),
+                )
+                .is_err()
+            {
+                failures.push("the pinned Muse process is no longer in the foreground".to_owned());
             }
         } else if record.session_value.is_none() {
             failures.push("no anchored harness process or observed session".to_owned());
@@ -19016,6 +19044,43 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         )
     }
 
+    /// Queue one prompt first in line, under the delivery lock (#3137):
+    /// anything pending beside it is cancelled and named, so no send can
+    /// land between the check and the queue.
+    pub(crate) fn queue_first(
+        &self,
+        agent_name: &str,
+        text: &str,
+        message_id: &str,
+    ) -> Result<Vec<String>> {
+        let (_lock, _) =
+            self.delivery_lock(agent_name, DrainOptions::default(), Some(message_id), false)?;
+        let record = self.load(agent_name)?;
+        let queue = self.queue(&record.name)?;
+        let mut cancelled = Vec::new();
+        for id in agent::queued_prompts(&queue)? {
+            if id != message_id {
+                let _ = agent::cancel_holding_delivery(
+                    &queue,
+                    &id,
+                    "queued while a replace was ending the old session",
+                );
+                cancelled.push(id);
+            }
+        }
+        let stamps = self.enqueue_stamps(&record);
+        agent::queue_identified_managed(
+            &self.target(&record)?,
+            &queue,
+            text,
+            None,
+            None,
+            Some(message_id),
+            &stamps,
+        )?;
+        Ok(cancelled)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn queue_identified_core(
         &self,
@@ -19482,6 +19547,44 @@ its drain would also type, so it was not queued",
             Some(deadline),
             urgent,
             runtime,
+            true,
+        )
+    }
+
+    /// Interrupt a running turn without submitting what Escape returns
+    /// to the composer (#3137): the returned draft stays for the exit's
+    /// recorded discard, and an approval prompt refuses even when no
+    /// running row is visible.
+    pub(crate) fn interrupt_turn_discarding(
+        &self,
+        agent_name: &str,
+        bound: Duration,
+        deadline: Duration,
+        runtime: &dyn agent::AgentRuntime,
+    ) -> Result<Value> {
+        let record = self.load(agent_name)?;
+        let screen = self.turn_screen(&record)?;
+        if let Some(line) = crate::agent_watch::approval_prompt_line(&screen, Some(&record.harness))
+        {
+            return Err(fail(format!(
+                "{agent_name:?} shows an approval prompt ({line}); Escape would answer it, so nothing was pressed"
+            )));
+        }
+        if agent::screen_blocks_typing(Some(&record.harness), &screen) {
+            return Err(fail(format!(
+                "{agent_name:?} shows a blocking question or picker ({}); Escape would answer it, so nothing was pressed",
+                agent::blocked_screen_detail(Some(&record.harness), &screen)
+            )));
+        }
+        self.interrupt_with_bound(
+            agent_name,
+            false,
+            None,
+            Some(bound),
+            Some(deadline),
+            None,
+            runtime,
+            false,
         )
     }
 
@@ -19991,6 +20094,7 @@ its drain would also type, so it was not queued",
             None,
             None,
             &agent::SystemRuntime::default(),
+            true,
         )
     }
 
@@ -20010,6 +20114,10 @@ its drain would also type, so it was not queued",
         deadline: Option<Duration>,
         urgent: Option<(&str, &Path)>,
         runtime: &dyn agent::AgentRuntime,
+        // False leaves whatever Escape put back in the composer for the
+        // caller to discard, rather than submitting the old task's input
+        // (#3137 replace --force).
+        submit_returned: bool,
     ) -> Result<Value> {
         // `runtime` is the caller's clock (a fake in tests): every wait and
         // deadline below reads it, never the wall clock directly (#2683 d6).
@@ -20221,7 +20329,7 @@ its drain would also type, so it was not queued",
         let draft = crate::turn_state::composer_draft(&screen);
         let mut submitted = false;
         let mut enter_withheld_blocked = false;
-        if draft.is_some() {
+        if draft.is_some() && submit_returned {
             // The screen is re-checked before Enter (#2683 d10 SHOULD 1):
             // a blocking question or picker that appeared after Escape
             // would be answered by the Enter meant for the returned
@@ -20506,6 +20614,7 @@ its drain would also type, so it was not queued",
             Some(deadline),
             None,
             runtime,
+            true,
         ) {
             Ok(mut urgent) => {
                 urgent["waited_seconds"] = json!(elapsed().as_secs());
@@ -28288,6 +28397,22 @@ pub(crate) mod tests {
                     if !self.escape_keeps_working.load(Ordering::SeqCst) {
                         *self.status.lock().unwrap() = Some("idle".to_owned());
                     }
+                }
+            }
+            if key == "ctrl+u" {
+                // A composer clear empties the draft row (#3137).
+                if let Some(screen) = self.screen.lock().unwrap().as_mut() {
+                    *screen = screen
+                        .lines()
+                        .map(|line| {
+                            if line.starts_with("\u{bb} ") && !line.contains("Ask Codex") {
+                                "\u{bb} Ask Codex to do anything".to_owned()
+                            } else {
+                                line.to_owned()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
                 }
             }
             if key != "Enter" {

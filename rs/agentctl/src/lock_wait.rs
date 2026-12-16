@@ -144,6 +144,7 @@ pub(crate) const SUBCOMMANDS: &[&str] = &[
     "redact",
     "rename",
     "repair",
+    "replace",
     "requests",
     "reset",
     "restart",

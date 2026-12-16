@@ -5901,6 +5901,7 @@ fn cli_surface_contains_no_executor_or_mutation_subcommand() {
             "quarantine-journal",
             "read-handoff",
             "recover",
+            "recycle",
             "rebuild",
             "remove",
             "release",
@@ -6814,6 +6815,171 @@ fn recovery_started_payload(slot: &str, operation: &str) -> Value {
     })
 }
 
+/// One recycle's event log, built in the order a writer appends it. The slot
+/// starts at generation 1, and `final_record` is the generation-2 row the
+/// journal promises: same slot, slot type and checkout paths, because a
+/// recycle keeps its storage, under a new agent with no owner or handoff.
+struct RecycleLog {
+    scratch: Scratch,
+    events: PathBuf,
+    sequence: u64,
+    tip: String,
+    revision: u64,
+    current: Value,
+    final_record: Value,
+}
+
+const RECYCLE_JOURNAL_PATH: &str = "ACTIVE.node-a.journal";
+
+/// One pending marker as the recycle tests compare it.
+type PendingMarker = (
+    PendingOperationKind,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+);
+/// One named recycle event sequence.
+type RecycleSequence = (&'static str, fn(&mut RecycleLog));
+
+impl RecycleLog {
+    fn new() -> Self {
+        let scratch = Scratch::new();
+        let events = scratch.events();
+        let current = active_record("slot-a", 1);
+        let mut final_record = current.clone();
+        final_record["agent"] = json!("agent-next");
+        final_record["task"] = json!("exercise the recycled slot");
+        final_record["generation"] = json!(2);
+        final_record["heartbeat_at"] = json!("2026-09-22T09:36:00+00:00");
+        final_record["owner"] = Value::Null;
+        final_record["handoff"] = Value::Null;
+        final_record["checkouts"][0]["branch"] = json!("topic-next");
+        final_record["checkouts"][0]["containing_remote_refs"] = json!([]);
+        let tip = import_log(&events, vec![current.clone()], vec![]);
+        Self {
+            scratch,
+            events,
+            sequence: 1,
+            tip,
+            revision: 0,
+            current,
+            final_record,
+        }
+    }
+
+    fn append(&mut self, kind: &str, payload: Value) {
+        self.sequence += 1;
+        self.tip = append_event(&self.events, self.sequence, &self.tip, kind, payload);
+    }
+
+    /// A journal write, as far as replay reads it (like `attempt_journal`):
+    /// the embedded generation-1 row, plus `final_record` once provisioning
+    /// has recorded one.
+    fn progress(&mut self, final_record: Option<&Value>) {
+        let mut journal = json!({
+            "schema": 2,
+            "kind": "recycle",
+            "machine": "node-a",
+            "slot": "slot-a",
+            "slot_type": "agent",
+            "phase": if final_record.is_some() { "provisioned" } else { "prepared" },
+            "record": active_record("slot-a", 1),
+        });
+        if let Some(final_record) = final_record {
+            journal["final_record"] = final_record.clone();
+        }
+        self.append(
+            "operation-progress-recorded",
+            json!({
+                "slot": "slot-a",
+                "operation": "recycle",
+                "journal_path": RECYCLE_JOURNAL_PATH,
+                "journal": journal,
+            }),
+        );
+    }
+
+    fn recovery_started(&mut self) {
+        self.append(
+            "recovery-started",
+            recovery_started_payload("slot-a", "recycle"),
+        );
+    }
+
+    fn publish(&mut self, action: &str, record: Value) {
+        let previous = canonical_sha256(&self.current).expect("previous record digest");
+        self.append(
+            "active-state-recorded",
+            json!({
+                "action": action,
+                "slot": "slot-a",
+                "previous_revision": self.revision,
+                "revision": self.revision + 1,
+                "previous_record_sha256": previous,
+                "record": record.clone(),
+                "evidence": {},
+            }),
+        );
+        self.revision += 1;
+        self.current = record;
+    }
+
+    fn completed(&mut self) {
+        self.append(
+            "operation-completed",
+            json!({
+                "slot": "slot-a",
+                "operation": "recycle",
+                "journal_path": RECYCLE_JOURNAL_PATH,
+            }),
+        );
+    }
+
+    fn pending(&self) -> Vec<PendingMarker> {
+        replay_stream(&self.events, None, |_| Ok(()))
+            .expect("replay recycle log")
+            .pending_operations
+            .iter()
+            .map(|pending| {
+                (
+                    pending.kind,
+                    pending.generation,
+                    pending.operation.clone(),
+                    pending.journal_path.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// The recovery marker alone, bound to the recycle singleton.
+    fn recovery_marker(generation: u64) -> Vec<PendingMarker> {
+        vec![(
+            PendingOperationKind::Recovery,
+            Some(generation),
+            Some("recycle".to_owned()),
+            Some(RECYCLE_JOURNAL_PATH.to_owned()),
+        )]
+    }
+
+    fn reason_codes(&self) -> Vec<String> {
+        let (config, evidence) = write_policy_inputs(
+            &self.scratch,
+            std::slice::from_ref(&self.current),
+            "2026-09-22T09:40:01+00:00",
+            |_| {},
+        );
+        let decisions = evaluate_policy_at(
+            &self.events,
+            &config,
+            &evidence,
+            "2026-09-22T09:40:01+00:00",
+        )
+        .expect("evaluate recycle log");
+        assert_eq!(decisions.len(), 1, "{decisions:?}");
+        decisions[0].reason_codes.clone()
+    }
+}
+
 /// Replays one interrupted create or import through a recovery that completes
 /// its journal, returning the event directory's scratch owner and the record.
 fn create_import_recovery_log(
@@ -6966,6 +7132,92 @@ fn completed_create_and_import_recoveries_close_their_marker_only_with_a_row() {
                     }
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn recycle_recovery_closes_its_marker_on_the_journaled_final_generation() {
+    // A successful recycle recovery leaves nothing pending, wherever the
+    // first run crashed. The marker's own generation is no help here:
+    // replay stamps it with the row standing when recovery began, so it's
+    // the old generation in the first sequence and the new one in the
+    // others, and only the journal's final record names what success
+    // looks like. Each sequence checks the marker it opens before the
+    // completion that has to close it.
+    let sequences: [RecycleSequence; 3] = [
+        ("crash before the active write, then recover", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(None);
+            log.recovery_started();
+            assert!(
+                log.pending().contains(&RecycleLog::recovery_marker(1)[0]),
+                "the marker opens at the old generation: {:?}",
+                log.pending()
+            );
+            // Recovery records the final row only now, after its marker.
+            log.progress(Some(&final_record));
+            log.publish("slot-recycled-by-recovery", final_record);
+            log.completed();
+        }),
+        ("crash after the active write, shortcut recovery", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(None);
+            log.progress(Some(&final_record));
+            log.publish("slot-recycled", final_record);
+            log.recovery_started();
+            assert!(
+                log.pending().contains(&RecycleLog::recovery_marker(2)[0]),
+                "the marker opens at the new generation: {:?}",
+                log.pending()
+            );
+            // The row already equals the final record, so recovery only
+            // verifies it and clears the journal. No active event follows.
+            log.completed();
+        }),
+        ("crash after the completion, duplicate completion", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(None);
+            log.progress(Some(&final_record));
+            log.publish("slot-recycled", final_record.clone());
+            log.completed();
+            // An adopt rewrites the owner and heartbeat, so the standing
+            // row no longer equals the journaled final record whole.
+            let mut adopted = final_record;
+            adopted["owner"] = identity(4242);
+            adopted["heartbeat_at"] = json!("2026-09-22T09:38:00+00:00");
+            log.publish("owner-bound", adopted);
+            // The completion was appended before the journal was unlinked,
+            // so recovery loads that journal again and completes it twice.
+            log.recovery_started();
+            assert_eq!(
+                log.pending(),
+                RecycleLog::recovery_marker(2),
+                "the duplicate recovery binds the completed journal"
+            );
+            log.completed();
+        }),
+    ];
+    for (case, build) in sequences {
+        let mut log = RecycleLog::new();
+        build(&mut log);
+        assert_eq!(
+            python_pending_journals(&log.events),
+            json!({}),
+            "Python pending view for {case}"
+        );
+        assert!(log.pending().is_empty(), "{case} left {:?}", log.pending());
+        let reasons = log.reason_codes();
+        for reason in [
+            "RECOVERY_PENDING",
+            "PENDING_GENERATION_CONFLICT",
+            "OPERATION_JOURNAL_PENDING",
+            "JOURNAL_EVENT_EVIDENCE_CONFLICT",
+        ] {
+            assert!(
+                !reasons.iter().any(|code| code == reason),
+                "{case}: {reasons:?}"
+            );
         }
     }
 }
@@ -7562,6 +7814,80 @@ fn finish_recovery_marker_survives_a_rollback_completion() {
         "{:?}",
         decision.reason_codes
     );
+}
+
+#[test]
+fn recycle_recovery_marker_survives_a_completion_without_the_final_generation() {
+    // Negative controls: a recycle completion proves only that a journal was
+    // cleared, so anything short of the journaled final record standing in
+    // ACTIVE keeps the recovery marker. The old row owns the same checkout
+    // paths as the new one, which is exactly why storage can't decide this,
+    // and the no-final-record sequence even publishes the new generation
+    // under the recovery action, which is why the action string can't either.
+    let sequences: [RecycleSequence; 5] = [
+        ("row still at the old generation", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(None);
+            log.progress(Some(&final_record));
+            log.recovery_started();
+            log.completed();
+        }),
+        ("no final record", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(None);
+            log.recovery_started();
+            log.publish("slot-recycled-by-recovery", final_record);
+            log.completed();
+        }),
+        ("new generation under another agent", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(Some(&final_record));
+            log.recovery_started();
+            let mut other = final_record;
+            other["agent"] = json!("agent-other");
+            log.publish("slot-recycled-by-recovery", other);
+            log.completed();
+        }),
+        ("new generation without the checkout", |log| {
+            let final_record = log.final_record.clone();
+            log.progress(Some(&final_record));
+            log.recovery_started();
+            let mut elsewhere = final_record;
+            elsewhere["checkouts"][0]["path"] = json!("worktrees/slots/slot-a/elsewhere");
+            log.publish("slot-recycled-by-recovery", elsewhere);
+            log.completed();
+        }),
+        ("final record isn't the next generation", |log| {
+            // The journal promises generation 3 over a generation-1 row, and
+            // ACTIVE shows exactly that row. It's still not a recycle's
+            // next generation, so the journal carries no proof at all.
+            let mut skipped = log.final_record.clone();
+            skipped["generation"] = json!(3);
+            log.progress(Some(&skipped));
+            log.recovery_started();
+            log.publish("slot-recycled-by-recovery", skipped);
+            log.completed();
+        }),
+    ];
+    for (case, build) in sequences {
+        let mut log = RecycleLog::new();
+        build(&mut log);
+        assert_eq!(
+            python_pending_journals(&log.events),
+            json!({}),
+            "Python pending view for {case}"
+        );
+        assert_eq!(
+            log.pending(),
+            RecycleLog::recovery_marker(1),
+            "{case} has to keep its marker"
+        );
+        let reasons = log.reason_codes();
+        assert!(
+            reasons.iter().any(|code| code == "RECOVERY_PENDING"),
+            "{case}: {reasons:?}"
+        );
+    }
 }
 
 /// Interrupts a real Python create or import, completes it through Python's

@@ -4294,6 +4294,38 @@ pub(crate) fn slot_row(
     project: &Path,
     slot: &str,
 ) -> Result<Value> {
+    Ok(slot_row_with_document(host, wrkslots, project, slot)?.0)
+}
+
+/// One slot's active row beside the whole status document it came
+/// from, so a caller judging `interrupted_journals` reads the row and
+/// the journals at the same instant rather than in two calls.
+pub(crate) fn slot_row_with_document(
+    host: &dyn Host,
+    wrkslots: &Path,
+    project: &Path,
+    slot: &str,
+) -> Result<(Value, Value)> {
+    let document = slot_status_document(host, wrkslots, project, slot)?;
+    let row = document["active"]
+        .as_array()
+        .and_then(|rows| rows.iter().find(|row| row["slot"] == slot))
+        .cloned()
+        .ok_or_else(|| fail(format!("slot {slot} is not active")))?;
+    Ok((row, document))
+}
+
+/// The whole `wrkslots status --slot SLOT --format json` document, for
+/// callers that also need what stands beside the row, such as the
+/// `interrupted_journals` reports. This is the one place that spells
+/// the command: `status` takes `--format json`, never `--json`, and
+/// `--wait-lock 30` is a global argument before the subcommand.
+pub(crate) fn slot_status_document(
+    host: &dyn Host,
+    wrkslots: &Path,
+    project: &Path,
+    slot: &str,
+) -> Result<Value> {
     // Wait on a busy state lock instead of dropping the bind (#786): `--wait-lock 30`
     // plus two retries cover the separate config lock, which reports the same refusal.
     // A transient non-lock refusal gets the same retries (#1604); a command
@@ -4319,7 +4351,7 @@ pub(crate) fn slot_row(
             Duration::from_secs(120),
         );
         if outcome.status == Some(0) {
-            return slot_row_document(&outcome.stdout, slot);
+            return slot_status_json(&outcome.stdout);
         }
         last_error = outcome.stderr.trim().to_owned();
         if attempt == 2 || outcome.status.is_none() {
@@ -4330,20 +4362,15 @@ pub(crate) fn slot_row(
     Err(fail(format!("wrkslots status failed: {last_error}")))
 }
 
-fn slot_row_document(stdout: &str, slot: &str) -> Result<Value> {
-    let document: Value = serde_json::from_str(stdout).map_err(|error| {
+fn slot_status_json(stdout: &str) -> Result<Value> {
+    serde_json::from_str(stdout).map_err(|error| {
         // Name the first bytes seen, so a capture or format break is
         // self-explaining instead of a bare position (#1322).
         let preview: String = stdout.chars().take(120).collect();
         fail(format!(
             "wrkslots status printed no JSON: {error}; first bytes: {preview:?}"
         ))
-    })?;
-    document["active"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|row| row["slot"] == slot))
-        .cloned()
-        .ok_or_else(|| fail(format!("slot {slot} is not active")))
+    })
 }
 
 /// Make process `pid` the wrkslots owner of `slot` with `wrkslots transfer-owner`.

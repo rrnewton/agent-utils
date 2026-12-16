@@ -51,7 +51,9 @@ use crate::hold_write::{
 };
 use crate::journals_state::parse_journals;
 use crate::proc_reads;
-use crate::status_state::{process_state, read_process_identity, Identity};
+use crate::status_state::{
+    allowed_shell_is_live_at, process_state, read_process_identity, AllowedShell, Identity,
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -307,6 +309,9 @@ fn git_unchecked(repo: &Path, args: &[&str]) -> Result<(Option<i32>, String, Str
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1");
+    // Lazy fetching is already off here; recycle's boundary also
+    // refuses an explicit network command (#3137).
+    crate::finish_write::judge_git_network(&mut command, args)?;
     let output = command
         .output()
         .map_err(|error| format!("cannot execute Git: {error}"))?;
@@ -1234,6 +1239,7 @@ struct SnapshotReads<'a> {
     devices: Vec<Option<u64>>,
     settled: Vec<bool>,
     read: std::collections::HashMap<i64, u64>,
+    allowed_shell: Option<AllowedShell>,
     processes: Vec<ProcessLinks>,
     unsettling: Vec<i64>,
     added: usize,
@@ -1264,6 +1270,41 @@ impl SnapshotReads<'_> {
         self.added += 1;
     }
 
+    /// Read one generation and keep it, dropping the allowed shell's
+    /// working directory when this read provably is that shell.
+    ///
+    /// The proof has to live here, where the generation is still
+    /// known: the listing read `start` for this pid, the links were
+    /// read next, and `allowed_shell_is_live_at` then re-proves the
+    /// whole recorded generation -- boot, start ticks in a live
+    /// state, and the shell image's device and inode -- so a pid
+    /// some other process reused can never earn the exemption. Only
+    /// the working directory drops, because a boxed pane shell sits
+    /// in its slot by construction; its root, executable,
+    /// descriptors and mappings still count, and its children are
+    /// other pids that count whole. A shell that exited or changed
+    /// earns nothing, and the process is judged normally. Surviving
+    /// threads never qualify: the recorded shell is a thread-group
+    /// leader, and a terminal leader can't pass the live proof.
+    fn admit_read(&mut self, pid: i64, leader: Option<i64>, start: u64) {
+        let mut process = read_process_links(self.proc_root, pid, leader, &self.exit_wait);
+        if leader.is_none() {
+            if let Some(shell) = &self.allowed_shell {
+                if pid == shell.pid
+                    && i64::try_from(start).ok() == Some(shell.start_ticks)
+                    && allowed_shell_is_live_at(self.proc_root, shell)
+                {
+                    for (label, observation) in &mut process.links {
+                        if *label == "working directory" {
+                            *observation = LinkObservation::NoEvidence;
+                        }
+                    }
+                }
+            }
+        }
+        self.admit(process, start);
+    }
+
     /// Read every surviving thread of `leader` not read yet.
     ///
     /// A thread that executes a new program takes over the leader's
@@ -1279,14 +1320,12 @@ impl SnapshotReads<'_> {
             if self.read.get(&tid) == Some(&start) {
                 continue;
             }
-            let thread = read_process_links(self.proc_root, tid, Some(leader), &self.exit_wait);
-            self.admit(thread, start);
+            self.admit_read(tid, Some(leader), start);
         }
         let base = self.proc_root.join(leader.to_string());
         if let Some((start, state)) = process_stat(&base) {
             if !is_terminal_state(state) && self.read.get(&leader) != Some(&start) {
-                let process = read_process_links(self.proc_root, leader, None, &self.exit_wait);
-                self.admit(process, start);
+                self.admit_read(leader, None, start);
             }
         }
         Ok(())
@@ -1326,7 +1365,35 @@ pub(crate) fn capture_process_snapshot_at(
     coordinator_pid: i64,
     targets: &[PathBuf],
 ) -> Result<ProcessSnapshot> {
-    capture_snapshot(proc_root, coordinator_pid, targets, false)
+    capture_snapshot(proc_root, coordinator_pid, targets, false, None)
+}
+
+/// Recycle's census: as `capture_process_snapshot`, and the one pane
+/// shell generation the caller recorded doesn't use a target by
+/// sitting in it (see `SnapshotReads::admit_read`).
+pub(crate) fn capture_process_snapshot_exempting(
+    coordinator_pid: i64,
+    targets: &[PathBuf],
+    allowed_shell: Option<&AllowedShell>,
+) -> Result<ProcessSnapshot> {
+    capture_snapshot(
+        Path::new("/proc"),
+        coordinator_pid,
+        targets,
+        false,
+        allowed_shell,
+    )
+}
+
+/// [`capture_process_snapshot_exempting`] over `proc_root`, for tests.
+#[cfg(test)]
+pub(crate) fn capture_process_snapshot_exempting_at(
+    proc_root: &Path,
+    coordinator_pid: i64,
+    targets: &[PathBuf],
+    allowed_shell: Option<&AllowedShell>,
+) -> Result<ProcessSnapshot> {
+    capture_snapshot(proc_root, coordinator_pid, targets, false, allowed_shell)
 }
 
 /// The audit's census: as `capture_process_snapshot`, and it also skips the
@@ -1346,7 +1413,7 @@ pub(crate) fn capture_audit_snapshot_at(
     coordinator_pid: i64,
     targets: &[PathBuf],
 ) -> Result<ProcessSnapshot> {
-    capture_snapshot(proc_root, coordinator_pid, targets, true)
+    capture_snapshot(proc_root, coordinator_pid, targets, true, None)
 }
 
 /// Test seam (#2464): `WRKSLOTS_TEST_CENSUS_OWN_CHILD_CWD` names a directory
@@ -1386,6 +1453,7 @@ fn capture_snapshot(
     coordinator_pid: i64,
     targets: &[PathBuf],
     skip_own_descendants: bool,
+    allowed_shell: Option<&AllowedShell>,
 ) -> Result<ProcessSnapshot> {
     use std::os::unix::fs::MetadataExt as _;
     let _own_child_seam = OwnChildSeam::start();
@@ -1407,6 +1475,7 @@ fn capture_snapshot(
         devices,
         settled: vec![false; targets.len()],
         read: std::collections::HashMap::new(),
+        allowed_shell: allowed_shell.cloned(),
         processes: Vec::new(),
         unsettling: Vec::new(),
         added: 0,
@@ -1455,8 +1524,7 @@ fn capture_snapshot(
             if reads.read.get(&pid) == Some(&start) {
                 continue;
             }
-            let process = read_process_links(proc_root, pid, None, &reads.exit_wait);
-            reads.admit(process, start);
+            reads.admit_read(pid, None, start);
             // A leader that exited while it was read showed nothing; its
             // threads still hold what it held, so they are read now, in
             // this listing, not left to one that may never come.
@@ -1590,6 +1658,21 @@ pub(crate) fn assert_slot_unused(
     ignore_invoking_ancestry: bool,
 ) -> Result<()> {
     let snapshot = capture_process_snapshot(coordinator_pid, &[slot_path.to_path_buf()])?;
+    assert_slot_unused_snapshot(&snapshot, slot_path, ignore_invoking_ancestry)
+}
+
+/// [`assert_slot_unused`] with recycle's allowed pane shell.
+pub(crate) fn assert_slot_unused_exempting(
+    slot_path: &Path,
+    coordinator_pid: i64,
+    ignore_invoking_ancestry: bool,
+    allowed_shell: Option<&AllowedShell>,
+) -> Result<()> {
+    let snapshot = capture_process_snapshot_exempting(
+        coordinator_pid,
+        &[slot_path.to_path_buf()],
+        allowed_shell,
+    )?;
     assert_slot_unused_snapshot(&snapshot, slot_path, ignore_invoking_ancestry)
 }
 
@@ -2171,7 +2254,7 @@ fn has_cargo_fingerprint(path: &Path) -> bool {
     })
 }
 
-fn is_cargo_target_dir(path: &Path) -> bool {
+pub(crate) fn is_cargo_target_dir(path: &Path) -> bool {
     // The Python edition's `_is_cargo_target_dir` (#1042).
     if path.join("CACHEDIR.TAG").is_file() && has_cargo_fingerprint(path) {
         return true;
@@ -2244,7 +2327,7 @@ mod cargo_layout_tests {
     }
 }
 
-fn ignored_path_is_cache(
+pub(crate) fn ignored_path_is_cache(
     config: &Value,
     checkout_name: &str,
     checkout_path: &Path,
@@ -2726,7 +2809,7 @@ fn ignored_archive_path(
         ))
 }
 
-fn prepare_local_salvage_directory(root: &Path, directory: &Path) -> Result<()> {
+pub(crate) fn prepare_local_salvage_directory(root: &Path, directory: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let euid = std::fs::metadata("/proc/self")
         .map(|meta| meta.uid())
@@ -2772,7 +2855,7 @@ fn prepare_local_salvage_directory(root: &Path, directory: &Path) -> Result<()> 
     Ok(())
 }
 
-fn assert_no_symlink_components(root: &Path, path: &Path) -> Result<()> {
+pub(crate) fn assert_no_symlink_components(root: &Path, path: &Path) -> Result<()> {
     let relative = path.strip_prefix(root).map_err(|_| {
         format!(
             "local salvage archive path escapes its root: {}",
@@ -3436,12 +3519,17 @@ pub(crate) fn write_ignored_manifest(
         "files": ordered,
     });
     if path.exists() || path.is_symlink() {
+        let existing = path
+            .strip_prefix(archive_root)
+            .map_err(|_| format!("ignored manifest escapes its root: {}", path.display()))?
+            .to_string_lossy()
+            .replace('\\', "/");
         let summary = json!({
             "count": ordered.len(),
             "total_bytes": ordered.iter().map(|item| item.get("bytes").and_then(Value::as_u64).unwrap_or_default()).sum::<u64>(),
             "dispositions": {},
             "manifest_sha256": canonical,
-            "manifest": {"archive_root": archive_root.display().to_string(), "path": "", "bytes": 0, "sha256": "0".repeat(64)},
+            "manifest": {"archive_root": archive_root.display().to_string(), "path": existing, "bytes": 0, "sha256": "0".repeat(64)},
         });
         read_ignored_manifest(&summary, false)?;
     } else {
@@ -4909,7 +4997,7 @@ fn reclaim_checkout(cfg: &Cfg, checkout: &Value, repository: &Path) -> Result<Va
     Ok(updated)
 }
 
-fn latest_handoff_read(events: &[Value], record: &Value) -> Result<Option<Value>> {
+pub(crate) fn latest_handoff_read(events: &[Value], record: &Value) -> Result<Option<Value>> {
     let slot = record
         .get("slot")
         .and_then(Value::as_str)
@@ -5026,7 +5114,7 @@ fn operation_id() -> Result<String> {
 /// write-handoff sidecar must byte-match a completed owner-authenticated
 /// write intent; a legacy projection must not supersede an intent and
 /// needs its own provenance-bearing read.
-fn assert_sidecar_publication(
+pub(crate) fn assert_sidecar_publication(
     events: &[Value],
     slot: &str,
     generation: i64,
@@ -5081,7 +5169,7 @@ fn assert_sidecar_publication(
     Ok(())
 }
 
-fn read_matches_artifact(read: &Value, artifact: &Value) -> bool {
+pub(crate) fn read_matches_artifact(read: &Value, artifact: &Value) -> bool {
     read.get("sha256") == artifact.get("sha256")
         && read.get("source") == artifact.get("source")
         && read.get("source_path") == artifact.get("source_path")
@@ -6865,8 +6953,9 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
 mod link_tests {
     use super::{
         assert_slot_unused_snapshot, capture_audit_snapshot_at, capture_process_snapshot_at,
-        link_points_into,
+        capture_process_snapshot_exempting_at, link_points_into,
     };
+    use crate::status_state::AllowedShell;
 
     #[test]
     fn link_points_into_cases() {
@@ -7012,6 +7101,135 @@ mod link_tests {
         }
         child.kill().unwrap();
         child.wait().unwrap();
+        shell.kill().unwrap();
+        shell.wait().unwrap();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// The recorded identity of one live process, as agentctl captures
+    /// a pane shell's: generation from `stat`, image from `exe`.
+    fn shell_identity(pid: u32) -> AllowedShell {
+        use std::os::unix::fs::MetadataExt as _;
+        let raw = std::fs::read(format!("/proc/{pid}/stat")).unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let closing = text.rfind(") ").unwrap();
+        let start_ticks: i64 = text[closing + 2..]
+            .split_whitespace()
+            .nth(19)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let image = std::fs::metadata(format!("/proc/{pid}/exe")).unwrap();
+        AllowedShell {
+            pid: i64::from(pid),
+            start_ticks,
+            boot_id: std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .unwrap()
+                .trim()
+                .to_string(),
+            executable_device: i64::try_from(image.dev()).unwrap(),
+            executable_inode: i64::try_from(image.ino()).unwrap(),
+        }
+    }
+
+    #[test]
+    fn census_exempts_only_the_proven_shells_working_directory() {
+        // #3137: a boxed pane shell sits in its own slot, so recycle
+        // could never run if that counted. The exemption is the one
+        // generation the caller recorded, proved inside the capture,
+        // and it covers the working directory alone.
+        let base =
+            std::env::temp_dir().join(format!("wrkslots-shell-census-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let slot = base.join("slot");
+        std::fs::create_dir_all(&slot).unwrap();
+        let slot = slot.canonicalize().unwrap();
+        std::fs::write(slot.join("run.log"), b"log\n").unwrap();
+        // A bare shell reading its stdin, held open by this test.
+        let mut shell = std::process::Command::new("bash")
+            .current_dir(&slot)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let proc_root = base.join("proc");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        let list = |pid: u32| {
+            std::os::unix::fs::symlink(format!("/proc/{pid}"), proc_root.join(pid.to_string()))
+                .unwrap();
+        };
+        list(shell.id());
+        let own = std::process::id() as i64;
+        let judge = |allowed: Option<&AllowedShell>| {
+            let snapshot = capture_process_snapshot_exempting_at(
+                &proc_root,
+                own,
+                std::slice::from_ref(&slot),
+                allowed,
+            )
+            .unwrap();
+            assert_slot_unused_snapshot(&snapshot, &slot, false)
+        };
+        let identity = shell_identity(shell.id());
+        // Unrecorded, the shell is a slot user like any other.
+        assert!(judge(None).unwrap_err().contains("working directory"));
+        assert!(judge(Some(&identity)).is_ok());
+        // Every field of the generation has to match: a reused pid, a
+        // previous boot or another image earns nothing, and the
+        // process is judged normally rather than refused by name.
+        for spoil in [
+            |shell: &mut AllowedShell| shell.start_ticks += 1,
+            |shell: &mut AllowedShell| {
+                shell.boot_id = "123e4567-e89b-12d3-a456-426614174000".into();
+            },
+            |shell: &mut AllowedShell| shell.executable_device += 1,
+            |shell: &mut AllowedShell| shell.executable_inode += 1,
+        ] {
+            let mut wrong = identity.clone();
+            spoil(&mut wrong);
+            let error = judge(Some(&wrong)).unwrap_err();
+            assert!(error.contains("working directory"), "{error}");
+        }
+        // A second process in the slot still refuses, and it's the one
+        // named; exempting the shell must not hide anybody else.
+        let mut stranger = std::process::Command::new("sleep")
+            .arg("3600")
+            .current_dir(&slot)
+            .spawn()
+            .unwrap();
+        list(stranger.id());
+        let error = judge(Some(&identity)).unwrap_err();
+        assert!(
+            error.contains(&format!("live process {} uses slot", stranger.id())),
+            "{error}"
+        );
+        std::fs::remove_file(proc_root.join(stranger.id().to_string())).unwrap();
+        stranger.kill().unwrap();
+        stranger.wait().unwrap();
+        // A shell holding a descriptor on a slot file isn't bare.
+        let mut holder = std::process::Command::new("bash")
+            .args(["-c", "exec 3<run.log; read -r _line"])
+            .current_dir(&slot)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::fs::remove_file(proc_root.join(shell.id().to_string())).unwrap();
+        list(holder.id());
+        // The redirect lands before the read, but the census can still
+        // beat bash to it; wait for the descriptor itself.
+        for _ in 0..500 {
+            if std::path::Path::new(&format!("/proc/{}/fd/3", holder.id())).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let error = judge(Some(&shell_identity(holder.id()))).unwrap_err();
+        assert!(error.contains("descriptor"), "{error}");
+        holder.kill().unwrap();
+        holder.wait().unwrap();
         shell.kill().unwrap();
         shell.wait().unwrap();
         std::fs::remove_dir_all(&base).unwrap();
@@ -8480,6 +8698,7 @@ pub(crate) fn slot_blockers(
             IgnoredMode::Refuse,
             None,
             if has_handoff { Some(&expected) } else { None },
+            true,
         );
         match judged {
             Ok(safe) => {

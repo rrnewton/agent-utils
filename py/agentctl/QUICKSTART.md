@@ -156,6 +156,15 @@ while keeping their terminals available for direct inspection.
    agentctl goal reviewer
    ```
 
+   Send is for the same task, or warmth that clearly helps. New work gets
+   fresh context instead, either from a fresh harness-prefixed lane or by
+   replacing a finished one, which ends its session and starts a fresh one
+   in the same pane and slot with your brief first:
+
+   ```sh
+   agentctl replace reviewer --file brief.md
+   ```
+
    Busy input can wait. Use `--ready-timeout 0` to leave it durably queued, then
    `agentctl drain reviewer` to attempt delivery. Only `agentctl goal reviewer`
    reports whether native goal state is available; `status` shows the requested

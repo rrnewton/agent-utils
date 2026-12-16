@@ -9,11 +9,16 @@
 //! append-only event log is rolled forward to the latest progress
 //! (Python `_roll_forward_lagging_scoped_journals`, #1007), and the
 //! repair persists even when the rest of the run then refuses.
-//! Actually resuming a journal (which writes the recovery-started
-//! event and then mutates) and recovering partial updates stay
-//! with the Python edition and refuse explicitly, except the
-//! ownerless-validate-remove journal, which step 4b-ii executes
-//! here (starting it too, from the cleanup flags). Fixture
+//! Actually resuming a journal and recovering partial updates stay
+//! with the Python edition and refuse explicitly, with two
+//! exceptions: the ownerless-validate-remove journal, which step
+//! 4b-ii executes here (starting it too, from the cleanup flags),
+//! and a recycle journal, which this dispatcher hands to
+//! `recover_recycle` after writing Python's `recovery-started`
+//! event. That event is scoped to recycle for now: the kinds that
+//! still refuse here shouldn't gain an event-log write on a call
+//! that changes nothing else, and ownerless validation keeps the
+//! event-free shape step 4b-ii shipped. Fixture
 //! registries only until the edition cutover (see
 //! `ensure_states::require_fixture`).
 
@@ -24,13 +29,15 @@ use serde_json::{json, Map, Value};
 
 use crate::active_state::{as_mapping, as_str, load_cfg, Cfg};
 use crate::config_validate::validate_name;
-use crate::ensure_states::{atomic_write_json, refuse_partial_state, require_fixture};
-use crate::global_state::load_event_chain;
+use crate::ensure_states::{
+    append_event, atomic_write_json, ensure_event_log, refuse_partial_state, require_fixture,
+};
+use crate::global_state::{discover_machines, load_event_chain};
 use crate::handoff_state::{read_regular_file_identity, strict_json_object};
 use crate::hold_write::acquire_mutation_locks;
 use crate::journal_state::{
     journal_scoped_path, json_equal, operation_event_journal_path, scoped_operation_identity,
-    scoped_operation_opens,
+    scoped_operation_opens, validate_journal_provenance,
 };
 use crate::status_state::read_process_identity;
 
@@ -241,6 +248,8 @@ pub(crate) fn recover_main(
     coordinator_authorized: bool,
     discard_partial: bool,
     discard_stale_image_copy: bool,
+    retry_running_hook: bool,
+    abort_create: bool,
     abort_import: bool,
     legacy_validate_checkout: Option<&str>,
     ownerless_validate_checkout: Option<&str>,
@@ -252,20 +261,44 @@ pub(crate) fn recover_main(
     validation_proof_manifest: Option<&str>,
 ) -> Result<Value> {
     require_fixture()?;
-    let pid = coordinator_pid.ok_or("--coordinator-pid is required")?;
-    read_process_identity(pid)?;
-    // --owner-pid mirrors the Python edition: it scopes recovery to
-    // one slot's finish journal, resumed as its assigned owner. The
-    // finish resume itself stays with the Python edition below; the
-    // owner capture and applicability refusals match.
+    // --owner-pid mirrors the Python edition: with a coordinator it
+    // scopes recovery to one slot's finish journal, resumed as its
+    // assigned owner, and every other combination refuses before
+    // any capture. The finish resume itself stays with the Python
+    // edition below; the owner capture and applicability refusals
+    // match.
+    if owner_pid.is_some()
+        && !((abort_create && coordinator_pid.is_none() && slot.is_some())
+            || (coordinator_pid.is_some() && slot.is_some() && !abort_create && !abort_import))
+    {
+        return Err(
+            "--owner-pid applies with --abort-create --slot SLOT and no --coordinator-pid, or with --coordinator-pid PID --slot SLOT to resume that slot's finish journal as its assigned owner; it unlocks no other recover mode"
+                .to_string(),
+        );
+    }
+    if abort_create && coordinator_pid.is_none() && slot.is_some() {
+        // Aborting a caller's own half-made create (#2017) has no
+        // Rust counterpart yet; a recycle named this way stays with
+        // Python too, rather than refusing in invented words.
+        return Err(
+            "recover --abort-create without --coordinator-pid stays with the Python edition for now"
+                .to_string(),
+        );
+    }
+    let Some(pid) = coordinator_pid else {
+        return Err(
+            "recover requires --coordinator-pid PID (omittable only with --abort-create --slot SLOT)"
+                .to_string(),
+        );
+    };
+    // Existing Rust behaviour, kept for every kind: the coordinator
+    // is read by identity, without Python's ancestry or host-handoff
+    // proof (`_capture_remove_processes`). Recycle needs the identity
+    // itself for its events, so the capture is kept rather than
+    // discarded and reread; no other kind got stronger here.
+    let coordinator = read_process_identity(pid)?;
     let owner: Option<crate::status_state::Identity> = match owner_pid {
         Some(owner_pid) => {
-            if slot.is_none() {
-                return Err(
-                    "--owner-pid on recover applies only with --coordinator-pid PID --slot SLOT to resume that slot's finish journal as its assigned owner; it unlocks no other recover mode"
-                        .to_string(),
-                );
-            }
             let owner = read_process_identity(owner_pid)?;
             crate::heartbeat_write::assert_caller(&owner, "owner")?;
             Some(owner)
@@ -355,6 +388,7 @@ pub(crate) fn recover_main(
     validate_name(&selected, "machine")?;
     if !requested_ownerless
         && slot.is_none()
+        && !abort_create
         && !abort_import
         && !discard_stale_image_copy
         && !discard_partial
@@ -392,6 +426,14 @@ pub(crate) fn recover_main(
                     .to_string(),
             );
         }
+        if retry_running_hook || abort_create {
+            // Python writes the cleanup journal first and refuses in
+            // dispatch; refusing before the journal keeps a flag
+            // this route can't honour from starting a cleanup.
+            return Err(
+                "--retry-running-hook and --abort-create apply only to create journals".to_string(),
+            );
+        }
         if legacy_requested || validation_proof_manifest.is_some() {
             return Err(
                 "starting ownerless validation cleanup stays with the Python edition for now"
@@ -410,7 +452,7 @@ pub(crate) fn recover_main(
             );
         };
         let config = crate::config_validate::load_config(root, machine_override)?;
-        let actor = crate::status_state::identity_to_value(&read_process_identity(pid)?);
+        let actor = crate::status_state::identity_to_value(&coordinator);
         let journal_value = crate::validation_recovery::ownerless_validation_journal(
             &cfg,
             &config,
@@ -449,16 +491,34 @@ pub(crate) fn recover_main(
                 Err(_) => continue,
             };
             if let Ok(raw) = serde_json::from_str::<Value>(&text) {
-                if raw.get("slot").and_then(Value::as_str) == Some(wanted) {
+                // Python `_journal_path_for_slot`: only these kinds
+                // are selectable by slot, so a seal or an ownerless
+                // journal naming the same slot can't shadow a
+                // recycle. Shape and provenance validation of every
+                // outstanding journal, and pending journals that
+                // exist only as event evidence, aren't ported here;
+                // the chosen recycle gets both checks below.
+                if matches!(
+                    raw.get("kind").and_then(Value::as_str),
+                    Some("create" | "create-eden" | "finish" | "recycle")
+                ) && raw.get("slot").and_then(Value::as_str) == Some(wanted)
+                {
                     matches.push(path);
                 }
             }
         }
         match matches.as_slice() {
             [only] => only,
+            [] => {
+                return Err(format!(
+                    "no interrupted mutation is recorded for slot {}",
+                    crate::storage_state::py_repr(wanted)
+                ));
+            }
             _ => {
                 return Err(format!(
-                    "no interrupted mutation is recorded for slot {wanted}"
+                    "multiple interrupted mutations claim slot {}",
+                    crate::storage_state::py_repr(wanted)
                 ));
             }
         }
@@ -479,21 +539,81 @@ pub(crate) fn recover_main(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if owner.is_some() && kind != "finish" {
-        return Err(format!(
-            "--owner-pid on recover applies only to resuming a finish journal; slot {} records {kind:?}",
-            slot.unwrap_or_default()
-        ));
+    if owner.is_some() {
+        // Python peeks the slot's scoped finish path before any
+        // capture, so a recycle (or a singleton finish) under
+        // --owner-pid reads as no finish journal at all, not as a
+        // journal of the wrong kind.
+        let wanted = slot.unwrap_or_default();
+        if *chosen != journal_scoped_path(&cfg, "FINISH", &selected, wanted) {
+            return Err(format!(
+                "--owner-pid on recover applies only to resuming a finish journal; slot {wanted} has none recorded"
+            ));
+        }
+        if kind != "finish" {
+            return Err(format!(
+                "--owner-pid on recover applies only to resuming a finish journal; slot {wanted} records {}",
+                crate::storage_state::py_repr(&kind)
+            ));
+        }
     }
     if discard_stale_image_copy && kind != "finish" {
         return Err(format!(
-            "--discard-stale-image-copy applies only to an interrupted removal of an image-backed agent slot; the recorded journal is {kind:?}"
+            "--discard-stale-image-copy applies only to an interrupted removal of an image-backed agent slot; the recorded journal is {}",
+            crate::storage_state::py_repr(&kind)
         ));
     }
     if abort_import && kind != "import-existing" {
         return Err(format!(
-            "--abort-import applies only to import-existing journals; the recorded journal is {kind:?}"
+            "--abort-import applies only to import-existing journals; the recorded journal is {}",
+            crate::storage_state::py_repr(&kind)
         ));
+    }
+    if kind == "recycle" {
+        // Python validates shape and provenance while loading the
+        // journal, then writes recovery-started before it dispatches
+        // (and before the --abort-create refusal below, so a refused
+        // abort still records the attempt). recover_recycle repeats
+        // the validation; doing it here too is what keeps a malformed
+        // journal from earning an event. Only recycle gets the event
+        // (see the module note), and a seal
+        // beside the journal refuses first, since Python's seal route
+        // also runs before its event.
+        let raw_map = raw
+            .as_object()
+            .ok_or_else(|| "recycle journal must be a JSON object".to_string())?;
+        let config = crate::config_validate::load_config(root, machine_override)?;
+        let mut events_by_machine = std::collections::BTreeMap::new();
+        for name in discover_machines(&cfg.control)? {
+            events_by_machine.insert(
+                name.clone(),
+                load_event_chain(&cfg.control.join(format!("EVENTS.{name}")), &name)?,
+            );
+        }
+        validate_journal_provenance(&cfg, &config, chosen, raw_map, &events_by_machine, &[])?;
+        if !crate::heartbeat_write::seal_paths(&cfg).is_empty() {
+            return Err(
+                "validation-batch seal evidence coexists with a non-finish journal".to_string(),
+            );
+        }
+        ensure_event_log(root, &cfg, &selected)?;
+        let coordinator_obj = crate::status_state::identity_to_value(&coordinator);
+        append_event(
+            &cfg,
+            &selected,
+            "recovery-started",
+            json!({
+                "slot": raw.get("slot").cloned().unwrap_or(Value::Null),
+                "operation": raw.get("kind").cloned().unwrap_or(Value::Null),
+                "actor": coordinator_obj,
+                // No host handoff in this dispatcher, so the
+                // coordinator is its own runner, as in Python's
+                // direct-ancestry capture.
+                "runner": coordinator_obj,
+                "handoff_writer": Value::Null,
+                "coordinator_authorized": coordinator_authorized,
+            }),
+        )?;
     }
     if raw.get("schema").and_then(Value::as_i64) != Some(2) {
         return Err("unsupported recovery journal schema".to_string());
@@ -507,13 +627,57 @@ pub(crate) fn recover_main(
             "journal belongs to machine {machine}; rerun with --machine {machine}"
         ));
     }
+    if kind == "recycle" {
+        if abort_create {
+            return Err(
+                "--abort-create applies only to create journals; a recycle resumes, because its clean can't be undone"
+                    .to_string(),
+            );
+        }
+        let message = crate::recycle_write::recover_recycle(
+            root,
+            machine_override,
+            &cfg,
+            &selected,
+            chosen,
+            &raw,
+            &coordinator,
+            retry_running_hook,
+        )?;
+        return Ok(json!({"outcome": "recovered", "message": message}));
+    }
+    if retry_running_hook || abort_create {
+        // Python's per-kind refusals. A git or Eden create keeps its
+        // legitimate flags and falls through to the explicit
+        // Python-owned refusal below, as does an unknown kind.
+        match kind.as_str() {
+            "create-eden" if retry_running_hook => {
+                return Err("--retry-running-hook applies only to git create journals".to_string());
+            }
+            "import-existing"
+            | "finish"
+            | "legacy-validate-remove"
+            | "ownerless-validate-remove"
+            | "ownerless-agent-remove"
+            | "ownerless-clone-remove"
+            | "ownerless-agent-cache-relocate"
+            | "recover-absent-validate-rows"
+            | "recover-absent-agent-row" => {
+                return Err(
+                    "--retry-running-hook and --abort-create apply only to create journals"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
+    }
     if kind == "ownerless-validate-remove" {
         let expected_journal = cfg.control.join(format!("ACTIVE.{selected}.journal"));
         if *chosen != expected_journal {
             return Err("ownerless validation journal filename is invalid".to_string());
         }
         let config = crate::config_validate::load_config(root, machine_override)?;
-        let actor = crate::status_state::identity_to_value(&read_process_identity(pid)?);
+        let actor = crate::status_state::identity_to_value(&coordinator);
         let mut journal_map = raw
             .as_object()
             .cloned()

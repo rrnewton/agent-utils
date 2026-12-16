@@ -5,6 +5,53 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.0] - 2026-12-16
+
+### Added
+
+- `wrkslots recycle` hands a finished agent slot to a new agent and task
+  (#3137 agentctl-replace-new-task). Dirty, untracked or unpushed work
+  refuses and is never deleted. Gitignored cruft goes to a verified
+  archive, configured caches and provisioned symlinks stay exactly where
+  they are, and each checkout takes a fresh branch at its recorded landed
+  ref before the hooks run again. The row returns unbound at the next
+  generation, a journal makes every interruption recoverable, and
+  `--dry-run` prints the same manifest the real run would, clean list
+  included, and `--preflight` judges everything except owner death and
+  slot use while the lane is still running. Recycle does no network of
+  its own, in recovery either: the caller fetches first, admission
+  classifies against the local remote-tracking refs as they stand, a
+  submodule whose base commit isn't local refuses at admission rather
+  than after the clean -- an unpopulated one sharing would fill
+  included -- and the manifest names the exact base commit with when
+  its ref last moved and how old that move is, while finish keeps its
+  fetch. Admission reconciles its clean list with the archive
+  inventory, execute holds the tree to that list, and a checkout that
+  already switched answers to the switch or to the snapshot its last
+  finished or failed hook journaled, through final verification and a
+  durable ACTIVE row alike, while contents inside an unpopulated
+  gitlink refuse at every stage. The final submodule update journals
+  itself per checkout, so a crash inside it resumes, and a tracked
+  change a hook left recovers once the operator restores it; a large
+  directory in a snapshot still carries a count, byte and mtime
+  fingerprint rather than a hashed manifest. Work that appears after admission therefore refuses instead of
+  going away unarchived or becoming provisioning output; the
+  `--allow-shell-*` flags name the one recorded pane shell whose working
+  directory the host-wide census doesn't count. Both editions implement
+  it, with a differential that compares output, state, journals,
+  events and archive bytes, though image-backed slots stay with Python.
+  Status names whose recycle a standing journal is, because a slot at
+  its starting generation doesn't: every `interrupted_journals`
+  report carries `recycle_target`, holding a validated recycle's
+  machine, previous agent, generation and task, new agent, task and
+  purpose, and each checkout's old branch and head beside its new
+  branch, base ref and exact base commit, while every other journal
+  reports null there and an unreadable one keeps its null slot and
+  kind. A journal whose file never landed reports from its
+  append-only copy in both editions, a symlinked one reads
+  unreadable, and `status --slot` keeps recycle's no-network
+  boundary, lazy Git fetching included.
+
 ## [0.16.0] - 2026-12-16
 
 ### Added

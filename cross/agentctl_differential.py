@@ -37,7 +37,7 @@ _COMMON = ("--herdr-bin", "<HERDR>", "--registry", "<ROOT>/registry")
 _GOAL_COMMAND = ("--goal-command-json", '["<HERDR>","goal-rpc"]')
 _CAPABILITIES = ["send", "status", "read", "wait", "stop", "attach", "pause", "resume",
                  "terminal-snapshot", "drain", "goal", "bind-session"]
-_OWNED_CAPABILITIES = [*_CAPABILITIES, "move", "anchor", "rename", "revive"]
+_OWNED_CAPABILITIES = [*_CAPABILITIES, "move", "anchor", "rename", "replace", "revive"]
 _ADOPTED_CAPABILITIES = [*_CAPABILITIES, "anchor", "rename"]
 _SHELL_IDENTITY_FIELDS = {
     "version", "boot_id", "pid", "starttime_ticks",
@@ -5366,6 +5366,29 @@ def _model_override_edition(harness: Harness, report: Report) -> None:
     )
 
 
+def _replace_edition(harness: Harness, report: Report) -> None:
+    """`replace` (#3137) is an intended edition difference: the Rust edition
+    reuses a local Herdr pane, and the Python edition refuses it by name
+    (`_RUST_ONLY`), exactly as `_rust_only` pins for other Rust-only commands.
+    The record's capability list is shared all the same, because it names
+    what the record supports rather than what the reporting edition can run,
+    so both editions list `replace` for an owned Herdr pane and neither does
+    for an adopted one (see the lifecycle and adoption groups)."""
+    case = harness.case("replace")
+    # Replace inspects the registry before it looks for the agent, unlike
+    # set-model, so the registry has to exist for the missing-agent refusal
+    # to be the one under test.
+    if not _start(harness, report, case, "replace/start"):
+        return
+    rust = _rust_only(harness, report, case, "replace/dry-run-missing",
+                      ("replace", "nobody", "a new task", "--dry-run", *_COMMON))
+    report.require(
+        "replace/dry-run-missing/rust",
+        rust.returncode != 0 and "nobody" in (rust.stdout + rust.stderr),
+        f"the Rust edition did not refuse a replace dry run for a missing agent: {rust!r}",
+    )
+
+
 def _raw_slash_edition(harness: Harness, report: Report) -> None:
     """Slash-shaped `send` text and `--raw-slash` (#2838).
 
@@ -5918,6 +5941,7 @@ def _groups() -> list[tuple[str, object]]:
         ("model-override", _model_override_edition),
         ("raw-slash", _raw_slash_edition), ("direct-reports", _direct_reports), ("org", _org),
         ("restore", _restore_team), ("mcp", _mcp_stdio),
+        ("replace", _replace_edition),
     ]
 
 

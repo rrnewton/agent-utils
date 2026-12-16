@@ -556,9 +556,9 @@ impl CacheMeasurement {
 /// The mount table planning judges candidates against, read
 /// once per audit: the parsed mount points, or the read failure
 /// the oracle reports when it cannot prove a candidate safe.
-type PlanMounts = std::result::Result<Vec<(i64, PathBuf)>, String>;
+pub(crate) type PlanMounts = std::result::Result<Vec<(i64, PathBuf)>, String>;
 
-fn read_plan_mounts() -> PlanMounts {
+pub(crate) fn read_plan_mounts() -> PlanMounts {
     let text =
         std::fs::read_to_string("/proc/self/mountinfo").map_err(|error| error.to_string())?;
     let mut mounts = Vec::new();
@@ -751,7 +751,7 @@ mod fmt_g_tests {
 /// listing (a fair share of what earlier subjects left), the
 /// full wall allowance for this subject alone, and the oracle's
 /// two exhaustion spellings.
-struct PlanBudget {
+pub(crate) struct PlanBudget {
     work_limit: i64,
     work_consumed: i64,
     seconds: f64,
@@ -761,6 +761,18 @@ struct PlanBudget {
 }
 
 impl PlanBudget {
+    /// Python passes `budget=None` for recycle: no listing or CPU cap.
+    pub(crate) fn unlimited() -> Self {
+        Self {
+            work_limit: i64::MAX,
+            work_consumed: 0,
+            seconds: f64::INFINITY,
+            wall_total: f64::INFINITY,
+            plan_total: f64::INFINITY,
+            spent: 0.0,
+        }
+    }
+
     fn check(&self, walking: f64) -> Result<()> {
         if self.spent + walking >= self.seconds {
             if self.seconds < self.wall_total && self.plan_total.is_finite() {
@@ -934,7 +946,7 @@ fn directory_identity(path: &Path, mounts: &PlanMounts) -> (u64, u64, Option<i64
     (device, inode, mount)
 }
 
-fn plan_one_checkout(
+pub(crate) fn plan_one_checkout(
     checkout_path: &Path,
     globs: &[String],
     name: &str,
@@ -1148,7 +1160,7 @@ mod cargo_layout_tests {
 /// Cargo target directories anywhere below `slot_root` (#1042),
 /// mirroring the oracle's `_nested_cargo_targets`: depth-bounded,
 /// never following symlinks, never crossing filesystems.
-fn nested_cargo_targets(slot_root: &Path) -> Vec<PathBuf> {
+pub(crate) fn nested_cargo_targets(slot_root: &Path) -> Vec<PathBuf> {
     use std::os::unix::fs::MetadataExt as _;
     let Ok(root_meta) = std::fs::metadata(slot_root) else {
         return Vec::new();

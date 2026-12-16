@@ -1935,6 +1935,123 @@ the slot of every running agent after it detects a restart, transfers the slot t
 revived harness, and then releases that hold. A slot whose agent cannot be revived stays held, so
 no cleanup path retires it before an operator looks.
 
+## Recycling a finished slot
+
+A finished agent slot doesn't have to be removed and recreated for the
+next task. `recycle` hands it over under a new agent, keeping the warm
+build output a fresh slot would throw away:
+
+```sh
+wrkslots recycle parser --agent mu-old --to-agent mu-parser --task parser-fix \
+  --purpose "Fix the parser" --expected-generation 3 \
+  --coordinator-authorized --coordinator-pid 1234 --dry-run
+```
+
+Recycle does no network of its own, so fetch the recorded remote and its
+submodules first if the base should move.  A submodule whose base commit
+isn't local refuses at admission, a preflight included: a populated one
+against its own object store, and an unpopulated one that sharing would
+fill against the source checkout's module repository, nested submodules
+included. The hooks could only fetch that commit after the clean, and
+sharing would only have found it missing after the switch. Admission classifies every commit against the local
+remote-tracking refs exactly as they stand, and it resolves each base from
+those same refs; wrkslots' own Git won't fetch, list a remote or pull a
+missing promisor object, in recovery either. Finish keeps its fetch,
+because a handoff is a claim about the remote now, while recycle only
+needs a base you chose and leaves the old branch put. Your configured
+hooks still run as you configured them, since they're your scripts rather
+than wrkslots' Git.
+
+The dry run prints the whole manifest first, and the real run does exactly
+that. Each checkout names its exact base commit, when its local ref last
+moved (`base_ref_updated_at`) and how old that move is
+(`base_ref_age_seconds`), so a stale base shows up before anything is
+cleaned. That instant comes from the ref's reflog, which means a fetch
+that found the ref already current doesn't move it, and a bare commit or
+a ref without a usable reflog reads as unknown. `--preflight` judges
+everything except owner death and slot use, so a coordinator can learn
+about a dirty tree, a gate or a hold while the lane is still running
+rather than after it has exited; it writes nothing and refreshes no refs,
+and the real run's admission stays the judge because the lane can dirty
+the tree in between. Dirty or untracked work refuses, and so does a
+commit the local tracking refs don't account for, because recycle never
+deletes work to get unstuck. Gitignored cruft goes to a verified archive,
+configured caches and provisioned symlinks stay where they are, and each
+checkout takes a fresh branch at its recorded landed ref (`--base` and
+`--branch` override per repository) before the hooks run again.
+
+The manifest includes the clean list: exactly what `git clean -ndx` would
+remove under the same exemptions, expanded to every directory, file and
+symlink with its size and hash. A real run writes that list beside the
+archives before the journal, and execute holds the tree to it again,
+gates and live processes included, before it cleans anything. Admission
+also reconciles the list with the archive inventory it took earlier, so
+every file must be archived exactly or sit inside a provisioned path
+that's still as recorded, while empty directories need neither. That's
+what keeps a file that appears during admission, or in the days before
+a recovery, from going away unarchived; once the clean may have started,
+what's present must be a subset of the list instead of equal to it.
+Recovery judges a checkout that already switched too, before it cleans
+or provisions anything. Until a hook has run for that checkout, its tree
+must be exactly what the switch left. A hook moves that judgement rather
+than ending it: each step that finishes or fails journals the tree it
+left, tracked changes and empty directories included, in the same write
+as its outcome, and recovery holds the checkout to that snapshot before
+it retries a failed hook or provisions anything else. The one hook
+exception is a step left running, whose effects nobody recorded, so
+`--retry-running-hook` covers that checkout alone while every completed
+one still answers to its snapshot. Two differences a resume settles
+itself don't refuse it. A journaled tracked change that's gone is the
+operator's restore -- a hook that rewrites a lockfile refuses at final
+verification, recycle never resets it for you, and restoring the file
+then running `recover` finishes the move. And the final submodule
+update journals itself per checkout the way a hook does, snapshotting
+the tree it starts from in the write that names it running and the
+result in the write that clears it, so a crash inside Git resumes with
+a plain `recover` instead of asking you to restore a submodule head by
+hand; every recovery reruns the update, since a restored file or a
+fetched commit is exactly what a completed update couldn't move last
+time. Final verification still compares the snapshot whole, and it runs
+even when the new row already reached ACTIVE, so work that arrives at
+any stage refuses by path instead of becoming provisioning output. One
+limit rides in the snapshot itself: a directory past 512 files or
+16 MiB carries its file count, total bytes and latest modification
+time rather than a hashed manifest, so an edit inside a large vendor
+tree that preserves all three won't show. Contents inside an
+unpopulated gitlink refuse at
+every stage too, because status and a clean can't see them. The
+five `--allow-shell-*` flags name the one pane shell generation the
+caller recorded, and the host-wide census then doesn't count that
+shell's working directory or mount-table references as slot use, because
+a boxed pane sits in its own slot. Its other descriptors and its
+children still refuse, and recovery reads the shell from the journal, so
+it needs no flag. The owner must be provably dead, and the row returns
+unbound at the next generation with no handoff, so the next lane adopts
+it normally. A journal makes every interruption recoverable through
+`recover`.
+
+A coordinator resuming after downtime shouldn't recover a recycle
+just because the slot and the kind look right, since somebody else
+may have recycled the same slot for another task and stopped at the
+same generation. Each `interrupted_journals` report in
+`status --format json` therefore carries `recycle_target`. For a
+recycle journal that passes the whole check recovery trusts, it
+holds the machine, the old row's agent, generation and task under
+`previous`, the `new_agent`, `task` and `purpose`, and every
+checkout's `old_branch` and `old_head` beside its `new_branch`,
+`base_ref` and exact `base_sha`, in the journal's own order. Compare
+that target with the plan you recorded, all of it, before you recover
+the journal as yours; a base you pinned by commit reports that commit
+as its `base_ref` too. Every other journal reports a null target. A
+recycle that fails the check earns none, and an unreadable journal
+keeps its null slot and kind, so it refuses your comparison instead
+of disappearing from a slot filter. A journal whose file never
+landed still reports from its append-only copy. The scoped read
+itself, `status --slot SLOT`, keeps recycle's boundary in both
+editions: the configuration load, the ordinary fallback and the
+storage census all run wrkslots' Git with lazy fetching off, and a
+network command would refuse by name.
+
 ## After a reprovision changes the machine identity
 
 A reprovision can change `/etc/machine-id` while the project, its slots, and their recorded owners

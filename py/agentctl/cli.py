@@ -591,6 +591,10 @@ def parser() -> argparse.ArgumentParser:
         ("watch-agents", "Watch every registered agent and tell the coordinator when one finished its turn with a "
          "verdict, is at a prompt, idle without a verdict, stalled, or dead (Rust edition only; this edition refuses).",
          "agentctl watch-agents --coordinator coordinator --once --check-only"),
+        ("replace", "Give a finished lane a new task in a fresh session, ending its old "
+                     "session and relaunching it in the same pane, tab and slot with your brief first "
+                     "(Rust edition only; this edition refuses it because it has no same-pane reuse).",
+         "agentctl replace mu-foo --file brief.md"),
         ("hold", "Record that an agent lands after another, for watch-agents to announce (Rust edition only; this "
          "edition refuses).", "agentctl hold cl-ingest --after cl-dedupe"),
         ("coordinator", "Show, set, or clear this registry's designated coordinator, repair reports an "
@@ -789,7 +793,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "delegate", "org", "set",
-              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing")
+              "purpose", "tree", "idle", "progress", "services", "set-model", "team", "receipt", "pacing", "replace")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.

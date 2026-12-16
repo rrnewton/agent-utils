@@ -477,7 +477,7 @@ fn doctor_quick(
                 .collect()
         })
         .unwrap_or_default();
-    let reports = crate::journals_state::journal_reports(&cfg.control, &names);
+    let reports = crate::journals_state::journal_reports(&cfg, &names);
     for report in &reports {
         let kind = if report.get("state").and_then(Value::as_str) == Some("in-progress") {
             "journal-in-progress"
@@ -824,7 +824,7 @@ fn doctor_cli_once(
         findings.push(finding);
     }
     // Interrupted mutations last, as status reports them (#1700).
-    for report in crate::journals_state::journal_reports(&cfg.control, &journal_report_names) {
+    for report in crate::journals_state::journal_reports(&cfg, &journal_report_names) {
         let kind = if report.get("state").and_then(Value::as_str) == Some("in-progress") {
             "journal-in-progress"
         } else {
