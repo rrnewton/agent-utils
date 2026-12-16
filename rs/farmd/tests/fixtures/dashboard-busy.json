@@ -14,7 +14,7 @@
       "kind": "reference",
       "reachable": true,
       "version": "0.14.0",
-      "wire": "farmd/wire/v3",
+      "wire": "farmd/wire/v4",
       "started_ms": 1797105081000,
       "uptime_ms": 277200000,
       "scope": "admin",

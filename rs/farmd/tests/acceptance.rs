@@ -961,6 +961,11 @@ fn bundle_cache_hit_needs_no_fetch_and_timings_ride_the_reason() {
     for field in ["hash=", "clone=", "checkout=", "verify="] {
         assert!(r.contains(field), "{r}");
     }
+    let t = &done["job"]["attempts"][0]["timings"];
+    assert_eq!(t["cache"], "miss", "{t}");
+    assert_eq!(t["bundle_bytes"], bundle.len() as u64);
+    assert!(t["run_ms"].is_u64() && t["collect_ms"].is_u64(), "{t}");
+    assert!(t["artifact_bytes"].as_u64().unwrap() > 0, "{t}");
     assert!(f.dir.join("w1-state/bundles").join(&sha).is_file());
     assert!(
         !f.dir
@@ -1225,7 +1230,7 @@ fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
     let raw = |h: Value| {
         let mut s = std::net::TcpStream::connect(&f.addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let c = json!({"schema": "farmd/wire/v3", "challenge": "0".repeat(64)});
+        let c = json!({"schema": "farmd/wire/v4", "challenge": "0".repeat(64)});
         s.write_all(format!("{c}\n").as_bytes()).unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut proof = String::new();
@@ -1237,7 +1242,7 @@ fn drip_client_blocks_nobody_and_caps_precede_the_blob() {
         line
     };
     let h = |token: &str, verb: &str, blob: u64| {
-        json!({"schema": "farmd/wire/v3", "verb": verb,
+        json!({"schema": "farmd/wire/v4", "verb": verb,
         "token": token, "body_len": 2, "blob_len": blob, "blob_sha256": "0".repeat(64)})
     };
     assert!(raw(h("nope", "submit", 512 << 20)).contains("bad-token"));
@@ -1526,7 +1531,7 @@ fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
         let mut r = BufReader::new(s.try_clone().unwrap());
         let mut got = String::new();
         r.read_line(&mut got).unwrap();
-        let bogus = json!({"schema": "farmd/wire/v3", "signature": "0".repeat(128)});
+        let bogus = json!({"schema": "farmd/wire/v4", "signature": "0".repeat(128)});
         s.write_all(format!("{bogus}\n").as_bytes()).unwrap();
         let mut rest = String::new();
         use std::io::Read as _;
@@ -1577,13 +1582,13 @@ fn squatted_port_gets_no_token_and_bulk_transfer_expires_no_lease() {
     let (addr, token) = (f.addr.clone(), f.tokens["me"].clone());
     let bulk = std::thread::spawn(move || {
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
-        let c = json!({"schema": "farmd/wire/v3", "challenge": "0".repeat(64)});
+        let c = json!({"schema": "farmd/wire/v4", "challenge": "0".repeat(64)});
         s.write_all(format!("{c}\n").as_bytes()).unwrap();
         let mut proof = String::new();
         BufReader::new(s.try_clone().unwrap())
             .read_line(&mut proof)
             .unwrap();
-        let h = json!({"schema": "farmd/wire/v3", "verb": "submit", "token": token,
+        let h = json!({"schema": "farmd/wire/v4", "verb": "submit", "token": token,
             "body_len": 2, "blob_len": 2 << 20, "blob_sha256": "0".repeat(64)});
         s.write_all(format!("{h}\n{{}}").as_bytes()).unwrap();
         for _ in 0..15 {
@@ -1770,7 +1775,7 @@ fn background_members_and_symlink_outputs_do_not_escape() {
 fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream>) {
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    let c = json!({"schema": "farmd/wire/v3", "challenge": "0".repeat(64)});
+    let c = json!({"schema": "farmd/wire/v4", "challenge": "0".repeat(64)});
     s.write_all(format!("{c}\n").as_bytes()).unwrap();
     let mut r = BufReader::new(s.try_clone().unwrap());
     let mut proof = String::new();
@@ -1780,7 +1785,7 @@ fn raw_proven(addr: &str) -> (std::net::TcpStream, BufReader<std::net::TcpStream
 }
 
 fn raw_header(s: &mut std::net::TcpStream, token: &str, verb: &str, body: &Value, blob: &[u8]) {
-    let h = json!({"schema": "farmd/wire/v3", "verb": verb, "token": token,
+    let h = json!({"schema": "farmd/wire/v4", "verb": verb, "token": token,
         "body_len": body.to_string().len(), "blob_len": blob.len(),
         "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(blob)) }});
     s.write_all(format!("{h}\n").as_bytes()).unwrap();
@@ -1828,7 +1833,7 @@ fn stub(handler: StubHandler) -> Stub {
                             .unwrap()
                     })
                     .collect();
-                let mut msg = b"farmd/wire/v3 server-auth\n".to_vec();
+                let mut msg = b"farmd/wire/v4 server-auth\n".to_vec();
                 msg.extend_from_slice(&nonce);
                 let sig: String = signing
                     .sign(&msg)
@@ -1837,7 +1842,7 @@ fn stub(handler: StubHandler) -> Stub {
                     .map(|b| format!("{b:02x}"))
                     .collect();
                 let _ = s.write_all(
-                    format!("{}\n", json!({"schema": "farmd/wire/v3", "signature": sig}))
+                    format!("{}\n", json!({"schema": "farmd/wire/v4", "signature": sig}))
                         .as_bytes(),
                 );
                 let mut line = String::new();
@@ -1858,7 +1863,7 @@ fn stub(handler: StubHandler) -> Stub {
                     Err(e) => (false, json!(e), json!({}), vec![]),
                 };
                 let body = body.to_string();
-                let resp = json!({"schema": "farmd/wire/v3", "ok": ok, "error": error,
+                let resp = json!({"schema": "farmd/wire/v4", "ok": ok, "error": error,
                     "body_len": body.len(), "blob_len": blob.len(),
                     "blob_sha256": if blob.is_empty() { Value::Null } else { json!(farmd::sha256_hex(&blob)) }});
                 let _ = s.write_all(format!("{resp}\n{body}").as_bytes());
@@ -2140,6 +2145,64 @@ fn peaks_persist_only_on_a_fenced_post_spawn_report() {
     let job = &f.status(&id)["job"];
     assert_eq!(job["state"], "aborted");
     assert!(job["attempts"][0].get("peaks").is_none(), "{job}");
+}
+
+#[test]
+fn timings_persist_only_through_a_fenced_bounded_report() {
+    let f = Farm::new("timings", &["--lease-ms", "30000"]);
+    f.call("w1", "claim", raw_ad(), &[]).unwrap();
+    let claim = |key: &str| {
+        let id = f.submit(spec(key, "check"), &[])["job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+            .as_u64()
+            .unwrap();
+        (id, gen)
+    };
+    let report = |id: &str, gen: u64, outcome: &str, timings: Value| {
+        f.call(
+            "w1",
+            "report",
+            json!({"job_id": id, "generation": gen, "outcome": outcome,
+            "reason": "x", "exit_code": 0, "timings": timings}),
+            &[],
+        )
+    };
+    let real = json!({"cache":"miss","bundle_bytes":10,"fetch_ms":1,"hash_ms":2,
+        "clone_ms":3,"checkout_ms":4,"verify_ms":5,"run_ms":6,"collect_ms":7,"artifact_bytes":8});
+    let (id, gen) = claim("a");
+    assert!(report(&id, gen + 9, "succeeded", real.clone())
+        .unwrap_err()
+        .starts_with("stale-generation"));
+    for bad in [
+        json!({"cache":"invented","bundle_bytes":0,"fetch_ms":0,"hash_ms":0,"clone_ms":0,"checkout_ms":0,"verify_ms":0}),
+        json!({"cache":"miss","bundle_bytes":0,"fetch_ms":(1u64<<40)+1,"hash_ms":0,"clone_ms":0,"checkout_ms":0,"verify_ms":0}),
+        json!({"cache":"miss","bundle_bytes":0,"fetch_ms":0,"hash_ms":0,"clone_ms":0,"checkout_ms":0,"verify_ms":0,"collect_ms":1}),
+    ] {
+        assert!(report(&id, gen, "succeeded", bad)
+            .unwrap_err()
+            .starts_with("bad-timings"));
+        assert_eq!(f.status(&id)["job"]["state"], "running");
+    }
+    report(&id, gen, "succeeded", real.clone()).unwrap();
+    assert_eq!(f.status(&id)["job"]["attempts"][0]["timings"], real);
+    let (id, gen) = claim("b");
+    let setup = json!({"cache":"hit","bundle_bytes":10,"fetch_ms":0,"hash_ms":1,"clone_ms":2,"checkout_ms":3,"verify_ms":4});
+    assert!(report(&id, gen, "could_not_run", real.clone())
+        .unwrap_err()
+        .starts_with("bad-timings"));
+    report(&id, gen, "could_not_run", setup.clone()).unwrap();
+    assert_eq!(f.status(&id)["job"]["attempts"][0]["timings"], setup);
+    let gen = f.call("w1", "claim", raw_ad(), &[]).unwrap().0["generation"]
+        .as_u64()
+        .unwrap();
+    f.call("me", "cancel", json!({"job_id": id}), &[]).unwrap();
+    report(&id, gen, "refused", real).unwrap();
+    let job = &f.status(&id)["job"];
+    assert_eq!(job["state"], "aborted");
+    assert!(job["attempts"][1].get("timings").is_none(), "{job}");
 }
 
 #[test]

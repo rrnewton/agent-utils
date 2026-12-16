@@ -1524,9 +1524,8 @@ fn git(args: &[&str], deadline: Instant) -> Result<String, String> {
 
 /// Setup phase timings for one attempt, always measured (cache on or
 /// off) and carried as one bounded suffix in the terminal reason.
-/// String-in-reason is deliberate for slice 1: `Attempt`/`ReportBody`
-/// are `deny_unknown_fields`, so structured fields are a wire/record
-/// compatibility decision to make only if something consumes these.
+/// #3114 made that wire decision: timings broke the wire to v4,
+/// because a partitioner now consumes them.
 /// `fetch_ms` is the fenced `get-blob` plus any single-flight wait for
 /// a concurrent attempt fetching the same bundle; `hash_ms` every
 /// SHA-256 pass setup made (a corrupt cache entry's included).
@@ -1539,6 +1538,9 @@ struct SetupTimings {
     clone_ms: u64,
     checkout_ms: u64,
     verify_ms: u64,
+    run_ms: Option<u64>,
+    collect_ms: Option<u64>,
+    artifact_bytes: Option<u64>,
 }
 
 impl SetupTimings {
@@ -1551,6 +1553,23 @@ impl SetupTimings {
             clone_ms: 0,
             checkout_ms: 0,
             verify_ms: 0,
+            run_ms: None,
+            collect_ms: None,
+            artifact_bytes: None,
+        }
+    }
+    fn typed(&self) -> AttemptTimings {
+        AttemptTimings {
+            cache: self.cache.into(),
+            bundle_bytes: self.bundle_bytes,
+            fetch_ms: self.fetch_ms,
+            hash_ms: self.hash_ms,
+            clone_ms: self.clone_ms,
+            checkout_ms: self.checkout_ms,
+            verify_ms: self.verify_ms,
+            run_ms: self.run_ms,
+            collect_ms: self.collect_ms,
+            artifact_bytes: self.artifact_bytes,
         }
     }
     fn suffix(&self) -> String {
@@ -2019,6 +2038,7 @@ fn obtain_bundle(
     result
 }
 
+#[allow(clippy::result_large_err)]
 fn prepare(
     ctx: &Ctx,
     job: &Job,
@@ -2317,8 +2337,9 @@ fn report(
     reason: &str,
     exit: Option<i64>,
     missing: Vec<String>,
-    peaks: Option<crate::Peaks>,
+    measured: (Option<crate::Peaks>, Option<AttemptTimings>),
 ) {
+    let (peaks, timings) = measured;
     // Transient failures retry with the lease renewed between attempts,
     // so one dropped response does not become a duplicate execution.
     // The gate still serialises each attempt against renewal.
@@ -2328,6 +2349,9 @@ fn report(
                          "exit_code": exit, "missing_outputs": missing});
     if let Some(peaks) = peaks {
         body["peaks"] = json!(peaks);
+    }
+    if let Some(timings) = timings {
+        body["timings"] = json!(timings);
     }
     for attempt in 0..4 {
         let result = {
@@ -2601,7 +2625,7 @@ fn execute(
     let generation = grant.generation;
     let lease = LeaseGuard::new(job.id.clone(), grant, ctx.cfg.renew_ms);
     if let Err(e) = lease.start_renewal(ctx.clone()) {
-        return report(ctx, &lease, "could_not_run", &e, None, vec![], None);
+        return report(ctx, &lease, "could_not_run", &e, None, vec![], (None, None));
     }
     let attempt = ctx
         .cfg
@@ -2625,7 +2649,7 @@ fn execute(
             "cannot create attempt directory",
             None,
             vec![],
-            None,
+            (None, None),
         );
     }
     // Filled by `prepare`, success or failure; every terminal reason
@@ -2638,7 +2662,15 @@ fn execute(
             format!("[farmd could-not-run] {}\n", truncate_str(&e, 4000)),
         );
         let _ = log.push(ctx, job, generation, Duration::from_secs(30));
-        report(ctx, &lease, "could_not_run", &e, None, vec![], None);
+        report(
+            ctx,
+            &lease,
+            "could_not_run",
+            &e,
+            None,
+            vec![],
+            (None, setup.borrow().as_ref().map(|t| t.typed())),
+        );
     };
     // The job cgroup first, then the hard disk size over work before
     // anything writes there: the storage daemon is the job's, and
@@ -2696,7 +2728,7 @@ fn execute(
                 &reason_with_setup("cancelled before spawn", &setup.borrow()),
                 None,
                 vec![],
-                None,
+                (None, setup.borrow().as_ref().map(|t| t.typed())),
             );
         }
         Err(e) if lease.stale.load(Ordering::SeqCst) => {
@@ -2796,7 +2828,7 @@ fn execute(
             &reason_with_setup("cancelled before spawn", &setup.borrow()),
             None,
             vec![],
-            None,
+            (None, setup.borrow().as_ref().map(|t| t.typed())),
         );
     }
     let container = plan.container;
@@ -3034,6 +3066,11 @@ fn execute(
     let peaks = job_cg.as_ref().and_then(|cg| cg.peaks());
     // No cgroup cleanup here: the storage daemon serves collection,
     // and the guards drop in order at the end of the attempt.
+    if let Some(t) = setup.borrow_mut().as_mut() {
+        t.run_ms = Some(elapsed_ms(start));
+    }
+    let collect_start = Instant::now();
+    let mut artifact_bytes: Option<u64> = None;
     *lease.phase.lock().unwrap() = "collecting".into();
     log_stop.store(true, Ordering::SeqCst);
     let _ = drain.join();
@@ -3060,11 +3097,13 @@ fn execute(
             missing: mut missed,
             notes,
         }) => {
+            artifact_bytes = Some(0);
             missing.append(&mut missed);
             for note in notes {
                 reason = format!("{reason}; {note}");
             }
             for (out, bytes) in got {
+                artifact_bytes = Some(artifact_bytes.unwrap_or(0) + bytes.len() as u64);
                 if let Err(e) = ctx.call(
                     "upload",
                     json!({"job_id": job.id, "generation": generation, "path": out}),
@@ -3085,8 +3124,20 @@ fn execute(
             }
         }
     }
+    if let Some(t) = setup.borrow_mut().as_mut() {
+        t.collect_ms = Some(elapsed_ms(collect_start));
+        t.artifact_bytes = artifact_bytes;
+    }
     let reason = reason_with_setup(&reason, &setup.borrow());
-    report(ctx, &lease, outcome, &reason, exit, missing, peaks);
+    report(
+        ctx,
+        &lease,
+        outcome,
+        &reason,
+        exit,
+        missing,
+        (peaks, setup.borrow().as_ref().map(|t| t.typed())),
+    );
 }
 
 #[cfg(test)]

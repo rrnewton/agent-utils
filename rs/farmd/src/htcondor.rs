@@ -979,6 +979,7 @@ fn ensure_attempt(job: &mut Job, generation: u64, worker: &str, now: u64) {
         outcome: None,
         reason: None,
         peaks: None,
+        timings: None,
     });
 }
 

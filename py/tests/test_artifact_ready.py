@@ -126,11 +126,15 @@ def test_missing_signal_fails_closed_and_dependent_never_starts(
 def test_artifact_graph_validation_and_round_trip() -> None:
     doc = (
         '{"steps":['
-        '{"group":"build","job":"P","cmd":"true","publishes":[{"name":"x"}]},'
+        '{"group":"build","job":"P","cmd":"true","publishes":'
+        '[{"name":"x","path":"out/x","measured_bytes":1234}]},'
         '{"group":"e2e","job":"D","cmd":"true",'
         '"artifact_deps":[{"step":"build.P","artifact":"x"}]}]}'
     )
     cfg = dag_from_json(doc)
+    assert dag_from_json(dag_to_json(cfg)).steps[0].publishes[0].measured_bytes == 1234
+    with pytest.raises(DagJsonError, match="measured_bytes: must be positive"):
+        dag_from_json(doc.replace("1234", "0"))
     assert dag_from_json(dag_to_json(cfg)).steps[1].artifact_deps == [
         ArtifactDep("build.P", "x")
     ]

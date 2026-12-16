@@ -232,9 +232,17 @@ def _index(root: Path, name: str) -> dict[str, list[str]]:
     return result
 
 
-def inputs(spec: Spec, repo: Path, root: Path) -> Inputs | None:
+def learned_index(root: Path, name: str) -> dict[str, list[str]]:
+    return _index(root, name)
+
+
+def inputs(
+    spec: Spec, repo: Path, root: Path, index: Mapping[str, list[str]] | None = None
+) -> Inputs | None:
     """The key for ``spec`` at ``repo``'s HEAD, or ``None`` when a key input is uncommitted."""
-    index = _index(root, spec.name)
+    index = _index(root, spec.name) if index is None else {
+        field: list(index.get(field, [])) for field in _INDEX_FIELDS
+    }
     crates = crate_dirs(cargo_metadata(repo), repo, spec.packages)
     workspace = ["rs/Cargo.lock", "rs/Cargo.toml"]
     extras = [path for path in index["extras"] if not any(

@@ -438,6 +438,8 @@ pub struct PublishedArtifact {
     pub name: String,
     /// Advisory filesystem path of the artifact, when declared.
     pub path: Option<String>,
+    /// Bytes measured on a real producer output; `None` means unmeasured.
+    pub measured_bytes: Option<i64>,
 }
 
 /// One artifact dependency: release the consumer when `step` signals `artifact`.

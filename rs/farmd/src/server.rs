@@ -639,6 +639,7 @@ struct ReportBody {
     missing_outputs: Vec<String>,
     #[serde(default)]
     peaks: Option<crate::Peaks>,
+    timings: Option<crate::AttemptTimings>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1258,6 +1259,7 @@ fn handle(
                 outcome: None,
                 reason: None,
                 peaks: None,
+                timings: None,
             });
             j.state = "running".into();
             j.updated_ms = now;
@@ -1419,6 +1421,12 @@ fn handle_rest(
             if b.peaks.as_ref().is_some_and(|p| !p.valid()) {
                 return Err("bad-peaks: empty, or a counter over its bound".into());
             }
+            if b.timings
+                .as_ref()
+                .is_some_and(|t| b.outcome != "refused" && !t.valid_for(Some(&b.outcome)))
+            {
+                return Err("bad-timings: unknown cache, a phase over its bound, or phases the outcome cannot carry".into());
+            }
             if b.missing_outputs
                 .iter()
                 .any(|o| !all[i].spec.outputs.contains(o))
@@ -1442,6 +1450,11 @@ fn handle_rest(
             } else {
                 None
             };
+            let timings = if b.outcome == "refused" {
+                None
+            } else {
+                b.timings.clone()
+            };
             let (b_outcome, b_reason) = if j.cancel_requested && b.outcome != "aborted" {
                 (
                     "aborted".to_string(),
@@ -1459,6 +1472,7 @@ fn handle_rest(
             a.outcome = Some(b.outcome.clone());
             a.reason = Some(b.reason.clone());
             a.peaks = peaks;
+            a.timings = timings;
             if b.outcome == "refused" {
                 // Local admission ran nothing, so it consumes no
                 // attempt; keep only this newest refusal (its

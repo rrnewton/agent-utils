@@ -464,7 +464,7 @@ fn result_manifests_from(
 }
 
 /// Every key a `publishes[]` entry may carry. Closed like the step object.
-const PUBLISHES_KEYS: [&str; 2] = ["name", "path"];
+const PUBLISHES_KEYS: [&str; 3] = ["measured_bytes", "name", "path"];
 /// Every key an `artifact_deps[]` entry may carry. Closed like the step object.
 const ARTIFACT_DEPS_KEYS: [&str; 2] = ["artifact", "step"];
 
@@ -488,9 +488,16 @@ fn publishes_from(
         let item_where = format!("{where_}[{index}]");
         let object = as_obj(item, &item_where)?;
         refuse_unknown_keys(object, &PUBLISHES_KEYS, &item_where)?;
+        let measured_bytes = opt_int_or_none(object, "measured_bytes")?;
+        if measured_bytes.is_some_and(|bytes| bytes <= 0) {
+            return Err(err(format!(
+                "{item_where}.measured_bytes: must be positive"
+            )));
+        }
         out.push(PublishedArtifact {
             name: req_str(object, "name", &item_where)?,
             path: opt_str_or_none(object, "path")?,
+            measured_bytes,
         });
     }
     Ok(out)
@@ -1366,16 +1373,15 @@ fn emit_publishes(s: &mut String, list: &[PublishedArtifact], base: usize) {
         let key = " ".repeat(base + 4);
         s.push_str("{\n");
         s.push_str(&key);
-        match &artifact.path {
-            Some(path) => {
-                s.push_str(&format!("\"name\": {},\n", json_str(&artifact.name)));
-                s.push_str(&key);
-                s.push_str(&format!("\"path\": {}\n", json_str(path)));
-            }
-            None => {
-                s.push_str(&format!("\"name\": {}\n", json_str(&artifact.name)));
-            }
+        let mut fields = vec![format!("\"name\": {}", json_str(&artifact.name))];
+        if let Some(path) = &artifact.path {
+            fields.push(format!("\"path\": {}", json_str(path)));
         }
+        if let Some(bytes) = artifact.measured_bytes {
+            fields.push(format!("\"measured_bytes\": {bytes}"));
+        }
+        s.push_str(&fields.join(&format!(",\n{key}")));
+        s.push('\n');
         s.push_str(&" ".repeat(base + 2));
         s.push('}');
         s.push_str(if index + 1 < list.len() { ",\n" } else { "\n" });

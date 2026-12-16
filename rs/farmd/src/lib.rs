@@ -70,17 +70,17 @@ pub(crate) mod health;
 /// The typed tray state an adapter will draw (`farmd/tray/v1`).
 pub(crate) mod tray;
 
-/// Wire schema name. v3 breaks v2 on purpose, as v2 broke v1
-/// (millicores, network modes, governor advertisements, and
-/// admission-refusal reports): a governed report and the records it
-/// lands in carry strict-schema `peaks` a v2 peer cannot parse, so a
-/// mixed pair must refuse by schema at the handshake rather than run
-/// work whose terminal report it cannot read and then regrant it.
-/// The new binary reads old records, and default fields skip
-/// serializing, so a retained v1 idempotency key still hashes its
-/// identical body; rollback past a peaks-bearing record needs the
-/// pre-upgrade state copy.
-pub const WIRE: &str = "farmd/wire/v3";
+/// Wire schema name. v4 breaks v3 on purpose, as v3 broke v2 over
+/// strict-schema `peaks` and v2 broke v1 (millicores, network modes,
+/// governor advertisements, and admission-refusal reports): a report
+/// and the records it lands in now also carry strict-schema `timings`
+/// a v3 peer cannot parse, so a mixed pair must refuse by schema at
+/// the handshake rather than run work whose terminal report it cannot
+/// read and then regrant it. The new binary reads old records, and
+/// default fields skip serializing, so a retained v1 idempotency key
+/// still hashes its identical body; rollback past a timings-bearing
+/// record needs the pre-upgrade state copy.
+pub const WIRE: &str = "farmd/wire/v4";
 /// Smallest ext4 image the hard disk quota can mount, bytes. One
 /// constant for submit fit, local admission, and the mount itself.
 pub const DISK_QUOTA_MIN_BYTES: u64 = 16 * 1024 * 1024;
@@ -352,6 +352,73 @@ impl Peaks {
     }
 }
 
+/// Typed phase timings for one attempt (#3114 distributed-dag-partitioning).
+/// Setup phases are always present when setup ran. `run_ms` excludes governor
+/// freezes but includes custody proof and log pushes; `collect_ms` includes the
+/// final log push, collection, and upload attempts. `artifact_bytes` counts
+/// bytes offered for upload, including any the server then refused, and stays
+/// absent when collection never ran or itself failed, while
+/// `collect_ms` still records a failed collection. Optional fields keep
+/// absence distinct from an instant phase.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptTimings {
+    /// Bundle cache outcome: none, off, hit, miss, or bypass.
+    pub cache: String,
+    /// Source bundle size.
+    pub bundle_bytes: u64,
+    /// Fenced fetch plus any single-flight wait.
+    pub fetch_ms: u64,
+    /// Every SHA-256 pass setup made.
+    pub hash_ms: u64,
+    /// Git clone.
+    pub clone_ms: u64,
+    /// Git checkout.
+    pub checkout_ms: u64,
+    /// Exact-commit verification.
+    pub verify_ms: u64,
+    /// Payload run, when one spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_ms: Option<u64>,
+    /// Final log push, collection, and uploads, when collection ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collect_ms: Option<u64>,
+    /// Artifact bytes offered for upload, when collection ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_bytes: Option<u64>,
+}
+impl AttemptTimings {
+    pub(crate) fn valid(&self) -> bool {
+        matches!(
+            self.cache.as_str(),
+            "none" | "off" | "hit" | "miss" | "bypass"
+        ) && self.bundle_bytes <= BLOB_CAP
+            && [
+                self.fetch_ms,
+                self.hash_ms,
+                self.clone_ms,
+                self.checkout_ms,
+                self.verify_ms,
+            ]
+            .iter()
+            .all(|n| *n <= 1 << 40)
+            && [self.run_ms, self.collect_ms]
+                .iter()
+                .flatten()
+                .all(|n| *n <= 1 << 40)
+            && self.artifact_bytes.is_none_or(|n| n <= 1 << 55)
+            && (self.collect_ms.is_none() || self.run_ms.is_some())
+            && (self.artifact_bytes.is_none() || self.collect_ms.is_some())
+    }
+    pub(crate) fn valid_for(&self, outcome: Option<&str>) -> bool {
+        self.valid()
+            && match outcome {
+                Some("could_not_run") => self.run_ms.is_none() && self.collect_ms.is_none(),
+                Some("succeeded" | "failed" | "aborted") => true,
+                _ => false,
+            }
+    }
+}
 /// One attempt in a job's history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -371,6 +438,9 @@ pub struct Attempt {
     /// Governed peaks, absent unless a governed payload spawned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peaks: Option<Peaks>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Typed phase timings, once known.
+    pub timings: Option<AttemptTimings>,
 }
 
 /// One returned declared artifact.
@@ -730,6 +800,7 @@ pub fn validate_job(j: &Job) -> Result<(), String> {
                 !matches!(a.outcome.as_deref(), Some("succeeded" | "failed" | "aborted"))
                     || !p.valid()
             })
+            || a.timings.as_ref().is_some_and(|t| !t.valid_for(a.outcome.as_deref()))
         {
             return Err(bad(&format!("job {} attempt {}", j.id, a.generation)));
         }
@@ -1513,7 +1584,7 @@ mod tests {
         assert!(serde_json::to_string(&host)
             .unwrap()
             .contains(r#""network":"host""#));
-        assert_eq!(WIRE, "farmd/wire/v3");
+        assert_eq!(WIRE, "farmd/wire/v4");
         let a: Attempt = serde_json::from_str(r#"{"worker":"w","generation":1,"lease_expires_ms":0,"started_ms":0,"outcome":null,"reason":null}"#).unwrap();
         assert!(a.peaks.is_none() && !serde_json::to_string(&a).unwrap().contains("peaks"));
         // A counter the kernel didn't offer stays absent, never null
@@ -1574,5 +1645,26 @@ mod tests {
             })
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn attempt_timings_round_trip_and_old_records_read() {
+        let old: Attempt = serde_json::from_str(r#"{"worker":"w","generation":1,"lease_expires_ms":0,"started_ms":0,"outcome":null,"reason":null}"#).unwrap();
+        assert!(old.timings.is_none());
+        assert!(!serde_json::to_string(&old).unwrap().contains("timings"));
+        let mut a = old;
+        a.timings = Some(AttemptTimings {
+            cache: "miss".into(),
+            bundle_bytes: 3,
+            fetch_ms: 4,
+            hash_ms: 5,
+            clone_ms: 6,
+            checkout_ms: 7,
+            verify_ms: 8,
+            run_ms: Some(9),
+            collect_ms: Some(10),
+            artifact_bytes: Some(11),
+        });
+        let back: Attempt = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(back.timings.unwrap().artifact_bytes, Some(11));
     }
 }

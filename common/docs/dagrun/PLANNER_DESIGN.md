@@ -609,3 +609,41 @@ Load-bearing citations; web-confirmed where noted.
   `apply_plan_to_config`.
 
 The behavioral differential supplies the cross-implementation contract for this map.
+
+## Communication costs, once steps can leave the machine
+
+HEFT prices an edge as latency plus data over bandwidth, then inserts each
+task where that price leaves the earliest finish. MCPA adds concurrency
+awareness once a task's own width can change. Neither algorithm helps until
+the graph names separable data, so our validation graph now declares the
+three Rust adapter bundles that Python shards actually consume. The numbers
+below came from real producer runs on 2026-12-16 at `cd6f8ccce473`, before the version-2 manifest learned its cache indexes, so they price the scale rather than today's exact bundle and want remeasuring when an adapter moves materially; each bundle holds only
+executables and a hash manifest, while the comparison tree is the private
+Cargo target nobody should ship.
+
+| Artifact | Bundle bytes | Cargo tree bytes | Consumers |
+|---|---:|---:|---:|
+| agentctl-adapters | 43,401,853 | 477,142,085 | 2 |
+| wrkslotsd-adapter | 14,559,990 | 207,317,811 | 19 |
+| wrkvizd-adapter | 19,023,639 | 278,959,337 | 4 |
+
+That's 7 to 15 times less transfer than the tree, and each bundle fits
+farmd's default 64 MiB artifact cap alone. Together they're 76,985,482
+bytes, so one fused job can't return all three under that cap. At an
+illustrative 100 MB/s the data terms are only 0.15 to 0.43 seconds, which
+means startup and latency will probably decide these edges; farmd's typed
+fetch, hash, clone, checkout, verify, run and collection timings are where
+those terms must come from. Consumers keep completion deps beside artifact edges locally, so a
+partitioner must count each pair once. The shared Rust test target remains undeclared
+on purpose, because whole suites are its honest split unit.
+
+A second validation graph from consumer-a makes the same point at another
+scale. It has 277 nodes and 1,175 precedence edges, but only 173 nodes have
+measured wall time: 12,169.7 seconds in total, an 11.2-second median, and a
+1,458.6-second critical-path lower bound over eight nodes. The other 104
+nodes, all per-node CPU, and all peak memory say not measured. One node
+feeds 235 dependents and another feeds 169, so most edges plainly express
+barriers or environment order rather than a transferable artifact. An
+offline partitioner may use that graph for shape and sensitivity, but it
+mustn't price 1,175 data transfers or claim a win until artifacts, startup,
+and the missing node costs exist.

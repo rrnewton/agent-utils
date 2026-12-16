@@ -1108,7 +1108,7 @@ def _result_manifests_from(value: object, where: str) -> list[ResultManifest] | 
     return manifests
 
 #: Every key a ``publishes[]`` entry may carry. Closed like the step object.
-PUBLISHES_KEYS: frozenset[str] = frozenset({"name", "path"})
+PUBLISHES_KEYS: frozenset[str] = frozenset({"name", "path", "measured_bytes"})
 #: Every key an ``artifact_deps[]`` entry may carry. Closed like the step object.
 ARTIFACT_DEPS_KEYS: frozenset[str] = frozenset({"step", "artifact"})
 
@@ -1123,10 +1123,14 @@ def _publishes_from(value: object, where: str) -> list[PublishedArtifact]:
         item_where = f"{where}[{index}]"
         obj = _as_obj(item, item_where)
         _refuse_unknown_keys(obj, PUBLISHES_KEYS, item_where)
+        measured = _opt_int_or_none(obj, "measured_bytes")
+        if measured is not None and measured <= 0:
+            raise DagJsonError(f"{item_where}.measured_bytes: must be positive")
         out.append(
             PublishedArtifact(
                 name=_req_str(obj, "name", item_where),
                 path=_opt_str_or_none(obj, "path"),
+                measured_bytes=measured,
             )
         )
     return out
@@ -1512,11 +1516,15 @@ def _step_to_json(step: Step) -> dict[str, object]:
         obj["fail_fast_family"] = step.fail_fast_family
     if step.publishes:
         obj["publishes"] = [
-            (
-                {"name": artifact.name, "path": artifact.path}
-                if artifact.path is not None
-                else {"name": artifact.name}
-            )
+            {
+                "name": artifact.name,
+                **({"path": artifact.path} if artifact.path is not None else {}),
+                **(
+                    {"measured_bytes": artifact.measured_bytes}
+                    if artifact.measured_bytes is not None
+                    else {}
+                ),
+            }
             for artifact in step.publishes
         ]
     if step.artifact_deps:

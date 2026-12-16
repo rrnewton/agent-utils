@@ -964,10 +964,12 @@ reason, success and setup failure alike: `setup cache=hit bytes=103365796
 fetch=0ms hash=..ms clone=..ms checkout=..ms verify=..ms`, where the cache
 word is `none`, `off`, `hit`, `miss`, or `bypass`, `fetch` includes any
 single-flight wait for a concurrent attempt fetching the same bundle, and
-`hash` is every SHA-256 pass setup made. It is a string in the reason, not a
-structured wire or record field. Timings are always on, so a worker with the
-cache off is the baseline and flipping one config key on the same binary is
-the comparison; clone is usually the larger phase, and no checkout or bare
+`hash` is every SHA-256 pass setup made. The same figures also ride as
+bounded `attempts[].timings`, with run and collection absent until those
+phases happen; refusals keep none and HTCondor returns no
+timings. Timings are always on, so a worker with the cache off is
+the baseline and flipping one config key on the same binary is the
+comparison; clone is usually the larger phase, and no checkout or bare
 cache exists yet.
 
 `bundle_cache_bytes` (default 0 = off, at most `disk_bytes`) is a
@@ -1565,7 +1567,7 @@ demo, and every gap are in common/docs/farmd/HTCONDOR.md.
 ## Wire, and what is not claimed
 
 One request per connection: a small single-line strict JSON header
-(`farmd/wire/v3`, at most 64 KiB, verb, token, body/blob lengths and blob
+(`farmd/wire/v4`, at most 64 KiB, verb, token, body/blob lengths and blob
 SHA-256), then the JSON body, then raw blob bytes; the response has the
 same framing, so no record rides inside a header. `queue` paginates at
 most 100 rows and 8 MiB of serialized rows per page; the CLI follows
@@ -1577,17 +1579,18 @@ above), and `have-blob` (reference-wire
 submit have/want: own stored inputs only, hash re-proved server-side). Transport stays separate from transactions so
 the same verbs can later serve over stdio behind an SSH forced command.
 Malformed, oversize, or hash-mismatched input is refused before its
-transaction (an expired-lease sweep may still run). v3 breaks v2 on
-purpose, as v2 broke v1 over millicores, network modes, governor
-advertisements, and refusal reports: a governed report and the record
-it lands in carry strict-schema `peaks` that a v2 peer cannot parse.
+transaction (an expired-lease sweep may still run). v4 breaks v3 on
+purpose, as v3 broke v2 over strict-schema `peaks` and v2 broke v1
+over millicores, network modes, governor advertisements, and refusal
+reports: a report and the record it lands in now also carry
+strict-schema `timings` that a v3 peer cannot parse.
 A mixed pair therefore refuses by schema at the handshake, instead of
 claiming work, running it, and losing the terminal report to a field
 nobody could read; upgrade the server, the workers, and the clients
 together. The new binary reads old records, and default fields skip
 serializing, so a retained v1 idempotency key still hashes its
-identical body. The other direction doesn't hold — once a governed
-result with peaks has landed, an old binary can't read that state, so
+identical body. The other direction doesn't hold — once a result
+with timings has landed, an old binary can't read that state, so
 rollback needs the pre-upgrade state copy.
 
 Named gaps: static worker capacity/profiles are advertised, not bound at

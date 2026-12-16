@@ -23,6 +23,11 @@ steps:
     job: build-rust
     desc: agentctl Rust adapter executables the agentctl Python shards compare against
     cmd: python3 py/tests/rust_binary.py
+    # Measured 2026-12-16 at cd6f8ccce473; remeasure when the adapter moves materially.
+    publishes:
+      - name: agentctl-adapters
+        path: rs/target/validation-artifacts/agentctl-adapters
+        measured_bytes: 43401853
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, component-agentctl]
     timeout: 14400
@@ -38,6 +43,9 @@ steps:
     desc: agentctl Python tests, shard 1 of 2
     cmd: python3 scripts/run_component_tests.py --component agentctl --shard 0/2 -- -q
     deps: [agentctl.build-rust]
+    artifact_deps:
+      - step: agentctl.build-rust
+        artifact: agentctl-adapters
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-agentctl]
     timeout: 14400
@@ -56,6 +64,9 @@ steps:
     desc: agentctl Python tests, shard 2 of 2
     cmd: python3 scripts/run_component_tests.py --component agentctl --shard 1/2 -- -q
     deps: [agentctl.build-rust]
+    artifact_deps:
+      - step: agentctl.build-rust
+        artifact: agentctl-adapters
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-agentctl]
     timeout: 14400
@@ -410,6 +421,11 @@ steps:
     job: build-rust
     desc: wrkslots Rust adapter executable the wrkslots Python shards compare against
     cmd: python3 py/wrkslots/tests/rust_binary.py
+    # Measured 2026-12-16 at cd6f8ccce473; remeasure when the adapter moves materially.
+    publishes:
+      - name: wrkslotsd-adapter
+        path: rs/target/validation-artifacts/wrkslotsd-adapter
+        measured_bytes: 14559990
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, component-wrkslots]
     timeout: 14400
@@ -446,6 +462,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 0/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -470,6 +489,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 1/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -489,6 +511,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 2/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -508,6 +533,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 3/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -533,6 +561,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 4/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -552,6 +583,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 5/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -571,6 +605,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 6/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -590,6 +627,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 7/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -614,6 +654,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 8/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -633,6 +676,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 9/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -652,6 +698,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 10/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -671,6 +720,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 11/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -690,6 +742,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 12/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -709,6 +764,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 13/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -728,6 +786,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 14/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -747,6 +808,9 @@ steps:
       else exec scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 15/16 --
       -q -m 'not ordinary_environment'; fi
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-python-namespace-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -758,6 +822,9 @@ steps:
     desc: wrkslots non-lifecycle Python tests that need host-visible processes or the initial user namespace (ordinary_environment), shard 1 of 3
     cmd: scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 0/3 -- -q -m ordinary_environment
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -774,6 +841,9 @@ steps:
     desc: wrkslots non-lifecycle Python tests that need host-visible processes or the initial user namespace (ordinary_environment), shard 2 of 3
     cmd: scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 1/3 -- -q -m ordinary_environment
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -790,6 +860,9 @@ steps:
     desc: wrkslots non-lifecycle Python tests that need host-visible processes or the initial user namespace (ordinary_environment), shard 3 of 3
     cmd: scripts/with-private-tmp --host-temp python3 scripts/run_component_tests.py --component wrkslots --shard 2/3 -- -q -m ordinary_environment
     deps: [wrkslots.build-rust]
+    artifact_deps:
+      - step: wrkslots.build-rust
+        artifact: wrkslotsd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkslots]
     timeout: 19200
@@ -812,6 +885,11 @@ steps:
     job: build-rust
     desc: wrkviz Rust edition executable the wrkviz Python shards compare against
     cmd: python3 py/tests/wrkviz_rust_binary.py
+    # Measured 2026-12-16 at cd6f8ccce473; remeasure when the adapter moves materially.
+    publishes:
+      - name: wrkvizd-adapter
+        path: rs/target/validation-artifacts/wrkvizd-adapter
+        measured_bytes: 19023639
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, component-wrkviz]
     timeout: 14400
@@ -831,6 +909,9 @@ steps:
     desc: wrkviz Python tests, shard 1 of 4
     cmd: python3 scripts/run_component_tests.py --component wrkviz --shard 0/4 -- -q
     deps: [wrkviz.build-rust]
+    artifact_deps:
+      - step: wrkviz.build-rust
+        artifact: wrkvizd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkviz]
     timeout: 14400
@@ -842,6 +923,9 @@ steps:
     desc: wrkviz Python tests, shard 2 of 4
     cmd: python3 scripts/run_component_tests.py --component wrkviz --shard 1/4 -- -q
     deps: [wrkviz.build-rust]
+    artifact_deps:
+      - step: wrkviz.build-rust
+        artifact: wrkvizd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkviz]
     timeout: 14400
@@ -853,6 +937,9 @@ steps:
     desc: wrkviz Python tests, shard 3 of 4
     cmd: python3 scripts/run_component_tests.py --component wrkviz --shard 2/4 -- -q
     deps: [wrkviz.build-rust]
+    artifact_deps:
+      - step: wrkviz.build-rust
+        artifact: wrkvizd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkviz]
     timeout: 14400
@@ -864,6 +951,9 @@ steps:
     desc: wrkviz Python tests, shard 4 of 4
     cmd: python3 scripts/run_component_tests.py --component wrkviz --shard 3/4 -- -q
     deps: [wrkviz.build-rust]
+    artifact_deps:
+      - step: wrkviz.build-rust
+        artifact: wrkvizd-adapter
     jobs_flag: ""
     labels: [validation-workspace, validation-python-component-tests, validation-pytest-shards, component-wrkviz]
     timeout: 14400

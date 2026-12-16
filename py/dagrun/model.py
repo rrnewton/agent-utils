@@ -289,6 +289,9 @@ class PublishedArtifact:
 
     name: str
     path: str | None = None
+    # Bytes measured on a real producer output. A partitioner prices
+    # transfer from this; None means nobody measured it yet.
+    measured_bytes: int | None = None
 
 
 @dataclass(frozen=True)

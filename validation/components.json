@@ -479,7 +479,8 @@
     },
     "validation-adapters": {
       "source_prefixes": [
-        "py/tests/adapter_cache.py"
+        "py/tests/adapter_cache.py",
+        "py/tests/artifact_bundle.py"
       ],
       "reverse_dependencies": [
         "agentctl",
@@ -487,7 +488,8 @@
         "wrkviz"
       ],
       "test_files": [
-        "py/tests/test_adapter_cache.py"
+        "py/tests/test_adapter_cache.py",
+        "py/tests/test_artifact_bundle.py"
       ]
     },
     "wrkslots": {

@@ -23,7 +23,11 @@ Older changes are in the git history. If your team went down, start with the
 **wrkslots**
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).
 
+**dagrun**
+- dagrun 0.16.0: published artifacts can carry measured bytes, and validation adapter bundles declare theirs across 25 edges (#3114 distributed-dag-partitioning).
+
 **farmd**
+- farmd 0.24.0: attempts carry bounded typed phase timings for partitioning, with absence kept distinct from zero and refusals carrying none; breaking `farmd/wire/v4`, so server, workers and clients upgrade together (#3114 distributed-dag-partitioning).
 - farmd 0.23.0: trusted governed profiles may delegate the payload cgroup for nested cases, beside unconfined seccomp and system paths; schema v6, sandbox 9, and a live governed job still owes proof (#3113 farmd-seccomp-field).
 - farmd 0.22.0: governed attempts that spawned carry memory and pids high-water marks plus cumulative CPU for sizing, read before collection; breaking `farmd/wire/v3`, so server, workers and clients upgrade together (#3113 farmd-seccomp-field).
 - farmd 0.21.0: trusted profiles may unconfine system paths so fresh sysfs mounts; schema v5, sandbox 8 (#3113 farmd-seccomp-field).

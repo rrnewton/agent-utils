@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.16.0] - 2026-12-16
+
+### Added
+
+- Published artifacts can carry measured bytes for transfer pricing (#3114 distributed-dag-partitioning).
+
 ## [0.15.1] - 2026-12-14
 
 ### Added

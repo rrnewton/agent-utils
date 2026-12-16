@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.0] - 2026-12-16
+
+### Added
+
+- Attempt records carry bounded typed phase timings beside the human
+  reason (#3114 distributed-dag-partitioning). Refusals keep none,
+  setup failures keep setup only, and HTCondor returns no timings.
+- **Breaking:** `farmd/wire/v4`. Timings are a strict-schema field in
+  reports and records on top of v3's peaks, which had already landed,
+  so a mixed pair refuses by schema rather than running work whose
+  terminal report nobody can read. Upgrade server, workers, and
+  clients together; rollback past a timings-bearing record needs the
+  pre-upgrade state copy.
+
 ## [0.23.0] - 2026-12-16
 
 ### Added

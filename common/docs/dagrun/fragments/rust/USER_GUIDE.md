@@ -9,7 +9,7 @@ use, declare the dependency; the crate and its import name are the same word:
 
 ```toml
 [dependencies]
-dagrun = "0.15"
+dagrun = "0.16"
 ```
 
 ```rust

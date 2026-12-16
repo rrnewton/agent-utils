@@ -16,7 +16,7 @@ use, declare the dependency; the crate and its import name are the same word:
 
 ```toml
 [dependencies]
-dagrun = "0.15"
+dagrun = "0.16"
 ```
 
 ```rust
@@ -311,9 +311,11 @@ steps:
       - {step: build.workspace_compile, artifact: app-bin}
 ```
 
-`publishes[].path` is advisory documentation; the signal, not filesystem
-polling of `path`, is the release condition, because a path can exist
-half-written and only the producer knows when it is complete and immutable.
+`publishes[].measured_bytes` may record bytes measured on a real producer
+output, so a partitioner can price transfer without guessing. It doesn't
+bound or verify the artifact. `publishes[].path` is advisory
+documentation; the signal, not filesystem polling of `path`, is the
+release condition, because a path can exist half-written and only the producer knows when it is complete and immutable.
 
 The runner creates a per-run directory, passes it to every step as
 `DAGRUN_ARTIFACT_READY_DIR`, and the producer signals by atomically renaming

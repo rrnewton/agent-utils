@@ -11,7 +11,7 @@ use dagrun_model::ascii::{to_ascii, to_ascii_groups};
 use dagrun_model::env::STEP_STARTED_MONOTONIC_NS_ENV;
 use dagrun_model::model::Step;
 use dagrun_model::{
-    apply_passthrough_args, dag_from_json, monotonic_now_ns, select_steps_by_labels,
+    apply_passthrough_args, dag_from_json, dag_to_json, monotonic_now_ns, select_steps_by_labels,
     select_steps_by_tags, ARGS_PLACEHOLDER,
 };
 
@@ -77,7 +77,7 @@ fn selected_step_includes_its_artifact_producer() {
             {"group":"e2e","job":"run","cmd":"true",
              "artifact_deps":[{"step":"build.app","artifact":"app-bin"}]},
             {"group":"build","job":"app","cmd":"true",
-             "publishes":[{"name":"app-bin","path":"target/app"}]},
+             "publishes":[{"name":"app-bin","path":"target/app","measured_bytes":1234}]},
             {"group":"other","job":"unrelated","cmd":"true"}
         ]}"#,
     )
@@ -90,6 +90,14 @@ fn selected_step_includes_its_artifact_producer() {
     assert_eq!(tags(&selected), ["e2e.run", "build.app"]);
     // Untagged selection is unchanged: the producer alone selects
     // neither its consumer nor the unrelated step.
+    assert_eq!(cfg.steps[1].publishes[0].measured_bytes, Some(1234));
+    assert_eq!(
+        dag_from_json(&dag_to_json(&cfg)).unwrap().steps[1].publishes[0].measured_bytes,
+        Some(1234)
+    );
+    assert!(dag_from_json(
+        r#"{"steps":[{"group":"b","job":"a","cmd":"true","publishes":[{"name":"x","measured_bytes":0}]}]}"#
+    ).unwrap_err().to_string().contains("measured_bytes: must be positive"));
     let producer_only = select_steps_by_tags(&cfg, &["build.app".to_string()], false).unwrap();
     assert_eq!(tags(&producer_only), ["build.app"]);
 }

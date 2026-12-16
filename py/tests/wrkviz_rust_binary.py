@@ -33,11 +33,23 @@ from pathlib import Path
 
 if __package__ in (None, ""):  # run as a script: put py/ on the path for the cache module
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tests import adapter_cache  # noqa: E402
+from tests import adapter_cache, artifact_bundle  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TARGET_DIR = REPO_ROOT / "rs" / "target" / "validation-adapters" / "wrkviz"
+
+
+def _spec(env: dict[str, str] | None = None) -> adapter_cache.Spec:
+    env = dict(os.environ if env is None else env)
+    env["CARGO_BUILD_JOBS"] = "2"
+    return adapter_cache.Spec(
+        name="wrkvizd",
+        packages=("wrkviz",),
+        binaries=("wrkvizd",),
+        cargo_args=("build", "--release", "--locked", "-p", "wrkviz", "--bin", "wrkvizd"),
+        env=env,
+    )
 
 
 @functools.cache
@@ -45,13 +57,10 @@ def rust_wrkvizd() -> Path:
     """Return this process's release ``wrkvizd``, cached or freshly built, or fail the build."""
     env = dict(os.environ)
     env["CARGO_BUILD_JOBS"] = "2"
-    spec = adapter_cache.Spec(
-        name="wrkvizd",
-        packages=("wrkviz",),
-        binaries=("wrkvizd",),
-        cargo_args=("build", "--release", "--locked", "-p", "wrkviz", "--bin", "wrkvizd"),
-        env=env,
-    )
+    spec = _spec(env)
+    restored = artifact_bundle.restore("wrkvizd-adapter", spec, TARGET_DIR)
+    if restored is not None:
+        return next(iter(restored.values()))
     built = adapter_cache.fetch_or_build(spec, lambda: {"wrkvizd": _cargo_build(env)}, TARGET_DIR)
     return built["wrkvizd"]
 
@@ -103,6 +112,11 @@ def main() -> int:
         sys.stderr.write(error.stderr or "")
         print(f"wrkviz_rust_binary: Cargo exited {error.returncode}", file=sys.stderr)
         return 1
+    bundle = artifact_bundle.export(
+        "wrkvizd-adapter", [(_spec(), {"wrkvizd": executable})], TARGET_DIR
+    )
+    if bundle is not None:
+        print(bundle, flush=True)
     print(executable, flush=True)
     # Last, so the DAG step's summary line shows the cache outcome and the cache size.
     print(adapter_cache.summary(), flush=True)

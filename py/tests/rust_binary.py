@@ -29,7 +29,7 @@ from pathlib import Path
 
 if __package__ in (None, ""):  # run as a script: put py/ on the path for the cache module
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tests import adapter_cache  # noqa: E402
+from tests import adapter_cache, artifact_bundle  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,19 +42,20 @@ def _build(
     # Bound Cargo's job parallelism (#883), as in the wrkslots helper.
     build_env = dict(os.environ if env is None else env)
     build_env["CARGO_BUILD_JOBS"] = "2"
-    spec = adapter_cache.Spec(
-        name="-".join(packages),
-        packages=tuple(packages),
-        binaries=tuple(binaries),
-        cargo_args=(
-            "build", "--release", "--locked",
-            *[item for package in packages for item in ("-p", package)],
-        ),
-        env=build_env,
-    )
-    return adapter_cache.fetch_or_build(
+    spec = _spec(packages, binaries, build_env)
+    return artifact_bundle.restore("agentctl-adapters", spec, TARGET_DIR) or adapter_cache.fetch_or_build(
         spec, lambda: _cargo_build(packages, binaries, build_env), TARGET_DIR
     )
+
+
+def _spec(packages: list[str], binaries: list[str], env: dict[str, str] | None = None) -> adapter_cache.Spec:
+    build_env = dict(os.environ if env is None else env)
+    build_env["CARGO_BUILD_JOBS"] = "2"
+    return adapter_cache.Spec(
+        name="-".join(packages), packages=tuple(packages), binaries=tuple(binaries),
+        cargo_args=("build", "--release", "--locked",
+                    *[item for package in packages for item in ("-p", package)]),
+        env=build_env)
 
 
 def _cargo_build(
@@ -99,17 +100,17 @@ def rust_agentctl() -> Path:
     return _build(["agentctl"], ["agentctl"])["agentctl"]
 
 
+def _fake_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env.update({"CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
+                "CARGO_PROFILE_TEST_DEBUG": "line-tables-only", "CARGO_INCREMENTAL": "0"})
+    return env
+
+
 @functools.cache
 def rust_agentctl_with_fake() -> tuple[Path, Path]:
     """The launch differential's agentctl and fake-plugin binaries, built once."""
-    env = dict(os.environ)
-    env.update(
-        {
-            "CARGO_PROFILE_DEV_DEBUG": "line-tables-only",
-            "CARGO_PROFILE_TEST_DEBUG": "line-tables-only",
-            "CARGO_INCREMENTAL": "0",
-        }
-    )
+    env = _fake_env()
     built = _build(
         ["agentctl", "chat-subscription-fake"],
         ["agentctl", "chat-subscription-fake-plugin"],
@@ -122,6 +123,13 @@ def main() -> int:
     """Build every adapter executable above and print where each one is."""
     try:
         agentctl = rust_agentctl()
+        # Merge and stay quiet: the fake build below overwrites this
+        # binary's path, so plain copies out first, but a delivered
+        # fake spec must survive for that build to restore, and nobody
+        # may be released until the complete bundle signals.
+        plain = artifact_bundle.export("agentctl-adapters",
+            [(_spec(["agentctl"], ["agentctl"]), {"agentctl": agentctl})],
+            TARGET_DIR, merge=True, signal=False)
         launch_agentctl, fake_plugin = rust_agentctl_with_fake()
     except subprocess.CalledProcessError as error:
         # The build captures Cargo's output; a DAG step must still show why it failed.
@@ -138,6 +146,14 @@ def main() -> int:
         sys.stderr.write(error.stderr or "")
         print(f"rust_binary: Cargo exited {error.returncode}", file=sys.stderr)
         return 1
+    # A declined plain export leaves nothing complete to signal.
+    bundle = None if plain is None else artifact_bundle.export("agentctl-adapters", [(
+        _spec(["agentctl", "chat-subscription-fake"],
+              ["agentctl", "chat-subscription-fake-plugin"], _fake_env()),
+        {"agentctl": launch_agentctl, "chat-subscription-fake-plugin": fake_plugin})],
+        TARGET_DIR, merge=True)
+    if bundle is not None:
+        print(bundle, flush=True)
     for executable in (agentctl, launch_agentctl, fake_plugin):
         print(executable, flush=True)
     # Last, so the DAG step's summary line shows each build's cache outcome and the cache size.
