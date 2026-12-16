@@ -7,7 +7,7 @@ labels:
 - farmd
 - agent-teams
 created_at: 2026-12-16T19:45:00Z
-updated_at: 2026-12-16T19:45:00Z
+updated_at: 2026-12-16T20:33:40Z
 ---
 
 # Description
@@ -74,3 +74,21 @@ records, `safe_id`, and the Ed25519 dependency already live there.
   takes tier from the registration with classification before warmth.
 - [ ] The restricted-key durability soak runs against a pass bar written
   down first, and a daemon is built only for the failure classes it fixes.
+
+# Notes
+
+The contract slice is done and the cold review's one hole is closed in
+farmd 0.24.2: validation judges the key-history shape, not just the live
+counts, so terminal keys come first, then at most an active key, then at
+most a pending one. A revoked key after an active one no longer passes
+and takes work. The wiring checkboxes above are what remains, and the
+record shouldn't be read as complete when they start — the adapter owns
+revisions, deregistration tombstones, and tier changes, and it must make
+a signed registration fact the only way into a record rather than leaving
+plain account and tier values beside the checked identity constructors.
+
+Assembly has one named hazard. A 63-line registration sketch on another
+branch creates the same `rs/farmd/src/registration.rs` with a different
+tier vocabulary. Whoever assembles that branch should drop the sketch
+rather than merge the two files, because two tier enums is exactly what
+the plan says not to build.

@@ -113,7 +113,8 @@ pub struct MachineRegistration {
     pub name: String,
     /// Which data may travel here, from the signed registration fact.
     pub tier: DataTier,
-    /// Key history, oldest first: at most one active, at most one pending.
+    /// Key history, oldest first: terminal keys, then at most one
+    /// active key, then at most one pending key.
     pub keys: Vec<WorkerKey>,
 }
 
@@ -392,7 +393,13 @@ impl MachineRegistration {
 
     /// Semantic validation for a stored or received record. The shape
     /// alone can't say that fingerprints match their keys or that the
-    /// history holds one live key, so this re-derives both.
+    /// history is one the transitions can reach, so this re-derives
+    /// both. Counting live keys isn't enough there: revocation drops
+    /// the active key with the pending one and proof supersedes the
+    /// old key in the same write, so a revoked key after an active
+    /// one, or an active one after a pending one, is a history no
+    /// transition produces — and the first of those would still take
+    /// work if it passed.
     pub fn validate(&self) -> Result<(), String> {
         let bad = |why: &str| format!("corrupt-record: machine registration {why}");
         if self.schema != REGISTRATION_SCHEMA
@@ -408,6 +415,22 @@ impl MachineRegistration {
         let count = |state: KeyState| self.keys.iter().filter(|k| k.state == state).count();
         if count(KeyState::Active) > 1 || count(KeyState::PendingProof) > 1 {
             return Err(bad("more than one active or pending key"));
+        }
+        // Terminal keys first, then the active key, then the pending
+        // one: staging appends the only pending key, proof turns the
+        // active key terminal as the pending one activates, and
+        // revocation ends every live key at once.
+        let rank = |state: KeyState| match state {
+            KeyState::Superseded | KeyState::Revoked => 0,
+            KeyState::Active => 1,
+            KeyState::PendingProof => 2,
+        };
+        if self
+            .keys
+            .windows(2)
+            .any(|pair| rank(pair[0].state) > rank(pair[1].state))
+        {
+            return Err(bad("key history shape"));
         }
         let mut fingerprints = BTreeSet::new();
         let mut previous_added = 0;

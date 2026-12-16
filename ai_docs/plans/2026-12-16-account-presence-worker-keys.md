@@ -459,7 +459,11 @@ the old private key. At most one key is active and at most one is
 pending at any moment, because a registration with two live keys is a
 registration nobody can revoke with confidence, and the transition
 functions in the typed contract refuse the states that would get
-there. History stays in the record, since "which key held this machine
+there. Validation of a stored record judges the shape as well as the
+counts — terminal keys first, then at most an active key, then at most
+a pending one — because a revoked key after an active one is a history
+no transition produces, and it would otherwise still take work.
+History stays in the record, since "which key held this machine
 in March" is exactly the question an incident asks.
 
 Revocation is the opposite shape: immediate, and allowed to break
@@ -543,7 +547,14 @@ state is the clean boundary for it, since token records, worker records,
 follows the manifest module's precedent of settling a pure contract
 before wiring it. It should also be the only registration contract:
 when the transfer crate moves to a shared library, its boundary fact
-comes from this record rather than from a second tier enum.
+comes from this record rather than from a second tier enum. The record
+isn't complete on its own, though. It carries no deregistration
+tombstone, revision, or tier-change transition, and the adapter owns
+those. The adapter must also make a signed registration fact the only
+way into a record: `VerifiedIdentity` has private fields and checked
+constructors, but nothing consumes it yet, while
+`MachineRegistration::new` still takes an account ID and a tier as
+plain values, and that side door shouldn't survive wiring.
 
 The wiring then goes in an order where each step is useful alone:
 

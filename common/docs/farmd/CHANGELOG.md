@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.25.3] - 2026-12-16
+
+### Fixed
+
+- The unwired registration contract refuses key histories no transition
+  can reach (#3130 account-presence). Validation counted live keys but
+  didn't judge their order, so a revoked key after an active one passed
+  and still took work; it now requires terminal keys first, then at most
+  an active key, then at most a pending one. Nothing calls the contract
+  yet, so the wire, records, and every command behave exactly as they did.
+
+## [0.24.1] - 2026-12-16
 ## [0.25.2] - 2026-12-16
 
 ### Added

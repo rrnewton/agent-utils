@@ -219,6 +219,32 @@ fn stored_records_that_lie_about_keys_or_liveness_refuse() {
     record.keys[0].proved_ms = Some(1_100);
     cases.push(("pending with proof", record));
 
+    // Histories no transition can reach (#3130 review). Revocation
+    // drops the active key with the pending one, so a revoked key
+    // after an active one would otherwise still take work.
+    let mut record = active();
+    record.stage_key(KEY_B, 2_000).unwrap();
+    record.keys[1].state = KeyState::Revoked;
+    record.keys[1].ended_ms = Some(2_100);
+    assert!(record.can_take_work(), "the lie this case exists for");
+    cases.push(("revoked after active", record));
+
+    let mut record = active();
+    record.stage_key(KEY_B, 2_000).unwrap();
+    record.keys[0].state = KeyState::PendingProof;
+    record.keys[0].proved_ms = None;
+    record.keys[1].state = KeyState::Active;
+    record.keys[1].proved_ms = Some(2_100);
+    cases.push(("pending before active", record));
+
+    let mut record = active();
+    record.stage_key(KEY_B, 2_000).unwrap();
+    record.keys[0].state = KeyState::PendingProof;
+    record.keys[0].proved_ms = None;
+    record.keys[1].state = KeyState::Revoked;
+    record.keys[1].ended_ms = Some(2_100);
+    cases.push(("revoked after pending", record));
+
     let mut record = active();
     record.keys[0].public_key = format!("{KEY_A} comment");
     cases.push(("non-canonical stored key", record));
