@@ -3040,18 +3040,63 @@ fn planted_settled_config_cannot_undo_the_profile() {
     assert_eq!(containers_left(&storage), "");
 }
 
+const IDENTITY_TMPDIR_CHILD: &str = "FARMD_IDENTITY_TMPDIR_TEST_CHILD";
+
+/// Run one identity test again in a child whose `TMPDIR` the caller
+/// chose. `TMPDIR` is process environment, and this suite's own is
+/// the private run root at mode 700 (#2383 private-run-tmpdir) --
+/// exactly the ancestry an identity refuses -- so a test that needs
+/// a traversable one, or a particular private one, can't get it by
+/// mutating the environment its neighbours share.
+fn run_identity_child(test: &str, tmpdir: &Path) {
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(IDENTITY_TMPDIR_CHILD, "1")
+        .env("TMPDIR", tmpdir)
+        .output()
+        .unwrap();
+    let text = text_of(&out);
+    println!("{text}");
+    assert!(
+        out.status.success() && text.contains(test) && text.contains("1 passed"),
+        "{test} in its TMPDIR child: {text}"
+    );
+}
+
 /// The subordinate identity as argv (#3112 farmd-executor-idmap): the
 /// generator's mapping exactly, caps sorted after the drop, /build as
-/// one bind, the writable root named rather than omitted, and the
+/// one kernel tmpfs flag, the writable root named rather than omitted, and the
 /// same isolation flags the plain governed run carries. Default
 /// Podman argv moved once in sandbox 3 for those flags, which the
 /// device test's exact vector pins; the record didn't move. The
-/// range probe reads this host's files, so a box without the ranges
+/// host probe reads this box's range files, so a box without the ranges
 /// skips by name; the in-container mapping is a disposable live
 /// proof, not this test.
 #[test]
 fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
     if !amd64() {
+        return;
+    }
+    if std::env::var_os(IDENTITY_TMPDIR_CHILD).is_none() {
+        // One small traversable directory under /tmp, for the reason
+        // the unit probe test names: the private run root can't be
+        // the positive case. The child's whole farm lives in it and
+        // this removes it afterwards.
+        let scratch = Path::new("/tmp").join(format!(
+            "farmd-identity-argv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&scratch).unwrap();
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_identity_child(
+            "identity_argv_is_the_subordinate_mapping_and_default_is_unchanged",
+            &scratch,
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
         return;
     }
     let identity = farmd::executor::Identity {
@@ -3115,7 +3160,7 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
     assert!(
         !plain.iter().any(|x| x.starts_with("--uidmap")
             || x.starts_with("--cap-add")
-            || x.contains(":/build:")),
+            || x.contains("/build")),
         "{plain:?}"
     );
     let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
@@ -3147,8 +3192,8 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
     let attempt = dirs("id-g1");
     let mut p = plan(&ex, &attempt, true).unwrap();
     assert!(
-        attempt.join("work/build").is_dir(),
-        "farmd makes /work/build"
+        !attempt.join("work/build").exists(),
+        "farmd made a host build directory for a tmpfs"
     );
     assert!(p.program.output().unwrap().status.success());
     let runs: Vec<Vec<String>> = calls(&log)
@@ -3202,10 +3247,19 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
         ],
         "{run:?}"
     );
-    let a = std::fs::canonicalize(&attempt).unwrap();
+    // One kernel tmpfs flag, capped at the payload memory (384 MiB
+    // declared less the 128 MiB runtime reserve), with no host
+    // source and no noexec. The FUSE bind it replaces recorded
+    // permissions without enforcing them.
+    let build = "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=268435456";
+    assert!(run.iter().any(|x| x == build), "{run:?}");
     assert!(
-        run.iter()
-            .any(|x| *x == format!("{}:/build:rw,nosuid,nodev", a.join("work/build").display())),
+        !run.iter().any(|x| x.contains(":/build:")),
+        "a /build bind rode along: {run:?}"
+    );
+    assert_eq!(
+        run.iter().filter(|x| x.contains("/build")).count(),
+        1,
         "{run:?}"
     );
     for banned in [
@@ -3237,16 +3291,201 @@ fn identity_argv_is_the_subordinate_mapping_and_default_is_unchanged() {
         "writable root",
         "cap-drop ALL plus CHOWN,DAC_OVERRIDE,FOWNER,FSETID,KILL,SETGID,SETUID",
         "identity subordinate 0:1:65536 starting 0:0",
+        "and its whole ancestry carry other-execute",
         "outside the governed disk declaration",
-        "/build is the attempt's own /work/build",
+        "/build is a fresh kernel tmpfs per attempt",
+        "capped at the payload memory), spending declared memory, not declared disk",
+        "evidence has to reach /work before exit",
+        // The recorded proof's answers, in words an operator
+        // enabling the shape will actually meet.
+        "identity caveats: governed /work is FUSE-served ext4",
+        "without enforcing permissions or inheriting default ACLs and setgid groups",
+        "/work permissions aren't a boundary",
+        "while /build is kernel tmpfs, where the kernel does enforce them",
+        "keeps the granted capabilities in its bounding set, because SETPCAP isn't granted",
+        "empty effective and permitted sets under NoNewPrivs",
     ] {
         assert!(text.contains(want), "{want} in {text}");
     }
-    // A symlinked build directory is never bound through.
+    assert!(
+        text.contains(&format!("TMPDIR {:?}", std::env::var_os("TMPDIR").unwrap())),
+        "doctor didn't name the temp directory it probed: {text}"
+    );
+    // No capabilities, no residual to warn about.
+    let bare = farmd::executor::Executor {
+        capabilities: vec![],
+        ..ex.clone()
+    };
+    let (lines, healthy) = bare.doctor("boxed", "none", false, true);
+    let text = lines.join("\n");
+    assert!(healthy, "{text}");
+    assert!(
+        text.contains("the bounding set starts empty")
+            && !text.contains("keeps the granted capabilities"),
+        "{text}"
+    );
+    // A symlinked /work/build is beside the point now: nothing
+    // binds through it, and the tmpfs flag doesn't move.
     let attempt = dirs("link-g1");
     std::os::unix::fs::symlink("/etc", attempt.join("work/build")).unwrap();
-    let e = plan(&ex, &attempt, true).err().unwrap();
-    assert!(e.starts_with("build-mount-unmountable"), "{e}");
+    let mut p = plan(&ex, &attempt, true).unwrap();
+    assert!(p.program.output().unwrap().status.success());
+    assert!(
+        attempt
+            .join("work/build")
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "farmd touched the symlink"
+    );
+    // /build alone is wider than an identity, on the empty mounts'
+    // terms: ungoverned keep-id carries the same tmpfs, capped at
+    // the declaration itself where no runtime reserve comes off it.
+    let alone = farmd::executor::Executor {
+        build_mount: true,
+        ..base.clone()
+    };
+    let attempt = dirs("build-alone-g1");
+    let mut p = plan(&alone, &attempt, false).unwrap();
+    assert!(p.program.output().unwrap().status.success());
+    let run = calls(&log)
+        .into_iter()
+        .rfind(|a| a.iter().any(|x| x == "--cgroups=enabled"))
+        .unwrap();
+    assert!(run.iter().any(|x| x == "--userns=keep-id"), "{run:?}");
+    assert!(
+        run.iter()
+            .any(|x| x == "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=402653184"),
+        "{run:?}"
+    );
+    assert!(!run.iter().any(|x| x.contains(":/build:")), "{run:?}");
+}
+
+/// A mode-700 TMPDIR ancestor, which is the disposable proof's own
+/// failure (#3112 farmd-executor-idmap). Every identity variant died
+/// in crun with `Permission denied` on Podman's intermediate
+/// mountpoint while keep-id passed, and the worker reported that exit
+/// as the job's failure. The host probe names it instead: admission
+/// refuses from its snapshot (the worker unit test), each attempt's
+/// `plan` rechecks and the worker reports a plan refusal as
+/// could-not-run, and doctor can't run jobs. A plain profile on the
+/// same worker isn't touched.
+#[test]
+fn identity_private_tmpdir_refuses_by_name_and_plain_still_plans() {
+    if !amd64() {
+        return;
+    }
+    if std::env::var_os(IDENTITY_TMPDIR_CHILD).is_none() {
+        let farm = Farm::new("identitytmpdir");
+        let private = farm.dir.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let below = private.join("below");
+        std::fs::create_dir(&below).unwrap();
+        std::fs::set_permissions(&below, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run_identity_child(
+            "identity_private_tmpdir_refuses_by_name_and_plain_still_plans",
+            &below,
+        );
+        return;
+    }
+    let identity = farmd::executor::Identity {
+        size: 65_536,
+        uid: 0,
+        gid: 0,
+    };
+    match farmd::executor::probe_identity(&identity) {
+        // Ranges speak first, so a box without them has no mapping
+        // for a temp directory to spoil.
+        Err(e) if e.starts_with("identity-tmpdir-ancestry:") => {
+            assert!(e.contains("is mode 0700"), "{e}");
+        }
+        Err(e) => {
+            eprintln!("SKIP identity TMPDIR: {e}");
+            return;
+        }
+        Ok(s) => panic!("a mode-700 ancestry probed clean: {s:?}"),
+    }
+    let farm = Farm::new("identitytmpdirfake");
+    let image = format!("localhost/x@sha256:{}", "a".repeat(64));
+    let (bin, log) = fake_cli(&farm.dir, "podman", "podman-ok", &image);
+    let base = farmd::executor::Executor {
+        kind: "podman".into(),
+        image: Some(image),
+        binary: Some(bin.to_string_lossy().into_owned()),
+        pids: 128,
+        ..Default::default()
+    };
+    let dirs = |name: &str| {
+        let attempt = farm.dir.join(name);
+        for d in ["work", "checkout", "leaf"] {
+            std::fs::create_dir_all(attempt.join(d)).unwrap();
+        }
+        attempt
+    };
+    let plan = |ex: &farmd::executor::Executor, attempt: &Path| {
+        farmd::executor::plan(
+            ex,
+            &["/guest".to_string()],
+            &governed_job(384 << 20),
+            &farmd::executor::AttemptDirs {
+                attempt,
+                work: &attempt.join("work"),
+                checkout: &attempt.join("checkout"),
+            },
+            "none",
+            None,
+            Some(&farmd::executor::GovernedJob {
+                leaf: attempt.join("leaf"),
+                generation: 1,
+                exe: PathBuf::from(BIN),
+            }),
+        )
+    };
+    let ex = farmd::executor::Executor {
+        identity: Some(identity),
+        capabilities: ["CHOWN", "SETGID", "SETUID"].map(String::from).into(),
+        build_mount: true,
+        writable_rootfs: true,
+        ..base.clone()
+    };
+    // The attempt refuses by name, before any record, and the only
+    // runtime calls are preflight's: no run reached the fake CLI.
+    let attempt = dirs("id-g1");
+    let e = plan(&ex, &attempt).err().unwrap();
+    assert!(
+        e.starts_with("identity-tmpdir-ancestry:") && e.contains("intermediate mountpoint"),
+        "{e}"
+    );
+    assert!(!attempt.join("container.json").exists());
+    assert!(
+        !calls(&log)
+            .iter()
+            .any(|a| a.first().is_some_and(|x| x == "run") && a.iter().any(|x| x == "--cidfile")),
+        "a refused identity reached a run: {:?}",
+        calls(&log)
+    );
+    // Doctor says the same thing and won't call the box healthy.
+    let (lines, healthy) = ex.doctor("boxed", "none", false, true);
+    let text = lines.join("\n");
+    assert!(!healthy, "{text}");
+    assert!(
+        text.contains("identity-tmpdir-ancestry:") && text.contains(": jobs refuse"),
+        "{text}"
+    );
+    // Keep-id passed in the proof, and it still does: nobody probed
+    // a temp directory for a profile that maps the worker.
+    let attempt = dirs("plain-g1");
+    let mut p = plan(&base, &attempt).unwrap();
+    assert!(p.program.output().unwrap().status.success());
+    let run = calls(&log)
+        .into_iter()
+        .rfind(|a| a.iter().any(|x| x == "--cidfile"))
+        .unwrap();
+    assert!(run.iter().any(|x| x == "--userns=keep-id"), "{run:?}");
+    let (lines, healthy) = base.doctor("boxed", "none", false, true);
+    assert!(healthy, "{}", lines.join("\n"));
 }
 
 #[test]

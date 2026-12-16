@@ -121,9 +121,10 @@ impl WorkerConfig {
 
 /// Cached host device probes by path (#3066 farmd-device-profiles).
 type DeviceProbes = BTreeMap<String, Result<executor::DeviceSeen, String>>;
-/// Cached subordinate-range probes by mapping size (#3112
-/// farmd-executor-idmap). The size is the whole question the host
-/// files answer, so profiles that share one share a probe.
+/// Cached identity host probes by mapping size (#3112
+/// farmd-executor-idmap): the subordinate ranges and the temp
+/// directory ancestry. The size is the whole question that varies,
+/// so profiles that share one share a probe.
 type IdentityProbes = BTreeMap<u32, Result<executor::IdentitySeen, String>>;
 
 /// What one poll learned about this host, taken before admission
@@ -198,7 +199,7 @@ fn device_refusal(
 }
 /// Why this profile refuses a job over its subordinate identity, if
 /// so: the shape first, so a service keeps its own name, then the
-/// cached range probe. A missing probe refuses rather than guessing,
+/// cached host probe. A missing probe refuses rather than guessing,
 /// exactly as a missing device probe does.
 fn identity_refusal(profile: &Profile, governed: bool, probes: &HostProbes) -> Option<String> {
     executor::identity_shape_error(
@@ -567,7 +568,7 @@ struct Ctx {
     /// behaviour nobody chose. Refreshed at most every 60 s, and
     /// invalidated by a per-attempt preflight failure.
     devices: Arc<Mutex<(Option<Instant>, DeviceProbes)>>,
-    /// The subordinate ranges on the same terms, in their own cache
+    /// The identity host probes on the same terms, in their own cache
     /// so a stale one doesn't also re-open every device.
     identities: Arc<Mutex<(Option<Instant>, IdentityProbes)>>,
 }
@@ -591,8 +592,10 @@ fn probe_configured_devices(cfg: &WorkerConfig, container_host: bool) -> DeviceP
         .collect()
 }
 
-/// Probe the subordinate ranges once per configured mapping size.
-/// No identity configured means no file read and no NSS lookup at all.
+/// Probe the host once per configured mapping size: the subordinate
+/// ranges and the temp directory ancestry beside them. No identity
+/// configured means no file read and no NSS lookup at all, which is
+/// also what keeps a private `TMPDIR` from touching a plain profile.
 fn probe_configured_identities(cfg: &WorkerConfig) -> IdentityProbes {
     let mut out = IdentityProbes::new();
     for p in cfg.profiles.values() {
@@ -610,7 +613,7 @@ fn probe_configured_identities(cfg: &WorkerConfig) -> IdentityProbes {
 /// worker advertises no device label and admission refuses a device
 /// or identity job without consuming an attempt, rather than `plan`
 /// burning one could-not-run per routed job. Under a service the
-/// ranges aren't probed either, since the service would resolve them
+/// host isn't probed either, since the service would resolve the ranges
 /// itself and the shape check refuses the job by that name first.
 /// Plain profiles are untouched either way.
 ///
@@ -2601,9 +2604,10 @@ fn execute(
                 lock_recover(&ctx.devices).0 = None;
             }
             if e.starts_with("identity-") {
-                // Ranges removed after admission, on the same terms:
-                // the next poll re-reads them instead of admitting
-                // another job into the same could-not-run.
+                // Ranges removed after admission, or a temp directory
+                // ancestor closed since, on the same terms: the next
+                // poll re-probes instead of admitting another job into
+                // the same could-not-run.
                 lock_recover(&ctx.identities).0 = None;
             }
             // Plan records custody only on its success path.
@@ -3500,6 +3504,14 @@ mod tests {
             "identity-subordinate-overlap: subuid range 100000:32768 overlaps an earlier range"
                 .into(),
         ));
+        // The disposable proof's shape: ranges that cover the size
+        // beside a TMPDIR crun can't walk to. That refuses here too,
+        // rather than burning an attempt per routed job on a crun
+        // exit that reads as the job's own failure.
+        let tmpdir = probed(Err(
+            "identity-tmpdir-ancestry: \"/home/worker/.private\" is mode 0700, without other-execute"
+                .into(),
+        ));
         let service = HostProbes {
             container_host: true,
             ..Default::default()
@@ -3507,6 +3519,7 @@ mod tests {
         for (probes, why) in [
             (&short, "identity-subordinate-range"),
             (&overlap, "identity-subordinate-overlap"),
+            (&tmpdir, "identity-tmpdir-ancestry"),
             (&HostProbes::default(), "identity-unprobed"),
             // The shape speaks first under a service, whose snapshot
             // deliberately probed nothing.
@@ -3537,6 +3550,7 @@ mod tests {
         let good = probed(Ok(executor::IdentitySeen {
             uids: 65_536,
             gids: 65_536,
+            tmpdir: PathBuf::from("/tmp"),
         }));
         assert!(identity_refusal(&cfg.profiles["build"], true, &good).is_none());
         let _ = std::fs::remove_dir_all(&state);

@@ -388,12 +388,12 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v3, `SANDBOX_VERSION` 3) carries
+field. The profile manifest (schema v3, `SANDBOX_VERSION` 4) carries
 devices, capabilities, the identity, the writable root and `/build`, the
 empty mounts, whether the profile is governed, and `runtime-default` seccomp
 unconditionally, so a device profile fingerprints apart from a
-non-device one and every default fingerprint changed once; nothing
-was wired to a cache when that bumped. Fingerprinting the grant does
+non-device one; sandbox 3 and 4 each changed every default fingerprint,
+and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
 An old farmd retains a device `container.json` as unparsable rather
@@ -422,8 +422,9 @@ container at the worker's own ID. Its record didn't move at all, and
 neither did Docker or host argv. Default Podman argv did move once,
 in this release, because the isolation flags above belong on every
 Podman job rather than only on the one that made a planted host PID
-namespace worth worrying about; `SANDBOX_VERSION` 3 is the bump that
-pays for it, and the device test pins the exact vector. Present, farmd
+namespace worth worrying about; `SANDBOX_VERSION` 3 paid for that move,
+4 pays for `/build` leaving the FUSE bind below without moving default
+argv again, and the device test pins the exact vector. Present, farmd
 derives `--uidmap=0:1:<size>
 --gidmap=0:1:<size> --user=<uid>:<gid>` itself and accepts no mapping
 string, so gaps and host references aren't config anyone can write.
@@ -444,17 +445,53 @@ there would mean the engine defaults rather than none. `SYS_ADMIN`, `MKNOD`,
 `SETFCAP`, `SETPCAP`, and the `NET_*` family aren't on the list, and
 neither is any privileged flag. A capability needs a root identity,
 because one that may not survive `exec` for a non-root start is a field
-that silently does nothing. The honest caveat runs the other way as
+that silently does nothing. Leaving `SETPCAP` out has a cost the
+contract states instead of papering over. Nothing inside the
+container can drop the bounding set without it, and the disposable
+proof measured `setpriv --bounding-set=-all` exiting 0 while changing
+nothing, so a builder dropped from root keeps the granted capabilities
+in `CapBnd` beside empty effective and permitted sets under
+NoNewPrivs. That's the contract: farmd won't grow the list to make a
+cleaner sentence true, and a wrapper shouldn't assert an empty
+bounding set it can't get. The honest caveat runs the other way as
 well: job code can already unshare a child namespace and hold
 `SYS_ADMIN` over that, so the exposure here is the bind mounts, the
 FUSE daemon serving them, and kernel surface — not host root, since a
 capability in a user namespace governs resources that namespace owns.
 
-`build_mount` binds the attempt's own `/work/build` at `/build`,
-writable with `nosuid,nodev`, and farmd creates that directory itself
-rather than binding through a symlink. Those options aren't a boundary
-anyone should lean on, since the same bytes sit at `/work` without
-them. No source, target, or option comes from config.
+`build_mount` gives each attempt a fresh kernel tmpfs at `/build`:
+`--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=<payload memory>`, with
+no `noexec` and no source, options, or size in config. It started as a
+bind of `/work/build`, and the disposable proof is why it isn't one any
+more. Governed `/work` is FUSE-served ext4 mounted with
+`fakeroot,allow_other`, and that stack records ownership, modes, and
+ACL entries correctly without enforcing any of them. The builder read
+root's 600 file and one under a 700 directory, overwrote and deleted a
+444, and chowned and chmodded root's files; default ACLs read back but
+new files didn't inherit them, and a setgid directory's new file came
+out gid 65534. Ownership signatures would clear on that filesystem,
+while permission and ACL tests would fail for a farmd provision reason
+nobody could attribute from the log. `/work` permissions still aren't
+a boundary, and doctor says so, but the build itself now runs where
+the kernel does enforce them, which a scratch container check
+confirmed for root 600, setgid inheritance, and set-id bits.
+
+The ceiling is the whole payload memory rather than the empty mounts'
+half, because a build tree is the job's main allocation and the
+declaration should be build plus heap instead of twice the build.
+Payload memory is the declaration itself ungoverned, or the
+declaration minus the runtime reserve governed. The size is a ceiling
+rather than a reservation, since tmpfs pages charge the payload
+cgroup, so a job that fills `/build` beside a large heap can meet the
+OOM killer before ENOSPC. Raise the memory declaration, not the disk.
+Mode 1777 lets a keep-id job write there at all, while root setup
+under an identity should chown and chmod it before the drop. Nothing
+aliases the bytes under `/work`, so `nosuid,nodev` is real, and they
+die with the container: evidence, logs, and packages have to reach
+`/work` before exit, and retention keeps no build tree. The image
+should carry a real `/build` directory, although Podman created a
+missing mountpoint under a read-only root in the scratch check.
+
 `writable_rootfs` names `--read-only=false` so setup can write the
 image tree, rather than merely omitting `--read-only` and letting a
 settled `read_only=true` decide, and it needs an identity. Its overlay
@@ -463,8 +500,6 @@ which doctor says in words rather than letting the declaration look
 like a bound it isn't. A job can fill that store whatever disk it
 declared, so a standing worker wants a quota farmd hasn't proven yet,
 or an explicit operator decision with the store on its own filesystem.
-`/build` does spend the declared disk, because it's the ext4 image
-under a second name.
 
 Only one shape loads. An identity is governed rootless Podman at
 network none, for named trusted submitters
@@ -474,25 +509,76 @@ an ext4 image is deleted whole whatever ownership is inside it. Host,
 Docker, and oci-runner, egress or host network, an ungoverned worker, a
 device beside it, HTCondor in `attrs` and the wrapper, and
 `CONTAINER_HOST` each refuse by name, with no fallback to keep-id.
-`/build` alone is wider — Podman at any network — since those bytes are
-already writable at `/work/build`.
+`/build` alone is wider — Podman at any network, governed or not —
+since a tmpfs carries no host bytes and no device. HTCondor still
+refuses it in both surfaces, because nobody has proven it in that
+wrapper.
 
-The subordinate ranges get a host probe rather than a hope. The poll
-loop's cached snapshot reads `/etc/subuid` and `/etc/subgid`, bounded,
-before it claims anything, so admission refuses a box that can't cover
-the size without burning an attempt (`identity-subordinate-range`)
-and no NSS lookup ever happens under the accounting lock. Ranges one
-worker holds may not overlap each other, by name or by number, since
-summing a duplicate twice would pass a box `newuidmap` then refuses.
-Each attempt rechecks, so ranges removed in between are could-not-run
-instead of a Podman exit reported as the job's failure. Ranges held
-only in a directory service aren't read, and the refusal says so. Doctor prints the mapping and the totals it read
-and starts no container, so the mapping inside one stays the recorded
-acceptance probe and the job's own assertion: print `id` and both maps,
-check the builder isn't root, and exit nonzero by name otherwise.
-Outputs a job chowns away from anyone the worker can read as come back
-missing; farmd doesn't chown them back. An old farmd retains an identity
-`container.json` as unparsable, the device record's behaviour.
+The host gets a probe rather than a hope, and the probe has two
+halves. The poll loop's cached snapshot reads `/etc/subuid` and
+`/etc/subgid`, bounded, before it claims anything, so admission
+refuses a box that can't cover the size without burning an attempt
+(`identity-subordinate-range`) and no NSS lookup ever happens under
+the accounting lock. Ranges one worker holds may not overlap each
+other, by name or by number, since summing a duplicate twice would
+pass a box `newuidmap` then refuses. Ranges held only in a directory
+service aren't read, and the refusal says so.
+
+The second half is the worker's `TMPDIR`, which the disposable proof
+found the hard way. Podman creates an intermediate mountpoint under
+`TMPDIR` — `/tmp` where that's unset or empty — and crun opens it
+after entering the subordinate namespace, where the worker isn't
+mapped and `DAC_OVERRIDE` doesn't help with an unmapped inode. With
+`TMPDIR` under a mode-700 ancestor, every identity variant died in
+crun with `Permission denied` while keep-id passed, and the worker
+reported that exit as the job's failure. Farmd now requires an
+absolute directory the worker can write, with other-execute on its
+whole resolved ancestry, so a symlink doesn't launder a private
+ancestor and the refusal names the first directory the kernel would
+meet (`identity-tmpdir-ancestry`). A standing systemd worker with
+`TMPDIR` unset wouldn't have hit this, but a worker started from a
+private scratch root would, and that's a shape requirement rather
+than something a job wrapper should paper over. The check is
+deliberately not a DAC evaluation: it doesn't read ACLs or work out
+which subordinate ID container root lands on, so a directory an ACL
+would have opened still refuses, with the remedy in the message.
+An LSM policy or a FUSE mount without `allow_other` can still refuse
+a path whose modes look open, since doctor reads modes on the host
+and starts no container.
+
+Each attempt rechecks both halves, so ranges removed in between or
+an ancestor closed since admission are could-not-run by name, never a
+Podman or crun exit reported as the job's failure, and that refusal
+invalidates the cached snapshot. Plain profiles aren't probed at all,
+so a private `TMPDIR` doesn't touch keep-id. Doctor prints the
+mapping, the totals, and the temp directory it probed, exits nonzero
+where either half refuses, and states the FUSE and bounding-set
+caveats above beside them. The mapping inside a container stays the
+recorded acceptance probe and the job's own assertion: print `id`
+and both maps, check the builder isn't root, and exit nonzero by name
+otherwise. Outputs owned by root, a system user, and the builder all
+collected in the proof, at 644 and 600 alike, because `/work` is the
+worker's own FUSE mount; farmd doesn't chown anything back. An old
+farmd retains an identity `container.json` as unparsable, the device
+record's behaviour.
+
+One nested-namespace need still has no field. A fresh procfs can't be
+mounted in a nested PID namespace under Podman's default `/proc`,
+because the masked and read-only overmounts mean the existing procfs
+isn't fully visible, and `subset=pid`, a different target, and
+`--mount-proc` all refused in the proof. A scratch check found that
+`--security-opt unmask=/proc/*` does fix procfs for keep-id and
+identity alike, while sysfs stays denied even under `unmask=ALL`.
+Unmasking isn't free, though: a keep-id job could then read the
+worker's `/proc/keys` metadata, interrupts, and ACPI tree, although
+kcore and timer_list stayed unreadable and sysrq and the sysctls the
+check opened for writing still refused. An outer
+`proc-opts=subset=pid` also allows a nested mount, but it takes
+cpuinfo and meminfo away from the outer job and the nested full
+procfs exposes the same keys. Farmd therefore doesn't unmask anything
+by default or behind an existing field. A validate job that needs its
+own procfs needs a closed, opt-in profile decision that names that
+exposure, not a wrapper workaround.
 
 ### Empty mounts
 
@@ -536,12 +622,13 @@ those bytes come out of declared memory, not declared disk. A job that
 fills `/test` is spending its memory declaration, and nobody should
 raise its disk hoping to help.
 
-A tmpfs beats binding a subdirectory of `/work`, even though
-`build_mount` makes the bind look like the smaller change. Governed
+A tmpfs beats binding a subdirectory of `/work`, for the reason
+`/build` is one too. Governed
 `/work` is a FUSE-served ext4 image mounted with fakeroot, and the
 outer `/test` is exactly where a test checks chown, set-id bits, and
-ctime, so putting those checks on the filesystem with the most
-interesting answers is asking for a failure nobody can attribute. A
+ctime, so putting those checks on a filesystem that records
+permissions without enforcing them is asking for a failure nobody can
+attribute. A
 bind would also alias the same bytes under `/work`, spend the declared
 disk on residue retention then keeps, and need farmd to refuse a
 directory the input bundle might have staged. The tmpfs has no alias,
@@ -572,8 +659,10 @@ as unparsable, the device record's behaviour, while a default
 profile's argv and `container.json` didn't move at all.
 
 The profile manifest carries the field unconditionally, empty
-included, and schema v3 with `SANDBOX_VERSION` 3 absorbed it because
-nothing was wired to a cache when that version bumped. Their
+included, and schema v3 absorbed it in sandbox 3 because it folded in
+before that landed. `/build` moving to kernel tmpfs came after, which is
+why the recipe is sandbox 4 now even though the encoding didn't move.
+Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a
 different filesystem from one without it, so it can't inherit that
@@ -581,9 +670,9 @@ job's result.
 
 Two things still belong to the image and the job rather than to farmd.
 The image should carry a real, empty `/test` directory as the
-mountpoint, neither a symlink nor a declared volume; Podman may create
-the mountpoint itself under a read-only root, but farmd hasn't tested
-that, and baking the directory means a missing executor flag fails as
+mountpoint, neither a symlink nor a declared volume; Podman created a
+missing tmpfs mountpoint under a read-only root in a scratch check, but
+baking the directory means a missing executor flag fails as
 a plain read-only error instead of as a mystery. Farmd doesn't set any
 environment variable for the mount, either, since that's the job's
 contract. The wrapper should export whatever its graph expects and

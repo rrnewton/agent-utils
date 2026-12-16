@@ -745,12 +745,16 @@ Before touching the box:
       re-run here — not a flag flipped because the field exists. A
       subordinate identity profile is the same kind of call: governed
       Podman for named submitters, subordinate ranges that cover the
-      size on this box, and the disposable mapping proof re-run here
+      size on this box, a `TMPDIR` ancestry crun can walk (doctor
+      refuses a mode-700 ancestor by name; unset in a unit is fine),
+      and the disposable mapping proof re-run here
       before a standing worker carries one. The writable root's overlay
       sits outside the disk declaration, so enabling one also wants a
       quota or a recorded decision with the image store on its own
-      filesystem, and a checkout the builder can actually read under
-      this worker's umask.
+      filesystem, a checkout the builder can actually read under
+      this worker's umask, and memory declarations that carry the
+      whole build tree, since `/build` is kernel tmpfs rather than
+      declared disk.
 
 Standing it up, each step from the sections above:
 

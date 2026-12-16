@@ -36,22 +36,32 @@ use std::collections::BTreeSet;
 /// empty mounts folded in before v3 landed and before anything was
 /// wired to a cache, so the version didn't move again for them.
 pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v3";
-/// The one containment recipe this farmd runs. 3 is the subordinate
-/// mapping, named capabilities, the `/build` bind, and the empty
+/// The one containment recipe this farmd runs. 4 is 3 with `/build`
+/// on kernel tmpfs instead of a bind of the FUSE `/work/build`, below.
+/// 3 was the subordinate
+/// mapping, named capabilities, that `/build` bind, and the empty
 /// tmpfs mounts (#3112 farmd-executor-idmap), plus the isolation
 /// flags and the widened pin that name every Podman job's
 /// namespaces, limits, mounts, and environment rather than leaving
 /// them to settled containers.conf (seccomp stays the operator's
 /// settled default),
 /// over 2's device flag and containers.conf pin. Default Podman
-/// argv moved with those flags, which is exactly the change this
-/// bump is for; validation requires it exactly, so every fingerprint
-/// changed once, default profiles included, and no conditional
+/// argv moved with those flags, which is exactly the change 3 was
+/// for; validation requires the version exactly, so every fingerprint
+/// changed, default profiles included, and no conditional
 /// encoding spares the default. The empty mounts themselves didn't
 /// move default argv — an empty list emits no flag — but they encode
-/// unconditionally beside the rest. Nothing was wired to a cache when
-/// this bumped, so no live result was invalidated.
-pub const SANDBOX_VERSION: u64 = 3;
+/// unconditionally beside the rest. `/build` then moved from that
+/// FUSE bind to kernel tmpfs on the disposable proof's evidence,
+/// after sandbox 3 had landed in farmd 0.16.0, so the version moved
+/// even though the bool kept its place in schema v3: the bool alone
+/// can't tell a bind that records permissions without enforcing
+/// them from a tmpfs where the kernel does, and the recipe is
+/// exactly what this version names. A default profile's argv didn't
+/// move for 4, but validation requires the version exactly, so its
+/// fingerprint did. Nothing is wired to a cache yet, so no live
+/// result was invalidated by either bump.
+pub const SANDBOX_VERSION: u64 = 4;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -599,7 +609,10 @@ pub struct ProfileManifest {
     /// before it credits a result across boxes, as with devices.
     #[serde(deserialize_with = "required_identity")]
     pub identity: Option<executor::Identity>,
-    /// The attempt's `/work/build` bound writable at `/build`.
+    /// A fresh kernel tmpfs writable at `/build`. Its size stays
+    /// out on the empty mounts' terms: farmd caps it at the payload
+    /// memory, and the job manifest already keys the memory
+    /// declaration the payload comes from.
     pub build_mount: bool,
     /// Empty writable tmpfs mounts from the executor's closed
     /// allowlist, required in the record (empty encodes as a zero

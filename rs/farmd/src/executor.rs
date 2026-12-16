@@ -10,13 +10,14 @@
 //! host bind mounts: the attempt work directory (writable) and the
 //! verified checkout (read-only). A governed profile may instead name
 //! a subordinate identity (the worker unmapped, root setup that drops
-//! to a builder), allowlisted capabilities, a writable root
-//! filesystem, and a writable `/build` bind of its own `/work/build`;
-//! none of that is a submitter's to ask for. A Podman profile may
-//! also name an empty tmpfs mount from a closed allowlist (default
-//! empty; today `/test`), for a test working directory that asserts
-//! its literal path rather than accepting one under `/work`. A
-//! profile may also name explicit
+//! to a builder), allowlisted capabilities, and a writable root
+//! filesystem; none of that is a submitter's to ask for. A Podman
+//! profile may also name a writable `/build` on kernel tmpfs, sized
+//! from payload memory, since the FUSE `/work` records permissions
+//! without enforcing them, or an empty tmpfs mount from a closed
+//! allowlist (default empty; today `/test`), for a test working
+//! directory that asserts its literal path rather than accepting one
+//! under `/work`. A profile may also name explicit
 //! allowlisted devices (default empty; today `/dev/kvm` `rw`,
 //! ungoverned rootless Podman at network none only, host-probed per
 //! attempt) — never a privileged flag. Ungoverned container disk has no
@@ -310,7 +311,11 @@ pub struct Identity {
 /// probe and security call. These are what root setup needs to own
 /// the build tree, keep set-id bits on files it installs, and drop
 /// to the builder — `SYS_ADMIN`, `MKNOD`, `SETFCAP`,
-/// `SETPCAP`, and the `NET_*` family stay out.
+/// `SETPCAP`, and the `NET_*` family stay out. Leaving `SETPCAP`
+/// out has a stated cost: nothing inside can drop the bounding
+/// set, so a dropped builder keeps whatever was granted there
+/// beside empty effective and permitted sets under NoNewPrivs.
+/// The contract says that in words rather than growing the list.
 const CAPABILITIES: &[&str] = &[
     "CHOWN",
     "DAC_OVERRIDE",
@@ -445,14 +450,15 @@ pub fn identity_shape_error(
     })
 }
 
-/// Why a writable `/build` refuses in this shape, if so. The bytes
-/// are the attempt's own `/work/build`, so Podman at any network,
-/// governed or not, service or not, can serve it; the service
-/// already resolves `/work` on the same box.
+/// Why a writable `/build` refuses in this shape, if so. Podman
+/// only, on the empty mounts' terms: a host grant would mean
+/// mounting over the host's own `/build`, while network, the
+/// governor, and a Podman service don't narrow a tmpfs that carries
+/// no host bytes and no device.
 pub fn build_mount_shape_error(build_mount: bool, kind: &str) -> Option<String> {
     (build_mount && kind != "podman").then(|| {
         format!(
-            "build-mount-executor-unproven: {kind} (a writable /build bind is podman only; no host fallback)"
+            "build-mount-executor-unproven: {kind} (a writable /build tmpfs is podman only; no host fallback)"
         )
     })
 }
@@ -516,13 +522,17 @@ pub fn empty_mount_shape_error(mounts: &[String], kind: &str) -> Option<String> 
     })
 }
 
-/// Subordinate IDs the host files give this worker.
+/// What the host probe saw for one identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentitySeen {
     /// Total subordinate uids.
     pub uids: u64,
     /// Total subordinate gids.
     pub gids: u64,
+    /// The worker's temp directory, resolved: `TMPDIR`, or `/tmp`
+    /// where that's unset or empty. Its whole ancestry carries
+    /// other-execute, which is what an identity needs of it below.
+    pub tmpdir: PathBuf,
 }
 
 /// One subordinate file's total for `owner` (by name or numeric ID).
@@ -587,7 +597,7 @@ fn probe_identity_files(
     subgid: &Path,
     name: Option<&str>,
     uid: u32,
-) -> Result<IdentitySeen, String> {
+) -> Result<(u64, u64), String> {
     let read = |p: &Path, label: &str| {
         // Bounded: these files are small, and a huge one is not a
         // reason to spend the claim loop reading it.
@@ -604,21 +614,110 @@ fn probe_identity_files(
         }
         Ok(text)
     };
-    let seen = IdentitySeen {
-        uids: subordinate_total(&read(subuid, "subuid")?, name, uid, "subuid")?,
+    let seen = (
+        subordinate_total(&read(subuid, "subuid")?, name, uid, "subuid")?,
         // Both files key on the user, by name or numeric uid.
-        gids: subordinate_total(&read(subgid, "subgid")?, name, uid, "subgid")?,
-    };
+        subordinate_total(&read(subgid, "subgid")?, name, uid, "subgid")?,
+    );
     // `--uidmap=0:1:<size>` spends intermediate IDs 1..=size, and
     // the worker itself is intermediate 0, so the whole size has to
     // come from subordinate ranges.
-    if seen.uids < u64::from(identity.size) || seen.gids < u64::from(identity.size) {
+    if seen.0 < u64::from(identity.size) || seen.1 < u64::from(identity.size) {
         return Err(format!(
             "identity-subordinate-range: size {} needs that many subordinate IDs, the worker has {} uids and {} gids in /etc/subuid and /etc/subgid (ranges held only in a directory service aren't read)",
-            identity.size, seen.uids, seen.gids
+            identity.size, seen.0, seen.1
         ));
     }
     Ok(seen)
+}
+
+/// The worker's temp directory, judged the way an identity reaches
+/// it. Podman creates an `intermediate-mountpoint-<uid>.<n>` under
+/// `TMPDIR` (`/tmp` where that's unset or empty, which is what Go's
+/// `os.TempDir` does with either) and crun opens it after entering
+/// the subordinate namespace, where the worker isn't mapped and
+/// `DAC_OVERRIDE` doesn't help with an unmapped inode. The
+/// disposable proof measured exactly that: with `TMPDIR` under a
+/// mode-700 ancestor every identity variant died in crun with
+/// `Permission denied` while keep-id passed, and moving only the
+/// worker's `TMPDIR` made all eight pass. That's a shape
+/// requirement, so it refuses by name here instead of arriving as
+/// a job's failure.
+///
+/// Other-execute on the whole ancestry is the requirement farmd
+/// states, and it's deliberately not a DAC evaluation. The probe
+/// doesn't read ACLs and doesn't work out which subordinate ID
+/// container root lands on, so a directory an ACL or subordinate
+/// ownership would have opened still refuses, with the remedy in
+/// the message. The converse holds too: this reads modes on the
+/// host and starts no container, so an LSM policy or a FUSE mount
+/// without `allow_other` can still refuse a path whose modes look
+/// open. Relative paths refuse rather than resolving somewhere,
+/// because doctor, admission, and a Podman spawned in the attempt
+/// work directory would each resolve one against a different
+/// directory, and the worker has to be able to write the
+/// mountpoint in the first place.
+fn probe_identity_tmpdir(tmpdir: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+    let remedy = "; unset TMPDIR or point the worker at an absolute directory it can write, \
+                  with other-execute on its whole ancestry";
+    let refuse = |why: String| format!("identity-tmpdir-ancestry: {why}{remedy}");
+    let (named, source) = match tmpdir.filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let p = PathBuf::from(v);
+            let source = format!("TMPDIR {p:?}");
+            (p, source)
+        }
+        None => (
+            PathBuf::from("/tmp"),
+            "TMPDIR unset or empty, so Podman uses \"/tmp\"".to_string(),
+        ),
+    };
+    if !named.is_absolute() {
+        return Err(refuse(format!(
+            "{source} is relative, and doctor, admission, and a Podman spawned in the attempt \
+             work directory would resolve it against different directories"
+        )));
+    }
+    // Resolved first, so a symlink is judged where it lands: the
+    // kernel walks the target's ancestry, not the link's spelling.
+    let dir = std::fs::canonicalize(&named)
+        .map_err(|e| refuse(format!("{source} can't be resolved: {e}")))?;
+    let meta = std::fs::metadata(&dir)
+        .map_err(|e| refuse(format!("{source} ({dir:?}) can't be inspected: {e}")))?;
+    if !meta.is_dir() {
+        return Err(refuse(format!("{source} ({dir:?}) isn't a directory")));
+    }
+    // Root first, so the refusal names the first directory the
+    // kernel would meet rather than a nearer one behind it.
+    let mut ancestry: Vec<&Path> = dir.ancestors().collect();
+    ancestry.reverse();
+    for p in ancestry {
+        let meta =
+            std::fs::metadata(p).map_err(|e| refuse(format!("{p:?} can't be inspected: {e}")))?;
+        if !meta.is_dir() || meta.mode() & 0o001 == 0 {
+            return Err(refuse(format!(
+                "{p:?} is mode {:04o}, without other-execute, so crun can't reach Podman's \
+                 intermediate mountpoint under {source} from inside the subordinate namespace \
+                 (the worker isn't mapped there)",
+                meta.mode() & 0o7777
+            )));
+        }
+    }
+    // Modes say who may pass; `access` says whether this worker can
+    // create the mountpoint at all, ACLs and a read-only filesystem
+    // included.
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| refuse(format!("{source} carries a NUL byte")))?;
+    // SAFETY: `c` is a live NUL-terminated path for the whole call.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
+        return Err(refuse(format!(
+            "the worker can't write its intermediate mountpoint under {source} ({dir:?}): {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(dir)
 }
 
 /// The worker's account name, where NSS has one. `getpwuid_r`, never
@@ -658,22 +757,28 @@ fn worker_name(uid: u32) -> Option<String> {
     }
 }
 
-/// Probe the host subordinate ranges for one identity. Doctor,
+/// Probe the host for one identity: the subordinate ranges, then
+/// the temp directory ancestry crun has to walk. Doctor,
 /// admission's cached snapshot, and each attempt share this, so a
 /// box that can't cover the mapping refuses by one name rather than
-/// leaving Podman to exit as a job failure. The files are bounded,
-/// but the NSS lookup in front of them isn't, which is why admission
-/// never runs this under its accounting lock.
+/// leaving Podman to exit as a job failure. Ranges first, since a
+/// box without them has no mapping for a temp directory to spoil.
+/// The files are bounded, but the NSS lookup in front of them isn't,
+/// which is why admission never runs this under its accounting lock.
 pub fn probe_identity(identity: &Identity) -> Result<IdentitySeen, String> {
     let uid = unsafe { libc::getuid() };
     let name = worker_name(uid);
-    probe_identity_files(
+    let (uids, gids) = probe_identity_files(
         identity,
         Path::new("/etc/subuid"),
         Path::new("/etc/subgid"),
         name.as_deref(),
         uid,
-    )
+    )?;
+    // The worker's own environment, which is the one Podman
+    // inherits: farmd fills no temp directory in for it.
+    let tmpdir = probe_identity_tmpdir(std::env::var_os("TMPDIR").as_deref())?;
+    Ok(IdentitySeen { uids, gids, tmpdir })
 }
 
 /// How one worker profile runs. `host` (default), `podman`, `docker`, or
@@ -713,8 +818,10 @@ pub struct Executor {
     /// allowlist, default empty. Root identity only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
-    /// Bind the attempt's own `/work/build` at `/build`, writable,
-    /// under the otherwise read-only root (default false).
+    /// A fresh kernel tmpfs at `/build` per attempt, writable and
+    /// capped at the payload memory (default false). Config carries
+    /// no source, options, or size, and the bytes are gone with the
+    /// container, so evidence has to reach `/work` before exit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub build_mount: bool,
     /// Empty writable tmpfs mounts from the closed allowlist, default
@@ -1633,7 +1740,7 @@ impl Executor {
             healthy = false;
         } else if self.build_mount {
             lines.push(
-                "  /build is the attempt's own /work/build, writable (nosuid,nodev), spending the same declared disk governed"
+                "  /build is a fresh kernel tmpfs per attempt (rw,nosuid,nodev,mode=1777, no noexec, capped at the payload memory), spending declared memory, not declared disk, and gone with the container, so evidence has to reach /work before exit; doctor starts no container"
                     .into(),
             );
         }
@@ -1651,9 +1758,12 @@ impl Executor {
                 mounts.join(",")
             ));
         }
-        // The subordinate ranges, read on the host: doctor starts no
-        // container, so the mapping inside one is the acceptance
-        // probe and the job's own assertion.
+        // The host probe admission and each attempt share, ranges and
+        // temp directory ancestry alike: doctor starts no container,
+        // so the mapping inside one is the recorded acceptance probe
+        // and the job's own assertion. The caveats beside it are that
+        // probe's answers, not fresh observations, and doctor is
+        // where an operator enabling the shape would look for them.
         match identity_shape_error(
             &self.identity_grant(),
             &self.kind,
@@ -1668,19 +1778,35 @@ impl Executor {
             None => {
                 if let Some(i) = &self.identity {
                     match probe_identity(i) {
-                        Ok(s) => lines.push(format!(
-                            "  identity subordinate 0:1:{} starting {}:{} (the worker isn't mapped; {} subordinate uids and {} gids read){}; in-container mapping is the recorded acceptance probe and the job's own assertion, doctor starts no container",
-                            i.size,
-                            i.uid,
-                            i.gid,
-                            s.uids,
-                            s.gids,
-                            if self.writable_rootfs {
-                                "; the writable root filesystem's overlay is outside the governed disk declaration"
-                            } else {
-                                ""
-                            }
-                        )),
+                        Ok(s) => {
+                            lines.push(format!(
+                                "  identity subordinate 0:1:{} starting {}:{} (the worker isn't mapped; {} subordinate uids and {} gids read; TMPDIR {:?} and its whole ancestry carry other-execute){}; in-container mapping is the recorded acceptance probe and the job's own assertion, doctor starts no container",
+                                i.size,
+                                i.uid,
+                                i.gid,
+                                s.uids,
+                                s.gids,
+                                s.tmpdir,
+                                if self.writable_rootfs {
+                                    "; the writable root filesystem's overlay is outside the governed disk declaration"
+                                } else {
+                                    ""
+                                }
+                            ));
+                            lines.push(format!(
+                                "  identity caveats: governed /work is FUSE-served ext4 (fakeroot,allow_other), and the recorded proof found it records ownership, modes, and ACL entries without enforcing permissions or inheriting default ACLs and setgid groups, so /work permissions aren't a boundary{}; {}",
+                                if self.build_mount {
+                                    ", while /build is kernel tmpfs, where the kernel does enforce them"
+                                } else {
+                                    ""
+                                },
+                                if self.capabilities.is_empty() {
+                                    "no capabilities are granted, so the bounding set starts empty"
+                                } else {
+                                    "a process dropped from root keeps the granted capabilities in its bounding set, because SETPCAP isn't granted and setpriv --bounding-set=-all changes nothing; the proof saw empty effective and permitted sets under NoNewPrivs, and that's the contract"
+                                }
+                            ));
+                        }
                         Err(e) => {
                             lines.push(format!("  {e}: jobs refuse"));
                             healthy = false;
@@ -2228,9 +2354,9 @@ pub fn plan(
     for g in &ex.devices {
         probe_device(g)?;
     }
-    // The same rule for the mapping: ranges removed after admission
-    // are could-not-run here, never a Podman exit reported as the
-    // job's own failure.
+    // The same rule for the mapping: ranges removed after admission,
+    // or a temp directory ancestry crun can't walk, are could-not-run
+    // here, never a Podman or crun exit reported as the job's failure.
     if let Some(i) = &ex.identity {
         probe_identity(i)?;
     }
@@ -2251,25 +2377,6 @@ pub fn plan(
         .any(|p| p.to_string_lossy().contains([':', ',']))
     {
         return Err("container-path-unmountable: attempt path contains ':' or ','".into());
-    }
-    // farmd makes the build directory itself, in the attempt's own
-    // work tree, and refuses a symlink or a non-directory that's
-    // somehow already there rather than binding through it.
-    let build = work.join("build");
-    if ex.build_mount {
-        match std::fs::symlink_metadata(&build) {
-            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
-            Ok(_) => {
-                return Err(
-                    "build-mount-unmountable: /work/build is a symlink or not a directory".into(),
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir(&build)
-                    .map_err(|e| format!("build-mount-unmountable: /work/build: {e}"))?;
-            }
-            Err(e) => return Err(format!("build-mount-unmountable: /work/build: {e}")),
-        }
     }
     let cidfile = attempt.join("container.id");
     let _ = std::fs::remove_file(&cidfile);
@@ -2406,14 +2513,30 @@ pub fn plan(
         ));
     }
     if ex.build_mount {
-        // One named bind, no source or options from config, and no
-        // recursive chown: the same bytes /work already exposes,
-        // which is also why nosuid,nodev here isn't a boundary
-        // anyone should lean on.
-        args.extend([
-            "-v".into(),
-            format!("{}:/build:rw,nosuid,nodev", build.display()),
-        ]);
+        // Kernel tmpfs, not the attempt's /work/build. The
+        // disposable proof found the FUSE-served ext4 at /work
+        // records ownership, modes, and ACL entries without
+        // enforcing any of them -- the builder read root's 600
+        // files and chowned them, default ACLs didn't inherit, and
+        // a setgid directory's new file took gid 65534 -- and build
+        // and test suites are exactly what checks those answers.
+        // No source, options, or size comes from config.
+        //
+        // The ceiling is the whole payload memory rather than the
+        // empty mounts' half: a build tree is the job's main
+        // allocation, so the declaration should be build plus heap
+        // instead of twice the build. It's still a ceiling and not
+        // a reservation, since tmpfs pages charge the payload
+        // cgroup, which means a job that fills /build beside a
+        // large heap can meet the OOM killer before ENOSPC. It
+        // isn't noexec, because builds run what they compile, and
+        // mode 1777 lets a keep-id job write there at all; root
+        // setup under an identity chowns and chmods it before the
+        // drop. Nothing aliases it under /work, so nosuid,nodev is
+        // real here, and the bytes die with the container.
+        args.push(format!(
+            "--tmpfs=/build:rw,nosuid,nodev,mode=1777,size={memory}"
+        ));
     }
     args.extend(["--workdir".into(), "/work".into()]);
     // Quota above, width here: the thread caps every enforced job
@@ -3017,14 +3140,14 @@ mod tests {
             "worker:100000:65536\n",
         )
         .unwrap();
-        assert_eq!((seen.uids, seen.gids), (65_536, 65_536));
+        assert_eq!(seen, (65_536, 65_536));
         // Adjacent is ordinary, whatever order the lines came in.
         let seen = probe(
             "worker:132768:32768\n4242:100000:32768\n",
             "worker:100000:65536\n",
         )
         .unwrap();
-        assert_eq!(seen.uids, 65_536);
+        assert_eq!(seen.0, 65_536);
         for (u, g, why) in [
             (
                 "worker:100000:65535\n",
@@ -3169,5 +3292,116 @@ mod tests {
             serde_json::to_string(&r).unwrap(),
             r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
         );
+    }
+
+    #[test]
+    fn identity_tmpdir_ancestry_refuses_by_name() {
+        use std::os::unix::fs::PermissionsExt;
+        // The fixture has to start somewhere whose own ancestry is
+        // traversable, and the suite's private run root is mode 700
+        // by design (#2383 private-run-tmpdir) -- that root is the
+        // failure this probe exists to name, so it can't also be the
+        // positive case. One small directory under /tmp, removed
+        // below, is the whole exception.
+        let base = Path::new("/tmp").join(format!(
+            "farmd-identity-tmpdir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&base).unwrap();
+        let chmod = |p: &Path, mode: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mkdir = |p: &Path, mode: u32| {
+            std::fs::create_dir(p).unwrap();
+            chmod(p, mode);
+        };
+        chmod(&base, 0o755);
+        let probe = |p: &Path| probe_identity_tmpdir(Some(p.as_os_str()));
+
+        // Unset and empty are Podman's /tmp, and other-execute is the
+        // whole requirement: crun opens one mountpoint by name from
+        // inside the namespace, it doesn't list anything.
+        let tmp = std::fs::canonicalize("/tmp").unwrap();
+        assert_eq!(probe_identity_tmpdir(None).unwrap(), tmp);
+        assert_eq!(
+            probe_identity_tmpdir(Some(std::ffi::OsStr::new(""))).unwrap(),
+            tmp
+        );
+        let open = base.join("open");
+        mkdir(&open, 0o711);
+        let inner = open.join("inner");
+        mkdir(&inner, 0o711);
+        assert_eq!(probe(&inner).unwrap(), inner);
+
+        // The disposable proof's shape: a mode-700 ancestor, with
+        // everything below it wide open. Keep-id passed there,
+        // because the worker is mapped; an identity couldn't reach
+        // Podman's intermediate mountpoint at all.
+        let private = base.join("private");
+        mkdir(&private, 0o700);
+        let below = private.join("below");
+        mkdir(&below, 0o755);
+        let e = probe(&below).unwrap_err();
+        assert!(
+            e.starts_with("identity-tmpdir-ancestry:")
+                && e.contains(&format!("{private:?} is mode 0700"))
+                && e.contains("intermediate mountpoint"),
+            "{e}"
+        );
+        // A symlink doesn't launder the ancestry, and where two
+        // directories refuse, the probe names the first one the
+        // kernel would meet rather than the nearer one.
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&below, &alias).unwrap();
+        let e = probe(&alias).unwrap_err();
+        assert!(e.contains(&format!("{private:?} is mode 0700")), "{e}");
+        chmod(&below, 0o700);
+        let e = probe(&below).unwrap_err();
+        assert!(
+            e.contains(&format!("{private:?} is mode 0700"))
+                && !e.contains(&format!("{below:?} is mode")),
+            "{e}"
+        );
+        chmod(&private, 0o755);
+        let e = probe(&below).unwrap_err();
+        assert!(e.contains(&format!("{below:?} is mode 0700")), "{e}");
+
+        // The rest of what Podman would have answered as a job
+        // failure: a relative path (doctor, admission, and a Podman
+        // spawned in the attempt work directory each resolve it
+        // somewhere else), an absent or dangling one, a file, and a
+        // directory the worker itself can't write the mountpoint in.
+        let plain = base.join("plain");
+        std::fs::write(&plain, "").unwrap();
+        let dangling = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("absent"), &dangling).unwrap();
+        for (p, why) in [
+            (PathBuf::from("relative/tmp"), "is relative"),
+            (base.join("absent"), "can't be resolved"),
+            (dangling, "can't be resolved"),
+            (plain, "isn't a directory"),
+        ] {
+            let e = probe(&p).unwrap_err();
+            assert!(
+                e.starts_with("identity-tmpdir-ancestry:") && e.contains(why),
+                "{p:?}: {e}"
+            );
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            let closed = base.join("closed");
+            mkdir(&closed, 0o555);
+            let e = probe(&closed).unwrap_err();
+            assert!(
+                e.starts_with("identity-tmpdir-ancestry:")
+                    && e.contains("can't write its intermediate mountpoint"),
+                "{e}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

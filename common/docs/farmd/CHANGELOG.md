@@ -5,6 +5,66 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.0] - 2026-12-16
+
+### Changed
+
+- `/build` is a fresh kernel tmpfs, and that's breaking for any profile
+  that names `build_mount`, #3112 farmd-executor-idmap. Farmd 0.16.0
+  landed binding the attempt's own `/work/build`, spending declared
+  disk and leaving the tree in retention; the disposable governed proof
+  found the FUSE-served ext4 at `/work` records ownership, modes, and
+  ACL entries without enforcing permissions or inheriting default ACLs
+  and setgid groups, so a build there would get ownership signatures
+  right and permission tests wrong for a reason the log wouldn't name.
+  The mount is now `--tmpfs=/build:rw,nosuid,nodev,mode=1777` capped at
+  the whole payload memory, with no `noexec` and nothing about source,
+  options, or size in config. Those bytes spend declared memory rather
+  than disk — raise the memory declaration, since a job that fills
+  `/build` beside a large heap can meet the OOM killer before ENOSPC —
+  and they die with the container, so evidence has to reach `/work`
+  before exit. Podman at any network may name it governed or not, on
+  the empty mounts' terms, while HTCondor still refuses it. The tmpfs
+  itself has a scratch container check, not yet a governed rerun, which
+  the issue names rather than claiming here.
+- `SANDBOX_VERSION` is 4, because the recipe the version names changed
+  after sandbox 3 landed: the same `build_mount` bool can't fingerprint
+  a FUSE bind and a kernel tmpfs as one containment. The profile schema
+  stays v3, since the encoding didn't move, but validation requires the
+  sandbox exactly, so every fingerprint changed again even though a
+  default profile's argv and record didn't. The golden vectors were
+  recomputed with the independent Python encoder after it reproduced
+  the sandbox 3 vectors exactly, and nothing is wired to a cache yet,
+  so no live result was invalidated.
+- Doctor and the guide now state what the proof measured beside the
+  mapping. Governed `/work` permissions aren't a boundary, and a builder
+  dropped from root keeps granted capabilities in its bounding set,
+  since `SETPCAP` isn't granted and `setpriv --bounding-set=-all` changed
+  nothing; empty effective and permitted sets under NoNewPrivs are the
+  contract, rather than a cleaner sentence bought by growing the
+  allowlist. A fresh procfs still can't be mounted in a nested PID
+  namespace, and sysfs stays denied even unmasked, because unmasking
+  `/proc` would expose the worker's key metadata and wants its own
+  opt-in decision. The proof did run the rest: both `/test` attempts
+  started empty at 1777 with a script and a copied binary executing
+  there, and the planted settled config came back farmd's shape in
+  every key a container can observe.
+
+### Fixed
+
+- A private `TMPDIR` ancestor refuses an identity by name
+  (`identity-tmpdir-ancestry`) instead of killing every variant in crun.
+  Podman puts an intermediate mountpoint under the worker's `TMPDIR`, or
+  `/tmp` where that's unset or empty, and crun opens it from inside the
+  subordinate namespace where the worker isn't mapped, so farmd requires
+  an absolute directory the worker can write with other-execute on its
+  whole resolved ancestry. The host probe runs in admission's cached
+  snapshot and again per attempt as could-not-run, doctor exits nonzero
+  by the same name, and plain profiles aren't probed at all, since
+  keep-id passed in the proof. It isn't a DAC evaluation: an ACL that
+  would have opened a directory still refuses with the remedy in the
+  message, while an LSM policy can still refuse modes that look open.
+
 ## [0.16.0] - 2026-12-16
 
 ### Added

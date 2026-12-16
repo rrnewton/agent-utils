@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - farmd
 created_at: 2026-12-16T05:28:14Z
-updated_at: 2026-12-16T05:28:14Z
+updated_at: 2026-12-16T08:16:23Z
 ---
 
 # Description
@@ -19,9 +19,17 @@ to an unprivileged builder, named capabilities, a writable root
 filesystem and `/build`, and declared compressed detail logs. An empty
 `/test` mount folded in before any of it landed, because schema v3
 could still absorb it and the alternative was a v4 for one tmpfs. The
-code is in; the disposable live proof isn't, and it waits for the gate
-the coordinator named. No standing worker, image, or config has
-changed.
+code landed dormant in farmd 0.16.0 and the disposable governed proof
+has run. The mapping,
+builder, empty `/test`, FUSE outputs, and isolation half passed, and
+the proof corrected three claims that release still carries: a private
+`TMPDIR` ancestor kills every identity in crun, the FUSE `/work`
+records permissions without enforcing them, and a builder dropped from
+root keeps granted capabilities in its bounding set. `/build` is kernel
+tmpfs on that evidence and doctor says all three in words, but the
+tmpfs itself has a scratch container check rather than a governed
+rerun so far, and a nested procfs still has no field. No standing
+worker, image, or config has changed.
 
 The evidence is a governed bulk run on 2026-12-15: 31 package-build
 legs on one governed worker, 20 succeeded and 11 failed. At least five
@@ -89,18 +97,46 @@ means the engine defaults get added, and a pin line for it would only
 claim work the drop is doing. `SYS_ADMIN`, `MKNOD`, `SETFCAP`, `SETPCAP`,
 the `NET_*` family, and any privileged flag stay out, and a capability
 needs a root identity, because one that may not survive `exec` for a
-non-root start is a field that silently does nothing.
+non-root start is a field that silently does nothing. Leaving
+`SETPCAP` out costs a clean sentence, and the contract pays that
+rather than growing the list: the proof measured
+`setpriv --bounding-set=-all` exiting 0 while changing nothing, so the
+builder keeps the granted seven in `CapBnd` beside empty effective and
+permitted sets under NoNewPrivs. There's no bounding drop, and a
+wrapper shouldn't assert one.
 
-`/build` is one named bind of the attempt's own `/work/build`,
-`rw,nosuid,nodev`, created by farmd and never bound through a symlink.
-The same bytes sit at `/work` without `nosuid,nodev`, so those options
-aren't a boundary anyone should lean on. `writable_rootfs` names
+`/build` is a fresh kernel tmpfs per attempt,
+`--tmpfs=/build:rw,nosuid,nodev,mode=1777,size=<payload memory>`, with
+no `noexec` and nothing about source, options, or size in config. It
+started as one named bind of `/work/build`, and the proof's FUSE
+answers are why it moved. Governed `/work` is FUSE-served ext4 mounted
+with `fakeroot,allow_other`, and that stack recorded every ownership,
+mode, ACL entry, set-id bit, and capability-free chown the probes asked
+for while enforcing none of the permissions: the builder read root's
+600 file and one under a 700 directory, overwrote and deleted a 444,
+and chowned and chmodded root's files; default ACLs read back but new
+files didn't inherit them, and a setgid directory's new file came out
+gid 65534 where tmpfs gave the group's ID. Ownership signatures would
+have cleared on the bind, which is exactly the trap, since sed's panic
+and acl's inheritance tests check the answers FUSE gets wrong and their
+logs wouldn't say why. `/work` permissions still aren't a boundary and
+doctor says so. The ceiling is the whole payload memory rather than
+the empty mounts' half, because a build tree is the job's main
+allocation and the declaration should be build plus heap instead of
+twice the build; tmpfs pages charge the payload cgroup all the same, so
+a job that fills `/build` beside a large heap can meet the OOM killer
+before ENOSPC. Nothing aliases those bytes under `/work`, so
+`nosuid,nodev` is real, and they die with the container. Evidence has
+to reach `/work` before exit, and retention keeps no build tree.
+
+`writable_rootfs` names
 `--read-only=false` and needs an identity. Merely omitting
 `--read-only` would have let a settled `read_only=true` keep the root
 read-only while doctor called it writable. Its overlay layer sits in
 the image store, outside the governed disk declaration, and doctor says
-so in words; `/build` does spend the declaration, because it's the ext4
-image under a second name. That unbounded overlay is the weakest part
+so in words. `/build` spends declared memory rather than declared
+disk, which doctor also says, since a disk declaration sized for a
+build tree now buys nothing. That unbounded overlay is the weakest part
 of this shape. It isn't a reason to hold the code, since the profile is
 trusted and opt-in, but it does block a standing worker: a job can fill
 the store whatever disk it declared, so enabling one wants a quota
@@ -132,8 +168,10 @@ and `default_sysctls` are honoured too, with the memory cgroup still
 bounding what shm can spend and the sysctls namespaced. Docker and
 host argv didn't move, and `SANDBOX_VERSION` 3 pays for the Podman move. A planted
 test against a real Podman covers each one a container can observe,
-and the disposable governed proof still owes the writable direction under a planted
-`read_only=true`.
+and the disposable governed proof ran the writable direction under a
+planted `read_only=true` beside host namespaces, privilege, settled
+mounts, devices, volumes, environment, capability, and proxy keys. All
+of it came back farmd's shape, network included.
 
 Only one shape runs an identity: governed rootless Podman at network
 none, for named trusted submitters. An unmapped worker can't reach
@@ -144,23 +182,53 @@ runner, egress or host network, an ungoverned worker, a device beside
 it, HTCondor in `attrs` and the wrapper, and `CONTAINER_HOST` each
 refuse by name where each shape is decided — config load, admission,
 `plan`, and the HTCondor surfaces — with no fallback to keep-id.
-`/build` alone is wider, because those bytes are already writable at
-`/work/build`. A submitter still names only a profile; no identity, capability, or mount field exists on the wire.
+`/build` alone is wider, on the empty mounts' terms, because a tmpfs
+carries no host bytes and no device; HTCondor still refuses it. A submitter still names only a profile; no identity, capability, or mount field exists on the wire.
 
-The subordinate ranges get a probe rather than a hope, which also covers
+The host gets a probe rather than a hope, and its two halves share one
+name each across doctor, admission, and every attempt. The ranges half
+also covers
 candidate (b) in #3069 farmd-single-id-userns, a worker with no ranges
 at all. The poll loop's cached snapshot reads `/etc/subuid` and
 `/etc/subgid`, bounded, before it claims anything, so admission refuses
 a box that can't cover the size without burning an attempt and no NSS
 lookup happens under the accounting lock. The lookup itself is
 `getpwuid_r`, because attempt threads probe at the same time. Each
-attempt rechecks, so ranges removed in between are could-not-run
-instead of a Podman exit reported as the job's failure, and that failure
-invalidates the cache. Both files key on the user, several ranges sum, a
+attempt rechecks both halves, so ranges removed in between are
+could-not-run instead of a Podman exit reported as the job's failure,
+and that failure invalidates the cache. Both files key on the user, several ranges sum, a
 malformed own line fails closed, and ranges held only in a directory
 service refuse by name. Own ranges may not overlap each other, by name
 or by number: summing a duplicate twice would pass a box `newuidmap`
-then refuses. Doctor prints the mapping and the totals and starts no container.
+then refuses.
+
+The second half is the worker's `TMPDIR`, which the proof found by
+failing every identity leg at once. Podman creates an
+`intermediate-mountpoint-<uid>.<n>` under `TMPDIR`, or `/tmp` where
+that's unset or empty, and crun opens it after entering the
+subordinate namespace, where the worker isn't mapped and
+`DAC_OVERRIDE` doesn't help with an unmapped inode. The proof worker
+inherited a scratch `TMPDIR` under a mode-700 ancestor, so identity
+alone died in crun with `Permission denied` while keep-id passed, and
+the worker reported that exit as the job's failure. Moving only the
+worker's `TMPDIR` to a traversable directory made all eight variants
+pass, which is the discrimination. A standing systemd worker with
+`TMPDIR` unset wouldn't have hit it, but a worker started from a
+private scratch root would, and the suite's own private run root is
+mode 700 by design. Farmd therefore requires an absolute directory the
+worker can write, with other-execute on its whole resolved ancestry.
+Resolving first means a symlink doesn't launder a private ancestor,
+root first means the refusal names the directory the kernel would meet
+rather than a nearer one behind it, and a relative path refuses because
+doctor, admission, and a Podman spawned in the attempt work directory
+would each resolve it somewhere else. Plain profiles aren't probed at
+all. This is deliberately not a DAC evaluation: farmd doesn't read
+ACLs or work out which subordinate ID container root lands on, so a
+directory an ACL would have opened still refuses with the remedy in the
+message, while an LSM policy or a FUSE mount without `allow_other` can
+still refuse a path whose modes look open. Doctor prints the mapping,
+the totals, and the temp directory it probed, states the FUSE and
+bounding caveats beside them, and starts no container.
 
 ### The empty `/test` mount
 
@@ -217,9 +285,10 @@ that's what the message says. Reaping retains a recorded container
 with an invalid mount, since farmd couldn't have written it.
 
 What's left belongs to the image and the job. The image should carry a
-real, empty `/test` directory, neither a symlink nor a volume, because
-farmd hasn't tested whether Podman creates the mountpoint under a
-read-only root. Farmd sets no environment variable for the mount,
+real, empty `/test` directory, neither a symlink nor a volume. Podman
+did create a missing `/build` mountpoint under a read-only root in a
+scratch check, but an image that carries the directory doesn't depend
+on that. Farmd sets no environment variable for the mount,
 either. The wrapper exports what its graph expects and asserts the
 mount first, so a profile that lost the field fails by name at the
 start.
@@ -261,8 +330,9 @@ when Installed-Size moves and the data members don't.
 Detail logs follow the same rule: a compressed build log for the long
 ones, test-framework logs where a suite writes its own, and config and
 test-suite logs beside them. Glibc gets the compressed build log,
-findutils gets its DejaGnu logs, and tar and sed keep their config and
-test-suite logs.
+findutils gets its DejaGnu logs (the `.sum` summaries beside the
+`.log` files, since a `*.log` find pattern alone misses them), and tar
+and sed keep their config and test-suite logs.
 
 Diffutils and procps both keep a staging listing, because both differed
 only in Installed-Size while every data member matched, and a listing is
@@ -299,22 +369,27 @@ preload into a container it didn't build. The wrapper applies it only
 after the drop to the builder, proves monotonic time stayed real rather
 than assuming the flag did it, and records the option and its timestamp
 in the result, since `.buildinfo` would otherwise report a faked
-Build-Date as an observed one. Kernel inode times on FUSE and overlay
+Build-Date as an observed one. Kernel inode times on tmpfs, FUSE, and overlay
 stay real, so a faked past can trip GNU make's clock-skew warnings and
 rebuild loops. Fakeroot is itself an `LD_PRELOAD`, so preload order under
 `dpkg-buildpackage` needs a live check, and static binaries and direct
 syscalls bypass the intercept entirely. The expected-hash gate doesn't
 move for any of this.
 
-The profile manifest is schema v3 with `SANDBOX_VERSION` 3, carrying the
+The profile manifest is schema v3 with `SANDBOX_VERSION` 4, carrying the
 identity, capabilities, the writable root and `/build`, the empty
-mounts, and whether the profile is governed, unconditionally. Every
-fingerprint changed once, default profiles included, and the golden
-vectors come from a separate Python encoder that was first checked
-against the v2 vectors it replaces and then against the v3 vectors the
-empty mounts superseded. Those mounts absorbed into v3 rather than
-taking a v4, since they folded in before this landed and nothing was
-wired to a cache; both constants' descriptions name them now, the
+mounts, and whether the profile is governed, unconditionally. Sandbox 3
+changed every fingerprint once, default profiles included, and 4 changed
+them again without moving a default profile's argv. The golden
+vectors come from a separate Python encoder that was checked
+against the v2 vectors it replaces, the v3 vectors the
+empty mounts superseded, and the sandbox 3 vectors before 4 was taken.
+Those mounts absorbed into v3 rather than
+taking a v4, since they folded in before this landed, but `/build` moving
+from a FUSE bind to kernel tmpfs came after sandbox 3 landed in 0.16.0, so
+the recipe version moved even though the bool kept its place in the
+encoding and nothing is wired to a cache yet; both
+constants' descriptions name them now, the
 field is required in the record, and an empty list encodes as a zero
 count. A job with `/test` observes a different filesystem from one
 without it, so it can't inherit that job's result. The mount's size
@@ -328,57 +403,82 @@ host's ranges, the FUSE stack's chown and ACL answers, and whether
 overlay ID-maps or copies stay undeclared, so cache wiring has to settle
 that before crediting a result across boxes.
 
-## What the live proof still owes
+## What the live proof measured, and what it still owes
 
-A disposable governed run in scratch storage, changing no standing
-worker, and only once the coordinator's gate has run. It records `id`,
-both maps, and the effective and bounding capability sets at worker,
-container, and builder layers for #3069 farmd-single-id-userns; shows
-root setup creating the builder, owning `/build`, and dropping to 1000
-with no capabilities left in either set; and checks chown, ACLs, and
-chmod in the FUSE `/work`, where `fakeroot,allow_other` may not give the
-kernel's usual answers. The ACL check runs as the builder in `/build`,
-where the tests run, and it sets named-user and named-group entries plus
-a default ACL and reads them back, because the observed failure was an
-unmapped `bin` rather than a filesystem that plainly lacks ACLs. If a
-mapped entry still refuses, that's a farmd provision question to settle
-before any batch, not a skip to invent afterwards. Loopback belongs in
-the same run: farmd doesn't drop `--no-hosts` or grant `NET_ADMIN`, so
-the image carries `/etc/hosts`, while the proof shows `lo` is up and a
-builder process can resolve `localhost` and connect over every address
-that file advertises. A down `lo` would refuse the shape by name, since
-no job-side workaround should paper over it. Checkout readability
-belongs here too, as both root and builder. The checkout is worker-owned
-and its owner isn't mapped, `DAC_OVERRIDE` in a child namespace doesn't help with an
-unmapped inode, and the modes come from the worker's umask, so a hardened
-`0077` worker could make the whole shape unreadable without any flag
-being wrong.
+The disposable governed run happened in scratch storage on a real box,
+changing no standing worker, and its scratch is gone. The identity half
+passed on the terms this issue asked for. Both maps read
+`0 <subordinate> 65536` with the worker nowhere in them, root setup
+created the builder and dropped to 1000, and capabilities were recorded
+at worker, container, and builder layers for #3069
+farmd-single-id-userns: `CapEff=CapPrm=00000000000000fb` at root, both
+empty at the builder, and `CapBnd` still `fb` there, which is the
+bounding correction above rather than a failure nobody named. The old
+wording here asked for no capabilities in either set, and it was wrong
+about what the shape can deliver without `SETPCAP`. Named-user and
+named-group ACL entries for mapped IDs set and read back, loopback was
+up and answered on every advertised address, AF_ALG bound and hashed,
+checkout readability held as root and builder, cgroupfs was owned by
+the mapped subordinate root with custody and removal proven, outputs
+owned by root, a system user, and the builder collected at 644 and 600
+alike, 0077 residue deleted cleanly, and a second container from the
+same image started faster than the first. A keep-id profile shared the
+store without trouble, and the planted settled config came back farmd's
+shape in every key. `/test` started empty and writable at 1777 on both
+attempts, a script and a copied binary ran there, and a nested
+namespace mounted a fresh tmpfs over a marker that was back after exit.
+Overlay growth reached 159 MB in the store with `df` still reporting the
+full host filesystem, which is the unbounded-overlay warning measuring
+exactly what it claimed.
 
-Cgroupfs ownership, split custody and proven removal, ENOSPC at the
-declaration, output collection from subordinate-owned files, overlay
-growth and start time for a second container from one image, and
-`/build` where the image lacks the directory all belong in the same run,
-because each one could refuse the shape on its own. So do a keep-id
-profile sharing one image store with an identity profile, a planted
-settled config with `read_only=true` and the append-mode lists, and the
-libfaketime checks above where a leg names that option. Kernel skips get
-counted by test name rather than argued away — e2fsprogs loop, openssl
-AF_ALG, and acl where ACLs are absent each need their own name — and a
-leg that next fails for missing fakeroot is an image recipe fix. The
-empty mount owes its own lines in the same disposable run, in the
-governed, network-none shape the job uses and with the image carrying
-a real empty `/test`: `/test` starts empty and writable at mode 1777, a
-script written there executes, a nested
-`unshare --user --map-root-user --mount` can mount a fresh empty tmpfs
-over a marker and see the marker again after exiting, `/work` and the
-read-only root are unchanged, and a second attempt starts empty again.
-Until that runs, this design only matches the established pinned
-root's mount and farmd's own precedents, and nobody should claim a farm
-job has validated on it. Grep
-remains a toolchain comparison, not something this shape claims, but
-the coordinator still scores it: from the produced `.buildinfo` and the
-image package list it names the first package that differs from the
-expected buildinfo, or it says plainly that none does.
+Three things didn't come back as designed, and they've each changed
+something rather than joining a list of caveats nobody acts on. The
+private `TMPDIR` ancestor is now a named host probe, above. FUSE
+permission behaviour moved `/build` to kernel tmpfs, above, and it also
+answers the ACL question this section used to pose: mapped ACL entries
+didn't refuse, they simply weren't enforced or inherited on `/work`, so
+the provision question was real and the answer is to build where the
+kernel decides. A fresh procfs is the third, and it hasn't got a field.
+The nested PID namespace couldn't mount one at `/proc`, at another path,
+with `subset=pid`, or through `--mount-proc`, because Podman's masked
+and read-only overmounts leave the existing procfs less than fully
+visible; tmpfs, overlayfs, and bind worked in the same namespace, so
+the refusal is proc-specific, and sysfs refused too. A scratch check
+afterwards found `--security-opt unmask=/proc/*` fixes procfs for
+keep-id and identity alike, including mounting over `/proc` itself,
+while sysfs stays denied even under `unmask=ALL`, with a network
+namespace added as well. Unmasking isn't free, though. The keep-id job
+could read the worker's `/proc/keys` metadata (95 lines, not printed),
+interrupts, and ACPI tree, although kcore and timer_list stayed
+unreadable and sysrq and the sysctls opened for writing still refused.
+An outer `proc-opts=subset=pid` also allows the nested mount, but it
+takes cpuinfo and meminfo from the outer job and the nested full procfs
+exposes the same keys. Farmd therefore doesn't unmask by default or
+behind an existing field. A validate job that needs its own procfs
+needs a closed, opt-in profile decision that names that exposure, and
+it should settle sysfs at the same time rather than discovering it next.
+
+What still owes is narrower. The tmpfs `/build` has a scratch Podman
+check — missing mountpoint created under a read-only root, 1777 at the
+payload size, root setup owning it, a builder refused root's 600 and
+its chown and chmod, setgid inheritance and set-id bits right — but no
+governed rerun yet, and ENOSPC at the declaration was measured on the
+old FUSE bind, so neither counts for the new shape. That rerun should
+take the ACL inheritance check on `/build` itself, a build that fills
+the tmpfs beside a heap so the ENOSPC and OOM answers are observed
+rather than reasoned about, evidence copied to `/work` before exit, and
+the private-`TMPDIR` worker refusing by name in doctor, admission, and
+an attempt. Libfaketime checks ride where a leg names that option.
+Kernel skips get counted by test name rather than argued away, and the
+proof shortened that list honestly: AF_ALG works and ACL inheritance
+works on tmpfs, so openssl and acl shouldn't carry skips at all, while
+there are no loop devices and e2fsprogs loop tests still need their
+exact names from the recipe. A leg that next fails for missing fakeroot
+is an image recipe fix. Grep remains a toolchain comparison, not
+something this shape claims, but the coordinator still scores it: from
+the produced `.buildinfo` and the image package list it names the first
+package that differs from the expected buildinfo, or it says plainly
+that none does.
 
 # Acceptance Criteria
 
@@ -387,7 +487,8 @@ expected buildinfo, or it says plainly that none does.
   vector the device test pins, isolation flags included, because sandbox
   3 moved it once on purpose.
 - The identity argv is the generator's mapping exactly, capabilities
-  sorted after the drop, `/build` as one bind, and a planted settled
+  sorted after the drop, `/build` as one kernel tmpfs flag capped at the
+  payload memory governed and ungoverned, and a planted settled
   containers.conf can't undo its namespaces, limits, mounts, or
   environment, with seccomp staying the operator's settled default.
   Recorded identity and capabilities are validated before reaping
@@ -406,9 +507,16 @@ expected buildinfo, or it says plainly that none does.
 - The range probe has fixtures for several ranges, name and numeric
   entries, adjacent and overlapping ranges, a range starting at the
   host root, a malformed own line, overflow, and the exact boundary.
-  Admission refuses from its cached
-  snapshot without burning an attempt; a range removed after admission
-  is could-not-run and invalidates the cache.
+  The temp directory probe covers
+  unset and empty, other-execute alone, a mode-700 ancestor and
+  directory, a symlink into a private tree, the first barrier where two
+  refuse, and relative, absent, dangling, file, and unwritable paths.
+  Admission refuses either half from its cached snapshot without burning
+  an attempt, `plan` rechecks as could-not-run and invalidates the
+  cache, doctor exits nonzero by name, and a plain profile on the same
+  private `TMPDIR` still plans and stays healthy. Doctor also states
+  the FUSE `/work` and bounding-set caveats, with no residual warning
+  where no capabilities were granted.
 - A failed job returns its declared compressed build log and plain test
   logs, with the plain log bigger than the whole artifact cap. Every leg
   declares the image package list, its `.buildinfo`, the full
@@ -417,6 +525,9 @@ expected buildinfo, or it says plainly that none does.
   `missing_outputs`.
 - The disposable governed proof above is recorded pass or fail, and a
   failure names the shape it refuses rather than degrading silently.
+  That run is recorded; the tmpfs `/build` governed rerun and the
+  nested-procfs decision are the parts still open, and neither is
+  claimed from the scratch checks.
 - The bulk legs that carried the signature rerun twice without the nested
   namespace: configure proceeds as the builder, ownership succeeds,
   locate failures fall, failed jobs still return logs, and kernel skips

@@ -119,15 +119,19 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v3 / sandbox 3, recomputed by the independent encoder (first
-    // checked against the v2 vectors it replaces, and again against
-    // the v3 vectors the empty mounts superseded before v3 landed):
-    // the default encodes no identity, three falses, and a zero
-    // empty-mount count, so its fingerprint changed exactly once too.
-    assert_eq!(SANDBOX_VERSION, 3);
+    // v3 / sandbox 4, recomputed by the independent encoder (checked
+    // against the v2 vectors, the v3 vectors the empty mounts
+    // superseded before v3 landed, and the sandbox 3 vectors this
+    // bump replaces, each reproduced exactly before the next was
+    // taken): `/build` moved from the FUSE bind sandbox 3 landed with
+    // to kernel tmpfs, so the identity vector below can't stay where
+    // the bind put it. The default encodes no identity, three falses,
+    // and a zero empty-mount count, and its argv didn't move for 4,
+    // but the version is in the encoding, so its fingerprint did.
+    assert_eq!(SANDBOX_VERSION, 4);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "a2718965a9093292a02970eca31441c96e36ce5dec447110a40607651eb8b6a7"
+        "774d593b3b83fefc3092e81dfe116dce2920bdd667502795f9d91f7e27f9970a"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -136,7 +140,7 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "3e7bf106cfb595831bbe007906d65e22b67e089d0409c2051b18de56d0b1283a",
+        "5aee6ae5a66c837ef620822099efd17343ef8c0cb986e8e7449440a277adc5b0",
         "a device job can never inherit a non-device result"
     );
     let mut p = profile();
@@ -151,19 +155,19 @@ fn golden_vectors_match_independent_encoder() {
     p.governed = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "9cb514ee40b0b1ee5e5f3165e0770c2d2719e0827b7ef124f612d9087cbe89db",
+        "392daa187e3fc1790fa6d7278a3775810a9ec7172e1fcf569e7d90c2e8f06659",
         "an identity job can never inherit a keep-id result"
     );
     let mut p = profile();
     p.empty_mounts = vec!["/test".into()];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "7f44e184142cd985fa4b4f43a8bd6ff2b3eb9304e7d9a37523b3f9fc1d928733",
+        "18d0aed43efabc2415c1192d1f5d382b4ea3b45306f88a387212c9c69828c119",
         "a job with /test can never inherit a result run without it"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "cc743bec3d6e05140bf6be3c15b3865f06e5266c6c9b265178ad85fca5361638"
+        "de5c871398b650340b8abc47ebc759d8a0af4e3a41f68aecc747b4b24ba141f2"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -421,7 +425,8 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
         ),
         (|p| p.sandbox_version = 1, "bad-manifest"),
         (|p| p.sandbox_version = 2, "bad-manifest"),
-        (|p| p.sandbox_version = 4, "bad-manifest"),
+        (|p| p.sandbox_version = 3, "bad-manifest"),
+        (|p| p.sandbox_version = 5, "bad-manifest"),
         (
             |p| p.schema = "farmd/profile-manifest/v2".into(),
             "bad-manifest",
