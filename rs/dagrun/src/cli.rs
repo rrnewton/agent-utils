@@ -61,7 +61,9 @@ use crate::model::{
     step_classification, step_width_is_resizable, DagConfig, ResourceHint, Step, StepOutcome,
     DEFAULT_STEP_TIMEOUT, JOBS_ENV_ENV,
 };
-use crate::perflog::{append_step_profiles, append_step_timeseries, child_cpu_seconds, PerfWindow};
+use crate::perflog::{
+    append_step_profiles, append_step_timeseries, child_cpu_seconds, PerfWindow, PROFILE_DIR_ENV,
+};
 use crate::profile_capture::{
     capture_at_sweet_spot, select_capture_sweet_spot, CaptureConfig, IsolatedTrialRequest,
     IsolatedTrialResult, RunIsolatedTrial, SweetSpotSelection,
@@ -85,10 +87,6 @@ use crate::sweep::{
 use crate::sync::{self, SyncBackend};
 use crate::viz::{to_ascii, to_ascii_groups, to_dot, to_dot_groups, GROUP_BY_KEYS};
 use crate::{PROG, VERSION};
-
-/// Environment variable overriding the default profile-store location (Feature D). An explicit
-/// `--perf-dir` still wins over this; `--no-profile` disables logging entirely.
-const PROFILE_DIR_ENV: &str = "DAGRUN_PROFILE_DIR";
 
 /// Environment variable naming a file the run overwrites with the tags of
 /// its NO_RESULT steps, one per line (#2207). A consumer that only sees the

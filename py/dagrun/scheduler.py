@@ -92,6 +92,7 @@ from dagrun.proccpu import (
     ProcessGroupCpu,
     Unavailable,
 )
+from dagrun.perflog import PROFILE_DIR_ENV
 from dagrun.profile_enrich import (
     resolve_effective_inner_jobs,
     step_enrichment_columns,
@@ -1959,6 +1960,10 @@ class Runner:
         """Supervise ONE step: launch, pump stdout, enforce the timeout, reap, classify."""
         self._emit(f"[{step.tag}] ▶ START  {step.desc}")
         env = dict(os.environ)
+        # The profile store belongs to this run, not its steps: a gate points it at durable
+        # history, and a test the gate runs must neither write fake rows there nor read its
+        # feedback. A step that declares its own store in step.env still gets it below.
+        env.pop(PROFILE_DIR_ENV, None)
         env.update(step.env)
         inner_jobs = preferred_inner_jobs(step)
         # Deliver the width through this machine's env channel when it has one. Empty overlay
@@ -2962,6 +2967,11 @@ class Runner:
             if wall_budget > 0:
                 fields.append(("wall_limit_s", str(wall_budget)))
             fields.extend(_cpu_journal_fields(cpu_stats))
+            # The kernel's memory high-water mark, read before cleanup beside the CPU counters
+            # above. Absent when unboxed or unreadable, never a measured zero: the journal
+            # outlives the profile flush, so sizing history needs the peak here too.
+            if peak is not None:
+                fields.append(("memory_peak_bytes", str(peak)))
             load_end = self._load_sample()
             _note_load1(load_end)
             load_snapshot = load_tracker.snapshot()

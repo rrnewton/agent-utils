@@ -25,6 +25,7 @@ from dagrun.model import (
     StructuredTestResultsManifest,
     graph_structure_violations,
 )
+from dagrun.perflog import PROFILE_DIR_ENV
 from dagrun.protocols import RunResult
 from dagrun.scheduler import (
     _ABSENT,
@@ -290,6 +291,29 @@ def test_unboxed_delegation_fallback_is_exported_only_to_the_opted_in_step(
     assert result.ok
     assert delegated.read_text() == "1"
     assert ordinary.read_text() == "absent"
+
+
+def test_steps_do_not_inherit_the_outer_profile_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gate points the outer run at durable history; a test it runs must neither
+    write fake rows there nor read its feedback. A step's own declared store stays."""
+    ordinary = tmp_path / "ordinary"
+    declared = tmp_path / "declared"
+    monkeypatch.setenv(PROFILE_DIR_ENV, "/durable/gate/profiles")
+    cfg = DagConfig(
+        steps=(
+            Step("g", "ordinary", "",
+                 f"printf '%s' \"${{{PROFILE_DIR_ENV}-absent}}\" > {ordinary}"),
+            Step("g", "declared", "",
+                 f"printf '%s' \"${{{PROFILE_DIR_ENV}-absent}}\" > {declared}",
+                 env={PROFILE_DIR_ENV: "/step/own/store"}),
+        )
+    )
+    result = run_dag(cfg, jobs=2, verbosity=0, cgroups=NoopCgroups())
+    assert result.ok
+    assert ordinary.read_text() == "absent"
+    assert declared.read_text() == "/step/own/store"
 
 
 def test_dep_failure_skips_dependent() -> None:

@@ -34,6 +34,9 @@ JournalValue = str | bool
 class _FullCounters(NoopCgroups):
     enabled = True
 
+    def peak_bytes(self, tag: str) -> int:
+        return 1_234_567_890
+
     def cpu_stats(self, tag: str) -> dict[str, int]:
         # Under the step's 30 s CPU budget: the runner's 1 Hz CPU monitor reads these
         # same counters, so on a hot host where `true` takes over a second to exit a
@@ -137,6 +140,9 @@ def test_a_boxed_step_journals_what_it_consumed_and_what_it_was_allowed(
     assert record["cpu_system_usec"] == "5926893"
     assert record["cpu_nr_throttled"] == "994"
     assert record["cpu_throttled_usec"] == "431942000"
+    # The kernel's memory high-water mark rides beside the CPU counters, because this
+    # journal is what sizing history keeps after the profile flush is gone.
+    assert record["memory_peak_bytes"] == "1234567890"
     # The journal-facing split reconciles with the journal-facing total to within
     # 2 usec of per-field truncation (nice time is inside user, not a remainder;
     # see the function-level test for the retained-record sums).
@@ -168,6 +174,7 @@ def test_a_partially_reporting_kernel_contributes_only_what_it_reported(
     assert "cpu_system_usec" not in record
     assert "cpu_nr_throttled" not in record
     assert "cpu_throttled_usec" not in record
+    assert "memory_peak_bytes" not in record
 
 
 def test_an_unboxed_step_journals_no_cpu_counters_at_all(tmp_path: Path) -> None:
@@ -175,6 +182,7 @@ def test_an_unboxed_step_journals_no_cpu_counters_at_all(tmp_path: Path) -> None
     # a claim that the step consumed nothing.
     record = _step_end(tmp_path / "unboxed", NoopCgroups(), cpu_timeout=0)
     assert "cpu_usage_usec" not in record
+    assert "memory_peak_bytes" not in record
     # The budget recorded is the one actually IN FORCE, so a step that declares none still shows
     # the DAG's small default rather than looking unbounded.
     assert record["cpu_limit_s"] == str(DEFAULT_SMALL_CPU_TIMEOUT)

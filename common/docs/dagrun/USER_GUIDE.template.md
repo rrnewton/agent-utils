@@ -978,7 +978,10 @@ alias. Other commands use `--perf-dir`. An explicit directory wins over
 `DAGRUN_PROFILE_DIR`, which wins over the default. These flags change only the
 artifact-store location: they do **not** redirect the sweep table, diagnostics,
 or child-process output. `--no-profile` disables profile-store writes. Reading is independent: use
-`--no-profile-feedback` when a plan must ignore an existing store. Every writer
+`--no-profile-feedback` when a plan must ignore an existing store. Steps don't
+inherit an ambient `DAGRUN_PROFILE_DIR`, because the store belongs to the outer
+run and a test it runs shouldn't write or read that history; a step that declares
+its own store in `env` still gets it. Every writer
 prints the paths it wrote, so profiling is never silent. A sweep's store can
 contain:
 

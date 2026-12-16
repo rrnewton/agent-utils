@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import fcntl
+import gzip
 import importlib.util
 import json
 import os
@@ -3329,6 +3330,106 @@ def test_gate_log_retention_is_bounded(tmp_path: Path) -> None:
     removed = gate.prune_gate_logs(keep=3)
     assert removed == 4
     assert sorted(d.name for d in root.iterdir()) == ["run-4", "run-5", "run-6"]
+
+
+def test_pruning_archives_the_whole_journal_before_the_logs_go(tmp_path: Path) -> None:
+    """A green run's journal outlives its log directory: the prune gzips it whole
+    to gate-journals/<run-id>.jsonl.gz first, and only then removes the logs."""
+    gate = _gate_module()
+    root = tmp_path / "gate-logs"
+    journal = (b'{"event":"step_end","step":"a.green","ok":true,'
+               b'"memory_peak_bytes":"12345"}\n{"event":"run_end"}\n')
+    old = root / "run-old"
+    old.mkdir(parents=True)
+    (old / "journal.jsonl").write_bytes(journal)
+    (old / "a.green.log").write_text("log")
+    os.utime(old, (1000, 1000))
+    bare = root / "run-bare"
+    bare.mkdir()
+    os.utime(bare, (1001, 1001))
+    kept = root / "run-kept"
+    kept.mkdir()
+    (kept / "journal.jsonl").write_bytes(b"kept\n")
+    os.utime(kept, (1002, 1002))
+    # Idempotent: archiving the same run again lands the same bytes.
+    assert gate.archive_gate_journal(old)
+    archive = tmp_path / "gate-journals" / "run-old.jsonl.gz"
+    first = archive.read_bytes()
+    assert gate.archive_gate_journal(old)
+    assert archive.read_bytes() == first
+    assert gate.prune_gate_logs(keep=1) == 2
+    assert sorted(d.name for d in root.iterdir()) == ["run-kept"]
+    assert gzip.decompress(archive.read_bytes()) == journal
+    # Nothing to archive is not a failure, and a kept run is not archived early.
+    assert sorted(d.name for d in (tmp_path / "gate-journals").iterdir()) == ["run-old.jsonl.gz"]
+
+
+def test_a_journal_that_cannot_be_archived_keeps_its_directory(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """Retention never deletes the only copy: an unwritable archive root and a
+    symlinked journal both keep their directory, loudly."""
+    gate = _gate_module()
+    root = tmp_path / "gate-logs"
+    old = root / "run-old"
+    old.mkdir(parents=True)
+    (old / "journal.jsonl").write_bytes(b"{}\n")
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("x")
+    monkeypatch.setenv("GATE_JOURNAL_ROOT", str(blocked))
+    assert gate.prune_gate_logs(keep=0) == 0
+    assert old.is_dir()
+    assert "could not be archived" in capsys.readouterr().out
+    # A journal symlink is not followed either, however readable its target is.
+    monkeypatch.delenv("GATE_JOURNAL_ROOT")
+    (old / "journal.jsonl").unlink()
+    (tmp_path / "elsewhere.jsonl").write_bytes(b"{}\n")
+    (old / "journal.jsonl").symlink_to(tmp_path / "elsewhere.jsonl")
+    assert gate.prune_gate_logs(keep=0) == 0
+    assert old.is_dir()
+    assert "the directory stays" in capsys.readouterr().out
+    assert not (tmp_path / "gate-journals" / "run-old.jsonl.gz").exists()
+
+
+def test_admitted_command_gets_the_durable_profile_store_beside_the_ledger(
+        tmp_path: Path) -> None:
+    """The gate supplies $DAGRUN_PROFILE_DIR only when nobody chose: a caller value
+    survives, and a command naming its own store gets no variable at all."""
+    ledger = tmp_path / "state" / "ledger.jsonl"
+    env = {**_env(tmp_path), "GATE_LEDGER": str(ledger)}
+    env.pop("DAGRUN_PROFILE_DIR", None)
+    env.pop("VALIDATE_DAGRUN_FLAGS", None)
+    env.pop("BOX_FLAGS", None)
+    script = "import os; print('profiledir=' + os.environ.get('DAGRUN_PROFILE_DIR', '<unset>'))"
+
+    def shown(extra_env: dict[str, str], *args: str) -> str:
+        result = subprocess.run(
+            [PY, str(GATE), "--", PY, "-c", script, *args],
+            env={**env, **extra_env}, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stdout
+        return next(line.split("=", 1)[1] for line in result.stdout.splitlines()
+                    if line.startswith("profiledir="))
+
+    assert shown({}) == str(tmp_path / "state" / "profiles")
+    assert shown({"DAGRUN_PROFILE_DIR": "/caller/store"}) == "/caller/store"
+    assert shown({}, "--perf-dir", "/caller/store") == "<unset>"
+
+
+def test_profile_default_respects_choices_it_can_see(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = _gate_module()
+    monkeypatch.delenv("DAGRUN_PROFILE_DIR", raising=False)
+    monkeypatch.delenv("VALIDATE_DAGRUN_FLAGS", raising=False)
+    monkeypatch.delenv("BOX_FLAGS", raising=False)
+    ledger = str(tmp_path / "state" / "ledger.jsonl")
+    durable = {"DAGRUN_PROFILE_DIR": str(tmp_path / "state" / "profiles")}
+    assert gate._profile_environment(["validate.py"], ledger) == durable
+    # Feedback off is not profiling off: the store still gets written.
+    assert gate._profile_environment(["dagrun", "run", "--no-profile-feedback"], ledger) == durable
+    for command in (["dagrun", "run", "--perf-dir=/x"], ["dagrun", "run", "--no-profile"],
+                    ["/bin/sh", "-c", "dagrun run --perf-dir /x"]):
+        assert gate._profile_environment(command, ledger) == {}, command
+    monkeypatch.setenv("VALIDATE_DAGRUN_FLAGS", "--keep-going --perf-dir /x")
+    assert gate._profile_environment(["validate.py"], ledger) == {}
 @pytest.mark.parametrize("raw", ["nan", "inf", "-inf", "-2", "lots"])
 def test_gate_memory_need_refuses_non_finite(tmp_path: Path, raw: str) -> None:
     """#2062 follow-up: GATE_MEMORY_NEED_GIB / MemoryMax / --memory-need-gib

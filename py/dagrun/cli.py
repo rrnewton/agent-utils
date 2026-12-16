@@ -108,6 +108,7 @@ from dagrun.profile_capture import (
     select_sweet_spot,
 )
 from dagrun.orphan_custody import start_custody, stop_custody
+from dagrun.perflog import PROFILE_DIR_ENV
 from dagrun.profile_enrich import container_core_budget
 from dagrun.protocols import CgroupManager, MetricsSink, RunResult, RunWindow, StepOutcome
 from dagrun.reservation import Reservation
@@ -144,10 +145,6 @@ CGROUP_SETUP_ENVIRONMENT_ERROR = (
     "ENVIRONMENT: managed cgroup scope could not quiesce and delegate per-step controllers; "
     "no DAG node started and no product build started"
 )
-
-#: Environment variable overriding the default profile-store location (Feature D). An explicit
-#: ``--perf-dir`` still wins over this; ``--no-profile`` disables logging entirely.
-PROFILE_DIR_ENV = "DAGRUN_PROFILE_DIR"
 
 #: Environment variable naming a file the run overwrites with the tags of
 #: its NO_RESULT steps, one per line (#2207). A consumer that only sees the

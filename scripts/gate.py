@@ -55,6 +55,16 @@ $DAGRUN_LOG_DIR (dagrun's per-step evidence is opt-in on that
 variable), printed at admission, and recorded as the ledger row's
 log_path. Retention is bounded: the newest $GATE_LOG_KEEP (default
 20) directories stay, older ones are pruned when a gate finishes.
+Before a directory goes, its journal.jsonl is archived whole and
+gzipped to gate-journals/<run-id>.jsonl.gz beside the log root
+(override $GATE_JOURNAL_ROOT), so the per-step wall, CPU and memory
+peak outlive the logs; a journal that cannot be archived keeps its
+directory and says so. The admitted command also gets
+$DAGRUN_PROFILE_DIR pointing at profiles/ beside the ledger, unless
+the caller already chose a store or turned profiling off, because
+the repo-local default fragments across worktrees and dies with them.
+Dagrun drops that variable from its steps, so tests a gate runs never
+write the durable store.
 
 Host load (#2747 gate-journal-load1-per-step): the runner records
 host load1/load5 in its journal at each step's start and end
@@ -422,6 +432,7 @@ import dataclasses
 import datetime as dt
 import fcntl
 import fnmatch
+import gzip
 import hashlib
 import json
 import math
@@ -1608,6 +1619,48 @@ def gate_log_root() -> Path:
     return Path(os.environ.get("GATE_LOG_ROOT") or DEFAULT_GATE_LOG_ROOT).expanduser()
 
 
+def gate_journal_root() -> Path:
+    """Where pruned runs' journals live on: $GATE_JOURNAL_ROOT, else
+    gate-journals beside the log root, so anything that redirects the
+    log root redirects this too. One gzipped journal per run, in a
+    directory of its own."""
+    configured = os.environ.get("GATE_JOURNAL_ROOT")
+    if configured:
+        return Path(configured).expanduser()
+    return gate_log_root().parent / "gate-journals"
+
+
+def gate_profile_dir(explicit_ledger: str | None = None) -> Path:
+    """The durable dagrun profile store for gates: profiles/ beside the
+    ledger, so a redirected ledger (a test, another host's state)
+    redirects the store with it."""
+    return ledger_path(explicit_ledger).parent / "profiles"
+
+
+#: A profile choice a caller already made, visible without parsing the
+#: command: an explicit store, or profiling turned off.
+_PROFILE_CHOICE = re.compile(r"(?<![\w-])--(?:perf-dir|no-profile)(?=$|[=\s])")
+
+
+def _profile_environment(command: list[str], explicit_ledger: str | None = None) -> dict[str, str]:
+    """$DAGRUN_PROFILE_DIR for the admitted command, or nothing.
+
+    Dagrun's own default is ./.dagrun/profiles, so gate profiles
+    fragmented across worktrees and died with them, and the learned
+    estimates never saw most of the history. A caller who already set
+    the variable, or whose command (or $VALIDATE_DAGRUN_FLAGS /
+    $BOX_FLAGS, which validate.py forwards to dagrun) names --perf-dir
+    or --no-profile, keeps that choice: this only supplies the default
+    nobody stated. Dagrun drops the variable from its steps, so a test
+    a gate runs cannot write or read this store by inheritance."""
+    if os.environ.get("DAGRUN_PROFILE_DIR"):
+        return {}
+    forwarded = os.environ.get("VALIDATE_DAGRUN_FLAGS") or os.environ.get("BOX_FLAGS", "")
+    if _PROFILE_CHOICE.search(" ".join([*command, forwarded])):
+        return {}
+    return {"DAGRUN_PROFILE_DIR": str(gate_profile_dir(explicit_ledger))}
+
+
 def gate_log_dir(run_id: str) -> Path:
     """This gate's step-log directory, passed to dagrun as
     $DAGRUN_LOG_DIR (its evidence is opt-in on exactly that variable)
@@ -1623,11 +1676,65 @@ def gate_log_dir(run_id: str) -> Path:
     return gate_log_root() / run_id
 
 
+def archive_gate_journal(log_dir: Path) -> bool:
+    """Archive one run's whole journal before its logs go, or say why not.
+
+    The journal is the only per-step record a green run leaves — red
+    evidence keeps failed steps only — so pruning it with the logs
+    threw away the history sizing work reads. The copy is gzipped with
+    no timestamp and published by rename, so archiving the same run
+    again lands the same bytes and a concurrent prune never sees a
+    partial file. True when there is nothing to keep or the archive
+    landed; False, with a printed warning, when the journal exists and
+    could not be read or written, and the caller then keeps the whole
+    directory rather than deleting the only copy."""
+    opened = _open_source(log_dir / "journal.jsonl")
+    if opened == "absent":
+        return True
+    if isinstance(opened, str):
+        print(f"gate: warning: journal in {log_dir} is {opened}; the directory stays "
+              "until it can be archived", flush=True)
+        return False
+    fd, size = opened
+    root = gate_journal_root()
+    tmp: Path | None = None
+    try:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(
+            dir=root, prefix=f".{log_dir.name}.", suffix=".tmp", delete=False)
+        tmp = Path(handle.name)
+        with handle:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=handle, mtime=0) as archive:
+                offset = 0
+                while offset < size:
+                    chunk = os.pread(fd, min(1 << 20, size - offset), offset)
+                    if not chunk:
+                        raise OSError(f"journal shrank to {offset} of {size} bytes while reading")
+                    archive.write(chunk)
+                    offset += len(chunk)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, root / f"{log_dir.name}.jsonl.gz")
+        tmp = None
+        return True
+    except OSError as exc:
+        print(f"gate: warning: journal in {log_dir} could not be archived to {root} "
+              f"({exc}); the directory stays until it can be", flush=True)
+        return False
+    finally:
+        os.close(fd)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def prune_gate_logs(keep: int | None = None) -> int:
     """Bounded retention (#2078): keep the newest `keep` gate log
     directories (by modification time), remove the rest. $GATE_LOG_KEEP
-    overrides; an unusable value keeps the default. Best effort: a
-    prune failure never changes a gate's result."""
+    overrides; an unusable value keeps the default. Each directory's
+    journal is archived first (see `archive_gate_journal`); one that
+    cannot be archived is kept, so retention can overrun its bound but
+    never loses a journal silently. Best effort: a prune failure never
+    changes a gate's result."""
     if keep is None:
         raw = os.environ.get("GATE_LOG_KEEP")
         try:
@@ -1635,14 +1742,33 @@ def prune_gate_logs(keep: int | None = None) -> int:
         except ValueError:
             keep = GATE_LOG_KEEP
     root = gate_log_root()
+    dirs: list[tuple[float, Path]] = []
     try:
-        dirs = sorted((d for d in root.iterdir() if d.is_dir()),
-                      key=lambda d: d.stat().st_mtime, reverse=True)
+        children = list(root.iterdir())
     except OSError:
         return 0
+    for child in children:
+        try:
+            st = child.lstat()
+        except OSError:
+            continue
+        # Real directories only: a symlink in the root is not a run this
+        # gate made, and neither archiving nor removing may follow it.
+        if stat.S_ISDIR(st.st_mode):
+            dirs.append((st.st_mtime, child))
+    dirs.sort(key=lambda entry: entry[0], reverse=True)
     removed = 0
-    for stale in dirs[max(keep, 0):]:
-        shutil.rmtree(stale, ignore_errors=True)
+    for _mtime, stale in dirs[max(keep, 0):]:
+        if not archive_gate_journal(stale):
+            continue
+        try:
+            shutil.rmtree(stale)
+        except FileNotFoundError:
+            continue  # a concurrent gate's prune got there first
+        except OSError as exc:
+            print(f"gate: warning: archived log directory {stale} could not be removed "
+                  f"({exc})", flush=True)
+            continue
         removed += 1
     return removed
 
@@ -4911,6 +5037,10 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     # #2078: this gate's durable step-log directory, outside the worktree.
     log_dir = gate_log_dir(run_id)
     print(f"gate: step logs kept in {log_dir} (recorded in the ledger, #2078)", flush=True)
+    profile_env = _profile_environment(command, getattr(args, "ledger", None))
+    if profile_env:
+        print(f"gate: dagrun profiles go to {profile_env['DAGRUN_PROFILE_DIR']} "
+              "(beside the ledger, not this worktree)", flush=True)
     rss_peak_gib = 0.0
     # #2311: the checkout this run tests, read again when it ends.
     identity_at_start = _tree_identity(Path.cwd())
@@ -4940,7 +5070,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         proc = subprocess.Popen(
             run_command,
             env=_child_environment(GATE_ADMISSION_RUN_ID=run_id, DAGRUN_LOG_DIR=str(log_dir),
-                                   **_capped_environment(quota_cpus)),
+                                   **profile_env, **_capped_environment(quota_cpus)),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -6459,7 +6589,7 @@ def main(argv: list[str] | None = None) -> int:
                              "$GATE_MEMORY_NEED_GIB, then $GATE_MEMORY_MAX_GIB, then the ledger's "
                              "measured peak, then 32 GiB heavy / 8 GiB light)")
     parser.add_argument("--ledger", default=None,
-                        help="durable ledger path (default ~/.local/state/agent-utils/gate-ledger.jsonl, or $GATE_LEDGER)")
+                        help="durable ledger path (default ~/.local/state/agent-utils/gate-ledger.jsonl, or $GATE_LEDGER); the admitted command also gets $DAGRUN_PROFILE_DIR=profiles/ beside it unless the caller already chose a store or --no-profile, and a pruned run's journal is gzipped to gate-journals/ beside the gate-log root ($GATE_JOURNAL_ROOT) before its logs go")
     parser.add_argument("--allow-slot-root", action="store_true",
                         help="run a full gate from a checkout hosting nested worktrees (#2044); "
                              "without it that slot root is refused, because its own branch "

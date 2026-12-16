@@ -5,6 +5,20 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.19.0] - 2026-12-16
+
+### Added
+
+- Journal `step_end` records carry `memory_peak_bytes` when the kernel measured
+  it, in both editions, and stay without it when unboxed
+  (#3114 distributed-dag-partitioning).
+
+### Changed
+
+- Breaking: steps no longer inherit an ambient `DAGRUN_PROFILE_DIR`, because
+  the store belongs to the outer run. A step that declares its own store in
+  `env` still gets it.
+
 ## [0.18.0] - 2026-12-16
 
 ### Added

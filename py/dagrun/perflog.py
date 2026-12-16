@@ -22,6 +22,7 @@ from typing import Iterator
 from dagrun.protocols import MetricsSink, RunWindow
 
 __all__ = [
+    "PROFILE_DIR_ENV",
     "CSV_COLUMNS",
     "STEP_PROFILE_COLUMNS",
     "STEP_TIMESERIES_COLUMNS",
@@ -38,6 +39,12 @@ __all__ = [
     "CsvMetricsSink",
     "effective_cpu_quota",
 ]
+
+#: Environment variable overriding the default profile-store location. An explicit
+#: ``--perf-dir`` still wins over this; ``--no-profile`` disables logging entirely. The
+#: scheduler drops an inherited value from its steps, because the store belongs to the
+#: outer run: a test a gate runs must not write or read the gate's durable history.
+PROFILE_DIR_ENV = "DAGRUN_PROFILE_DIR"
 
 #: CSV row terminator. The stdlib csv module defaults to RFC-4180 ``\r\n`` (CRLF); we pin ``\n``
 #: (LF) so the on-disk store is byte-identical to the Rust build (which writes LF) and a checked-in

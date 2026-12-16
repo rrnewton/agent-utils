@@ -351,3 +351,58 @@ fn delegated_nested_run_keeps_descendants_in_the_outer_owned_subtree() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn steps_do_not_inherit_the_outer_profile_store() {
+    // A gate points the outer run at durable history; a test it runs must neither write
+    // fake rows there nor read its feedback. A step's own declared store stays.
+    let bin = env!("CARGO_BIN_EXE_dagrun");
+    let dir = std::env::temp_dir().join(format!("dagrun_profile_env_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ordinary = dir.join("ordinary");
+    let declared = dir.join("declared");
+    let dag = dir.join("dag.json");
+    let document = serde_json::json!({
+        "steps": [
+            {"group": "g", "job": "ordinary",
+             "cmd": format!(
+                 "printf '%s' \"${{DAGRUN_PROFILE_DIR-absent}}\" > {}",
+                 ordinary.display())},
+            {"group": "g", "job": "declared",
+             "cmd": format!(
+                 "printf '%s' \"${{DAGRUN_PROFILE_DIR-absent}}\" > {}",
+                 declared.display()),
+             "env": {"DAGRUN_PROFILE_DIR": "/step/own/store"}},
+        ]
+    });
+    std::fs::write(&dag, serde_json::to_vec(&document).unwrap()).unwrap();
+    let output = Command::new(bin)
+        .args([
+            "run",
+            "--dag",
+            dag.to_str().unwrap(),
+            "--unsafe-no-cgroups",
+            "--no-profile",
+            "--no-profile-feedback",
+            "-q",
+        ])
+        .env("DAGRUN_PROFILE_DIR", "/durable/gate/profiles")
+        .env_remove(OUTER_RUN_ENV)
+        .env_remove(DELEGATED_CGROUP_ENV)
+        .env_remove(DELEGATED_UNBOXED_ENV)
+        .output()
+        .expect("failed to spawn dagrun");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&ordinary).unwrap(), "absent");
+    assert_eq!(
+        std::fs::read_to_string(&declared).unwrap(),
+        "/step/own/store"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

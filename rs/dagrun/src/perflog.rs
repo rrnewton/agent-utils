@@ -23,6 +23,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ambient::host_busy_jiffies;
 
+/// Environment variable overriding the default profile-store location. An explicit `--perf-dir`
+/// still wins over this; `--no-profile` disables logging entirely. The scheduler drops an
+/// inherited value from its steps, because the store belongs to the outer run: a test a gate
+/// runs must not write or read the gate's durable history.
+pub(crate) const PROFILE_DIR_ENV: &str = "DAGRUN_PROFILE_DIR";
+
 /// Whole-run summary columns (append-only: never reorder or remove).
 pub const CSV_COLUMNS: [&str; 15] = [
     "timestamp",

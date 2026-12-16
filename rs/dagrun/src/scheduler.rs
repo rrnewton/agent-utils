@@ -64,6 +64,7 @@ use crate::model::{
     ABORTED_BY_PEER_FAILURE_REASON, ABORTED_BY_RUN_BUDGET_REASON, DAGRUN_EXTRA_ARGS_ENV,
     JOBS_ENV_ENV,
 };
+use crate::perflog::PROFILE_DIR_ENV;
 use crate::proccpu::{ProcessGroupCpu, CPU_SOURCE_CGROUP, CPU_SOURCE_PROCFS};
 use crate::profile_enrich::{resolve_effective_inner_jobs, step_enrichment_columns};
 use crate::resource_caps::{Acquire as SharedResourceAcquire, Coordinator as ResourceCoordinator};
@@ -4168,6 +4169,10 @@ fn run_step(ctx: StepCtx) {
         None => Command::new("bash"),
     };
     cmd.arg("-c").arg(&run_cmd);
+    // The profile store belongs to this run, not its steps: a gate points it at durable
+    // history, and a test the gate runs must neither write fake rows there nor read its
+    // feedback. A step that declares its own store in step.env still gets it below.
+    cmd.env_remove(PROFILE_DIR_ENV);
     for (k, v) in &step.env {
         cmd.env(k, v);
     }
@@ -5420,6 +5425,12 @@ fn run_step(ctx: StepCtx) {
                 .into_iter()
                 .map(|(key, value)| (key, JournalValue::Text(value))),
         );
+        // The kernel's memory high-water mark, read before cleanup beside the CPU counters
+        // above. Absent when unboxed or unreadable, never a measured zero: the journal
+        // outlives the profile flush, so sizing history needs the peak here too.
+        if let Some(peak) = peak {
+            fields.push(("memory_peak_bytes", JournalValue::Text(peak.to_string())));
+        }
         // WHY this step ended as it did. Without it the record says a step was not ok, or was
         // cancelled, and never what happened -- so a cancelled step could be COUNTED and never
         // NAMED, and an unknown nobody can name is an unknown nobody can drive down. Empty on a
@@ -11150,6 +11161,49 @@ int main(void) {
         assert!(journal.contains(r#""load1_end":null"#), "{journal}");
         assert!(journal.contains(r#""load1_min":null"#), "{journal}");
         assert!(journal.contains(r#""load1_hist":null"#), "{journal}");
+        // Unboxed there is no kernel peak to journal, and absent is the honest record.
+        assert!(!journal.contains("memory_peak_bytes"), "{journal}");
+    }
+
+    #[test]
+    fn step_journal_records_the_measured_memory_peak() {
+        let dir = std::env::temp_dir().join(format!("dagrun-peak-journal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = DagConfig {
+            steps: vec![step("g", "quick", "true", &[], 0.0, &[])],
+            ..Default::default()
+        };
+        let manager = Arc::new(PlantedCgroups::new(&[(
+            "g.quick",
+            1_234_567_890,
+            "max",
+            &[],
+        )]));
+        let mut runner = Runner::new(
+            &cfg,
+            1,
+            1,
+            false,
+            0,
+            Some(manager),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let logs = dir.join("logs");
+        runner.evidence = Some(Arc::new(RunEvidence::open(Some(logs.clone())).unwrap()));
+        let (ok, _wall) = runner.run();
+        assert!(ok);
+        let journal = std::fs::read_to_string(logs.join("journal.jsonl")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let end = journal
+            .lines()
+            .find(|line| line.contains(r#""event":"step_end""#))
+            .expect("step_end record");
+        assert!(end.contains(r#""memory_peak_bytes":"1234567890""#), "{end}");
     }
 
     /// The terminal step record must carry what the step actually consumed.
