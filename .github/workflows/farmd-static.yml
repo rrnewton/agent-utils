@@ -1,0 +1,35 @@
+name: farmd static musl
+
+# #3116 farmd-static-binary. The ordinary gate builds the host target,
+# which is exactly how a glibc-only ioctl type survived. This job
+# builds the distribution target and proves the result is static.
+
+on:
+  push:
+    paths: [rs/farmd/**, rs/Cargo.toml, rs/Cargo.lock, .github/workflows/farmd-static.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  musl:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build static farmd
+        run: cargo build --locked --release --manifest-path rs/Cargo.toml -p farmd --target x86_64-unknown-linux-musl
+      - name: Prove it is static and runs
+        run: |
+          B=rs/target/x86_64-unknown-linux-musl/release/farmd
+          file "$B" | tee /dev/stderr | grep -Eq 'static(-pie)? linked'
+          "$B" --help | head -3
+          sha256sum "$B"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farmd-x86_64-linux-musl
+          path: rs/target/x86_64-unknown-linux-musl/release/farmd

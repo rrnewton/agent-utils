@@ -252,7 +252,7 @@ fn probe_path(
             // the kernel refuses a nonzero one, and a variadic call
             // without it passes whatever was in the register.
             let v =
-                unsafe { libc::ioctl(f.as_raw_fd(), 0xAE00 as libc::c_ulong, 0 as libc::c_ulong) };
+                unsafe { libc::ioctl(f.as_raw_fd(), 0xAE00 as libc::Ioctl, 0 as libc::c_ulong) };
             if v != 12 {
                 return Err(format!(
                     "device-identity-mismatch: {path} KVM_GET_API_VERSION {v} (errno {}), want 12",

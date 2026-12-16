@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.24.1] - 2026-12-16
+
+### Fixed
+
+- The static musl target builds (#3116 farmd-static-binary): one ioctl
+  request now uses the portable `libc::Ioctl` rather than a glibc-only
+  type, which is all that stopped it. A dedicated workflow builds the
+  distribution target on the paths that can break it, proves the result
+  is static, runs its help, and uploads the artifact. The author's local
+  release binary was static-pie at 4.76 MB; the workflow itself hasn't
+  run in CI yet, and Windows remains a port.
+
 ## [0.24.0] - 2026-12-16
 
 ### Added
