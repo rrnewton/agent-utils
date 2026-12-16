@@ -1272,6 +1272,45 @@ fn container_config_refusals() {
     edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
     let e = farmd::worker::load_config(&f).unwrap_err();
     assert!(e.contains("systempaths-identity-unproven"), "{e}");
+    // A delegated cgroup keeps its own names at load too, even
+    // though a valid one always names seccomp and systempaths beside
+    // it: the combination, the governor, and trusted submitters each
+    // refuse as delegation rather than as a sibling grant.
+    let delegated = |extra: Value| {
+        let mut ex = json!({"kind": "podman", "image": image, "binary": "/bin/true",
+            "pids": 128, "delegated_cgroup": true, "seccomp": "unconfined",
+            "systempaths_unconfined": true});
+        for (k, v) in extra.as_object().unwrap() {
+            ex[k] = v.clone();
+        }
+        farm.config(json!({"p": profile(vec!["/g".into()], ex)}))
+    };
+    let f = delegated(json!({"systempaths_unconfined": false}));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.contains("delegated-cgroup-combination-unproven"), "{e}");
+    let f = delegated(json!({}));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.starts_with("delegated-cgroup-ungoverned-unproven"), "{e}");
+    edit(&f, &|v| {
+        v["governor"] = json!({"profile": "devserver", "disk_quota": "ext4-image"})
+    });
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(
+        e.starts_with("delegated-cgroup-trusted-submitters-required: profile p"),
+        "{e}"
+    );
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
+    assert!(
+        farmd::worker::load_config(&f).unwrap().profiles["p"]
+            .executor
+            .delegated_cgroup
+    );
+    edit(&f, &|v| v["profiles"]["p"]["network"] = json!("egress"));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    // Egress breaks the seccomp grant delegation rides on, and that
+    // shared check speaks first at load; the shape test pins
+    // delegation's own network name where the function is judged.
+    assert!(e.starts_with("seccomp-network-unproven"), "{e}");
     for (name, p, why) in [
         (
             "unlisted",
@@ -2209,6 +2248,114 @@ fn governed_split_plan_custody_and_doctor() {
         .iter()
         .any(|a| a.contains(&"rm".to_string()) && a.contains(&"c".repeat(64))));
 
+    // A delegated attempt through the same trampoline: the
+    // annotation is the only argv the grant itself adds, the hook
+    // JSON carries this attempt's leaf, and the pin the fake runtime
+    // reads back after two execs points hooks_dir at the per-attempt
+    // directory from its one [engine] table. Doctor names the grant,
+    // and neither half of the probed combination may go missing.
+    let del = farmd::executor::Executor {
+        delegated_cgroup: true,
+        seccomp: "unconfined".into(),
+        systempaths_unconfined: true,
+        ..ex.clone()
+    };
+    let (lines, healthy) = del.doctor("nested", "none", true, true);
+    let text = lines.join("\n");
+    assert!(healthy, "{text}");
+    assert!(text.contains("delegated cgroup: a prestart hook"), "{text}");
+    assert!(
+        text.contains("strictly inside this attempt's leaf"),
+        "{text}"
+    );
+    assert!(text.contains("raise the payload caps"), "{text}");
+    for missing in [
+        farmd::executor::Executor {
+            systempaths_unconfined: false,
+            ..del.clone()
+        },
+        farmd::executor::Executor {
+            seccomp: "runtime-default".into(),
+            ..del.clone()
+        },
+    ] {
+        let e = plan(&missing, &dirs("g-g3"), 384 << 20, "none")
+            .err()
+            .unwrap();
+        assert!(
+            e.starts_with("delegated-cgroup-combination-unproven"),
+            "{e}"
+        );
+        let (lines, healthy) = missing.doctor("nested", "none", true, true);
+        assert!(
+            !healthy
+                && lines
+                    .join("\n")
+                    .contains("delegated-cgroup-combination-unproven")
+        );
+    }
+    let attempt = dirs("h-g3");
+    let mut p = plan(&del, &attempt, 384 << 20, "none").unwrap();
+    let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
+    assert!(record.contains(r#""delegated_cgroup":true"#), "{record}");
+    let hook: Value = serde_json::from_str(
+        &std::fs::read_to_string(attempt.join("hooks/farmd-cgroup.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(hook["stages"], json!(["prestart"]), "{hook}");
+    assert_eq!(
+        hook["when"]["annotations"],
+        json!({"^farmd.delegated-cgroup$": "^1$"}),
+        "{hook}"
+    );
+    assert_eq!(hook["hook"]["args"][1], "__cgroup-hook", "{hook}");
+    assert_eq!(
+        hook["hook"]["args"][2],
+        attempt.join("leaf").to_string_lossy().into_owned(),
+        "the hook judges against the leaf farmd planned, not the document: {hook}"
+    );
+    // A hooks directory this plan didn't make could carry another
+    // hook beside farmd's, so planning over one refuses.
+    let attempt2 = dirs("i-g3");
+    std::fs::create_dir(attempt2.join("hooks")).unwrap();
+    std::fs::write(attempt2.join("hooks/planted.json"), "{}").unwrap();
+    let e = plan(&del, &attempt2, 384 << 20, "none").err().unwrap();
+    assert!(e.starts_with("cgroup-hook: hooks directory"), "{e}");
+    let out = p.program.output().unwrap();
+    assert!(out.status.success(), "{}", text_of(&out));
+    let run = calls(&log)
+        .into_iter()
+        .rfind(|a| a.iter().any(|x| x == "--cgroups=split"))
+        .expect("no delegated run call");
+    let at = run
+        .iter()
+        .position(|x| x == "--annotation")
+        .expect("no annotation");
+    assert_eq!(run[at + 1], "farmd.delegated-cgroup=1", "{run:?}");
+    for want in ["seccomp=unconfined", "systempaths=unconfined"] {
+        assert!(run.iter().any(|x| x == want), "{want} in {run:?}");
+    }
+    let envs: Vec<Value> = std::fs::read_to_string(format!("{}.env", log.display()))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let pin = envs
+        .iter()
+        .rev()
+        .find_map(|e| e["CONTAINERS_CONF_OVERRIDE_CONTENT"].as_str())
+        .expect("pin fd lost across the trampoline");
+    assert_eq!(pin.matches("[engine]").count(), 1, "{pin}");
+    assert!(
+        pin.contains(&format!(
+            "hooks_dir=[{:?}, {{append=false}}]",
+            attempt.join("hooks").to_string_lossy()
+        )),
+        "{pin}"
+    );
+    let custody = p.container.as_ref().unwrap().finish();
+    assert!(custody.proven, "{}", custody.text);
+
     // Frozen before exec / crash mid-create: no cidfile, the exact
     // recorded name removes and inspect proves it gone.
     let attempt = dirs("b-g3");
@@ -2306,6 +2453,23 @@ fn governed_split_plan_custody_and_doctor() {
         assert_eq!(r.is_ok(), ok, "{dir}: {r:?}");
         assert_eq!(attempt.join("container.json").exists(), !ok, "{dir}");
     }
+    // A delegated record without its sibling grants is a shape farmd
+    // couldn't have planned, so reaping retains it as corrupt
+    // rather than trusting its name.
+    let state = farm.dir.join("reap-delegated-only");
+    let attempt = state.join("attempts/j1-g3");
+    std::fs::create_dir_all(&attempt).unwrap();
+    std::fs::write(
+        attempt.join("container.json"),
+        json!({"executor": {"kind": "podman", "image": image,
+            "binary": bin.to_string_lossy(), "pids": 128,
+            "delegated_cgroup": true},
+            "name": "farmd-j1-g3-0123456789abcdef"})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(farmd::executor::reap_recorded(&state).is_err());
+    assert!(attempt.join("container.json").exists());
 }
 
 /// Delegated-scope controllers where this box can run the governed

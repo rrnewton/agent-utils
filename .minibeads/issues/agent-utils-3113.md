@@ -43,10 +43,19 @@ whole grant (schema v4, sandbox 7).
   plus cumulative CPU in `attempts[].peaks` for sizing declarations
   from what an attempt actually used, on breaking `farmd/wire/v3`; the
   parser, wire, bounds, and record are tested, but the cgroup read
-  itself is unproven and the delegated-cgroup hook is a separate,
-  unapproved change that this didn't carry. The need came from the
-  measured validate run, whose poller found no payload cgroup and
-  left the caps generous for want of numbers.
+  itself is unproven. The need came from the measured validate
+  run, whose poller found no payload cgroup and left the caps
+  generous for want of numbers.
+- [ ] A live governed delegated job creates a case cgroup and
+  migrates a process through the shipped path. Farmd 0.23.0 carries
+  `delegated_cgroup` (schema v6, sandbox 9): governed trusted
+  Podman at network none, unconfined seccomp and systempaths required
+  beside it at load, admission, plan, doctor, manifest validation
+  and reaping, a prestart hook that refuses any payload not strictly
+  inside the attempt leaf, and a mode-700 job root read back at
+  creation. The disposable proof used a hand-built hook, so it proves
+  the mechanism and not this code; no standing worker changes before
+  the live job.
 
 Systempaths probe record: on the validate host, seccomp unconfined plus
 unmask moved nested failure 10 to 11; unmask=/sys/*, ALL, cgroupns host,

@@ -882,6 +882,17 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
             "empty-mount-scheduler-unproven: profile {name} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in its wrapper"
         ));
     }
+    // Delegation first, because a valid delegated profile always
+    // names the seccomp and systempaths grants below too; checking
+    // either of those first would make this name unreachable for the
+    // shape the operator actually configured.
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| p.executor.delegated_cgroup)
+    {
+        return Err(format!("delegated-cgroup-scheduler-unproven: profile {name} names a delegated payload cgroup; HTCondor is the untrusted tier, it hasn't got the governed job root delegation needs, and nested cgroups aren't proven there"));
+    }
     if let Some((name, _)) = cfg
         .profiles
         .iter()
@@ -2049,6 +2060,10 @@ fn wrapper_run(
             "empty-mount-scheduler-unproven: profile {} names an empty mount; HTCondor is the untrusted tier and an empty tmpfs isn't proven in this wrapper",
             job.spec.profile
         ));
+    }
+    // Before seccomp, as in the attributes: delegation requires it.
+    if profile.executor.delegated_cgroup {
+        return Err(format!("delegated-cgroup-scheduler-unproven: profile {} names a delegated payload cgroup; HTCondor is the untrusted tier, it hasn't got the governed job root delegation needs, and nested cgroups aren't proven in this wrapper", job.spec.profile));
     }
     if profile.executor.seccomp == "unconfined" {
         return Err(format!("seccomp-scheduler-unproven: profile {} names unconfined seccomp; HTCondor is the untrusted tier and dropping a syscall filter isn't proven in this wrapper", job.spec.profile));

@@ -500,6 +500,19 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ) {
             return Err(format!("{e} (profile {name})"));
         }
+        if let Some(e) = executor::delegated_cgroup_shape_error(
+            p.executor.delegated_cgroup,
+            p.executor.identity.is_some(),
+            &p.executor.devices,
+            &p.executor.kind,
+            &p.network,
+            cfg.governor.is_some(),
+            false,
+            &p.executor.seccomp,
+            p.executor.systempaths_unconfined,
+        ) {
+            return Err(format!("{e} (profile {name})"));
+        }
         // An opt-in nothing can honour refuses the config, never a
         // silently unpinned job: an ungoverned host profile has no
         // cgroup to pin, and an oci-runner's limits are unenforced.
@@ -538,6 +551,16 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             return Err(format!(
                 "identity-trusted-submitters-required: profile {name} names a subordinate identity but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"
             ));
+        }
+        // Delegation before seccomp, which it always names beside
+        // system paths, or its own name could never be the answer.
+        if let Some(name) = cfg
+            .profiles
+            .iter()
+            .find(|(_, p)| p.executor.delegated_cgroup)
+            .map(|(name, _)| name)
+        {
+            return Err(format!("delegated-cgroup-trusted-submitters-required: profile {name} names a delegated cgroup but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
         }
         if let Some(name) = cfg
             .profiles
@@ -960,6 +983,19 @@ fn admit(
                 &p.network,
                 gov.is_some(),
                 probes.container_host,
+            )
+        })
+        .or_else(|| {
+            executor::delegated_cgroup_shape_error(
+                p.executor.delegated_cgroup,
+                p.executor.identity.is_some(),
+                &p.executor.devices,
+                &p.executor.kind,
+                &p.network,
+                gov.is_some(),
+                probes.container_host,
+                &p.executor.seccomp,
+                p.executor.systempaths_unconfined,
             )
         })
     });
@@ -3696,6 +3732,9 @@ mod tests {
                     "executor": {"kind": "podman", "image": image, "unmask_proc": true}},
                 "sys": {"argv": ["/guest"], "classes": ["ci"],
                     "executor": {"kind": "podman", "image": image, "systempaths_unconfined": true}},
+                "nested": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image, "delegated_cgroup": true,
+                        "seccomp": "unconfined", "systempaths_unconfined": true}},
                 "plain": {"argv": ["/guest"], "classes": ["ci"],
                     "executor": {"kind": "podman", "image": image}}}}))
         .unwrap();
@@ -3735,6 +3774,22 @@ mod tests {
                 assert!(e.starts_with("systempaths-runtime-service-unproven"), "{e}")
             }
             _ => panic!("admitted systempaths under a service"),
+        }
+        // Delegation reaches admission too: this config has no
+        // governor, so the delegated profile refuses by its own name
+        // before accounting rather than burning an attempt in plan.
+        match admit(
+            &cfg,
+            None,
+            &mut running,
+            &job("nested"),
+            1,
+            &HostProbes::default(),
+        ) {
+            Admission::Refused(e) => {
+                assert!(e.starts_with("delegated-cgroup-ungoverned-unproven"), "{e}")
+            }
+            _ => panic!("admitted a delegated cgroup without a governor"),
         }
         assert!(running.is_empty());
         assert!(matches!(

@@ -5,6 +5,22 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.23.0] - 2026-12-16
+
+### Added
+
+- `"delegated_cgroup": true`, #3113: a governed trusted profile may
+  have a prestart hook delegate Podman's payload cgroup, so nested
+  code can make case cgroups and migrate processes. The grant
+  requires unconfined seccomp and systempaths beside it on every
+  surface that judges a profile, the hook refuses a payload that
+  isn't strictly inside the attempt's leaf, and the mode-700 job
+  root is the boundary under the 777 payload. Trusted code can raise
+  the payload caps to the root declaration, so the runtime reserve
+  and pids limit are advisory there. Schema v6, sandbox 9, default
+  argv and records unmoved; a disposable hand-built hook proved the
+  mechanism, while a live governed delegated job still owes proof.
+
 ## [0.22.0] - 2026-12-16
 
 ### Added

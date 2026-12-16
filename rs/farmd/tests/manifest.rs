@@ -37,6 +37,7 @@ fn profile() -> ProfileManifest {
         seccomp: SeccompPolicy::runtime_default(),
         unmask_proc: false,
         systempaths_unconfined: false,
+        delegated_cgroup: false,
         mode: RunMode::hermetic(),
     }
 }
@@ -121,7 +122,7 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v5 / sandbox 8 (#3113 unconfined system paths; the sandbox 7 vectors reproduced exactly first), recomputed by the independent encoder (checked
+    // v6 / sandbox 9 (#3113 delegated cgroup over unconfined system paths; earlier vectors reproduced exactly first), recomputed by the independent encoder (checked
     // against the v2 vectors, the v3 vectors the empty mounts
     // superseded before v3 landed, and the sandbox 3 and 4 vectors,
     // each reproduced exactly before the next was taken): `/build`
@@ -129,13 +130,13 @@ fn golden_vectors_match_independent_encoder() {
     // in 4, and its cap moved below the payload by a heap-and-init
     // reserve in 5, so the identity vector below can't stay where
     // either put it. The default encodes no identity, a false for
-    // /build, the writable root, the governor and both #3113 grants,
+    // /build, the writable root, the governor and every #3113 grant,
     // and a zero empty-mount count, and its argv didn't move for 4 or
     // 5, but the version is in the encoding, so its fingerprint did.
-    assert_eq!(SANDBOX_VERSION, 8);
+    assert_eq!(SANDBOX_VERSION, 9);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "b631c6dbb59eabd85a1c86aee104f2acae8a7357649099a4a9ce30fb52fc0189"
+        "8d3dc081211ccd5dce3cbc20d2ae494c9cfd2d804ea9c2a379a8187bbe981b45"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -144,7 +145,7 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "de420a269c852ec026829e581f2baf173632466fabc529cd0df1c94309e3bfb6",
+        "15a546263486192c048ea9384b5b8425d3ce6a84f385df0a1368fa76b87fb1bd",
         "a device job can never inherit a non-device result"
     );
     let mut p = profile();
@@ -159,14 +160,14 @@ fn golden_vectors_match_independent_encoder() {
     p.governed = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "24bd30a687f3710aade2802b7d3e9118c6b353cec918e67def41a8a13fe63c79",
+        "4182cf42f5fe09614761e69ced44884f72fed9d1f1fa9a0df7a6c5f8d288e8e4",
         "an identity job can never inherit a keep-id result"
     );
     let mut p = profile();
     p.empty_mounts = vec!["/test".into()];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "26b495aee061565e760efdecc9294ac45326993dbd16390a3ca517676fc0cab7",
+        "bacb802109c76dfdf98b7a79a37bc1eb1cd12d2e748022e01fe997e5e1a89e5a",
         "a job with /test can never inherit a result run without it"
     );
     let mut p = profile();
@@ -176,24 +177,38 @@ fn golden_vectors_match_independent_encoder() {
     };
     assert_eq!(
         p.fingerprint().unwrap(),
-        "c83df02ee16e961850438c853e65e24ee702238b8c0403cfd9451ded60263689",
+        "a4b3339c52fbbd425ee5c3c7d7583b20f875f9b5588be7ea07a67a111c2ab948",
         "an unconfined job can never inherit a filtered result"
     );
     let mut p = profile();
     p.unmask_proc = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "f63fdb5b4570863b8633f3ffba2b27148c9cd422ef466bfb048cbe6e34f02398"
+        "42f0a32b2b668a8362a73fc511608ce2a18462a0cc2a1e18987bb896e305dc9a"
     );
     let mut p = profile();
     p.systempaths_unconfined = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "41f790b567ca3e4dcc8856bafe05d6534db100c8be80b47e21cddc07a7bad92d"
+        "fa6be2e775a44c54078f4b2cfd7e08dae08494a7edbb95686e9c07f70ab86c46"
+    );
+    let mut p = profile();
+    p.delegated_cgroup = true;
+    p.governed = true;
+    // The probed combination, because a delegated-only manifest is a
+    // shape config and plan refuse and mustn't hash either.
+    p.seccomp = SeccompPolicy {
+        kind: "unconfined".into(),
+        sha256: None,
+    };
+    p.systempaths_unconfined = true;
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "0d19fac6ed02622fc1df6d507a2fa2b0959b07896601a4cf50d0a7abb60d1c4e"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "53df905e7881d4c6740df1eb71319449fe457c493098eabb058c2600de24f26a"
+        "0f2c4efabdeb1e50b6cea780bdc3e72bd3f491e251f1e129294a607762140059"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -552,11 +567,27 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
             },
             "systempaths-identity-unproven",
         ),
+        (
+            |p| {
+                p.governed = true;
+                p.delegated_cgroup = true;
+            },
+            "delegated-cgroup-combination-unproven",
+        ),
+        (
+            |p| {
+                p.delegated_cgroup = true;
+                p.seccomp.kind = "unconfined".into();
+                p.systempaths_unconfined = true;
+            },
+            "delegated-cgroup-ungoverned-unproven",
+        ),
         (|p| p.sandbox_version = 6, "bad-manifest"),
         (|p| p.sandbox_version = 7, "bad-manifest"),
-        (|p| p.sandbox_version = 9, "bad-manifest"),
+        (|p| p.sandbox_version = 8, "bad-manifest"),
+        (|p| p.sandbox_version = 10, "bad-manifest"),
         (
-            |p| p.schema = "farmd/profile-manifest/v4".into(),
+            |p| p.schema = "farmd/profile-manifest/v5".into(),
             "bad-manifest",
         ),
     ] {

@@ -1472,6 +1472,26 @@ impl Runtime {
         std::fs::create_dir(&root)
             .map_err(|e| format!("governor-cgroup: {}: {e}", root.display()))?;
         let setup = (|| -> Result<(), String> {
+            // 700, read back like every other value here: a delegated
+            // payload is 777 inside, and ancestry is the whole
+            // boundary, so a failure that left the umask default in
+            // place must refuse the job rather than carry on. Inside
+            // the setup closure, so the refusal removes the root it
+            // couldn't make safe instead of leaking it.
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| format!("job-cgroup-mode: {e}"))?;
+                if std::fs::metadata(&root)
+                    .map_err(|e| e.to_string())?
+                    .permissions()
+                    .mode()
+                    & 0o777
+                    != 0o700
+                {
+                    return Err("job-cgroup-mode: root mode wrong".into());
+                }
+            }
             enable_controllers(&root, self.cpuset)?;
             std::fs::create_dir(&leaf).map_err(|e| e.to_string())?;
             std::fs::create_dir(&storage).map_err(|e| e.to_string())?;
@@ -2655,7 +2675,10 @@ fn block_ip_sockets() -> Result<(), String> {
 /// the network namespace; the container's `none` is that namespace,
 /// not the CLI's socket filter) and no delegated-cgroup environment
 /// (the in-box cgroup is read-only, so exporting one would promise
-/// delegation EROFS refuses — inherited values go too).
+/// delegation EROFS refuses — inherited values go too). A delegated
+/// profile gets no environment either: its hook widens the payload
+/// cgroup, and the job reaches that cgroup through the fresh mount
+/// its sibling grants allow, not through a path farmd promises.
 pub fn exec_helper(args: &[String]) -> Result<(), String> {
     let (mut network, mut leaf, mut root, mut custody, mut runtime, mut i) =
         ("none".to_string(), None, None, None, false, 0usize);

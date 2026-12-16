@@ -390,11 +390,13 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v5, `SANDBOX_VERSION` 8) carries
+field. The profile manifest (schema v6, `SANDBOX_VERSION` 9) carries
 devices, capabilities, the identity, the writable root and `/build`, the
 empty mounts, whether the profile is governed, the seccomp policy,
-whether `/proc` is unmasked, and whether system paths are unconfined, all unconditionally, so a device profile fingerprints apart from a
-non-device one; sandbox 3 through 8 each changed every default fingerprint,
+whether `/proc` is unmasked, whether system paths are unconfined,
+and whether the payload cgroup is delegated, all unconditionally,
+so a device profile fingerprints apart from a non-device one;
+sandbox 3 through 9 each changed every default fingerprint,
 and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
@@ -421,6 +423,44 @@ unmask may add nothing, so write systempaths alone unless a probe shows
 otherwise. The seccomp shape itself is still unproven live until its
 disposable probe runs both ways: the default must fail the
 inherited-filter check, and unconfined must pass it.
+
+"delegated_cgroup": true` is the last of these grants, and it's
+governed-only. A prestart hook widens Podman's payload cgroup before
+job code, so nested code can create case cgroups of its own and move
+processes between them; an annotation only this grant emits gates the
+hook, and the hook refuses unless the payload it resolves sits
+strictly inside the leaf farmd planned for this attempt. Config load,
+admission, plan, doctor, manifest validation, and recorded reaping
+all require the same shape: rootless Podman at network none, governed,
+named trusted submitters, no identity or device, no Podman service,
+and unconfined seccomp and systempaths beside it. Those siblings
+aren't decoration — the in-box cgroup mount stays read-only, so
+reaching the delegated cgroup takes the fresh mount they exist for,
+and a delegated-only profile would promise nesting it can't use.
+HTCondor refuses the grant by name in its attributes and its wrapper.
+
+The price is worth saying plainly. The hook makes the payload
+directory and its `cgroup.procs` and `cgroup.subtree_control` mode
+777, because chown and ACLs returned Invalid argument in the probe
+and a bind mount couldn't translate pids; the job root above it is
+mode 700, read back at creation, and that ancestry is what keeps
+other local users away. A keep-id payload also owns its cgroup files,
+so trusted code can rewrite the payload's own memory, pids, and CPU
+limits up to the job root's caps, not just create children. The root
+declaration still holds, since the payload can't exceed what the job
+declared, but the 128 MiB runtime reserve and the profile's pids
+limit become advisory for that job. Custody doesn't change: the
+payload stays under the root, so freeze, `cgroup.kill`, and tree
+removal already cover whatever nested code creates. Farmd exports no
+delegated-cgroup environment, either; the job reaches its cgroup
+through its own fresh mount, not through a path farmd promises.
+
+A disposable container proved case creation and process migration,
+but through a hand-built hook rather than this code, and that
+distinction is why a live governed delegated job still owes proof.
+What the shipped path has today is the pin rendered and read back
+through the trampoline, the hook JSON and annotation pinned, the
+hook's boundary judged case by case, and every refusal named.
 
 ### Subordinate identity profiles
 
@@ -746,9 +786,9 @@ The profile manifest carries the field unconditionally, empty
 included, and schema v3 absorbed it in sandbox 3 because it folded in
 before that landed. `/build` moving to kernel tmpfs came after, and its
 reserve after that, and a named seccomp policy after that, none of
-which moved the encoding; unmasking `/proc` and then unconfining
-system paths each did, which is why the schema is v5 and the recipe
-is sandbox 8 now.
+which moved the encoding; unmasking `/proc`, unconfining system
+paths, and delegating the cgroup each did, which is why the schema
+is v6 and the recipe is sandbox 9 now.
 Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a
@@ -1141,9 +1181,13 @@ the root's cpuset by inheritance, and bounded tmpfs `/tmp`, `/run`,
 and `/var/tmp` sized from payload memory. A payload OOM kills the
 payload and the CLI reports 137 with the root's `oom_kill` in the
 reason; multi-process partial OOM keeps ordinary container behaviour.
-The in-box cgroup is read-only (`EROFS`), so no delegated nesting or
-`FARMD/DAGRUN_DELEGATED_CGROUP` is promised in a container — quota and
-thread caps only. Custody is both sides: cancel is the cgroup SIGKILL
+The in-box cgroup mount is read-only (`EROFS`), so an ordinary
+container gets quota and thread caps only, and no
+`FARMD/DAGRUN_DELEGATED_CGROUP` is promised in any of them. A
+`delegated_cgroup` profile is the one exception to the nesting half:
+its prestart hook widens the payload cgroup, which the job then
+reaches through a fresh mount under its sibling grants (see the
+grant above), and a live governed job still owes that proof. Custody is both sides: cancel is the cgroup SIGKILL
 (no graceful `podman stop`, as host), then removal by cidfile ID or,
 where a frozen trampoline never exec'd Podman or a crash left no
 cidfile, the exact deterministic name recorded before spawn; proven

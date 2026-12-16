@@ -28,7 +28,9 @@
 use crate::*;
 use std::collections::BTreeSet;
 
-/// Profile manifest schema, and its hash domain. v5 adds unconfined system paths over v4, which adds unmasking
+/// Profile manifest schema, and its hash domain. v6 adds a
+/// delegated cgroup over v5, which adds unconfined system paths
+/// over v4, which adds unmasking
 /// /proc (#3113) over v3, which adds the
 /// subordinate identity, the writable root and `/build`, the empty
 /// tmpfs mounts, and whether the profile is governed, over v2's
@@ -36,8 +38,11 @@ use std::collections::BTreeSet;
 /// shapes is a collision argument nobody should have to make. The
 /// empty mounts folded in before v3 landed and before anything was
 /// wired to a cache, so the version didn't move again for them.
-pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v5";
-/// The one containment recipe this farmd runs. 8 is 7 with system paths a profile can unconfine. 7 is 6 with unmasked
+pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v6";
+/// The one containment recipe this farmd runs. 9 is 8 with a
+/// delegated payload cgroup a governed profile can name (schema
+/// v6 carries the bool). 8 is 7 with system paths a profile can
+/// unconfine. 7 is 6 with unmasked
 /// `/proc` a profile can name (#3113; schema v4 carries the bool).
 /// 6 is 5 with a syscall
 /// policy a profile can name (#3113 farmd-seccomp-field: runtime-default
@@ -76,7 +81,7 @@ pub const PROFILE_SCHEMA: &str = "farmd/profile-manifest/v5";
 /// for 4 or 5, but validation requires the version exactly, so its
 /// fingerprint did both times. Nothing is wired to a cache yet, so
 /// no live result was invalidated by any of these bumps.
-pub const SANDBOX_VERSION: u64 = 8;
+pub const SANDBOX_VERSION: u64 = 9;
 /// Job manifest schema, and its hash domain.
 pub const JOB_MANIFEST_SCHEMA: &str = "farmd/job-manifest/v1";
 /// Result manifest schema, and its hash domain.
@@ -656,6 +661,8 @@ pub struct ProfileManifest {
     pub unmask_proc: bool,
     /// System paths unconfined, required in the record.
     pub systempaths_unconfined: bool,
+    /// Delegated payload cgroup, required.
+    pub delegated_cgroup: bool,
     /// Hermetic, cached-dev, or buck-re, with the worker-only payload.
     pub mode: RunMode,
 }
@@ -796,6 +803,19 @@ impl ProfileManifest {
         ) {
             return Err(e);
         }
+        if let Some(e) = executor::delegated_cgroup_shape_error(
+            self.delegated_cgroup,
+            self.identity.is_some(),
+            &self.devices,
+            &self.executor,
+            &self.network,
+            self.governed,
+            false,
+            &self.seccomp.kind,
+            self.systempaths_unconfined,
+        ) {
+            return Err(e);
+        }
         // Thread caps are the landed executor's, derived per job
         // from keyed millicores (`cpuset::thread_env`, set over the
         // image); a profile pinning one would fingerprint an
@@ -879,7 +899,9 @@ impl ProfileManifest {
                 e.bool(true).hash(h);
             }
         }
-        e.bool(self.unmask_proc).bool(self.systempaths_unconfined);
+        e.bool(self.unmask_proc)
+            .bool(self.systempaths_unconfined)
+            .bool(self.delegated_cgroup);
         self.mode.encode(&mut e);
         Ok(sha256_hex(&e.0))
     }

@@ -603,6 +603,54 @@ pub fn systempaths_shape_error(
     container_host.then(|| "systempaths-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could confine what the argv unconfines; unset it".to_string())
 }
 
+/// Why a delegated payload cgroup refuses in this shape (#3113).
+/// Governed only, because only a job root gives custody over the
+/// children nested code creates, and only beside unconfined seccomp
+/// and system paths: the in-box cgroup is read-only, so reaching the
+/// delegated one takes the fresh mount those two grants exist for,
+/// and a delegated-only profile would promise nesting it cannot
+/// use. The combination lives here rather than at config load, so
+/// admission, plan, doctor, manifest validation, and reaping all
+/// refuse the same shape by the same name.
+#[allow(clippy::too_many_arguments)]
+pub fn delegated_cgroup_shape_error(
+    grant: bool,
+    identity: bool,
+    devices: &[DeviceGrant],
+    kind: &str,
+    network: &str,
+    governed: bool,
+    container_host: bool,
+    seccomp: &str,
+    systempaths_unconfined: bool,
+) -> Option<String> {
+    if !grant {
+        return None;
+    }
+    if kind != "podman" {
+        return Some(format!("delegated-cgroup-executor-unproven: {kind} (a delegated cgroup is rootless podman only)"));
+    }
+    if network != "none" {
+        return Some(format!("delegated-cgroup-network-unproven: network {network:?} (only network none may delegate a cgroup)"));
+    }
+    if identity {
+        return Some("delegated-cgroup-identity-unproven: subordinate root, capabilities and a writable root weren't probed beside a delegated cgroup".into());
+    }
+    if !governed {
+        return Some("delegated-cgroup-ungoverned-unproven: only a governed job leaf can be delegated and cleaned as one root".into());
+    }
+    if !devices.is_empty() {
+        return Some("delegated-cgroup-device-unproven: a device grant wasn't probed beside a delegated cgroup".into());
+    }
+    if container_host {
+        return Some("delegated-cgroup-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could create the payload elsewhere; unset it".into());
+    }
+    if seccomp != "unconfined" || !systempaths_unconfined {
+        return Some("delegated-cgroup-combination-unproven: the in-box cgroup is read-only, and the probed shape that reaches the delegated one also names unconfined seccomp and systempaths".into());
+    }
+    None
+}
+
 /// Why an empty mount refuses in this shape, if so. Podman only: a
 /// host grant would mean mounting over the host's own `/test`, and
 /// Docker and the OCI runner haven't proven the shape. Network, the
@@ -951,6 +999,9 @@ pub struct Executor {
     /// `--security-opt systempaths=unconfined`, so fresh sysfs mounts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub systempaths_unconfined: bool,
+    /// Prestart hook delegates Podman's payload cgroup to the job.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated_cgroup: bool,
 }
 
 impl Default for Executor {
@@ -970,6 +1021,7 @@ impl Default for Executor {
             seccomp: seccomp_default(),
             unmask_proc: false,
             systempaths_unconfined: false,
+            delegated_cgroup: false,
         }
     }
 }
@@ -1147,7 +1199,46 @@ fn local_host(name: &str) -> Option<String> {
 /// A memfd, not a file: this seam has no state directory, and a temp
 /// file's lifetime (cleanup, reaping under a long-lived worker) has
 /// no owner here. Sealed so no call can rewrite the pin for the next.
-fn podman_pin() -> Result<i32, String> {
+const PIN_TEXT: &str = "[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n";
+fn pin_text(hooks: Option<&Path>) -> Result<String, String> {
+    let Some(dir) = hooks else {
+        return Ok(PIN_TEXT.into());
+    };
+    let d = dir
+        .to_str()
+        .filter(|d| !d.chars().any(|c| c.is_control() || c == '"' || c == '\\'))
+        .ok_or("runtime-endpoint-pin: hooks path isn't TOML-safe")?;
+    Ok(PIN_TEXT.replacen(
+        "[engine]\n",
+        &format!("[engine]\nhooks_dir=[\"{d}\", {{append=false}}]\n"),
+        1,
+    ))
+}
+fn podman_pin_hooks(hooks: Option<&Path>) -> Result<std::fs::File, String> {
+    if let Some(dir) = hooks {
+        // Per-attempt pin: same sealed text plus this attempt's hooks.
+        let fd = unsafe {
+            libc::memfd_create(
+                c"farmd-containers.conf".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        if fd < 0 {
+            return Err(format!(
+                "runtime-endpoint-pin: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        f.write_all(pin_text(Some(dir))?.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let seals =
+            libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
+        if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
+            return Err("runtime-endpoint-pin: seal".into());
+        }
+        return Ok(f);
+    }
     static PIN: std::sync::OnceLock<Result<std::fs::File, String>> = std::sync::OnceLock::new();
     let bad = |e: std::io::Error| format!("runtime-endpoint-pin: containers.conf override: {e}");
     match PIN.get_or_init(|| {
@@ -1189,10 +1280,7 @@ fn podman_pin() -> Result<i32, String> {
         // `--cap-drop=ALL` is the one doing. Seccomp stays the settled
         // runtime default in this pin, said as such: no override value here is
         // proven to mean the builtin.
-        f.write_all(
-            b"[engine]\nremote=false\nenv=[{append=false}]\n[network]\npasta_options=[{append=false}]\n[containers]\ndevices=[{append=false}]\nvolumes=[{append=false}]\nmounts=[{append=false}]\nprivileged=false\nenv=[\"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\", {append=false}]\nenv_host=false\nannotations=[{append=false}]\ncgroup_conf=[{append=false}]\n",
-        )
-        .map_err(&bad)?;
+        f.write_all(PIN_TEXT.as_bytes()).map_err(&bad)?;
         let seals =
             libc::F_SEAL_SEAL | libc::F_SEAL_WRITE | libc::F_SEAL_SHRINK | libc::F_SEAL_GROW;
         if unsafe { libc::fcntl(fd, libc::F_ADD_SEALS, seals) } < 0 {
@@ -1200,7 +1288,7 @@ fn podman_pin() -> Result<i32, String> {
         }
         Ok(f)
     }) {
-        Ok(f) => Ok(f.as_raw_fd()),
+        Ok(f) => f.try_clone().map_err(&bad),
         Err(e) => Err(e.clone()),
     }
 }
@@ -1317,6 +1405,19 @@ impl Executor {
         ) {
             return bad(e);
         }
+        if let Some(e) = delegated_cgroup_shape_error(
+            self.delegated_cgroup,
+            self.identity.is_some(),
+            &self.devices,
+            &self.kind,
+            "none",
+            true,
+            false,
+            &self.seccomp,
+            self.systempaths_unconfined,
+        ) {
+            return bad(e);
+        }
         Ok(())
     }
     fn base_args(&self) -> Vec<String> {
@@ -1382,6 +1483,9 @@ impl Executor {
     /// containers.conf fd has CLOEXEC cleared in `pre_exec`, so
     /// `/proc/self/fd/N` is still the sealed memfd after both execs.
     fn pin_command(&self, c: &mut Command) -> Result<(), String> {
+        self.pin_command_hooks(c, None)
+    }
+    fn pin_command_hooks(&self, c: &mut Command, hooks: Option<&Path>) -> Result<(), String> {
         match self.kind.as_str() {
             "docker" => match local_host("DOCKER_HOST") {
                 // DOCKER_HOST outranks every context, persisted or
@@ -1403,14 +1507,20 @@ impl Executor {
                 // service behind the profile's back, and an inherited
                 // connections file names services farmd never chose;
                 // the operator's settled config files still apply,
-                // under farmd's own override pin (see `podman_pin`).
-                let fd = podman_pin()?;
+                // under farmd's own override pin (see `podman_pin_hooks`).
+                let f = podman_pin_hooks(hooks)?;
+                let fd = f.as_raw_fd();
                 c.env_remove("CONTAINERS_CONF")
                     .env_remove("PODMAN_CONNECTIONS_CONF")
                     .env_remove("CONTAINER_CONNECTION")
                     .env("CONTAINERS_CONF_OVERRIDE", format!("/proc/self/fd/{fd}"));
                 unsafe {
                     c.pre_exec(move || {
+                        // The closure owns the pin, so a per-attempt
+                        // memfd closes with the command that spawned
+                        // rather than leaking one descriptor per
+                        // delegated attempt in a long-lived worker.
+                        let _owned = &f;
                         let f = libc::fcntl(fd, libc::F_GETFD);
                         if f < 0 || libc::fcntl(fd, libc::F_SETFD, f & !libc::FD_CLOEXEC) < 0 {
                             return Err(std::io::Error::last_os_error());
@@ -1909,7 +2019,7 @@ impl Executor {
                     healthy = false;
                 }
                 None => lines.push(format!(
-                    "  governed podman (network none): --cgroups=split named by run --help, runtime+payload+storage in the job cgroup, payload memory is the declaration minus a {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve, read-only in-box cgroup (no delegated nesting), setup/checkout outside caps, /work FUSE allow_other (needs user_allow_other in /etc/fuse.conf; state root stays 700)"
+                    "  governed podman (network none): --cgroups=split named by run --help, runtime+payload+storage in the job cgroup, payload memory is the declaration minus a {CONTAINER_RUNTIME_RESERVE_BYTES}-byte runtime reserve, read-only in-box cgroup (delegated nesting only under the trusted grant), setup/checkout outside caps, /work FUSE allow_other (needs user_allow_other in /etc/fuse.conf; state root stays 700)"
                 )),
             }
         }
@@ -1990,6 +2100,11 @@ impl Executor {
         match systempaths_shape_error(self.systempaths_unconfined, self.identity.is_some(), &self.devices, &self.kind, network, governed, container_host) {
             Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
             None if self.systempaths_unconfined => lines.push("  system paths unconfined: --security-opt systempaths=unconfined; an identity refuses beside it, but masked proc paths such as /proc/keys become readable and artifacts carry them back; doctor starts no container".into()),
+            None => {}
+        }
+        match delegated_cgroup_shape_error(self.delegated_cgroup, self.identity.is_some(), &self.devices, &self.kind, network, governed, container_host, &self.seccomp, self.systempaths_unconfined) {
+            Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
+            None if self.delegated_cgroup => lines.push("  delegated cgroup: a prestart hook delegates Podman's payload before job code, only where it sits strictly inside this attempt's leaf, beside unconfined seccomp and system paths; trusted code can raise the payload caps to the job root declaration, and doctor starts no container".into()),
             None => {}
         }
         // The host probe admission and each attempt share, ranges and
@@ -2330,6 +2445,7 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 && seccomp_shape_error(&r.executor.seccomp, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && unmask_shape_error(r.executor.unmask_proc, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && systempaths_shape_error(r.executor.systempaths_unconfined, r.executor.identity.is_some(), &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
+                && delegated_cgroup_shape_error(r.executor.delegated_cgroup, r.executor.identity.is_some(), &r.executor.devices, &r.executor.kind, "none", true, false, &r.executor.seccomp, r.executor.systempaths_unconfined).is_none()
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -2564,6 +2680,19 @@ pub fn plan(
     ) {
         return Err(e);
     }
+    if let Some(e) = delegated_cgroup_shape_error(
+        ex.delegated_cgroup,
+        ex.identity.is_some(),
+        &ex.devices,
+        &ex.kind,
+        network,
+        governed.is_some(),
+        container_host_set(),
+        &ex.seccomp,
+        ex.systempaths_unconfined,
+    ) {
+        return Err(e);
+    }
     if ex.kind == "host" {
         let argv = expand(&work.to_string_lossy(), &checkout.to_string_lossy());
         let mut c = Command::new(&argv[0]);
@@ -2720,6 +2849,9 @@ pub fn plan(
     }
     if ex.systempaths_unconfined {
         args.extend(["--security-opt".into(), "systempaths=unconfined".into()]);
+    }
+    if ex.delegated_cgroup {
+        args.extend(["--annotation".into(), "farmd.delegated-cgroup=1".into()]);
     }
     args.push(network_arg);
     args.extend(podman_isolation_args(
@@ -2878,7 +3010,21 @@ pub fn plan(
                 .args(["--runtime", "--", &ex.binary()])
                 .args(ex.base_args())
                 .args(&args);
-            ex.pin_command(&mut c)?;
+            let hooks = if ex.delegated_cgroup {
+                let dir = attempt.join("hooks");
+                // Exclusive: a directory this plan didn't make could
+                // carry another hook JSON, and the pin would load it
+                // beside farmd's own.
+                std::fs::create_dir(&dir)
+                    .map_err(|e| format!("cgroup-hook: hooks directory: {e}"))?;
+                let hook = serde_json::json!({"version":"1.0.0","hook":{"path":g.exe,"args":[g.exe.to_string_lossy(),"__cgroup-hook", g.leaf.to_string_lossy()]},"when":{"annotations":{"^farmd.delegated-cgroup$":"^1$"}},"stages":["prestart"]});
+                std::fs::write(dir.join("farmd-cgroup.json"), hook.to_string())
+                    .map_err(|e| e.to_string())?;
+                Some(dir)
+            } else {
+                None
+            };
+            ex.pin_command_hooks(&mut c, hooks.as_deref())?;
             c
         }
         None => ex.command(&args)?,
@@ -2894,9 +3040,385 @@ pub fn plan(
     })
 }
 
+/// The pid a prestart hook document names, where it carries this
+/// grant's annotation at all. The hook JSON already gates on that
+/// annotation, so a document without it means the runtime rendered
+/// something other than what farmd planned; refusing says so,
+/// where returning quietly would run the job undelegated and leave
+/// the nested tool to fail somewhere less legible.
+fn hook_pid(input: &str) -> Result<u64, String> {
+    let v: serde_json::Value = serde_json::from_str(input).map_err(|e| e.to_string())?;
+    if v["annotations"]["farmd.delegated-cgroup"] != "1" {
+        return Err(
+            "cgroup-hook: the annotation this grant emits isn't in the hook document".into(),
+        );
+    }
+    v["pid"]
+        .as_u64()
+        .filter(|p| *p > 0)
+        .ok_or_else(|| "cgroup-hook: no pid".to_string())
+}
+
+/// The payload cgroup a `/proc/<pid>/cgroup` text names, only where
+/// it sits strictly inside this attempt's leaf. The leaf arrives in
+/// the per-attempt hook JSON, not in the document crun writes, so a
+/// split that places the payload somewhere else -- a runtime
+/// version, a fallback, the job root itself -- refuses the prestart
+/// hook rather than widening the wrong cgroup as the worker user.
+/// Parent components refuse too: `starts_with` is lexical, and a
+/// path that walks back out of the leaf would still carry its
+/// prefix when the chmod resolved it.
+fn hook_payload(text: &str, leaf: &Path) -> Result<PathBuf, String> {
+    let rel = text
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .ok_or("cgroup-hook: not v2")?;
+    let cg = Path::new("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
+    let plain = cg.components().all(|c| {
+        matches!(
+            c,
+            std::path::Component::RootDir | std::path::Component::Normal(_)
+        )
+    });
+    if !plain || !cg.starts_with(leaf) || cg == leaf {
+        return Err(format!(
+            "cgroup-hook: payload {cg:?} isn't strictly inside {leaf:?}"
+        ));
+    }
+    Ok(cg)
+}
+
+/// Prestart hook: delegate the exact payload cgroup before job code.
+/// Mode 777 inside a mode-700 job root, because chown and ACLs
+/// returned Invalid argument in the probe and a bind mount couldn't
+/// translate pids; ancestry is what keeps other local users away.
+pub fn cgroup_hook() -> Result<(), String> {
+    use std::io::Read as _;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|e| e.to_string())?;
+    let pid = hook_pid(&input)?;
+    let leaf = std::env::args()
+        .nth(2)
+        .map(PathBuf::from)
+        .ok_or("cgroup-hook: no leaf")?;
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).map_err(|e| e.to_string())?;
+    let cg = hook_payload(&text, &leaf)?;
+    use std::os::unix::fs::PermissionsExt as _;
+    for p in [
+        cg.clone(),
+        cg.join("cgroup.procs"),
+        cg.join("cgroup.subtree_control"),
+    ] {
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o777))
+            .map_err(|e| format!("cgroup-hook {p:?}: {e}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delegated_pin_has_one_engine_table() {
+        // The shipped pin a cold review fed to real Podman defined
+        // [engine] twice, so every delegated attempt would have
+        // refused before spawn. The hooks line now sits inside the
+        // first table, with the append mode every other list carries,
+        // and the undelegated text didn't move a byte.
+        assert_eq!(pin_text(None).unwrap(), PIN_TEXT);
+        assert!(!PIN_TEXT.contains("hooks_dir"));
+        let t = pin_text(Some(Path::new("/x/hooks"))).unwrap();
+        assert_eq!(t.matches("[engine]").count(), 1, "{t}");
+        assert!(
+            t.starts_with("[engine]\nhooks_dir=[\"/x/hooks\", {append=false}]\nremote=false\n"),
+            "{t}"
+        );
+        assert_eq!(
+            t.replace("hooks_dir=[\"/x/hooks\", {append=false}]\n", ""),
+            PIN_TEXT
+        );
+        // A path TOML can't carry plainly refuses by name rather than
+        // rendering an escape TOML doesn't speak.
+        for bad in ["/x/\"/hooks", "/x\\hooks", "/x\nhooks", "/x\u{7f}/hooks"] {
+            let e = pin_text(Some(Path::new(bad))).unwrap_err();
+            assert!(e.starts_with("runtime-endpoint-pin:"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn delegated_cgroup_shape_refusals_and_record() {
+        let dev = vec![DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }];
+        type Shape<'a> = (
+            bool,
+            &'a [DeviceGrant],
+            &'a str,
+            &'a str,
+            bool,
+            bool,
+            &'a str,
+            bool,
+        );
+        let shape = |g: bool, (i, d, k, n, gov, h, sec, sp): Shape<'_>| {
+            delegated_cgroup_shape_error(g, i, d, k, n, gov, h, sec, sp)
+        };
+        let ok: Shape<'_> = (
+            false,
+            &[],
+            "podman",
+            "none",
+            true,
+            false,
+            "unconfined",
+            true,
+        );
+        // The default refuses nowhere; the one probed shape runs.
+        assert!(shape(
+            false,
+            (
+                true,
+                &dev,
+                "host",
+                "host",
+                false,
+                true,
+                "runtime-default",
+                false
+            )
+        )
+        .is_none());
+        assert!(shape(true, ok).is_none());
+        for (what, why) in [
+            (
+                (
+                    false,
+                    &[][..],
+                    "host",
+                    "none",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-executor-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "docker",
+                    "none",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-executor-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "oci-runner",
+                    "none",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-executor-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "egress",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-network-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "host",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-network-unproven",
+            ),
+            (
+                (
+                    true,
+                    &[][..],
+                    "podman",
+                    "none",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-identity-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "none",
+                    false,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-ungoverned-unproven",
+            ),
+            (
+                (
+                    false,
+                    &dev[..],
+                    "podman",
+                    "none",
+                    true,
+                    false,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-device-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "none",
+                    true,
+                    true,
+                    "unconfined",
+                    true,
+                ),
+                "delegated-cgroup-runtime-service-unproven",
+            ),
+            // The in-box cgroup is read-only, so delegation without
+            // either sibling grant promises nesting it can't use.
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "none",
+                    true,
+                    false,
+                    "runtime-default",
+                    true,
+                ),
+                "delegated-cgroup-combination-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "none",
+                    true,
+                    false,
+                    "unconfined",
+                    false,
+                ),
+                "delegated-cgroup-combination-unproven",
+            ),
+            (
+                (
+                    false,
+                    &[][..],
+                    "podman",
+                    "none",
+                    true,
+                    false,
+                    "runtime-default",
+                    false,
+                ),
+                "delegated-cgroup-combination-unproven",
+            ),
+        ] {
+            let e = shape(true, what).unwrap();
+            assert!(e.starts_with(why), "{why}: {e}");
+            // Each refusal names its own grant; the review fix swapped
+            // this pair with systempaths' once already.
+            assert!(!e.contains("unconfine system paths)"), "{e}");
+        }
+        let e =
+            systempaths_shape_error(true, false, &[], "podman", "egress", false, false).unwrap();
+        assert!(
+            e.contains("only network none may unconfine system paths"),
+            "{e}"
+        );
+        // An old record carries no field and round-trips byte for
+        // byte; the grant itself is recorded beside its siblings.
+        let mut r: Recorded = serde_json::from_str(r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#).unwrap();
+        assert!(!r.executor.delegated_cgroup);
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
+        r.executor.delegated_cgroup = true;
+        assert!(serde_json::to_string(&r)
+            .unwrap()
+            .contains(r#""delegated_cgroup":true"#));
+    }
+
+    #[test]
+    fn cgroup_hook_refuses_anything_but_its_payload() {
+        // The annotation gate fails the prestart hook rather than
+        // running undelegated, and the pid has to be a real one.
+        assert_eq!(
+            hook_pid(r#"{"pid":42,"annotations":{"farmd.delegated-cgroup":"1"}}"#).unwrap(),
+            42
+        );
+        for bad in [
+            r#"{"pid":42,"annotations":{}}"#,
+            r#"{"pid":42,"annotations":{"farmd.delegated-cgroup":"0"}}"#,
+            r#"{"annotations":{"farmd.delegated-cgroup":"1"}}"#,
+            r#"{"pid":0,"annotations":{"farmd.delegated-cgroup":"1"}}"#,
+            "not json",
+        ] {
+            assert!(hook_pid(bad).is_err(), "{bad}");
+        }
+        let leaf = Path::new("/sys/fs/cgroup/farm/job-j1-g3/supervisor");
+        assert_eq!(
+            hook_payload("0::/farm/job-j1-g3/supervisor/libpod-payload-x\n", leaf).unwrap(),
+            leaf.join("libpod-payload-x")
+        );
+        // The leaf itself, the job root the 700 protects, a sibling
+        // job, a name that merely shares the leaf's string prefix,
+        // and a path that carries the prefix and then walks back out:
+        // every one refuses, so the chmod can only widen a payload
+        // this attempt owns.
+        for bad in [
+            "0::/farm/job-j1-g3/supervisor\n",
+            "0::/farm/job-j1-g3\n",
+            "0::/farm/job-j2-g1/supervisor/libpod-payload-x\n",
+            "0::/farm/job-j1-g3/supervisor-x/libpod-payload-x\n",
+            "0::/farm/job-j1-g3/supervisor/../../job-j2-g1\n",
+            "0::/\n",
+            "12:memory:/farm/job-j1-g3/supervisor/x\n",
+        ] {
+            let e = hook_payload(bad, leaf).unwrap_err();
+            assert!(e.starts_with("cgroup-hook:"), "{bad}: {e}");
+        }
+    }
 
     #[test]
     fn pasta_egress_is_pinned() {

@@ -747,6 +747,16 @@ fn identity_and_build_mount_refuse_in_attrs_and_wrapper() {
             json!({"kind":"podman","image":format!("localhost/x@sha256:{}", "a".repeat(64)),"systempaths_unconfined":true}),
             "systempaths-scheduler-unproven",
         ),
+        (
+            // Governed, and naming the seccomp and systempaths grants
+            // delegation requires: the delegated name still has to be
+            // the answer on both surfaces, not a sibling's and not the
+            // governor's.
+            "delegated-cgroup",
+            true,
+            json!({"kind":"podman","image":format!("localhost/x@sha256:{}", "a".repeat(64)),"pids":128,"delegated_cgroup":true,"seccomp":"unconfined","systempaths_unconfined":true}),
+            "delegated-cgroup-scheduler-unproven",
+        ),
     ] {
         let f = Farm::new(name);
         f.submit(name);
