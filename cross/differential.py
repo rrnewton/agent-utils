@@ -3967,6 +3967,13 @@ _TRACE_COLUMNS = (
     "throttled_s",
     "interval_throttled_s",
     "thread_count",
+    "anon_bytes",
+    "shmem_bytes",
+    "memory_current_bytes",
+)
+
+_TRACE_INTEGERS = frozenset(
+    {"thread_count", "anon_bytes", "shmem_bytes", "memory_current_bytes"}
 )
 
 _TRACE_SWEEP_COLUMNS = (
@@ -4066,12 +4073,17 @@ def _normalized_trace_csv(path: Path) -> tuple[str, tuple[str, ...], tuple[tuple
                     f"trace row {row_number} {column} must be blank or fixed to 4 decimals, "
                     f"got {value!r}"
                 )
-        thread_count = _trace_cell(row, "thread_count", row_number)
-        if thread_count and (not thread_count.isascii() or not thread_count.isdigit()):
-            raise ValueError(
-                f"trace row {row_number} thread_count must be blank or an integer, "
-                f"got {thread_count!r}"
-            )
+        for column in _TRACE_INTEGERS:
+            value = _trace_cell(row, column, row_number)
+            if value and (not value.isascii() or not value.isdigit()):
+                raise ValueError(
+                    f"trace row {row_number} {column} must be blank or an integer, "
+                    f"got {value!r}"
+                )
+    # A dead tree's anon is residue, not demand, so the final row must not carry one.
+    final_anon = _trace_cell(rows[-1], "anon_bytes", len(rows) + 1)
+    if final_anon:
+        raise ValueError(f"trace final anon_bytes must be blank, got {final_anon!r}")
     elapsed = [
         float(_trace_cell(row, "elapsed_s", number))
         for number, row in enumerate(rows, start=2)
@@ -4111,7 +4123,7 @@ def _normalized_trace_csv(path: Path) -> tuple[str, tuple[str, ...], tuple[tuple
                 cells.append("<seconds6>" if value else "")
             elif column in _TRACE_CORES4:
                 cells.append("<cores4>" if value else "")
-            elif column == "thread_count":
+            elif column in _TRACE_INTEGERS:
                 cells.append("<integer>" if value else "")
             else:
                 cells.append(value)

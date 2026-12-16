@@ -864,6 +864,25 @@ def test_memory_stat_sample_is_none_when_missing_unparsable_or_disabled(tmp_path
     assert NoopCgroups().memory_stat_sample("g.job") is None
 
 
+def test_memory_current_bytes_reads_the_cgroup_and_refuses_non_decimal_text(
+    tmp_path: Path,
+) -> None:
+    cgroups, child = _planted_cgroupfs(tmp_path, "g.job")
+
+    assert cgroups.memory_current_bytes("g.job") is None
+    (child / "memory.current").write_text("12345\n")
+    assert cgroups.memory_current_bytes("g.job") == 12345
+    (child / "memory.current").write_text("0\n")
+    assert cgroups.memory_current_bytes("g.job") == 0
+    for bad in ("nope", "+5", "-5", "1_000", "9223372036854775808", "12 34", ""):
+        (child / "memory.current").write_text(f"{bad}\n")
+        assert cgroups.memory_current_bytes("g.job") is None, bad
+    (child / "memory.current").write_text("12345\n")
+    cgroups.enabled = False
+    assert cgroups.memory_current_bytes("g.job") is None
+    assert NoopCgroups().memory_current_bytes("g.job") is None
+
+
 class _MemoryStatCgroups(_PlantedCgroups):
     """Serves scripted ``memory.stat`` readings: ``running`` until the step is reaped
     (``kill``), then ``after_exit``, the way a real cgroup's anon drops as its processes die.

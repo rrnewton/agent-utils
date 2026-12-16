@@ -133,7 +133,7 @@ profiling-enabled sweep atomically refreshes a deterministic machine/container-s
 `scaling_model_*.json` sidecar beside it; that cache can be rebuilt at any time.
 For a view of parallelism within a step, `run` and `sweep` accept the opt-in
 `--profile-timeseries DURATION` sampler (50ms through 10s). It requires active
-cgroup-v2 containment and writes CPU/thread traces under
+cgroup-v2 containment and writes CPU/thread/memory traces under
 `<profile-dir>/traces/<run_id>.csv`; those high-volume rows are diagnostic data,
 not independent trials consumed by the scaling estimator.
 The HTML report combines observations across commits, offers last-N-commit and

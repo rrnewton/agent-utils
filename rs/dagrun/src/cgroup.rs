@@ -157,6 +157,15 @@ pub trait CgroupManager: Send + Sync {
     fn memory_stat_sample(&self, _tag: &str) -> Option<MemoryStatSample> {
         None
     }
+    /// Total bytes currently charged to the step's cgroup (`memory.current`).
+    ///
+    /// Cache-inclusive, so the time series can set it beside the `memory.stat` classes instead
+    /// of leaving a reader to mistake reclaimable cache for demand. DEFAULTS TO `None`,
+    /// DELIBERATELY, like [`CgroupManager::memory_stat_sample`]: a manager that cannot answer
+    /// has measured nothing, and that must not be recorded as zero.
+    fn memory_current_bytes(&self, _tag: &str) -> Option<i64> {
+        None
+    }
     /// The step cgroup's owned memory events as counter -> value.
     ///
     /// These are per-step deltas without subtraction: the child cgroup is created for the step
@@ -236,6 +245,17 @@ pub struct MemoryStatSample {
     pub shmem_bytes: Option<i64>,
 }
 
+/// A cgroup byte count that is a plain decimal fitting an `i64`, else `None`.
+///
+/// Signs, separators and overflow are refused. The other engine shares this rule exactly, so
+/// both read `memory.stat` and `memory.current` the same way.
+fn cgroup_byte_count(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
 /// Parse the `anon` and `shmem` counters from cgroup-v2 `memory.stat` text.
 ///
 /// Both are byte counts (the kernel writes `<key> <bytes>` per line; `anon_thp`, `shmem_thp` and
@@ -245,13 +265,6 @@ pub struct MemoryStatSample {
 /// overflow are refused. The scan stops once both counters have been seen, so a sample costs at
 /// most one pass over the file however many counters a kernel adds.
 pub fn parse_memory_stat_anon_shmem(text: &str) -> Option<MemoryStatSample> {
-    // The other engine shares this rule exactly, so both read the same file the same way.
-    fn byte_count(value: &str) -> Option<i64> {
-        if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        value.parse().ok()
-    }
     let mut sample = MemoryStatSample::default();
     let (mut seen_anon, mut seen_shmem) = (false, false);
     for line in text.lines() {
@@ -262,11 +275,11 @@ pub fn parse_memory_stat_anon_shmem(text: &str) -> Option<MemoryStatSample> {
         match key {
             "anon" if !seen_anon => {
                 seen_anon = true;
-                sample.anon_bytes = byte_count(value);
+                sample.anon_bytes = cgroup_byte_count(value);
             }
             "shmem" if !seen_shmem => {
                 seen_shmem = true;
-                sample.shmem_bytes = byte_count(value);
+                sample.shmem_bytes = cgroup_byte_count(value);
             }
             _ => {}
         }
@@ -3100,6 +3113,14 @@ impl CgroupManager for Cgroups {
         parse_memory_stat_anon_shmem(&read_trim(&child, "memory.stat")?)
     }
 
+    fn memory_current_bytes(&self, tag: &str) -> Option<i64> {
+        let child = self.child(tag)?;
+        if !self.enabled {
+            return None;
+        }
+        read_trim(&child, "memory.current").and_then(|text| cgroup_byte_count(&text))
+    }
+
     fn cpu_stats(&self, tag: &str) -> Option<BTreeMap<String, i64>> {
         let child = self.child(tag)?;
         if !self.enabled {
@@ -3972,6 +3993,40 @@ mod tests {
         cg.enabled = false;
         fs::write(child.join("memory.stat"), "anon 1\nshmem 2\n").unwrap();
         assert_eq!(cg.memory_stat_sample("g.mem"), None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn memory_current_bytes_reads_the_cgroup_and_refuses_non_decimal_text() {
+        let base =
+            std::env::temp_dir().join(format!("dagrun-memory-current-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let child = base.join(sanitize("g.mem"));
+        fs::create_dir_all(&child).unwrap();
+        let mut cg = Cgroups::disabled(Containment::Full);
+        cg.root = Some(base.clone());
+        cg.enabled = true;
+
+        assert_eq!(cg.memory_current_bytes("g.mem"), None);
+        fs::write(child.join("memory.current"), "12345\n").unwrap();
+        assert_eq!(cg.memory_current_bytes("g.mem"), Some(12345));
+        fs::write(child.join("memory.current"), "0\n").unwrap();
+        assert_eq!(cg.memory_current_bytes("g.mem"), Some(0));
+        for bad in [
+            "nope",
+            "+5",
+            "-5",
+            "1_000",
+            "9223372036854775808",
+            "12 34",
+            "",
+        ] {
+            fs::write(child.join("memory.current"), format!("{bad}\n")).unwrap();
+            assert_eq!(cg.memory_current_bytes("g.mem"), None, "{bad}");
+        }
+        fs::write(child.join("memory.current"), "12345\n").unwrap();
+        cg.enabled = false;
+        assert_eq!(cg.memory_current_bytes("g.mem"), None);
         let _ = fs::remove_dir_all(&base);
     }
 

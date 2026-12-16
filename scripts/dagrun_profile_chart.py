@@ -67,6 +67,8 @@ class TimelineSeries:
     points: tuple[TimelinePoint, ...]
 
 
+# The prefix this chart needs, deliberately not the whole current trace schema: memory
+# columns and sweep provenance follow it, and a trace written before them must still load.
 TIMELINE_COLUMNS = (
     "timestamp",
     "machine_id",

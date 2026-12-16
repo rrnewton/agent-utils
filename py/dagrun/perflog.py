@@ -211,6 +211,16 @@ STEP_PROFILE_COLUMNS = [
 #: context used by the aggregate profile store. Sweep provenance, when present, is appended as a
 #: sorted dynamic tail so Python and Rust can write the same schema without teaching the sampler
 #: about sweep policy.
+#:
+#: The memory columns close the fixed block: instantaneous ``memory.stat`` ``anon``/``shmem``
+#: bytes and ``memory.current`` total charged bytes (cache included), read beside the CPU
+#: counters at each sample. A cell is BLANK when that reading was not measured, never zero for
+#: that case; a measured zero stays zero. ``anon_bytes`` is also blank on the ``final`` row and
+#: on any periodic row whose read raced the step's observed exit, for the sampled-max reason
+#: above: the kernel frees anonymous memory as processes exit, so the residue is not demand.
+#: ``shmem_bytes`` and ``memory_current_bytes`` keep their after-exit readings because tmpfs
+#: pages and page cache stay charged to the cgroup — read them with ``sample_kind``, since a
+#: final ``memory_current_bytes`` is what the step left behind, not what it wanted.
 STEP_TIMESERIES_COLUMNS = [
     "timestamp",
     "machine_id",
@@ -236,6 +246,10 @@ STEP_TIMESERIES_COLUMNS = [
     "throttled_s",
     "interval_throttled_s",
     "thread_count",
+    # Instantaneous cgroup memory (appended; blank when not measured).
+    "anon_bytes",
+    "shmem_bytes",
+    "memory_current_bytes",
 ]
 
 

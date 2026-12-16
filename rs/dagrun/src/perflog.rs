@@ -151,12 +151,23 @@ pub const STEP_PROFILE_COLUMNS: [&str; 63] = [
     "data_outputs",
 ];
 
-/// Stable columns for an opt-in per-step CPU/thread time series.
+/// Stable columns for an opt-in per-step CPU/thread/memory time series.
 ///
 /// The provenance prefix identifies the machine, execution, and enforcement lane. Sweep-only
 /// metadata is appended as a sorted dynamic tail so ordinary runs keep this compact schema while
 /// sweep traces remain attributable to their pass, width, and workload cohort.
-pub const STEP_TIMESERIES_COLUMNS: [&str; 24] = [
+///
+/// The memory columns close the fixed block: instantaneous `memory.stat` `anon`/`shmem` bytes
+/// and `memory.current` total charged bytes (cache included), read beside the CPU counters at
+/// each sample. A cell is BLANK when that reading was not measured, never zero for that case; a
+/// measured zero stays zero. `anon_bytes` is also blank on the `final` row and on any periodic
+/// row whose read raced the step's observed exit, for the sampled-max reason on
+/// [`STEP_PROFILE_COLUMNS`]: the kernel frees anonymous memory as processes exit, so the
+/// residue is not demand. `shmem_bytes` and `memory_current_bytes` keep their after-exit
+/// readings because tmpfs pages and page cache stay charged to the cgroup — read them with
+/// `sample_kind`, since a final `memory_current_bytes` is what the step left behind, not what
+/// it wanted.
+pub const STEP_TIMESERIES_COLUMNS: [&str; 27] = [
     "timestamp",
     "machine_id",
     "container_class",
@@ -181,6 +192,10 @@ pub const STEP_TIMESERIES_COLUMNS: [&str; 24] = [
     "throttled_s",
     "interval_throttled_s",
     "thread_count",
+    // --- instantaneous cgroup memory (appended; blank when not measured) ---
+    "anon_bytes",
+    "shmem_bytes",
+    "memory_current_bytes",
 ];
 
 /// A per-step measurement row (heterogeneous column -> value, matching the CSV).
@@ -1060,6 +1075,9 @@ mod tests {
             ("throttled_s".into(), "0.000000".into()),
             ("interval_throttled_s".into(), String::new()),
             ("thread_count".into(), "1".into()),
+            ("anon_bytes".into(), "100".into()),
+            ("shmem_bytes".into(), String::new()),
+            ("memory_current_bytes".into(), "1000".into()),
             ("sweep_id".into(), "sweep-1".into()),
         ]);
         let path = append_step_timeseries(
@@ -1096,6 +1114,9 @@ mod tests {
         assert_eq!(written["runner_name"], "sweep");
         assert_eq!(written["run_id"], "run789");
         assert_eq!(written["sample_kind"], "start");
+        assert_eq!(written["anon_bytes"], "100");
+        assert_eq!(written["shmem_bytes"], "");
+        assert_eq!(written["memory_current_bytes"], "1000");
         assert_eq!(written["sweep_id"], "sweep-1");
         assert!(dir.join("traces/.locks/run789.csv.lock").is_file());
         let _ = fs::remove_dir_all(&dir);

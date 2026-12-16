@@ -667,7 +667,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-timeseries",
         metavar="DURATION",
         default=None,
-        help="OPT-IN: sample each boxed step's cgroup CPU use over time at this interval "
+        help="OPT-IN: sample each boxed step's cgroup CPU/thread/memory use over time at this interval "
         "(50ms..10s) and write a trace CSV under the profile directory",
     )
     run_p.add_argument(
@@ -911,7 +911,7 @@ Output:
         "--profile-timeseries",
         metavar="DURATION",
         default=None,
-        help="OPT-IN: sample each trial's cgroup CPU/thread activity every DURATION "
+        help="OPT-IN: sample each trial's cgroup CPU/thread/memory activity every DURATION "
         "(50ms..10s); requires active cgroup-v2 and writes traces/<run_id>.csv in the profile store",
     )
     sweep_p.add_argument(

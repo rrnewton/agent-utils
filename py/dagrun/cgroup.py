@@ -296,7 +296,7 @@ class MemoryStatSample:
 _I64_MAX = 2**63 - 1
 
 
-def _memory_stat_byte_count(value: str) -> int | None:
+def _cgroup_byte_count(value: str) -> int | None:
     # ASCII digits only, within i64: the Rust build parses an i64, and int() alone would also
     # accept signs, surrounding space, PEP-515 underscores and non-ASCII digits.
     if not value or not all("0" <= ch <= "9" for ch in value):
@@ -322,10 +322,10 @@ def parse_memory_stat_anon_shmem(text: str) -> MemoryStatSample | None:
         key, value = fields[0], fields[1]
         if key == "anon" and not seen_anon:
             seen_anon = True
-            anon = _memory_stat_byte_count(value)
+            anon = _cgroup_byte_count(value)
         elif key == "shmem" and not seen_shmem:
             seen_shmem = True
-            shmem = _memory_stat_byte_count(value)
+            shmem = _cgroup_byte_count(value)
         if seen_anon and seen_shmem:
             break
     if anon is None and shmem is None:
@@ -2878,6 +2878,21 @@ class Cgroups:
             return None
         return parse_memory_stat_anon_shmem(text)
 
+    def memory_current_bytes(self, tag: str) -> int | None:
+        """Total bytes currently charged to the step's cgroup (``memory.current``).
+
+        Cache-inclusive and hierarchical, like ``memory.peak``; the time series reads it
+        beside the ``memory.stat`` classes so reclaimable cache is not mistaken for demand
+        that reclaim cannot free. ``None`` when disabled, unknown, unreadable or not a plain
+        decimal that fits an i64, never a zero. Read BEFORE :meth:`cleanup`."""
+        if not self.enabled or self.root is None or tag not in self._made:
+            return None
+        try:
+            text = (self.root / _sanitize(tag) / "memory.current").read_text().strip()
+        except OSError:
+            return None
+        return _cgroup_byte_count(text)
+
     def thread_count(self, tag: str) -> int | None:
         """Current descendant thread count from the step's ``cgroup.threads``."""
         if not self.enabled or self.root is None or tag not in self._made:
@@ -3059,6 +3074,10 @@ class NoopCgroups:
 
     def memory_stat_sample(self, tag: str) -> MemoryStatSample | None:
         """Return ``None`` because no cgroup ``memory.stat`` is available."""
+        return None
+
+    def memory_current_bytes(self, tag: str) -> int | None:
+        """Return ``None`` because no cgroup ``memory.current`` is available."""
         return None
 
     def cpu_stats(self, tag: str) -> Mapping[str, int] | None:

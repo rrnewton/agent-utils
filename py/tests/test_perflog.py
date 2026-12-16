@@ -162,14 +162,14 @@ _MEMORY_SAMPLE_COLUMNS = [
 ]
 
 
-def _rust_step_profile_columns() -> list[str]:
+def _rust_columns(constant: str) -> list[str]:
     source = (
         Path(__file__).resolve().parents[2] / "rs" / "dagrun" / "src" / "perflog.rs"
     ).read_text(encoding="utf-8")
     match = re.search(
-        r"pub const STEP_PROFILE_COLUMNS: \[&str; (\d+)\] = \[(.*?)\];", source, re.S
+        rf"pub const {constant}: \[&str; (\d+)\] = \[(.*?)\];", source, re.S
     )
-    assert match is not None, "STEP_PROFILE_COLUMNS not found in the Rust writer"
+    assert match is not None, f"{constant} not found in the Rust writer"
     names = re.findall(r'"([^"]+)"', match.group(2))
     assert len(names) == int(match.group(1))
     return names
@@ -179,10 +179,21 @@ def test_step_profile_columns_match_the_rust_writer_in_order() -> None:
     """Both writers emit one schema, column for column: a reader of either build's store, by
     name or by position, sees the same standard block. The memory-sample columns are the last
     three, after every column that existed before them (append-only)."""
-    assert _rust_step_profile_columns() == list(perflog.STEP_PROFILE_COLUMNS)
+    assert _rust_columns("STEP_PROFILE_COLUMNS") == list(perflog.STEP_PROFILE_COLUMNS)
     columns = list(perflog.STEP_PROFILE_COLUMNS)
     assert columns[-4:-1] == _MEMORY_SAMPLE_COLUMNS and columns[-1] == "data_outputs"
     assert columns[-5] == "memory_events_oom_group_kill"
+
+
+def test_step_timeseries_columns_match_the_rust_writer_in_order() -> None:
+    """One trace schema in both editions, and its memory columns sit after every column that
+    existed before them. An older trace keeps its prefix, so a reader that checks only that
+    prefix still reads both forms."""
+    assert _rust_columns("STEP_TIMESERIES_COLUMNS") == list(perflog.STEP_TIMESERIES_COLUMNS)
+    columns = list(perflog.STEP_TIMESERIES_COLUMNS)
+    assert len(columns) == 27
+    assert columns[23] == "thread_count"
+    assert columns[24:] == ["anon_bytes", "shmem_bytes", "memory_current_bytes"]
 
 
 def test_widening_an_existing_store_appends_the_memory_columns_blank_for_old_rows() -> None:

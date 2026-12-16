@@ -1,4 +1,4 @@
-//! End-to-end coverage for opt-in cgroup CPU/thread time-series persistence.
+//! End-to-end coverage for opt-in cgroup CPU/thread/memory time-series persistence.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -117,6 +117,16 @@ fn boxed_run_writes_start_periodic_and_final_trace_rows() {
         paths[0].file_stem().and_then(|value| value.to_str()),
         Some(run_id)
     );
+    // Real cgroup memory beside the CPU counters. A late periodic read may race the exit, so
+    // the running anon only has to appear once; the final anon must stay blank.
+    assert!(rows
+        .iter()
+        .filter(|row| row["sample_kind"] == "periodic")
+        .any(|row| !row["anon_bytes"].is_empty()));
+    let final_row = rows.last().unwrap();
+    assert_eq!(final_row["anon_bytes"], "");
+    assert!(!final_row["shmem_bytes"].is_empty());
+    assert!(!final_row["memory_current_bytes"].is_empty());
 }
 
 #[test]

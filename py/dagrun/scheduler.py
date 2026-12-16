@@ -459,6 +459,14 @@ def _memory_stat_sample(manager: object, tag: str) -> object | None:
     return None if sampler is None else sampler(tag)
 
 
+def _memory_current_bytes(manager: object, tag: str) -> int | None:
+    """The manager's ``memory_current_bytes(tag)``, or ``None`` when it has no such method.
+
+    Optional for the same reason as :func:`_memory_stat_sample`."""
+    reader = getattr(manager, "memory_current_bytes", None)
+    return None if reader is None else reader(tag)
+
+
 def _step_timeseries_sample(
     *,
     step: str,
@@ -468,16 +476,28 @@ def _step_timeseries_sample(
     elapsed_s: float,
     cpu_stats: Mapping[str, int] | None,
     thread_count: int | None,
+    memory_sample: object | None,
+    memory_current_bytes: int | None,
+    after_exit: bool,
     previous_elapsed_s: float | None,
     previous_cpu_stats: Mapping[str, int] | None,
 ) -> dict[str, object]:
-    """Build one cgroup CPU trace sample without inventing measurements.
+    """Build one cgroup trace sample without inventing measurements.
 
     ``cpu.stat`` values are cumulative. Rates therefore use the actual monotonic interval and
     consecutive counter deltas; a missing counter, a missing baseline, or a counter reset leaves
     that derived cell blank. A real zero delta remains the measured number zero.
+
+    Memory cells are the instantaneous readings themselves, blank when not measured. An
+    after-exit ``anon`` (the final row, or a periodic read that raced the observed exit) is
+    blank too, matching :meth:`_SampledMemoryMax.observe`; ``shmem`` and ``memory.current``
+    keep their readings, because those pages stay charged to the cgroup.
     """
 
+    anon = getattr(memory_sample, "anon_bytes", None)
+    shmem = getattr(memory_sample, "shmem_bytes", None)
+    if after_exit or sample_kind == "final":
+        anon = None
     row: dict[str, object] = {
         "step": step,
         "inner_jobs": inner_jobs,
@@ -494,6 +514,9 @@ def _step_timeseries_sample(
         "throttled_s": "",
         "interval_throttled_s": "",
         "thread_count": "" if thread_count is None else thread_count,
+        "anon_bytes": "" if anon is None else anon,
+        "shmem_bytes": "" if shmem is None else shmem,
+        "memory_current_bytes": "" if memory_current_bytes is None else memory_current_bytes,
     }
     for source, target in (
         ("usage_usec", "cpu_usage_s"),
@@ -2248,25 +2271,48 @@ class Runner:
         # it AFTER the read, so a reading of the tree being killed is never taken for demand.
         step_exited = threading.Event()
         memory_warning_emitted = False
+        memory_current_warning_emitted = False
 
-        def _sample_memory(after_exit: bool = False) -> None:
-            """Fold one ``memory.stat`` reading into the step's sampled maxima (boxed only)."""
+        def _memory_stat_reading() -> object | None:
+            """One ``memory.stat`` reading (boxed only), visible once when it breaks."""
 
             nonlocal memory_warning_emitted
             if not boxed:
-                return
+                return None
             try:
-                sample = _memory_stat_sample(self.cgroups, step.tag)
+                return _memory_stat_sample(self.cgroups, step.tag)
             except Exception as exc:
                 # Optional evidence: a broken reading must be visible but must never kill the
                 # monitor thread that enforces CPU-time limits.
-                sample = None
                 if not memory_warning_emitted:
                     memory_warning_emitted = True
                     _warn(
                         f"step {step.tag!r}: memory.stat sample unavailable ({exc}); "
-                        "its anon/shmem maxima stay blank rather than invented"
+                        "its anon/shmem cells stay blank rather than invented"
                     )
+                return None
+
+        def _memory_current_reading() -> int | None:
+            """One ``memory.current`` reading (boxed only), visible once when it breaks."""
+
+            nonlocal memory_current_warning_emitted
+            if not boxed:
+                return None
+            try:
+                return _memory_current_bytes(self.cgroups, step.tag)
+            except Exception as exc:
+                if not memory_current_warning_emitted:
+                    memory_current_warning_emitted = True
+                    _warn(
+                        f"step {step.tag!r}: memory.current sample unavailable ({exc}); "
+                        "its time-series cells stay blank rather than invented"
+                    )
+                return None
+
+        def _sample_memory(after_exit: bool = False) -> None:
+            """Fold one ``memory.stat`` reading into the step's sampled maxima (boxed only)."""
+
+            sample = _memory_stat_reading()
             exited = after_exit or step_exited.is_set()
             with sampled_memory_lock:
                 sampled_memory.observe(sample, exited)
@@ -2277,13 +2323,21 @@ class Runner:
         trace_finalized = False
         trace_state_lock = threading.Lock()
 
-        def _capture_timeseries_sample(sample_kind: str) -> None:
-            """Capture one best-effort trace point without weakening the CPU-time guard."""
+        def _capture_timeseries_sample(sample_kind: str) -> bool:
+            """Capture one best-effort trace point without weakening the CPU-time guard.
+
+            Returns ``True`` when the series is on, because this call then took the tick's one
+            ``memory.stat`` reading and the caller must not take another: the row and the
+            profile's sampled maxima should describe the same observation, not two reads a
+            spike could fall between. The start baseline is the exception in the folding, not
+            in the reading — like the thread peak, it is not work-time evidence, so it never
+            enters the maxima.
+            """
 
             nonlocal trace_sample_index, trace_previous_elapsed_s
             nonlocal trace_previous_cpu_stats, trace_warning_emitted, trace_finalized, thread_peak
             if self.profile_timeseries_interval_s is None:
-                return
+                return False
             elapsed_s = time.monotonic() - trace_started
             sample_error: Exception | None = None
             try:
@@ -2297,12 +2351,23 @@ class Runner:
                 sample_error = exc
                 stats = None
                 count = None
+            # Memory reads are independent of the CPU reads above: one broken counter file
+            # must not blank the other's cells. The exit flag is read after both, so a reading
+            # that saw the tree being killed sees it set and drops its anon.
+            memory_sample = _memory_stat_reading()
+            memory_current = _memory_current_reading()
+            after_exit = sample_kind == "final" or step_exited.is_set()
+            if sample_kind != "start":
+                # Folded before the late-periodic discard below, as the separate monitor
+                # reading used to be: a discarded row's shmem still happened.
+                with sampled_memory_lock:
+                    sampled_memory.observe(memory_sample, after_exit)
             with trace_state_lock:
                 # A cgroup read can theoretically outlive the bounded monitor join. Once the
                 # synchronous boundary sample commits, discard any late periodic result so
                 # ``final`` remains the last row and the delta state cannot race.
                 if trace_finalized and sample_kind != "final":
-                    return
+                    return True
                 if sample_kind == "final":
                     trace_finalized = True
                 if sample_error is not None and not trace_warning_emitted:
@@ -2323,6 +2388,9 @@ class Runner:
                     elapsed_s=elapsed_s,
                     cpu_stats=stats,
                     thread_count=count,
+                    memory_sample=memory_sample,
+                    memory_current_bytes=memory_current,
+                    after_exit=after_exit,
                     previous_elapsed_s=trace_previous_elapsed_s,
                     previous_cpu_stats=trace_previous_cpu_stats,
                 )
@@ -2331,6 +2399,7 @@ class Runner:
                 trace_sample_index += 1
                 trace_previous_elapsed_s = elapsed_s
                 trace_previous_cpu_stats = None if stats is None else dict(stats)
+            return True
 
         def _monitor() -> None:
             # THE MONITOR IS THE ONLY ENFORCER of the per-step CPU-time budget. If it dies, the
@@ -2374,17 +2443,19 @@ class Runner:
                     return
                 now = time.monotonic()
                 trace_due = False
+                memory_sampled = False
                 if trace_interval is not None and now >= next_trace_deadline:
                     trace_due = True
-                    _capture_timeseries_sample("periodic")
+                    memory_sampled = _capture_timeseries_sample("periodic")
                     # Advance from the absolute schedule rather than from the end of the read.
                     # A slow sample therefore exposes a long actual interval instead of drifting
                     # every later point, and missed ticks are not emitted as fake catch-up rows.
                     now = time.monotonic()
                     skipped = int((now - next_trace_deadline) // trace_interval) + 1
                     next_trace_deadline += skipped * trace_interval
-                # One memory.stat reading per tick taken (trace or guard), as the Rust monitor.
-                if trace_due or now >= next_guard_deadline:
+                # One memory.stat reading per tick taken (trace or guard), as the Rust monitor;
+                # a trace tick's capture already took and folded it.
+                if (trace_due or now >= next_guard_deadline) and not memory_sampled:
                     _sample_memory()
                 if now < next_guard_deadline:
                     continue
@@ -2517,11 +2588,13 @@ class Runner:
         # A periodic timer can miss an arbitrarily short final phase. Sample synchronously after
         # the process tree is quiescent and BEFORE cleanup destroys the counters; this also gives
         # a sub-interval step a useful start/final pair.
-        _capture_timeseries_sample("final")
-        # One final memory reading before cleanup destroys the counters. The tree is dead, so
-        # only its shmem counts (see _SampledMemoryMax.observe): tmpfs pages the step left
-        # behind are still charged here, while its anonymous memory went with its processes.
-        _sample_memory(after_exit=True)
+        final_memory_read = _capture_timeseries_sample("final")
+        # One final memory reading before cleanup destroys the counters, unless the final
+        # trace row just took it. The tree is dead, so only its shmem counts (see
+        # _SampledMemoryMax.observe): tmpfs pages the step left behind are still charged here,
+        # while its anonymous memory went with its processes.
+        if not final_memory_read:
+            _sample_memory(after_exit=True)
         with sampled_memory_lock:
             anon_sampled_max = sampled_memory.anon_bytes
             shmem_sampled_max = sampled_memory.shmem_bytes
@@ -3112,8 +3185,8 @@ def run_dag_limited(
         FAIL CLOSED: if any step may run as long as the whole run, this refuses to start, because
         a bound whose breach cannot be attributed to a node reads like enforcement without being
         usable as one.
-    :param profile_timeseries_interval_s: opt-in cgroup CPU sampling interval. Requires active
-        cgroup-v2 containment. Samples remain in :class:`RunResult` and a supplied metrics sink
+    :param profile_timeseries_interval_s: opt-in cgroup CPU/thread/memory sampling interval.
+        Requires active cgroup-v2 containment. Samples remain in :class:`RunResult` and a sink
         writes them separately from the aggregate profile rows.
     :param max_mem_bytes: modeled in-run memory budget, or ``None`` to leave admission
         unchanged.  A ready step starts only when the footprint of the running steps' modeled

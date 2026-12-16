@@ -188,6 +188,20 @@ struct TimeseriesCapture {
     finalized: bool,
 }
 
+/// One trace sample's cgroup readings, each absent when it was not measured.
+///
+/// `after_exit` records whether the step's exit had been observed by the time the readings
+/// landed. The monitor sets it after reading, and the synchronous final sample always sets it,
+/// so an `anon` residue never reaches a row as demand.
+#[derive(Default)]
+struct TimeseriesMeasurements {
+    cpu_stats: Option<BTreeMap<String, i64>>,
+    thread_count: Option<i64>,
+    memory_stat: Option<MemoryStatSample>,
+    memory_current_bytes: Option<i64>,
+    after_exit: bool,
+}
+
 fn cpu_stat(stats: Option<&BTreeMap<String, i64>>, key: &str) -> Option<i64> {
     stats.and_then(|values| values.get(key).copied())
 }
@@ -228,15 +242,19 @@ fn interval_seconds_cell(
     }
 }
 
+fn integer_cell(value: Option<i64>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_default()
+}
+
 fn record_timeseries_sample(
     capture: &Arc<Mutex<TimeseriesCapture>>,
     tag: &str,
     inner_jobs: i64,
     sample_kind: &str,
     elapsed_s: f64,
-    cpu_stats: Option<&BTreeMap<String, i64>>,
-    thread_count: Option<i64>,
+    measurements: &TimeseriesMeasurements,
 ) {
+    let cpu_stats = measurements.cpu_stats.as_ref();
     let snapshot = TimeseriesSnapshot {
         elapsed_s,
         usage_usec: cpu_stat(cpu_stats, "usage_usec"),
@@ -309,9 +327,22 @@ fn record_timeseries_sample(
     );
     row.insert(
         "thread_count".into(),
-        thread_count
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+        integer_cell(measurements.thread_count),
+    );
+    // An after-exit anon is the residue of a dead tree, so it stays blank here exactly as
+    // `SampledMemoryMax::observe` drops it. Shmem and memory.current keep their readings,
+    // because those pages stay charged to the cgroup.
+    let memory_stat = measurements.memory_stat.unwrap_or_default();
+    let anon = if measurements.after_exit || sample_kind == "final" {
+        None
+    } else {
+        memory_stat.anon_bytes
+    };
+    row.insert("anon_bytes".into(), integer_cell(anon));
+    row.insert("shmem_bytes".into(), integer_cell(memory_stat.shmem_bytes));
+    row.insert(
+        "memory_current_bytes".into(),
+        integer_cell(measurements.memory_current_bytes),
     );
     capture.previous = Some(snapshot);
     capture.rows.push(row);
@@ -321,13 +352,13 @@ fn read_timeseries_measurements(
     cgroups: &BoxedCgroups,
     tag: &str,
     capture: &Arc<Mutex<TimeseriesCapture>>,
-) -> (Option<BTreeMap<String, i64>>, Option<i64>) {
+) -> TimeseriesMeasurements {
     let Some(manager) = cgroups.as_ref() else {
-        return (None, None);
+        return TimeseriesMeasurements::default();
     };
-    match std::panic::catch_unwind(AssertUnwindSafe(|| {
-        (manager.cpu_stats(tag), manager.thread_count(tag))
-    })) {
+    // CPU and memory reads fail independently: one broken counter file must not blank the
+    // other's cells, and neither may kill the monitor that enforces CPU-time limits.
+    let guarded = |result: std::thread::Result<TimeseriesMeasurements>| match result {
         Ok(values) => values,
         Err(payload) => {
             let mut capture = capture
@@ -340,9 +371,34 @@ fn read_timeseries_measurements(
                     panic_detail(payload.as_ref())
                 ));
             }
-            (None, None)
+            TimeseriesMeasurements::default()
         }
+    };
+    let mut measurements = guarded(std::panic::catch_unwind(AssertUnwindSafe(|| {
+        TimeseriesMeasurements {
+            cpu_stats: manager.cpu_stats(tag),
+            thread_count: manager.thread_count(tag),
+            ..Default::default()
+        }
+    })));
+    if manager.enabled() {
+        measurements.memory_stat = guarded(std::panic::catch_unwind(AssertUnwindSafe(|| {
+            TimeseriesMeasurements {
+                memory_stat: manager.memory_stat_sample(tag),
+                ..Default::default()
+            }
+        })))
+        .memory_stat;
+        measurements.memory_current_bytes =
+            guarded(std::panic::catch_unwind(AssertUnwindSafe(|| {
+                TimeseriesMeasurements {
+                    memory_current_bytes: manager.memory_current_bytes(tag),
+                    ..Default::default()
+                }
+            })))
+            .memory_current_bytes;
     }
+    measurements
 }
 
 fn advance_deadline(mut deadline: Instant, interval: Duration, now: Instant) -> Instant {
@@ -3643,7 +3699,7 @@ struct StepCtx {
     evidence: Option<Arc<RunEvidence>>,
     cpu_timeout_multiplier: f64,
     cpu_timeout_platform: String,
-    /// Sampling interval for opt-in exact cgroup CPU/thread traces.
+    /// Sampling interval for opt-in exact cgroup CPU/thread/memory traces.
     profile_timeseries_interval: Option<Duration>,
     /// Loadavg source for the journal's per-step host-load fields (#2747).
     loadavg_path: PathBuf,
@@ -4380,21 +4436,22 @@ fn run_step(ctx: StepCtx) {
     // missing-is-blank posture if an injected manager loses a file after preflight.
     let timeseries = profile_timeseries_interval.map(|_| {
         let capture = Arc::new(Mutex::new(TimeseriesCapture::default()));
-        let (stats, threads) = read_timeseries_measurements(&cgroups, &tag, &capture);
+        // The start baseline is recorded but never folded into the sampled maxima below: like
+        // the thread peak, it is not work-time evidence.
+        let measurements = read_timeseries_measurements(&cgroups, &tag, &capture);
         record_timeseries_sample(
             &capture,
             &tag,
             resolve_effective_inner_jobs(profile_inner_jobs),
             "start",
             start.elapsed().as_secs_f64(),
-            stats.as_ref(),
-            threads,
+            &measurements,
         );
         capture
     });
 
     // Poll for three related purposes: (1) a per-step peak descendant-thread count, (2) CPU-time
-    // budget enforcement, and (3) optional CPU/thread trace samples. Deadlines are absolute
+    // budget enforcement, and (3) optional CPU/thread/memory trace samples. Deadlines are absolute
     // `Instant`s, advanced from their previous target rather than from the wake-up time, so slow
     // reads do not accumulate sampling drift. The poll remains interruptible for prompt teardown.
     let (monitor_stop, monitor_stop_rx) = std::sync::mpsc::channel();
@@ -4468,24 +4525,31 @@ fn run_step(ctx: StepCtx) {
                             }
                         }
                     }
-                    let (stats, threads) = if trace_due {
-                        mtrace.as_ref().map_or((None, None), |capture| {
-                            read_timeseries_measurements(&cg, &t, capture)
-                        })
+                    let mut trace_memory_read = false;
+                    let mut measurements = if trace_due {
+                        match mtrace.as_ref() {
+                            Some(capture) => {
+                                trace_memory_read = true;
+                                read_timeseries_measurements(&cg, &t, capture)
+                            }
+                            None => TimeseriesMeasurements::default(),
+                        }
                     } else {
-                        (
-                            if boxed {
+                        TimeseriesMeasurements {
+                            cpu_stats: if boxed {
                                 cg.as_ref().and_then(|manager| manager.cpu_stats(&t))
                             } else {
                                 None
                             },
-                            if boxed {
+                            thread_count: if boxed {
                                 cg.as_ref().and_then(|manager| manager.thread_count(&t))
                             } else {
                                 None
                             },
-                        )
+                            ..Default::default()
+                        }
                     };
+                    let threads = measurements.thread_count;
                     // The cgroup reads themselves may take longer than one requested interval.
                     // Advance the trace schedule from the post-read instant so the next loop
                     // skips every elapsed deadline instead of emitting a burst of tiny catch-up
@@ -4500,13 +4564,17 @@ fn run_step(ctx: StepCtx) {
                     }
                     if boxed {
                         if let Some(manager) = cg.as_ref() {
-                            let sample = manager.memory_stat_sample(&t);
+                            // One memory.stat reading per tick: a trace tick already took it, so
+                            // the row and the sampled maxima describe the same observation.
+                            if !trace_memory_read {
+                                measurements.memory_stat = manager.memory_stat_sample(&t);
+                            }
                             // Read the flag AFTER the sample: the main thread sets it before
                             // its reap, so a reading that saw the tree being killed sees it set.
-                            let after_exit = mexited.load(Ordering::SeqCst);
+                            measurements.after_exit = mexited.load(Ordering::SeqCst);
                             mmem.lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .observe(sample, after_exit);
+                                .observe(measurements.memory_stat, measurements.after_exit);
                         }
                     }
                     if trace_due {
@@ -4517,8 +4585,7 @@ fn run_step(ctx: StepCtx) {
                                 trace_inner_jobs,
                                 "periodic",
                                 sampled_at.saturating_duration_since(mstart).as_secs_f64(),
-                                stats.as_ref(),
-                                threads,
+                                &measurements,
                             );
                         }
                         if let (Some(deadline), Some(interval)) = (next_trace, trace_interval) {
@@ -4537,7 +4604,10 @@ fn run_step(ctx: StepCtx) {
 
                     let (measured, source, unavailable_reason, breach_breakdown) = if boxed {
                         (
-                            stats.as_ref().and_then(cpu_seconds_from_stats),
+                            measurements
+                                .cpu_stats
+                                .as_ref()
+                                .and_then(cpu_seconds_from_stats),
                             CPU_SOURCE_CGROUP,
                             None,
                             None,
@@ -4714,10 +4784,17 @@ fn run_step(ctx: StepCtx) {
     // the process tree is quiescent and before cleanup destroys the cgroup counters. The guarded
     // read keeps this optional evidence path from turning a sampler failure into a step failure.
     if let Some(capture) = &timeseries {
-        let (stats, threads) = read_timeseries_measurements(&cgroups, &tag, capture);
-        if let Some(n) = threads {
+        let mut measurements = read_timeseries_measurements(&cgroups, &tag, capture);
+        measurements.after_exit = true;
+        if let Some(n) = measurements.thread_count {
             let mut current_peak = thread_peak.lock().unwrap();
             *current_peak = Some(current_peak.map_or(n, |current| current.max(n)));
+        }
+        if boxed {
+            sampled_memory
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .observe(measurements.memory_stat, true);
         }
         record_timeseries_sample(
             capture,
@@ -4725,15 +4802,13 @@ fn run_step(ctx: StepCtx) {
             resolve_effective_inner_jobs(profile_inner_jobs),
             "final",
             start.elapsed().as_secs_f64(),
-            stats.as_ref(),
-            threads,
+            &measurements,
         );
-    }
-
-    // One final memory sample before cleanup destroys the counters. The tree is dead by now,
-    // so only its shmem counts (see `SampledMemoryMax::observe`): tmpfs pages the step left
-    // behind are still charged here, while its anonymous memory went with its processes.
-    if boxed {
+    } else if boxed {
+        // One final memory sample before cleanup destroys the counters, unless the final trace
+        // row above just took it. The tree is dead by now, so only its shmem counts (see
+        // `SampledMemoryMax::observe`): tmpfs pages the step left behind are still charged
+        // here, while its anonymous memory went with its processes.
         if let Some(manager) = cgroups.as_ref() {
             sampled_memory
                 .lock()
@@ -9220,6 +9295,13 @@ int main(void) {
     struct TimeseriesCgroups {
         reads: std::sync::atomic::AtomicI64,
         cleaned: AtomicBool,
+        /// When set, the fake serves scripted memory and creates this path on the second running
+        /// `memory.stat` reading. The first reading is the start row, so a step waiting on the
+        /// path is guaranteed one periodic row without a wall-clock assumption.
+        memory_sampled: Option<std::path::PathBuf>,
+        killed: AtomicBool,
+        stat_reads: std::sync::atomic::AtomicI64,
+        current_reads: std::sync::atomic::AtomicI64,
     }
 
     impl TimeseriesCgroups {
@@ -9227,6 +9309,17 @@ int main(void) {
             Self {
                 reads: std::sync::atomic::AtomicI64::new(0),
                 cleaned: AtomicBool::new(false),
+                memory_sampled: None,
+                killed: AtomicBool::new(false),
+                stat_reads: std::sync::atomic::AtomicI64::new(0),
+                current_reads: std::sync::atomic::AtomicI64::new(0),
+            }
+        }
+
+        fn with_memory(sampled: std::path::PathBuf) -> Self {
+            Self {
+                memory_sampled: Some(sampled),
+                ..Self::new()
             }
         }
     }
@@ -9247,6 +9340,7 @@ int main(void) {
         }
 
         fn kill(&self, _tag: &str) -> bool {
+            self.killed.store(true, Ordering::SeqCst);
             true
         }
 
@@ -9281,6 +9375,50 @@ int main(void) {
 
         fn thread_count(&self, _tag: &str) -> Option<i64> {
             (!self.cleaned.load(Ordering::Relaxed)).then_some(3)
+        }
+
+        fn memory_stat_sample(&self, _tag: &str) -> Option<MemoryStatSample> {
+            // The start baseline beats every running value, so a sampled maximum that folded
+            // it in would show; after the reap the anon is a dead tree's residue.
+            let sampled = self.memory_sampled.as_ref()?;
+            assert!(
+                !self.cleaned.load(Ordering::Relaxed),
+                "the final sample must precede cgroup cleanup"
+            );
+            if self.killed.load(Ordering::SeqCst) {
+                return Some(MemoryStatSample {
+                    anon_bytes: Some(555),
+                    shmem_bytes: Some(50),
+                });
+            }
+            let read = self.stat_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if read >= 2 {
+                let _ = std::fs::write(sampled, b"1");
+            }
+            Some(if read == 1 {
+                MemoryStatSample {
+                    anon_bytes: Some(999),
+                    shmem_bytes: Some(90),
+                }
+            } else {
+                MemoryStatSample {
+                    anon_bytes: Some(100),
+                    shmem_bytes: Some(10),
+                }
+            })
+        }
+
+        fn memory_current_bytes(&self, _tag: &str) -> Option<i64> {
+            self.memory_sampled.as_ref()?;
+            assert!(
+                !self.cleaned.load(Ordering::Relaxed),
+                "the final sample must precede cgroup cleanup"
+            );
+            if self.killed.load(Ordering::SeqCst) {
+                return Some(500);
+            }
+            let read = self.current_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            Some(if read == 1 { 9000 } else { 1000 })
         }
 
         fn kill_all_remaining(&self) -> i64 {
@@ -9335,6 +9473,9 @@ int main(void) {
             "throttled_s",
             "interval_throttled_s",
             "thread_count",
+            "anon_bytes",
+            "shmem_bytes",
+            "memory_current_bytes",
         ]
         .into_iter()
         .map(str::to_string)
@@ -9354,6 +9495,88 @@ int main(void) {
         assert!(!final_row["cpu_usage_s"].is_empty());
         assert!(!final_row["effective_cores"].is_empty());
         assert_eq!(final_row["thread_count"], "3");
+        // This manager measures no memory, so every memory cell is blank, never zero.
+        for row in &result.step_timeseries_rows {
+            for column in ["anon_bytes", "shmem_bytes", "memory_current_bytes"] {
+                assert_eq!(row[column], "", "{column}");
+            }
+        }
+    }
+
+    #[test]
+    fn timeseries_records_cgroup_memory_and_keeps_the_maxima_honest() {
+        let dir = std::env::temp_dir().join(format!(
+            "dagrun_timeseries_memory_{}_{}",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sampled = dir.join("sampled");
+        // Wait on the event (a periodic memory reading landed), then stay up briefly so that
+        // capture finishes well before the exit it would otherwise race.
+        let cmd = format!(
+            "i=0; while [ ! -e '{}' ]; do i=$((i+1)); [ $i -gt 6000 ] && exit 3; \
+             sleep 0.01; done; sleep 0.15",
+            sampled.display()
+        );
+        let mut traced = step("trace", "memory", &cmd, &[], 0.0, &[]);
+        traced.hint.preferred_inner_jobs = Some(2);
+        traced.jobs_flag = Some(String::new());
+        let cfg = DagConfig {
+            steps: vec![traced],
+            ..Default::default()
+        };
+        let result = run_dag_boxed_limited_with_timeseries(
+            &cfg,
+            1,
+            2,
+            false,
+            0,
+            Some(Arc::new(TimeseriesCgroups::with_memory(sampled))),
+            Some(Duration::from_millis(50)),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(result.ok, "{:?}", result.outcomes);
+        let rows = &result.step_timeseries_rows;
+        let memory = |row: &ProfileRow| {
+            (
+                row["anon_bytes"].clone(),
+                row["shmem_bytes"].clone(),
+                row["memory_current_bytes"].clone(),
+            )
+        };
+        assert_eq!(rows[0]["sample_kind"], "start");
+        assert_eq!(memory(&rows[0]), ("999".into(), "90".into(), "9000".into()));
+        let periodic: Vec<_> = rows
+            .iter()
+            .filter(|row| row["sample_kind"] == "periodic")
+            .collect();
+        assert!(!periodic.is_empty());
+        // A late periodic read may race the reap, so pin the running observation's existence
+        // rather than every periodic row's values.
+        assert!(
+            periodic
+                .iter()
+                .any(|row| memory(row) == ("100".into(), "10".into(), "1000".into())),
+            "{periodic:?}"
+        );
+        assert!(periodic
+            .iter()
+            .all(|row| matches!(row["anon_bytes"].as_str(), "100" | "")));
+        let final_row = rows.last().unwrap();
+        assert_eq!(final_row["sample_kind"], "final");
+        assert_eq!(memory(final_row), ("".into(), "50".into(), "500".into()));
+        // The same readings feed the profile maxima: the start baseline (999/90) and the dead
+        // tree's anon (555) must not win, while the final shmem (50) must.
+        assert_eq!(
+            profile_cell(&result, "trace.memory", "anon_sampled_max_bytes"),
+            "100"
+        );
+        assert_eq!(
+            profile_cell(&result, "trace.memory", "shmem_sampled_max_bytes"),
+            "50"
+        );
     }
 
     #[test]
@@ -9365,16 +9588,52 @@ int main(void) {
             ("system_usec".to_string(), 250_000),
             ("throttled_usec".to_string(), 100_000),
         ]);
-        record_timeseries_sample(&capture, "g.j", 4, "start", 0.0, Some(&initial), Some(1));
+        record_timeseries_sample(
+            &capture,
+            "g.j",
+            4,
+            "start",
+            0.0,
+            &TimeseriesMeasurements {
+                cpu_stats: Some(initial),
+                thread_count: Some(1),
+                memory_stat: Some(MemoryStatSample {
+                    anon_bytes: Some(999),
+                    shmem_bytes: Some(0),
+                }),
+                memory_current_bytes: Some(9000),
+                after_exit: false,
+            },
+        );
         let reset = BTreeMap::from([
             ("usage_usec".to_string(), 500_000),
             ("user_usec".to_string(), 800_000),
             ("system_usec".to_string(), 100_000),
             ("throttled_usec".to_string(), 50_000),
         ]);
-        record_timeseries_sample(&capture, "g.j", 4, "periodic", 1.0, Some(&reset), Some(2));
-        record_timeseries_sample(&capture, "g.j", 4, "final", 2.0, None, None);
-        record_timeseries_sample(&capture, "g.j", 4, "periodic", 2.1, Some(&reset), Some(3));
+        let reset_measurements = TimeseriesMeasurements {
+            cpu_stats: Some(reset),
+            thread_count: Some(2),
+            ..Default::default()
+        };
+        record_timeseries_sample(&capture, "g.j", 4, "periodic", 1.0, &reset_measurements);
+        record_timeseries_sample(
+            &capture,
+            "g.j",
+            4,
+            "final",
+            2.0,
+            &TimeseriesMeasurements {
+                memory_stat: Some(MemoryStatSample {
+                    anon_bytes: Some(555),
+                    shmem_bytes: Some(50),
+                }),
+                memory_current_bytes: Some(500),
+                after_exit: true,
+                ..Default::default()
+            },
+        );
+        record_timeseries_sample(&capture, "g.j", 4, "periodic", 2.1, &reset_measurements);
         let rows = &capture.lock().unwrap().rows;
         assert_eq!(rows.len(), 3, "a late monitor sample must not follow final");
         assert_eq!(rows[0]["interval_s"], "");
@@ -9386,6 +9645,41 @@ int main(void) {
         assert_eq!(rows[2]["cpu_usage_s"], "");
         assert_eq!(rows[2]["effective_cores"], "");
         assert_eq!(rows[2]["thread_count"], "");
+        // A measured zero stays zero, unmeasured memory stays blank, and the final anon is a
+        // dead tree's residue while its shmem/current stay charged.
+        assert_eq!(rows[0]["shmem_bytes"], "0");
+        assert_eq!(rows[0]["memory_current_bytes"], "9000");
+        for column in ["anon_bytes", "shmem_bytes", "memory_current_bytes"] {
+            assert_eq!(rows[1][column], "", "{column}");
+        }
+        assert_eq!(rows[2]["anon_bytes"], "");
+        assert_eq!(rows[2]["shmem_bytes"], "50");
+        assert_eq!(rows[2]["memory_current_bytes"], "500");
+    }
+
+    #[test]
+    fn timeseries_periodic_read_that_raced_the_exit_blanks_only_its_anon() {
+        let capture = Arc::new(Mutex::new(TimeseriesCapture::default()));
+        record_timeseries_sample(
+            &capture,
+            "g.j",
+            4,
+            "periodic",
+            1.0,
+            &TimeseriesMeasurements {
+                memory_stat: Some(MemoryStatSample {
+                    anon_bytes: Some(555),
+                    shmem_bytes: Some(50),
+                }),
+                memory_current_bytes: Some(500),
+                after_exit: true,
+                ..Default::default()
+            },
+        );
+        let rows = &capture.lock().unwrap().rows;
+        assert_eq!(rows[0]["anon_bytes"], "");
+        assert_eq!(rows[0]["shmem_bytes"], "50");
+        assert_eq!(rows[0]["memory_current_bytes"], "500");
     }
 
     #[test]

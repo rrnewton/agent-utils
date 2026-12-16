@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.0] - 2026-12-16
+
+### Added
+
+- Time-series traces carry cgroup memory beside CPU: `anon_bytes`, `shmem_bytes`
+  and cache-inclusive `memory_current_bytes` close the fixed columns in both
+  editions. Unmeasured cells stay blank, and an after-exit anon stays blank too,
+  because a dead tree's residue isn't demand (#3114 distributed-dag-partitioning).
+
 ## [0.17.0] - 2026-12-16
 
 ### Added

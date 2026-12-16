@@ -1141,7 +1141,7 @@ longitudinal dataset; `scaling_model_*.json` is a rebuildable cache.
 
 Aggregate wall and CPU time can hide a sequential startup or shutdown phase.
 Add `--profile-timeseries DURATION` to `run` or `sweep` to sample each active
-step's cgroup CPU counters and descendant thread count during its lifetime:
+step's cgroup CPU counters, descendant thread count, and memory during its lifetime:
 
 ```sh
 dagrun sweep --dag pipeline.yaml --step build.app --jobs 1..8 \
@@ -1158,6 +1158,17 @@ absolute deadlines, and a final sample before cgroup cleanup. Rows report
 cumulative user/system/total CPU, interval effective cores, interval throttled
 time, elapsed time, and observed descendant thread count. Missing or reset
 counters stay blank rather than being reported as zero.
+
+Memory closes each row: `anon_bytes` and `shmem_bytes` from `memory.stat`, plus
+`memory_current_bytes` for everything charged to the cgroup, page cache included.
+An unmeasured cell is blank, never zero, while a measured zero stays zero. The
+final row's `anon_bytes` is always blank, and so is a periodic row whose read raced
+the step's exit, because the kernel frees anonymous memory as processes exit and
+the residue isn't demand. Shmem and current keep their after-exit readings, since
+tmpfs pages and cache stay charged; read those with `sample_kind`, because a final
+`memory_current_bytes` is what the step left behind, not what it wanted. The start
+baseline doesn't enter the profile's sampled memory maxima, just as it doesn't
+enter the thread peak.
 
 These higher-volume rows are written separately as
 `<profile-dir>/traces/<run_id>.csv`; the command prints the exact path. Sweep

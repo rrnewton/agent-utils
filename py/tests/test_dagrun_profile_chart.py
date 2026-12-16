@@ -195,7 +195,19 @@ def test_timeline_filters_step_skips_baseline_and_preserves_sample_kind(tmp_path
             thread_count="7",
         ),
     ]
-    _write_trace(trace_path, rows, columns=(*TRACE_COLUMNS, "sweep_pass"))
+    # Current traces carry memory columns before the sweep tail; the chart needs only the
+    # older prefix, so both forms load.
+    _write_trace(
+        trace_path,
+        rows,
+        columns=(
+            *TRACE_COLUMNS,
+            "anon_bytes",
+            "shmem_bytes",
+            "memory_current_bytes",
+            "sweep_pass",
+        ),
+    )
 
     series = chart.load_timeline_series(trace_path, "build.main")
     assert [point.sample_kind for point in series.points] == ["periodic", "final"]

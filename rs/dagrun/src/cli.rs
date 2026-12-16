@@ -515,7 +515,7 @@ fn run_help(c: &Palette) -> String {
             ),
             (
                 "--profile-timeseries DURATION",
-                "opt-in cgroup CPU/thread trace interval (50ms..10s); writes traces/<run_id>.csv",
+                "opt-in cgroup CPU/thread/memory trace interval (50ms..10s); writes traces/<run_id>.csv",
             ),
             (
                 "--no-profile",
@@ -675,7 +675,7 @@ width and never enter the scaling model. In target-time mode they run after pass
             ),
             (
                 "--profile-timeseries DURATION",
-                "OPT-IN: sample each trial's cgroup CPU/thread activity every DURATION\n(50ms..10s); requires active cgroup-v2 and writes traces/<run_id>.csv in the profile store",
+                "OPT-IN: sample each trial's cgroup CPU/thread/memory activity every DURATION\n(50ms..10s); requires active cgroup-v2 and writes traces/<run_id>.csv in the profile store",
             ),
             (
                 "--perf-record",
