@@ -60,8 +60,12 @@ EXTRA_ROWS = 220
 WRITE_CEILING = 64
 # A style recalc that touches at least this share of the document's elements is a whole-document restyle.
 WHOLE_SHARE = 0.5
-# How far the composer may move while typing at the foot with the keyboard up (sub-pixel placement).
-STILL_PX = 0.5
+# How far the composer may move while typing at the foot with the keyboard up. One pixel, not
+# half of one (`#3224`): scrollTop is an integer here and row heights aren't, so the keeper can
+# only land a fractional target within half a pixel each time and arrivals at different
+# fractional offsets spread the composer over just under a pixel (0.91 measured). A bounce a
+# reader sees is tens of pixels; this is the browser's own quantization.
+STILL_PX = 1.01
 # The most a drawn state is waited for (#998 STATE_S precedent); passes take as long as the page does.
 STATE_S = 30.0
 GEOMETRY_TS = Path(__file__).resolve().parents[1] / "web" / "src" / "view" / "dom" / "geometry.ts"

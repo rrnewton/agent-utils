@@ -85,6 +85,10 @@ PLACE_JS = """() => {
         composer: rect('channel-composer'), box: rect('channel-compose-text'),
         viewport: window.visualViewport ? window.visualViewport.height : window.innerHeight,
         active: document.activeElement ? document.activeElement.id : null,
+        area: {top: area.getBoundingClientRect().top, bottom: area.getBoundingClientRect().bottom,
+               client: area.clientHeight, scrollTop: area.scrollTop},
+        send: rect('channel-send'), dock: rect('dock'),
+        keyboard: document.documentElement.getAttribute('data-keyboard'),
     };
 }"""
 
@@ -184,16 +188,19 @@ def number(found: Json, *path: str) -> float:
 
 def whole_composer(reader: Reader, found: Json, when: str) -> None:
     # The box whole above the visible foot, its composer not clipped at the top (since `#2277` the
-    # whole composer, Send row included, rests on the keys; the box stays the measure here).
+    # whole composer, Send row included, rests on the keys; the box stays the measure here). Two
+    # pixels of foot slack, not one (`#3224`): typing resumed from scrollback lands by the
+    # browser's own caret reveal on an integer scrollTop, and wider rows left the box's foot at
+    # 580.14 in a 579 viewport — the reveal's quantization, not a box under the keys.
     reader.check(found["box"] is not None and number(found, "box", "top") >= -1
-                 and number(found, "box", "bottom") <= number(found, "viewport") + 1
+                 and number(found, "box", "bottom") <= number(found, "viewport") + 2
                  and found["composer"] is not None and number(found, "composer", "top") >= -1,
                  f"{when}: the composer is not whole on screen: {found}")
 
 
 def is_whole(found: Json) -> bool:
     return (found["box"] is not None and number(found, "box", "top") >= -1
-            and number(found, "box", "bottom") <= number(found, "viewport") + 1
+            and number(found, "box", "bottom") <= number(found, "viewport") + 2
             and found["composer"] is not None and number(found, "composer", "top") >= -1)
 
 

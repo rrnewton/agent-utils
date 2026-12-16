@@ -10326,7 +10326,7 @@ SCENES: tuple[Scene, ...] = (
                 f"(() => {{ const row = window.__replyRow({json.dumps(REPLY_MARKER_PARENT)}); "
                 "const d = window.__replyDisc(row), r = row.getBoundingClientRect(); "
                 "const rem = parseFloat(getComputedStyle(document.documentElement).fontSize); "
-                "const edge = row.getAttribute('data-who') === 'coder' && innerWidth < 900 "
+                "const edge = ['coder', 'human', 'unknown'].includes(row.getAttribute('data-who')) && innerWidth < 900 "
                 "&& !row.hasAttribute('data-is-reply'); "
                 "const x = edge ? r.left + d.r : r.left; "
                 "return Math.abs(d.r * 2 - 0.7 * rem) < 0.5 && Math.abs(d.x - x) <= 1 "

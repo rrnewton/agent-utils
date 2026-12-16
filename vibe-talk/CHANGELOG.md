@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.7.1 — 2026-12-16
+
+The composer keeper prices its whole move before it writes, so a row change while you type can't move the list and then move it back within the same frame. The rest of this release is the browser walks learning the wider rows of 0.7.0: a classified test cast, fixtures that count rows rather than pixels, and tolerances that say what the browser's own scroll quantization allows (#3224 vibe-talk-full-width-gate-fallout).
+
 ## 0.7.0 — 2026-12-16
 
 Only your own messages show narrower on a phone now, plus a bot you deliberately call another bot, because those should stand out. The coding agent, a person, and a bot nobody has classified all run edge to edge in All, in Main, and in a thread, with the thread strip's colour on the edge itself, and the inner room is tighter as well: All's left lane follows the strip's bar rather than its whole touch box, so a threaded agent message at iPhone 16 width went from about 40 to about 48 characters a line. A person's name wears a pill that says they are one, since width no longer sets them apart from the agent. An unclassified bot — the case that caused this, a Slack agent presented as classified "other" — carries a warning banner at the top of its message, and tapping it opens Settings straight to Who is who for that account, where the picker says unclassified instead of showing a bucket nobody chose. A desk keeps its reading column, with a person inset as before and an unclassified bot in the agent's frame (#3221 vibe-talk-full-width-messages).

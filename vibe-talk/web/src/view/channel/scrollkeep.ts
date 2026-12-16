@@ -1150,16 +1150,22 @@ export function createScrollKeeping(deps: ScrollKeepingDependencies): ScrollKeep
     if (!rect || rect.height <= 0) return true;
     // `#1880b`: the place kept is where the reader's own scroll since the capture
     // left the box, not where it stood at the capture.
-    writeDelta(area, rect.top - (beforeTop - userDelta));
+    let delta = rect.top - (beforeTop - userDelta);
     // The restore can still leave the box past an edge (the list grew at the foot):
     // bring it just inside, never through the history between. `#2277`: with the keyboard up,
     // its foot is the one the keyboard's jump keeps (`composerFoot`), not the box's padded bottom.
+    // `#3224 vibe-talk-full-width-gate-fallout`: priced before the write, not after it. The
+    // restore and the edge correction used to be two writes, and where the rows' new heights
+    // left the foot a pixel past the keys the second undid the first within the same
+    // millisecond — the list written back and forth, which the geometry walk counts. Where
+    // the browser clamps the one write at the list's end, an edge correction could not have
+    // moved it further anyway.
     const band = visibleBand(area);
-    const now = composer.getBoundingClientRect();
     const fitted = deps.composerFoot ? deps.composerFoot(composer) : null;
-    const foot = fitted === null ? now.bottom : fitted;
-    if (foot > band.foot) writeDelta(area, foot - band.foot);
-    else if (now.top < band.head) writeDelta(area, now.top - band.head);
+    const foot = (fitted === null ? rect.bottom : fitted) - delta;
+    if (foot > band.foot) delta += foot - band.foot;
+    else if (rect.top - delta < band.head) delta += rect.top - delta - band.head;
+    writeDelta(area, delta);
     return true;
   }
 

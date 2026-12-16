@@ -43,7 +43,7 @@ from typing import TYPE_CHECKING
 
 import offline_cache_browser as fixture
 from offline_cache_browser import TOKEN, Json, check, handler_for
-from two_column_browser import REPLICA, THREAD_ROWS, ColumnsApi, Desk
+from two_column_browser import FILLER, REPLICA, THREAD_ROWS, ColumnsApi, Desk
 import page_sources
 import browser_waits
 
@@ -102,6 +102,22 @@ RULE_JS = """() => {
 }"""
 
 
+class PillApi(ColumnsApi):
+    """The shared channel, with the long question's thread lengthened for this walk alone.
+
+    `#3224`: full-width phone rows are shorter, and the thread came to 193px of scroll where
+    the walk wants nine places through it. The replies carry more filler here rather than in
+    the shared fixture, which a dozen other walks price their own geometry from.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        for row in self.messages:
+            thread = row.get("thread")
+            if isinstance(thread, dict) and thread.get("id") == REPLICA and not thread.get("is_root"):
+                row["content"] = f"{row['content']} {FILLER * 3}"
+
+
 def arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument(
@@ -146,7 +162,7 @@ def main() -> int:
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, scheme: str) -> str:
     """One reader on one phone, against a fresh fake API and a fresh browser profile."""
-    api = ColumnsApi()
+    api = PillApi()
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)

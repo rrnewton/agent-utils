@@ -220,13 +220,22 @@ def stand_still(desk: Desk, who: str, row: str | None = None) -> None:
 def tap_row_body(desk: Desk, row: str, touch: bool, who: str) -> None:
     """Centre `row`, let the list stand still, tap its body near its top-left, and see its read start."""
     page = desk.page
-    page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
-    stand_still(desk, who, row)
     body = page.locator(f"{row} .body").first
-    box = body.bounding_box()
-    check(box is not None, f"{who}: the row's body is not drawn to tap")
+    box = None
+    # `#3224`: centre it again until it stands on screen. A scripted scroll isn't a reader's
+    # touch, so the page still follows the foot, and a summary landing during the settle took
+    # the list back there — the row measured a thousand pixels off screen and the tap went
+    # nowhere. A reader's own scroll registers and holds; this setup only has to arrive.
+    for _attempt in range(10):
+        page.evaluate("(selector) => document.querySelector(selector).scrollIntoView({block: 'center'})", row)
+        stand_still(desk, who, row)
+        box = body.bounding_box()
+        if box is not None and 0 <= box["y"] and box["y"] + box["height"] <= float(page.evaluate("() => innerHeight")):
+            break
+    check(box is not None and 0 <= box["y"], f"{who}: the row's body never stood on screen to tap: {box}")
     assert box is not None
-    position: Position = {"x": 12.0, "y": min(10.0, box["height"] / 2)}
+    # Clear of the thread strip's hit box, which stands over the row's first pixels since `#3221`.
+    position: Position = {"x": 24.0, "y": min(10.0, box["height"] / 2)}
     if touch:
         body.tap(position=position)
     else:
@@ -870,7 +879,22 @@ def quote_walk(desk: Desk, api: VoicesApi, touch: bool) -> None:
                   " && document.getElementById('read-steer-quote').getClientRects().length > 0",
                   "quote: no Quote reply in the strip")
     desk.settled()
-    press(page, "#read-steer-quote", touch)
+    # `#3224`: pressed at an exposed end, not its centre. Shorter rows put the selected words
+    # lower on a desk, and the selection chip's row now stands over the strip button's middle;
+    # a reader presses the part they can see, and the walk checks that part is the button's.
+    at = page.evaluate("""() => { const q = document.getElementById('read-steer-quote');
+        const r = q.getBoundingClientRect();
+        for (const share of [0.5, 0.1, 0.9, 0.25, 0.75]) {
+          const x = r.left + r.width * share, y = r.top + r.height / 2;
+          const e = document.elementFromPoint(x, y);
+          if (e && q.contains(e)) return [x, y];
+        }
+        return null; }""")
+    desk.check(at is not None, "quote: no part of the strip's Quote reply is exposed to press")
+    if touch:
+        page.touchscreen.tap(at[0], at[1])
+    else:
+        page.mouse.click(at[0], at[1])
     desk.wait_for("() => !document.getElementById('quick-reply').hidden", "quote: the strip's Quote reply opened no quick reply")
     quoted = page.evaluate("() => document.getElementById('quick-reply-quote').textContent")
     desk.check(bool(quoted.strip()), "quote: the strip's Quote reply quoted nothing")

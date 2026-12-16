@@ -56,7 +56,10 @@ CHANNEL = {"id": "1110000000000000001", "label": "lead team", "writable": True, 
 EPOCH = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
 RATE = 24_000
 IDS = ["600", "601", "602", "603", "604"]
-LONG = "Opening sentence of the long message. " + "A further sentence of the long message, long enough to matter. " * 40
+# Sixty sentences, not forty (`#3224`): a person reads full width on a phone now and the desk
+# row got wider too, so forty came to 678px against a 679px port — the fixture has to clear
+# the viewport by a margin no row-width change can eat, not by a pixel either way.
+LONG = "Opening sentence of the long message. " + "A further sentence of the long message, long enough to matter. " * 60
 # The fifth message is tail content, so the list can scroll the short second
 # message to the head on a tall port: with the compact one-line banner the
 # scroller grew, and a four-message list clamps a few pixels short of the

@@ -187,7 +187,13 @@ class FakeApi:
             "read_aloud": {"backend": "browser", "label": "Browser voice", "playback": "browser",
                            "local_only": True},
             "conversational_voice": {"name": "Test voice provider"},
-            "replay_enabled": False, "self_author_id": None, "owner_author_id": None,
+            # `#3224 vibe-talk-full-width-gate-fallout`: the cast classified, as a real channel's
+            # is. OWNER is the bridge account the owner posts through and AGENT the coding agent;
+            # with neither named, two bots in one channel are both unclassified since `#3221`,
+            # and the warning banner at the top of every row ate the clicks this walk meant for
+            # the rows themselves.
+            "replay_enabled": False, "self_author_id": OWNER["author_id"], "owner_author_id": None,
+            "coding_agent_ids": [AGENT["author_id"]],
             # `#295 shift-e-read-collapse`: a chat service whose read marker the server can move, so
             # Shift+E's read reaches it, as a sent reply's does (`#300 reply-marks-read`).
             "channel_discovery_supported": False, "upstream_read_mark_supported": True,
