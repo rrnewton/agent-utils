@@ -5260,3 +5260,17 @@ marker. For now, inside an admitted gate run (its `runs/<id>.json` exists; a lea
 `GATE_ADMISSION_RUN_ID` does not count) the marker and the flag stay off, and a marker inherited
 from the shell that started the gate is removed, so gates run as they did before, until the owner
 chooses how gates handle root tests.
+
+### Host-context removal handoff
+
+A dispatcher outside the coordinator's ancestry passes
+`WRKSLOTS_REMOVE_RUNNER_PID`, `WRKSLOTS_REMOVE_COORDINATOR_START_TICKS`,
+and `WRKSLOTS_REMOVE_PROOF_FD`. The proof descriptor is the read end of
+an anonymous pipe whose write end a live descendant of the coordinator
+holds. For one `remove --validate-complete` whose recorded owner
+still lives, it also passes `WRKSLOTS_REMOVE_OWNER_START_TICKS` and
+`WRKSLOTS_REMOVE_OWNER_PROOF_FD`, with a live writer descended from
+that owner. Partial evidence, a changed generation, or a writer
+outside the named descent refuses before mutation. Owner proof
+without the coordinator trio refuses by name, and batch, retire, and
+recover don't accept it. Host-context removal stays Python-only.

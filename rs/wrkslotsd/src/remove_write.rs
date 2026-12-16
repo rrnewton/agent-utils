@@ -6050,17 +6050,19 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
         "WRKSLOTS_REMOVE_RUNNER_PID",
         "WRKSLOTS_REMOVE_COORDINATOR_START_TICKS",
         "WRKSLOTS_REMOVE_PROOF_FD",
+        "WRKSLOTS_REMOVE_OWNER_START_TICKS",
+        "WRKSLOTS_REMOVE_OWNER_PROOF_FD",
     ]
     .iter()
     .filter(|name| std::env::var_os(name).is_some())
     .count();
     if owner_pid.is_some() && host_context != 0 {
         return Err(
-            "--owner-pid does not combine with host-context removal evidence; the host-context handoff already authenticates its coordinator"
+            "host-context removal, owner proof included, stays with the Python edition for now"
                 .to_string(),
         );
     }
-    if host_context == 3 {
+    if host_context >= 3 {
         return Err("host-context removal stays with the Python edition for now".to_string());
     }
     if host_context != 0 {

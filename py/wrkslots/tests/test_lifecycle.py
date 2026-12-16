@@ -33457,7 +33457,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.14.0\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.14.1\ncommit ")
 
     repaired = _repair(project)
 
@@ -72716,3 +72716,64 @@ def test_containing_refs_sidecar_missing_refuses_naming_digest(
     with pytest.raises(wrkslots.StateError) as caught:
         wrkslots._expand_containing_refs_sidecar(config, holder, "test holder")
     assert digest in str(caught.value)
+
+
+@pytest.mark.ordinary_environment
+def test_host_context_owner_proof_removes_one_validate_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3110: live writers prove both coordinator and recorded owner."""
+    project, _repository, _remote = make_project(tmp_path)
+    stub_validate_batch_censuses(monkeypatch)
+    owner, owner_fd = start_host_context_coordinator()
+    coordinator, proof_fd = start_host_context_coordinator()
+    try:
+        made = create(project, slot_type="validate", branch=None, owner_pid=owner.pid)
+        assert made.returncode == 0, made.stderr
+        owner_identity = wrkslots._read_process_identity(owner.pid)
+        coordinator_identity = wrkslots._read_process_identity(coordinator.pid)
+        set_host_context_handoff(monkeypatch, coordinator_identity, proof_fd)
+        monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_START_TICKS", str(owner_identity.start_ticks))
+        monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_PROOF_FD", str(owner_fd))
+        argv = ["--project-root", str(project), "remove", "slot01", "--validate-complete",
+                "--coordinator-pid", str(coordinator.pid), "--owner-pid", str(owner.pid),
+                "--expected-generation", "1"]
+        # A wrong generation refuses before mutation.
+        monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_START_TICKS", str(owner_identity.start_ticks + 1))
+        assert wrkslots.main(argv) == 3
+        assert checkout(project, slot_type="validate").is_dir()
+        monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_START_TICKS", str(owner_identity.start_ticks))
+        assert wrkslots.main(argv) == 0
+        assert not checkout(project, slot_type="validate").exists()
+        assert active_slots(project) == []
+    finally:
+        terminate_process(owner); terminate_process(coordinator)
+        os.close(owner_fd); os.close(proof_fd)
+
+
+@pytest.mark.ordinary_environment
+def test_host_context_owner_proof_retires_absent_row_without_stale_journal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, repository, _remote = make_project(tmp_path)
+    owner, owner_fd = start_host_context_coordinator()
+    coordinator, proof_fd = start_host_context_coordinator()
+    try:
+        made = create(project, slot_type="validate", branch=None, owner_pid=owner.pid)
+        assert made.returncode == 0, made.stderr
+        config = wrkslots._load_config(str(project), "testhost")
+        record = wrkslots._find_record(wrkslots._load_active(config), "slot01")
+        make_validate_row_absent(project, repository, record)
+        allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+        set_host_context_handoff(monkeypatch, wrkslots._read_process_identity(coordinator.pid), proof_fd)
+        identity = wrkslots._read_process_identity(owner.pid)
+        monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_START_TICKS", str(identity.start_ticks))
+        monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_PROOF_FD", str(owner_fd))
+        assert wrkslots.main(["--project-root", str(project), "remove", "slot01",
+            "--validate-complete", "--coordinator-pid", str(coordinator.pid),
+            "--owner-pid", str(owner.pid), "--expected-generation", "1"]) == 0
+        assert active_slots(project) == []
+        assert not (control_directory(project) / "ACTIVE.testhost.journal").exists()
+    finally:
+        terminate_process(owner); terminate_process(coordinator)
+        os.close(owner_fd); os.close(proof_fd)

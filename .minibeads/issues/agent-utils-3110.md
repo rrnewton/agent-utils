@@ -52,3 +52,14 @@ derive authority from live host evidence rather than shim claims.
   refusal names which proof failed.
 
 Host and slot details stay out of this issue.
+
+# Notes
+
+## Progress
+
+The Python handoff now carries both proofs, including the absent-row
+route, and the guide names every dispatcher variable. Rust refuses
+the whole host-context family by name. Focused lifecycle tests cover
+present and absent rows; a dispatcher still has to produce the owner
+pipe in production, and the assembly gate still owes the wider
+coordinator-only, batch, and ordinary refusal coverage.

@@ -938,6 +938,8 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "test_historical_frozen_entry_classification_fails_closed_on_shape_changes",
         "test_historical_frozen_live_process_identity_blocks_entry",
         "test_historical_frozen_retention_reports_schema_two_exactly",
+        "test_host_context_owner_proof_removes_one_validate_slot",
+        "test_host_context_owner_proof_retires_absent_row_without_stale_journal",
         "test_host_context_recover_finish_preserves_actor_and_issued_proof",
         "test_host_context_recover_rechecks_authority_before_locked_writes",
         "test_host_context_recover_rejects_invalid_handoff_before_mutation",

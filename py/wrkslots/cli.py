@@ -34641,16 +34641,51 @@ def _capture_remove_handoff_writer(
     )
 
 
-def _capture_remove_owner(owner_pid: int | None) -> ProcessIdentity | None:
-    """Capture a remove/recover --owner-pid: the assigned owner in ancestry.
+def _host_remove_owner_proof(owner: ProcessIdentity) -> int | None:
+    """Verify a live pipe writer descended from the recorded owner (#3110).
 
-    Mirrors create's self-binding rule: the owner process itself (or a
-    descendant invoking for it) proves authority by ancestry; the slot
-    binding to the recorded owner is checked where the record is read.
+    Returns the proof FD when the dispatcher supplied complete owner
+    evidence, and None when it supplied none. Partial or mismatched
+    evidence refuses rather than falling back to a pid claim.
     """
+    ticks_raw = os.environ.get("WRKSLOTS_REMOVE_OWNER_START_TICKS")
+    fd_raw = os.environ.get("WRKSLOTS_REMOVE_OWNER_PROOF_FD")
+    if ticks_raw is None and fd_raw is None:
+        return None
+    if ticks_raw is None or fd_raw is None:
+        raise Refusal("host-context owner removal requires owner generation and proof FD")
+    try:
+        ticks, fd = int(ticks_raw), int(fd_raw)
+    except ValueError as exc:
+        raise Refusal("host-context owner identities must be decimal integers") from exc
+    if ticks < 0 or fd < 0 or owner.start_ticks != ticks:
+        raise Refusal(f"owner PID {owner.pid} generation changed before removal")
+    if _read_process_identity(owner.pid) != owner:
+        raise Refusal(f"owner PID {owner.pid} generation changed before removal")
+    for writer in _pipe_write_holders(fd):
+        try:
+            _assert_process_descends_from(writer, owner, "removal owner proof writer")
+            return fd
+        except Refusal:
+            continue
+    raise Refusal("host-context owner proof has no live writer descended from the owner")
 
+
+def _assert_validate_owner(owner: ProcessIdentity) -> None:
+    if _host_remove_owner_proof(owner) is None:
+        _assert_caller_process(owner, "validate owner")
+
+
+def _capture_remove_owner(
+    owner_pid: int | None, *, allow_host_proof: bool = False
+) -> ProcessIdentity | None:
+    """Capture a remove/recover --owner-pid by ancestry or pipe proof."""
     if owner_pid is None:
         return None
+    if allow_host_proof:
+        owner = _read_process_identity(owner_pid)
+        if _host_remove_owner_proof(owner) is not None:
+            return owner
     return _capture_caller_process(owner_pid, "owner")
 
 
@@ -34671,16 +34706,20 @@ def _capture_remove_processes(
     start_raw = os.environ.get("WRKSLOTS_REMOVE_COORDINATOR_START_TICKS")
     proof_fd_raw = os.environ.get("WRKSLOTS_REMOVE_PROOF_FD")
     if runner_raw is None and start_raw is None and proof_fd_raw is None:
+        if owner is not None and _host_remove_owner_proof(owner) is not None:
+            raise Refusal(
+                "host-context owner proof requires the coordinator runner, "
+                "generation, and proof FD beside it"
+            )
         if owner is not None:
             coordinator = _read_process_identity(coordinator_pid)
             return coordinator, owner, None, None
         coordinator = _capture_caller_process(coordinator_pid, "coordinator")
         return coordinator, coordinator, None, None
-    if owner is not None:
+    if owner is not None and _host_remove_owner_proof(owner) is None:
         raise Refusal(
-            "--owner-pid does not combine with host-context removal "
-            "evidence; the host-context handoff already authenticates "
-            "its coordinator"
+            "--owner-pid with host-context removal requires a live "
+            "owner proof pipe; a pid claim is not authority"
         )
     if runner_raw is None or start_raw is None or proof_fd_raw is None:
         raise Refusal(
@@ -34767,7 +34806,7 @@ class _RecoveryProcesses:
         ):
             raise Refusal("recovery process authority has inconsistent handoff evidence")
         if self.owner is not None:
-            _assert_caller_process(self.owner, "owner")
+            _assert_validate_owner(self.owner)
         _assert_remove_processes(
             self.coordinator, self.runner, self.writer, self.proof_fd
         )
@@ -85896,7 +85935,7 @@ def _revalidate_prepared_private_finish(
     )
     if live_validate_owner:
         if finish.remove_owner is not None and current.owner == finish.remove_owner:
-            _assert_caller_process(finish.remove_owner, "validate owner")
+            _assert_validate_owner(finish.remove_owner)
         elif handoff_writer is None:
             _assert_caller_process(coordinator, "validate owner")
     else:
@@ -86690,7 +86729,7 @@ def _removal_admission(
     dead_liveness_detail: str | None = None
     if live_validate_owner:
         if owner is not None and record.owner == owner:
-            _assert_caller_process(owner, "validate owner")
+            _assert_validate_owner(owner)
         elif handoff_writer is None:
             _assert_caller_process(coordinator, "validate owner")
     elif owner_consent is not None or owner_release is not None:
@@ -87996,7 +88035,8 @@ def _reconcile_deleted_bind_validate_row(
             f"{record.slot}; only its recorded owner may retire its "
             "absent row as owner. state: REFUSED -- nothing was retired"
         )
-    coordinator = _capture_remove_processes(args.coordinator_pid, owner)[0]
+    processes = _RecoveryProcesses.capture(args.coordinator_pid, owner)
+    coordinator = processes.coordinator
     item = AbsentValidateRow(
         record.machine, record.slot, record.generation, _record_sha256(record)
     )
@@ -88021,9 +88061,7 @@ def _reconcile_deleted_bind_validate_row(
                 journal,
                 coordinator,
                 safety_prechecked=True,
-                processes=_RecoveryProcesses(
-                    coordinator, owner or coordinator, None, None, owner
-                ),
+                processes=processes,
                 owner=owner,
             )
     return True
@@ -88340,7 +88378,10 @@ def _cmd_remove_in_scope(
             "--validation-proof-manifest and --completed-record must be supplied "
             "together for registered validation removal"
         )
-    remove_owner = _capture_remove_owner(getattr(args, "owner_pid", None))
+    remove_owner = _capture_remove_owner(
+        getattr(args, "owner_pid", None),
+        allow_host_proof=bool(args.validate_complete) and proof_manifest is None,
+    )
     if (
         private_cleanup is None
         and proof_manifest is None
@@ -89605,7 +89646,7 @@ def _seal_validate_batch_targets(
                 )
                 if live_validate_owner:
                     if owner is not None and record.owner == owner:
-                        _assert_caller_process(owner, "validate owner")
+                        _assert_validate_owner(owner)
                     elif handoff_writer is None:
                         _assert_caller_process(coordinator, "validate owner")
                 else:
@@ -90234,7 +90275,9 @@ def _remove_validate_batch_in_scope(
             "one slot; batch validation removal runs under its "
             "coordinator"
         )
-    remove_owner = _capture_remove_owner(getattr(args, "owner_pid", None))
+    remove_owner = _capture_remove_owner(
+        getattr(args, "owner_pid", None), allow_host_proof=single_validate_complete
+    )
     coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
         args.coordinator_pid, remove_owner
     )

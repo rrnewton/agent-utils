@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.14.1] - 2026-12-15
+
+### Fixed
+
+- Host-context removal can prove a live validate owner beside its
+  coordinator (#3110 wrkslots-remove-owner-handoff), including an
+  absent row. A dispatcher passes the owner generation and a proof
+  pipe whose live writer descends from the recorded owner; wrkslots
+  rechecks it under the removal locks, for one
+  `remove --validate-complete` only. A pid claim alone still
+  refuses, and host-context removal stays Python-only.
+
 ## [0.14.0] - 2026-12-15
 
 ### Changed
