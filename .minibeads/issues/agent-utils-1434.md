@@ -130,3 +130,38 @@ only a live claim reported `ok: true`. `rust.agentctl.test` passed through
 dagrun with its dependencies, 4739 of 4741 cases and none failed, and the
 focused inflight tests passed with it. I didn't run the full selected gate
 again, and the known workspace clippy red under rustc 1.99 stays untouched.
+
+## A bound on the health judgement, 0.17.3
+
+[galaxy_preview_int] Lead review of `0293e2f3` asked for changes on the health
+judgement alone, and it's right: counting a live claim unsettled immediately
+turns ordinary concurrent delivery into an hourly coordinator alarm, and a
+check-only pass failed on a claim seconds old.
+
+Each row now carries its remaining claims' ages, the bound those ages are
+judged against, and why the drain left them there — `check-only`, `drained`,
+`blocked`, `lock-held`, or `unjudged`, taken from the last drain the pass
+made, retry included. A claim fails its row past ten minutes whatever the
+reason was, so a blocked recovery and a lock another delivery kept are
+covered along with a stuck owner. A claim the pass couldn't judge fails at
+once instead, which is where a paused agent, one with no confirmed pane, and
+any other drain error land, along with a claim whose age can't be read at
+all. A lock another operation kept isn't unjudged, because the flock proves a
+live holder. That case matters more than it looks: a sender holds the
+lifecycle lock through its typing probe and the watch drain waits thirty
+seconds for it, so treating the timeout as unjudged would have kept alarming
+on any delivery slower than that.
+
+Ten minutes isn't the pending stale threshold even though the two share a
+default. Readiness waits come before a drain claims anything, so a claim
+covers only the submission itself, and that submission holds the pane's locks
+for at most 196s with the default 30s evidence wait on top. Six hundred
+seconds is also the default whole-send deadline with readiness included. The
+bound judges reports only, so recovery never takes a claim from its owner
+because of its age, and stale and the held-queue notices stay separate.
+
+Tests cover both sides of the bound on one live claim, check-only and
+draining, a young paused claim that fails unjudged, and every reason at 600s
+and 601s. The focused tests passed, and `rust.agentctl.test` passed through
+dagrun with its dependencies at 4742 of 4744 cases and none failed. I didn't
+run the full selected gate again.

@@ -80,11 +80,17 @@ fn claim_inflight(
 }
 
 fn watch_pass(manager: &ManagedAgents<'_, Fake>, check_only: bool) -> Vec<Value> {
-    manager.drain_pending(
-        Duration::from_secs(600),
-        check_only,
-        crate::agent::now_millis(),
-    )
+    watch_pass_at(manager, check_only, crate::agent::now_millis())
+}
+
+fn watch_pass_at(manager: &ManagedAgents<'_, Fake>, check_only: bool, now: u64) -> Vec<Value> {
+    manager.drain_pending(Duration::from_secs(600), check_only, now)
+}
+
+/// The Unix milliseconds at which `id` was claimed, from its own stamp.
+fn claimed_millis(queue: &Path, id: &str) -> u64 {
+    let document = agent::read_private_json(&queue.join(format!("inflight/{id}.json"))).unwrap();
+    (document["inflight_at"].as_f64().unwrap() * 1000.0) as u64
 }
 
 fn no_input(fixture: &Fixture) {
@@ -189,9 +195,16 @@ fn a_watch_pass_leaves_a_live_claim_exactly_as_it_found_it() {
     );
     assert_eq!(rows[0]["quarantined"], json!([]), "{rows:?}");
     assert_eq!(rows[0]["typed"], 0, "{rows:?}");
-    // The queue isn't clean, though: work it couldn't settle is still in
-    // flight, so neither watcher may read this row as healthy.
-    assert!(!queue_drain_row_ok(&rows[0]), "{rows:?}");
+    // Ordinary concurrent delivery, seconds old: recovery judged the claim
+    // and left it to its owner, so the row reads healthy and no coordinator
+    // alarm follows. The age and the reason ride along either way.
+    assert_eq!(rows[0]["inflight_reason"], "drained", "{rows:?}");
+    assert_eq!(rows[0]["inflight_bound_seconds"], 600, "{rows:?}");
+    assert!(
+        rows[0]["inflight_ages"]["live-claim"].as_u64().unwrap() <= 5,
+        "{rows:?}"
+    );
+    assert!(queue_drain_row_ok(&rows[0]), "{rows:?}");
     assert_eq!(fs::read(&item).unwrap(), before, "the item is untouched");
     assert!(queue.join("inflight/live-claim.json.claim").is_file());
     assert!(!queue.join("failed/live-claim.json").exists());
@@ -223,6 +236,9 @@ fn a_check_only_watch_pass_reports_an_inflight_only_queue_and_changes_nothing() 
     );
     assert_eq!(rows[0]["quarantined"], json!([]), "{rows:?}");
     assert_eq!(rows[0]["typed"], 0, "{rows:?}");
+    // A claim seconds old doesn't fail a check-only pass either.
+    assert_eq!(rows[0]["inflight_reason"], "check-only", "{rows:?}");
+    assert!(queue_drain_row_ok(&rows[0]), "{rows:?}");
     assert_eq!(tree(&queue), before, "the queue tree is unchanged");
     no_input(&fixture);
 }
@@ -408,4 +424,149 @@ fn a_later_probe_keeps_what_the_earlier_one_settled() {
     assert_eq!(merged.quarantined, ["lost"]);
     assert_eq!(merged.reclassified, ["landed"]);
     assert_eq!(merged.outcome, agent::QueueOutcome::PossiblySubmitted);
+}
+
+#[test]
+fn an_inflight_claim_fails_only_once_it_is_past_the_bound() {
+    // Both sides of the ten-minute bound, on the same live claim: at the
+    // bound the queue still reads healthy, and one second past it neither
+    // a check-only pass nor a draining one may call it clean. No delivery
+    // holds a claim anywhere near this long, since readiness waits come
+    // before the claim and the submission under it is bounded in seconds.
+    let fixture = Fixture::new();
+    let manager = start_busy_muse(&fixture, "inflight-bound-1434");
+    let queue = claim_inflight(
+        &manager,
+        "whoever claimed me should have finished long ago",
+        "old-claim",
+        Claim::NeverTyped,
+    );
+    let directories = agent_queue::queue::QueueDirectories::new(&queue);
+    let _owner =
+        agent_queue::queue::take_claim_lock(&directories, std::ffi::OsStr::new("old-claim.json"))
+            .unwrap()
+            .expect("the claim lock is free for its owner to take");
+    let claimed = claimed_millis(&queue, "old-claim");
+
+    let rows = watch_pass_at(&manager, true, claimed + 600_000);
+    assert_eq!(rows[0]["inflight_ages"]["old-claim"], 600, "{rows:?}");
+    assert_eq!(rows[0]["inflight_reason"], "check-only", "{rows:?}");
+    assert_eq!(rows[0]["stale"], false, "{rows:?}");
+    assert!(queue_drain_row_ok(&rows[0]), "{rows:?}");
+
+    let rows = watch_pass_at(&manager, true, claimed + 601_000);
+    assert_eq!(rows[0]["inflight_ages"]["old-claim"], 601, "{rows:?}");
+    // Still not stale: that word is about pending age, and the held-queue
+    // notices keyed to it shouldn't fire here.
+    assert_eq!(rows[0]["stale"], false, "{rows:?}");
+    assert!(!queue_drain_row_ok(&rows[0]), "{rows:?}");
+
+    // A draining pass reaches the same verdict. Recovery judged the claim
+    // and left it to its live owner, so the age alone decides.
+    let rows = watch_pass_at(&manager, false, claimed + 601_000);
+    assert_eq!(
+        rows[0]["inflight_remaining"],
+        json!(["old-claim"]),
+        "{rows:?}"
+    );
+    assert_eq!(rows[0]["inflight_reason"], "drained", "{rows:?}");
+    assert!(!queue_drain_row_ok(&rows[0]), "{rows:?}");
+    no_input(&fixture);
+}
+
+#[test]
+fn a_claim_the_pass_could_not_judge_fails_however_young_it_is() {
+    // The agent is paused, so the drain refuses before recovery can judge
+    // anything. Waiting out the bound would leave a queue nobody can drain
+    // reading clean, so the row fails now and says why, with the drain's
+    // own error beside the reason.
+    let fixture = Fixture::new();
+    let manager = start_busy_muse(&fixture, "inflight-paused-1434");
+    let queue = claim_inflight(
+        &manager,
+        "claimed, and then the agent was paused",
+        "paused-claim",
+        Claim::Ambiguous,
+    );
+    manager.pause("worker", true).unwrap();
+    let item = queue.join("inflight/paused-claim.json");
+    let before = fs::read(&item).unwrap();
+
+    let rows = watch_pass(&manager, false);
+
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["inflight_remaining"],
+        json!(["paused-claim"]),
+        "{rows:?}"
+    );
+    assert_eq!(rows[0]["inflight_reason"], "unjudged", "{rows:?}");
+    assert!(
+        rows[0]["drain_error"].as_str().unwrap().contains("paused"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[0]["inflight_ages"]["paused-claim"].as_u64().unwrap() <= 5,
+        "{rows:?}"
+    );
+    assert_eq!(rows[0]["stale"], false, "{rows:?}");
+    assert!(!queue_drain_row_ok(&rows[0]), "{rows:?}");
+    assert_eq!(fs::read(&item).unwrap(), before, "the claim didn't move");
+    assert!(!queue.join("failed/paused-claim.json").exists());
+    no_input(&fixture);
+}
+
+#[test]
+fn every_drain_reason_is_bounded_or_unjudged() {
+    // The reasons a pass can leave behind, each with a young claim and one
+    // past the bound. A blocked recovery and a lock another delivery kept
+    // both prove something is alive, so the bound decides those; an
+    // unjudged claim and one whose age can't be read fail at once.
+    let row = |reason: &str, age: Value| {
+        json!({
+            "name": "lane", "stale": false,
+            "inflight_remaining": ["claim"],
+            "inflight_ages": {"claim": age},
+            "inflight_bound_seconds": 600,
+            "inflight_reason": reason,
+        })
+    };
+    for reason in ["check-only", "drained", "blocked", "lock-held"] {
+        assert!(queue_drain_row_ok(&row(reason, json!(600))), "{reason}");
+        assert!(!queue_drain_row_ok(&row(reason, json!(601))), "{reason}");
+    }
+    assert!(!queue_drain_row_ok(&row("unjudged", json!(1))));
+    assert!(!queue_drain_row_ok(&row("drained", Value::Null)));
+    // A row from before ages were carried can't prove its claim is young.
+    assert!(!queue_drain_row_ok(&json!({
+        "name": "lane", "stale": false, "inflight_remaining": ["claim"],
+    })));
+    // Stale pending work fails on its own, whatever the claim is doing.
+    let mut stale = row("blocked", json!(1));
+    stale["stale"] = json!(true);
+    assert!(!queue_drain_row_ok(&stale));
+
+    // Which drain errors leave a claim unjudged, and which only prove a live
+    // holder kept a lock. The wordings are the drain's own, classified where
+    // they're written.
+    let reason = |error: &str| inflight_reason(&Err(error));
+    assert_eq!(
+        reason("agent \"lane\" is paused for human input; run agentctl resume"),
+        "unjudged"
+    );
+    assert_eq!(
+        reason("agent \"lane\" has no confirmed pane; inspect its launch error"),
+        "unjudged"
+    );
+    assert_eq!(
+        reason("cannot invoke Herdr: connection refused"),
+        "unjudged"
+    );
+    assert_eq!(
+        reason(&format!(
+            "agent \"lane\" {} 30.0s send deadline",
+            agent::LOCKED_BY_ANOTHER_OPERATION
+        )),
+        "lock-held"
+    );
 }

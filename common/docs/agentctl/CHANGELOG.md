@@ -5,6 +5,31 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.3] - 2026-12-15
+
+### Fixed
+
+- A young live claim no longer makes its queue unhealthy (#1434
+  inflight-only-queue-recovery). The previous fix counted any claim the pass
+  left in flight, which turns ordinary concurrent delivery into an hourly
+  coordinator alarm and fails a check-only pass on a claim seconds old. Each
+  `queue_drains` row now carries its remaining claims' ages, the bound those
+  ages are judged against, and why the drain left them there — `check-only`,
+  `drained`, `blocked`, `lock-held`, or `unjudged`, taken from the last drain
+  the pass made, retry included. A claim fails its row past ten minutes
+  whatever the reason was, so a blocked recovery and a lock another delivery
+  kept are covered along with a stuck owner. A claim the pass couldn't judge
+  fails at once instead, which is where a paused agent, one with no confirmed
+  pane, and any other drain error land; a lock another operation kept isn't
+  one of those, because the flock proves a live holder. Ten minutes isn't the
+  pending stale threshold even though the two share a default: readiness
+  waits come before a drain claims anything, the submission under a claim
+  holds the pane's locks for at most 196s with the default 30s evidence wait
+  on top, and 600s is the default whole-send deadline, readiness included.
+  Stale and the held-queue notices stay separate judgements, and the bound
+  judges reports only, so recovery never takes a claim from its owner because
+  of its age. Rust edition, as before. No harness cell moves.
+
 ## [0.17.2] - 2026-12-15
 
 ### Fixed

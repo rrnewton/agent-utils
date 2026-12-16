@@ -3991,10 +3991,19 @@ names the inflight items the pass found and left in flight, along with what its
 drains quarantined and what they reclassified as delivered on transcript
 proof. Those figures, typed included, come from the drain results themselves,
 so an earlier filing under the same id never counts for a pass that sent no
-input. A queue still holding inflight work after the pass isn't a clean queue:
-`watch` reports it as a failing queue finding and `watch-agents` keeps the
-pass not ok, however young its pending work is, and `--check-only` reports the
-items the same way without changing anything on disk.
+input. The row also carries each remaining claim's age, the ten-minute bound
+those ages are judged against, and why the drain left the claims there
+(`check-only`, `drained`, `blocked`, `lock-held`, or `unjudged`). A young live
+claim is ordinary concurrent delivery and stays healthy, on a `--check-only`
+pass too, since readiness waits come before a drain claims anything and the
+submission under a claim runs well under the bound. A claim past the bound
+fails its row whatever the reason was, which covers a blocked recovery and a
+lock another delivery kept, and a claim the pass couldn't judge at all — a
+paused agent, one with no confirmed pane, any other drain error — fails at
+once rather than waiting the bound out. `watch` makes that a failing queue
+finding naming the ages, `watch-agents` keeps the pass not ok, and neither
+calls it stale, so the held-queue notices keyed to a pending age don't fire
+for a claim that's simply in flight.
 A stale queue held by a refusal that types nothing (an unreadable composer, a
 refused recipient check, a draft in the editor; not a busy agent) is also
 escalated by `watch-agents`, once per hold, at watcher lock rank.

@@ -6242,8 +6242,8 @@ fn watch_agents_once(
     // Queued prompts are typed here, not parked (#804): this pass drains every
     // interactive agent's queue, and a remainder past the stale threshold keeps
     // the pass not-ok with the agent and the oldest prompt's age named. So does
-    // inflight work the pass couldn't settle (#1434), which no pending age
-    // describes.
+    // a claim past the inflight bound, or one the pass couldn't judge (#1434),
+    // while a young live claim is ordinary concurrent delivery and stays ok.
     let mut queue_drains = if probe_error.is_null() {
         probe.drain_queues(
             options.queue_stale,
@@ -11847,7 +11847,10 @@ mod tests {
 
     /// A probe whose drain left a queue holding only an item a live drain
     /// still claims, as `drain_pending` reports it (#1434).
-    struct InflightProbe;
+    struct InflightProbe {
+        age: u64,
+        reason: &'static str,
+    }
 
     impl Probe for InflightProbe {
         fn observe(&mut self) -> Result<Vec<Observation>> {
@@ -11864,32 +11867,40 @@ mod tests {
                 "oldest_seconds": null, "stale": false, "drain_error": null,
                 "blocked": null, "inflight": ["live-claim"],
                 "inflight_remaining": ["live-claim"], "quarantined": [],
-                "reclassified": [],
+                "reclassified": [], "inflight_ages": {"live-claim": self.age},
+                "inflight_bound_seconds": 600, "inflight_reason": self.reason,
             })]
         }
     }
 
     #[test]
     fn unsettled_inflight_work_keeps_the_pass_not_ok() {
-        // #1434: nothing is pending and nothing is stale, but the queue
-        // still holds claimed work the pass couldn't settle. That isn't a
-        // clean queue, so the pass must not read healthy.
-        let options = options();
-        let mut state = WatchState::default();
-        let mut notifier = RecordingNotifier::default();
-        let report = watch_agents_once(
-            &mut InflightProbe,
-            &mut notifier,
-            &mut state,
-            1_000.0,
-            &options,
-        );
-        assert_eq!(report["ok"], false, "{report}");
+        // #1434: a young live claim is ordinary concurrent delivery and
+        // the pass stays ok. Nothing pending and nothing stale stops being
+        // healthy once the claim is past the bound, or when the pass
+        // couldn't judge it at all.
+        let pass = |age: u64, reason: &'static str| {
+            let options = options();
+            let mut state = WatchState::default();
+            let mut notifier = RecordingNotifier::default();
+            watch_agents_once(
+                &mut InflightProbe { age, reason },
+                &mut notifier,
+                &mut state,
+                1_000.0,
+                &options,
+            )
+        };
+        let report = pass(4, "drained");
+        assert_eq!(report["ok"], true, "{report}");
         assert_eq!(
             report["queue_drains"][0]["inflight_remaining"],
             json!(["live-claim"]),
             "{report}"
         );
+        assert_eq!(pass(600, "blocked")["ok"], true);
+        assert_eq!(pass(601, "blocked")["ok"], false);
+        assert_eq!(pass(4, "unjudged")["ok"], false);
     }
 
     /// The refusal the incident recorded (#834), verbatim but for the pane.
