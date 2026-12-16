@@ -11939,7 +11939,7 @@ SCENES: tuple[Scene, ...] = (
             ),
             (
                 "the facts line says what Slack does here",
-                "document.getElementById('service-facts').textContent === 'Slack: New messages are checked for every "
+                "document.getElementById('service-facts').textContent === 'Slack: Channels are also re-read every "
                 "30 seconds. Threads are shown. Add a channel by pasting its link, or browse its channels. Unread can "
                 "be cleared in Slack itself.'",
             ),
@@ -14372,9 +14372,9 @@ def check_state_controls() -> list[str]:
         "70-settings-columns": ("room", "getClientRects().length === 1", "rem + 2", "placed"),
         "71-settings-columns-folded": ("__tabbed", "placed"),
         # `#355 provider-grouped-channels`. Pinned to the Service row in place of the one-service line
-        # (`chat-provider-line`), to Slack's facts (`Slack: New messages`), to the picker listing only
+        # (`chat-provider-line`), to Slack's facts (`Slack: Channels are also re-read`), to the picker listing only
         # Slack's channels (`All Slack channels|release|team`) and to the bar's groups (`optgroup`).
-        "72-settings-services": ("chat-provider-line", "Slack: New messages", "All Slack channels|release|team",
+        "72-settings-services": ("chat-provider-line", "Slack: Channels are also re-read", "All Slack channels|release|team",
                                  "optgroup"),
     }
     for name, needles in required.items():
