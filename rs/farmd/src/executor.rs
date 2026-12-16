@@ -567,6 +567,42 @@ pub fn unmask_shape_error(
     container_host.then(|| "unmask-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could mask what the argv unmasks; unset it".to_string())
 }
 
+/// Why unconfined system paths refuse in this shape (#3113). Fresh
+/// sysfs stays denied under unmask alike; the shape probes found
+/// systempaths=unconfined the narrow answer (#3113 probe record).
+/// An identity refuses beside it, which also keeps capabilities
+/// empty and the root read-only, since both need one. The flag drops
+/// Podman's masked and read-only system paths together: the probe
+/// found /proc/keys readable while kcore, timer_list, sysrq-trigger
+/// and firmware still refused and sysrq and hostname writes were
+/// denied, so named trusted submitters are the boundary.
+pub fn systempaths_shape_error(
+    grant: bool,
+    identity: bool,
+    devices: &[DeviceGrant],
+    kind: &str,
+    network: &str,
+    _governed: bool,
+    container_host: bool,
+) -> Option<String> {
+    if !grant {
+        return None;
+    }
+    if kind != "podman" {
+        return Some(format!("systempaths-executor-unproven: {kind} (unconfined system paths are rootless podman only)"));
+    }
+    if network != "none" {
+        return Some(format!("systempaths-network-unproven: network {network:?} (only network none may unconfine system paths)"));
+    }
+    if identity {
+        return Some("systempaths-identity-unproven: subordinate root, capabilities and a writable root weren't probed beside unconfined system paths".into());
+    }
+    if !devices.is_empty() {
+        return Some("systempaths-device-unproven: a device grant wasn't probed beside unconfined system paths".into());
+    }
+    container_host.then(|| "systempaths-runtime-service-unproven: CONTAINER_HOST names a podman service whose settled config could confine what the argv unconfines; unset it".to_string())
+}
+
 /// Why an empty mount refuses in this shape, if so. Podman only: a
 /// host grant would mean mounting over the host's own `/test`, and
 /// Docker and the OCI runner haven't proven the shape. Network, the
@@ -912,6 +948,9 @@ pub struct Executor {
     /// Unmask `/proc/*` so a nested namespace can mount fresh proc.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unmask_proc: bool,
+    /// `--security-opt systempaths=unconfined`, so fresh sysfs mounts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub systempaths_unconfined: bool,
 }
 
 impl Default for Executor {
@@ -930,6 +969,7 @@ impl Default for Executor {
             writable_rootfs: false,
             seccomp: seccomp_default(),
             unmask_proc: false,
+            systempaths_unconfined: false,
         }
     }
 }
@@ -1258,6 +1298,17 @@ impl Executor {
         }
         if let Some(e) = unmask_shape_error(
             self.unmask_proc,
+            &self.devices,
+            &self.kind,
+            "none",
+            false,
+            false,
+        ) {
+            return bad(e);
+        }
+        if let Some(e) = systempaths_shape_error(
+            self.systempaths_unconfined,
+            self.identity.is_some(),
             &self.devices,
             &self.kind,
             "none",
@@ -1936,6 +1987,11 @@ impl Executor {
             None if self.unmask_proc => lines.push("  /proc unmasked: --security-opt unmask=/proc/*, so a nested namespace can mount fresh proc; doctor starts no container".into()),
             None => {}
         }
+        match systempaths_shape_error(self.systempaths_unconfined, self.identity.is_some(), &self.devices, &self.kind, network, governed, container_host) {
+            Some(e) => { lines.push(format!("  {e}: jobs refuse")); healthy = false; }
+            None if self.systempaths_unconfined => lines.push("  system paths unconfined: --security-opt systempaths=unconfined; an identity refuses beside it, but masked proc paths such as /proc/keys become readable and artifacts carry them back; doctor starts no container".into()),
+            None => {}
+        }
         // The host probe admission and each attempt share, ranges and
         // temp directory ancestry alike: doctor starts no container,
         // so the mapping inside one is the recorded acceptance probe
@@ -2273,6 +2329,7 @@ pub fn reap_recorded(state_dir: &Path) -> Result<(), String> {
                 && (r.executor.identity.is_none() || r.executor.devices.is_empty())
                 && seccomp_shape_error(&r.executor.seccomp, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && unmask_shape_error(r.executor.unmask_proc, &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
+                && systempaths_shape_error(r.executor.systempaths_unconfined, r.executor.identity.is_some(), &r.executor.devices, &r.executor.kind, "none", false, false).is_none()
                 && r.name
                     .as_ref()
                     .is_none_or(|n| r.executor.kind == "podman" && recorded_name_ok(n))
@@ -2496,6 +2553,17 @@ pub fn plan(
     ) {
         return Err(e);
     }
+    if let Some(e) = systempaths_shape_error(
+        ex.systempaths_unconfined,
+        ex.identity.is_some(),
+        &ex.devices,
+        &ex.kind,
+        network,
+        governed.is_some(),
+        container_host_set(),
+    ) {
+        return Err(e);
+    }
     if ex.kind == "host" {
         let argv = expand(&work.to_string_lossy(), &checkout.to_string_lossy());
         let mut c = Command::new(&argv[0]);
@@ -2649,6 +2717,9 @@ pub fn plan(
     }
     if ex.unmask_proc {
         args.extend(["--security-opt".into(), "unmask=/proc/*".into()]);
+    }
+    if ex.systempaths_unconfined {
+        args.extend(["--security-opt".into(), "systempaths=unconfined".into()]);
     }
     args.push(network_arg);
     args.extend(podman_isolation_args(
@@ -3708,6 +3779,100 @@ mod tests {
         assert!(serde_json::to_string(&r)
             .unwrap()
             .contains(r#""unmask_proc":true"#));
+    }
+
+    #[test]
+    fn systempaths_shape_refusals_and_record() {
+        let dev = vec![DeviceGrant {
+            path: "/dev/kvm".into(),
+            access: "rw".into(),
+        }];
+        // The default refuses nowhere, and the grant runs governed or
+        // not: neither the filter nor the mask is a host byte.
+        assert!(systempaths_shape_error(false, false, &dev, "host", "host", false, true).is_none());
+        assert!(systempaths_shape_error(true, false, &[], "podman", "none", true, false).is_none());
+        assert!(
+            systempaths_shape_error(true, false, &[], "podman", "none", false, false).is_none()
+        );
+        for (d, k, n, h, why) in [
+            (
+                &[][..],
+                "host",
+                "none",
+                false,
+                "systempaths-executor-unproven",
+            ),
+            (
+                &[][..],
+                "docker",
+                "none",
+                false,
+                "systempaths-executor-unproven",
+            ),
+            (
+                &[][..],
+                "oci-runner",
+                "none",
+                false,
+                "systempaths-executor-unproven",
+            ),
+            (
+                &[][..],
+                "podman",
+                "egress",
+                false,
+                "systempaths-network-unproven",
+            ),
+            (
+                &[][..],
+                "podman",
+                "host",
+                false,
+                "systempaths-network-unproven",
+            ),
+            (
+                &[][..],
+                "podman",
+                "re-gateway",
+                false,
+                "systempaths-network-unproven",
+            ),
+            (
+                &dev[..],
+                "podman",
+                "none",
+                false,
+                "systempaths-device-unproven",
+            ),
+            (
+                &[][..],
+                "podman",
+                "none",
+                true,
+                "systempaths-runtime-service-unproven",
+            ),
+        ] {
+            let e = systempaths_shape_error(true, false, d, k, n, false, h).unwrap();
+            assert!(e.starts_with(why), "{why}: {e}");
+        }
+        // An old record carries no field and round-trips byte for
+        // byte; the grant itself is recorded, or custody couldn't
+        // tell the container farmd made from one it never would.
+        assert!(
+            systempaths_shape_error(true, true, &[], "podman", "none", true, false)
+                .unwrap()
+                .starts_with("systempaths-identity-unproven")
+        );
+        let mut r: Recorded = serde_json::from_str(r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#).unwrap();
+        assert!(!r.executor.systempaths_unconfined);
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"executor":{"kind":"podman","image":null,"binary":null,"pids":32,"storage_root":null}}"#
+        );
+        r.executor.systempaths_unconfined = true;
+        assert!(serde_json::to_string(&r)
+            .unwrap()
+            .contains(r#""systempaths_unconfined":true"#));
     }
 
     #[test]

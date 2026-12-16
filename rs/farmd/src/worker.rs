@@ -489,6 +489,17 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
         ) {
             return Err(format!("{e} (profile {name})"));
         }
+        if let Some(e) = executor::systempaths_shape_error(
+            p.executor.systempaths_unconfined,
+            p.executor.identity.is_some(),
+            &p.executor.devices,
+            &p.executor.kind,
+            &p.network,
+            cfg.governor.is_some(),
+            false,
+        ) {
+            return Err(format!("{e} (profile {name})"));
+        }
         // An opt-in nothing can honour refuses the config, never a
         // silently unpinned job: an ungoverned host profile has no
         // cgroup to pin, and an oci-runner's limits are unenforced.
@@ -543,6 +554,14 @@ pub fn load_config(path: &Path) -> Result<WorkerConfig, String> {
             .map(|(name, _)| name)
         {
             return Err(format!("unmask-trusted-submitters-required: profile {name} names unmasked /proc but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
+        }
+        if let Some(name) = cfg
+            .profiles
+            .iter()
+            .find(|(_, p)| p.executor.systempaths_unconfined)
+            .map(|(name, _)| name)
+        {
+            return Err(format!("systempaths-trusted-submitters-required: profile {name} names unconfined system paths but allowed_submitters is empty (any authenticated submitter); name the trusted submitters"));
         }
     }
     if let Some(g) = &cfg.governor {
@@ -910,8 +929,8 @@ fn admit(
     // and no NSS lookup happens under this lock or in front of the
     // veto below.
     let identity = profile.and_then(|p| identity_refusal(p, gov.is_some(), probes));
-    // A service is known before a claim, so a plain unconfined or
-    // unmasked profile refuses here too rather than plan burning an
+    // A service is known before a claim, so a plain unconfined,
+    // unmasked or systempaths profile refuses here too rather than plan burning an
     // attempt. Seccomp speaks first, as it does everywhere else.
     let seccomp = profile.and_then(|p| {
         executor::seccomp_shape_error(
@@ -925,6 +944,17 @@ fn admit(
         .or_else(|| {
             executor::unmask_shape_error(
                 p.executor.unmask_proc,
+                &p.executor.devices,
+                &p.executor.kind,
+                &p.network,
+                gov.is_some(),
+                probes.container_host,
+            )
+        })
+        .or_else(|| {
+            executor::systempaths_shape_error(
+                p.executor.systempaths_unconfined,
+                p.executor.identity.is_some(),
                 &p.executor.devices,
                 &p.executor.kind,
                 &p.network,
@@ -3659,6 +3689,8 @@ mod tests {
                     "executor": {"kind": "podman", "image": image, "seccomp": "unconfined"}},
                 "nest": {"argv": ["/guest"], "classes": ["ci"],
                     "executor": {"kind": "podman", "image": image, "unmask_proc": true}},
+                "sys": {"argv": ["/guest"], "classes": ["ci"],
+                    "executor": {"kind": "podman", "image": image, "systempaths_unconfined": true}},
                 "plain": {"argv": ["/guest"], "classes": ["ci"],
                     "executor": {"kind": "podman", "image": image}}}}))
         .unwrap();
@@ -3692,6 +3724,12 @@ mod tests {
                 assert!(e.starts_with("unmask-runtime-service-unproven"), "{e}")
             }
             _ => panic!("admitted unmasked /proc under a service"),
+        }
+        match admit(&cfg, None, &mut running, &job("sys"), 1, &service) {
+            Admission::Refused(e) => {
+                assert!(e.starts_with("systempaths-runtime-service-unproven"), "{e}")
+            }
+            _ => panic!("admitted systempaths under a service"),
         }
         assert!(running.is_empty());
         assert!(matches!(

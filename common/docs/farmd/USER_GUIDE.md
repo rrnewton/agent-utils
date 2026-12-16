@@ -390,11 +390,11 @@ rootless keep-id carries, or the probe refuses `device-denied`;
 `--group-add keep-groups` would grant every supplementary group,
 unenumerated, and is deliberately absent. A dedicated group or an
 enumerated group grant is an operator decision and its own designed
-field. The profile manifest (schema v4, `SANDBOX_VERSION` 7) carries
+field. The profile manifest (schema v5, `SANDBOX_VERSION` 8) carries
 devices, capabilities, the identity, the writable root and `/build`, the
 empty mounts, whether the profile is governed, the seccomp policy,
-and whether `/proc` is unmasked unconditionally, so a device profile fingerprints apart from a
-non-device one; sandbox 3, 4, 5, 6, and 7 each changed every default fingerprint,
+whether `/proc` is unmasked, and whether system paths are unconfined, all unconditionally, so a device profile fingerprints apart from a
+non-device one; sandbox 3 through 8 each changed every default fingerprint,
 and nothing is wired to a cache yet. Fingerprinting the grant does
 not fingerprint the host kernel, KVM, or CPU features, so cache
 wiring must settle device cacheability before caching a device job.
@@ -412,9 +412,13 @@ settled containers.conf owning the filter, which doctor says in words.
 `"unmask_proc": true` rides on the same terms and adds only
 `--security-opt unmask=/proc/*`; a disposable container proved masked
 proc denies the nested mount as too revealing while this grant allows
-it, with sysfs still denied. Governed isn't required for either grant,
-and an identity may stay beside them, since neither is a host byte or
-a mapping. The seccomp shape itself is still unproven live until its
+it, with sysfs still denied. `"systempaths_unconfined": true` is that next grant on
+the same terms, except an identity refuses beside it until that combination
+is probed. Fresh sysfs mounted on the validate host; masked paths such as
+/proc/keys become readable, and artifacts carry reads back, so named trusted
+submitters are the boundary. Governed isn't required. Beside systempaths,
+unmask may add nothing, so write systempaths alone unless a probe shows
+otherwise. The seccomp shape itself is still unproven live until its
 disposable probe runs both ways: the default must fail the
 inherited-filter check, and unconfined must pass it.
 
@@ -651,7 +655,14 @@ therefore the closed, opt-in decision that names that exposure —
 trusted submitters at network none, never a default and never behind
 another field — rather than a wrapper workaround, and a disposable
 container has since proved the masked mount refuses where the grant
-mounts fresh proc, sysfs still denied.
+mounts fresh proc, sysfs still denied. `"systempaths_unconfined": true` is that next grant on
+the same terms except that an identity refuses beside it until that
+combination is probed: fresh sysfs mounted on the validate host, and a
+second host's keep-id container found /proc/keys readable while kcore,
+timer_list, sysrq-trigger and firmware still refused and sysrq and
+hostname writes were denied. The flag drops the masked and read-only
+system paths together, and artifacts carry whatever a job read back, so
+named trusted submitters are the boundary.
 
 ### Empty mounts
 
@@ -735,8 +746,9 @@ The profile manifest carries the field unconditionally, empty
 included, and schema v3 absorbed it in sandbox 3 because it folded in
 before that landed. `/build` moving to kernel tmpfs came after, and its
 reserve after that, and a named seccomp policy after that, none of
-which moved the encoding; unmasking `/proc` then did, which is why
-the schema is v4 and the recipe is sandbox 7 now.
+which moved the encoding; unmasking `/proc` and then unconfining
+system paths each did, which is why the schema is v5 and the recipe
+is sandbox 8 now.
 Their
 descriptions name the empty mounts now, and the golden vectors were
 recomputed with the independent encoder. A job with `/test` observes a

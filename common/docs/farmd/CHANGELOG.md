@@ -5,6 +5,15 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.21.0] - 2026-12-16
+
+### Added
+
+- `"systempaths_unconfined": true`, #3113. Shape probes found it the
+  narrow answer for fresh sysfs, privileged aside. Schema v5,
+  sandbox 8, same trusted network-none terms except that an identity
+  refuses beside it until that combination is probed.
+
 ## [0.20.0] - 2026-12-16
 
 ### Added

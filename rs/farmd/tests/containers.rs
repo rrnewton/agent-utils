@@ -1250,6 +1250,28 @@ fn container_config_refusals() {
     edit(&f, &|v| v["profiles"]["p"]["network"] = json!("egress"));
     let e = farmd::worker::load_config(&f).unwrap_err();
     assert!(e.starts_with("unmask-network-unproven"), "{e}");
+    let f = farm.config(json!({"p": profile(vec!["/g".into()], json!({"kind":"podman","image":image,"binary":"/bin/true","systempaths_unconfined":true}))}));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(
+        e.starts_with("systempaths-trusted-submitters-required: profile p"),
+        "{e}"
+    );
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
+    assert!(
+        farmd::worker::load_config(&f).unwrap().profiles["p"]
+            .executor
+            .systempaths_unconfined
+    );
+    edit(&f, &|v| v["profiles"]["p"]["network"] = json!("egress"));
+    assert!(farmd::worker::load_config(&f)
+        .unwrap_err()
+        .starts_with("systempaths-network-unproven"));
+    // The one term the siblings don't share refuses at load too, by
+    // its own name under bad-config, before any governor check.
+    let f = farm.config(json!({"p": profile(vec!["/g".into()], json!({"kind":"podman","image":image,"binary":"/bin/true","systempaths_unconfined":true,"identity":{"uid":0,"gid":0}}))}));
+    edit(&f, &|v| v["allowed_submitters"] = json!(["me"]));
+    let e = farmd::worker::load_config(&f).unwrap_err();
+    assert!(e.contains("systempaths-identity-unproven"), "{e}");
     for (name, p, why) in [
         (
             "unlisted",
@@ -2791,11 +2813,16 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
     let unc = farmd::executor::Executor {
         seccomp: "unconfined".into(),
         unmask_proc: true,
+        systempaths_unconfined: true,
         ..ex.clone()
     };
     let (lines, _) = unc.doctor("u", "none", false, false);
     assert!(lines.join("\n").contains("seccomp unconfined"), "{lines:?}");
     assert!(lines.join("\n").contains("/proc unmasked"), "{lines:?}");
+    assert!(
+        lines.join("\n").contains("system paths unconfined"),
+        "{lines:?}"
+    );
     let (lines, _) = ex.doctor("d", "none", false, false);
     assert!(
         lines.join("\n").contains("seccomp runtime-default"),
@@ -2805,6 +2832,10 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
     let record = std::fs::read_to_string(attempt.join("container.json")).unwrap();
     assert!(record.contains("unconfined"), "{record}");
     assert!(record.contains(r#""unmask_proc":true"#), "{record}");
+    assert!(
+        record.contains(r#""systempaths_unconfined":true"#),
+        "{record}"
+    );
     assert!(p.program.output().unwrap().status.success());
     let mut want_u = want.clone();
     want_u.splice(
@@ -2814,6 +2845,8 @@ fn device_argv_is_one_flag_and_default_is_unchanged() {
             "seccomp=unconfined".into(),
             "--security-opt".into(),
             "unmask=/proc/*".into(),
+            "--security-opt".into(),
+            "systempaths=unconfined".into(),
         ],
     );
     let runs: Vec<Vec<String>> = calls(&log).into_iter().filter(|c| c[0] == "run").collect();

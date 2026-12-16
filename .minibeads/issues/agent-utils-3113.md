@@ -33,5 +33,21 @@ whole grant (schema v4, sandbox 7).
   manifest validation, with every refusal named and pinned.
 - [x] `unmask_proc` on the same terms, schema v4/sandbox 7; disposable
   container: masked proc denied nested mount, unmask=/proc/* allowed it.
+- [x] `systempaths_unconfined`, schema v5/sandbox 8, own refusal names
+  and the full test matrix; an identity refuses beside it until probed,
+  and the probe record below names what became readable.
 - [ ] Disposable proof both ways: default fails the inherited-filter probe
   and unconfined passes it. No standing worker changes before that.
+
+Systempaths probe record: on the validate host, seccomp unconfined plus
+unmask moved nested failure 10 to 11; unmask=/sys/*, ALL, cgroupns host,
+cgroups disabled, SYS_ADMIN and tmpfs /sys kept sysfs denied, privileged
+and systempaths=unconfined allowed it, and the full probe passed under all
+three grants. A second host's disposable keep-id container found
+/proc/keys readable, kcore/timer_list/sched_debug/sysrq-trigger/firmware
+refused, sysrq and hostname writes denied, capabilities empty, fresh proc
+mounted and sysfs still denied there. Network none doesn't contain
+disclosure, since artifacts carry reads back; named trusted submitters are
+the boundary. An identity refuses beside systempaths until probed. Beside
+systempaths, unmask may add nothing; operators should write systempaths
+alone unless the validate probe shows otherwise, or fingerprints split.

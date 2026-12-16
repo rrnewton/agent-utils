@@ -36,6 +36,7 @@ fn profile() -> ProfileManifest {
         governed: false,
         seccomp: SeccompPolicy::runtime_default(),
         unmask_proc: false,
+        systempaths_unconfined: false,
         mode: RunMode::hermetic(),
     }
 }
@@ -120,20 +121,21 @@ fn result() -> ResultManifest {
 
 #[test]
 fn golden_vectors_match_independent_encoder() {
-    // v4 / sandbox 7 (#3113 unmasked /proc; the sandbox 6 vectors reproduced exactly first), recomputed by the independent encoder (checked
+    // v5 / sandbox 8 (#3113 unconfined system paths; the sandbox 7 vectors reproduced exactly first), recomputed by the independent encoder (checked
     // against the v2 vectors, the v3 vectors the empty mounts
     // superseded before v3 landed, and the sandbox 3 and 4 vectors,
     // each reproduced exactly before the next was taken): `/build`
     // moved from the FUSE bind sandbox 3 landed with to kernel tmpfs
     // in 4, and its cap moved below the payload by a heap-and-init
     // reserve in 5, so the identity vector below can't stay where
-    // either put it. The default encodes no identity, three falses,
+    // either put it. The default encodes no identity, a false for
+    // /build, the writable root, the governor and both #3113 grants,
     // and a zero empty-mount count, and its argv didn't move for 4 or
     // 5, but the version is in the encoding, so its fingerprint did.
-    assert_eq!(SANDBOX_VERSION, 7);
+    assert_eq!(SANDBOX_VERSION, 8);
     assert_eq!(
         profile().fingerprint().unwrap(),
-        "e2595fd5bdee44dc5ef1d2bdc8f14ce2c2189b188e1b5967f09a573db3b2c4d7"
+        "b631c6dbb59eabd85a1c86aee104f2acae8a7357649099a4a9ce30fb52fc0189"
     );
     let mut p = profile();
     p.devices = vec![farmd::executor::DeviceGrant {
@@ -142,7 +144,7 @@ fn golden_vectors_match_independent_encoder() {
     }];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "1805009eb1a65454454f629fe13ae8d393468db66d73994f15a358a075556934",
+        "de420a269c852ec026829e581f2baf173632466fabc529cd0df1c94309e3bfb6",
         "a device job can never inherit a non-device result"
     );
     let mut p = profile();
@@ -157,14 +159,14 @@ fn golden_vectors_match_independent_encoder() {
     p.governed = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "ce40688a2fd63b8983cee408655a4e787b3f707f2ac6cee6daa0d74d2047fe40",
+        "24bd30a687f3710aade2802b7d3e9118c6b353cec918e67def41a8a13fe63c79",
         "an identity job can never inherit a keep-id result"
     );
     let mut p = profile();
     p.empty_mounts = vec!["/test".into()];
     assert_eq!(
         p.fingerprint().unwrap(),
-        "d9fce60c5ad5f3673245341f54ebe425625e11a69e93fc93f7ec54a2abb07b2c",
+        "26b495aee061565e760efdecc9294ac45326993dbd16390a3ca517676fc0cab7",
         "a job with /test can never inherit a result run without it"
     );
     let mut p = profile();
@@ -174,18 +176,24 @@ fn golden_vectors_match_independent_encoder() {
     };
     assert_eq!(
         p.fingerprint().unwrap(),
-        "b0376352547f1670020219b8a1f89138d75cc6ee923b88d935586b543cf19b6e",
+        "c83df02ee16e961850438c853e65e24ee702238b8c0403cfd9451ded60263689",
         "an unconfined job can never inherit a filtered result"
     );
     let mut p = profile();
     p.unmask_proc = true;
     assert_eq!(
         p.fingerprint().unwrap(),
-        "7997b53d44fdf9c7cdb1f6162bf9dcb64059b99669a382cbc5affc77bf457cf8"
+        "f63fdb5b4570863b8633f3ffba2b27148c9cd422ef466bfb048cbe6e34f02398"
+    );
+    let mut p = profile();
+    p.systempaths_unconfined = true;
+    assert_eq!(
+        p.fingerprint().unwrap(),
+        "41f790b567ca3e4dcc8856bafe05d6534db100c8be80b47e21cddc07a7bad92d"
     );
     assert_eq!(
         job().hash().unwrap(),
-        "0b5154a06ca14dffbad9d85b6bbd9b7fb21558fca5b1573cfa119c88f7a9b9a7"
+        "53df905e7881d4c6740df1eb71319449fe457c493098eabb058c2600de24f26a"
     );
     assert_eq!(
         result().hash(&job()).unwrap(),
@@ -496,15 +504,59 @@ fn unhermetic_profiles_and_bad_records_have_no_hash() {
             },
             "unmask-device-unproven",
         ),
+        (
+            |p| {
+                p.executor = "docker".into();
+                p.systempaths_unconfined = true;
+            },
+            "systempaths-executor-unproven",
+        ),
+        (
+            |p| {
+                p.network = "egress".into();
+                p.systempaths_unconfined = true;
+            },
+            "systempaths-network-unproven",
+        ),
+        (
+            |p| {
+                p.network = "re-gateway".into();
+                p.systempaths_unconfined = true;
+            },
+            "systempaths-network-unproven",
+        ),
+        (
+            |p| {
+                p.devices = vec![farmd::executor::DeviceGrant {
+                    path: "/dev/kvm".into(),
+                    access: "rw".into(),
+                }];
+                p.systempaths_unconfined = true;
+            },
+            "systempaths-device-unproven",
+        ),
         (|p| p.sandbox_version = 1, "bad-manifest"),
         (|p| p.sandbox_version = 2, "bad-manifest"),
         (|p| p.sandbox_version = 3, "bad-manifest"),
         (|p| p.sandbox_version = 4, "bad-manifest"),
         (|p| p.sandbox_version = 5, "bad-manifest"),
-        (|p| p.sandbox_version = 6, "bad-manifest"),
-        (|p| p.sandbox_version = 8, "bad-manifest"),
         (
-            |p| p.schema = "farmd/profile-manifest/v3".into(),
+            |p| {
+                p.governed = true;
+                p.identity = Some(farmd::executor::Identity {
+                    size: 65_536,
+                    uid: 0,
+                    gid: 0,
+                });
+                p.systempaths_unconfined = true;
+            },
+            "systempaths-identity-unproven",
+        ),
+        (|p| p.sandbox_version = 6, "bad-manifest"),
+        (|p| p.sandbox_version = 7, "bad-manifest"),
+        (|p| p.sandbox_version = 9, "bad-manifest"),
+        (
+            |p| p.schema = "farmd/profile-manifest/v4".into(),
             "bad-manifest",
         ),
     ] {

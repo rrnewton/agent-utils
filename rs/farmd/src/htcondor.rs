@@ -892,6 +892,13 @@ pub fn startd_attrs(worker_config: &Path, node: &str) -> Result<String, String> 
     if let Some((name, _)) = cfg.profiles.iter().find(|(_, p)| p.executor.unmask_proc) {
         return Err(format!("unmask-scheduler-unproven: profile {name} names unmasked /proc; HTCondor is the untrusted tier and unmasking /proc isn't proven there"));
     }
+    if let Some((name, _)) = cfg
+        .profiles
+        .iter()
+        .find(|(_, p)| p.executor.systempaths_unconfined)
+    {
+        return Err(format!("systempaths-scheduler-unproven: profile {name} names unconfined system paths; HTCondor is the untrusted tier and that isn't proven there"));
+    }
     if cfg.labels.iter().any(|l| !safe_id(l)) {
         return Err(format!(
             "backend-unsupported-label: {:?} (startd attributes carry safe ids only)",
@@ -2047,6 +2054,9 @@ fn wrapper_run(
     }
     if profile.executor.unmask_proc {
         return Err(format!("unmask-scheduler-unproven: profile {} names unmasked /proc; HTCondor is the untrusted tier and unmasking /proc isn't proven in this wrapper", job.spec.profile));
+    }
+    if profile.executor.systempaths_unconfined {
+        return Err(format!("systempaths-scheduler-unproven: profile {} names unconfined system paths; HTCondor is the untrusted tier", job.spec.profile));
     }
     // After the profile's own refusals, deliberately: an identity
     // requires a governor, so checking the governor first would make
