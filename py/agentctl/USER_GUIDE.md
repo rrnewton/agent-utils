@@ -2307,12 +2307,12 @@ final tie-break is agent name ascending, and unmanaged tabs sort by label,
 then by their current position. A coordinator profile or role mark with
 zero reports no longer ranks an agent as a coordinator: it ranks pinned or
 worker by binding. The order is computed fresh on every pass and is never
-stored. Chat scope and root groups are specific to `!who`: a bound thread
-shows ancestors plus one sub-team, while the shared policy orders siblings
-inside the chart. Persistent lanes carry `· pinned` there; that marker is
-not the thread-pinned ordering class. Chat scope and root groups are specific to `!who`: a bound thread
-shows ancestors plus one sub-team, while the shared policy orders siblings
-inside the chart. Persistent lanes carry `· pinned` there; that marker is
+stored. Chat scope and root groups are specific to `!who`: the current agent
+(a bound thread's agent, else the channel's own) shows its sub-team
+alone, while the shared policy orders siblings inside the chart. Persistent lanes carry `· pinned` there; that marker is
+not the thread-pinned ordering class. Chat scope and root groups are specific to `!who`: the current agent
+(a bound thread's agent, else the channel's own) shows its sub-team
+alone, while the shared policy orders siblings inside the chart. Persistent lanes carry `· pinned` there; that marker is
 not the thread-pinned ordering class.
 
 After `start`, `revive`, `adopt`, `attach-self` or `coordinator set`, when

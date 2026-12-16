@@ -252,18 +252,27 @@ owner-only refusal, also with nothing delivered. With outbound replies off
 there is no way to answer, so `!` text is admitted normally instead.)
 
 - `!help` posts the command list in a thread under the message.
-- `!who` posts one nested org chart. In a bound thread it shows the
-  ancestor chain above the bound agent, then only that agent's roll-up
-  and sub-team; in the channel or an unbound thread it shows everyone.
+- `!who` posts one nested org chart: the current agent's sub-team
+  alone, with nothing above or beside it, and `Details:` as its own
+  paragraph under the chart rather than folded into its last line.
+  The current agent is a bound thread's agent, or this channel's own
+  agent when no thread is bound, so a channel whose agent sits under
+  a coordinator doesn't answer with the whole registry. A binding
+  nothing answers to still answers bound-missing and never widens,
+  while a bridge whose own agent isn't registered keeps the whole
+  registry and names the missing agent first, since the owner still
+  needs a chart to find agents in.
   Placement follows the control tree, so the designated coordinator
-  roots the chart whatever its own manager edge says, and a lane with
+  roots the tree whatever its own manager edge says, and a lane with
   no usable edge — none recorded, a proof-less or foreign one, or a
   token nobody answers to — hangs under the coordinator instead of
   going flat or dropping out of the coordinator's thread. Managers
   carry transitive report counts for the tree actually shown,
   persistent lanes carry `· pinned` with no legend line above them,
-  and disconnected `managed_by` cycles keep their own header and a
-  back-edge leaf rather than becoming ordinary coordinator children.
+  and a `managed_by` cycle inside the sub-team keeps its own header
+  and a back-edge leaf rather than becoming an ordinary coordinator
+  child; one outside the sub-team doesn't print, though
+  `!who NAME` still reaches it directly.
   A stopped manager whose record is still registered keeps its
   reports. Status comes from a bounded live probe of only the
   agents shown: running, idle, staged, stalled, failed, stopped, or unverified.

@@ -5,6 +5,32 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.28.3] - 2026-12-16
+
+### Fixed
+
+- `!who` charts the current agent's subtree alone (#3197
+  chat-who-subtree). Admission scoped a chart only from a thread
+  binding, so a channel or an unbound thread printed the whole
+  registry even though the bridge knows which agent a message there
+  belongs to, and a bound thread carried the whole chain above its
+  agent. Admission now always names a scope — the binding's stored
+  name and token, else the bridge's own target — and the chart holds
+  that agent and its subtree, with the this-thread marker only on a
+  bound root. A binding nothing answers to still answers
+  bound-missing rather than widening, while a bridge target that
+  isn't registered keeps the whole registry and names the missing
+  target first, since the owner still needs a chart to find agents
+  in and a silent fallback would look like the old unscoped chart.
+  A cycle inside the subtree keeps
+  its header and back-edge leaf; one outside it doesn't print,
+  though `!who NAME` still reaches it. The footnotes print as their
+  own paragraph after a blank line, because prose written straight
+  after a list continues its last item, which folded `Details:`
+  into the final agent's line and did the same to the collapsed,
+  unchecked-bridges, `Sub-team:` and `Inspect:` lines. Rust-only,
+  as `!who` already was, and no harness cell moves.
+
 ## [0.28.2] - 2026-12-16
 
 ### Fixed

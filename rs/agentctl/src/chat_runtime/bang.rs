@@ -16,7 +16,7 @@ use serde_json::Value;
 /// The help text every `!help` (and every unrecognised `!` command) posts.
 pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, never sent to an agent):\n\
 - `!help` — this list\n\
-- `!who` — in a bound thread, the ancestor chain and only that agent's roll-up and nested sub-team; in the channel, everyone as one org chart. The designated coordinator roots it, and a lane whose manager edge does not resolve still hangs under the coordinator, while a disconnected manager cycle keeps its own header. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, staged, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
+- `!who` — the current agent's nested sub-team alone: a bound thread's agent, or this channel's agent when no thread is bound, with nothing above or beside it. Placement follows the control tree, so a lane whose manager edge does not resolve still hangs under the designated coordinator, while a manager cycle inside the sub-team keeps its own header. `· pinned` marks persistent lanes; managers carry report counts; status is running, idle, staged, stalled, failed, stopped, or unverified; large sub-teams collapse per subtree\n\
 - `!who NAME` — one agent in detail with its sub-team, saying why an unusable manager edge did not count (noted when outside this thread's team); use it to expand a collapsed manager\n\
 - `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME; a new thread for NAME ends its other direct threads, which are told where the new one is (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
@@ -2458,7 +2458,7 @@ mod tests {
         let bound = |name: &str| {
             crate::chat_runtime::who::render_who(
                 &snap,
-                Some(&crate::chat_runtime::who::WhoScope {
+                Some(&crate::chat_runtime::who::WhoScope::Bound {
                     name: name.to_owned(),
                     token: format!("t-{name}"),
                 }),
@@ -2475,15 +2475,15 @@ mod tests {
         assert_eq!(shown_names(&team).len(), 13, "{team}");
         assert!(!team.contains("managed_by cycle"), "{team}");
         assert!(!team.contains("aa-cycle"), "{team}");
-        // A fallback lane's thread gets the coordinator as its
-        // uncounted ancestor and keeps its own reports, with no
-        // sibling leaking in.
+        // A fallback lane's thread keeps its own reports, with
+        // neither the coordinator above it nor a sibling leaking
+        // in (#3197 chat-who-subtree).
         let under = bound("stale-one");
         assert!(under.contains("— 2 agent(s)"), "{under}");
-        assert!(under.contains("- coord —"), "{under}");
-        assert!(!under.contains("coord (12 reports)"), "{under}");
-        assert!(under.contains("  - stale-one (1 report)"), "{under}");
-        assert!(under.contains("    - stale-child"), "{under}");
+        assert!(!under.contains("coord"), "{under}");
+        assert!(under.contains("- stale-one (1 report)"), "{under}");
+        assert!(under.contains("  - stale-child"), "{under}");
+        assert!(under.contains("\n\nDetails: !who NAME"), "{under}");
         for sibling in ["lead", "loner", "stale-two", "aa-cycle"] {
             assert!(!under.contains(sibling), "{sibling} in {under}");
         }
@@ -2551,7 +2551,7 @@ mod tests {
         let outside = crate::chat_runtime::who::render_who_one(
             &snap,
             "aa-cycle",
-            Some(&crate::chat_runtime::who::WhoScope {
+            Some(&crate::chat_runtime::who::WhoScope::Bound {
                 name: "coord".to_owned(),
                 token: "t-coord".to_owned(),
             }),
@@ -2621,7 +2621,7 @@ mod tests {
         let bound = |name: &str| {
             crate::chat_runtime::who::render_who(
                 &snap,
-                Some(&crate::chat_runtime::who::WhoScope {
+                Some(&crate::chat_runtime::who::WhoScope::Bound {
                     name: name.to_owned(),
                     token: format!("t-{name}"),
                 }),
@@ -2633,17 +2633,17 @@ mod tests {
         assert_eq!(shown_names(&team).len(), 5, "{team}");
         let under = bound("liaison");
         assert!(under.contains("— 1 agent(s)"), "{under}");
-        assert!(under.contains("- coord —"), "{under}");
-        assert!(under.contains("  - liaison —"), "{under}");
+        assert!(!under.contains("coord"), "{under}");
+        assert!(under.contains("- liaison —"), "{under}");
         assert!(under.contains("· this thread"), "{under}");
         for sibling in ["lead", "leaf", "lane"] {
             assert!(!under.contains(sibling), "{sibling} in {under}");
         }
-        // The lead's ancestors stop at the root; the liaison isn't
-        // above the coordinator in any view.
+        // The lead's chart stops at the lead; nobody above it
+        // prints, the coordinator included.
         let lead = bound("lead");
         assert!(lead.contains("— 2 agent(s)"), "{lead}");
-        assert!(lead.contains("- coord —"), "{lead}");
+        assert!(!lead.contains("coord"), "{lead}");
         assert!(!lead.contains("liaison"), "{lead}");
 
         let coord = render_who_one(&snap, "coord");

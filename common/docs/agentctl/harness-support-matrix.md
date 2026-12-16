@@ -2136,8 +2136,10 @@ differential lockstep for the interactive core, but it is not identical:
   alone (#3127): the designated coordinator roots it, a lane whose
   manager edge does not resolve hangs under the coordinator, a
   disconnected cycle keeps its header, and no legend line stands
-  above the chart. Chart placement reads registry records rather
-  than a harness screen, so no harness cell moves. The
+  above the chart. The chart holds the current agent's subtree alone
+  (#3197) — a bound thread's agent, else the channel's own — with
+  its footnotes as their own paragraph. Chart placement reads
+  registry records rather than a harness screen, so no harness cell moves. The
   bind guard's chat commands (`chat open-thread` restriction, `chat
   bindings`, `chat unbind`, token routing at admission; #2839
   agentctl-bind-guard) are Rust-only with them, but `rename`'s

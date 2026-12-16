@@ -1,14 +1,18 @@
 //! Scoped org-chart rendering for `!who` (#2841 chat-who-subteam-chart).
 //!
-//! Placement, scope, ancestors, report and collapse counts, and the
-//! detail view all read one display-parent map (#3127
+//! Placement, scope, report and collapse counts, and the detail
+//! view all read one display-parent map (#3127
 //! chat-who-effective-tree): the designated coordinator roots the
 //! chart and agents with no usable edge hang under it, while a
 //! disconnected cycle keeps its header and back-edge leaf. Only
-//! sibling order still reads the raw ordering facts. The chart is
-//! built and truncated before any live probe runs, so the injected
-//! probe is asked only for registered agents whose lines will
-//! actually be posted. Record lifecycle is never rendered as live status.
+//! sibling order still reads the raw ordering facts. A scoped chart
+//! is the current agent's subtree alone (#3197 chat-who-subtree):
+//! the thread's bound agent when one is bound, else the bridge's
+//! own target, with nothing above or beside that agent. The chart
+//! is built and truncated before any live probe runs, so the
+//! injected probe is asked only for registered agents whose lines
+//! will actually be posted. Record lifecycle is never rendered as
+//! live status.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -27,13 +31,27 @@ const MAX_BODY_LINES: usize = 50;
 /// italic markers a line, which the send adds (#2817).
 const MAX_BODY_BYTES: usize = 30_000 - 200;
 
-/// A bound thread's identity as admission computed it.
+/// Whose subtree a chart shows, as admission computed it (#3197
+/// chat-who-subtree). Admission always names one: the agent an
+/// ordinary message in that thread would have gone to.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WhoScope {
-    /// Agent name when the thread was bound.
-    pub name: String,
-    /// Generation token when the thread was bound.
-    pub token: String,
+pub(crate) enum WhoScope {
+    /// A bound thread's stored identity. Resolution follows the
+    /// token, and a binding nothing answers to never widens to the
+    /// whole registry.
+    Bound {
+        /// Agent name when the thread was bound.
+        name: String,
+        /// Generation token when the thread was bound.
+        token: String,
+    },
+    /// The bridge's own target, for a channel message or a thread
+    /// nobody bound. The bridge records that agent by name alone,
+    /// which is also where it would deliver the next message.
+    Current {
+        /// The bridge's configured agent name.
+        name: String,
+    },
 }
 
 /// One registered agent a live probe may inspect.
@@ -94,7 +112,6 @@ enum NodeKind {
     Forest,
     Agent {
         name: String,
-        reports: bool,
         this_thread: bool,
     },
     MissingCoordinator(String),
@@ -117,7 +134,6 @@ impl Node {
     fn agent(name: &str) -> Self {
         Self::new(NodeKind::Agent {
             name: name.to_owned(),
-            reports: true,
             this_thread: false,
         })
     }
@@ -317,10 +333,9 @@ impl Chart<'_> {
         agent: &BangAgent,
         depth: usize,
         facts: Option<&WhoProbeFacts>,
-        show_reports: bool,
         this_thread: bool,
     ) -> String {
-        let reports = if show_reports && !self.cycle_members.contains(&agent.name) {
+        let reports = if !self.cycle_members.contains(&agent.name) {
             self.counts
                 .get(&agent.name)
                 .map_or(0, |count| count.transitive)
@@ -360,19 +375,9 @@ impl Chart<'_> {
     ) {
         let child_depth = match &node.kind {
             NodeKind::Forest => depth,
-            NodeKind::Agent {
-                name,
-                reports,
-                this_thread,
-            } => {
+            NodeKind::Agent { name, this_thread } => {
                 if let Some(agent) = self.by_name.get(name.as_str()) {
-                    lines.push(self.agent_line(
-                        agent,
-                        depth,
-                        facts.get(name),
-                        *reports,
-                        *this_thread,
-                    ));
+                    lines.push(self.agent_line(agent, depth, facts.get(name), *this_thread));
                 }
                 depth + 1
             }
@@ -647,79 +652,32 @@ impl Chart<'_> {
         forest
     }
 
-    fn bound(&self, root_name: &str) -> (Node, usize, BTreeSet<String>) {
-        let mut root = self.tree(root_name);
-        if let NodeKind::Agent { this_thread, .. } = &mut root.kind {
-            *this_thread = true;
+    /// One agent's subtree, and nothing else (#3197
+    /// chat-who-subtree). The ancestor chain a bound chart used to
+    /// carry left the agent the owner asked about buried under
+    /// everyone above it, and a channel chart showed the whole
+    /// registry for the same reason. A cycle the root sits inside
+    /// keeps its header, since the back-edge leaf inside the
+    /// subtree needs it; a cycle above the root is outside the
+    /// subtree and doesn't print.
+    fn scoped(&self, root_name: &str, this_thread: bool) -> (Node, usize, BTreeSet<String>) {
+        let mut node = self.tree(root_name);
+        if let NodeKind::Agent {
+            this_thread: marker,
+            ..
+        } = &mut node.kind
+        {
+            *marker = this_thread;
         }
-        let count = agent_names(&root).len();
-        let mut ancestors: Vec<String> = Vec::new();
-        let mut seen = BTreeSet::from([root_name.to_owned()]);
-        let mut current = root_name.to_owned();
-        let mut cycle_above = false;
-        let mut root_in_cycle = false;
-        while let Some(parent) = self.parents.get(&current) {
-            if !seen.insert(parent.clone()) {
-                root_in_cycle = parent == root_name;
-                cycle_above = !root_in_cycle;
-                break;
-            }
-            ancestors.push(parent.clone());
-            current = parent.clone();
-        }
-        if root_in_cycle {
-            ancestors.clear();
-        }
-        ancestors.reverse();
-        // Keep the top and nearest ancestors; collapse only the middle
-        // of a very long chain, so truncation can never delete the root.
-        enum Segment {
-            Agent(String),
-            Collapsed(usize),
-        }
-        let segments: Vec<Segment> = if ancestors.len() > 8 {
-            let mut segments: Vec<Segment> =
-                ancestors[..2].iter().cloned().map(Segment::Agent).collect();
-            segments.push(Segment::Collapsed(ancestors.len() - 6));
-            segments.extend(
-                ancestors[ancestors.len() - 4..]
-                    .iter()
-                    .cloned()
-                    .map(Segment::Agent),
-            );
-            segments
-        } else {
-            ancestors.into_iter().map(Segment::Agent).collect()
-        };
-        let mut protected = BTreeSet::from([root_name.to_owned()]);
-        let mut node = root;
-        for segment in segments.into_iter().rev() {
-            let mut parent = match segment {
-                Segment::Agent(name) => {
-                    protected.insert(name.clone());
-                    let mut node = Node::agent(&name);
-                    if let NodeKind::Agent { reports, .. } = &mut node.kind {
-                        *reports = false;
-                    }
-                    node
-                }
-                Segment::Collapsed(hidden) => Node::new(NodeKind::Collapsed {
-                    text: format!("+{hidden} ancestors"),
-                    manager: None,
-                    hidden,
-                }),
-            };
-            parent.children.push(node);
-            node = parent;
-        }
-        if cycle_above || root_in_cycle {
+        let count = agent_names(&node).len();
+        if self.cycle_members.contains(root_name) {
             let mut header = Node::new(NodeKind::CycleHeader);
             header.children.push(node);
             node = header;
         }
         let mut forest = Node::new(NodeKind::Forest);
         forest.children.push(node);
-        (forest, count, protected)
+        (forest, count, BTreeSet::from([root_name.to_owned()]))
     }
 
     /// The registered designated coordinator, when one roots the chart.
@@ -882,28 +840,38 @@ impl Chart<'_> {
         probe.probe(&agents)
     }
 
+    /// The chart lines, then every footnote as its own paragraph.
+    /// The blank line before them isn't decoration: prose written
+    /// straight after a list is that list's last item continuing,
+    /// so a Markdown or Slack renderer folded `Details:` into the
+    /// final agent's line, and the collapsed and unchecked lines
+    /// went the same way when they stood there (#3197
+    /// chat-who-subtree).
     fn finish(
         &self,
         mut out: String,
         forest: &Node,
         facts: &BTreeMap<String, WhoProbeFacts>,
-        details: bool,
+        footer: &str,
     ) -> String {
         for line in self.chart_lines(forest, facts) {
             out.push_str(&line);
             out.push('\n');
         }
+        let mut footnotes = String::new();
         let mut managers = Vec::new();
         collapsed_managers(forest, &mut managers);
         if !managers.is_empty() {
-            out.push_str(&format!(
+            footnotes.push_str(&format!(
                 "Collapsed: {} — !who MANAGER to expand\n",
                 managers.join(", ")
             ));
         }
-        out.push_str(&unchecked_bridges(self.snapshot));
-        if details {
-            out.push_str("Details: !who NAME · Help: !help");
+        footnotes.push_str(&unchecked_bridges(self.snapshot));
+        footnotes.push_str(footer);
+        if !footnotes.is_empty() {
+            out.push('\n');
+            out.push_str(&footnotes);
         }
         out
     }
@@ -938,29 +906,70 @@ fn unchecked_bridges(snapshot: &BangSnapshot) -> String {
     )
 }
 
-fn resolve_scope<'a>(snapshot: &'a BangSnapshot, scope: &WhoScope) -> Option<&'a BangAgent> {
-    if scope.token.is_empty() {
-        return None;
-    }
-    let answers = |agent: &&BangAgent| {
-        agent.token == scope.token || agent.former_tokens.contains(&scope.token)
-    };
-    snapshot
-        .agents
-        .iter()
-        .find(|agent| agent.name == scope.name && answers(agent))
-        .or_else(|| snapshot.agents.iter().find(answers))
+/// What a scope resolved to in one snapshot.
+enum ResolvedScope<'a> {
+    /// One agent's subtree; the flag marks a bound thread's agent,
+    /// which is the only root that carries `· this thread`.
+    Agent(&'a BangAgent, bool),
+    /// A binding nothing answers to, named as it was stored. This
+    /// never widens: the thread was scoped, and answering it with
+    /// the whole registry would be a different chart than the one
+    /// it asked for.
+    Vanished(&'a str),
+    /// No agent to scope to, so the chart shows everyone. Admission
+    /// names the bridge's target whenever no thread is bound, so
+    /// this is left for a target that isn't registered here — a
+    /// bridge whose own agent is gone still owes the owner a chart
+    /// to find agents in — and for the unscoped test seam, which
+    /// names no target. Where a target was named, the chart says
+    /// it's missing before it shows everyone, or the fallback is
+    /// indistinguishable from the unscoped chart this scope exists
+    /// to prevent.
+    Everyone(Option<&'a str>),
 }
 
-fn vanished(scope: &WhoScope, snapshot: &BangSnapshot) -> String {
+fn resolve_scope<'a>(snapshot: &'a BangSnapshot, scope: Option<&'a WhoScope>) -> ResolvedScope<'a> {
+    match scope {
+        None => ResolvedScope::Everyone(None),
+        Some(WhoScope::Current { name }) => snapshot
+            .agents
+            .iter()
+            .find(|agent| agent.name == *name)
+            .map_or(ResolvedScope::Everyone(Some(name)), |agent| {
+                ResolvedScope::Agent(agent, false)
+            }),
+        Some(WhoScope::Bound { name, token }) => {
+            if token.is_empty() {
+                return ResolvedScope::Vanished(name);
+            }
+            let answers =
+                |agent: &&BangAgent| agent.token == *token || agent.former_tokens.contains(token);
+            snapshot
+                .agents
+                .iter()
+                .find(|agent| agent.name == *name && answers(agent))
+                .or_else(|| snapshot.agents.iter().find(answers))
+                .map_or(ResolvedScope::Vanished(name), |agent| {
+                    ResolvedScope::Agent(agent, true)
+                })
+        }
+    }
+}
+
+fn vanished(name: &str, snapshot: &BangSnapshot) -> String {
+    let unchecked = unchecked_bridges(snapshot);
     format!(
-        "This thread is bound to {}, but that agent is no longer registered. No sub-team chart is available.\n{}Details: !who NAME · Help: !help",
-        scope.name,
-        unchecked_bridges(snapshot)
+        "This thread is bound to {name}, but that agent is no longer registered. No sub-team chart is available.\n{}\nDetails: !who NAME · Help: !help",
+        if unchecked.is_empty() {
+            String::new()
+        } else {
+            format!("\n{unchecked}")
+        }
     )
 }
 
-/// Render plain `!who`, scoped when `scope` names a bound thread.
+/// Render plain `!who`: the current agent's subtree, or everyone
+/// when no agent scopes it.
 pub(crate) fn render_who(
     snapshot: &BangSnapshot,
     scope: Option<&WhoScope>,
@@ -976,12 +985,10 @@ fn render_who_budget(
     max_chart_lines: usize,
 ) -> String {
     let chart = Chart::new(snapshot);
-    let (mut forest, header, protected) = match scope {
-        Some(scope) => {
-            let Some(root) = resolve_scope(snapshot, scope) else {
-                return vanished(scope, snapshot);
-            };
-            let (forest, count, protected) = chart.bound(&root.name);
+    let (mut forest, header, protected, scoped) = match resolve_scope(snapshot, scope) {
+        ResolvedScope::Vanished(name) => return vanished(name, snapshot),
+        ResolvedScope::Agent(root, this_thread) => {
+            let (forest, count, protected) = chart.scoped(&root.name, this_thread);
             (
                 forest,
                 format!(
@@ -989,18 +996,24 @@ fn render_who_budget(
                     root.name, snapshot.host
                 ),
                 protected,
+                true,
             )
         }
-        None => {
+        ResolvedScope::Everyone(missing_target) => {
             let root = snapshot
                 .coordinator
                 .clone()
                 .or_else(|| snapshot.designation.as_ref().map(|(name, _)| name.clone()))
                 .unwrap_or_else(|| "(no coordinator designated)".to_owned());
+            let missing = missing_target.map_or_else(String::new, |name| {
+                format!(
+                    "This bridge's agent, {name}, isn't registered here, so this chart shows everyone.\n"
+                )
+            });
             (
                 chart.unscoped(),
                 format!(
-                    "Sub-agents of {root} (host {}) — {} agent(s)\n",
+                    "{missing}Sub-agents of {root} (host {}) — {} agent(s)\n",
                     snapshot.host,
                     snapshot.agents.len()
                 ),
@@ -1009,10 +1022,11 @@ fn render_who_budget(
                     .iter()
                     .cloned()
                     .collect::<BTreeSet<_>>(),
+                false,
             )
         }
     };
-    if snapshot.agents.is_empty() && scope.is_none() {
+    if snapshot.agents.is_empty() && !scoped {
         return format!(
             "{header}(no agents registered)\n{}",
             unchecked_bridges(snapshot)
@@ -1028,7 +1042,7 @@ fn render_who_budget(
     let facts = chart.probe(&forest, None, probe);
     // No legend: `· pinned` on a lane already says what it means,
     // and the line only pushed the chart down in every answer.
-    chart.finish(header, &forest, &facts, true)
+    chart.finish(header, &forest, &facts, "Details: !who NAME · Help: !help")
 }
 
 /// Render `!who NAME`, with a scoped chart for unknown names.
@@ -1038,12 +1052,13 @@ pub(crate) fn render_who_one(
     scope: Option<&WhoScope>,
     probe: Option<&dyn WhoStatusProbe>,
 ) -> String {
-    let bound_root = match scope {
-        Some(scope) => match resolve_scope(snapshot, scope) {
-            Some(root) => Some(root.name.clone()),
-            None => return vanished(scope, snapshot),
-        },
-        None => None,
+    // Only a bound thread gets the outside-the-team note: a channel
+    // chart scopes to the bridge's target, but `!who NAME` there
+    // still answers for anyone the owner names.
+    let bound_root = match resolve_scope(snapshot, scope) {
+        ResolvedScope::Agent(root, true) => Some(root.name.clone()),
+        ResolvedScope::Agent(_, false) | ResolvedScope::Everyone(_) => None,
+        ResolvedScope::Vanished(name) => return vanished(name, snapshot),
     };
     let Some(agent) = snapshot.agents.iter().find(|agent| agent.name == name) else {
         let names: Vec<&str> = snapshot
@@ -1078,7 +1093,7 @@ pub(crate) fn render_who_one(
     let own = facts.get(&agent.name);
     let mut out = String::new();
     if let Some(root) = bound_root.as_deref() {
-        // Team membership is the root tree alone, not its ancestors.
+        // Team membership is the bound agent's subtree alone.
         if !agent_names(&chart.tree(root)).contains(&agent.name) {
             out.push_str("outside this thread's team\n");
         }
@@ -1142,13 +1157,18 @@ pub(crate) fn render_who_one(
         out.push_str(&format!("- created_at: {created}\n"));
     }
     out.push_str(&format!("- host: {}\n", snapshot.host));
-    out.push_str("Sub-team:\n");
-    let mut out = chart.finish(out, &forest, &facts, false);
-    out.push_str(&format!(
-        "Inspect: agentctl read {} · agentctl status {}",
-        agent.name, agent.name
-    ));
-    out
+    // A blank line ends the detail list, or `Sub-team:` continues
+    // its last item the way `Details:` used to continue the chart.
+    out.push_str("\nSub-team:\n");
+    chart.finish(
+        out,
+        &forest,
+        &facts,
+        &format!(
+            "Inspect: agentctl read {} · agentctl status {}",
+            agent.name, agent.name
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -1283,7 +1303,13 @@ mod tests {
     }
 
     #[test]
-    fn bound_who_shows_ancestors_rollup_and_only_the_subteam() {
+    fn scoped_who_shows_only_the_current_agents_subtree() {
+        // #3197 chat-who-subtree: a bound thread used to carry the
+        // whole ancestor chain above its agent, and a channel or an
+        // unbound thread charted the registry, so a bridge whose
+        // agent sits under a coordinator answered with everyone
+        // above and beside it. Both scopes now print the same
+        // subtree, and only the bound one marks its root.
         let calls = Arc::new(Mutex::new(Vec::new()));
         let probe = RecordingProbe {
             calls: calls.clone(),
@@ -1295,44 +1321,138 @@ mod tests {
         };
         let who = render_who(
             &team(),
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "lead".to_owned(),
                 token: "t-lead".to_owned(),
             }),
             Some(&probe),
         );
-        assert!(
-            who.contains("Sub-team of lead (host example) — 3 agent(s)"),
-            "{who}"
+        assert_eq!(
+            who,
+            "Sub-team of lead (host example) — 3 agent(s)\n\
+             - lead (2 reports) — muse/preview — unverified · pinned · this thread\n  \
+             - child (1 report) — muse/preview — idle\n    \
+             - grandchild — muse/preview — idle\n\
+             \n\
+             Details: !who NAME · Help: !help"
         );
-        assert!(who.contains("- coord —"), "{who}");
-        assert!(!who.contains("coord (5 reports)"), "{who}");
-        assert!(who.contains("  - lieutenant —"), "{who}");
-        assert!(
-            who.contains("    - lead (2 reports) — muse/preview — unverified · pinned"),
-            "{who}"
-        );
-        assert!(
-            who.contains("      - child (1 report) — muse/preview — idle"),
-            "{who}"
-        );
-        assert!(
-            who.contains("        - grandchild — muse/preview — idle"),
-            "{who}"
-        );
-        assert!(!who.contains("sibling"), "{who}");
-        assert!(!who.contains("other"), "{who}");
-        assert!(!who.contains("— running"), "{who}");
+        // The probe pays only for lines that will be posted, which
+        // no longer includes anyone above the root.
         assert_eq!(
             calls.lock().unwrap().as_slice(),
             [vec![
-                "coord".to_owned(),
-                "lieutenant".to_owned(),
                 "lead".to_owned(),
                 "child".to_owned(),
                 "grandchild".to_owned()
             ]]
         );
+
+        let current = render_who(
+            &team(),
+            Some(&WhoScope::Current {
+                name: "lead".to_owned(),
+            }),
+            Some(&probe),
+        );
+        assert_eq!(current, who.replace(" · this thread", ""));
+        for outside in ["coord", "lieutenant", "sibling", "other", "Legend:"] {
+            assert!(!current.contains(outside), "{outside} in {current}");
+        }
+
+        // A bridge target that isn't registered here still owes the
+        // owner a chart to find agents in, so that one case keeps
+        // the whole registry — named first, or the fallback looks
+        // exactly like the unscoped chart this scope prevents. A
+        // vanished binding never gets it, and the unscoped seam
+        // keeps today's plain chart.
+        let gone = render_who(
+            &team(),
+            Some(&WhoScope::Current {
+                name: "nobody".to_owned(),
+            }),
+            None,
+        );
+        assert!(
+            gone.starts_with(
+                "This bridge's agent, nobody, isn't registered here, so this chart shows everyone.\nSub-agents of coord"
+            ),
+            "{gone}"
+        );
+        assert!(gone.contains("- other"), "{gone}");
+        assert!(gone.contains("\n\nDetails: !who NAME"), "{gone}");
+        let plain = render_who(&team(), None, None);
+        assert!(plain.starts_with("Sub-agents of coord"), "{plain}");
+        assert!(!plain.contains("isn't registered here"), "{plain}");
+        let empty = render_who(
+            &snapshot(Vec::new()),
+            Some(&WhoScope::Current {
+                name: "nobody".to_owned(),
+            }),
+            None,
+        );
+        assert!(
+            empty.starts_with(
+                "This bridge's agent, nobody, isn't registered here, so this chart shows everyone.\n"
+            ),
+            "{empty}"
+        );
+        assert!(empty.contains("(no agents registered)"), "{empty}");
+    }
+
+    #[test]
+    fn who_footnotes_and_detail_sections_end_their_lists() {
+        // Prose written straight after a list continues its last
+        // item, so every footnote block and the detail view's
+        // sub-team start after a blank line (#3197).
+        let mut agents = vec![agent("coord", None), agent("lead", Some("coord"))];
+        for index in 0..60 {
+            agents.push(agent(&format!("lane-{index:02}"), Some("lead")));
+        }
+        let mut snap = snapshot(agents);
+        snap.facts.unchecked_bridges =
+            vec!["\"/registry/bridges/old\" (deregistered stage complete)".to_owned()];
+        let who = render_who(
+            &snap,
+            Some(&WhoScope::Current {
+                name: "lead".to_owned(),
+            }),
+            None,
+        );
+        assert!(who.contains("\n\nCollapsed: lead"), "{who}");
+        assert!(who.contains("to expand\nUnchecked bridges (1):"), "{who}");
+        assert!(who.ends_with("\nDetails: !who NAME · Help: !help"), "{who}");
+        assert!(!who.contains("coord"), "{who}");
+        assert!(who.lines().count() <= 50, "{who}");
+
+        // The missing-target line rides inside the same budget as
+        // the collapsed and unchecked footnotes, unknown names
+        // included.
+        let missing = WhoScope::Current {
+            name: "nobody".to_owned(),
+        };
+        for text in [
+            render_who(&snap, Some(&missing), None),
+            render_who_one(&snap, "lane-0", Some(&missing), None),
+        ] {
+            assert!(
+                text.contains(
+                    "This bridge's agent, nobody, isn't registered here, so this chart shows everyone.\n"
+                ),
+                "{text}"
+            );
+            assert!(text.lines().count() <= 50, "{}", text.lines().count());
+        }
+
+        let detail = render_who_one(&team(), "lead", None, None);
+        assert!(
+            detail.contains("- host: example\n\nSub-team:\n"),
+            "{detail}"
+        );
+        assert!(
+            detail.contains("\n\nInspect: agentctl read lead"),
+            "{detail}"
+        );
+        assert!(!detail.contains("Legend:"), "{detail}");
     }
 
     #[test]
@@ -1344,7 +1464,7 @@ mod tests {
         snap.agents.push(reused);
         let who = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "old-lead".to_owned(),
                 token: "t-old-lead".to_owned(),
             }),
@@ -1354,7 +1474,7 @@ mod tests {
         assert!(!who.contains("- old-lead"), "{who}");
         let gone = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "lead".to_owned(),
                 token: "t-gone".to_owned(),
             }),
@@ -1370,7 +1490,7 @@ mod tests {
 
     #[test]
     fn outside_detail_and_unknown_name_stay_scoped() {
-        let scope = WhoScope {
+        let scope = WhoScope::Bound {
             name: "lead".to_owned(),
             token: "t-lead".to_owned(),
         };
@@ -1384,6 +1504,21 @@ mod tests {
         assert!(unknown.contains("Near matches: sibling"), "{unknown}");
         assert!(unknown.contains("Sub-team of lead"), "{unknown}");
         assert!(!unknown.contains("- other"), "{unknown}");
+
+        // A channel chart scopes to the bridge's target, and an
+        // unknown name keeps that scope, while detail still answers
+        // for anyone the owner names, with no outside-the-team note
+        // the channel never had.
+        let current = WhoScope::Current {
+            name: "lead".to_owned(),
+        };
+        let detail = render_who_one(&team(), "sibling", Some(&current), None);
+        assert!(detail.starts_with("**sibling**"), "{detail}");
+        let unknown = render_who_one(&team(), "siblin", Some(&current), None);
+        assert!(unknown.contains("Near matches: sibling"), "{unknown}");
+        assert!(unknown.contains("Sub-team of lead"), "{unknown}");
+        assert!(!unknown.contains("coord"), "{unknown}");
+        assert!(unknown.contains("\n\nDetails: !who NAME"), "{unknown}");
     }
 
     #[test]
@@ -1586,23 +1721,25 @@ mod tests {
         snap.agents[0].pinned = true;
         let who = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "lead".to_owned(),
                 token: "t-lead".to_owned(),
             }),
             None,
         );
-        assert!(who.contains("- coord"), "{who}");
-        assert!(who.contains("+55 ancestors"), "{who}");
-        assert!(who.contains("ancestor-59"), "{who}");
-        assert!(who.contains("lead (1 report)"), "{who}");
+        // However long the chain above it, the scoped chart is the
+        // root and its subtree, so truncation has no ancestors to
+        // collapse and can't delete the root (#3197).
+        assert!(!who.contains("coord"), "{who}");
+        assert!(!who.contains("ancestor-"), "{who}");
+        assert!(who.contains("- lead (1 report)"), "{who}");
         assert!(who.contains("· this thread"), "{who}");
-        assert!(who.contains("child"), "{who}");
+        assert!(who.contains("  - child"), "{who}");
         assert!(who.lines().count() <= 50, "{who}");
     }
 
     #[test]
-    fn bound_cycles_keep_the_chain_and_marker() {
+    fn bound_cycles_keep_the_header_inside_the_subtree_only() {
         let snap = snapshot(vec![
             agent("coord", None),
             agent("a", Some("b")),
@@ -1611,20 +1748,23 @@ mod tests {
         ]);
         let below = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "leaf".to_owned(),
                 token: "t-leaf".to_owned(),
             }),
             None,
         );
-        assert!(below.contains("(managed_by cycle)"), "{below}");
-        assert!(below.contains("- a —"), "{below}");
-        assert!(below.contains("- b —"), "{below}");
-        assert!(below.contains("leaf"), "{below}");
+        // The cycle sits above the leaf, so it isn't in the leaf's
+        // subtree and doesn't print at all.
+        assert!(!below.contains("cycle"), "{below}");
+        assert!(!below.contains("- a —"), "{below}");
+        assert!(!below.contains("- b —"), "{below}");
+        assert!(below.contains("- leaf —"), "{below}");
+        assert!(below.contains("· this thread"), "{below}");
         assert!(!below.contains("reports)"), "{below}");
         let inside = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "a".to_owned(),
                 token: "t-a".to_owned(),
             }),
@@ -1689,15 +1829,16 @@ mod tests {
         assert!(!who.contains("cycle"), "{who}");
         let bound = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "a".to_owned(),
                 token: "t-a".to_owned(),
             }),
             None,
         );
         assert!(bound.contains("— 1 agent(s)"), "{bound}");
-        assert!(bound.contains("- coord —"), "{bound}");
-        assert!(bound.contains("  - b —"), "{bound}");
+        assert!(bound.contains("- a —"), "{bound}");
+        assert!(!bound.contains("coord"), "{bound}");
+        assert!(!bound.contains("- b —"), "{bound}");
         assert!(!bound.contains("cycle"), "{bound}");
 
         // A coordinator whose own edge went stale roots the chart
@@ -1749,7 +1890,7 @@ mod tests {
         assert_eq!(shown + hidden, 61, "{who}");
         let bound = render_who(
             &snap,
-            Some(&WhoScope {
+            Some(&WhoScope::Bound {
                 name: "coord".to_owned(),
                 token: "t-coord".to_owned(),
             }),

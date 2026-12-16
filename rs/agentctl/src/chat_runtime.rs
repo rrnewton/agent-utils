@@ -11095,21 +11095,33 @@ impl BridgeState {
                             }
                             // #2841: capture chart scope before this
                             // command can bind or end the thread. An
-                            // ending earlier in the batch unscopes later
+                            // ending earlier in the batch unbinds later
                             // answers even though merge has not run yet.
-                            // Scope is the binding's STORED name and token,
-                            // not the token-resolved routing target (#2818):
-                            // a vanished or name-reused binding routes to
-                            // the coordinator, but `!who` in its thread
-                            // must still answer bound-missing, never widen
-                            // to the global chart.
+                            // A bound scope is the binding's STORED name
+                            // and token, not the token-resolved routing
+                            // target (#2818): a vanished or name-reused
+                            // binding routes to the coordinator, but
+                            // `!who` in its thread must still answer
+                            // bound-missing, never widen to the global
+                            // chart. With no binding the scope is this
+                            // bridge's own target (#3197
+                            // chat-who-subtree), the agent an ordinary
+                            // message here would have gone to, so a
+                            // channel whose agent sits under a
+                            // coordinator charts that agent's subtree
+                            // rather than everyone above and beside it.
                             let who_scope = thread_binding
                                 .as_ref()
                                 .filter(|_| !binding_endings.contains(&source.thread_id))
-                                .map(|binding| who::WhoScope {
-                                    name: binding.agent_name.clone(),
-                                    token: binding.agent_token.clone(),
-                                });
+                                .map_or_else(
+                                    || who::WhoScope::Current {
+                                        name: self.config.agent_name.clone(),
+                                    },
+                                    |binding| who::WhoScope::Bound {
+                                        name: binding.agent_name.clone(),
+                                        token: binding.agent_token.clone(),
+                                    },
+                                );
                             let who_probe = self.who_status_probe.as_deref();
                             match &command {
                                 bang::Bang::End => {
@@ -11177,12 +11189,12 @@ impl BridgeState {
                                             Some(name) => who::render_who_one(
                                                 &snapshot,
                                                 name,
-                                                who_scope.as_ref(),
+                                                Some(&who_scope),
                                                 who_probe,
                                             ),
                                             None => who::render_who(
                                                 &snapshot,
-                                                who_scope.as_ref(),
+                                                Some(&who_scope),
                                                 who_probe,
                                             ),
                                         },
@@ -11209,7 +11221,7 @@ impl BridgeState {
                                             who::render_who_one(
                                                 &snapshot,
                                                 name,
-                                                who_scope.as_ref(),
+                                                Some(&who_scope),
                                                 who_probe,
                                             ),
                                             &PostContext::bridge(AuthorOrigin::BangAnswer),
@@ -11227,7 +11239,7 @@ impl BridgeState {
                                             format!(
                                                 "{name} is {} and cannot be bound; start or revive it, then try again.\n{}",
                                                 agent.lifecycle,
-                                                who::render_who(&snapshot, who_scope.as_ref(), who_probe)
+                                                who::render_who(&snapshot, Some(&who_scope), who_probe)
                                             ),
                                             &PostContext::bridge(AuthorOrigin::BangAnswer),
                                         ));
@@ -31367,9 +31379,13 @@ fi"#
     }
 
     #[test]
-    fn bound_who_scopes_to_the_thread_and_channel_stays_unscoped() {
+    fn bound_who_scopes_to_the_thread_and_a_missing_target_shows_everyone() {
         // #2841: admission captures the active binding before the
-        // command; an ending earlier in a batch unscopes later answers.
+        // command; an ending earlier in a batch unbinds later answers.
+        // This bridge's own target (`coordinator`) isn't in the
+        // registry fixture, so its unbound charts keep the whole
+        // registry and say the target is missing first (#3197
+        // chat-who-subtree).
         let registry = bang_registry("bang-who-scope-registry");
         let root = temporary("bang-who-scope");
         let state = BridgeState::initialize(&root, config())
@@ -31390,8 +31406,10 @@ fi"#
             .unwrap();
         let body = &scoped.bang_posts[0].body;
         assert!(body.contains("Sub-team of worker"), "{body}");
-        assert!(body.contains("- coordb"), "{body}");
+        assert!(!body.contains("coordb"), "{body}");
         assert!(!body.contains("pinned-one"), "{body}");
+        assert!(!body.contains("Legend:"), "{body}");
+        assert!(body.contains("\n\nDetails: !who NAME"), "{body}");
         let channel = state
             .admit_batch(&bang_batch_at(
                 3,
@@ -31402,18 +31420,85 @@ fi"#
                 false,
             ))
             .unwrap();
-        assert!(channel.bang_posts[0].body.contains("pinned-one"));
+        let channel = &channel.bang_posts[0].body;
+        assert!(
+            channel.starts_with(
+                "This bridge's agent, coordinator, isn't registered here, so this chart shows everyone.\nSub-agents of coordb"
+            ),
+            "{channel}"
+        );
+        assert!(channel.contains("pinned-one"), "{channel}");
         let ended = state
             .admit_batch(&bang_batch_multi(4, "whoend", &["!end", "!who"]))
             .unwrap();
         assert!(
-            ended
-                .bang_posts
-                .iter()
-                .any(|post| post.body.contains("pinned-one")),
+            ended.bang_posts.iter().any(|post| {
+                post.body
+                    .contains("This bridge's agent, coordinator, isn't registered here")
+                    && post.body.contains("pinned-one")
+            }),
             "{:?}",
             ended.bang_posts
         );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn unbound_who_scopes_to_the_bridges_own_agent() {
+        // #3197 chat-who-subtree, in the shape the owner hit: the
+        // bridge's agent (`worker`) sits under the designated
+        // coordinator beside another seat, and `!who` at an unbound
+        // root used to print the whole registry above it, legend
+        // and all, with `Details:` folded into the last line.
+        let registry = bang_registry("bang-who-current-registry");
+        let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
+        let dir = registry.join("agents").join("sub");
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join("agent.json");
+        fs::write(
+            &path,
+            json!({"schema":1,"name":"sub","token":"t-sub","lifecycle":"running",
+                   "harness":"muse","model":"watermelon","cwd":"/tmp","created_at":0,
+                   "arguments":[],
+                   "managed_by":{"agent":"worker","registry":registry_text,"token":"t-w","proof":"assigned"}})
+            .to_string(),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let root = temporary("bang-who-current");
+        let mut configuration = config();
+        configuration.agent_name = "worker".to_owned();
+        let state = BridgeState::initialize(&root, configuration)
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let who = state
+            .admit_batch(&bang_batch("!who", "users/owner"))
+            .unwrap();
+        let body = &who.bang_posts[0].body;
+        assert!(body.contains("Sub-team of worker"), "{body}");
+        assert!(body.contains("— 2 agent(s)"), "{body}");
+        assert!(body.contains("- worker (1 report)"), "{body}");
+        assert!(body.contains("  - sub —"), "{body}");
+        assert!(!body.contains("coordb"), "{body}");
+        assert!(!body.contains("pinned-one"), "{body}");
+        assert!(!body.contains("Legend:"), "{body}");
+        assert!(!body.contains("this thread"), "{body}");
+        assert!(body.contains("\n\nDetails: !who NAME"), "{body}");
+        // An unknown `!@NAME` and a stopped one answer with the
+        // same scoped chart, rather than widening back out.
+        for (sequence, id, text) in [
+            (2, "who2", "!@nobody hello"),
+            (3, "who3", "!@pinned-one hello"),
+        ] {
+            let refused = state
+                .admit_batch(&bang_batch_at(sequence, id, id, text, "users/owner", false))
+                .unwrap();
+            let body = &refused.bang_posts[0].body;
+            assert!(body.contains("Sub-team of worker"), "{text}: {body}");
+            assert!(!body.contains("coordb"), "{text}: {body}");
+        }
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
@@ -32974,9 +33059,15 @@ fi"#
         let admission = state.admit_batch(&batch).unwrap();
         assert_eq!(admission.bang_posts.len(), 1);
         let original_body = admission.bang_posts[0].body.clone();
+        // Admission scopes to the bridge's own target, which this
+        // fixture doesn't register, so the expected rendering carries
+        // the named missing-target line too (#3197).
+        let scope = who::WhoScope::Current {
+            name: "coordinator".to_owned(),
+        };
         assert_eq!(
             original_body,
-            bang::render_who(&bang::snapshot(&registry)),
+            who::render_who(&bang::snapshot(&registry), Some(&scope), None),
             "the committed post renders the snapshot at commit time"
         );
         assert!(state.thread_bindings().unwrap().is_empty());
@@ -32984,7 +33075,7 @@ fi"#
         let mut record: Value = serde_json::from_slice(&fs::read(&worker_record).unwrap()).unwrap();
         record["lifecycle"] = json!("stopped");
         fs::write(&worker_record, record.to_string()).unwrap();
-        let changed_body = bang::render_who(&bang::snapshot(&registry));
+        let changed_body = who::render_who(&bang::snapshot(&registry), Some(&scope), None);
         assert_ne!(changed_body, original_body, "the snapshot change is real");
         let expected: BTreeMap<String, String> = admission
             .bang_posts
@@ -33108,7 +33199,13 @@ fi"#
         assert_eq!(fresh.bang_posts.len(), 1);
         assert_eq!(
             fresh.bang_posts[0].body,
-            bang::render_who(&bang::snapshot(&registry))
+            who::render_who(
+                &bang::snapshot(&registry),
+                Some(&who::WhoScope::Current {
+                    name: "coordinator".to_owned(),
+                }),
+                None,
+            )
         );
         assert!(!fresh.bang_posts[0].body.contains("owner-only"));
         fs::remove_dir_all(root).unwrap();
@@ -35579,7 +35676,10 @@ fi"#
             help.starts_with("[agentctl chat bridge] NOTICE: _**Owner commands**"),
             "{help}"
         );
-        assert!(help.contains("\n- _`!who` — in a bound thread,"), "{help}");
+        assert!(
+            help.contains("\n- _`!who` — the current agent's nested sub-team alone:"),
+            "{help}"
+        );
         // The org chart (#2841): tagged header, and every chart row keeps
         // its indent and list marker, with its content italic. The host
         // name is not asserted, so the header's italics are not either.
