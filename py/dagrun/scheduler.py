@@ -2582,7 +2582,8 @@ class Runner:
             else None
         )
 
-        row: dict[str, object] = {
+        from .data import measure_outputs
+        row: dict[str, object] = {"data_outputs": measure_outputs(step, Path.cwd()),
             "step": step.tag,
             "classification": step_classification(step).value,
             # Resolve to a NUMBER (the effective parallelism the step ran in) — never the old

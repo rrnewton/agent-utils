@@ -435,10 +435,16 @@ pub use crate::env::ARTIFACT_READY_DIR_ENV;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedArtifact {
     /// Artifact name, unique within the producing step.
+    /// Declared name.
+    /// Declared name.
     pub name: String,
     /// Advisory filesystem path of the artifact, when declared.
+    /// Declared path.
+    /// Declared path.
     pub path: Option<String>,
     /// Bytes measured on a real producer output; `None` means unmeasured.
+    /// Declared measured_bytes.
+    /// Declared measured_bytes.
     pub measured_bytes: Option<i64>,
 }
 
@@ -452,6 +458,24 @@ pub struct ArtifactDep {
 }
 
 /// One node in the DAG: a shell command plus its dependencies and resource hint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// Declared field.
+/// One declared input or output.
+pub struct DataItem {
+    /// Name.
+    pub name: String,
+    /// Declared field.
+    pub path: String,
+    /// Declared expected_bytes.
+    pub expected_bytes: Option<i64>,
+    /// Declared field.
+    pub measured_bytes: Option<i64>,
+    /// Declared blake3.
+    pub blake3: Option<String>,
+    /// Declared producer.
+    pub producer: Option<String>,
+}
+/// One node in the DAG.
 #[derive(Debug, Clone)]
 pub struct Step {
     /// Namespace component of the unique step tag.
@@ -564,6 +588,10 @@ pub struct Step {
     /// Every entry must hold in addition to `deps`; listing a step in both
     /// keeps the exit requirement for that edge.
     pub artifact_deps: Vec<ArtifactDep>,
+    /// Declared inputs.
+    pub inputs: Vec<DataItem>,
+    /// Declared outputs.
+    pub outputs: Vec<DataItem>,
 }
 
 impl Step {
@@ -2215,6 +2243,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         assert_eq!(step_classification(&step), StepClass::LatencyBound);
     }
@@ -2250,6 +2280,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 
@@ -2728,6 +2760,8 @@ mod cpu_timeout_multiplier_tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 
@@ -2908,6 +2942,8 @@ mod carry_tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 

@@ -22,7 +22,7 @@ if TYPE_CHECKING:
     from yaml.nodes import ScalarNode
 
 from dagrun.model import (
-    ArtifactDep,
+    ArtifactDep, DataItem,
     PublishedArtifact,
     DEFAULT_JOBS_FLAG,
     STRUCTURED_TEST_RESULTS_KIND,
@@ -963,7 +963,7 @@ def _refuse_uncarried_config_keys(doc: Mapping[str, object]) -> None:
 #: with no timeout, no dependency, no environment, and nothing anywhere reports it.
 STEP_KEYS: frozenset[str] = frozenset(
     {
-        "artifact_deps",
+        "artifact_deps", "inputs", "outputs",
         "group",
         "job",
         "desc",
@@ -1135,6 +1135,18 @@ def _publishes_from(value: object, where: str) -> list[PublishedArtifact]:
         )
     return out
 
+
+DATA_KEYS = frozenset({"name","path","expected_bytes","measured_bytes","blake3","producer"})
+def _data_from(value, where):
+    if value is None: return []
+    if not isinstance(value,list): raise DagJsonError(f"{where}: must be a list")
+    out=[]
+    for i,item in enumerate(value):
+        w=f"{where}[{i}]"; o=_as_obj(item,w); _refuse_unknown_keys(o,DATA_KEYS,w)
+        for k in ("expected_bytes","measured_bytes"):
+            if _opt_int_or_none(o,k) is not None and _opt_int_or_none(o,k) <= 0: raise DagJsonError(f"{w}.{k}: must be positive")
+        out.append(DataItem(_req_str(o,"name",w),_req_str(o,"path",w),_opt_int_or_none(o,"expected_bytes"),_opt_int_or_none(o,"measured_bytes"),_opt_str_or_none(o,"blake3"),_opt_str_or_none(o,"producer")))
+    return out
 
 def _artifact_deps_from(value: object, where: str) -> list[ArtifactDep]:
     if value is None:
@@ -1336,7 +1348,7 @@ def _dag_from_obj(raw: object) -> DagConfig:
                 skip_reason=skip_reason,
                 explains=_opt_str_list(sm, "explains"),
                 fail_fast_family=fail_fast_family,
-                publishes=_publishes_from(sm.get("publishes"), f"{where}.publishes"),
+                publishes=_publishes_from(sm.get("publishes"), f"{where}.publishes"), inputs=_data_from(sm.get("inputs"),f"{where}.inputs"), outputs=_data_from(sm.get("outputs"),f"{where}.outputs"),
                 artifact_deps=_artifact_deps_from(
                     sm.get("artifact_deps"), f"{where}.artifact_deps"
                 ),
@@ -1514,6 +1526,8 @@ def _step_to_json(step: Step) -> dict[str, object]:
         obj["explains"] = list(step.explains)
     if step.fail_fast_family is not None:
         obj["fail_fast_family"] = step.fail_fast_family
+    for key,items in (("inputs",step.inputs),("outputs",step.outputs)):
+        if items: obj[key]=[{k:v for k,v in {"name":i.name,"path":i.path,"expected_bytes":i.expected_bytes,"measured_bytes":i.measured_bytes,"blake3":i.blake3,"producer":i.producer}.items() if v is not None} for i in items]
     if step.publishes:
         obj["publishes"] = [
             {

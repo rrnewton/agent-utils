@@ -872,6 +872,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 
@@ -1081,6 +1083,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         assert_eq!(step_mem_cap_bytes(&s, 1.25, None), Some(9 * GIB));
     }
@@ -1123,6 +1127,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         assert_eq!(step_mem_cap_for_inner_jobs(&step, Some(8), 1.0), 3 * GIB);
         assert_eq!(step_mem_cap_for_inner_jobs(&step, Some(4), 1.0), 3 * GIB);

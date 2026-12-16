@@ -126,6 +126,8 @@ fn one_step(cmd: &str, timeout: i64, cpu_timeout: i64) -> DagConfig {
         fail_fast_family: None,
         publishes: Vec::new(),
         artifact_deps: Vec::new(),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
     };
     DagConfig {
         steps: vec![step],

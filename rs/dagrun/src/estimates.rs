@@ -2888,6 +2888,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 
@@ -4076,6 +4078,8 @@ t,m,affinity16_cpu-max-max,a,1,a,u,l,m.heavy,cpu-bound,8,5.0,0,True,False,0,1000
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         let cfg = DagConfig {
             steps: vec![mk("m", "prep", &[], 2.0), heavy],

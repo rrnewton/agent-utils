@@ -302,6 +302,17 @@ class ArtifactDep:
     artifact: str
 
 
+@dataclass(frozen=True)
+class DataItem:
+    """One declared input or output; missing bytes stay missing."""
+    name: str
+    path: str
+    expected_bytes: int | None = None
+    measured_bytes: int | None = None
+    blake3: str | None = None
+    producer: str | None = None
+
+
 @dataclass
 class Step:
     """One node in the DAG: a shell command plus its dependencies and resource hint."""
@@ -414,6 +425,8 @@ class Step:
     # existing positional Step(...) calls retain their argument meaning;
     # the document position is immediately after ``delegated_children``.
     pid_namespace_opt_out_reason: str | None = None
+    inputs: list[DataItem] = field(default_factory=list)
+    outputs: list[DataItem] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         # The loaders refuse a blank reason with a document error; a

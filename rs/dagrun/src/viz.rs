@@ -389,6 +389,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         let mut caps = BTreeMap::new();
         caps.insert("browser".to_string(), 1);
@@ -489,6 +491,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         let cfg = DagConfig {
             steps: vec![
@@ -542,6 +546,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         };
         let cfg = DagConfig {
             steps: vec![

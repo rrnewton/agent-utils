@@ -415,6 +415,8 @@ mod tests {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 

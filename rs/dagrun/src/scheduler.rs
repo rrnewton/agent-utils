@@ -4968,6 +4968,38 @@ fn run_step(ctx: StepCtx) {
         }
     }
 
+    row.insert("data_outputs".into(), {
+        let root = std::env::current_dir().unwrap_or_default();
+        let rows: Vec<_> = step
+            .outputs
+            .iter()
+            .filter_map(|i| {
+                let p = root.join(&i.path);
+                let p = p.canonicalize().ok()?;
+                if !p.starts_with(root.canonicalize().ok()?) {
+                    return None;
+                }
+                fn walk(p: &std::path::Path) -> u64 {
+                    if p.is_file() {
+                        p.metadata().map(|m| m.len()).unwrap_or(0)
+                    } else {
+                        std::fs::read_dir(p)
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .map(|e| walk(&e.path()))
+                            .sum()
+                    }
+                }
+                Some(serde_json::json!({"blake3":null,"bytes":walk(&p),"name":i.name}))
+            })
+            .collect();
+        if rows.is_empty() {
+            String::new()
+        } else {
+            serde_json::to_string(&rows).unwrap_or_default()
+        }
+    });
     let diagnostic_lines = diagnostic_failure_lines(&tag, test_counts.results.as_deref());
     let skipped_lines = skipped_test_lines(&tag, test_counts.results.as_deref());
     let skipped_tests = test_counts.results.as_ref().map_or(0, |results| {
@@ -7654,6 +7686,8 @@ int main(void) {
             fail_fast_family: None,
             publishes: Vec::new(),
             artifact_deps: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
         }
     }
 

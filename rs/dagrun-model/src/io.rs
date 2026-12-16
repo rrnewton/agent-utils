@@ -16,9 +16,10 @@ use testrun_core::TEST_COUNTS_PATH_ENV;
 
 use crate::model::{
     graph_structure_violations, resolve_jobs_env, validate_cmdtype_config, write_domain_violations,
-    ArtifactDep, CmdType, DagConfig, DagManifest, IntentionalSkipReason, PublishedArtifact,
-    ResourceHint, ResultManifest, Step, StepClass, StructuredTestResultsManifest,
-    WriteDomainGuarantee, WriteDomainPolicy, DEFAULT_JOBS_FLAG, STRUCTURED_TEST_RESULTS_KIND,
+    ArtifactDep, CmdType, DagConfig, DagManifest, DataItem, IntentionalSkipReason,
+    PublishedArtifact, ResourceHint, ResultManifest, Step, StepClass,
+    StructuredTestResultsManifest, WriteDomainGuarantee, WriteDomainPolicy, DEFAULT_JOBS_FLAG,
+    STRUCTURED_TEST_RESULTS_KIND,
 };
 use testrun_core::test_results::{
     CLASSIFIED_RESULTS_SCHEMA, CURRENT_SCHEMA, DIAGNOSTIC_RESULTS_SCHEMA, SKIPPED_RESULTS_SCHEMA,
@@ -140,8 +141,10 @@ pub fn err(msg: impl Into<String>) -> DagJsonError {
 /// `cmds`, `timeouts`, `env_vars`, `description` vs `desc`. Silently ignored, the instruction is
 /// simply not carried out and the document still says it was: the step runs with no timeout, no
 /// dependency, no environment, and nothing anywhere reports it.
-const STEP_KEYS: [&str; 30] = [
+const STEP_KEYS: [&str; 32] = [
     "artifact_deps",
+    "inputs",
+    "outputs",
     "cmd",
     "cmdtype",
     "cpu_timeout",
@@ -503,6 +506,48 @@ fn publishes_from(
     Ok(out)
 }
 
+fn data_from(value: Option<&Value>, where_: &str) -> Result<Vec<DataItem>, DagJsonError> {
+    let Some(value) = value else {
+        return Ok(vec![]);
+    };
+    if value.is_null() {
+        return Ok(vec![]);
+    };
+    let Value::Array(values) = value else {
+        return Err(err(format!("{where_}: must be a list")));
+    };
+    let mut out = vec![];
+    for (i, item) in values.iter().enumerate() {
+        let w = format!("{where_}[{i}]");
+        let o = as_obj(item, &w)?;
+        refuse_unknown_keys(
+            o,
+            &[
+                "blake3",
+                "expected_bytes",
+                "measured_bytes",
+                "name",
+                "path",
+                "producer",
+            ],
+            &w,
+        )?;
+        for k in ["expected_bytes", "measured_bytes"] {
+            if opt_int_or_none(o, k)?.is_some_and(|v| v <= 0) {
+                return Err(err(format!("{w}.{k}: must be positive")));
+            }
+        }
+        out.push(DataItem {
+            name: req_str(o, "name", &w)?,
+            path: req_str(o, "path", &w)?,
+            expected_bytes: opt_int_or_none(o, "expected_bytes")?,
+            measured_bytes: opt_int_or_none(o, "measured_bytes")?,
+            blake3: opt_str_or_none(o, "blake3")?,
+            producer: opt_str_or_none(o, "producer")?,
+        });
+    }
+    Ok(out)
+}
 fn artifact_deps_from(
     value: Option<&Value>,
     where_: &str,
@@ -999,6 +1044,8 @@ pub fn dag_from_value(raw: &Value) -> Result<DagConfig, DagJsonError> {
             explains: opt_str_list(sm, "explains")?,
             fail_fast_family,
             publishes: publishes_from(sm.get("publishes"), &format!("{where_}.publishes"))?,
+            inputs: data_from(sm.get("inputs"), &format!("{where_}.inputs"))?,
+            outputs: data_from(sm.get("outputs"), &format!("{where_}.outputs"))?,
             artifact_deps: artifact_deps_from(
                 sm.get("artifact_deps"),
                 &format!("{where_}.artifact_deps"),
@@ -1390,6 +1437,38 @@ fn emit_publishes(s: &mut String, list: &[PublishedArtifact], base: usize) {
     s.push(']');
 }
 
+fn emit_data(s: &mut String, list: &[DataItem], base: usize) {
+    s.push_str("[\n");
+    for (i, x) in list.iter().enumerate() {
+        let key = " ".repeat(base + 4);
+        s.push_str(&" ".repeat(base + 2));
+        s.push_str("{\n");
+        s.push_str(&key);
+        let mut f = vec![
+            format!("\"name\": {}", json_str(&x.name)),
+            format!("\"path\": {}", json_str(&x.path)),
+        ];
+        if let Some(v) = x.expected_bytes {
+            f.push(format!("\"expected_bytes\": {v}"))
+        }
+        if let Some(v) = x.measured_bytes {
+            f.push(format!("\"measured_bytes\": {v}"))
+        }
+        if let Some(v) = &x.blake3 {
+            f.push(format!("\"blake3\": {}", json_str(v)))
+        }
+        if let Some(v) = &x.producer {
+            f.push(format!("\"producer\": {}", json_str(v)))
+        }
+        s.push_str(&f.join(&format!(",\n{key}")));
+        s.push('\n');
+        s.push_str(&" ".repeat(base + 2));
+        s.push('}');
+        s.push_str(if i + 1 < list.len() { ",\n" } else { "\n" });
+    }
+    s.push_str(&" ".repeat(base));
+    s.push(']');
+}
 fn emit_artifact_deps(s: &mut String, list: &[ArtifactDep], base: usize) {
     if list.is_empty() {
         s.push_str("[]");
@@ -1571,7 +1650,8 @@ fn emit_step(s: &mut String, step: &Step, base: usize) {
     // that does not use the relationship keeps a byte-identical document.
     let has_explains = !step.explains.is_empty();
     let has_fail_fast_family = step.fail_fast_family.is_some();
-    let has_publishes = !step.publishes.is_empty();
+    let has_publishes =
+        !step.publishes.is_empty() || !step.inputs.is_empty() || !step.outputs.is_empty();
     let has_artifact_deps = !step.artifact_deps.is_empty();
     let has_write_domains = step.write_domains.is_some() || step.write_domain_guarantee.is_some();
     let has_tail = has_explains
@@ -1603,7 +1683,25 @@ fn emit_step(s: &mut String, step: &Step, base: usize) {
             s.push('\n');
         }
     }
-    if has_publishes {
+    let data: Vec<_> = [("inputs", &step.inputs), ("outputs", &step.outputs)]
+        .into_iter()
+        .filter(|(_, i)| !i.is_empty())
+        .collect();
+    for (i, (name, items)) in data.iter().enumerate() {
+        s.push_str(&key);
+        s.push_str(&format!("\"{name}\": "));
+        emit_data(s, items, base + 2);
+        if i + 1 < data.len()
+            || !step.publishes.is_empty()
+            || has_artifact_deps
+            || has_write_domains
+        {
+            s.push_str(",\n");
+        } else {
+            s.push('\n');
+        }
+    }
+    if !step.publishes.is_empty() {
         s.push_str(&key);
         s.push_str("\"publishes\": ");
         emit_publishes(s, &step.publishes, base + 2);

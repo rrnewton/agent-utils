@@ -204,7 +204,7 @@ STEP_PROFILE_COLUMNS = [
     # mem_sample_interval_ms, not kernel high-water marks; anon only from readings taken while
     # the step ran, shmem also from one after it exits. See the Rust STEP_PROFILE_COLUMNS docs.
     "anon_sampled_max_bytes", "shmem_sampled_max_bytes",
-    "mem_sample_interval_ms",
+    "mem_sample_interval_ms", "data_outputs",
 ]
 
 #: Fixed prefix for the opt-in interval-level trace. The first nine fields are the same run

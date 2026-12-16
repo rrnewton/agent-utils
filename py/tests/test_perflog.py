@@ -181,8 +181,8 @@ def test_step_profile_columns_match_the_rust_writer_in_order() -> None:
     three, after every column that existed before them (append-only)."""
     assert _rust_step_profile_columns() == list(perflog.STEP_PROFILE_COLUMNS)
     columns = list(perflog.STEP_PROFILE_COLUMNS)
-    assert columns[-3:] == _MEMORY_SAMPLE_COLUMNS
-    assert columns[-4] == "memory_events_oom_group_kill"
+    assert columns[-4:-1] == _MEMORY_SAMPLE_COLUMNS and columns[-1] == "data_outputs"
+    assert columns[-5] == "memory_events_oom_group_kill"
 
 
 def test_widening_an_existing_store_appends_the_memory_columns_blank_for_old_rows() -> None:
