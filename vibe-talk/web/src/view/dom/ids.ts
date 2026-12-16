@@ -728,6 +728,9 @@ export interface ElementById {
   "settings-page-build": HTMLParagraphElement;
   "settings-page-update": HTMLButtonElement;
   "settings-panes": HTMLDivElement;
+  "settings-push-delivery": HTMLParagraphElement;
+  "settings-push-detail": HTMLSpanElement;
+  "settings-push-state": HTMLSpanElement;
   "settings-screen": HTMLElement;
   "settings-screen-title": HTMLHeadingElement;
   "settings-server": HTMLElement;

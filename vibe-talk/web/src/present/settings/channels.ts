@@ -14,12 +14,15 @@ interface ServiceDescription {
 }
 
 /** What the chosen service, called `name`, does here, as one line under the Service picker. */
+// `#3229`: live_delivery stays "poll" on a server whose tail and bridge sinks both
+// deliver, so this line must not claim polling is how messages arrive. Push has its
+// own row in the Server head, from push_delivery.
 function serviceFacts(provider: ServiceDescription, name: string): string {
   const seconds = Number(provider.live_poll_seconds) || 0;
   const arrive = provider.live_delivery === "push"
     ? "New messages arrive as they are sent."
     : provider.live_delivery === "poll" && seconds > 0
-      ? `New messages are checked for every ${seconds} seconds.`
+      ? `Channels are also re-read every ${seconds} seconds.`
       : "New messages show when a channel is read again.";
   const threads = provider.threading_supported === true ? "Threads are shown." : "No threads.";
   const adding = provider.channel_registration_supported === true

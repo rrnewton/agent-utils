@@ -3,7 +3,9 @@
 
 Both halves in turn: nothing configured, a running tail whose stream
 carries none of the bridges' replies, and delivery whole. The banner has
-no dismissal, and only the server clears it.
+no dismissal, and only the server clears it. Settings carries the same facts
+as a row of its own (`#3229`), live included, because a banner that only
+speaks when something breaks can't answer "is push working?".
 """
 
 from __future__ import annotations
@@ -11,6 +13,7 @@ from __future__ import annotations
 import argparse
 import os
 import tempfile
+import time
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -57,20 +60,41 @@ def banner_walk(desk: Desk, api: BannerApi) -> None:
     desk.shot("1-push-down")
     # A running tail alone is still degraded: bridge replies aren't in it.
     api.push = {"tail_configured": True, "tail_running": True,
-                "last_stream_record_ms": 1, "last_bridge_record_ms": None, "poll_seconds": 120}
+                "last_stream_record_ms": int(time.time() * 1000) - 12_000, "last_bridge_record_ms": None, "poll_seconds": 120}
     page.reload(wait_until="load")
     desk.wait_for("() => !document.getElementById('push-delivery-banner').hidden",
                   "a live tail with no sink read as healthy")
     desk.check("no chat bridge sink" in banner.inner_text(),
                f"the banner doesn't name the missing sink: {banner.inner_text()!r}")
     desk.shot("2-sink-missing")
+    # Settings names the degraded reason while the banner stands.
+    page.click("#open-settings")
+    desk.wait_for("() => !document.getElementById('settings-push-delivery').hidden",
+                  "Settings has no delivery row while degraded")
+    row = page.locator("#settings-push-delivery").inner_text()
+    desk.check("degraded" in row and "bridge sink hasn't delivered" in row
+               and "event stream running" in row, f"the degraded row: {row!r}")
+    desk.shot("3-settings-degraded")
+    now = int(time.time() * 1000)
     api.push = {"tail_configured": True, "tail_running": True,
-                "last_stream_record_ms": 1, "last_bridge_record_ms": 1, "poll_seconds": 120}
+                "last_stream_record_ms": now - 8_000, "last_bridge_record_ms": now - 3_000,
+                "poll_seconds": 120}
     page.reload(wait_until="load")
     desk.wait_for("() => document.getElementById('push-delivery-banner').hidden",
                   "the banner outlived the repair")
+    page.click("#open-settings")
+    desk.wait_for("() => document.getElementById('settings-push-delivery').dataset.state === 'live'",
+                  "Settings doesn't say push is live")
+    row = page.locator("#settings-push-delivery").inner_text()
+    for words in ("Push delivery: live", "event stream running, last record",
+                  "bridge sink last delivered", "only reconciles",
+                  "rate-limited re-read delays that refresh, not push"):
+        desk.check(words in row, f"the live row is missing {words!r}: {row!r}")
+    desk.check("down" not in row and "degraded" not in row, f"a pull limit reads as push down: {row!r}")
+    desk.shot("4-settings-live")
     desk.notes.append("red at the top with nothing pushing, still red with a tail "
-                      "and no sink, gone where both halves deliver")
+                      "and no sink, gone where both halves deliver; Settings names the "
+                      "degraded reason, then says live with both last deliveries")
 
 
 def arguments() -> argparse.Namespace:

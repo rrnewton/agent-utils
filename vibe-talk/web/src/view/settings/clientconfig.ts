@@ -169,20 +169,47 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     );
   }
 
-  // `#3226`: the red banner, from both halves of push. A running tail with no
-  // bridge sink still reads as degraded, because a stream tailed as a person
-  // carries none of the bridges' replies.
+  // `#3226` and `#3229`: the red banner and Settings' delivery row, from both
+  // halves of push and from nothing else. A running tail with no bridge sink
+  // still reads as degraded, because a stream tailed as a person carries none
+  // of the bridges' replies. A rate-limited re-read isn't in these facts at
+  // all: that's the stale pill's news about a pull, and the row says so rather
+  // than letting a reader take it for push being down.
   function renderPushDelivery(config: ClientConfigLike): void {
     const banner = deps.el("push-delivery-banner");
     const detail = deps.el("push-delivery-detail");
+    const row = deps.el("settings-push-delivery");
     const push = config.push_delivery;
-    if (!push) { banner.hidden = true; return; }
+    if (!push) { banner.hidden = true; row.hidden = true; return; }
     const missing: string[] = [];
     if (!push.tail_configured) missing.push("no event stream is configured");
     else if (!push.tail_running) missing.push("the event stream isn't running");
     if (!push.last_bridge_record_ms) missing.push("no chat bridge sink has delivered");
-    if (!missing.length) { banner.hidden = true; return; }
     const poll = Number(push.poll_seconds) || 0;
+    const ago = (at: number | null | undefined): string => {
+      if (!at) return "nothing yet";
+      const seconds = Math.max(0, Math.floor((Date.now() - at) / 1000));
+      if (seconds < 5) return "just now";
+      if (seconds < 90) return `${seconds}s ago`;
+      if (seconds < 5400) return `${Math.round(seconds / 60)}m ago`;
+      return `${Math.round(seconds / 3600)}h ago`;
+    };
+    const tail = !push.tail_configured ? "event stream not configured"
+      : push.tail_running ? `event stream running, last record ${ago(push.last_stream_record_ms)}`
+        : "event stream not running";
+    const sink = push.last_bridge_record_ms
+      ? `bridge sink last delivered ${ago(push.last_bridge_record_ms)}`
+      : "bridge sink hasn't delivered";
+    row.hidden = false;
+    row.setAttribute("data-state", missing.length ? "degraded" : "live");
+    deps.el("settings-push-state").textContent =
+      missing.length ? "Push delivery: degraded" : "Push delivery: live";
+    deps.el("settings-push-detail").textContent = missing.length
+      ? `${tail} · ${sink}`
+        + (poll ? ` · messages arrive by polling every ${poll} seconds until push is fixed` : "")
+      : `${tail} · ${sink}`
+        + (poll ? ` · polling every ${poll} seconds only reconciles, and a rate-limited re-read delays that refresh, not push` : "");
+    if (!missing.length) { banner.hidden = true; return; }
     const stale = poll ? ` Messages arrive by polling every ${poll} seconds, and later than that under a rate limit.` : "";
     detail.textContent = `Push delivery is down: ${missing.join(", and ")}.${stale} Fix push delivery; this isn't a state to run in.`;
     banner.hidden = false;

@@ -1842,6 +1842,12 @@
               </section>
               <!-- `#3212 vt-semver-about`: commit, its date, and this instance's uptime. -->
               <span id="settings-server-about" class="settings-server-about"></span>
+              <!-- `#3229`: push delivery as it stands, from the same facts as the
+                   red banner. Hidden where the server expects no push at all. -->
+              <p id="settings-push-delivery" class="settings-push-delivery" aria-live="polite" hidden>
+                <span id="settings-push-state" class="settings-push-state"></span>
+                <span id="settings-push-detail"></span>
+              </p>
               <div class="settings-head-actions">
                 <button id="fold-settings-all" class="secondary" type="button">Expand all</button>
                 <button id="open-welcome" class="secondary" type="button">Welcome</button>

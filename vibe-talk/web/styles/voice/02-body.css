@@ -290,6 +290,22 @@
   color: var(--muted);
 }
 
+/* `#3229`: one quiet delivery row in the Server head, wrapping on a phone.
+   Its state carries the colour, so live and degraded don't read alike. */
+#screen-settings .settings-push-delivery {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.15rem 0.5rem;
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+#screen-settings .settings-push-delivery[hidden] { display: none; }
+#screen-settings .settings-push-state { font-weight: 650; color: var(--ink); }
+#screen-settings .settings-push-delivery[data-state="live"] .settings-push-state { color: var(--accent); }
+#screen-settings .settings-push-delivery[data-state="degraded"] .settings-push-state { color: var(--warn); }
+
 /* The version yields only where the line cannot hold host, version and chip with the
    port whole (`#2846` fix-forward): at desk widths all three share the line — version
    right after the host, chip right after the version — and only a phone-width line

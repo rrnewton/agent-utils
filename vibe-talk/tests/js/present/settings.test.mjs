@@ -290,7 +290,7 @@ test("`#355 provider-grouped-channels`, `#374 registered-writable-follows-policy
     channel_discovery_supported: true, upstream_clear_supported: true }, "Slack"),
   "Slack: New messages arrive as they are sent. Threads are shown. Add a channel by pasting its link, or browse its channels. Unread can be cleared in Slack itself.");
   assert.equal(serviceFacts({ live_delivery: "poll", live_poll_seconds: "30" }, "Chat"),
-    "Chat: New messages are checked for every 30 seconds. No threads. Add a channel by its ID. Unread cannot be cleared in Chat from here.");
+    "Chat: Channels are also re-read every 30 seconds. No threads. Add a channel by its ID. Unread cannot be cleared in Chat from here.");
   assert.match(serviceFacts({ live_delivery: "poll", live_poll_seconds: 0 }, "Chat"), /New messages show when a channel is read again\./);
   assert.match(STRAY_SERVICE_FACTS, /no longer reads/);
   assert.deepStrictEqual(addChannelForm(true, false, "Slack"), { help: "Paste a channel link or reference from Slack. The channel is checked before it is added.",

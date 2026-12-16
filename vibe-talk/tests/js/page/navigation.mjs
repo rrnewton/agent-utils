@@ -4449,7 +4449,7 @@ test("`#355 provider-grouped-channels`: with two services, Settings chooses the 
   assert.equal(page.el("settings-service").value, "slack");
   assert.ok(!settingsOptions(page).includes(SPACE_A.id) && settingsOptions(page).includes(TEAM_A.id)
     && settingsOptions(page).includes(TEAM_B.id), `Settings listed ${settingsOptions(page)}`);
-  assert.match(page.el("service-facts").textContent, /^Slack: New messages are checked for every 15 seconds\. Threads are shown\. Add a channel by pasting its link, or browse its channels\. Unread can be cleared in Slack itself\.$/);
+  assert.match(page.el("service-facts").textContent, /^Slack: Channels are also re-read every 15 seconds\. Threads are shown\. Add a channel by pasting its link, or browse its channels\. Unread can be cleared in Slack itself\.$/);
   await chooseService(page, "gchat");
   assert.deepStrictEqual(settingsOptions(page).filter((id) => id !== "*"), [SPACE_A.id, SPACE_B.id]);
   assert.equal(String(page.el("settings-channel").value), "*");

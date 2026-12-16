@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.9.4 — 2026-12-16
+
+Settings says whether push delivery is live, in one row in the Server head naming the event stream, the bridge sink and when each last delivered, or the degraded reason while either half is missing. A banner that only speaks when something breaks could not answer the question, and the service line claimed messages were checked for every two minutes even with push whole; it now says channels are also re-read on that interval, and the row is clear that a rate-limited re-read delays the refresh rather than push (#3229 vibe-talk-settings-push-status).
+
 ## 0.9.3 — 2026-12-16
 
 Hide sits beside Glossary on the glossary popup now, as a matching rectangle in the term's row with the X after them. The popup ends at its words instead of carrying blank space and a lower-right footer, because an actions row or state line with nothing in it takes no room at all; Ask and Delete still get their row while either shows (#3228 vibe-talk-glossary-hide-button).
