@@ -13,6 +13,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 
@@ -81,6 +82,53 @@ def setup_slot(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
 def calls(journal: Path) -> int:
     marker = Path(str(journal) + ".calls")
     return len(marker.read_text()) if marker.exists() else 0
+
+
+def snapshot(root: Path) -> dict[str, tuple[object, ...]]:
+    """Every path under a tree with its kind, mode, time and payload.
+
+    The test's own walk, rather than the module's scan, so a refusal
+    that quietly rewrote or dropped something can't hide behind the
+    code under test. Special files record as a kind and are never
+    opened, because opening a fifo would block.
+    """
+    result: dict[str, tuple[object, ...]] = {}
+    paths = [root]
+    for directory, dirnames, filenames in os.walk(root):
+        paths += [Path(directory) / name for name in dirnames + filenames]
+    for path in paths:
+        found = os.lstat(path)
+        rel = "." if path == root else str(path.relative_to(root))
+        head = (stat.S_IMODE(found.st_mode), found.st_mtime_ns)
+        if stat.S_ISLNK(found.st_mode):
+            result[rel] = ("l", *head, os.readlink(path))
+        elif stat.S_ISDIR(found.st_mode):
+            result[rel] = ("d", *head)
+        elif stat.S_ISREG(found.st_mode):
+            result[rel] = ("f", *head, path.read_bytes())
+        else:
+            result[rel] = ("s", *head)
+    return result
+
+
+def crash_into_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Path, Path, Path]:
+    """A transfer that crashed between the fenced journal and deletion."""
+    slot, store, journal, farmd = setup_slot(tmp_path)
+    real_delete = cache_custody._delete_tree
+
+    def crash(root: Path) -> None:
+        raise OSError("power went away")
+
+    monkeypatch.setattr(cache_custody, "_delete_tree", crash)
+    with pytest.raises(CacheCustodyError, match="retry finishes"):
+        transfer(slot, store, journal, farmd)
+    monkeypatch.setattr(cache_custody, "_delete_tree", real_delete)
+    assert json.loads(journal.read_text())["state"] == "fenced"
+    fence = tmp_path / ".slot.cache-custody-fence"
+    assert fence.is_dir() and not slot.exists()
+    return slot, store, journal, farmd, fence
 
 
 def test_tree_identity_is_the_shared_vector(tmp_path: Path) -> None:
@@ -163,21 +211,77 @@ def test_corrupt_destination_is_quarantined_and_repaired(tmp_path: Path) -> None
 def test_fenced_crash_retries_from_the_proved_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    slot, store, journal, farmd = setup_slot(tmp_path)
-    real_delete = cache_custody._delete_tree
-
-    def crash(root: Path) -> None:
-        raise OSError("power went away")
-
-    monkeypatch.setattr(cache_custody, "_delete_tree", crash)
-    with pytest.raises(CacheCustodyError, match="retry finishes"):
-        transfer(slot, store, journal, farmd)
-    monkeypatch.setattr(cache_custody, "_delete_tree", real_delete)
-    assert json.loads(journal.read_text())["state"] == "fenced"
-    fence = tmp_path / ".slot.cache-custody-fence"
-    (fence / "a.txt").unlink()  # a half-deleted fence is still finishable
+    slot, store, journal, farmd, fence = crash_into_fence(tmp_path, monkeypatch)
+    # A half-deleted fence can't hash exactly to the journal, and it's
+    # still finishable: deletion itself chmods the directories it
+    # walks and moves their times as entries go, and the proved
+    # destination already carries the real modes and times.
+    fence.chmod(0o700)
+    (fence / "bin").chmod(0o700)
+    (fence / "a.txt").unlink()
+    (fence / "link").unlink()
+    (fence / "empty").rmdir()
     out = transfer(slot, store, journal, farmd)
     assert out.state == "done" and not fence.exists() and not slot.exists()
+    assert tree_identity(out.destination) == (VECTOR, 24)
+
+
+def test_fenced_retry_after_deletion_finished_records_done(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The crash landed after the deletion and before the done journal.
+    slot, store, journal, farmd, fence = crash_into_fence(tmp_path, monkeypatch)
+    cache_custody._delete_tree(fence)
+    assert transfer(slot, store, journal, farmd).state == "done"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "contents", "added-file", "added-directory", "symlink-target",
+        "mode", "time", "kind", "special",
+    ],
+)
+def test_fenced_retry_refuses_a_fence_that_isnt_a_remainder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    """The review's probe: a fence changed after its proof keeps everything.
+
+    Each change stands alone, because changing and adding in one tree
+    would let whichever entry sorts first mask a check the other
+    needed. The contents case keeps the size, mode and time the
+    journal era had, so only hashing the bytes can catch it.
+    """
+    slot, store, journal, farmd, fence = crash_into_fence(tmp_path, monkeypatch)
+    if change == "contents":
+        (fence / "a.txt").write_bytes(b"cold\n")
+        os.utime(fence / "a.txt", ns=(MTIME, MTIME))
+    elif change == "added-file":
+        (fence / "uncopied").write_bytes(b"nobody copied this")
+    elif change == "added-directory":
+        (fence / "uncopied").mkdir()
+    elif change == "symlink-target":
+        (fence / "link").unlink()
+        os.symlink("bin/run", fence / "link")
+        os.utime(fence / "link", ns=(MTIME, MTIME), follow_symlinks=False)
+    elif change == "mode":
+        (fence / "a.txt").chmod(0o600)
+    elif change == "time":
+        os.utime(fence / "a.txt", ns=(MTIME + 1, MTIME + 1))
+    elif change == "kind":
+        (fence / "a.txt").unlink()
+        (fence / "a.txt").mkdir()
+    else:
+        os.mkfifo(fence / "pipe")
+    before_fence = snapshot(fence)
+    before_journal = journal.read_bytes()
+    with pytest.raises(CacheCustodyError, match="isn't a remainder"):
+        transfer(slot, store, journal, farmd)
+    assert snapshot(fence) == before_fence  # nothing deleted or rewritten
+    assert journal.read_bytes() == before_journal
+    assert not slot.exists()
+    assert tree_identity(store / "objects" / VECTOR) == (VECTOR, 24)
+    assert calls(journal) == 1  # farmd never got a say in the retry
 
 
 @pytest.mark.parametrize(

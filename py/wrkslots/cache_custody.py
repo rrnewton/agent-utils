@@ -23,7 +23,11 @@ destination against the journal, the transfer re-hashes the slot,
 renames it atomically to a sibling fence, hashes the fenced tree
 again, and only then deletes it. A crash therefore leaves a state a
 retry can finish from the proved destination, rather than a
-half-deleted slot that looks exactly like a recreated one.
+half-deleted slot that looks exactly like a recreated one. The retry
+doesn't trust the fence on the journal's old hash, though: it proves
+the destination again, then proves the fence is a remainder of that
+destination, so a fence that gained or changed contents after its
+proof refuses with everything preserved.
 
 The focused tests live beside this module in
 `the wrkslots package`, and the tree identity is
@@ -93,6 +97,7 @@ class _Entry:
     mtime_ns: int
     size: int = 0
     target: bytes = b""
+    content_sha256: str = ""
     dev: int = 0
     ino: int = 0
 
@@ -175,6 +180,7 @@ def _scan(root: Path) -> _Tree:
     digest.update(stat.S_IMODE(root_stat.st_mode).to_bytes(4, "big"))
     digest.update(root_stat.st_mtime_ns.to_bytes(8, "big", signed=True))
     total = 0
+    hashed: list[_Entry] = []
     for entry in entries:
         digest.update(len(entry.rel).to_bytes(8, "big"))
         digest.update(entry.rel)
@@ -187,7 +193,11 @@ def _scan(root: Path) -> _Tree:
         elif entry.kind == b"f":
             digest.update(entry.size.to_bytes(8, "big"))
             total += entry.size
-            _hash_file(root, root_b, entry, digest)
+            entry = replace(
+                entry, content_sha256=_hash_file(root, root_b, entry, digest),
+            )
+        hashed.append(entry)
+    entries = hashed
     return _Tree(
         sha256=digest.hexdigest(),
         bytes=total,
@@ -201,13 +211,16 @@ class _Digest(Protocol):
     def update(self, data: bytes, /) -> None: ...
 
 
-def _hash_file(root: Path, root_b: bytes, entry: _Entry, digest: _Digest) -> None:
+def _hash_file(root: Path, root_b: bytes, entry: _Entry, digest: _Digest) -> str:
+    """Hash one file into the tree digest, and return its own content hash."""
     path = root_b + b"/" + entry.rel
     read = 0
+    content = hashlib.sha256()
     try:
         with open(path, "rb") as handle:
             while chunk := handle.read(128 * 1024):
                 digest.update(chunk)
+                content.update(chunk)
                 read += len(chunk)
         after = os.lstat(path)
     except OSError as exc:
@@ -225,6 +238,7 @@ def _hash_file(root: Path, root_b: bytes, entry: _Entry, digest: _Digest) -> Non
             f"cache tree {root} file {os.fsdecode(entry.rel)} changed while it was hashed; "
             "stop the slot's builds and retry"
         )
+    return content.hexdigest()
 
 
 def _fsync_dir(path: Path) -> None:
@@ -478,14 +492,52 @@ def _accept(
         )
 
 
-def _proved_destination(destination: Path, record: _Journal) -> bool:
+def _destination_tree(destination: Path, record: _Journal) -> _Tree | None:
     if not os.path.lexists(destination):
-        return False
+        return None
     try:
         tree = _scan(destination)
     except CacheCustodyError:
-        return False
-    return (tree.sha256, tree.bytes) == (record.sha256, record.bytes)
+        return None
+    return tree if (tree.sha256, tree.bytes) == (record.sha256, record.bytes) else None
+
+
+def _proved_destination(destination: Path, record: _Journal) -> bool:
+    return _destination_tree(destination, record) is not None
+
+
+def _prove_fence_remainder(fence: Path, destination: _Tree) -> None:
+    """Prove a fence holds only what the proved destination already holds.
+
+    A half-deleted fence can't hash exactly to the journal, so exact
+    equality is the wrong test here, and blind deletion trusts the
+    fence on yesterday's hash. Every remaining file and symlink has
+    to match its destination counterpart in kind, mode, time, and
+    contents or target, and no extra path may appear anywhere.
+    Directory modes and times are the one exception: deletion itself
+    chmods the directories it walks and moves their times as entries
+    go, while the destination already carries the real ones.
+    """
+    refusal = (
+        f"the fenced cache {fence} isn't a remainder of the proved destination; "
+        "it changed after its proof, so it's preserved for an operator"
+    )
+    try:
+        fenced = _scan(fence)
+    except CacheCustodyError as exc:
+        raise CacheCustodyError(f"{refusal} ({exc})") from exc
+    proved = {entry.rel: entry for entry in destination.entries}
+    for entry in fenced.entries:
+        counterpart = proved.get(entry.rel)
+        if counterpart is None or counterpart.kind != entry.kind:
+            raise CacheCustodyError(refusal)
+        if entry.kind == b"d":
+            continue
+        if (entry.mode, entry.mtime_ns, entry.size, entry.target, entry.content_sha256) != (
+            counterpart.mode, counterpart.mtime_ns, counterpart.size,
+            counterpart.target, counterpart.content_sha256,
+        ):
+            raise CacheCustodyError(refusal)
 
 
 def _ensure_destination(
@@ -597,8 +649,20 @@ def _finish_fence(
     record: _Journal, journal: Path, fence: Path, objects: Path,
     quarantined: Path | None = None,
 ) -> CacheCustody:
-    """Delete a proved fence and record done; a crash retries here."""
+    """Delete a proved fence and record done; a crash retries here.
+
+    The proof happens here rather than in each caller, so no path
+    reaches the deletion on an old hash: the destination has to
+    prove again now, and the fence has to be a remainder of it.
+    """
     if os.path.lexists(fence):
+        destination = _destination_tree(objects / record.sha256, record)
+        if destination is None:
+            raise CacheCustodyError(
+                f"the fenced cache is preserved, because {objects / record.sha256} "
+                "doesn't prove"
+            )
+        _prove_fence_remainder(fence, destination)
         try:
             _delete_tree(fence)
         except OSError as exc:

@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.1] - 2026-12-16
+
+### Fixed
+
+- A fenced cache-custody retry proves what it deletes (#3114
+  distributed-dag-partitioning). The retry proves the destination again,
+  then proves the fence is a remainder of it — every remaining file and
+  symlink matches in kind, mode, time, and contents or target, and no
+  extra path appears anywhere — so a fence that gained or changed
+  contents after its proof refuses with the fence, journal, and
+  destination intact. Directory modes and times aren't compared, because
+  deletion itself moves them, and a half-deleted fence stays finishable.
+
 ## [0.15.0] - 2026-12-16
 
 ### Added
