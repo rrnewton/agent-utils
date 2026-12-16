@@ -1,0 +1,626 @@
+host-a preflight (ports/containers/unit, empty is clean): 'inactive\n'
+host-b.invalid
+2026-12-16T13:35:13-08:00
+1797456913.289069808
+--ports
+--containers
+inactive
+
+preflight_local_epoch 1797456913.4543529
+Copying blob sha256:f34635c73d9b51e631fc55f2150737369ea2dd12daedd5f237c17e11754c0c25
+Copying config sha256:0b18f0c7431f1b4d3d96fabf3da31c0aad61db1cd44e8b9bd28d10bb826d9911
+Writing manifest to image destination
++ <remote-exec> host-b sh -c mkdir -p /work/condor-mixed/r2 /work/condor-mixed/r2/tmp && chmod 700 /work/condor-mixed /work/condor-mixed/r2
++ <remote-cp> /work/condor-mixed/r2/ep-b host-b.invalid:/work/condor-mixed/r2/
++ <remote-cp> /work/condor-mixed/r2/eps.json host-b.invalid:/work/condor-mixed/r2/
++ <remote-cp> /work/condor-mixed/r2/launcher-wrapper.py host-b.invalid:/work/condor-mixed/r2/
++ <remote-cp> /work/condor-mixed/r2/ep-b-worker.json host-b.invalid:/work/condor-mixed/r2/
++ <remote-cp> /work/condor-mixed/pool.py host-b.invalid:/work/condor-mixed/
++ <remote-cp> /work/condor-mixed/guest-r2.tar host-b.invalid:/work/condor-mixed/
++ <remote-exec> host-b sh -c set -e; chmod 700 /work/condor-mixed/r2/ep-b/tokens.d; chmod 600 /work/condor-mixed/r2/ep-b/tokens.d/tok
+echo keyless-passwords=$(ls /work/condor-mixed/r2/ep-b/passwords.d | wc -l)
+podman image inspect a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 >/dev/null
+env -u CONTAINERS_STORAGE_CONF -u CONTAINERS_CONF_OVERRIDE podman --root /work/condor-mixed/r2/storage/root --runroot /work/condor-mixed/r2/storage/run load -i /work/condor-mixed/guest-r2.tar
+python3 -c 'import json,subprocess,os; e={k:v for k,v in os.environ.items() if not k.startswith("CONTAINERS_")}; d=subprocess.run(["podman","--root","/work/condor-mixed/r2/storage/root","--runroot","/work/condor-mixed/r2/storage/run","images","--format","{{.Digest}}"],env=e,capture_output=True,text=True,check=True).stdout.split(); assert len(d)==1,d; w=json.load(open("/work/condor-mixed/r2/ep-b-worker.json")); [p["executor"].update(image="localhost/condor-mixed-guest@"+d[0]) for p in w["profiles"].values()]; json.dump(w,open("/work/condor-mixed/r2/ep-b-worker.json","w")); print("guest digest on host-b",d[0])'
+/work/farmd --version
+keyless-passwords=0
+Getting image source signatures
+Copying blob sha256:f34635c73d9b51e631fc55f2150737369ea2dd12daedd5f237c17e11754c0c25
+Copying config sha256:0b18f0c7431f1b4d3d96fabf3da31c0aad61db1cd44e8b9bd28d10bb826d9911
+Writing manifest to image destination
+Loaded image: localhost/condor-mixed-guest:latest
+guest digest on host-b sha256:b313297838b5447da586299d2438bc7f183aa13b69497d38b96305a1a3bea287
+farmd 0.26.0
+commit unknown (this build named none)
+knobs "NEGOTIATOR_INTERVAL=5\nNEGOTIATOR_MIN_INTERVAL=1\nNEGOTIATOR_CYCLE_DELAY=1\nCLAIM_WORKLIFE=1200\nCLAIM_PARTITIONABLE_LEFTOVERS=True\nMODIFY_REQUEST_EXPR_REQUESTCPUS=quantize(RequestCpus,{1})\nMODIFY_REQUEST_EXPR_REQUESTMEMORY=quantize(RequestMemory,{128})\nMODIFY_REQUEST_EXPR_REQUESTDISK=quantize(RequestDisk, {Target.DiskQuantum ?: 1024})\nSLOT_WEIGHT=Cpus\nALLOW_PSLOT_PREEMPTION=Not defined: ALLOW_PSLOT_PREEMPTION\nCONSUMPTION_POLICY=false\nNEGOTIATOR_DEPTH_FIRST=false"
+starting server podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:<gid> -v /work/condor-mixed/r2:/work/condor-mixed/r2 -e HOME=/home/operator -e USER=operator -e TMPDIR=/work/condor-mixed/r2/tmp -e CONDOR_CONFIG=/work/condor-mixed/r2/server/condor_config --name condormixed-r2-server --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+ActiveState=active
+ControlGroup=/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/condormixed-r2-launcher.service
+launcher up /work/condor-mixed/r2/launcher.sock {'/work/condor-mixed/r2/ep-a/lib/condor/execute': 'ep-a', '/work/condor-mixed/r2/ep-b/lib/condor/execute': 'ep-b'}
+
+starting ep-a podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:<gid> -v /work/condor-mixed/r2:/work/condor-mixed/r2 -e HOME=/home/operator -e USER=operator -e TMPDIR=/work/condor-mixed/r2/tmp -e CONDOR_CONFIG=/work/condor-mixed/r2/ep-a/condor_config --name condormixed-r2-ep-a --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
++ <remote-exec> host-b sh -c systemd-run --user --unit=condormixed-r2-launcher --collect sh -c 'exec python3 /work/condor-mixed/pool.py launcher /work/condor-mixed/r2 >>/work/condor-mixed/r2/launcher.log 2>&1'
+sleep 1; systemctl --user show condormixed-r2-launcher -p ActiveState -p ControlGroup --no-pager; cat /work/condor-mixed/r2/launcher.log
+Running as unit: condormixed-r2-launcher.service; invocation ID: <id>
+ActiveState=active
+ControlGroup=/user.slice/user-<uid>.slice/user@<uid>.service/app.slice/condormixed-r2-launcher.service
+launcher up /work/condor-mixed/r2/launcher.sock {'/work/condor-mixed/r2/ep-a/lib/condor/execute': 'ep-a', '/work/condor-mixed/r2/ep-b/lib/condor/execute': 'ep-b'}
++ <remote-exec> host-b sh -c setsid -f sh -c 'echo $$ >/work/condor-mixed/r2/ep.pid; exec python3 /work/condor-mixed/pool.py run-node /work/condor-mixed/r2 ep-b' </dev/null >>/work/condor-mixed/r2/ep.log 2>&1
+sleep 5; cat /work/condor-mixed/r2/ep.log; podman ps --format '{{.Names}} {{.Status}}' | grep condormixed; ss -ltn | grep -E '39621|39618'
+starting ep-b podman run --rm --pull=never --network=host --userns=keep-id --user <uid>:<gid> -v /work/condor-mixed/r2:/work/condor-mixed/r2 -e HOME=/home/operator -e USER=operator -e TMPDIR=/work/condor-mixed/r2/tmp -e CONDOR_CONFIG=/work/condor-mixed/r2/ep-b/condor_config --name condormixed-r2-ep-b --entrypoint /bin/bash a79b1aac1416c2332fea6997a8aa171b770da955aeac7b7e7ae2f52e8bdc01c4 -c 'exec /usr/sbin/condor_master -f'
+condormixed-r2-ep-b Up 4 seconds
+LISTEN 0      4096   [2001:db8::b]:39621         [::]:*   
+queue workers= [('ep-a', 8, 17179869184, ['linux', 'tier-internal', 'host-a']), ('ep-b', 8, 17179869184, ['linux', 'tier-internal', 'host-b'])]
+schedd "server.demo.invalid@host-a.invalid"
+--- snapshot empty epoch=1797456948.7
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=8 mem=16384 disk=717260416 state=Unclaimed/Benchmarking dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=8 mem=16384 disk=722425644 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+SUBMIT p1a-cpu job-000001 cluster=1 long 3500m/1024MiB label=host-a tool=0.4s
+SUBMIT p1a-mem job-000002 cluster=2 long 500m/8192MiB label=host-a tool=0.4s
+SUBMIT p1a-mid job-000003 cluster=3 long 1500m/4096MiB label=host-a tool=0.4s
+SUBMIT p1b-cpu job-000004 cluster=4 long 3500m/1024MiB label=host-b tool=0.4s
+SUBMIT p1b-mem job-000005 cluster=5 long 500m/8192MiB label=host-b tool=0.4s
+SUBMIT p1b-mid job-000006 cluster=6 long 1500m/4096MiB label=host-b tool=0.4s
+wait A-running 0s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 1, 'job-000005': 1, 'job-000006': 1}
+wait A-running 3s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 6s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 10s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 13s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 16s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 19s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 22s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 25s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 28s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 32s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 35s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 38s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 41s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 44s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 47s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 51s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 54s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 57s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 60s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 63s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 66s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 69s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 73s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 76s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 79s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 82s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 85s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 88s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 91s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 95s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 98s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 101s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 104s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 107s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 110s {'job-000001': 1, 'job-000002': 1, 'job-000003': 1, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+wait A-running 114s {'job-000001': 2, 'job-000002': 2, 'job-000003': 2, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2}
+CHECK ok A-six-running: statuses {'job-000001': 2, 'job-000002': 2, 'job-000003': 2, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2} after 114s of polling
+--- snapshot A-running epoch=1797457064.8
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=8 mem=16384 disk=717260416 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=3072 disk=722201388 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=2 req=4c/1024MiB remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 2.0 id=job-000002 status=2 req=1c/8192MiB remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 3.0 id=job-000003 status=2 req=2c/4096MiB remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 4.0 id=job-000004 status=2 req=4c/1024MiB remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 5.0 id=job-000005 status=2 req=1c/8192MiB remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 6.0 id=job-000006 status=2 req=2c/4096MiB remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0
+SUBMIT p1a-memwait job-000007 cluster=7 quick 500m/4096MiB label=host-a tool=0.4s
+SUBMIT p1b-memwait job-000008 cluster=8 quick 500m/4096MiB label=host-b tool=0.4s
+--- snapshot A-memwaiters epoch=1797457079.9
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=3072 disk=717036160 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=3072 disk=722201388 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=2 req=4c/1024MiB remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 2.0 id=job-000002 status=2 req=1c/8192MiB remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 3.0 id=job-000003 status=2 req=2c/4096MiB remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 4.0 id=job-000004 status=2 req=4c/1024MiB remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 5.0 id=job-000005 status=2 req=1c/8192MiB remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 6.0 id=job-000006 status=2 req=2c/4096MiB remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 7.0 id=job-000007 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 8.0 id=job-000008 status=1 req=1c/4096MiB remote=None last=None starts=0
+CHECK ok A-memwaiters-idle: waiter statuses [1, 1] beside 3072MiB leftovers
+SUBMIT p1a-fit job-000009 cluster=9 medium 500m/2048MiB label=host-a tool=0.4s
+SUBMIT p1b-fit job-000010 cluster=10 medium 500m/2048MiB label=host-b tool=0.4s
+wait A-fit-running 0s {'job-000009': 1, 'job-000010': 1}
+wait A-fit-running 3s {'job-000009': 2, 'job-000010': 2}
+--- snapshot A-full epoch=1797457084.4
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=3072 disk=717036160 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=3072 disk=722201388 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=2 req=4c/1024MiB remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 2.0 id=job-000002 status=2 req=1c/8192MiB remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 3.0 id=job-000003 status=2 req=2c/4096MiB remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 4.0 id=job-000004 status=2 req=4c/1024MiB remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 5.0 id=job-000005 status=2 req=1c/8192MiB remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 6.0 id=job-000006 status=2 req=2c/4096MiB remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 7.0 id=job-000007 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 8.0 id=job-000008 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 9.0 id=job-000009 status=2 req=1c/2048MiB remote=slot1_4@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 10.0 id=job-000010 status=2 req=1c/2048MiB remote=slot1_4@ep-b.demo.invalid@host-b.invalid last=None starts=0
+CHECK ok A-fit-runs-past-waiter: fit [2, 2] waiters [1, 1]
+CHECK NO A-pslot-leftovers: [('slot1@ep-a.demo.invalid@host-a.invalid', 1, 3072, 717036160), ('slot1@ep-b.demo.invalid@host-b.invalid', 1, 3072, 722201388)]
+SUBMIT a-cpuwait job-000011 cluster=11 quick 500m/512MiB label=None tool=0.4s
+--- snapshot A-cpuwaiter epoch=1797457097.0
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=0 mem=1024 disk=716961408 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=0 mem=1024 disk=722126636 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_4@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=2048 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_4@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=2048 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=2 req=4c/1024MiB remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 2.0 id=job-000002 status=2 req=1c/8192MiB remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 3.0 id=job-000003 status=2 req=2c/4096MiB remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 4.0 id=job-000004 status=2 req=4c/1024MiB remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 5.0 id=job-000005 status=2 req=1c/8192MiB remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 6.0 id=job-000006 status=2 req=2c/4096MiB remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 7.0 id=job-000007 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 8.0 id=job-000008 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 9.0 id=job-000009 status=2 req=1c/2048MiB remote=slot1_4@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 10.0 id=job-000010 status=2 req=1c/2048MiB remote=slot1_4@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 11.0 id=job-000011 status=1 req=1c/512MiB remote=None last=None starts=0
+CHECK ok A-eight-concurrent-cpuwait-idle: 8 running, cpuwait (1c/512, memory fits) status=1
+farmd queue workers during A: [{"ad": {"allowed_submitters": [], "can_claim": false, "cpus": 8, "disk_bytes": 734474665984, "free_cpus": 0, "free_disk_bytes": 734168481792, "free_memory_bytes": 1073741824, "labels": ["linux", "tier-internal", "host-a"], "memory_bytes": 17179869184, "profiles": [{"classes": ["ci"], "name": "long"}, {"classes": ["ci"], "name": "medium"}, {"classes": ["ci"], "name": "quick"}], "running": 4, "slots": 8, "vetoed": false}, "id": "ep-a", "last_seen_ms": 1797457095000}, {"ad": {"allowed_submitters": [], "can_claim": false, "cpus": 8, "disk_bytes": 739763859456, "free_cpus": 0, "free_disk_bytes": 739457675264, "free_memory_bytes": 1073741824, "labels": ["linux", "tier-internal", "host-b"], "memory_bytes": 17179869184, "profiles": [{"classes": ["ci"], "name": "long"}, {"classes": ["ci"], "name": "medium"}, {"classes": ["ci"], "name": "quick"}], "running": 4, "slots": 8, "vetoed": false}, "id": "ep-b", "last_seen_ms": 1797457094000}]
+---host-b-connections
+0      0                                 [::1]:1456                                     [::1]:39618
+0      0      [2001:db8::b]:33935       [2001:db8::a]:39618
+0      0      [2001:db8::b]:38255       [2001:db8::a]:39618
+0      0      [2001:db8::b]:41073       [2001:db8::a]:39618
+0      0      [2001:db8::b]:44511       [2001:db8::a]:39618
+0      0      [2001:db8::b]:45309       [2001:db8::a]:39618
+0      0      [2001:db8::b]:45849       [2001:db8::a]:39618
+0      0      [2001:db8::b]:48315       [2001:db8::a]:39618
+0      0                                 [::1]:39618                                    [::1]:1456 
+---host-b-containers
+condormixed-r2-ep-b Up 2 minutes
+---host-b-job-containers
+922a0ee86dce quizzical_goldwasser Up 2 minutes
+63062bb2dc5b frosty_ganguly Up 2 minutes
+4937e1003143 silly_faraday Up 2 minutes
+0cbe8146a347 xenodochial_clarke Up 11 seconds
+
+---host-a-connections
+0      0      [2001:db8::a]:39618       [2001:db8::a]:48237
+0      0      [2001:db8::a]:39618       [2001:db8::a]:48057
+0      0      [2001:db8::a]:39618         [2001:db8::b]:44511
+0      0      [2001:db8::a]:39618         [2001:db8::b]:38255
+0      0      [2001:db8::a]:39618       [2001:db8::a]:44037
+0      0      [2001:db8::a]:39618       [2001:db8::a]:36555
+0      0      [2001:db8::a]:39618         [2001:db8::b]:45309
+0      0      [2001:db8::a]:39618         [2001:db8::b]:48315
+0      0      [2001:db8::a]:39618       [2001:db8::a]:35019
+0      0      [2001:db8::a]:39618         [2001:db8::b]:45849
+0      0      [2001:db8::a]:39618       [2001:db8::a]:46467
+0      0      [2001:db8::a]:39618       [2001:db8::a]:46599
+0      0      [2001:db8::a]:33631       [2001:db8::a]:39618
+0      0      [2001:db8::a]:35019       [2001:db8::a]:39618
+0      0      [2001:db8::a]:36555       [2001:db8::a]:39618
+0      0      [2001:db8::a]:40785       [2001:db8::a]:39618
+0      0      [2001:db8::a]:44037       [2001:db8::a]:39618
+0      0      [2001:db8::a]:46467       [2001:db8::a]:39618
+0      0      [2001:db8::a]:46599       [2001:db8::a]:39618
+0      0      [2001:db8::a]:47243       [2001:db8::a]:39618
+0      0      [2001:db8::a]:48057       [2001:db8::a]:39618
+0      0      [2001:db8::a]:48147       [2001:db8::a]:39618
+0      0      [2001:db8::a]:48237       [2001:db8::a]:39618
+0      0      [2001:db8::a]:39618         [2001:db8::b]:41073
+0      0      [2001:db8::a]:39618       [2001:db8::a]:47243
+0      0      [2001:db8::a]:39618         [2001:db8::b]:33935
+0      0      [2001:db8::a]:39618       [2001:db8::a]:40785
+0      0      [2001:db8::a]:39618       [2001:db8::a]:33631
+0      0      [2001:db8::a]:39618       [2001:db8::a]:48147
+---host-a-containers
+condormixed-r2-server Up 2 minutes
+condormixed-r2-ep-a Up 2 minutes
+---host-a-job-containers
+4cf9a084b7aa mystifying_perlman Up 36 seconds
+11a0ae7bf54f dazzling_sanderson Up 36 seconds
+5867546ad811 heuristic_nightingale Up 36 seconds
+281463b51211 hungry_khorana Up 16 seconds
+
+--- snapshot A-before-collect epoch=1797457101.0
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=0 mem=1024 disk=716961408 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=0 mem=1024 disk=722126636 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_3@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_4@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=2048 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_4@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=1 mem=2048 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=2 req=4c/1024MiB remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 2.0 id=job-000002 status=2 req=1c/8192MiB remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 3.0 id=job-000003 status=2 req=2c/4096MiB remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 4.0 id=job-000004 status=2 req=4c/1024MiB remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 5.0 id=job-000005 status=2 req=1c/8192MiB remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 6.0 id=job-000006 status=2 req=2c/4096MiB remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 7.0 id=job-000007 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 8.0 id=job-000008 status=1 req=1c/4096MiB remote=None last=None starts=0
+  JOB 9.0 id=job-000009 status=2 req=1c/2048MiB remote=slot1_4@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 10.0 id=job-000010 status=2 req=1c/2048MiB remote=slot1_4@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 11.0 id=job-000011 status=1 req=1c/512MiB remote=None last=None starts=0
+wait job-000001 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 4cf9a084b7aa9700a6c75d9fda82b428abe2759dab8131cac77c8ab6d1b6a6e7; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 262,
+        "path": "out.txt",
+        "sha256": "a1195826d605d6d28c7c84bd32fabc50ac8d88be6a810b3f1df9cf9868e8c73a"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 4cf9a084b7aa9700a6c75d9fda82b428abe2759dab8131cac77c8ab6d1b6a6e7; gone: true",
+        "star
+DONE p1a-cpu job-000001 succeeded worker=ep-a out=guest host=4cf9a084b7aa uid=<uid> ifs=lo, secs=170 start=1797457064.431 end=1797457234.431 memory.max=1073741824 cpu.max=350000 100000 alloc=268435456 memory.current=273186816 threads=4 burn_secs=10.0 cpu_usage_usec=35117319 cpu_throttled_usec=4535782 socket=0
+wait job-000002 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 11a0ae7bf54f5635fea07cfa86c11a0cf06cd5d61d92be1cce0bc5b961c06bbe; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 262,
+        "path": "out.txt",
+        "sha256": "93dfdecd8ddd7fb229f56d3f32e372b554c3991c19ca161d4bb5c4836c940c13"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 11a0ae7bf54f5635fea07cfa86c11a0cf06cd5d61d92be1cce0bc5b961c06bbe; gone: true",
+        "star
+DONE p1a-mem job-000002 succeeded worker=ep-a out=guest host=11a0ae7bf54f uid=<uid> ifs=lo, secs=170 start=1797457064.481 end=1797457234.481 memory.max=8589934592 cpu.max=50000 100000 alloc=2147483648 memory.current=2152255488 threads=1 burn_secs=10.0 cpu_usage_usec=5444449 cpu_throttled_usec=2783252 socket=0
+wait job-000003 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 5867546ad811bf55633e60ce90657779fe63a6024df54bb70c6adca93347df90; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 264,
+        "path": "out.txt",
+        "sha256": "fb985c65a5b90c8c45e42ead54556590715c99c7456f80bba4cbbf9bca3d6f65"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 5867546ad811bf55633e60ce90657779fe63a6024df54bb70c6adca93347df90; gone: true",
+        "star
+DONE p1a-mid job-000003 succeeded worker=ep-a out=guest host=5867546ad811 uid=<uid> ifs=lo, secs=170 start=1797457064.506 end=1797457234.506 memory.max=4294967296 cpu.max=150000 100000 alloc=1073741824 memory.current=1076453376 threads=2 burn_secs=10.0 cpu_usage_usec=15285042 cpu_throttled_usec=4647792 socket=0
+wait job-000004 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 922a0ee86dced14657c49ad2794e0cd67d443116e0a08718126e5be22d072524; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 262,
+        "path": "out.txt",
+        "sha256": "d576505bd492324688a01e50aec1101d0698db3f902708a80ac69acb0d96df66"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 922a0ee86dced14657c49ad2794e0cd67d443116e0a08718126e5be22d072524; gone: true",
+        "star
+DONE p1b-cpu job-000004 succeeded worker=ep-b out=guest host=922a0ee86dce uid=<uid> ifs=lo, secs=170 start=1797456953.413 end=1797457123.413 memory.max=1073741824 cpu.max=350000 100000 alloc=268435456 memory.current=273182720 threads=4 burn_secs=10.0 cpu_usage_usec=35128605 cpu_throttled_usec=3536831 socket=0
+wait job-000005 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 63062bb2dc5b523c6ad839b09d0b64cfc3bbd70101030305d6aa6e4e70704487; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 261,
+        "path": "out.txt",
+        "sha256": "faebf002f87861b6955810804b18269d11299bd0bcb9946aee0ad75c04629ea0"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 63062bb2dc5b523c6ad839b09d0b64cfc3bbd70101030305d6aa6e4e70704487; gone: true",
+        "star
+DONE p1b-mem job-000005 succeeded worker=ep-b out=guest host=63062bb2dc5b uid=<uid> ifs=lo, secs=170 start=1797456958.392 end=1797457128.392 memory.max=8589934592 cpu.max=50000 100000 alloc=2147483648 memory.current=2152271872 threads=1 burn_secs=10.0 cpu_usage_usec=5422210 cpu_throttled_usec=580848 socket=0
+wait job-000006 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 4937e10031436ec0a55f472bf9191ce79805241b5a64212c86ef980946a430de; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 264,
+        "path": "out.txt",
+        "sha256": "1fe7a22bdd9482c79fd3e65d6c41f83f8f3ea488f5f6497d68e5a19ff77c28b3"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 4937e10031436ec0a55f472bf9191ce79805241b5a64212c86ef980946a430de; gone: true",
+        "star
+DONE p1b-mid job-000006 succeeded worker=ep-b out=guest host=4937e1003143 uid=<uid> ifs=lo, secs=170 start=1797456958.395 end=1797457128.395 memory.max=4294967296 cpu.max=150000 100000 alloc=1073741824 memory.current=1076461568 threads=2 burn_secs=10.0 cpu_usage_usec=15275066 cpu_throttled_usec=2075980 socket=0
+wait job-000009 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 281463b51211b32d0c0389347beaf49dd80c5798ebd8bf597ddd52131b326c32; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 259,
+        "path": "out.txt",
+        "sha256": "17b7457e2174ff7f37762417daf991f68a0fd1e184c02be1820060e9eb54cc72"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 281463b51211b32d0c0389347beaf49dd80c5798ebd8bf597ddd52131b326c32; gone: true",
+        "star
+DONE p1a-fit job-000009 succeeded worker=ep-a out=guest host=281463b51211 uid=<uid> ifs=lo, secs=70 start=1797457084.171 end=1797457154.172 memory.max=2147483648 cpu.max=50000 100000 alloc=536870912 memory.current=538497024 threads=1 burn_secs=10.0 cpu_usage_usec=5120027 cpu_throttled_usec=4238238 socket=0
+wait job-000010 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 0cbe8146a347c4ca8c306f26e1066b60da46349760359797c8689381b4ced64e; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 258,
+        "path": "out.txt",
+        "sha256": "7535c926d64cf6e5505d55ede62e26238a2d454394318c1fba74490df9381c3c"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 0cbe8146a347c4ca8c306f26e1066b60da46349760359797c8689381b4ced64e; gone: true",
+        "star
+DONE p1b-fit job-000010 succeeded worker=ep-b out=guest host=0cbe8146a347 uid=<uid> ifs=lo, secs=70 start=1797457089.095 end=1797457159.095 memory.max=2147483648 cpu.max=50000 100000 alloc=536870912 memory.current=538505216 threads=1 burn_secs=10.0 cpu_usage_usec=5133783 cpu_throttled_usec=873816 socket=0
+wait job-000007 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 3af277c18d537dfd964920698a0ede9e326a0fb7189f8b19062e7a3d43b0c371; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 259,
+        "path": "out.txt",
+        "sha256": "6f1ee9f9cbafc687e68b31bb0f7b5a87bcbdf19bc287f7e611a60453b8033d5e"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 3af277c18d537dfd964920698a0ede9e326a0fb7189f8b19062e7a3d43b0c371; gone: true",
+        "star
+DONE p1a-memwait job-000007 succeeded worker=ep-a out=guest host=3af277c18d53 uid=<uid> ifs=lo, secs=8 start=1797457235.061 end=1797457243.421 memory.max=4294967296 cpu.max=50000 100000 alloc=1073741824 memory.current=1076420608 threads=1 burn_secs=8.0 cpu_usage_usec=4226816 cpu_throttled_usec=4086151 socket=0
+wait job-000008 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 03afb1acff64cdafb56ba7afdf0b2f42c708ecc1d2a87257a187d0c154df96fb; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 259,
+        "path": "out.txt",
+        "sha256": "d2b0ffa61505145c0b76bdfccf4df42d4dbbfd21406cd6e64de7008a0d071e0b"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 03afb1acff64cdafb56ba7afdf0b2f42c708ecc1d2a87257a187d0c154df96fb; gone: true",
+        "star
+DONE p1b-memwait job-000008 succeeded worker=ep-b out=guest host=03afb1acff64 uid=<uid> ifs=lo, secs=8 start=1797457133.819 end=1797457142.246 memory.max=4294967296 cpu.max=50000 100000 alloc=1073741824 memory.current=1076424704 threads=1 burn_secs=8.0 cpu_usage_usec=4245965 cpu_throttled_usec=3137891 socket=0
+wait job-000011 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 87ceb924837a18f40e9afbf7e521e2958cc706c2e231260cfe6957bc361d33d3; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 256,
+        "path": "out.txt",
+        "sha256": "64715bbe3617428a37562532924e51e79f43a9b4b646bdbbf580863ab54394d8"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 87ceb924837a18f40e9afbf7e521e2958cc706c2e231260cfe6957bc361d33d3; gone: true",
+        "star
+DONE a-cpuwait job-000011 succeeded worker=ep-b out=guest host=87ceb924837a uid=<uid> ifs=lo, secs=8 start=1797457128.796 end=1797457136.826 memory.max=536870912 cpu.max=50000 100000 alloc=134217728 memory.current=135061504 threads=1 burn_secs=8.0 cpu_usage_usec=4046605 cpu_throttled_usec=3647834 socket=0
+--- snapshot A-done epoch=1797457244.6
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=7 mem=8192 disk=717185664 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=8 mem=16384 disk=722425644 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 2.0 id=job-000002 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 3.0 id=job-000003 status=4 req=2c/4096MiB remote=None last=slot1_3@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 4.0 id=job-000004 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 5.0 id=job-000005 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 6.0 id=job-000006 status=4 req=2c/4096MiB remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 7.0 id=job-000007 status=4 req=1c/4096MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 8.0 id=job-000008 status=4 req=1c/4096MiB remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 9.0 id=job-000009 status=4 req=1c/2048MiB remote=None last=slot1_4@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 10.0 id=job-000010 status=4 req=1c/2048MiB remote=None last=slot1_4@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 11.0 id=job-000011 status=4 req=1c/512MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+SUBMIT b-cpu1 job-000012 cluster=12 medium 3500m/1100MiB label=None tool=0.4s
+SUBMIT b-cpu2 job-000013 cluster=13 medium 3500m/1024MiB label=None tool=0.4s
+SUBMIT b-mem job-000014 cluster=14 medium 500m/8192MiB label=None tool=0.4s
+SUBMIT b-mid job-000015 cluster=15 medium 1500m/4096MiB label=None tool=0.4s
+wait B-running 0s {'job-000012': 1, 'job-000013': 1, 'job-000014': 1, 'job-000015': 1}
+wait B-running 3s {'job-000012': 2, 'job-000013': 2, 'job-000014': 2, 'job-000015': 2}
+--- snapshot B-running epoch=1797457249.7
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=3 mem=7168 disk=717110912 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=11136 disk=722276140 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=4 mem=1024 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=4 mem=1152 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=1 mem=8192 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  SLOT slot1_2@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=4096 disk=74752 state=Claimed/Busy dyn=True part=None weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 2.0 id=job-000002 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 3.0 id=job-000003 status=4 req=2c/4096MiB remote=None last=slot1_3@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 4.0 id=job-000004 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 5.0 id=job-000005 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 6.0 id=job-000006 status=4 req=2c/4096MiB remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 7.0 id=job-000007 status=4 req=1c/4096MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 8.0 id=job-000008 status=4 req=1c/4096MiB remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 9.0 id=job-000009 status=4 req=1c/2048MiB remote=None last=slot1_4@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 10.0 id=job-000010 status=4 req=1c/2048MiB remote=None last=slot1_4@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 11.0 id=job-000011 status=4 req=1c/512MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 12.0 id=job-000012 status=2 req=4c/1100MiB remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0
+  JOB 13.0 id=job-000013 status=2 req=4c/1024MiB remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 14.0 id=job-000014 status=2 req=1c/8192MiB remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0
+  JOB 15.0 id=job-000015 status=2 req=2c/4096MiB remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0
+CHECK ok B-four-concurrent-both-hosts: remote hosts [('b-cpu1', 'slot1_1@ep-b.demo.invalid@host-b.invalid'), ('b-cpu2', 'slot1_1@ep-a.demo.invalid@host-a.invalid'), ('b-mem', 'slot1_2@ep-a.demo.invalid@host-a.invalid'), ('b-mid', 'slot1_2@ep-b.demo.invalid@host-b.invalid')]
+wait job-000012 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 316c6bb009dd9ac71991cc5004d6edec24cea075d30ef3c2858285e01e774062; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 261,
+        "path": "out.txt",
+        "sha256": "51b17612ca9dfa3fb0aa610ace5f81c83c22e282db5075290abd43a69a374234"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 316c6bb009dd9ac71991cc5004d6edec24cea075d30ef3c2858285e01e774062; gone: true",
+        "star
+DONE b-cpu1 job-000012 succeeded worker=ep-b out=guest host=316c6bb009dd uid=<uid> ifs=lo, secs=70 start=1797457252.528 end=1797457322.528 memory.max=1153433600 cpu.max=350000 100000 alloc=288358400 memory.current=289611776 threads=4 burn_secs=10.0 cpu_usage_usec=35112346 cpu_throttled_usec=2567052 socket=0
+wait job-000013 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 260b96e7ffcfb47feaaefe0e3153246436840973ea95ae919f272ee00e9515c1; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 261,
+        "path": "out.txt",
+        "sha256": "be73b31a785e2341a712b4163579ea07f917802b6507a101d4c2f53f519c8f8f"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 260b96e7ffcfb47feaaefe0e3153246436840973ea95ae919f272ee00e9515c1; gone: true",
+        "star
+DONE b-cpu2 job-000013 succeeded worker=ep-a out=guest host=260b96e7ffcf uid=<uid> ifs=lo, secs=70 start=1797457247.593 end=1797457317.593 memory.max=1073741824 cpu.max=350000 100000 alloc=268435456 memory.current=269647872 threads=4 burn_secs=10.0 cpu_usage_usec=35136515 cpu_throttled_usec=4157780 socket=0
+wait job-000014 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 7dfcd685d8b61ac948119e22eff7a1d04aa518e854306d3afc0303314c989158; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 260,
+        "path": "out.txt",
+        "sha256": "1020ff60f8fe7dfbd26b4ac2dced73752ff195f248327da994f4c5d1384cbc8f"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 7dfcd685d8b61ac948119e22eff7a1d04aa518e854306d3afc0303314c989158; gone: true",
+        "star
+DONE b-mem job-000014 succeeded worker=ep-a out=guest host=7dfcd685d8b6 uid=<uid> ifs=lo, secs=70 start=1797457247.587 end=1797457317.588 memory.max=8589934592 cpu.max=50000 100000 alloc=2147483648 memory.current=2152267776 threads=1 burn_secs=10.0 cpu_usage_usec=5432349 cpu_throttled_usec=575878 socket=0
+wait job-000015 0 {
+  "explain": "succeeded: exit Some(0); removed recorded container 30af2d6f45c892a77dcf59d3ffb5492b85266f2c1eb80dd498b1b7af65b33d19; gone: true",
+  "job": {
+    "artifacts": [
+      {
+        "bytes": 262,
+        "path": "out.txt",
+        "sha256": "3520c13d8ef04cc16f15a6b1d068d8c7bb034aa0adb84bb202b171217a6f747f"
+      }
+    ],
+    "attempts": [
+      {
+        "generation": 1,
+        "lease_expires_ms": 0,
+        "outcome": "succeeded",
+        "reason": "exit Some(0); removed recorded container 30af2d6f45c892a77dcf59d3ffb5492b85266f2c1eb80dd498b1b7af65b33d19; gone: true",
+        "star
+DONE b-mid job-000015 succeeded worker=ep-b out=guest host=30af2d6f45c8 uid=<uid> ifs=lo, secs=70 start=1797457252.548 end=1797457322.548 memory.max=4294967296 cpu.max=150000 100000 alloc=1073741824 memory.current=1076322304 threads=2 burn_secs=10.0 cpu_usage_usec=15273919 cpu_throttled_usec=680257 socket=0
+--- snapshot B-done epoch=1797457323.7
+  SLOT slot1@ep-a.demo.invalid@host-a.invalid node=ep-a cpus=8 mem=16384 disk=717260416 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  SLOT slot1@ep-b.demo.invalid@host-b.invalid node=ep-b cpus=2 mem=11136 disk=722276140 state=Unclaimed/Idle dyn=None part=True weight=/Expr(Cpus)/
+  JOB 1.0 id=job-000001 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 2.0 id=job-000002 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 3.0 id=job-000003 status=4 req=2c/4096MiB remote=None last=slot1_3@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 4.0 id=job-000004 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 5.0 id=job-000005 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 6.0 id=job-000006 status=4 req=2c/4096MiB remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 7.0 id=job-000007 status=4 req=1c/4096MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 8.0 id=job-000008 status=4 req=1c/4096MiB remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 9.0 id=job-000009 status=4 req=1c/2048MiB remote=None last=slot1_4@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 10.0 id=job-000010 status=4 req=1c/2048MiB remote=None last=slot1_4@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 11.0 id=job-000011 status=4 req=1c/512MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 12.0 id=job-000012 status=4 req=4c/1100MiB remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1
+  JOB 13.0 id=job-000013 status=4 req=4c/1024MiB remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 14.0 id=job-000014 status=4 req=1c/8192MiB remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1
+  JOB 15.0 id=job-000015 status=4 req=2c/4096MiB remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1
+CHECK ok all-farmd-succeeded: 15/15 succeeded; workers [('p1a-cpu', 'ep-a', 1), ('p1a-mem', 'ep-a', 1), ('p1a-mid', 'ep-a', 1), ('p1b-cpu', 'ep-b', 1), ('p1b-mem', 'ep-b', 1), ('p1b-mid', 'ep-b', 1), ('p1a-memwait', 'ep-a', 1), ('p1b-memwait', 'ep-b', 1), ('p1a-fit', 'ep-a', 1), ('p1b-fit', 'ep-b', 1), ('a-cpuwait', 'ep-b', 1), ('b-cpu1', 'ep-b', 1), ('b-cpu2', 'ep-a', 1), ('b-mem', 'ep-a', 1), ('b-mid', 'ep-b', 1)]
++ <remote-exec> host-b sh -c echo ---teardown-host-b; podman stop condormixed-r2-ep-b 2>/dev/null || true
+systemctl --user stop condormixed-r2-launcher 2>/dev/null || true; sleep 2
+podman ps -a --filter name=condormixed --format '{{.Names}} {{.Status}}'; echo containers-end; env -u CONTAINERS_STORAGE_CONF -u CONTAINERS_CONF_OVERRIDE podman --root /work/condor-mixed/r2/storage/root --runroot /work/condor-mixed/r2/storage/run ps -a --format '{{.Names}} {{.Status}}'; echo job-containers-end
+systemctl --user list-units 'condormixed*' --no-pager; ss -ltn | grep -E ':(39618|39620|39621) '; echo ports-end
+ps -u $USER -o pid,etime,comm | grep -i condormixed; echo procs-end
+tail -5 /work/condor-mixed/r2/launcher.log
+---teardown-host-b
+condormixed-r2-ep-b
+containers-end
+job-containers-end
+  UNIT LOAD ACTIVE SUB DESCRIPTION
+
+0 loaded units listed. Pass --all to see loaded but inactive units, too.
+To show all installed unit files use 'systemctl list-unit-files'.
+ports-end
+procs-end
+    "bundle_sha256": "a9dc8f7c8fff1561b696392c1759447b91538773372fcd61f43d1c82e2f406aa",
+    "bundle_bytes": 263
+  },
+  "log_truncated": false
+}  
+---teardown-host-a
+containers-end
+job-containers-end
+  UNIT LOAD ACTIVE SUB DESCRIPTION
+
+0 loaded units listed. Pass --all to see loaded but inactive units, too.
+To show all installed unit files use 'systemctl list-unit-files'.
+ports-end
+procs-end
+
+EVIDENCE /work/condor-mixed/evidence.json

@@ -1,0 +1,190 @@
+Daemon log excerpts from the 2026-12-16 mixed-shapes run, sanitized with
+scripts/sanitize.py. Selection, not a full copy: every negotiator cycle's
+ad count, lookup failure, and match, with requests and rejections in full
+for the five cycles the report cites (21:35:53, 21:37:43, 21:38:03,
+21:38:08, 21:40:47 UTC), plus the local execute node's shared-port bind
+retries and its eventual registration.
+
+== NegotiatorLog (server) ==
+12/16/26 21:35:35 Got ads: 0 public and 0 private
+12/16/26 21:35:40 Got ads: 0 public and 0 private
+12/16/26 21:35:45 Got ads: 1 public and 1 private
+12/16/26 21:35:50 Got ads: 2 public and 1 private
+12/16/26 21:35:53 Got ads: 3 public and 1 private
+12/16/26 21:35:53     Request 00001.00000: autocluster 5 (request count 1 of 1)
+12/16/26 21:35:53       Could not lookup Name and StartdIpAddr
+12/16/26 21:35:53       Rejected 1.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:35:53     Request 00002.00000: autocluster 3 (request count 1 of 1)
+12/16/26 21:35:53       Rejected 2.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:35:53     Request 00003.00000: autocluster 1 (request count 1 of 1)
+12/16/26 21:35:53       Rejected 3.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:35:53     Request 00004.00000: autocluster 6 (request count 1 of 1)
+12/16/26 21:35:53       Matched 4.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <[2001:db8::b]:39621?CCBID=[2001:db8::a]:39618%3faddrs%3d[2001-db8-0-0-0-0-0-a]-39618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=ep-b-private&addrs=[2001-db8-0-0-0-0-0-b]-39621&alias=ep-b.demo.invalid&noUDP&sock=startd_1_43af> slot1@ep-b.demo.invalid@host-b.invalid
+12/16/26 21:35:53       Successfully matched with slot1@ep-b.demo.invalid@host-b.invalid
+12/16/26 21:35:53     Request 00005.00000: autocluster 4 (request count 1 of 1)
+12/16/26 21:35:53       Rejected 5.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:35:53     Request 00006.00000: autocluster 2 (request count 1 of 1)
+12/16/26 21:35:53       Rejected 6.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:35:58 Got ads: 6 public and 4 private
+12/16/26 21:35:58       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:03 Got ads: 6 public and 4 private
+12/16/26 21:36:03       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:08 Got ads: 6 public and 4 private
+12/16/26 21:36:08       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:13 Got ads: 6 public and 4 private
+12/16/26 21:36:13       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:18 Got ads: 6 public and 4 private
+12/16/26 21:36:18       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:23 Got ads: 6 public and 4 private
+12/16/26 21:36:23       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:28 Got ads: 6 public and 4 private
+12/16/26 21:36:28       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:33 Got ads: 6 public and 4 private
+12/16/26 21:36:33       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:38 Got ads: 6 public and 4 private
+12/16/26 21:36:38       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:43 Got ads: 6 public and 4 private
+12/16/26 21:36:43       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:48 Got ads: 6 public and 4 private
+12/16/26 21:36:48       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:53 Got ads: 6 public and 4 private
+12/16/26 21:36:53       Could not lookup Name and StartdIpAddr
+12/16/26 21:36:58 Got ads: 6 public and 4 private
+12/16/26 21:36:58       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:03 Got ads: 6 public and 4 private
+12/16/26 21:37:03       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:08 Got ads: 6 public and 4 private
+12/16/26 21:37:08       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:13 Got ads: 6 public and 4 private
+12/16/26 21:37:13       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:18 Got ads: 6 public and 4 private
+12/16/26 21:37:18       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:23 Got ads: 6 public and 4 private
+12/16/26 21:37:23       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:28 Got ads: 6 public and 4 private
+12/16/26 21:37:28       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:33 Got ads: 6 public and 4 private
+12/16/26 21:37:33       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:38 Got ads: 6 public and 4 private
+12/16/26 21:37:38       Could not lookup Name and StartdIpAddr
+12/16/26 21:37:43 Got ads: 6 public and 5 private
+12/16/26 21:37:43     Request 00001.00000: autocluster 5 (request count 1 of 1)
+12/16/26 21:37:43       Matched 1.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <[2001:db8::a]:39620?CCBID=[2001:db8::a]:39618%3faddrs%3d[2001-db8-0-0-0-0-0-a]-39618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#2&PrivNet=ep-a-private&addrs=[2001-db8-0-0-0-0-0-a]-39620&alias=ep-a.demo.invalid&noUDP&sock=startd_1_43af> slot1@ep-a.demo.invalid@host-a.invalid
+12/16/26 21:37:43       Successfully matched with slot1@ep-a.demo.invalid@host-a.invalid
+12/16/26 21:37:43     Request 00002.00000: autocluster 3 (request count 1 of 1)
+12/16/26 21:37:43       Rejected 2.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:37:43     Request 00003.00000: autocluster 1 (request count 1 of 1)
+12/16/26 21:37:43       Rejected 3.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:37:48 Got ads: 9 public and 8 private
+12/16/26 21:37:53 Got ads: 9 public and 8 private
+12/16/26 21:37:58 Got ads: 9 public and 8 private
+12/16/26 21:38:03 Got ads: 9 public and 8 private
+12/16/26 21:38:03     Request 00007.00000: autocluster 7 (request count 1 of 1)
+12/16/26 21:38:03       Rejected 7.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:38:03     Request 00008.00000: autocluster 8 (request count 1 of 1)
+12/16/26 21:38:03       Rejected 8.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:38:03     Request 00009.00000: autocluster 9 (request count 1 of 1)
+12/16/26 21:38:03       Matched 9.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <[2001:db8::a]:39620?CCBID=[2001:db8::a]:39618%3faddrs%3d[2001-db8-0-0-0-0-0-a]-39618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#2&PrivNet=ep-a-private&addrs=[2001-db8-0-0-0-0-0-a]-39620&alias=ep-a.demo.invalid&noUDP&sock=startd_1_43af> slot1@ep-a.demo.invalid@host-a.invalid
+12/16/26 21:38:03       Successfully matched with slot1@ep-a.demo.invalid@host-a.invalid
+12/16/26 21:38:03     Request 00010.00000: autocluster 10 (request count 1 of 1)
+12/16/26 21:38:03       Matched 10.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <[2001:db8::b]:39621?CCBID=[2001:db8::a]:39618%3faddrs%3d[2001-db8-0-0-0-0-0-a]-39618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=ep-b-private&addrs=[2001-db8-0-0-0-0-0-b]-39621&alias=ep-b.demo.invalid&noUDP&sock=startd_1_43af> slot1@ep-b.demo.invalid@host-b.invalid
+12/16/26 21:38:03       Successfully matched with slot1@ep-b.demo.invalid@host-b.invalid
+12/16/26 21:38:08 Got ads: 11 public and 10 private
+12/16/26 21:38:08     Request 00007.00000: autocluster 7 (request count 1 of 1)
+12/16/26 21:38:08       Rejected 7.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:38:08     Request 00008.00000: autocluster 8 (request count 1 of 1)
+12/16/26 21:38:08       Rejected 8.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:38:08     Request 00011.00000: autocluster 11 (request count 1 of 1)
+12/16/26 21:38:08       Rejected 11.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:38:13 Got ads: 11 public and 10 private
+12/16/26 21:38:18 Got ads: 11 public and 10 private
+12/16/26 21:38:23 Got ads: 11 public and 10 private
+12/16/26 21:38:28 Got ads: 11 public and 10 private
+12/16/26 21:38:34 Got ads: 11 public and 10 private
+12/16/26 21:38:39 Got ads: 11 public and 10 private
+12/16/26 21:38:44 Got ads: 11 public and 10 private
+12/16/26 21:38:49 Got ads: 10 public and 9 private
+12/16/26 21:38:54 Got ads: 10 public and 9 private
+12/16/26 21:38:59 Got ads: 9 public and 8 private
+12/16/26 21:39:04 Got ads: 8 public and 7 private
+12/16/26 21:39:09 Got ads: 8 public and 7 private
+12/16/26 21:39:14 Got ads: 8 public and 7 private
+12/16/26 21:39:19 Got ads: 6 public and 5 private
+12/16/26 21:39:24 Got ads: 6 public and 5 private
+12/16/26 21:39:29 Got ads: 6 public and 5 private
+12/16/26 21:39:34 Got ads: 6 public and 5 private
+12/16/26 21:39:39 Got ads: 6 public and 5 private
+12/16/26 21:39:44 Got ads: 6 public and 5 private
+12/16/26 21:39:49 Got ads: 6 public and 5 private
+12/16/26 21:39:54 Got ads: 6 public and 5 private
+12/16/26 21:39:59 Got ads: 6 public and 5 private
+12/16/26 21:40:04 Got ads: 6 public and 5 private
+12/16/26 21:40:09 Got ads: 6 public and 5 private
+12/16/26 21:40:14 Got ads: 6 public and 5 private
+12/16/26 21:40:19 Got ads: 6 public and 5 private
+12/16/26 21:40:24 Got ads: 6 public and 5 private
+12/16/26 21:40:29 Got ads: 6 public and 5 private
+12/16/26 21:40:34 Got ads: 4 public and 3 private
+12/16/26 21:40:39 Got ads: 4 public and 3 private
+12/16/26 21:40:44 Got ads: 3 public and 2 private
+12/16/26 21:40:47 Got ads: 3 public and 2 private
+12/16/26 21:40:47     Request 00012.00000: autocluster 15 (request count 1 of 1)
+12/16/26 21:40:47       Matched 12.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <[2001:db8::b]:39621?CCBID=[2001:db8::a]:39618%3faddrs%3d[2001-db8-0-0-0-0-0-a]-39618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#1&PrivNet=ep-b-private&addrs=[2001-db8-0-0-0-0-0-b]-39621&alias=ep-b.demo.invalid&noUDP&sock=startd_1_43af> slot1@ep-b.demo.invalid@host-b.invalid
+12/16/26 21:40:47       Successfully matched with slot1@ep-b.demo.invalid@host-b.invalid
+12/16/26 21:40:47     Request 00013.00000: autocluster 12 (request count 1 of 1)
+12/16/26 21:40:47       Matched 13.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af> preempting none <[2001:db8::a]:39620?CCBID=[2001:db8::a]:39618%3faddrs%3d[2001-db8-0-0-0-0-0-a]-39618%26alias%3dserver.demo.invalid%26noUDP%26sock%3dcollector#2&PrivNet=ep-a-private&addrs=[2001-db8-0-0-0-0-0-a]-39620&alias=ep-a.demo.invalid&noUDP&sock=startd_1_43af> slot1@ep-a.demo.invalid@host-a.invalid
+12/16/26 21:40:47       Successfully matched with slot1@ep-a.demo.invalid@host-a.invalid
+12/16/26 21:40:47     Request 00014.00000: autocluster 13 (request count 1 of 1)
+12/16/26 21:40:47       Rejected 14.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:40:47     Request 00015.00000: autocluster 14 (request count 1 of 1)
+12/16/26 21:40:47       Rejected 15.0 operator@demo.invalid <[2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=schedd_1_43af>: no match found
+12/16/26 21:40:52 Got ads: 7 public and 6 private
+12/16/26 21:40:57 Got ads: 7 public and 6 private
+12/16/26 21:41:02 Got ads: 7 public and 6 private
+12/16/26 21:41:07 Got ads: 7 public and 6 private
+12/16/26 21:41:12 Got ads: 7 public and 6 private
+12/16/26 21:41:17 Got ads: 7 public and 6 private
+12/16/26 21:41:22 Got ads: 7 public and 6 private
+12/16/26 21:41:27 Got ads: 7 public and 6 private
+12/16/26 21:41:32 Got ads: 7 public and 6 private
+12/16/26 21:41:37 Got ads: 7 public and 6 private
+12/16/26 21:41:42 Got ads: 7 public and 6 private
+12/16/26 21:41:47 Got ads: 7 public and 6 private
+12/16/26 21:41:52 Got ads: 7 public and 6 private
+12/16/26 21:41:57 Got ads: 7 public and 6 private
+12/16/26 21:42:02 Got ads: 3 public and 2 private
+
+== MasterLog (local execute node): shared port ==
+12/16/26 21:35:39 SharedPortEndpoint: waiting for connections to named socket master_1_43af
+12/16/26 21:35:39 SharedPortEndpoint: failed to open /work/condor-mixed/r2/ep-a/lock/condor/shared_port_ad: No such file or directory
+12/16/26 21:35:39 SharedPortEndpoint: did not successfully find SharedPortServer address. Will retry in 60s.
+12/16/26 21:35:39 DaemonCore: private command socket at <[2001:db8::a]:0?alias=ep-a.demo.invalid&sock=master_1_43af>
+12/16/26 21:35:39 Sock::bind failed: errno = 98 Address already in use
+12/16/26 21:35:39 Failed to listen(39620) on TCP/IPv6 command socket. Does this computer have IPv6 support?
+12/16/26 21:35:39 Warning: Failed to create IPv6 command socket for ports 39620/39620no UDP
+12/16/26 21:35:39 SharedPortEndpoint: failed to open /work/condor-mixed/r2/ep-a/lock/condor/shared_port_ad: No such file or directory
+12/16/26 21:35:49 Sock::bind failed: errno = 98 Address already in use
+12/16/26 21:35:49 Failed to listen(39620) on TCP/IPv6 command socket. Does this computer have IPv6 support?
+12/16/26 21:35:49 Warning: Failed to create IPv6 command socket for ports 39620/39620no UDP
+12/16/26 21:36:00 Sock::bind failed: errno = 98 Address already in use
+12/16/26 21:36:00 Failed to listen(39620) on TCP/IPv6 command socket. Does this computer have IPv6 support?
+12/16/26 21:36:00 Warning: Failed to create IPv6 command socket for ports 39620/39620no UDP
+12/16/26 21:36:13 Sock::bind failed: errno = 98 Address already in use
+12/16/26 21:36:13 Failed to listen(39620) on TCP/IPv6 command socket. Does this computer have IPv6 support?
+12/16/26 21:36:13 Warning: Failed to create IPv6 command socket for ports 39620/39620no UDP
+12/16/26 21:36:30 Sock::bind failed: errno = 98 Address already in use
+12/16/26 21:36:30 Failed to listen(39620) on TCP/IPv6 command socket. Does this computer have IPv6 support?
+12/16/26 21:36:30 Warning: Failed to create IPv6 command socket for ports 39620/39620no UDP
+12/16/26 21:36:39 SharedPortEndpoint: failed to open /work/condor-mixed/r2/ep-a/lock/condor/shared_port_ad: No such file or directory
+12/16/26 21:36:39 SharedPortEndpoint: did not successfully find SharedPortServer address. Will retry in 60s.
+12/16/26 21:36:55 Sock::bind failed: errno = 98 Address already in use
+12/16/26 21:36:55 Failed to listen(39620) on TCP/IPv6 command socket. Does this computer have IPv6 support?
+12/16/26 21:36:55 Warning: Failed to create IPv6 command socket for ports 39620/39620no UDP
+
+== SharedPortLog (local execute node) ==
+12/16/26 21:37:36 ** condor_shared_port (CONDOR_SHARED_PORT) STARTING UP
+12/16/26 21:37:36 ** $CondorVersion: 26.1.0 2026-11-11 BuildID: 977288 PackageID: 26.1.0-1 GitSHA: addaebc7 $
+12/16/26 21:37:36 Daemoncore: Listening at <[2001:db8::a]:39620> on TCP (ReliSock).
+12/16/26 21:37:36 CCBListener: registered with CCB server [2001:db8::a]:39618 as ccbid [2001:db8::a]:39618?addrs=[2001-db8-0-0-0-0-0-a]-39618&alias=server.demo.invalid&noUDP&sock=collector#2
+12/16/26 21:42:07 CCBListener: failed to receive message from CCB server [2001:db8::a]:39618
+12/16/26 21:42:07 CCBListener: connection to CCB server [2001:db8::a]:39618 failed; will try to reconnect in 60 seconds.

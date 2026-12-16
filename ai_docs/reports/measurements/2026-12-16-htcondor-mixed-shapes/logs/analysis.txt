@@ -1,0 +1,285 @@
+KNOBS
+NEGOTIATOR_INTERVAL=5
+NEGOTIATOR_MIN_INTERVAL=1
+NEGOTIATOR_CYCLE_DELAY=1
+CLAIM_WORKLIFE=1200
+CLAIM_PARTITIONABLE_LEFTOVERS=True
+MODIFY_REQUEST_EXPR_REQUESTCPUS=quantize(RequestCpus,{1})
+MODIFY_REQUEST_EXPR_REQUESTMEMORY=quantize(RequestMemory,{128})
+MODIFY_REQUEST_EXPR_REQUESTDISK=quantize(RequestDisk, {Target.DiskQuantum ?: 1024})
+SLOT_WEIGHT=Cpus
+ALLOW_PSLOT_PREEMPTION=Not defined: ALLOW_PSLOT_PREEMPTION
+CONSUMPTION_POLICY=false
+NEGOTIATOR_DEPTH_FIRST=false
+
+CHECKS
+ok  A-six-running statuses {'job-000001': 2, 'job-000002': 2, 'job-000003': 2, 'job-000004': 2, 'job-000005': 2, 'job-000006': 2} after 114s of polling
+ok  A-memwaiters-idle waiter statuses [1, 1] beside 3072MiB leftovers
+ok  A-fit-runs-past-waiter fit [2, 2] waiters [1, 1]
+NO  A-pslot-leftovers [('slot1@ep-a.demo.invalid@host-a.invalid', 1, 3072, 717036160), ('slot1@ep-b.demo.invalid@host-b.invalid', 1, 3072, 722201388)]
+ok  A-eight-concurrent-cpuwait-idle 8 running, cpuwait (1c/512, memory fits) status=1
+ok  B-four-concurrent-both-hosts remote hosts [('b-cpu1', 'slot1_1@ep-b.demo.invalid@host-b.invalid'), ('b-cpu2', 'slot1_1@ep-a.demo.invalid@host-a.invalid'), ('b-mem', 'slot1_2@ep-a.demo.invalid@host-a.invalid'), ('b-mid', 'slot1_2@ep-b.demo.invalid@host-b.invalid')]
+ok  all-farmd-succeeded 15/15 succeeded; workers [('p1a-cpu', 'ep-a', 1), ('p1a-mem', 'ep-a', 1), ('p1a-mid', 'ep-a', 1), ('p1b-cpu', 'ep-b', 1), ('p1b-mem', 'ep-b', 1), ('p1b-mid', 'ep-b', 1), ('p1a-memwait', 'ep-a', 1), ('p1b-memwait', 'ep-b', 1), ('p1a-fit', 'ep-a', 1), ('p1b-fit', 'ep-b', 1), ('a-cpuwait', 'ep-b', 1), ('b-cpu1', 'ep-b', 1), ('b-cpu2', 'ep-a', 1), ('b-mem', 'ep-a', 1), ('b-mid', 'ep-b', 1)]
+p1a-cpu      job-000001 cl=1 3500m/1024MiB condor={'request_cpus': '4', 'request_memory': '1024', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457064.431 end=1797457234.431 mem.max=1073741824 cpu.max=350000 100000 alloc=268435456 mem.cur=273186816 thr=4 cpu_us=35117319 throttled=4535782 ifs=lo, sock=0
+p1a-mem      job-000002 cl=2 500m/8192MiB condor={'request_cpus': '1', 'request_memory': '8192', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457064.481 end=1797457234.481 mem.max=8589934592 cpu.max=50000 100000 alloc=2147483648 mem.cur=2152255488 thr=1 cpu_us=5444449 throttled=2783252 ifs=lo, sock=0
+p1a-mid      job-000003 cl=3 1500m/4096MiB condor={'request_cpus': '2', 'request_memory': '4096', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457064.506 end=1797457234.506 mem.max=4294967296 cpu.max=150000 100000 alloc=1073741824 mem.cur=1076453376 thr=2 cpu_us=15285042 throttled=4647792 ifs=lo, sock=0
+p1b-cpu      job-000004 cl=4 3500m/1024MiB condor={'request_cpus': '4', 'request_memory': '1024', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797456953.413 end=1797457123.413 mem.max=1073741824 cpu.max=350000 100000 alloc=268435456 mem.cur=273182720 thr=4 cpu_us=35128605 throttled=3536831 ifs=lo, sock=0
+p1b-mem      job-000005 cl=5 500m/8192MiB condor={'request_cpus': '1', 'request_memory': '8192', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797456958.392 end=1797457128.392 mem.max=8589934592 cpu.max=50000 100000 alloc=2147483648 mem.cur=2152271872 thr=1 cpu_us=5422210 throttled=580848 ifs=lo, sock=0
+p1b-mid      job-000006 cl=6 1500m/4096MiB condor={'request_cpus': '2', 'request_memory': '4096', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797456958.395 end=1797457128.395 mem.max=4294967296 cpu.max=150000 100000 alloc=1073741824 mem.cur=1076461568 thr=2 cpu_us=15275066 throttled=2075980 ifs=lo, sock=0
+p1a-memwait  job-000007 cl=7 500m/4096MiB condor={'request_cpus': '1', 'request_memory': '4096', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457235.061 end=1797457243.421 mem.max=4294967296 cpu.max=50000 100000 alloc=1073741824 mem.cur=1076420608 thr=1 cpu_us=4226816 throttled=4086151 ifs=lo, sock=0
+p1b-memwait  job-000008 cl=8 500m/4096MiB condor={'request_cpus': '1', 'request_memory': '4096', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797457133.819 end=1797457142.246 mem.max=4294967296 cpu.max=50000 100000 alloc=1073741824 mem.cur=1076424704 thr=1 cpu_us=4245965 throttled=3137891 ifs=lo, sock=0
+p1a-fit      job-000009 cl=9 500m/2048MiB condor={'request_cpus': '1', 'request_memory': '2048', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457084.171 end=1797457154.172 mem.max=2147483648 cpu.max=50000 100000 alloc=536870912 mem.cur=538497024 thr=1 cpu_us=5120027 throttled=4238238 ifs=lo, sock=0
+p1b-fit      job-000010 cl=10 500m/2048MiB condor={'request_cpus': '1', 'request_memory': '2048', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797457089.095 end=1797457159.095 mem.max=2147483648 cpu.max=50000 100000 alloc=536870912 mem.cur=538505216 thr=1 cpu_us=5133783 throttled=873816 ifs=lo, sock=0
+a-cpuwait    job-000011 cl=11 500m/512MiB condor={'request_cpus': '1', 'request_memory': '512', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797457128.796 end=1797457136.826 mem.max=536870912 cpu.max=50000 100000 alloc=134217728 mem.cur=135061504 thr=1 cpu_us=4046605 throttled=3647834 ifs=lo, sock=0
+b-cpu1       job-000012 cl=12 3500m/1100MiB condor={'request_cpus': '4', 'request_memory': '1100', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797457252.528 end=1797457322.528 mem.max=1153433600 cpu.max=350000 100000 alloc=288358400 mem.cur=289611776 thr=4 cpu_us=35112346 throttled=2567052 ifs=lo, sock=0
+b-cpu2       job-000013 cl=13 3500m/1024MiB condor={'request_cpus': '4', 'request_memory': '1024', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457247.593 end=1797457317.593 mem.max=1073741824 cpu.max=350000 100000 alloc=268435456 mem.cur=269647872 thr=4 cpu_us=35136515 throttled=4157780 ifs=lo, sock=0
+b-mem        job-000014 cl=14 500m/8192MiB condor={'request_cpus': '1', 'request_memory': '8192', 'request_disk': '74752'} worker=ep-a state=succeeded att=1 start=1797457247.587 end=1797457317.588 mem.max=8589934592 cpu.max=50000 100000 alloc=2147483648 mem.cur=2152267776 thr=1 cpu_us=5432349 throttled=575878 ifs=lo, sock=0
+b-mid        job-000015 cl=15 1500m/4096MiB condor={'request_cpus': '2', 'request_memory': '4096', 'request_disk': '74752'} worker=ep-b state=succeeded att=1 start=1797457252.548 end=1797457322.548 mem.max=4294967296 cpu.max=150000 100000 alloc=1073741824 mem.cur=1076322304 thr=2 cpu_us=15273919 throttled=680257 ifs=lo, sock=0
+
+OVERLAP ['p1a-cpu', 'p1a-fit', 'p1a-mem', 'p1a-mid', 'p1b-cpu', 'p1b-fit', 'p1b-mem', 'p1b-mid']: all-running window 34.3s (last start 1797457089.1, first end 1797457123.4)
+OVERLAP ['b-cpu1', 'b-cpu2', 'b-mem', 'b-mid']: all-running window 65.0s (last start 1797457252.5, first end 1797457317.6)
+
+SNAPSHOT empty epoch=1797456948.7
+  slot1@ep-a.demo.invalid@host-a.invalid 8c/16384MiB/disk717260416 Unclaimed/Benchmarking dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 8c/16384MiB/disk722425644 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+
+SNAPSHOT A-running epoch=1797457064.8
+  slot1@ep-a.demo.invalid@host-a.invalid 8c/16384MiB/disk717260416 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 1c/3072MiB/disk722201388 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_1@ep-b.demo.invalid@host-b.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_2@ep-b.demo.invalid@host-b.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_3@ep-b.demo.invalid@host-b.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=2 req=4c/1024/74752 remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=2 req=1c/8192/74752 remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=2 req=2c/4096/74752 remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=2 req=4c/1024/74752 remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=2 req=1c/8192/74752 remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=2 req=2c/4096/74752 remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+
+SNAPSHOT A-memwaiters epoch=1797457079.9
+  slot1@ep-a.demo.invalid@host-a.invalid 1c/3072MiB/disk717036160 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 1c/3072MiB/disk722201388 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_1@ep-a.demo.invalid@host-a.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_1@ep-b.demo.invalid@host-b.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_2@ep-a.demo.invalid@host-a.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_2@ep-b.demo.invalid@host-b.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_3@ep-a.demo.invalid@host-a.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_3@ep-b.demo.invalid@host-b.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=2 req=4c/1024/74752 remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=2 req=1c/8192/74752 remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=2 req=2c/4096/74752 remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=2 req=4c/1024/74752 remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=2 req=1c/8192/74752 remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=2 req=2c/4096/74752 remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 8.0 job-000008 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+
+SNAPSHOT A-full epoch=1797457084.4
+  slot1@ep-a.demo.invalid@host-a.invalid 1c/3072MiB/disk717036160 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 1c/3072MiB/disk722201388 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_1@ep-a.demo.invalid@host-a.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_1@ep-b.demo.invalid@host-b.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_2@ep-a.demo.invalid@host-a.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_2@ep-b.demo.invalid@host-b.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_3@ep-a.demo.invalid@host-a.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_3@ep-b.demo.invalid@host-b.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=2 req=4c/1024/74752 remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=2 req=1c/8192/74752 remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=2 req=2c/4096/74752 remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=2 req=4c/1024/74752 remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=2 req=1c/8192/74752 remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=2 req=2c/4096/74752 remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 8.0 job-000008 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 9.0 job-000009 st=2 req=1c/2048/74752 remote=slot1_4@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797457080 start=1797457083
+  job 10.0 job-000010 st=2 req=1c/2048/74752 remote=slot1_4@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797457080 start=1797457083
+
+SNAPSHOT A-cpuwaiter epoch=1797457097.0
+  slot1@ep-a.demo.invalid@host-a.invalid 0c/1024MiB/disk716961408 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 0c/1024MiB/disk722126636 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_1@ep-a.demo.invalid@host-a.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_1@ep-b.demo.invalid@host-b.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_2@ep-a.demo.invalid@host-a.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_2@ep-b.demo.invalid@host-b.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_3@ep-a.demo.invalid@host-a.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_3@ep-b.demo.invalid@host-b.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_4@ep-a.demo.invalid@host-a.invalid 1c/2048MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_4@ep-b.demo.invalid@host-b.invalid 1c/2048MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=2 req=4c/1024/74752 remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=2 req=1c/8192/74752 remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=2 req=2c/4096/74752 remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=2 req=4c/1024/74752 remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=2 req=1c/8192/74752 remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=2 req=2c/4096/74752 remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 8.0 job-000008 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 9.0 job-000009 st=2 req=1c/2048/74752 remote=slot1_4@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797457080 start=1797457083
+  job 10.0 job-000010 st=2 req=1c/2048/74752 remote=slot1_4@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797457080 start=1797457083
+  job 11.0 job-000011 st=1 req=1c/512/74752 remote=None last=None starts=0 q=1797457084 start=None
+
+SNAPSHOT A-before-collect epoch=1797457101.0
+  slot1@ep-a.demo.invalid@host-a.invalid 0c/1024MiB/disk716961408 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 0c/1024MiB/disk722126636 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_1@ep-a.demo.invalid@host-a.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_1@ep-b.demo.invalid@host-b.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_2@ep-a.demo.invalid@host-a.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_2@ep-b.demo.invalid@host-b.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_3@ep-a.demo.invalid@host-a.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_3@ep-b.demo.invalid@host-b.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_4@ep-a.demo.invalid@host-a.invalid 1c/2048MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_4@ep-b.demo.invalid@host-b.invalid 1c/2048MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=2 req=4c/1024/74752 remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=2 req=1c/8192/74752 remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=2 req=2c/4096/74752 remote=slot1_3@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=2 req=4c/1024/74752 remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=2 req=1c/8192/74752 remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=2 req=2c/4096/74752 remote=slot1_3@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 8.0 job-000008 st=1 req=1c/4096/74752 remote=None last=None starts=0 q=1797457065 start=None
+  job 9.0 job-000009 st=2 req=1c/2048/74752 remote=slot1_4@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797457080 start=1797457083
+  job 10.0 job-000010 st=2 req=1c/2048/74752 remote=slot1_4@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797457080 start=1797457083
+  job 11.0 job-000011 st=1 req=1c/512/74752 remote=None last=None starts=0 q=1797457084 start=None
+
+SNAPSHOT A-done epoch=1797457244.6
+  slot1@ep-a.demo.invalid@host-a.invalid 7c/8192MiB/disk717185664 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 8c/16384MiB/disk722425644 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=4 req=2c/4096/74752 remote=None last=slot1_3@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=4 req=2c/4096/74752 remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=4 req=1c/4096/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457065 start=1797457234
+  job 8.0 job-000008 st=4 req=1c/4096/74752 remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457065 start=1797457128
+  job 9.0 job-000009 st=4 req=1c/2048/74752 remote=None last=slot1_4@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457080 start=1797457083
+  job 10.0 job-000010 st=4 req=1c/2048/74752 remote=None last=slot1_4@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457080 start=1797457083
+  job 11.0 job-000011 st=4 req=1c/512/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457084 start=1797457123
+
+SNAPSHOT B-running epoch=1797457249.7
+  slot1@ep-a.demo.invalid@host-a.invalid 3c/7168MiB/disk717110912 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 2c/11136MiB/disk722276140 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_1@ep-a.demo.invalid@host-a.invalid 4c/1024MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_1@ep-b.demo.invalid@host-b.invalid 4c/1152MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  slot1_2@ep-a.demo.invalid@host-a.invalid 1c/8192MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1_2@ep-b.demo.invalid@host-b.invalid 2c/4096MiB/disk74752 Claimed/Busy dyn=True part=None w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=4 req=2c/4096/74752 remote=None last=slot1_3@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=4 req=2c/4096/74752 remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=4 req=1c/4096/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457065 start=1797457234
+  job 8.0 job-000008 st=4 req=1c/4096/74752 remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457065 start=1797457128
+  job 9.0 job-000009 st=4 req=1c/2048/74752 remote=None last=slot1_4@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457080 start=1797457083
+  job 10.0 job-000010 st=4 req=1c/2048/74752 remote=None last=slot1_4@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457080 start=1797457083
+  job 11.0 job-000011 st=4 req=1c/512/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457084 start=1797457123
+  job 12.0 job-000012 st=2 req=4c/1100/74752 remote=slot1_1@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797457244 start=1797457247
+  job 13.0 job-000013 st=2 req=4c/1024/74752 remote=slot1_1@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797457245 start=1797457247
+  job 14.0 job-000014 st=2 req=1c/8192/74752 remote=slot1_2@ep-a.demo.invalid@host-a.invalid last=None starts=0 q=1797457245 start=1797457247
+  job 15.0 job-000015 st=2 req=2c/4096/74752 remote=slot1_2@ep-b.demo.invalid@host-b.invalid last=None starts=0 q=1797457246 start=1797457247
+
+SNAPSHOT B-done epoch=1797457323.7
+  slot1@ep-a.demo.invalid@host-a.invalid 8c/16384MiB/disk717260416 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-a@demo.invalid
+  slot1@ep-b.demo.invalid@host-b.invalid 2c/11136MiB/disk722276140 Unclaimed/Idle dyn=None part=True w=/Expr(Cpus)/ id=ep-b@demo.invalid
+  job 1.0 job-000001 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 2.0 job-000002 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 3.0 job-000003 st=4 req=2c/4096/74752 remote=None last=slot1_3@ep-a.demo.invalid@host-a.invalid starts=1 q=1797456949 start=1797457063
+  job 4.0 job-000004 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 5.0 job-000005 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 6.0 job-000006 st=4 req=2c/4096/74752 remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1 q=1797456950 start=1797456953
+  job 7.0 job-000007 st=4 req=1c/4096/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457065 start=1797457234
+  job 8.0 job-000008 st=4 req=1c/4096/74752 remote=None last=slot1_3@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457065 start=1797457128
+  job 9.0 job-000009 st=4 req=1c/2048/74752 remote=None last=slot1_4@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457080 start=1797457083
+  job 10.0 job-000010 st=4 req=1c/2048/74752 remote=None last=slot1_4@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457080 start=1797457083
+  job 11.0 job-000011 st=4 req=1c/512/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457084 start=1797457123
+  job 12.0 job-000012 st=4 req=4c/1100/74752 remote=None last=slot1_1@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457244 start=1797457247
+  job 13.0 job-000013 st=4 req=4c/1024/74752 remote=None last=slot1_1@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457245 start=1797457247
+  job 14.0 job-000014 st=4 req=1c/8192/74752 remote=None last=slot1_2@ep-a.demo.invalid@host-a.invalid starts=1 q=1797457245 start=1797457247
+  job 15.0 job-000015 st=4 req=2c/4096/74752 remote=None last=slot1_2@ep-b.demo.invalid@host-b.invalid starts=1 q=1797457246 start=1797457247
+
+QUEUE_A workers [
+ {
+  "ad": {
+   "allowed_submitters": [],
+   "can_claim": false,
+   "cpus": 8,
+   "disk_bytes": 734474665984,
+   "free_cpus": 0,
+   "free_disk_bytes": 734168481792,
+   "free_memory_bytes": 1073741824,
+   "labels": [
+    "linux",
+    "tier-internal",
+    "host-a"
+   ],
+   "memory_bytes": 17179869184,
+   "profiles": [
+    {
+     "classes": [
+      "ci"
+     ],
+     "name": "long"
+    },
+    {
+     "classes": [
+      "ci"
+     ],
+     "name": "medium"
+    },
+    {
+     "classes": [
+      "ci"
+     ],
+     "name": "quick"
+    }
+   ],
+   "running": 4,
+   "slots": 8,
+   "vetoed": false
+  },
+  "id": "ep-a",
+  "last_seen_ms": 1797457095000
+ },
+ {
+  "ad": {
+   "allowed_submitters": [],
+   "can_claim": false,
+   "cpus": 8,
+   "disk_bytes": 739763859456,
+   "free_cpus": 0,
+   "free_disk_bytes": 739457675264,
+   "free_memory_bytes": 1073741824,
+   "labels": [
+    "linux",
+    "tier-internal",
+    "host-b"
+   ],
+   "memory_bytes": 17179869184,
+   "profiles": [
+    {
+     "classes": [
+      "ci"
+     ],
+     "name": "long"
+    },
+    {
+     "classes": [
+      "ci"
+     ],
+     "name": "medium"
+    },
+    {
+     "classes": [
+      "ci"
+     ],
+     "name": "quick"
+    }
+   ],
+   "running": 4,
+   "slots": 8,
+   "vetoed": false
+  },
+  "id": "ep-b",
+  "last_seen_ms": 1797457094000
+ }
+]

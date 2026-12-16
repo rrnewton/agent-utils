@@ -8,9 +8,12 @@ idempotency, profile containment (the per-job sibling container, through
 the same executor the reference worker uses), the upload quarantine and
 CAS, and every explanation. This is a working cut with named gaps below,
 not a fleet claim: the shipped demo is one container job on a loopback
-pool, and the larger live proof is a scratch loopback run of 3
-simultaneous container jobs; two defects that run found are named
-below with what fixed them and what remains.
+pool, and the larger live proofs are scratch runs — a loopback run of 3
+simultaneous container jobs and a further one that bounded it, plus one
+disposable two-host pool with a scratch binary, cited below for exactly
+what it does and doesn't show.
+Two defects the loopback runs found are named below with what fixed them
+and what remains.
 
 ## Demo: one real container job, WAN-shaped
 
@@ -56,7 +59,24 @@ see (a same-root inflated ad, a copied exact `Name`, a real startd
 impersonator). So farmd still claims no node authentication,
 cached-image advertisement or readiness on this backend; setup
 retries are product code in 0.8.0 but fake-schedd tested only (gap 4),
-and the intended network remains unproven either way.
+and the intended network — link drops and a real NAT execute box —
+remains unproven either way, although direct two-host TCP isn't
+loopback-only any more.
+
+A disposable two-host pool on 2026-12-16
+([the mixed-shapes report](../../../ai_docs/reports/measurements/2026-12-16-htcondor-mixed-shapes/REPORT.md))
+ran 15 farmd jobs against artificial 8-CPU/16 GiB partitionable caps.
+Mixed CPU and memory vectors packed on both execute nodes at once,
+admission held jobs idle in each dimension while smaller work ran past a
+waiter, and containers kept the fractional quotas farmd asked for. The
+same run showed a shared port inside the ephemeral range hiding an
+execute node from the negotiator for 117s while farmd's queue view, which
+still doesn't fetch `MyAddress`, called it claimable. The binary was a
+scratch build off a divergent branch, not this tree's farmd: it carried a
+warm-Rank line this tree doesn't have and predated submit adoption, so
+nothing here proves current farmd, Rank, packing quality, fair share, or
+a NAT execute box. The overlaps in that report are guest lifetimes rather
+than concurrent burn, too, so they don't show saturation either.
 
 Official images for a real deployment, pin by digest never tag: base
 26.1.0-el9 manifest
@@ -225,11 +245,15 @@ own, and `queue` carries the name meanwhile.
 
 ## Gaps, in the order they will bite
 
-1. **Intended network unproven.** Loopback only — shared-port and CCB
-   reversal behaviour are proven there, on 26.1.0, and nowhere else.
-   CCB is connection reversal, not a relay (the access point must accept
-   inbound TCP, private-to-private unsupported), and link drops and a
-   real NAT execute box are the production gate.
+1. **Intended network unproven.** The shipped demo is loopback, and
+   shared-port and CCB reversal behaviour are proven there, on 26.1.0.
+   The disposable two-host scratch pool cited above spoke direct TCP
+   between hosts that could reach each other, which retires "loopback
+   only" as a blanket sentence and nothing more: no link drop and no real
+   NAT appeared in it, and its binary wasn't this tree's. CCB is
+   connection reversal, not a relay (the access point must accept inbound
+   TCP, private-to-private unsupported), and link drops and a real NAT
+   execute box stay the production gate.
 2. **Grant-before-bytes does not exist.** Declaration and bundle ride one
    schedd transfer, so the capability is spent before any CAS write, not
    before the bytes travel; the spool is pre-bounded only by `request_disk`
