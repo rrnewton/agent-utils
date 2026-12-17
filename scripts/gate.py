@@ -46,7 +46,16 @@ Ledger identity (#957 gate-ledger-true-base): head_sha, tree_sha,
 base_ref_sha and merge_base_sha are resolved at run start; base_sha is
 the merge base when known. head_at_finish names a moved head. Additive
 fields; older readers keep working. tree_sha is the working-tree hash.
-A preflight-refused row ran nothing, so its identity fields are null.
+A content-preflight refusal (#3142 gate-ledger-evidence-markers) carries
+the same identity, read from the checkout the preflight ran in before it
+ran and again after it failed, so a tree that moved mid-preflight records
+invalid instead of naming one tree. A missing local-pass marker still
+names no tree: it measured nothing. Every row also records
+payload_started, whether gate.py created the gated command's process at
+all (the containment wrapper included, since that's the boundary gate.py
+controls). Refusals and a command it couldn't spawn are false; an abort
+after the spawn is true. Rows written before #3142 haven't got the field,
+and its absence isn't false.
 
 Step logs (#2078 gate-step-logs-kept): every admitted gate gets a log
 directory outside the worktree (~/.local/state/agent-utils/gate-logs/
@@ -2662,14 +2671,20 @@ def _utc(unix: float) -> str:
     return dt.datetime.fromtimestamp(unix, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _git_rev_parse(ref: str) -> str | None:
+def _git_rev_parse(ref: str, root: Path | None = None) -> str | None:
     try:
         done = subprocess.run(
-            ["git", "rev-parse", ref], capture_output=True, text=True, timeout=10
+            ["git", "rev-parse", ref], cwd=root, capture_output=True, text=True, timeout=10
         )
         return done.stdout.strip() if done.returncode == 0 else None
     except Exception:
         return None
+
+
+def _command_base(command: list[str]) -> str | None:
+    """The ref the command names with `--base`, or None when it names none
+    (a trailing `--base` names nothing either)."""
+    return command[command.index("--base") + 1] if "--base" in command[:-1] else None
 
 
 def _alive(pid: object) -> bool:
@@ -4336,6 +4351,32 @@ def midrun_change(start: tuple[str | None, str | None],
     return "; ".join(reasons) or None
 
 
+def _identity_at_start(
+        root: Path, command: list[str],
+) -> tuple[tuple[str | None, str | None], str | None, str | None]:
+    """(tree identity, base ref SHA, merge-base SHA) for a run of `command`
+    in `root`, read before the run can move anything (#3142).
+
+    Only an explicit `--base` gives the two base SHAs, on the same terms an
+    admitted run has always recorded them: a default base gate.py guessed
+    here wouldn't be the one the command selected against. A field git
+    can't give is None, never an error, because identity is evidence beside
+    the verdict and it mustn't change the verdict."""
+    identity = _tree_identity(root)
+    base_ref = _command_base(command)
+    base_sha = _git_rev_parse(base_ref, root) if base_ref else None
+    merge_base = None
+    if identity[0] and base_sha:
+        try:
+            done = subprocess.run(
+                ["git", "merge-base", identity[0], base_sha], cwd=root,
+                capture_output=True, text=True, timeout=10)
+            merge_base = done.stdout.strip() if done.returncode == 0 else None
+        except Exception:
+            merge_base = None
+    return identity, base_sha, merge_base
+
+
 def _is_full_gate(command: list[str]) -> bool:
     """Whether `command` is a full validation gate (#1262): a validate.py
     run that is not a step-selected, list-only, or self-test invocation."""
@@ -4734,6 +4775,15 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     elif getattr(args, "skip_preflight", False):
         preflight = "skipped: --skip-preflight"
     else:
+        # #3142: the checkout the preflight is about to measure, read before
+        # the selection looks at it. run_preflight runs in _repo_root(), not
+        # in the caller's cwd, so the refusal names that checkout. A passing
+        # preflight throws this away: the admitted run reads its own identity
+        # after its queue wait, which is the tree its command actually tests.
+        preflight_started = time.time()
+        preflight_root = _repo_root()
+        preflight_identity, preflight_base, preflight_merge_base = _identity_at_start(
+            preflight_root, command)
         # $GATE_PREFLIGHT_COMMAND replaces the checks, so it needs no selection.
         steps, note = ((list(PREFLIGHT_STEPS), None) if os.environ.get("GATE_PREFLIGHT_COMMAND")
                        else preflight_selection(command))
@@ -4749,9 +4799,20 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
             for step in failed:
                 if step in PREFLIGHT_FIX_HINTS:
                     print(f"gate: preflight: {step}: {PREFLIGHT_FIX_HINTS[step]}", flush=True)
-            now_s = time.time()
-            _record_ledger(args, command, now_s, now_s, PREFLIGHT_EXIT, set(), set(failed),
-                           "FAILED", kind="preflight-refused", preflight="failed")
+            identity_at_end = _tree_identity(preflight_root)
+            # A run id of its own, so a later reader can name this refusal.
+            # It's taken here and never before the preflight: an admitted
+            # run's id is its ticket name, and ticket names are queue order,
+            # so an id taken early would jump tickets queued meanwhile.
+            _record_ledger(args, command, preflight_started, time.time(), PREFLIGHT_EXIT,
+                           set(), set(failed), "FAILED", kind="preflight-refused",
+                           preflight="failed", payload_started=False,
+                           run_id=f"{time.time_ns()}-{uuid.uuid4().hex[:8]}",
+                           identity_at_start=preflight_identity,
+                           identity_at_end=identity_at_end,
+                           base_sha_at_start=preflight_base,
+                           merge_base_sha=preflight_merge_base,
+                           invalid_reason=midrun_change(preflight_identity, identity_at_end))
             return PREFLIGHT_EXIT
         print(f"gate: preflight passed in {seconds:.0f}s ({', '.join(steps)})", flush=True)
         preflight = "passed"
@@ -4773,9 +4834,11 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
               "run `python3 scripts/validate.py --base github/main` locally first, "
               "or pass --no-local-preflight REASON (recorded in the ledger)", flush=True)
         now_s = time.time()
+        # No identity here (#3142): a missing marker measured no tree, and a
+        # row that named one would read as a verdict on it.
         _record_ledger(args, command, now_s, now_s, PREFLIGHT_EXIT, set(), set(),
                        "FAILED", kind="preflight-refused", preflight="local-preflight-missing",
-                       local_preflight="missing")
+                       local_preflight="missing", payload_started=False)
         return PREFLIGHT_EXIT
     run_id, _ = adm.enqueue(
         args.cls, command, rerun or phase_marked,
@@ -4913,18 +4976,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     print(f"gate: step logs kept in {log_dir} (recorded in the ledger, #2078)", flush=True)
     rss_peak_gib = 0.0
     # #2311: the checkout this run tests, read again when it ends.
-    identity_at_start = _tree_identity(Path.cwd())
-    base_ref = command[command.index("--base") + 1] if "--base" in command[:-1] else None
-    base_sha_at_start = _git_rev_parse(base_ref) if base_ref else None
-    merge_base_sha = None
-    if identity_at_start[0] and base_sha_at_start:
-        try:
-            done = subprocess.run(
-                ["git", "merge-base", identity_at_start[0], base_sha_at_start],
-                capture_output=True, text=True, timeout=10)
-            merge_base_sha = done.stdout.strip() if done.returncode == 0 else None
-        except Exception:
-            merge_base_sha = None
+    identity_at_start, base_sha_at_start, merge_base_sha = _identity_at_start(
+        Path.cwd(), command)
     custody = None
     try:
         for sig in _ABORT_SIGNALS:
@@ -5045,7 +5098,11 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        log_path=str(log_dir), evidence_path=evidence_path,
                        memory_peak_gib=mem_peak_gib, memory_peak_source=mem_peak_source,
                        identity_at_start=identity_at_start, identity_at_end=identity_at_end,
-                       base_sha_at_start=base_sha_at_start, merge_base_sha=merge_base_sha, invalid_reason=invalid_reason)
+                       base_sha_at_start=base_sha_at_start, merge_base_sha=merge_base_sha, invalid_reason=invalid_reason,
+                       # #3142: the process gate.py holds is the proof it
+                       # has. An abort before the spawn leaves proc None,
+                       # and so does a spawn that raised.
+                       payload_started=proc is not None)
         # #2114: say at once when nothing red is news, so the
         # coordinator can waive without a solo rerun; name expired
         # entries that matched, so they get renewed or removed. #2536: a
@@ -5253,20 +5310,21 @@ def _record_ledger(
     merge_base_sha: str | None = None,
     invalid_reason: str | None = None,
     evidence_path: str | None = None,
+    payload_started: bool = False,
 ) -> None:
     """Append one durable ledger line for the finished run (#827). Best effort:
     a ledger failure must never change the gate's own result. `queued_utc` and
     `wait_s` record the time spent in the queue before admission, which
     `started_utc` alone cannot show. `preflight` says whether the preflight
     passed or why it was skipped; a run it refused is a `preflight-refused`
-    line, which stats counts apart from gates."""
+    line, which stats counts apart from gates. Identity is only what the
+    caller measured (#3142): this writer doesn't read git itself, because a
+    checkout it found at write time isn't evidence about the run."""
 
     try:
         _known_red = known_red_decide(set(failed_steps),
                                       log_dir=Path(log_path) if log_path else None)
-        base: str | None = None
-        if "--base" in command:
-            base = command[command.index("--base") + 1]
+        base = _command_base(command)
         verdict = "aborted" if aborted else {"OK": "pass", "PASS": "pass", "PARTIAL": "partial", "FAILED": "fail", "FAIL": "fail"}.get(
             verdict_word or "", "pass" if rc == 0 else "fail"
         )
@@ -5303,13 +5361,13 @@ def _record_ledger(
             "started_utc": _utc(started),
             "finished_utc": _utc(finished),
             "base": base,
-            "base_sha": merge_base_sha or base_sha_at_start or (_git_rev_parse(base) if base else None),
+            "base_sha": merge_base_sha or base_sha_at_start,
             "base_ref_sha": base_sha_at_start,
             "merge_base_sha": merge_base_sha,
             "tree_sha": start_tree,
             "head_at_finish": end_head,
             # #2311: the head the run started on, when it was read.
-            "head_sha": start_head or _git_rev_parse("HEAD"),
+            "head_sha": start_head,
             "head_sha_at_start": start_head,
             "tree_at_start": start_tree,
             "head_sha_at_end": end_head,
@@ -5335,6 +5393,8 @@ def _record_ledger(
             "blackout_ignored": bool(getattr(args, "ignore_blackout", False)),
             "preflight": preflight,
             "local_preflight": local_preflight,
+            # #3142: whether the gated command's process ever existed.
+            "payload_started": payload_started,
             "aborted": aborted,
             "rerun": rerun_flag,
             "nested_phase": nested_phase,
