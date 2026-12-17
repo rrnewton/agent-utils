@@ -8418,7 +8418,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     ),
                     None => value.brief,
                 };
-                if !environment.is_empty() || value.slot.is_some() {
+                // A profile's own environment entries travel with the
+                // record: run-headless re-reads them from the named
+                // profile on every launch. Only an explicit --env
+                // (the no-profile path) has nowhere durable to live.
+                if (!environment.is_empty() && value.profile.is_none()) || value.slot.is_some() {
                     return Err(Failure::Usage(
                         "--env and --slot do not apply to a headless agent; pass harness options with --harness-arg".to_owned(),
                     ));
@@ -13115,6 +13119,84 @@ mod tests {
                     .contains("--resume does not apply to agentcloud"));
             }
             assert!(!fixture.root.join("registry").exists());
+        }
+    }
+
+    #[test]
+    fn a_profile_environment_starts_headless_while_explicit_env_and_slot_refuse() {
+        // #3154, found live converting a Muse lane: the headless refusal
+        // judged the merged environment, so an interactive profile's own
+        // GIT_* entries read as an explicit --env and no env-carrying
+        // profile could start headless at all (#1879 D says any existing
+        // profile can). The profile's entries have somewhere durable to
+        // live -- the record names the profile and run-headless re-reads
+        // them from it on every launch (#1412) -- while an explicit --env
+        // and a slot still don't, so those keep refusing.
+        let fixture = crate::subagents::tests::Fixture::new();
+        assert!(std::process::Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .arg(&fixture.root)
+            .status()
+            .unwrap()
+            .success());
+        fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+        let directory = fixture.root.join(".agentctl");
+        agent::create_private_directory(&directory, "test launch profiles", false, false).unwrap();
+        agent::atomic_json(
+            &directory.join("profiles.json"),
+            &json!({
+                "schema": "agentctl-profiles/v1",
+                "profiles": {"reviewer": {
+                    "harness": "muse", "mode": "interactive",
+                    "reasoning_effort": "high",
+                    "argv": ["--approval-mode=never"],
+                    "env": {"RECOVERY_MODE": "on", "GIT_AUTHOR_NAME": "probe-bot"},
+                }},
+            }),
+        )
+        .unwrap();
+        let start = |name: &str, extra: &[&str]| {
+            let mut argv: Vec<OsString> = vec![
+                "agentctl".into(),
+                "--registry".into(),
+                fixture.root.join("registry").into_os_string(),
+                "--herdr-bin=/definitely/missing/herdr".into(),
+                "start".into(),
+                name.into(),
+                "--cwd".into(),
+                fixture.root.as_os_str().to_owned(),
+                "--mode=headless".into(),
+                "--no-launch".into(),
+            ];
+            argv.extend(extra.iter().map(OsString::from));
+            run(Cli::try_parse_from(argv).unwrap(), &|_| None)
+        };
+        assert_eq!(start("worker", &["--profile=reviewer"]).unwrap(), 0);
+        let record: Value = serde_json::from_str(
+            &fs::read_to_string(fixture.root.join("registry/agents/worker/agent.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["profile"], json!("reviewer"));
+        assert_eq!(record["mode"], json!("headless"));
+        assert_eq!(record["adapter"], json!("harness-wrapper"));
+        for (name, extra) in [
+            (
+                "explicit",
+                &["--harness=muse", "--effort=high", "--env=RECOVERY_MODE=on"][..],
+            ),
+            ("slotted", &["--profile=reviewer", "--slot=x"][..]),
+        ] {
+            let Failure::Usage(message) = start(name, extra).unwrap_err() else {
+                panic!("expected usage refusal for {name}");
+            };
+            assert!(message.contains("--env and --slot"), "{name}: {message}");
+            assert!(
+                !fixture
+                    .root
+                    .join(format!("registry/agents/{name}"))
+                    .exists(),
+                "{name} left a record behind"
+            );
         }
     }
 

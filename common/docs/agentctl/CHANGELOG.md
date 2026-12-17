@@ -7,6 +7,22 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.39.2] - 2026-12-17
+
+### Fixed
+
+- An interactive launch profile carrying environment entries starts
+  headless again (#3154 headless-muse-workspace-roots). The Rust
+  start refusal judged the merged environment, so a profile's own
+  `GIT_*` entries read as an explicit `--env` and no env-carrying
+  profile could switch with `--mode headless` at all, which a timed
+  conversion of a live Muse lane hit before it could move. The
+  entries travel because the record names the profile and
+  `run-headless` re-reads them on every launch; an explicit `--env`
+  and `--slot` still refuse, a profile that declares itself headless
+  still can't carry entries in either edition, and the Python
+  turn-runner still refuses an environment its worker can't apply.
+
 ## [0.39.1] - 2026-12-17
 
 ### Fixed

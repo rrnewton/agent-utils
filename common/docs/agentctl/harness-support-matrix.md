@@ -839,6 +839,21 @@ front naming this row (#1879). The Python edition's headless workers are
 a different mechanism; see
 [The Python edition](#the-python-edition).
 
+An interactive launch profile switched with `--mode headless` carries
+its own environment entries into the wrapper (#3154
+headless-muse-workspace-roots): the record names the profile, and
+`run-headless` re-reads the entries from it on every launch (#1412),
+for Claude Code and Muse alike, since the wrapper rather than the
+adapter applies them. That hadn't worked for any env-carrying profile
+until the start refusal stopped judging the merged environment, where
+a profile's `GIT_*` entries read as an explicit `--env`. An explicit
+`--env` and `--slot` still refuse, because neither has anywhere
+durable to live on a headless record. A profile that declares itself
+headless still can't carry environment entries at all, in either
+edition and at profile load rather than at start, and the Python
+turn-runner refuses an environment outright because its worker can't
+apply one.
+
 ### Transcript reading
 
 The watcher and `status` read each harness's own transcript for the

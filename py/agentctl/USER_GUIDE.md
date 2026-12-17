@@ -5729,6 +5729,17 @@ would ask a human waits for the owner's answer (**Approvals** below) instead of
 being denied. `run-headless --no-approvals`, or `--permission-prompts none` among
 the harness arguments, denies such calls at once, logged as `permission.denied`.
 
+You can also start an existing interactive profile headless
+(`start NAME --profile PROFILE --mode headless`), environment entries and all.
+The record names the profile, so `run-headless` reads its `env` entries again
+on every launch and the harness sees the same `GIT_*` author it would have seen
+in a tab. That works for Muse too, since the wrapper applies the entries
+rather than the adapter. An explicit `--env` still refuses, because nothing
+durable would carry it past the first launch, and `--slot` refuses as it always
+did. A profile that declares itself `"mode": "headless"` can't carry `env`
+entries in either edition — profile load refuses that shape — so switch an
+interactive profile instead of writing a headless one around it.
+
 **The wrapper** (`agentctl run-headless NAME`) holds `REGISTRY/agents/NAME/headless.lock`,
 so one agent never has two harness processes. It starts Claude Code with
 `--resume SESSION` when Claude Code has a transcript for the session and with
