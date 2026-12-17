@@ -564,6 +564,22 @@ _GATE_TMP_ROOT: Path | None = None
 _GATE_TMP_ROOT_OWNED = False
 
 
+_SIBLING_MODULES: dict[str, ModuleType] = {}
+
+
+def _sibling_module(name: str) -> ModuleType:
+    if name not in _SIBLING_MODULES:
+        import importlib.util
+        path = Path(__file__).with_name(f"{name}.py")
+        spec = importlib.util.spec_from_file_location(f"agent_utils_{name}", path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        _SIBLING_MODULES[name] = module
+    return _SIBLING_MODULES[name]
+
+
 def _private_tmp() -> ModuleType:
     """The sibling private temp root helper (scripts/private_tmp.py, #2383), loaded once."""
     global _PRIVATE_TMP_MODULE
@@ -4832,6 +4848,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                        else preflight_selection(command))
         if note:
             print(note, flush=True)
+        spool_facts = {**spool_facts, "preflight_steps": list(steps)}
         passed, seconds, failed, shown = run_preflight(args.slice, steps)
         if not passed:
             print(f"gate: preflight FAILED in {seconds:.0f}s, so this run was not queued; "
@@ -4997,6 +5014,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         time.sleep(1.0)
     waited = time.time() - queued_at
     quota_cpus = host_cpu_quota_cpus()
+    spool_facts = {**spool_facts, "granted_cpus": quota_cpus}
     command, evidence_dir, spool_facts = _evidence_dir_for(command, run_id, spool_facts)
     run_command, contained = _contained_command(command, run_id, quota_cpus, args.slice)
     print(f"gate: admitted after {waited:.0f}s (class={args.cls})", flush=True)
@@ -5434,8 +5452,8 @@ def _evidence_dir_for(
     already names one keeps it. Gate.py creates the directory itself first,
     so a full or unwritable disk costs the plan rather than the gate."""
     facts = dict(facts if facts is not None else _validate_facts(command))
-    if not facts:
-        return command, None, {}
+    if facts.get("recognised_validate") is not True:
+        return command, None, facts
     named_dirs = _command_options(command, "--evidence-dir")
     if named_dirs:
         return command, Path(named_dirs[-1]).expanduser(), facts
@@ -5512,11 +5530,27 @@ def _spool_run(
         "evidence_dir": str(evidence_dir) if evidence_dir else None,
         "log_path": row.get("log_path"),
         "gate_date": _known_red_today().isoformat(),
+        "granted_cpus": (facts or {}).get("granted_cpus") or host_cpu_quota_cpus(),
+        "rescues_run_id": getattr(args, "rescues", None),
         "plan": plan,
         "plan_unavailable": plan_unavailable,
         "spool_facts": facts or {},
         "ledger_row": row,
     }
+    # The receipt builds now, before retention can take the journal and
+    # records (#3145). Cohort ids stay null: they're the sampler's frozen
+    # decision, not a fact this run knows.
+    try:
+        receipt_module = _sibling_module("validate_receipt")
+        entry["receipt"] = receipt_module.build_receipt(
+            row, venue="local", evidence_dir=evidence_dir,
+            granted_cpus=int(entry["granted_cpus"]),  # type: ignore[arg-type]
+            known_red_date=str(entry["gate_date"]),
+            rescues_run_id=getattr(args, "rescues", None))
+        entry["receipt_unavailable"] = None
+    except Exception as error:
+        entry["receipt"] = None
+        entry["receipt_unavailable"] = str(error)[:512]
     with (root / ".lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         temporary = root / f".{spool_id}.{os.getpid()}.tmp"
@@ -5723,6 +5757,7 @@ def _record_ledger(
             "exit_code": rc,
             "blackout_ignored": bool(getattr(args, "ignore_blackout", False)),
             "preflight": preflight,
+            "preflight_steps": (spool_facts or {}).get("preflight_steps"),
             "local_preflight": local_preflight,
             # #3142: whether the gated command's process ever existed.
             "payload_started": payload_started,
@@ -6830,6 +6865,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(FIFO among reruns); it still waits for running gates. "
                              "Example: gate.py --rerun -- common/bin/dagrun run --dag validation.dag.yaml "
                              "--keep-going --selected vibe-talk.check.fold-latency-browser")
+    parser.add_argument("--rescues", default=None, metavar="RUN_ID",
+                        help="the gate run this rerun rescues, recorded in the request "
+                             "spool so a rerun receipt can name its gate (#3145)")
     parser.add_argument("--slice", default=None, metavar="NAME",
                         help="run the gate's systemd scope under slice NAME (systemd-run --slice); "
                              "absent keeps the scope directly under the user slice")

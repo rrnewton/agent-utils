@@ -9,7 +9,7 @@ agrees. It's whether lanes run shapes a typed request can carry at all.
 Refusals are the product here. A command the translator can't model exactly
 becomes a counted exclusion rather than an approximation, free text becomes
 a class beside a hash, and credited kinds aren't representable: the schema
-knows shadow gates, shadow reruns, and seeded entries, so nobody can upgrade
+knows shadow gates and shadow reruns, so nobody can upgrade
 a shadow by editing a label.
 
     python3 scripts/validate_request.py report ~/.local/state/agent-utils/gate-spool
@@ -31,7 +31,7 @@ SCHEMA = "agent-utils-validate-request/v1"
 SPOOL_SCHEMA = "agent-utils-gate-spool/v1"
 INELIGIBLE_STEPS = frozenset({"cross.dagrun.live-scope"})
 RERUN_MAX_STEPS = 4
-PLAN_MAX_BYTES = 512 * 1024
+PLAN_MAX_BYTES = 1024 * 1024  # the spool cap, one range
 _TAG = re.compile(r"^[a-z0-9][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)+$")
 _SHA = re.compile(r"^[0-9a-f]{40}$")
 _BOOL_OPTIONS = {
@@ -118,6 +118,7 @@ def _common(entry: Mapping[str, object]) -> dict[str, object]:
             "wait_timeout": options.get("wait_timeout"),
             "memory_class": options.get("memory_class"),
             "memory_need_gib": options.get("memory_need_gib"),
+            "granted_cpus": entry.get("granted_cpus"),
         },
         "pinned": {
             "gate_date": entry.get("gate_date"),
@@ -216,9 +217,12 @@ def _rerun_request(entry: Mapping[str, object], command: list[str]) -> dict[str,
         raise Refusal("rerun-step-tag")
     if INELIGIBLE_STEPS & set(tags):
         raise Refusal(f"ineligible-step:{sorted(INELIGIBLE_STEPS & set(tags))[0]}")
+    if not entry.get("rescues_run_id"):
+        raise Refusal("rerun-rescues-nothing")
     request = _common(entry)
     request.update({
         "kind": "shadow-rerun",
+        "rescues_run_id": entry.get("rescues_run_id"),
         "selected_steps": tags,
         "keep_going": keep_going,
         "plan": None,
@@ -233,6 +237,8 @@ def translate(entry: Mapping[str, object]) -> dict[str, object]:
     command = _strings(entry.get("argv"))
     if not command or len(command) != len(_strings(entry.get("argv"))) or not isinstance(entry.get("argv"), list):
         raise Refusal("argv-not-strings")
+    if _dict(entry.get("ledger_row")).get("nested_phase"):
+        raise Refusal("nested-gate")
     if entry.get("kind") == "preflight-refused":
         row = _dict(entry.get("ledger_row"))
         if row.get("preflight") != "failed":

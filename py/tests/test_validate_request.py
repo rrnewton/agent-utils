@@ -67,7 +67,7 @@ def test_refusals_name_the_shape_they_cannot_carry() -> None:
 
 def test_reruns_preflight_and_free_text(tmp_path: Path) -> None:
     rerun = _entry(
-        kind="exclusive-rerun", plan=None,
+        kind="exclusive-rerun", plan=None, rescues_run_id="gate-1",
         gate_options={"class": "exclusive", "rerun": True,
                       "priority_reason": "owner asked in words"},
         argv=["/repo/common/bin/dagrun", "run", "--dag", "/repo/validation.dag.yaml",
@@ -77,7 +77,7 @@ def test_reruns_preflight_and_free_text(tmp_path: Path) -> None:
     assert "owner asked" not in json.dumps(request)
     with pytest.raises(vr.Refusal, match="unsupported-rerun-option"):
         vr.translate(_entry(
-            gate_options={"rerun": True},
+            rescues_run_id="gate-1", gate_options={"rerun": True},
             argv=["dagrun", "run", "--dag", "validation.dag.yaml",
                   "--no-profile", "--selected", "a.step"]))
 
