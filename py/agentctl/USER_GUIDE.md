@@ -3781,9 +3781,8 @@ and decide deliberately what to send to the new registration.
 ### Plan transferring a live agent to another registry (Rust edition)
 
 `transfer-registration` will move a live owned agent between registries
-without changing its token, queue, profile, or slot (#3144). What exists
-today is the first slice — admission and `--dry-run` — so the command
-plans the move and refuses the flip itself by name:
+without changing its token, queue, profile, or slot (#3144). Admission, the dry run, and the flip itself all run today, proved
+against fixture registries; rollback still refuses by name:
 
 ```sh
 agentctl --registry ~/project/.agentctl transfer-registration worker \
@@ -3804,8 +3803,12 @@ direct-report cap warnings (the cap warns rather than refusing, because
 the lane already exists), and services still referencing the agent all
 appear in the report, with anything unchecked named as such. It writes
 nothing in either registry and takes no registry, lifecycle, queue, or
-pane lock. Foreign, relay, tmux, headless, and cloud records refuse by
-name, as do a real run and `--rollback` until their slices land. The
+pane lock. A real run stages outside the active namespace, publishes under the
+pane lock, and archives the source as proof only after destination
+proof and read-back. A standing journal quiesces drains, sends, and
+lifecycle verbs, and rerunning the same command finishes a crash at
+any step. Foreign, relay, tmux, headless, and cloud records refuse by
+name, as does `--rollback` until its slice lands. The
 Python edition refuses the command with exit 2.
 
 ### Adopt an existing Herdr agent

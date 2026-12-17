@@ -205,3 +205,9 @@ queues and approving plans it couldn't bind to one moment. The
 follow-up models the whole queue, rechecks everything it judged
 before printing, walks every session selector and `name_history`,
 and keeps the journal out of its own digest.
+
+The flip followed, against fixtures only: staging, publishing under
+the pane lock, source proof after read-back, journal quiesce in both
+editions, and a crash at each step rerunning to one end state.
+Rollback, restart and revive in the destination, and the systemd
+census remain, and no live registry has run it.

@@ -17,16 +17,8 @@ use super::*;
 pub(super) const TRANSFER_SCHEMA: &str = "agentctl-transfer/v1";
 /// Directory below each registry holding transfer journals.
 pub(super) const TRANSFERS_DIRECTORY: &str = ".transfers";
-/// Queue lanes that move whole, processed history included.
-const QUEUE_LANES: [&str; 7] = [
-    "inbox",
-    "inbox.v2",
-    "inflight",
-    "processed",
-    "failed",
-    "cancel",
-    "cancelled",
-];
+/// Queue lanes that move whole, from the queue crate that writes them.
+use agent_queue::queue::DIRECTORY_NAMES as QUEUE_LANES;
 /// Per-agent files an interactive record may carry beside its queue.
 /// Anything else refuses by name: a transfer that can't carry a file
 /// whole doesn't drop it quietly.
@@ -106,6 +98,7 @@ pub(super) struct TransferJournal {
     pub created_at: f64,
     pub agent: String,
     pub token: String,
+    pub pane_id: String,
     #[serde(default)]
     pub former_tokens: Vec<String>,
     pub source: RegistryIdentity,
@@ -175,7 +168,7 @@ impl TransferJournal {
             return Err(bad("transfer_id is not 32 lowercase hexadecimal digits"));
         }
         name(&self.agent).map_err(|_| bad("agent is not an agent name"))?;
-        if self.token.is_empty() || !self.created_at.is_finite() {
+        if self.token.is_empty() || self.pane_id.is_empty() || !self.created_at.is_finite() {
             return Err(bad("token or created_at is missing"));
         }
         if self.source == self.destination {
@@ -346,9 +339,16 @@ fn known_agent_path(path: &str) -> bool {
     else {
         return false;
     };
-    QUEUE_LANES.contains(&lane)
+    (QUEUE_LANES.contains(&lane)
+        || lane
+            .strip_prefix(crate::failed_digest::ARCHIVE_PREFIX)
+            .is_some_and(|date| date.len() == 10))
         && !item.contains('/')
-        && (item.ends_with(".json") || (lane == "failed" && item.ends_with(".json.error")))
+        && (item.ends_with(".json")
+            || ((lane == agent_queue::queue::FAILED
+                || lane == agent_queue::queue::CANCELLED
+                || lane.starts_with(crate::failed_digest::ARCHIVE_PREFIX))
+                && item.ends_with(".json.error")))
         && !item.starts_with('.')
 }
 
@@ -461,7 +461,7 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                     residue.push(format!("queue/{lane}"));
                     continue;
                 }
-                if lane == ".failed-digest.lock" {
+                if lane == crate::failed_digest::DIGEST_LOCK {
                     residue.push(format!("queue/{lane}"));
                     continue;
                 }
@@ -484,7 +484,19 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                     residue.push(format!("queue/{lane}"));
                     continue;
                 }
-                if !QUEUE_LANES.contains(&lane.as_str()) {
+                let failed_archive = lane
+                    .strip_prefix(crate::failed_digest::ARCHIVE_PREFIX)
+                    .is_some_and(|date| {
+                        date.len() == 10
+                            && date.bytes().enumerate().all(|(at, b)| {
+                                if matches!(at, 4 | 7) {
+                                    b == b'-'
+                                } else {
+                                    b.is_ascii_digit()
+                                }
+                            })
+                    });
+                if !QUEUE_LANES.contains(&lane.as_str()) && !failed_archive {
                     return Err(fail(format!(
                         "transfer refused: queue/{lane} isn't a queue lane this build knows, \
                          so the transfer can't carry it whole"
@@ -502,7 +514,9 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                         continue;
                     }
                     if item.ends_with(".json.error") {
-                        if lane != "failed"
+                        if lane != agent_queue::queue::FAILED
+                            && lane != agent_queue::queue::CANCELLED
+                            && !lane.starts_with(crate::failed_digest::ARCHIVE_PREFIX)
                             || !items
                                 .iter()
                                 .any(|held| Some(held.as_str()) == item.strip_suffix(".error"))
@@ -519,7 +533,7 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                         // arriving unreadable in the destination. Failed
                         // items stay raw: quarantine kept them as they were.
                         // A tombstone isn't a message and has no text.
-                        if lane == "cancel" {
+                        if lane == agent_queue::queue::CANCEL {
                             let tombstone = agent::read_private_json(&item_path)?;
                             if tombstone["id"].as_str() != item.strip_suffix(".json")
                                 || !tombstone["cancelled_at"].is_number()
@@ -529,7 +543,7 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
                                      cancellation tombstone for its own identifier"
                                 )));
                             }
-                        } else if lane != "failed" {
+                        } else if lane != agent_queue::queue::FAILED && !failed_archive {
                             agent_queue::queue::load_message(&item_path).map_err(|error| {
                                 fail(format!(
                                     "transfer refused: queue/{lane}/{item} doesn't decode: {error}"
@@ -571,7 +585,7 @@ fn agent_manifest(directory: &Path) -> Result<(Vec<ManifestEntry>, Vec<String>)>
         else {
             continue;
         };
-        if lane == "cancel" || !item.ends_with(".json") {
+        if lane == agent_queue::queue::CANCEL || !item.ends_with(".json") {
             continue;
         }
         if let Some(held) = seen.insert(item.to_owned(), lane.to_owned()) {
@@ -993,22 +1007,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// state lock may be taken shared for the binding scan, exactly as
     /// the rename scan takes it, because no lock file is made and a
     /// writer holding it past a short retry refuses instead.
-    pub fn transfer_registration(
-        &self,
-        agent_name: &str,
-        options: &TransferOptions,
-    ) -> Result<Value> {
+    fn transfer_admission(&self, agent_name: &str, options: &TransferOptions) -> Result<Value> {
         if options.rollback.is_some() {
             return Err(refused(
                 "transfer refused: --rollback isn't implemented yet (#3144 first slice \
                  is journal, admission, and --dry-run); nothing changed",
-            ));
-        }
-        if !options.dry_run {
-            return Err(refused(
-                "transfer refused: the flip isn't implemented yet (#3144 first slice is \
-                 journal, admission, and --dry-run); run with --dry-run to see the \
-                 checked plan, and nothing has changed",
             ));
         }
         if options.managed_by.is_some() == options.clear_manager {
@@ -1518,6 +1521,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             created_at: unix_seconds(),
             agent: record.name.clone(),
             token: record.token.clone(),
+            pane_id: pane.to_owned(),
             former_tokens: record.former_tokens(),
             source: source.clone(),
             destination: destination.clone(),
@@ -1566,6 +1570,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "transfer journal doesn't round-trip through its schema",
             ));
         }
+        self.closing_recheck(&journal, other)?;
         Ok(json!({
             "dry_run": true,
             "agent": agent_name,
@@ -1616,5 +1621,448 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "systemd unit census for watchers, bridges, and timers",
             ],
         }))
+    }
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// The closing recheck: a lockless plan describes one moment only
+    /// when everything it judged still stands. Both snapshots are
+    /// taken again, so a destination record created meanwhile is in
+    /// the new list rather than invisible, and the record, manifest,
+    /// and carried state hash again to the same bytes. Anything that
+    /// moved refuses, and the operator reruns the plan.
+    pub(super) fn closing_recheck(
+        &self,
+        journal: &TransferJournal,
+        other: &ManagedAgents<'_, A>,
+    ) -> Result<()> {
+        let moved = |what: &str| {
+            refused(format!(
+                "transfer refused: {what} changed while the plan was judged; rerun the dry run"
+            ))
+        };
+        let current = self.read_record(&journal.agent)?;
+        if current.token != journal.token {
+            return Err(moved("the agent's generation"));
+        }
+        if registry_state_digest(self, &self.direct_snapshot()?)? != journal.source_state_sha256 {
+            return Err(moved("the source registry"));
+        }
+        if registry_state_digest(other, &other.direct_snapshot()?)?
+            != journal.destination_state_sha256
+        {
+            return Err(moved("the destination registry"));
+        }
+        let (manifest, _) = agent_manifest(&self.directory(&journal.agent)?)?;
+        if manifest != journal.manifest {
+            return Err(moved("the agent directory or its queue"));
+        }
+        let carried = carried_manifest(
+            Path::new(&journal.source.path),
+            Path::new(&journal.destination.path),
+            &journal.agent,
+            &journal.aliases,
+            &journal.lineage_names,
+        )?;
+        if carried != journal.carried {
+            return Err(moved("the carried progress, aliases, or lineage"));
+        }
+        Ok(())
+    }
+}
+
+std::thread_local! {
+    /// The transfer this thread is itself running, so its own journal
+    /// doesn't quiesce its own admission and designation.
+    pub(super) static TRANSFER_IN_PROGRESS: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    /// Crash injection for the flip tests, in rename's pattern.
+    pub(super) static FAIL_TRANSFER_AT: std::cell::RefCell<Option<&'static str>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn transfer_step(step: &'static str) -> Result<()> {
+    if FAIL_TRANSFER_AT.with(|at| *at.borrow()) == Some(step) {
+        return Err(fail(format!("simulated crash {step}")));
+    }
+    Ok(())
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// Refuse any of `names` while a transfer journal reserves it
+    /// (#3144): the pending journal is what makes the in-between
+    /// states safe, because drains, sends, and lifecycle verbs all
+    /// refuse the named agent until the same command finishes it.
+    pub(super) fn refuse_pending_transfer(&self, names: &[&str]) -> Result<()> {
+        let own = TRANSFER_IN_PROGRESS.with(|at| at.borrow().clone());
+        for journal in transfer_journals(&self.registry)? {
+            if own.as_deref() == Some(journal.transfer_id.as_str()) {
+                continue;
+            }
+            if names.iter().any(|name| {
+                *name == journal.agent || journal.aliases.iter().any(|alias| alias.old == *name)
+            }) {
+                return Err(fail(format!(
+                    "transfer of {:?} to {} is incomplete; rerun the same \
+                     `agentctl transfer-registration {}` command to finish it",
+                    journal.agent, journal.destination.path, journal.agent
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ensure_private(path: &Path) -> Result<()> {
+    if fs::symlink_metadata(path).is_err() {
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+            .map_err(|error| fail(format!("cannot create {}: {error}", path.display())))?;
+    }
+    agent::validate_private_directory(path, "transfer directory", false)
+}
+
+/// Copy one manifested file, verifying the bytes on both sides. A
+/// destination that already holds the exact bytes is a rerun; any
+/// other bytes are state this journal didn't create.
+fn copy_manifested(source: &Path, destination: &Path, entry: &ManifestEntry) -> Result<()> {
+    if let Ok(bytes) = fs::read(destination) {
+        if digest(&bytes) == entry.sha256 {
+            return Ok(());
+        }
+        return Err(fail(format!(
+            "transfer refused: {} already holds other bytes than the journal planned",
+            destination.display()
+        )));
+    }
+    let bytes = fs::read(source).map_err(|error| {
+        fail(format!(
+            "transfer refused: cannot read {}: {error}",
+            source.display()
+        ))
+    })?;
+    if digest(&bytes) != entry.sha256 {
+        return Err(refused(format!(
+            "transfer refused: {} changed since the journal was planned",
+            entry.path
+        )));
+    }
+    ensure_private(
+        destination
+            .parent()
+            .expect("a manifested file has a parent"),
+    )?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(destination)
+        .map_err(|error| fail(format!("cannot stage {}: {error}", destination.display())))?;
+    file.write_all(&bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| fail(format!("cannot stage {}: {error}", destination.display())))?;
+    agent::sync_directory(destination.parent().expect("parent"))
+}
+
+fn verify_manifested(directory: &Path, entries: &[ManifestEntry], skip_record: bool) -> Result<()> {
+    for entry in entries {
+        if skip_record && entry.path == "agent.json" {
+            continue;
+        }
+        let bytes = fs::read(directory.join(&entry.path)).map_err(|error| {
+            fail(format!(
+                "transfer proof failed: {} is missing: {error}",
+                entry.path
+            ))
+        })?;
+        if digest(&bytes) != entry.sha256 {
+            return Err(fail(format!(
+                "transfer proof failed: {} doesn't hash to the journal",
+                entry.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// Execute or resume one journalled transfer. The phase derives
+    /// from the journal and the hashed state standing, never from a
+    /// counter, so a crash at any step reruns to the same end state.
+    fn execute_transfer(
+        &self,
+        journal: &TransferJournal,
+        other: &ManagedAgents<'_, A>,
+    ) -> Result<Value> {
+        let agent_name = journal.agent.as_str();
+        let source = Path::new(&journal.source.path);
+        let destination = Path::new(&journal.destination.path);
+        let document = serde_json::to_value(journal)
+            .map_err(|error| fail(format!("transfer journal doesn't encode: {error}")))?;
+        // 1. The journal stands in both registries before anything moves.
+        for registry in [source, destination] {
+            let directory = registry.join(TRANSFERS_DIRECTORY);
+            ensure_private(&directory)?;
+            let path = directory.join(format!("{}.json", journal.transfer_id));
+            match agent::read_private_json(&path) {
+                Ok(held) if held == document => {}
+                Ok(_) => {
+                    return Err(fail(
+                        "transfer refused: a journal with this id holds another plan",
+                    ));
+                }
+                Err(_) => agent::atomic_json(&path, &document)?,
+            }
+        }
+        transfer_step("after-journals")?;
+
+        let staging = destination
+            .join(TRANSFERS_DIRECTORY)
+            .join(&journal.transfer_id)
+            .join("staged");
+        let staged_agent = staging.join("agent");
+        let staged_carried = staging.join("carried");
+        let source_agent = self.directory(agent_name)?;
+        let active = other.directory(agent_name)?;
+        // 2. Stage outside the active namespace, from the source while
+        // it stands. The staged record differs only in its manager edge.
+        if fs::symlink_metadata(&active).is_err() {
+            for entry in &journal.manifest {
+                copy_manifested(
+                    &source_agent.join(&entry.path),
+                    &staged_agent.join(&entry.path),
+                    entry,
+                )?;
+            }
+            let record_path = staged_agent.join("agent.json");
+            let mut record = agent::read_private_json(&record_path)?;
+            match &journal.managed_by {
+                Some(edge) => {
+                    record["managed_by"] =
+                        serde_json::to_value(edge).map_err(|error| fail(error.to_string()))?;
+                }
+                None => {
+                    record
+                        .as_object_mut()
+                        .map(|object| object.remove("managed_by"));
+                }
+            }
+            agent::atomic_json(&record_path, &record)?;
+            for entry in &journal.carried {
+                copy_manifested(
+                    &source.join(&entry.path),
+                    &staged_carried.join(&entry.path),
+                    entry,
+                )?;
+            }
+        }
+        transfer_step("after-staging")?;
+
+        // 3. Prove the destination copy before it becomes the record:
+        // every manifested byte, the record's token and edge, and the
+        // queue decoded again where it stands.
+        let proof_root = if fs::symlink_metadata(&active).is_ok() {
+            active.clone()
+        } else {
+            staged_agent.clone()
+        };
+        verify_manifested(&proof_root, &journal.manifest, true)?;
+        let staged_record: AgentRecord =
+            serde_json::from_value(agent::read_private_json(&proof_root.join("agent.json"))?)
+                .map_err(|error| {
+                    fail(format!(
+                        "transfer proof failed: the record doesn't decode: {error}"
+                    ))
+                })?;
+        if staged_record.token != journal.token || staged_record.name != agent_name {
+            return Err(fail(
+                "transfer proof failed: the staged record is another agent",
+            ));
+        }
+        let _ = agent_manifest(&proof_root)?;
+        transfer_step("after-proof")?;
+
+        // 4. Carried state first, then the agent directory by rename.
+        // The journal quiesces the name throughout, so the order is
+        // never visible as a drainable half.
+        if fs::symlink_metadata(&active).is_err() {
+            for entry in &journal.carried {
+                copy_manifested(
+                    &staged_carried.join(&entry.path),
+                    &destination.join(&entry.path),
+                    entry,
+                )?;
+            }
+            transfer_step("after-carried")?;
+            ensure_private(active.parent().expect("agents directory"))?;
+            fs::rename(&staged_agent, &active)
+                .map_err(|error| fail(format!("cannot publish the transferred agent: {error}")))?;
+            agent::sync_directory(active.parent().expect("agents directory"))?;
+        }
+        transfer_step("after-publish")?;
+
+        // 5. Read the destination back in place. Only this proof lets
+        // the source archive.
+        let read_back = other.read_record(agent_name)?;
+        if read_back.token != journal.token {
+            return Err(fail(
+                "transfer proof failed: the destination read-back is another generation",
+            ));
+        }
+        verify_manifested(&active, &journal.manifest, true)?;
+        verify_manifested(destination, &journal.carried, false)?;
+        let mut designation = json!(null);
+        if journal.as_coordinator {
+            designation = other.coordinator_set(agent_name)?;
+        }
+        transfer_step("after-designation")?;
+
+        // 6. The source becomes proof, not a second copy: the journal,
+        // the record as it stood, and no queue items at all.
+        let archive = source
+            .join("archive")
+            .join(format!("{agent_name}-transfer-{}", journal.transfer_id));
+        if fs::symlink_metadata(&source_agent).is_ok() {
+            ensure_private(&archive)?;
+            let proof = archive.join("transfer.json");
+            if fs::symlink_metadata(&proof).is_err() {
+                let record = agent::read_private_json(&source_agent.join("agent.json"))?;
+                agent::atomic_json(&archive.join("agent.json"), &record)?;
+                agent::atomic_json(&proof, &document)?;
+            }
+            transfer_step("after-archive-proof")?;
+            fs::remove_dir_all(&source_agent)
+                .map_err(|error| fail(format!("cannot retire the source agent: {error}")))?;
+            agent::sync_directory(source_agent.parent().expect("agents directory"))?;
+        }
+        for entry in &journal.carried {
+            let path = source.join(&entry.path);
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_file(&path)
+                    .map_err(|error| fail(format!("cannot retire {}: {error}", entry.path)))?;
+            }
+        }
+        transfer_step("after-source-retired")?;
+
+        // 7. The journals go last, destination first.
+        for registry in [destination, source] {
+            let directory = registry.join(TRANSFERS_DIRECTORY);
+            let staged = directory.join(&journal.transfer_id);
+            if fs::symlink_metadata(&staged).is_ok() {
+                fs::remove_dir_all(&staged)
+                    .map_err(|error| fail(format!("cannot clear staging: {error}")))?;
+            }
+            let path = directory.join(format!("{}.json", journal.transfer_id));
+            if fs::symlink_metadata(&path).is_ok() {
+                fs::remove_file(&path)
+                    .map_err(|error| fail(format!("cannot clear the transfer journal: {error}")))?;
+                agent::sync_directory(&directory)?;
+            }
+        }
+        Ok(json!({
+            "transferred": agent_name,
+            "token": journal.token,
+            "transfer_id": journal.transfer_id,
+            "source": journal.source.path,
+            "destination": journal.destination.path,
+            "archive": archive,
+            "as_coordinator": journal.as_coordinator,
+            "previous_coordinator": journal.previous_coordinator,
+            "designation": designation,
+        }))
+    }
+}
+
+impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// Transfer one live owned agent to another registry (#3144), or
+    /// plan it with `--dry-run`. The flip stages outside the active
+    /// namespace, publishes under the pane lock, and archives the
+    /// source only after destination proof and read-back; a standing
+    /// journal resumes instead of planning again.
+    pub fn transfer_registration(
+        &self,
+        agent_name: &str,
+        options: &TransferOptions,
+    ) -> Result<Value> {
+        if options.rollback.is_some() {
+            return Err(refused(
+                "transfer refused: --rollback isn't implemented yet (#3144); nothing changed",
+            ));
+        }
+        if options.dry_run {
+            return self.transfer_admission(agent_name, options);
+        }
+        name(agent_name)?;
+        let source = registry_identity(&self.registry, "source")?;
+        let destination = registry_identity(&options.to_registry, "destination")?;
+        if source == destination {
+            return Err(refused(
+                "transfer refused: source and destination are one registry",
+            ));
+        }
+        let other = ManagedAgents::new(self.client, Path::new(&destination.path))?;
+        // Locks in the global order, both registries in canonical
+        // order so opposite transfers queue instead of deadlocking:
+        // binding, lifecycle, identity, then the source queue and the
+        // pane across the flip itself.
+        let ordered: Vec<&ManagedAgents<'_, A>> = if source.path <= destination.path {
+            vec![self, &other]
+        } else {
+            vec![&other, self]
+        };
+        let mut binding = Vec::new();
+        for manager in &ordered {
+            binding.push(chat_binding_lock(&manager.registry)?);
+        }
+        let mut lifecycle = Vec::new();
+        for manager in &ordered {
+            lifecycle.push(manager.lock(agent_name)?);
+        }
+        let mut identity = Vec::new();
+        for manager in &ordered {
+            identity.push(manager.identity_lock()?);
+        }
+        let standing = transfer_journals(Path::new(&source.path))?
+            .into_iter()
+            .chain(transfer_journals(Path::new(&destination.path))?)
+            .find(|journal| journal.agent == agent_name);
+        let journal = match standing {
+            Some(journal) => {
+                if journal.source.path != source.path
+                    || journal.destination.path != destination.path
+                    || journal.as_coordinator != options.as_coordinator
+                    || journal.managed_by.as_ref().map(|edge| edge.agent.as_str())
+                        != options.managed_by.as_deref()
+                {
+                    return Err(refused(format!(
+                        "transfer refused: transfer {} for {agent_name:?} already stands \
+                         with another destination or placement; rerun the same command",
+                        journal.transfer_id
+                    )));
+                }
+                journal
+            }
+            None => {
+                // Admission under the locks, so the journal describes
+                // the state the flip is about to change.
+                let plan = self.transfer_admission(agent_name, options)?;
+                serde_json::from_value(plan["journal"].clone())
+                    .map_err(|error| fail(format!("transfer journal doesn't decode: {error}")))?
+            }
+        };
+        let queue_locks = self.queue_locks(agent_name)?;
+        let pane_lock = self.pane_lock(&journal.pane_id)?;
+        TRANSFER_IN_PROGRESS.with(|at| *at.borrow_mut() = Some(journal.transfer_id.clone()));
+        let result = self.execute_transfer(&journal, &other);
+        TRANSFER_IN_PROGRESS.with(|at| *at.borrow_mut() = None);
+        drop(pane_lock);
+        drop(queue_locks);
+        drop(identity);
+        drop(lifecycle);
+        drop(binding);
+        result
     }
 }

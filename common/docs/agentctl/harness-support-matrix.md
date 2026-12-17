@@ -105,7 +105,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
 | Team-pinned services (#3109) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (wrappers move) |
-| Transfer between registries (`transfer-registration`, #3144) | partial (dry run only) | partial (dry run only) | partial (dry run only) | none (refuses by name) | none (refuses by name) |
+| Transfer between registries (`transfer-registration`, #3144) | partial (flip, fixtures) | partial (flip, fixtures) | partial (flip, fixtures) | none (refuses by name) | none (refuses by name) |
 
 The rows below give, for each capability, the one-line truth per harness,
 the issue that tracks it, and the code that implements it. A reader who
@@ -2087,12 +2087,13 @@ env file, and the rest relaunch.
 
 ### Transfer between registries (`transfer-registration`, #3144)
 
-The first slice is admission and `--dry-run` only
-(`rs/agentctl/src/subagents/transfer.rs`): it proves the live pane,
-refuses what adoption refuses in the destination, and prints the
-exact journal the flip would publish, while a real run and
-`--rollback` refuse by name. No cell is supported yet, because no
-record moves.
+Admission, `--dry-run`, and the flip run in the Rust edition
+(`rs/agentctl/src/subagents/transfer.rs`): staging outside the
+active namespace, publishing under the pane lock, the source
+archived as proof only after destination proof and read-back, and a
+standing journal quiescing drains, sends, and lifecycle verbs in
+both editions. No cell is fully supported yet, because the proof is
+fixture registries only and rollback refuses by name.
 
 - **Claude Code, Codex, Muse**: partial — a live owned interactive
   Herdr lane plans whole, token and former proof, queue, profile,

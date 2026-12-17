@@ -11449,7 +11449,31 @@ class ManagedAgents:
             journals.append(_validate_rename_journal(value, path))
         return journals
 
+    def _refuse_pending_transfer(self, *names: str) -> None:
+        """Refuse a name a transfer journal reserves (#3144): this edition
+        can't run the flip, and it mustn't type into either side of one."""
+        directory = self.registry / ".transfers"
+        if not directory.is_dir():
+            return
+        for path in sorted(directory.glob("*.json")):
+            value = agent._read_queue_json(str(path), "transfer journal", require_private=True)
+            if not isinstance(value, dict):
+                raise AgentDeliveryError(f"invalid transfer journal: {path}")
+            journal = cast(dict[str, object], value)
+            aliases = journal.get("aliases")
+            reserved = {journal.get("agent")} | {
+                alias.get("old")
+                for alias in (aliases if isinstance(aliases, list) else [])
+                if isinstance(alias, dict)
+            }
+            if reserved & set(names):
+                raise AgentDeliveryError(
+                    f"transfer of {journal.get('agent')!r} is incomplete; rerun the same "
+                    "`agentctl transfer-registration` command with the Rust edition"
+                )
+
     def _refuse_pending_rename(self, *names: str) -> None:
+        self._refuse_pending_transfer(*names)
         from agentctl.revive import refuse_pending
         refuse_pending(self, names)
         for journal in self._rename_journals():

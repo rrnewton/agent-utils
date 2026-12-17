@@ -40,6 +40,12 @@ pub const CANCELLED: &str = "cancelled";
 pub const DELIVERY_LOCK: &str = ".delivery.lock";
 /// The lock that serializes changes to the target binding.
 pub const BINDING_LOCK: &str = ".binding.lock";
+/// Every phase and lane directory a queue may hold, in lifecycle
+/// order. Readers that must model the whole queue use this, never a
+/// list of their own.
+pub const DIRECTORY_NAMES: [&str; 7] = [
+    INBOX, INFLIGHT, PROCESSED, FAILED, INBOX_V2, CANCEL, CANCELLED,
+];
 /// The target binding, written by the first send.
 pub const TARGET_BINDING: &str = "target.json";
 /// Item field: Unix time in milliseconds after which no drainer types the item.

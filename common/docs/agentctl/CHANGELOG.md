@@ -5,6 +5,19 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.33.0] - 2026-12-16
+
+### Added
+
+- The transfer flip itself (#3144): one journal in both registries,
+  staging outside the active namespace, publishing under the pane
+  lock, and the source archived as proof only after destination
+  proof and read-back. A standing journal quiesces drains, sends,
+  and lifecycle verbs in both editions, and a crash at any step
+  reruns to one end state. Fixture registries only so far; rollback,
+  restart and revive in the destination, and the systemd census
+  still refuse or report unchecked by name.
+
 ## [0.32.1] - 2026-12-16
 
 ### Fixed

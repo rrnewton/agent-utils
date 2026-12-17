@@ -613,8 +613,7 @@ def parser() -> argparse.ArgumentParser:
                      "without changing its token, queue, profile, or slot (Rust edition only; this "
                      "edition refuses): `agentctl transfer-registration NAME --to-registry DIR "
                      "(--managed-by NAME | --clear-manager) [--as-coordinator] "
-                     "[--expected-token TOKEN] --dry-run`. The first slice is admission and "
-                     "--dry-run only, and a real run refuses by name there too.",
+                     "[--expected-token TOKEN] --dry-run`. The flip stages, publishes under the pane lock, and archives the source as proof; rollback refuses by name.",
          "agentctl transfer-registration worker --to-registry ~/other/.agentctl --clear-manager --dry-run"),
         ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
          "with whether it reached the pane, or set aside. This edition answers with `agentctl status "

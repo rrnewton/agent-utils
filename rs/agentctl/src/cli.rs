@@ -260,9 +260,9 @@ enum Commands {
         after_help = "First inspect agent.json and compute sha256sum. Use --dry-run before applying. A matching live registration is refused. An incomplete revive additionally requires its journal SHA-256; a live candidate must be pinned by pane and observed session. Archives preserve the original record, queue and revive artifacts. Rerun the same pins after an interruption; never replay the archived prompts automatically."
     )]
     RetireStaleRegistration(RetireStaleRegistration),
-    /// Plan transferring a live owned agent to another registry without changing its token, queue, profile, or slot (#3144). First slice: admission and --dry-run only, and a real run refuses by name until the flip lands
+    /// Plan transferring a live owned agent to another registry without changing its token, queue, profile, or slot (#3144). Staging, publishing under the pane lock, and source proof included; rollback refuses by name
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl transfer-registration worker --to-registry ~/other/.agentctl --managed-by lieutenant --dry-run\n  agentctl --registry ~/project/.agentctl transfer-registration worker --to-registry ~/other/.agentctl --clear-manager --as-coordinator --dry-run\n\nPlacement is explicit: exactly one of --managed-by NAME or --clear-manager, and --as-coordinator requires --clear-manager. The dry run proves the live pane, refuses what adoption refuses in the destination (duplicate pane, terminal, or session, an existing name or live alias, pending journals, unreadable neighbors, a workspace policy that doesn't match the pane's live label, a missing or different profile, an active landing hold), and prints the exact journal the flip would publish in both registries, with children left behind, cap warnings, and services still referencing the agent. It writes nothing in either registry. Without --dry-run the command refuses by name: staging, publishing under the pane lock, archiving the source as proof, and rollback aren't implemented yet."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl transfer-registration worker --to-registry ~/other/.agentctl --managed-by lieutenant --dry-run\n  agentctl --registry ~/project/.agentctl transfer-registration worker --to-registry ~/other/.agentctl --clear-manager --as-coordinator --dry-run\n\nPlacement is explicit: exactly one of --managed-by NAME or --clear-manager, and --as-coordinator requires --clear-manager. The dry run proves the live pane, refuses what adoption refuses in the destination (duplicate pane, terminal, or session, an existing name or live alias, pending journals, unreadable neighbors, a workspace policy that doesn't match the pane's live label, a missing or different profile, an active landing hold), and prints the exact journal the flip would publish in both registries, with children left behind, cap warnings, and services still referencing the agent. It writes nothing in either registry. A real run stages outside the active namespace, publishes under the pane lock, and archives the source as proof only after destination proof and read-back; a standing journal quiesces drains, sends, and lifecycle verbs, and rerunning the same command finishes a crash at any step. Rollback refuses by name until its slice lands."
     )]
     TransferRegistration(TransferRegistration),
     /// Stop an owned runtime, or safely unregister an adopted one, and archive state
@@ -2308,7 +2308,7 @@ struct TransferRegistration {
     /// Roll an earlier transfer back by its transfer id; not implemented yet, and refused by name
     #[arg(long, value_name = "TRANSFER_ID")]
     rollback: Option<String>,
-    /// Print the checked plan and journal; write nothing in either registry. The only form this slice implements
+    /// Print the checked plan and journal; write nothing in either registry.
     #[arg(long)]
     dry_run: bool,
 }
@@ -6052,7 +6052,7 @@ fn writes_registry(command: &Commands) -> bool {
         Commands::RetireStaleRegistration(value) => !value.dry_run,
         // The dry run is the only form #3144 implements, and a real
         // run refuses before touching anything.
-        Commands::TransferRegistration(_) => false,
+        Commands::TransferRegistration(value) => !value.dry_run,
         // prune-index is host-wide, like services prune: preview or apply,
         // it must not auto-migrate the caller's registry as a side effect.
         Commands::Coordinator(value) => matches!(

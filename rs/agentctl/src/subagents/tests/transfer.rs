@@ -179,18 +179,10 @@ fn transfer_dry_run_plans_the_whole_identity_and_writes_nothing() {
 }
 
 #[test]
-fn transfer_flip_and_rollback_refuse_by_name() {
+fn transfer_rollback_refuses_by_name() {
     let fixture = Fixture::new();
     fixture.start(None);
-    let mut real = options(&fixture);
-    real.dry_run = false;
-    let error = fixture
-        .manager()
-        .transfer_registration("worker", &real)
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("flip isn't implemented"), "{error}");
-    let mut rollback = options(&fixture);
+    let mut rollback = real_options(&fixture);
     rollback.rollback = Some("0123456789abcdef0123456789abcdef".to_owned());
     let error = fixture
         .manager()
@@ -1053,4 +1045,266 @@ fn transfer_journal_names_a_bound_bridge_thread() {
         .as_array()
         .unwrap()
         .is_empty());
+}
+
+#[test]
+fn transfer_closing_recheck_refuses_a_replaced_generation() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let journal: super::super::transfer::TransferJournal =
+        serde_json::from_value(plan["journal"].clone()).unwrap();
+    let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
+    fixture.manager().closing_recheck(&journal, &other).unwrap();
+    // A destination record created after the snapshot is visible now.
+    put_destination(&fixture, "late-arrival");
+    let error = fixture
+        .manager()
+        .closing_recheck(&journal, &other)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("destination registry changed"), "{error}");
+    // And a replaced generation refuses by name.
+    let path = fixture.root.join("registry/agents/worker/agent.json");
+    let mut record = agent::read_private_json(&path).unwrap();
+    record["token"] = json!("replacement-generation");
+    agent::atomic_json(&path, &record).unwrap();
+    let error = fixture
+        .manager()
+        .closing_recheck(&journal, &other)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("generation changed"), "{error}");
+}
+
+#[test]
+fn transfer_queue_keeps_failed_archives_and_cancelled_sidecars() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    agent::enqueue(&queue, "doomed", Some("doomed-one")).unwrap();
+    let failed = queue.join("failed/doomed-one.json");
+    fs::rename(queue.join("inbox/doomed-one.json"), &failed).unwrap();
+    agent_queue::queue::failed_metadata(&failed, "possibly_submitted", "cancelled").unwrap();
+    // The real acknowledgement archives it under a dated directory.
+    crate::failed_digest::ack_failed(&queue, &["doomed-one".to_owned()], false).unwrap();
+    agent::enqueue(&queue, "set aside", Some("aside-one")).unwrap();
+    let cancelled = queue.join("cancelled/aside-one.json");
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(queue.join("cancelled"))
+        .unwrap();
+    fs::rename(queue.join("inbox/aside-one.json"), &cancelled).unwrap();
+    agent_queue::queue::failed_metadata(&cancelled, "possibly_submitted", "cancelled").unwrap();
+
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options(&fixture))
+        .unwrap();
+    let paths: Vec<&str> = plan["journal"]["manifest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.contains("failed-archive-") && path.ends_with("doomed-one.json")),
+        "{paths:?}"
+    );
+    assert!(
+        paths.contains(&"queue/cancelled/aside-one.json.error"),
+        "{paths:?}"
+    );
+}
+
+fn real_options(fixture: &Fixture) -> TransferOptions {
+    let mut options = options(fixture);
+    options.dry_run = false;
+    options
+}
+
+fn assert_transferred(fixture: &Fixture, token: &str) {
+    let other = ManagedAgents::new(&fixture.client, &destination(fixture)).unwrap();
+    let record = other.load("worker").unwrap();
+    assert_eq!(record.token, token);
+    assert!(!fixture.root.join("registry/agents/worker").exists());
+    assert!(destination(fixture)
+        .join("agents/worker/queue/processed/real-one.json")
+        .exists());
+    let archive = fs::read_dir(fixture.root.join("registry/archive"))
+        .unwrap()
+        .flatten()
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("worker-transfer-")
+        })
+        .expect("source archive proof");
+    assert!(archive.path().join("transfer.json").exists());
+    assert!(
+        !archive.path().join("queue").exists(),
+        "proof, not a second queue"
+    );
+    assert!(fs::read_dir(destination(fixture).join(".transfers"))
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(true));
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+}
+
+fn live_queue(fixture: &Fixture) {
+    fixture.start(None);
+    fixture
+        .manager()
+        .send_identified(
+            "worker",
+            "real prompt",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                max_attempts: 1,
+                ..DrainOptions::default()
+            },
+            Some("real-one"),
+            None,
+        )
+        .unwrap();
+}
+
+#[test]
+fn transfer_flip_moves_the_whole_identity_and_archives_proof() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    put_destination(&fixture, "lieutenant");
+    let token = fixture.manager().load("worker").unwrap().token;
+    let mut options = real_options(&fixture);
+    options.clear_manager = false;
+    options.managed_by = Some("lieutenant".to_owned());
+    let result = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    assert_eq!(result["transferred"], "worker", "{result}");
+    assert_transferred(&fixture, &token);
+    let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
+    let record = other.load("worker").unwrap();
+    assert_eq!(
+        record
+            .edge(crate::subagents::control::MANAGED_BY)
+            .unwrap()
+            .agent,
+        "lieutenant"
+    );
+    // The destination queue drains the same processed history.
+    assert!(destination(&fixture)
+        .join("agents/worker/queue/target.json")
+        .exists());
+}
+
+#[test]
+fn transfer_crash_at_each_step_reruns_to_one_end_state() {
+    for step in [
+        "after-journals",
+        "after-staging",
+        "after-proof",
+        "after-carried",
+        "after-publish",
+        "after-designation",
+        "after-archive-proof",
+        "after-source-retired",
+    ] {
+        let fixture = Fixture::new();
+        live_queue(&fixture);
+        let token = fixture.manager().load("worker").unwrap().token;
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = Some(step));
+        let crashed = fixture
+            .manager()
+            .transfer_registration("worker", &real_options(&fixture));
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+        assert!(crashed.is_err(), "{step} must crash");
+        // While the journal stands, neither side drains or sends.
+        let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
+        for manager in [fixture.manager(), other] {
+            assert!(manager.load("worker").is_err(), "{step}: quiesced");
+        }
+        fixture
+            .manager()
+            .transfer_registration("worker", &real_options(&fixture))
+            .unwrap_or_else(|error| panic!("{step} rerun: {error}"));
+        assert_transferred(&fixture, &token);
+    }
+}
+
+#[test]
+fn transfer_coordinator_flip_designates_the_incoming_agent() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    put_destination(&fixture, "old-coordinator");
+    let token = fixture.manager().load("worker").unwrap().token;
+    let mut options = real_options(&fixture);
+    options.as_coordinator = true;
+    // Designation writes team declarations and the host index; keep
+    // both inside the fixture.
+    unsafe {
+        std::env::set_var("AGENT_TEAMS_STATE_DIR", fixture.root.join("teams-state"));
+        std::env::set_var("XDG_STATE_HOME", fixture.root.join("state"));
+    }
+    let result = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    assert_eq!(result["as_coordinator"], true, "{result}");
+    assert_transferred(&fixture, &token);
+    let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
+    assert_eq!(
+        other.designated_coordinator().unwrap().as_deref(),
+        Some("worker")
+    );
+}
+
+#[test]
+fn transfer_destination_sends_without_retyping_processed_history() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    let token = fixture.manager().load("worker").unwrap().token;
+    fixture
+        .manager()
+        .transfer_registration("worker", &real_options(&fixture))
+        .unwrap();
+    assert_transferred(&fixture, &token);
+    let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
+    // The processed identifier still suppresses its duplicate, and a
+    // fresh prompt goes through the destination queue.
+    let _ = other.send_identified(
+        "worker",
+        "real prompt",
+        DrainOptions {
+            ready_timeout: Duration::ZERO,
+            max_attempts: 1,
+            ..DrainOptions::default()
+        },
+        Some("real-one"),
+        None,
+    );
+    other
+        .send_identified(
+            "worker",
+            "after the flip",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                max_attempts: 1,
+                ..DrainOptions::default()
+            },
+            Some("real-two"),
+            None,
+        )
+        .unwrap();
+    let processed = destination(&fixture).join("agents/worker/queue/processed");
+    assert!(processed.join("real-one.json").exists());
+    assert!(processed.join("real-two.json").exists());
 }

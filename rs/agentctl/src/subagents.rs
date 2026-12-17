@@ -11240,6 +11240,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 journal.old, journal.new, journal.old, journal.new
             )));
         }
+        self.refuse_pending_transfer(names)?;
         self.refuse_pending_revive_with_stop_advice(names, recovery)
     }
 

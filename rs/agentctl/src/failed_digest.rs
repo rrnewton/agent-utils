@@ -38,6 +38,11 @@ use serde_json::{json, Value};
 /// failed entries a digest has already named. Keeping it outside `failed/`
 /// keeps the digest bookkeeping itself out of the failed listing.
 pub const SHOWN_FILE: &str = "failed-digest-shown.json";
+/// Prefix of an acknowledgement archive beside `failed/`, dated
+/// `failed-archive-<YYYY-MM-DD>/`.
+pub const ARCHIVE_PREFIX: &str = "failed-archive-";
+/// The digest lock in the queue root.
+pub const DIGEST_LOCK: &str = ".failed-digest.lock";
 /// Default age window: only filings newer than this are itemised.
 /// Older unshown filings are summarised in one line (#3034).
 pub const WINDOW_HOURS: f64 = 24.0;
@@ -578,7 +583,7 @@ fn failed_record(root: &Path, id: &str) -> Option<PathBuf> {
             entry
                 .file_name()
                 .to_string_lossy()
-                .starts_with("failed-archive-")
+                .starts_with(ARCHIVE_PREFIX)
         })
         .map(|entry| entry.path().join(&name))
         .collect();
@@ -852,7 +857,7 @@ fn record_into<'a>(state: &mut Value, filings: impl IntoIterator<Item = (&'a str
 /// work under it, because a second description on one thread would wait
 /// on itself.
 fn digest_lock(root: &Path) -> Result<fs::File, String> {
-    let lock_path = root.join(".failed-digest.lock");
+    let lock_path = root.join(DIGEST_LOCK);
     let lock = agent_queue::fsio::open_private_lock(&lock_path, "failed digest lock")
         .map_err(|error| error.to_string())?;
     agent_queue::fsio::lock_exclusive(
@@ -1498,7 +1503,7 @@ fn ack_plan(root: &Path, ids: &[String], all: bool, now: f64) -> Result<AckPlan,
     if targets.is_empty() {
         return Err("nothing to ack: name at least one failed id or --all".to_owned());
     }
-    let archive = root.join(format!("failed-archive-{}", archive_date(now)));
+    let archive = root.join(format!("{ARCHIVE_PREFIX}{}", archive_date(now)));
     for filing in &targets {
         refuse_existing(&archive.join(format!("{}.json", filing.entry.id)))?;
         refuse_existing(&archive.join(format!("{}.json.error", filing.entry.id)))?;
@@ -1867,11 +1872,7 @@ mod tests {
         let archives: Vec<_> = fs::read_dir(&root)
             .unwrap()
             .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("failed-archive-")
-            })
+            .filter(|e| e.file_name().to_string_lossy().starts_with(ARCHIVE_PREFIX))
             .collect();
         assert_eq!(archives.len(), 1);
         assert!(archives[0].path().join("msg-1.json").is_file());
@@ -2436,7 +2437,7 @@ mod tests {
             assert!(
                 names_in(&root)
                     .iter()
-                    .all(|name| !name.starts_with("failed-archive-")),
+                    .all(|name| !name.starts_with(ARCHIVE_PREFIX)),
                 "{name}"
             );
             if let Some(before) = before {
@@ -2586,7 +2587,7 @@ mod tests {
         assert!(shown_ids(&root).contains_key("msg-1"));
         let archive = names_in(&root)
             .into_iter()
-            .find(|name| name.starts_with("failed-archive-"))
+            .find(|name| name.starts_with(ARCHIVE_PREFIX))
             .expect("archive");
         file_at(&root, "msg-1", "second filing", 200.0);
         let error = ack_failed(&root, &["msg-1".to_owned()], false).expect_err("collision");
@@ -2625,7 +2626,7 @@ mod tests {
         assert!(
             names_in(&root)
                 .iter()
-                .all(|name| !name.starts_with("failed-archive-")
+                .all(|name| !name.starts_with(ARCHIVE_PREFIX)
                     && name != ".failed-digest.lock"
                     && name != ".delivery.lock"
                     && name != SHOWN_FILE),
@@ -2709,7 +2710,7 @@ mod tests {
             assert!(queue_digest_at(&root, now).is_err(), "{now}");
             assert!(pending_digest_at(&root, now).is_none(), "{now}");
         }
-        assert!(!root.join(".failed-digest.lock").exists());
+        assert!(!root.join(DIGEST_LOCK).exists());
         for name in ["write-failure", "bad-now"] {
             let _ = fs::remove_dir_all(temp_root_path(name));
         }
@@ -2728,7 +2729,7 @@ mod tests {
         agent_queue::queue::prepare(&root).unwrap();
         enable_since(&root, 1);
         file_at(&root, "msg-1", "real one", 900.0);
-        let lock_path = root.join(".failed-digest.lock");
+        let lock_path = root.join(DIGEST_LOCK);
         let held =
             agent_queue::fsio::open_private_lock(&lock_path, "test failed digest lock").unwrap();
         held.lock_exclusive().unwrap();
