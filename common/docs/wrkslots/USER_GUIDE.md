@@ -76,11 +76,24 @@ type, task and purpose, owner process identity, coordinator history, heartbeat t
    free. `--validate-complete` lets the exact live owner remove its completed validation slot, or
    lets a later participant remove it after proven owner death without waiting out the heartbeat.
    When the owner and the coordinator run in separate lineages, the owner invokes the removal
-   itself with `--owner-pid` naming its recorded owner process in its own ancestry (create's
-   self-binding rule): the coordinator is then recorded by identity, generation-rechecked under
-   the locks, without an ancestry requirement. A `--owner-pid` naming anyone but the recorded
-   owner refuses. `recover --coordinator-pid P --owner-pid O --slot SLOT` resumes that slot's
-   finish journal under the same owner proof.
+   itself:
+
+   ```sh
+   wrkslots remove SLOT --validate-complete \
+     --coordinator-pid <live-current-coordinator-pid> \
+     --owner-pid <recorded-owner-pid-in-the-invoking-ancestry> \
+     --expected-generation N
+   ```
+
+   `--coordinator-pid` isn't optional there, and the coordinator it names must still be live.
+   What `--owner-pid` changes is the ancestry requirement (create's self-binding rule): the owner
+   proves itself from the invoking lineage, while the coordinator is recorded by identity and
+   generation-rechecked under the locks, without an ancestry requirement. Dropping `--owner-pid`
+   gets the ordinary coordinator-ancestry refusal, so anything wrapping `remove` has to forward
+   the flag. The owner comparison is by process generation (pid, start ticks, boot, and host), so
+   an owner that only moved between cgroups still proves its slot (#3141). A `--owner-pid` naming
+   anyone but the recorded owner refuses. `recover --coordinator-pid P --owner-pid O --slot SLOT`
+   resumes that slot's finish journal under the same owner proof.
    Process-use, path, and Git checks still run. A newly started validation removal first records an
    identity-bound private seal, releases the registry locks for both bounded process censuses, then
    reacquires the locks and revalidates the exact seal, finish journal, owner, and ACTIVE row before deletion.

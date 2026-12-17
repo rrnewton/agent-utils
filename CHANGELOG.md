@@ -39,6 +39,7 @@ Older changes are in the git history. If your team went down, start with the
 - `accepts` shows and amends one sender's `accepts_from` kinds; show/probe expose rules (#3063 agent-teams-accepts-amend).
 
 **wrkslots**
+- wrkslots 0.15.2: a validate owner that only moved cgroups still proves its slot, because owner authority compares pid, start ticks, boot, and host while agent slots keep exact equality (#3141 wrkslots-validate-owner-cgroup).
 - wrkslots 0.15.1: a fenced custody retry proves what it deletes (#3114 distributed-dag-partitioning).
 - wrkslots 0.15.0: cache custody transfers a slot cache by journal, and a stale journal can't delete a recreated slot (#3114 distributed-dag-partitioning).
 - wrkslots 0.12.0: the Python full `doctor` proves kache store identity when opted in -- a `kache:` section plus mismatch, unverifiable, second-daemon, default-store, and grouped wrapper-without-store findings, from `/proc` and store state only, kache never invoked; off pays no scan and `--quick` names it skipped. Budget/GC, the build guard, the Rust half, and retirement remain (#3067 kache-store-identity, first slice).

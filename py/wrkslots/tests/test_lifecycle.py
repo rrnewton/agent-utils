@@ -31124,6 +31124,196 @@ def test_remove_validate_complete_owner_pid_outside_ancestry_refuses(
         terminate_process(recorded_owner)
 
 
+def _owner_recorded_before_a_cgroup_move(
+    identity: wrkslots.ProcessIdentity,
+) -> wrkslots.ProcessIdentity:
+    """The same live generation, recorded where it used to live (#3141)."""
+
+    recorded = replace(
+        identity, cgroup_path="/user.slice/recorded-before-the-move.scope"
+    )
+    assert recorded.cgroup_path != identity.cgroup_path
+    assert replace(recorded, cgroup_path=identity.cgroup_path) == identity
+    assert wrkslots._process_state(recorded)[0] == "live"
+    return recorded
+
+
+def _remove_validate_as_owner(project: Path, coordinator_pid: int) -> int:
+    return wrkslots.main(
+        [
+            "--project-root",
+            str(project),
+            "remove",
+            "slot01",
+            "--validate-complete",
+            "--coordinator-pid",
+            str(coordinator_pid),
+            "--owner-pid",
+            str(os.getpid()),
+            "--expected-generation",
+            "1",
+        ]
+    )
+
+
+def test_remove_validate_complete_owner_that_only_moved_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3141: a cgroup move doesn't strand a validate slot's live owner.
+
+    Liveness already calls the recorded generation live, and the
+    caller proves it by ancestry. Removal used to compare the whole
+    identity, cgroup path included, so it refused the one caller it
+    could prove. The coordinator pid stays required and live.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    coordinator = _spawn_sleep_process()
+    try:
+        made = create(project, slot_type="validate", branch=None)
+        assert made.returncode == 0, made.stderr
+        replace_owner(
+            project,
+            _owner_recorded_before_a_cgroup_move(
+                wrkslots._read_process_identity(os.getpid())
+            ),
+        )
+        stub_validate_batch_censuses(monkeypatch)
+
+        with pytest.raises(SystemExit) as missing:
+            wrkslots.main(
+                [
+                    "--project-root",
+                    str(project),
+                    "remove",
+                    "slot01",
+                    "--validate-complete",
+                    "--owner-pid",
+                    str(os.getpid()),
+                    "--expected-generation",
+                    "1",
+                ]
+            )
+        assert missing.value.code == 2
+        assert "--coordinator-pid" in capsys.readouterr().err
+        assert len(active_slots(project)) == 1
+
+        assert _remove_validate_as_owner(project, coordinator.pid) == 0, (
+            capsys.readouterr().err
+        )
+        assert not checkout(project, slot_type="validate").exists()
+        assert active_slots(project) == []
+    finally:
+        terminate_process(coordinator)
+
+
+def test_remove_validate_complete_refuses_a_reused_owner_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3141: generation, not the pid alone, is what the owner proves."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    coordinator = _spawn_sleep_process()
+    try:
+        made = create(project, slot_type="validate", branch=None)
+        assert made.returncode == 0, made.stderr
+        current = wrkslots._read_process_identity(os.getpid())
+        replace_owner(
+            project,
+            replace(
+                _owner_recorded_before_a_cgroup_move(current),
+                start_ticks=current.start_ticks + 1,
+            ),
+        )
+        stub_validate_batch_censuses(monkeypatch)
+
+        assert _remove_validate_as_owner(project, coordinator.pid) == 3
+        assert "not the assigned owner" in capsys.readouterr().err
+        assert checkout(project, slot_type="validate").exists()
+        assert len(active_slots(project)) == 1
+    finally:
+        terminate_process(coordinator)
+
+
+def test_recover_validate_owner_that_only_moved_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3141: the owner also resumes its interrupted removal."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    coordinator = _spawn_sleep_process()
+    try:
+        made = create(project, slot_type="validate", branch=None)
+        assert made.returncode == 0, made.stderr
+        replace_owner(
+            project,
+            _owner_recorded_before_a_cgroup_move(
+                wrkslots._read_process_identity(os.getpid())
+            ),
+        )
+        stub_validate_batch_censuses(monkeypatch)
+
+        class Interrupted(RuntimeError):
+            pass
+
+        def interrupt(point: str) -> None:
+            if point == "after-finish-journal":
+                raise Interrupted
+
+        monkeypatch.setattr(wrkslots, "_interrupt_for_test", interrupt)
+        with pytest.raises(Interrupted):
+            _remove_validate_as_owner(project, coordinator.pid)
+        monkeypatch.setattr(wrkslots, "_interrupt_for_test", lambda _point: None)
+
+        recovered = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "recover",
+                "--coordinator-pid",
+                str(coordinator.pid),
+                "--owner-pid",
+                str(os.getpid()),
+                "--slot",
+                "slot01",
+            ]
+        )
+        assert recovered == 0, capsys.readouterr().err
+        assert not checkout(project, slot_type="validate").exists()
+        assert active_slots(project) == []
+    finally:
+        terminate_process(coordinator)
+
+
+def test_agent_removal_owner_comparison_stays_exact(tmp_path: Path) -> None:
+    """#3141 widens validate slots only; an agent owner still matches exactly."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    made = create(project)
+    assert made.returncode == 0, made.stderr
+    current = wrkslots._read_process_identity(os.getpid())
+    replace_owner(project, _owner_recorded_before_a_cgroup_move(current))
+    config = wrkslots._load_config(str(project), "testhost")
+    record = wrkslots._find_record(wrkslots._load_active(config), "slot01")
+
+    with pytest.raises(wrkslots.Refusal, match="not the assigned owner"):
+        wrkslots._removal_admission(
+            config,
+            record,
+            coordinator=current,
+            retirement_candidate=None,
+            attest_agent=None,
+            never_started_agent=None,
+            attest_note=None,
+            validate_complete=False,
+            coordinator_authorized=False,
+            include_owner_consented=False,
+            handoff_writer=None,
+            agent_batch=None,
+            unlocked_refusal=None,
+            owner=current,
+        )
+
 @pytest.mark.parametrize("liveness", ["alive", "unverifiable"])
 def test_remove_refuses_registered_liveness_without_deleting(
     tmp_path: Path, liveness: str
@@ -33457,7 +33647,7 @@ def test_repair_updates_the_pre_packaging_control_symlink(tmp_path: Path) -> Non
         check=False,
     )
     assert old_command.returncode == 0, old_command.stderr
-    assert old_command.stdout.startswith("wrkslots 0.15.1\ncommit ")
+    assert old_command.stdout.startswith("wrkslots 0.15.2\ncommit ")
 
     repaired = _repair(project)
 
@@ -54369,6 +54559,41 @@ def test_remove_validate_complete_owner_retires_an_empty_bind_mount_point(
         terminate_process(coordinator)
 
 
+def test_remove_validate_complete_absent_row_owner_that_only_moved_cgroup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#3141: the absent-row route accepts the same owner generation."""
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="gone-live", agent="validate-a", branch=None, slot_type="validate")
+    assert made.returncode == 0, made.stderr
+    replace_owner(
+        project,
+        _owner_recorded_before_a_cgroup_move(
+            wrkslots._read_process_identity(os.getpid())
+        ),
+    )
+    config = wrkslots._load_config(str(project), "testhost")
+    record = wrkslots._find_record(wrkslots._load_active(config), "gone-live")
+    make_validate_row_absent(project, repository, record)
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    coordinator = _spawn_sleep_process()
+    try:
+        removed = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "gone-live",
+                "--validate-complete",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", str(record.generation),
+            ]
+        )
+        assert removed == 0, capsys.readouterr().err
+        assert active_slots(project) == []
+    finally:
+        terminate_process(coordinator)
+
+
 def test_remove_validate_complete_absent_row_refuses_non_owner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -72719,10 +72944,15 @@ def test_containing_refs_sidecar_missing_refuses_naming_digest(
 
 
 @pytest.mark.ordinary_environment
+@pytest.mark.parametrize("moved_cgroup", (False, True))
 def test_host_context_owner_proof_removes_one_validate_slot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, moved_cgroup: bool
 ) -> None:
-    """#3110: live writers prove both coordinator and recorded owner."""
+    """#3110: live writers prove both coordinator and recorded owner.
+
+    With ``moved_cgroup`` the row still names where the owner used to
+    live (#3141); the pipe writer proves the same generation.
+    """
     project, _repository, _remote = make_project(tmp_path)
     stub_validate_batch_censuses(monkeypatch)
     owner, owner_fd = start_host_context_coordinator()
@@ -72731,6 +72961,10 @@ def test_host_context_owner_proof_removes_one_validate_slot(
         made = create(project, slot_type="validate", branch=None, owner_pid=owner.pid)
         assert made.returncode == 0, made.stderr
         owner_identity = wrkslots._read_process_identity(owner.pid)
+        if moved_cgroup:
+            replace_owner(
+                project, _owner_recorded_before_a_cgroup_move(owner_identity)
+            )
         coordinator_identity = wrkslots._read_process_identity(coordinator.pid)
         set_host_context_handoff(monkeypatch, coordinator_identity, proof_fd)
         monkeypatch.setenv("WRKSLOTS_REMOVE_OWNER_START_TICKS", str(owner_identity.start_ticks))

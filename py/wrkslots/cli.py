@@ -34388,6 +34388,38 @@ def _read_process_identity(pid: int, *, proc_root: Path = Path("/proc")) -> Proc
     )
 
 
+def _same_process_generation(
+    recorded: ProcessIdentity | None, current: ProcessIdentity | None
+) -> bool:
+    """Whether two identities name one exact process generation.
+
+    The cgroup path is where the process lives, not who it is: a move
+    between cgroups does not end a process, so liveness already treats
+    a generation that differs only there as the same live process
+    (#1869). Namespace evidence stays out for the reason ProcessIdentity
+    itself gives. Validate-slot owner authority uses this comparison
+    beside live ancestry or pipe proof; every other identity check
+    keeps exact equality.
+    """
+
+    return (
+        recorded is not None
+        and current is not None
+        and (recorded.pid, recorded.start_ticks, recorded.boot_id, recorded.host_id)
+        == (current.pid, current.start_ticks, current.boot_id, current.host_id)
+    )
+
+
+def _validate_owner_matches(
+    record: ActiveRecord, identity: ProcessIdentity | None
+) -> bool:
+    """Whether ``identity`` is a validate slot's recorded owner generation."""
+
+    return record.slot_type == "validate" and _same_process_generation(
+        record.owner, identity
+    )
+
+
 def _first_seen_names(names: list[str]) -> list[str]:
     """The distinct names, in first-seen order.
 
@@ -85930,11 +85962,14 @@ def _revalidate_prepared_private_finish(
         finish.validate_complete
         and owner_state == "live"
         and (
-            current.owner == coordinator or current.owner == finish.remove_owner
+            _validate_owner_matches(current, coordinator)
+            or _validate_owner_matches(current, finish.remove_owner)
         )
     )
     if live_validate_owner:
-        if finish.remove_owner is not None and current.owner == finish.remove_owner:
+        if finish.remove_owner is not None and _validate_owner_matches(
+            current, finish.remove_owner
+        ):
             _assert_validate_owner(finish.remove_owner)
         elif handoff_writer is None:
             _assert_caller_process(coordinator, "validate owner")
@@ -86670,7 +86705,9 @@ def _removal_admission(
     owner: ProcessIdentity | None = None,
 ) -> _RemovalAdmission:
     _assert_not_held(config, record)
-    if owner is not None and record.owner != owner:
+    if owner is not None and not (
+        record.owner == owner or _validate_owner_matches(record, owner)
+    ):
         raise Refusal(
             f"--owner-pid {owner.pid} is not the assigned owner of slot "
             f"{record.slot}; only its recorded owner may invoke removal "
@@ -86681,7 +86718,10 @@ def _removal_admission(
     live_validate_owner = bool(
         validate_complete
         and owner_state == "live"
-        and (record.owner == coordinator or record.owner == owner)
+        and (
+            _validate_owner_matches(record, coordinator)
+            or _validate_owner_matches(record, owner)
+        )
     )
     owner_consent: _OwnerConsent | None = None
     owner_release: _OwnerRelease | None = None
@@ -86728,7 +86768,7 @@ def _removal_admission(
     attested_never_started: _AttestedStop | None = None
     dead_liveness_detail: str | None = None
     if live_validate_owner:
-        if owner is not None and record.owner == owner:
+        if owner is not None and _validate_owner_matches(record, owner):
             _assert_validate_owner(owner)
         elif handoff_writer is None:
             _assert_caller_process(coordinator, "validate owner")
@@ -88029,7 +88069,7 @@ def _reconcile_deleted_bind_validate_row(
         and slot_path not in _absent_storage_mount_points(config, record)
     ):
         return False
-    if owner is not None and record.owner != owner:
+    if owner is not None and not _validate_owner_matches(record, owner):
         raise Refusal(
             f"--owner-pid {owner.pid} is not the assigned owner of slot "
             f"{record.slot}; only its recorded owner may retire its "
@@ -89633,7 +89673,7 @@ def _seal_validate_batch_targets(
                     _assert_unit_proof_placement(config, record, _GitVcs())
                 _assert_not_held(config, record)
                 owner_state, owner_detail = _process_state(record.owner)
-                if owner is not None and record.owner != owner:
+                if owner is not None and not _validate_owner_matches(record, owner):
                     raise Refusal(
                         f"--owner-pid {owner.pid} is not the assigned owner "
                         f"of slot {record.slot}; only its recorded owner may "
@@ -89642,10 +89682,13 @@ def _seal_validate_batch_targets(
                 live_validate_owner = bool(
                     single_validate_complete
                     and owner_state == "live"
-                    and (record.owner == coordinator or record.owner == owner)
+                    and (
+                        _validate_owner_matches(record, coordinator)
+                        or _validate_owner_matches(record, owner)
+                    )
                 )
                 if live_validate_owner:
-                    if owner is not None and record.owner == owner:
+                    if owner is not None and _validate_owner_matches(record, owner):
                         _assert_validate_owner(owner)
                     elif handoff_writer is None:
                         _assert_caller_process(coordinator, "validate owner")
@@ -97083,7 +97126,10 @@ def _recover_finish_resume(
     if (
         processes is not None
         and processes.owner is not None
-        and current.owner != processes.owner
+        and not (
+            current.owner == processes.owner
+            or _validate_owner_matches(current, processes.owner)
+        )
     ):
         raise Refusal(
             f"--owner-pid {processes.owner.pid} is not the assigned owner "
@@ -97094,11 +97140,10 @@ def _recover_finish_resume(
         validate_complete
         and owner_state == "live"
         and (
-            current.owner == coordinator
+            _validate_owner_matches(current, coordinator)
             or (
                 processes is not None
-                and processes.owner is not None
-                and current.owner == processes.owner
+                and _validate_owner_matches(current, processes.owner)
             )
         )
     )
@@ -118838,7 +118883,7 @@ def _assert_absent_validate_owners_dead(
     current_host = _host_id()
     current_boot = _boot_id(Path("/proc"))
     for record in records:
-        if owner is not None and record.owner == owner:
+        if _validate_owner_matches(record, owner):
             # The assigned owner itself retires its absent row
             # (--owner-pid, ancestry-proven at capture): its liveness
             # is the authority, and every other absent-row check
