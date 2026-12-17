@@ -7,6 +7,20 @@ the change that earns it, with every version copy (manifests, runtime constants,
 
 ## [Unreleased]
 
+## [0.37.1] - 2026-12-17
+
+### Fixed
+
+- Headless Muse sessions get their workspace (#3154
+  headless-muse-workspace-roots). The wrapper ignored the agent's
+  directory when it opened a `muse serve` session, and the serve
+  process's own directory doesn't stand in for it, so a fresh lane ran
+  with no workspace tools while status and doctor called it healthy.
+  Canonical `workspaceRoots` now travel on `session/start` and on every
+  turn, since `session/resume` can't carry them and the turn repairs an
+  older session in place. A fresh serve session that still reports no
+  workspace is refused rather than called ready.
+
 ## [0.37.0] - 2026-12-16
 
 ### Added
