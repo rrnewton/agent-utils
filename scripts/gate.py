@@ -4592,6 +4592,7 @@ def _slot_root_problem(root: Path, *, allow: bool = False) -> str | None:
 
 
 def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
+    spool_facts = _validate_facts(command)
     try:
         windows = load_blackout_windows(getattr(args, "blackout_config", None))
         now = blackout_now()
@@ -4854,7 +4855,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
                            identity_at_end=identity_at_end,
                            base_sha_at_start=preflight_base,
                            merge_base_sha=preflight_merge_base,
-                           invalid_reason=midrun_change(preflight_identity, identity_at_end))
+                           invalid_reason=midrun_change(preflight_identity, identity_at_end),
+                           spool_facts=spool_facts)
             return PREFLIGHT_EXIT
         print(f"gate: preflight passed in {seconds:.0f}s ({', '.join(steps)})", flush=True)
         preflight = "passed"
@@ -4880,7 +4882,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         # row that named one would read as a verdict on it.
         _record_ledger(args, command, now_s, now_s, PREFLIGHT_EXIT, set(), set(),
                        "FAILED", kind="preflight-refused", preflight="local-preflight-missing",
-                       local_preflight="missing", payload_started=False)
+                       local_preflight="missing", payload_started=False, spool_facts=spool_facts)
         return PREFLIGHT_EXIT
     run_id, _ = adm.enqueue(
         args.cls, command, rerun or phase_marked,
@@ -4995,7 +4997,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
         time.sleep(1.0)
     waited = time.time() - queued_at
     quota_cpus = host_cpu_quota_cpus()
-    command, evidence_dir, spool_facts = _evidence_dir_for(command, run_id)
+    command, evidence_dir, spool_facts = _evidence_dir_for(command, run_id, spool_facts)
     run_command, contained = _contained_command(command, run_id, quota_cpus, args.slice)
     print(f"gate: admitted after {waited:.0f}s (class={args.cls})", flush=True)
     if contained:
@@ -5386,41 +5388,54 @@ def _spool_root(args: argparse.Namespace) -> Path:
     return ledger_path(getattr(args, "ledger", None)).parent / "gate-spool"
 
 
+def _validate_facts(command: list[str]) -> dict[str, object]:
+    """Whether this is this checkout's validate.py, and its effective base.
+
+    Recognition is by resolved script identity, and it runs before the
+    preflight so a refusal carries the same facts an admitted run does."""
+    script = (_repo_root() / "scripts" / "validate.py").resolve()
+    candidates = command[1:2] if command and Path(command[0]).name.startswith("python") else command[:1]
+    if not candidates or "--list" in command or "--self-test" in command:
+        return {}
+    try:
+        named = (Path.cwd() / candidates[0]).resolve()
+    except OSError:
+        return {}
+    if named != script:
+        return {}
+    base_ref = _command_base(command) or "origin/main"
+    base_sha = _git_rev_parse(base_ref, Path.cwd())
+    merge_base = None
+    if base_sha:
+        try:
+            done = subprocess.run(["git", "merge-base", "HEAD", base_sha],
+                                  cwd=Path.cwd(), capture_output=True, text=True, timeout=10)
+            merge_base = done.stdout.strip() if done.returncode == 0 else None
+        except Exception:
+            merge_base = None
+    return {
+        "recognised_validate": True,
+        "effective_base": base_ref,
+        "effective_base_ref_sha": base_sha,
+        "effective_merge_base_sha": merge_base,
+        "evidence_unavailable": None,
+        "duplicate_options": [name for name in ("--base", "--evidence-dir")
+                              if len(_command_options(command, name)) > 1],
+    }
+
+
 def _evidence_dir_for(
-        command: list[str], run_id: str,
+        command: list[str], run_id: str, facts: dict[str, object] | None = None,
 ) -> tuple[list[str], Path | None, dict[str, object]]:
     """Give a recognised validate.py command an evidence directory (#3147).
 
     Only this checkout's own validate.py qualifies, so a test's fake script
     of the same name never gains a flag it doesn't know. A command that
-    already names one keeps it, and --list or --self-test run nothing worth
-    spooling a plan for. The facts beside it name the effective base --
-    validate's own origin/main default included, resolved before the spawn
-    so the common landing shape isn't excluded for omitting --base -- and
-    why evidence wasn't appended when it couldn't be. Gate.py creates the
-    directory itself first, so a full or unwritable disk costs the plan
-    rather than the gate."""
-    script = (_repo_root() / "scripts" / "validate.py").resolve()
-    candidates = command[1:2] if command and Path(command[0]).name.startswith("python") else command[:1]
-    if not candidates or "--list" in command or "--self-test" in command:
+    already names one keeps it. Gate.py creates the directory itself first,
+    so a full or unwritable disk costs the plan rather than the gate."""
+    facts = dict(facts if facts is not None else _validate_facts(command))
+    if not facts:
         return command, None, {}
-    try:
-        named = (Path.cwd() / candidates[0]).resolve()
-    except OSError:
-        return command, None, {}
-    if named != script:
-        return command, None, {}
-    base_ref = _command_base(command) or "origin/main"
-    duplicates = [name for name in ("--base", "--evidence-dir")
-                  if len(_command_options(command, name)) > 1]
-    facts: dict[str, object] = {
-        "recognised_validate": True,
-        "effective_base": base_ref,
-        "effective_base_ref_sha": _git_rev_parse(base_ref, Path.cwd()),
-        "evidence_unavailable": None,
-        # The translator refuses these by name; argparse quietly took the last.
-        "duplicate_options": duplicates,
-    }
     named_dirs = _command_options(command, "--evidence-dir")
     if named_dirs:
         return command, Path(named_dirs[-1]).expanduser(), facts
@@ -5435,7 +5450,6 @@ def _evidence_dir_for(
         facts["evidence_unavailable"] = f"cannot-create: {error.__class__.__name__}"
         return command, None, facts
     return [*command, "--evidence-dir", str(directory)], directory, facts
-
 
 def _spool_run(
     args: argparse.Namespace, command: list[str], row: dict[str, object],
@@ -5493,6 +5507,8 @@ def _spool_run(
         "identity": {field: row.get(field) for field in (
             "head_sha", "tree_at_start", "tree_at_end", "head_sha_at_end",
             "base", "base_ref_sha", "merge_base_sha")},
+        "head_tree_sha": _git_rev_parse(f"{row.get('head_sha')}^{{tree}}", Path.cwd())
+        if row.get("head_sha") else None,
         "evidence_dir": str(evidence_dir) if evidence_dir else None,
         "log_path": row.get("log_path"),
         "gate_date": _known_red_today().isoformat(),
