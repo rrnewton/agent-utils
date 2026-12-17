@@ -33191,6 +33191,60 @@ class _GitVcs:
             raise Refusal(f"nested repository Git directory is unavailable: {admin}: {exc}") from exc
         if admin.is_symlink() or not admin.is_dir():
             raise Refusal(f"nested repository Git directory is unsafe: {admin}")
+        commondir = admin / "commondir"
+        if commondir.exists() or commondir.is_symlink():
+            # A shared submodule's checkout is a linked worktree of the
+            # primary's module repository, and its location lives in this
+            # admin directory's own gitdir link (#3179
+            # wrkslots-core-worktree-removal). The core.worktree write
+            # below must never run for it: plain `git config` writes the
+            # common config even under --git-dir=<admin>, so fencing one
+            # slot pointed every worktree of the shared module at that
+            # slot's fenced path, and deleting the fence then broke Git in
+            # each sibling with "Invalid path ... No such file or
+            # directory". A private clone has no commondir and keeps the
+            # write, which lands in its own config.
+            try:
+                named_common = _read_bounded_regular_file(
+                    commondir, "nested linked-worktree commondir",
+                    _WORKTREE_GITDIR_BYTES_LIMIT,
+                ).decode("utf-8").strip()
+            except UnicodeDecodeError as exc:
+                raise Refusal(
+                    f"nested linked-worktree commondir is not UTF-8: {commondir}"
+                ) from exc
+            common = (admin / named_common).resolve()
+            if admin.parent != common / "worktrees":
+                raise Refusal(
+                    f"nested repository {checkout} names {admin}, which is not a "
+                    f"linked-worktree directory of {common}; refusing to repair it"
+                )
+            desired = f"{os.path.realpath(git_file)}\n".encode("utf-8")
+            link = admin / "gitdir"
+            current: bytes | None = None
+            if link.exists() or link.is_symlink():
+                current = _read_bounded_regular_file(
+                    link, "nested linked-worktree gitdir", _WORKTREE_GITDIR_BYTES_LIMIT
+                )
+            if current != desired:
+                _atomic_write_bytes(link, desired)
+            # Heal a module an earlier fence already pointed at a slot:
+            # shared preparation moved the main checkout's value into
+            # config.worktree, so a core.worktree still in the common
+            # config beside that held value is pollution, not a setting
+            # anyone owns. Without the held value the shared one may be
+            # the main checkout's own, and Git ignores it for linked
+            # worktrees while the extension is off, so it stays.
+            state = _inspect_worktree_config(self, Path("/"), common)
+            if state.broken and state.held_core_worktree is not None:
+                self._run(
+                    Path("/"),
+                    ["config", "--file", str(common / "config"),
+                     "--unset", "core.worktree"],
+                )
+            if self.repository_root(checkout) != checkout.absolute():
+                raise Refusal(f"Git did not repair nested repository worktree {checkout}")
+            return
         environment = {
             key: value
             for key, value in os.environ.items()

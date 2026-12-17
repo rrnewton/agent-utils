@@ -1131,3 +1131,48 @@ def test_remove_refuses_locked_index_of_private_clone(tmp_path: Path) -> None:
 
     assert removed.returncode == 3, removed.stdout
     assert checkout(project).exists()
+
+
+def test_remove_shared_slot_leaves_git_working_in_source_and_sibling(
+    tmp_path: Path,
+) -> None:
+    """#3179 wrkslots-core-worktree-removal: fencing one shared slot must
+    not point the primary's module config at that slot.
+
+    The nested repair wrote core.worktree with plain `git config`, which
+    lands in the common config even under --git-dir=<linked admin>. The
+    fence therefore repointed every worktree of the shared module at the
+    fenced path, and deleting it broke Git in each sibling slot. The
+    existing removal test kept one slot and a private peer, so nothing
+    read the shared config or a sibling afterwards.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    add_recursive_submodules(tmp_path, project, repository)
+    update_configuration(project, share_submodules=True)
+    assert create(project).returncode == 0
+    made = create(project, slot="slot02", agent="codex-2", branch="codex/task2")
+    assert made.returncode == 0, made.stderr
+    module = _primary_module(repository)
+    def shared_core_worktree() -> str:
+        return subprocess.run(
+            ["git", "config", "--file", str(module / "config"),
+             "--get", "core.worktree"],
+            capture_output=True, text=True, check=False).stdout.strip()
+
+    assert shared_core_worktree() == ""
+    assert finish(project).returncode == 0
+    mark_owner_dead(project)
+    set_liveness(project, "dead")
+
+    removed = remove(project)
+
+    assert removed.returncode == 0, removed.stderr
+    assert not checkout(project).exists()
+    assert shared_core_worktree() == ""
+    for component in (repository / "component",
+                      checkout(project, slot="slot02") / "component"):
+        assert git(component, "status", "--porcelain").stdout == ""
+        assert git(component, "rev-parse", "--show-toplevel").stdout.strip() == str(
+            component.resolve())
+        assert git(component, "rev-parse", "HEAD").stdout.strip()

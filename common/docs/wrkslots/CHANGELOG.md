@@ -5,6 +5,12 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.17.2] - 2026-12-17
+
+### Fixed
+
+- Removing a slot with a shared submodule doesn't break Git in the sibling slots any more. The fence repair now repoints the linked worktree's own `gitdir` link instead of writing `core.worktree` into the primary's shared module config, and it clears a value an earlier fence left there where the main checkout's own value is already held beside it (#3179 wrkslots-core-worktree-removal; Python edition, since the Rust edition never repairs nested repositories).
+
 ## [0.17.1] - 2026-12-16
 
 ### Changed
