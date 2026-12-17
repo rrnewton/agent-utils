@@ -1109,6 +1109,13 @@ pub(crate) fn ensure_event_log(root: Option<&Path>, cfg: &Cfg, machine: &str) ->
     for record in &slots {
         if let Some(checkouts) = record.get("checkouts").and_then(Value::as_array) {
             for checkout in checkouts {
+                // An Eden backing lives outside the project by design
+                // (#1204); Python's loader never judges it by the Git
+                // sibling rule, so importing this registry must not
+                // refuse because one slot is Eden (#3195).
+                if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+                    continue;
+                }
                 if let Some(repository) = checkout.get("repository").and_then(Value::as_str) {
                     crate::active_state::stored_repository_parts(cfg, repository)?;
                 }

@@ -1702,7 +1702,12 @@ fn assert_record_paths(cfg: &Cfg, record: &RecordRec) -> Result<()> {
                         record.slot
                     ));
                 }
-                stored_repository_reference(cfg, &checkout.repository)?;
+                // Eden backing repos live outside the project by design
+                // (#1204), so the loader never judges one by the Git
+                // sibling rule, exactly as Python's `_assert_record_paths`
+                // doesn't. A launch judges the requested slot's backing
+                // on its own terms; loading a registry must not
+                // refuse every slot because one of them is Eden (#3195).
                 continue;
             }
         }
@@ -1745,7 +1750,11 @@ fn assert_record_paths(cfg: &Cfg, record: &RecordRec) -> Result<()> {
                 record.slot
             ));
         }
-        stored_repository_reference(cfg, &checkout.repository)?;
+        // An in-slot Eden row gets the same dispatch as an outside
+        // mount above: its backing is never a Git sibling (#3195).
+        if checkout.vcs != "eden" {
+            stored_repository_reference(cfg, &checkout.repository)?;
+        }
     }
     Ok(())
 }
@@ -2292,7 +2301,9 @@ mod eden_mount_tests {
             checkouts: vec![CheckoutRec {
                 name: "main".to_owned(),
                 path,
-                repository: "../backing-repo".to_owned(),
+                // A host backing, not a project sibling: a sibling
+                // spelling passes the Git rule and hid #3195 here.
+                repository: "/host/eden-backing/repo".to_owned(),
                 remote: "eden".to_owned(),
                 landed_ref: "refs/remotes/eden/main".to_owned(),
                 vcs: "eden".to_owned(),
@@ -2313,6 +2324,13 @@ mod eden_mount_tests {
         assert_eq!(eden_mount_path(&config, "eden-a", "agent"), mount);
         assert_record_paths(&config, &eden_record(mount.to_string_lossy().into_owned()))
             .expect("outside mount record");
+        // The in-slot row a pre-#1730 create left keeps the same host
+        // backing, and the loader must accept it the same way.
+        assert_record_paths(
+            &config,
+            &eden_record("worktrees/eden-a/checkout".to_owned()),
+        )
+        .expect("in-slot eden record");
     }
 
     #[test]

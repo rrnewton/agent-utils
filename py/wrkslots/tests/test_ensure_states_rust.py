@@ -15,6 +15,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -22,6 +23,8 @@ import pytest
 from wrkslots import cli as wrkslots_cli
 
 from wrkslots.tests.rust_binary import rust_wrkslotsd
+from wrkslots.tests.test_doctor_state_rust import _fixture
+from wrkslots.tests.test_shell_command_cli_rust import _eden_beside, _upstream
 
 
 AU_ROOT = Path(__file__).resolve().parents[3]
@@ -235,4 +238,29 @@ def test_ensure_states_is_idempotent(tmp_path: Path) -> None:
     assert before == after
     config = wrkslots_cli._load_config(str(oracle_root), None)
     wrkslots_cli._ensure_state_shard(config)
+    _assert_same_registry(rust_root, oracle_root)
+
+
+def test_ensure_states_imports_a_registry_holding_an_eden_slot(tmp_path: Path) -> None:
+    # #3195 agentctl-eden-slot-launch: the import walk judged an Eden
+    # host backing by the Git sibling rule, so a registry with one
+    # Eden slot couldn't gain an event log in Rust at all.
+    rust_root, oracle_root = _run_pair(tmp_path, "neither")
+    _upstream(tmp_path)
+    _fixture(rust_root)
+    _eden_beside(rust_root, tmp_path)
+    control = rust_root / "worktrees"
+    for path in control.iterdir():
+        if path.name.startswith(("HOLD.", "ACTIVE.node-a.journal")) or ".tmp." in path.name:
+            path.unlink()
+    for path in (control / "EVENTS.node-a").iterdir():
+        path.unlink()
+    shutil.copy(rust_root / ".wrkslots.yml", oracle_root / ".wrkslots.yml")
+    for name in ("ACTIVE.node-a.json", "ARCHIVED.node-a.json"):
+        shutil.copy(control / name, oracle_root / "worktrees" / name)
+    (oracle_root / "worktrees" / "eden-a" / ".eden-state").mkdir(parents=True)
+    config = wrkslots_cli._load_config(str(oracle_root), None)
+    wrkslots_cli._ensure_state_shard(config)
+    result = _rust(rust_root)
+    assert result.returncode == 0, result.stderr
     _assert_same_registry(rust_root, oracle_root)

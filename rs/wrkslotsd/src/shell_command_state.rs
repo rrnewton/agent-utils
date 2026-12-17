@@ -251,9 +251,17 @@ pub(crate) fn shell_command_cli(
         let slots = active_slots(root, &cfg, &selected)?;
         // The Python loader resolves every record's source repository
         // while loading (its absence refuses before the slot lookup).
+        // An Eden backing isn't one of them: it lives outside the
+        // project by design (#1204), so judging it by the Git sibling
+        // rule refused every slot's launch once one slot was Eden
+        // (#3195). The event fold splices records the snapshot loader
+        // never rechecked, so this walk needs its own dispatch.
         for record in &slots {
             if let Some(checkouts) = record.get("checkouts").and_then(Value::as_array) {
                 for checkout in checkouts {
+                    if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+                        continue;
+                    }
                     if let Some(repository) = checkout.get("repository").and_then(Value::as_str) {
                         crate::finish_write::stored_repository_path(&cfg, repository)?;
                     }

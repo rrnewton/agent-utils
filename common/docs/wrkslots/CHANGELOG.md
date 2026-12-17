@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.15.3] - 2026-12-16
+
+### Fixed
+
+- One Eden slot no longer poisons the Rust registry loader
+  (#3195 agentctl-eden-slot-launch). The snapshot loader, the
+  `shell-command` walk, and the event-log import all judged an Eden
+  host backing by the Git sibling rule, although that backing lives
+  outside the project by design and Python's loader never applies
+  the rule to it. All three dispatch on `vcs` now, so a Git slot
+  beside an Eden slot launches again and a registry holding one can
+  gain an event log.
 ## [0.15.2] - 2026-12-16
 
 ### Fixed

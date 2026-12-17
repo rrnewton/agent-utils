@@ -14,6 +14,7 @@ follows the Python edition either way.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
@@ -134,6 +135,65 @@ def test_shell_command_missing_repository_refuses_in_both(tmp_path: Path) -> Non
     assert rust_result.returncode != 0
     core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ")
     assert core in rust_result.stderr, rust_result.stderr
+
+
+def _eden_beside(root: Path, tmp_path: Path) -> None:
+    """Add an Eden slot with a host backing, as create records one (#3195).
+
+    The backing sits outside the project and is no direct sibling of
+    it, which is exactly the shape the Git stored-repository rule
+    refuses. The mount and backing are ordinary directories: nothing
+    in `shell-command` calls Eden.
+    """
+    mount_root = tmp_path / "eden-mounts"
+    mount = mount_root / "agent" / "eden-a"
+    mount.mkdir(parents=True)
+    backing = tmp_path / "host-backing" / "eden-backing"
+    backing.mkdir(parents=True)
+    (root / "worktrees" / "eden-a" / ".eden-state").mkdir(parents=True)
+    config = root / ".wrkslots.yml"
+    config.write_text(config.read_text() + f"eden_mount_root: {mount_root}\n")
+    active_path = root / "worktrees" / "ACTIVE.node-a.json"
+    active = cast(dict[str, object], json.loads(active_path.read_text()))
+    slots = cast(list[dict[str, object]], active["slots"])
+    record = copy.deepcopy(slots[0])
+    record["slot"] = "eden-a"
+    record["agent"] = "agent-eden"
+    record["checkouts"] = [
+        {
+            "name": "main",
+            "path": str(mount),
+            "repository": str(backing),
+            "branch": "eden",
+            "start_point": "a" * 40,
+            "remote": "eden",
+            "remote_url_sha256": "b" * 64,
+            "landed_ref": "refs/remotes/eden/main",
+            "head": "a" * 40,
+            "containing_remote_refs": [],
+            "vcs": "eden",
+        }
+    ]
+    slots.append(record)
+    active_path.write_text(json.dumps(active))
+
+
+def test_shell_command_eden_backing_does_not_poison_a_git_slot(tmp_path: Path) -> None:
+    # #3195 agentctl-eden-slot-launch: Python's loader never judges an
+    # Eden backing by the Git sibling rule. Rust's loader and its
+    # shell-command walk both did, so one Eden slot in the registry
+    # refused every other slot's launch.
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    _eden_beside(root, tmp_path)
+    for slot in ("slot-a", "eden-a"):
+        python_result, rust_result = _both(root, slot, "--format", "json")
+        assert "direct sibling" not in rust_result.stderr, (slot, rust_result.stderr)
+        if python_result.returncode != 0:
+            continue
+        assert rust_result.returncode == 0, (slot, rust_result.stderr)
+        assert json.loads(rust_result.stdout) == json.loads(python_result.stdout)
 
 
 def test_shell_command_refusals_match_python(tmp_path: Path) -> None:
