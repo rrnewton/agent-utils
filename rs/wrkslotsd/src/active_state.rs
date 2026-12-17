@@ -103,6 +103,16 @@ impl Cfg {
     /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
     /// `_slot_build_cache_root`. None when the feature is off.
     pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
+        Some(
+            self.build_cache_base()?
+                .join(self.build_cache_project_slug())
+                .join(slot),
+        )
+    }
+
+    /// Base for per-slot build cache roots, mirroring Python
+    /// `_build_cache_base`. None when the feature is off.
+    pub(crate) fn build_cache_base(&self) -> Option<PathBuf> {
         // "none" is the explicit rollback switch (#2946).
         if self.build_cache_root.as_deref() == Some(Path::new("none")) {
             return None;
@@ -142,7 +152,7 @@ impl Cfg {
                 }
             },
         };
-        Some(base.join(self.build_cache_project_slug()).join(slot))
+        Some(base)
     }
 
     /// The GIT_SSH_COMMAND for `remote`, or None when none is declared.
@@ -168,6 +178,169 @@ impl Cfg {
             })
             .collect()
     }
+}
+
+struct BuildCacheAdmission {
+    new_step_floor_bytes: i64,
+    pause_floor_bytes: i64,
+    hard_stop_floor_bytes: i64,
+    agent_reservation_bytes: i64,
+    validate_reservation_bytes: i64,
+}
+
+/// The admission section of a configuration payload, checked again
+/// here rather than trusted. Callers are supposed to pass the payload
+/// `load_config_with_sha` validated, but a missing or malformed floor
+/// must refuse, never default to zero and admit everything.
+fn build_cache_admission(config: &Value) -> Result<Option<BuildCacheAdmission>> {
+    let Some(value) = config.get("build_cache_admission") else {
+        return Ok(None);
+    };
+    let invalid = || {
+        "configuration.build_cache_admission in the loaded configuration is not the \
+         validated marginal-only section (semantics plus five positive byte values, \
+         hard-stop < pause < new-step); refusing rather than treating a missing or \
+         malformed floor as zero"
+            .to_owned()
+    };
+    let Some(section) = value.as_object() else {
+        return Err(invalid());
+    };
+    const KEYS: [&str; 6] = [
+        "semantics",
+        "new_step_floor_bytes",
+        "pause_floor_bytes",
+        "hard_stop_floor_bytes",
+        "agent_reservation_bytes",
+        "validate_reservation_bytes",
+    ];
+    if section.len() != KEYS.len()
+        || !KEYS.iter().all(|key| section.contains_key(*key))
+        || section.get("semantics").and_then(Value::as_str) != Some("marginal-only")
+    {
+        return Err(invalid());
+    }
+    let number = |key: &str| -> Result<i64> {
+        section
+            .get(key)
+            .and_then(Value::as_i64)
+            .filter(|value| *value >= 1)
+            .ok_or_else(invalid)
+    };
+    let admission = BuildCacheAdmission {
+        new_step_floor_bytes: number("new_step_floor_bytes")?,
+        pause_floor_bytes: number("pause_floor_bytes")?,
+        hard_stop_floor_bytes: number("hard_stop_floor_bytes")?,
+        agent_reservation_bytes: number("agent_reservation_bytes")?,
+        validate_reservation_bytes: number("validate_reservation_bytes")?,
+    };
+    if !(admission.hard_stop_floor_bytes < admission.pause_floor_bytes
+        && admission.pause_floor_bytes < admission.new_step_floor_bytes)
+    {
+        return Err(invalid());
+    }
+    Ok(Some(admission))
+}
+
+/// The linked-cache filesystem against its configured lines,
+/// mirroring Python `_build_cache_disk_status`. `healthy` only means
+/// free space hasn't crossed the new-step floor; pause and hard-stop
+/// are facts for the operator, never a licence to signal a build.
+pub(crate) fn build_cache_disk_status(cfg: &Cfg, config: &Value) -> Result<Value> {
+    let Some(admission) = build_cache_admission(config)? else {
+        return Ok(json!({
+            "free_bytes": Value::Null,
+            "state": "unconfigured",
+            "path": Value::Null,
+            "new_step_floor_bytes": Value::Null,
+            "pause_floor_bytes": Value::Null,
+            "hard_stop_floor_bytes": Value::Null,
+            "agent_reservation_bytes": Value::Null,
+            "validate_reservation_bytes": Value::Null,
+        }));
+    };
+    let base = cfg.build_cache_base();
+    let (free, state) = match &base {
+        None => (None, "unavailable"),
+        Some(base) => {
+            let anchor = base
+                .ancestors()
+                .find(|ancestor| ancestor.exists())
+                .unwrap_or(base);
+            let stat = rustix::fs::statvfs(anchor).map_err(|error| {
+                format!("cannot measure free space on {}: {error}", anchor.display())
+            })?;
+            let free = (stat.f_bavail * stat.f_frsize) as i64;
+            let state = if free < admission.hard_stop_floor_bytes {
+                "hard-stop"
+            } else if free < admission.pause_floor_bytes {
+                "pause"
+            } else if free < admission.new_step_floor_bytes {
+                "no-new-step"
+            } else {
+                "healthy"
+            };
+            (Some(free), state)
+        }
+    };
+    Ok(json!({
+        "free_bytes": free,
+        "state": state,
+        "path": base.map(|path| path.to_string_lossy().into_owned()),
+        "new_step_floor_bytes": admission.new_step_floor_bytes,
+        "pause_floor_bytes": admission.pause_floor_bytes,
+        "hard_stop_floor_bytes": admission.hard_stop_floor_bytes,
+        "agent_reservation_bytes": admission.agent_reservation_bytes,
+        "validate_reservation_bytes": admission.validate_reservation_bytes,
+    }))
+}
+
+/// Refuse a new slot whose linked cache doesn't fit above the floor,
+/// mirroring Python `_assert_build_cache_admission`, including why
+/// this judges the marginal slot rather than an aggregate ledger.
+/// Missing-root admission at `run` stays Python-only, since `run`
+/// itself is; this edition's shell-command only prints that line.
+pub(crate) fn assert_build_cache_admission(
+    cfg: &Cfg,
+    config: &Value,
+    slot_type: &str,
+) -> Result<()> {
+    let Some(admission) = build_cache_admission(config)? else {
+        return Ok(());
+    };
+    let status = build_cache_disk_status(cfg, config)?;
+    let Some(base) = status.get("path").and_then(Value::as_str) else {
+        return Err(
+            "build cache admission is configured, but no linked build cache root can be derived (WRKSLOTS_BUILD_CACHE_ROOT=none, or no configured root and no ~/agent_scratch); refusing rather than admitting a slot without the check"
+                .to_owned(),
+        );
+    };
+    let free = status
+        .get("free_bytes")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            "build cache admission couldn't measure the cache filesystem; refusing \
+             rather than treating its free space as zero or ample"
+                .to_owned()
+        })?;
+    let reservation = match slot_type {
+        "validate" => admission.validate_reservation_bytes,
+        "agent" => admission.agent_reservation_bytes,
+        _ => return Err("slot type must be one of agent, validate".to_owned()),
+    };
+    let floor = admission.new_step_floor_bytes;
+    // Both values can approach i64::MAX, so the sum stays exact.
+    let needed = floor as i128 + reservation as i128;
+    if free as i128 >= needed {
+        return Ok(());
+    }
+    let state = status
+        .get("state")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "build cache admission produced no disk state".to_owned())?;
+    Err(format!(
+        "build cache admission refuses a new {slot_type} slot: the linked build cache reservation of {reservation} bytes at {base} doesn't fit above the new-step floor of {floor} bytes with {free} bytes free (state {state}; it needs at least {needed} bytes free). Active slots, builds and caches are untouched; free cache space or wait, then retry. --override-disk-floor does not bypass build cache admission"
+    ))
 }
 
 #[derive(Clone)]
@@ -2082,6 +2255,18 @@ pub(crate) fn load_cfg(
     root: Option<&Path>,
     machine_override: Option<&str>,
 ) -> Result<(Cfg, String)> {
+    let (cfg, selected, _config) = load_cfg_with_config(root, machine_override)?;
+    Ok((cfg, selected))
+}
+
+/// As `load_cfg`, plus the validated payload from the same read. A
+/// caller that needs both must use this: loading the file twice lets
+/// admission numbers come from a different version than the SHA the
+/// mutation locks gate on.
+pub(crate) fn load_cfg_with_config(
+    root: Option<&Path>,
+    machine_override: Option<&str>,
+) -> Result<(Cfg, String, Value)> {
     let (config, config_sha256) =
         crate::config_validate::load_config_with_sha(root, machine_override)?;
     let text = |key: &str| -> Result<String> {
@@ -2179,7 +2364,7 @@ pub(crate) fn load_cfg(
             .cloned()
             .unwrap_or_default(),
     };
-    Ok((cfg, selected))
+    Ok((cfg, selected, config))
 }
 
 /// Read and validate `ACTIVE.<machine>.json` under a project's control
@@ -2255,6 +2440,75 @@ pub(crate) fn test_cfg(root: PathBuf) -> Cfg {
         worktrees_image: None,
         worktrees_image_state: "disabled".to_owned(),
         root,
+    }
+}
+
+#[cfg(test)]
+mod build_cache_admission_tests {
+    use super::*;
+
+    #[test]
+    fn an_unvalidated_section_refuses_instead_of_failing_open() {
+        let valid = json!({"build_cache_admission": {
+            "semantics": "marginal-only",
+            "new_step_floor_bytes": 197,
+            "pause_floor_bytes": 195,
+            "hard_stop_floor_bytes": 190,
+            "agent_reservation_bytes": 128,
+            "validate_reservation_bytes": 64,
+        }});
+        let admission = build_cache_admission(&valid)
+            .expect("valid")
+            .expect("configured");
+        assert_eq!(admission.new_step_floor_bytes, 197);
+        assert_eq!(admission.validate_reservation_bytes, 64);
+        assert!(build_cache_admission(&json!({})).expect("absent").is_none());
+        // Every shape a caller could hand over without validation:
+        // none of them may read as a zero floor.
+        for broken in [
+            json!({"build_cache_admission": {}}),
+            json!({"build_cache_admission": "soon"}),
+            json!({"build_cache_admission": {
+                "new_step_floor_bytes": 197, "pause_floor_bytes": 195,
+                "hard_stop_floor_bytes": 190, "agent_reservation_bytes": 128,
+                "validate_reservation_bytes": 64,
+            }}),
+            json!({"build_cache_admission": {
+                "semantics": "aggregate-ledger",
+                "new_step_floor_bytes": 197, "pause_floor_bytes": 195,
+                "hard_stop_floor_bytes": 190, "agent_reservation_bytes": 128,
+                "validate_reservation_bytes": 64,
+            }}),
+            json!({"build_cache_admission": {
+                "semantics": "marginal-only",
+                "new_step_floor_bytes": 0, "pause_floor_bytes": 195,
+                "hard_stop_floor_bytes": 190, "agent_reservation_bytes": 128,
+                "validate_reservation_bytes": 64,
+            }}),
+            json!({"build_cache_admission": {
+                "semantics": "marginal-only",
+                "new_step_floor_bytes": "197", "pause_floor_bytes": 195,
+                "hard_stop_floor_bytes": 190, "agent_reservation_bytes": 128,
+                "validate_reservation_bytes": 64,
+            }}),
+            json!({"build_cache_admission": {
+                "semantics": "marginal-only",
+                "new_step_floor_bytes": 197, "pause_floor_bytes": 197,
+                "hard_stop_floor_bytes": 190, "agent_reservation_bytes": 128,
+                "validate_reservation_bytes": 64,
+            }}),
+            json!({"build_cache_admission": {
+                "semantics": "marginal-only", "surprise": 1,
+                "new_step_floor_bytes": 197, "pause_floor_bytes": 195,
+                "hard_stop_floor_bytes": 190, "agent_reservation_bytes": 128,
+                "validate_reservation_bytes": 64,
+            }}),
+        ] {
+            let error = build_cache_admission(&broken)
+                .err()
+                .expect("a malformed section must refuse");
+            assert!(error.contains("refusing rather than"), "{error}");
+        }
     }
 }
 

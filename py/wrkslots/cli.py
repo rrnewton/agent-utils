@@ -761,6 +761,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "disk_advisory_bytes",
         "disk_provisioning_floor_bytes",
         "disk_emergency_bytes",
+        "build_cache_admission",
         "slot_representation",
         "retire_freeze",
         "proc_scan_bound_seconds",
@@ -789,6 +790,42 @@ _WARNED_UNMOUNTED_RESERVATION_IMAGE: set[Path] = set()
 IDENTITY_DOCS: dict[str, str] = {
     "name": "user.name for commits made in new slots.",
     "email": "user.email for commits made in new slots.",
+}
+#: The comment above each key of ``build_cache_admission``.
+BUILD_CACHE_ADMISSION_DOCS: dict[str, str] = {
+    "semantics": (
+        'Must be "marginal-only", the operator\'s explicit sign-off that each '
+        "check judges one new slot or cache root against free space now and "
+        "reserves nothing in aggregate: several slots admitted while space is "
+        "plentiful can still fill the filesystem together, so a hard "
+        "aggregate bound needs a filesystem quota."
+    ),
+    "new_step_floor_bytes": (
+        "Free bytes that must remain on the build cache filesystem after one "
+        "new slot's or missing cache root's whole reservation: admission "
+        "refuses when free space is below this floor plus the reservation, "
+        "with no override."
+    ),
+    "pause_floor_bytes": (
+        "Free bytes below which audit reports the build cache filesystem as pause, "
+        "so the operator stops starting work there. wrkslots signals nothing."
+    ),
+    "hard_stop_floor_bytes": (
+        "Free bytes below which audit reports hard-stop. The three floors must "
+        "satisfy hard-stop < pause < new-step; wrkslots still never signals an "
+        "active build."
+    ),
+    "agent_reservation_bytes": (
+        "Bytes budgeted for one new agent slot's or missing cache root's "
+        "linked build cache (cargo and buck-out together). It's an admission "
+        "budget, not a quota or an allocation."
+    ),
+    "validate_reservation_bytes": (
+        "Bytes budgeted for one new validate slot's or missing cache root's "
+        "linked build cache "
+        "(cargo and buck-out together). It's an admission budget, not a quota or "
+        "an allocation."
+    ),
 }
 REQUIRED_CONFIG_KEYS = frozenset(
     {
@@ -1050,6 +1087,19 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "given."
     ),
     "disk_emergency_bytes": "Free-space level (bytes) below which create always refuses.",
+    "build_cache_admission": (
+        'Admission for the linked per-slot build cache on its own filesystem, '
+        'with semantics: "marginal-only" as the operator\'s explicit sign-off '
+        "that nothing is reserved in aggregate. Create refuses a new slot, and "
+        "run refuses to create a missing cache root, when that slot type's "
+        "reservation doesn't fit above the new-step floor; audit reports the "
+        "pause and hard-stop lines for the operator. Existing roots, active "
+        "builds and caches are never touched. Setting it requires "
+        "min_wrkslots_version at or above the first build that understands it, "
+        "and ignorable_keys must not list it, because an older reader must "
+        "refuse instead of admitting without the check. Absent means only the "
+        "disk_* floors judge a create."
+    ),
     "slot_representation": (
         "How NEW slots are stored: image (one sparse ext4 disk image per slot, mounted at the "
         "slot directory) or worktree (plain directories; the meaning when absent). Existing "
@@ -1875,6 +1925,37 @@ class SlotIdentity:
 
 
 @dataclasses.dataclass(frozen=True)
+class BuildCacheAdmission:
+    """Floors and per-slot-type budgets for the linked build cache.
+
+    The slot quota never covers this cache, and it often lives on a
+    different filesystem from the slot, so the ``disk_*`` floors can't
+    judge it. Create admits a new slot, and run creates a missing
+    cache root, only when the whole reservation fits above
+    ``new_step_floor_bytes``. ``semantics`` is always
+    ``"marginal-only"``: the operator signed off that each check
+    reserves nothing in aggregate. The pause and hard-stop lines are
+    reported for the operator; wrkslots doesn't signal builds.
+    """
+
+    semantics: str
+    new_step_floor_bytes: int
+    pause_floor_bytes: int
+    hard_stop_floor_bytes: int
+    agent_reservation_bytes: int
+    validate_reservation_bytes: int
+
+    def reservation_bytes(self, slot_type: str) -> int:
+        """The linked-cache budget for one new slot of this type."""
+
+        if slot_type == "validate":
+            return self.validate_reservation_bytes
+        if slot_type == "agent":
+            return self.agent_reservation_bytes
+        raise Refusal(f"slot type must be one of {', '.join(SLOT_TYPES)}")
+
+
+@dataclasses.dataclass(frozen=True)
 class RemoteSshCommand:
     """Declared SSH settings for one remote (#1940): paths only, no secrets."""
 
@@ -1974,6 +2055,8 @@ class Config:
     disk_advisory_bytes: int | None = None
     disk_provisioning_floor_bytes: int | None = None
     disk_emergency_bytes: int | None = None
+    #: Linked build-cache admission; None means only the disk_* floors run.
+    build_cache_admission: BuildCacheAdmission | None = None
     #: How NEW slots are stored: "worktree" (plain directories, the historical
     #: default when the key is absent) or "image" (one sparse disk image per
     #: slot). Existing slots keep whatever representation they were created
@@ -3730,6 +3813,7 @@ def _config_key_order(path: tuple[str, ...], keys: Iterable[str]) -> list[str]:
         ("worktrees_image",): tuple(worktreesimage.WORKTREES_IMAGE_DOCS),
         ("reservation_image",): tuple(worktreesimage.RESERVATION_IMAGE_DOCS),
         ("identity",): tuple(IDENTITY_DOCS),
+        ("build_cache_admission",): tuple(BUILD_CACHE_ADMISSION_DOCS),
     }
     known = tables.get(path)
     names = list(keys)
@@ -3746,6 +3830,12 @@ def config_comments() -> dict[tuple[str, ...], str]:
     comments.update({("sandbox", "limits", key): text for key, text in sandbox.LIMIT_DOCS.items()})
     comments.update({("image", key): text for key, text in slotimage.IMAGE_DOCS.items()})
     comments.update({("identity", key): text for key, text in IDENTITY_DOCS.items()})
+    comments.update(
+        {
+            ("build_cache_admission", key): text
+            for key, text in BUILD_CACHE_ADMISSION_DOCS.items()
+        }
+    )
     comments.update(
         {("worktrees_image", key): text for key, text in worktreesimage.WORKTREES_IMAGE_DOCS.items()}
     )
@@ -5792,6 +5882,13 @@ def _forward_compatible_config(
             "the key is a storage fence (#2814), and a reader that does not "
             "know it must refuse the file naming the key, never ignore it"
         )
+    if "build_cache_admission" in ignorable:
+        raise StateError(
+            "configuration.ignorable_keys must not list build_cache_admission: "
+            "the key is a disk safety fence, and a reader that does not know "
+            "it must refuse the file naming the key, never admit a slot or "
+            "cache root without the check"
+        )
     known = REQUIRED_CONFIG_KEYS | OPTIONAL_CONFIG_KEYS
     ignored = sorted(key for key in raw if key not in known and key in ignorable)
     for key in ignored:
@@ -6021,6 +6118,10 @@ def _validate_eden_probe_slice(raw: object) -> str:
 #: an older reader refuses by version at load instead of bricking on
 #: the first absolute scratch row in the shared registry.
 VALIDATE_ROOT_MIN_VERSION = "0.11.0"
+#: First version that enforces ``build_cache_admission``. A safety
+#: section can't be ignorable: an older reader has to refuse by
+#: version rather than admit a slot without the check.
+BUILD_CACHE_ADMISSION_MIN_VERSION = "0.18.0"
 
 
 def _home_directory() -> Path:
@@ -6771,6 +6872,7 @@ def _config_from_raw(
         disk_values = advisory, provisioning, emergency
     else:
         disk_values = None, None, None
+    build_cache_admission = _parse_build_cache_admission(raw, root)
     wt_settings, wt_skipped = _parse_worktrees_image(raw, root, worktrees, machine)
     if "eden_in_image_mounts" in raw and not isinstance(
         raw["eden_in_image_mounts"], bool
@@ -6906,6 +7008,7 @@ def _config_from_raw(
         disk_advisory_bytes=disk_values[0],
         disk_provisioning_floor_bytes=disk_values[1],
         disk_emergency_bytes=disk_values[2],
+        build_cache_admission=build_cache_admission,
         retire_freeze=(
             None
             if raw.get("retire_freeze") is None
@@ -7317,6 +7420,94 @@ def _parse_build_cache_root(
     """
 
     return _parse_cache_path(raw, "build_cache_root", root)
+
+
+def _parse_build_cache_admission(
+    raw: Mapping[str, object], root: Path
+) -> BuildCacheAdmission | None:
+    """The linked-cache floors and budgets, or None when absent.
+
+    Every value is required together: a floor without a budget (or the
+    reverse) would look configured while judging nothing, and the
+    budgets without ``semantics: "marginal-only"`` would let the word
+    "reservation" promise an aggregate ledger this isn't. The version
+    floor isn't optional either, because an older reader ignoring the
+    section would admit exactly the slots it exists to refuse.
+    """
+
+    if "build_cache_admission" not in raw:
+        return None
+    section = _as_mapping(
+        raw["build_cache_admission"], "configuration.build_cache_admission"
+    )
+    _exact_keys(
+        section,
+        set(BUILD_CACHE_ADMISSION_DOCS),
+        set(),
+        "configuration.build_cache_admission",
+    )
+    values = {
+        key: _as_int(
+            section[key],
+            f"configuration.build_cache_admission.{key}",
+            minimum=1,
+            maximum=2**63 - 1,
+        )
+        for key in BUILD_CACHE_ADMISSION_DOCS
+        if key != "semantics"
+    }
+    semantics = _as_str(
+        section["semantics"], "configuration.build_cache_admission.semantics"
+    )
+    if semantics != "marginal-only":
+        raise StateError(
+            'configuration.build_cache_admission.semantics must be '
+            '"marginal-only": that value is the operator\'s explicit '
+            "sign-off that each check judges one new slot or cache root "
+            "against free space now and reserves nothing in aggregate, so "
+            "several slots admitted while space is plentiful can still "
+            "fill the filesystem together; no aggregate ledger is "
+            "implemented, and a hard aggregate bound needs a quota on the "
+            "cache filesystem itself"
+        )
+    if not (
+        values["hard_stop_floor_bytes"]
+        < values["pause_floor_bytes"]
+        < values["new_step_floor_bytes"]
+    ):
+        raise StateError(
+            "configuration.build_cache_admission floors must satisfy "
+            "hard-stop < pause < new-step"
+        )
+    required_version = raw.get("min_wrkslots_version")
+    if required_version is None or _version_tuple(
+        _as_str(required_version, "configuration.min_wrkslots_version"),
+        "configuration.min_wrkslots_version",
+    ) < _version_tuple(
+        BUILD_CACHE_ADMISSION_MIN_VERSION, "build cache admission version"
+    ):
+        raise StateError(
+            "configuration.build_cache_admission requires "
+            f"min_wrkslots_version {BUILD_CACHE_ADMISSION_MIN_VERSION} or later, "
+            "so every older reader sharing the registry refuses by version "
+            "instead of admitting a slot without the check; set "
+            "min_wrkslots_version and upgrade every reader before setting "
+            "build_cache_admission"
+        )
+    if _parse_build_cache_root(raw, root)[1]:
+        raise StateError(
+            'configuration.build_cache_admission cannot combine with '
+            'build_cache_root: "none"; with no linked build cache there is '
+            "no cache filesystem to judge, so remove one of them"
+        )
+    return BuildCacheAdmission(
+        semantics=semantics,
+        new_step_floor_bytes=values["new_step_floor_bytes"],
+        pause_floor_bytes=values["pause_floor_bytes"],
+        hard_stop_floor_bytes=values["hard_stop_floor_bytes"],
+        agent_reservation_bytes=values["agent_reservation_bytes"],
+        validate_reservation_bytes=values["validate_reservation_bytes"],
+    )
 
 
 def _lexical_absolute(path: Path) -> str:
@@ -56116,6 +56307,117 @@ def _disk_status(config: Config, path: Path | None = None) -> dict[str, object]:
     }
 
 
+def _nearest_existing_ancestor(path: Path) -> Path:
+    while not path.exists() and path.parent != path:
+        path = path.parent
+    return path
+
+
+def _build_cache_disk_status(config: Config) -> dict[str, object]:
+    """The linked-cache filesystem against its configured lines.
+
+    ``healthy`` only means free space hasn't crossed the new-step
+    floor; it doesn't promise that a slot's reservation fits above
+    that floor. Pause and hard-stop are facts for the operator or a
+    monitor to act on, never a licence for wrkslots to signal a build.
+    """
+
+    admission = config.build_cache_admission
+    if admission is None:
+        return {
+            "free_bytes": None,
+            "state": "unconfigured",
+            "path": None,
+            "new_step_floor_bytes": None,
+            "pause_floor_bytes": None,
+            "hard_stop_floor_bytes": None,
+            "agent_reservation_bytes": None,
+            "validate_reservation_bytes": None,
+        }
+    base = _build_cache_base(config)
+    status: dict[str, object] = {
+        "free_bytes": None,
+        "state": "unavailable",
+        "path": None if base is None else str(base),
+        "new_step_floor_bytes": admission.new_step_floor_bytes,
+        "pause_floor_bytes": admission.pause_floor_bytes,
+        "hard_stop_floor_bytes": admission.hard_stop_floor_bytes,
+        "agent_reservation_bytes": admission.agent_reservation_bytes,
+        "validate_reservation_bytes": admission.validate_reservation_bytes,
+    }
+    if base is None:
+        return status
+    free = _free_bytes(_nearest_existing_ancestor(base))
+    if free < admission.hard_stop_floor_bytes:
+        state = "hard-stop"
+    elif free < admission.pause_floor_bytes:
+        state = "pause"
+    elif free < admission.new_step_floor_bytes:
+        state = "no-new-step"
+    else:
+        state = "healthy"
+    status["free_bytes"] = free
+    status["state"] = state
+    return status
+
+
+def _assert_build_cache_admission(
+    config: Config, slot_type: str, *, missing_root_slot: str | None = None
+) -> None:
+    """Refuse a new slot or cache root that doesn't fit above the floor.
+
+    ``missing_root_slot`` names the existing slot whose cache root
+    ``run`` would create, so the refusal says what's actually being
+    admitted. Either way this judges the marginal slot or root
+    against free space now, which ``semantics: "marginal-only"`` made
+    the operator sign off on. It isn't an aggregate ledger of every
+    active slot's unspent budget: the cache base is shared across
+    projects, wrkslots has no quota or marker that could prove
+    another registry's unspent bytes, and walking every cargo and
+    buck-out tree under the registry lock would make the check pay for
+    the caches it's trying to protect. Operators who need a hard
+    aggregate bound still need a quota on the cache filesystem
+    itself; these floors stop the next slot or root from starting
+    work the filesystem plainly can't hold.
+    """
+
+    admission = config.build_cache_admission
+    if admission is None:
+        return
+    status = _build_cache_disk_status(config)
+    base = status["path"]
+    if base is None:
+        raise Refusal(
+            "build cache admission is configured, but no linked build cache "
+            "root can be derived (WRKSLOTS_BUILD_CACHE_ROOT=none, or no "
+            "configured root and no ~/agent_scratch); refusing rather than "
+            "admitting a slot without the check"
+        )
+    free = _as_int(status["free_bytes"], "build cache free bytes")
+    reservation = admission.reservation_bytes(slot_type)
+    floor = admission.new_step_floor_bytes
+    if free >= floor + reservation:
+        return
+    subject = (
+        f"a new build cache root for {slot_type} slot {missing_root_slot!r}"
+        if missing_root_slot is not None
+        else f"a new {slot_type} slot"
+    )
+    override = (
+        "There's no override for build cache admission"
+        if missing_root_slot is not None
+        else "--override-disk-floor does not bypass build cache admission"
+    )
+    raise Refusal(
+        f"build cache admission refuses {subject}: the linked "
+        f"build cache reservation of {reservation} bytes at {base} doesn't fit "
+        f"above the new-step floor of {floor} bytes with {free} bytes free "
+        f"(state {status['state']}; it needs at least {floor + reservation} "
+        "bytes free). Active slots, builds and caches are untouched; free "
+        f"cache space or wait, then retry. {override}"
+    )
+
+
 def _format_gib(value: int) -> str:
     return f"{value / GIB:.1f} GiB"
 
@@ -56130,9 +56432,7 @@ def _assert_create_disk_space(
     # existing ancestor names the filesystem it will be made on.
     path: Path | None = None
     if slot_type == "validate" and config.validate_root is not None:
-        path = config.validate_root
-        while not path.exists() and path.parent != path:
-            path = path.parent
+        path = _nearest_existing_ancestor(config.validate_root)
     status = _disk_status(config, path)
     state = _as_str(status["state"], "disk state")
     free = _as_int(status["free_bytes"], "disk free bytes")
@@ -56166,6 +56466,10 @@ def _assert_create_disk_space(
             f"WARNING: disk free space is advisory at {_format_gib(free)}; {remedy}",
             file=sys.stderr,
         )
+    # The linked cache can live on another filesystem, outside the
+    # slot quota, so it gets its own check rather than this one's
+    # verdict. The provisioning override above doesn't reach it.
+    _assert_build_cache_admission(config, slot_type)
 
 
 def _assert_agent_and_slot_free(
@@ -80529,6 +80833,7 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         )
     worktree_count = len(on_disk)
     disk = _disk_status(config)
+    build_cache_disk = _build_cache_disk_status(config)
     metrics.finish(
         "storage",
         storage_started,
@@ -81008,6 +81313,7 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
         "summary": summary,
         "remote_refs_refreshed": False,
         "disk": disk,
+        "build_cache_disk": build_cache_disk,
         "slots": sorted_rows,
         "non_slot_entries": [
             {
@@ -81030,6 +81336,13 @@ def _cmd_audit_scan(args: argparse.Namespace) -> int:
             f"leak={'yes' if payload['leak'] else 'no'} disk={disk['state']} "
             f"free={_format_gib(_as_int(disk['free_bytes'], 'disk free bytes'))}"
         )
+        if build_cache_disk["state"] != "unconfigured":
+            cache_free = build_cache_disk["free_bytes"]
+            print(
+                f"build-cache-disk={build_cache_disk['state']} "
+                f"path={build_cache_disk['path'] or '-'} "
+                f"free={'-' if cache_free is None else _format_gib(_as_int(cache_free, 'build cache free bytes'))}"
+            )
         for row in sorted_rows:
             reasons = row["reasons"]
             assert isinstance(reasons, list)
@@ -127731,7 +128044,10 @@ usage or audit gate unknown, 3 fail-closed refusal.
     create.add_argument(
         "--override-disk-floor",
         action="store_true",
-        help="allow create below the provisioning floor, but never below the emergency floor",
+        help=(
+            "allow create below the provisioning floor, but never below the emergency "
+            "floor or past build cache admission"
+        ),
     )
     create.add_argument(
         "--offline-reason",

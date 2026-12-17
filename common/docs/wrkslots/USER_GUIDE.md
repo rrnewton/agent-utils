@@ -1260,6 +1260,71 @@ the base. `build_cache_root: "none"` (or
 slot; `clean-caches` measures it as `build_cache_bytes` and clears its cargo directory like any
 other cache.
 
+That root sits outside the slot quota, and it often lives on a different filesystem from the
+slot, so the `disk_*` floors can't judge it. The optional `build_cache_admission` section
+gives the cache filesystem its own lines. Every value is required together, and setting the
+section requires `min_wrkslots_version` at or above the first build that understands it. The
+`semantics: "marginal-only"` line isn't decoration: it's the operator's explicit sign-off on
+what the word "reservation" means here, spelled out below, and no other semantics exists to
+ask for.
+
+```yaml
+min_wrkslots_version: "0.18.0"
+build_cache_admission:
+  semantics: "marginal-only"
+  new_step_floor_bytes: 200000000000
+  pause_floor_bytes: 180000000000
+  hard_stop_floor_bytes: 160000000000
+  agent_reservation_bytes: 137438953472
+  validate_reservation_bytes: 68719476736
+```
+
+Admission then measures the filesystem the cache base lives on — its nearest existing ancestor
+when the base doesn't exist yet — and admits a new slot only when free space covers the
+new-step floor plus that slot type's whole reservation. Equality fits, because the floor is
+what must remain. There's no override: `--override-disk-floor` reaches only the slot
+filesystem's provisioning floor. A configured section with no derivable cache root refuses
+too, rather than admitting a slot without the check, and it can't combine with
+`build_cache_root: "none"`. The section can't be listed in `ignorable_keys` either; the config
+refuses that outright, because an older reader has to refuse by version instead of skipping a
+safety check. One measurement caveat is worth knowing: an explicit root sitting on a mount
+point that isn't mounted judges the parent filesystem, since that's where the path currently
+lives, so admission can't tell you the unmounted filesystem would have fit.
+
+`audit` reports the same filesystem as `build_cache_disk`, with state `healthy`,
+`no-new-step`, `pause` or `hard-stop` (`unconfigured` without the section, `unavailable`
+when no root can be derived). Healthy only means free space hasn't crossed the new-step
+floor — a reservation may still not fit above it. The pause and hard-stop lines are facts
+for the operator or a monitor. Wrkslots signals nothing, and active builds and existing
+caches stay untouched.
+
+Create isn't the only door, though. `run` creates `<root>/cargo` whenever the root is
+missing, so a slot made months ago, or brought in through import, would otherwise start a
+brand-new cache below the hard-stop line. Admission therefore runs there too, but only when
+the root doesn't exist yet, using the record's slot type; `shell-command` just prints the
+`run` line, so it inherits the same check. A slot whose root already exists is never gated,
+however full the filesystem gets, because cleanup and recovery have to keep working.
+Recycle and import aren't admitted themselves, and that's a softer hole worth naming: one
+that keeps an existing root can go on building in it under any line, while one without a
+root meets the check at its first `run`.
+
+What `semantics: "marginal-only"` signs off on is this: the reservation is an admission
+budget for one new slot or root against free space now, not a quota, an allocation or an
+aggregate ledger, and nothing is actually reserved. Ten lane slots created in a row while
+space looks plentiful each pass the same check, because none of them has spent anything yet,
+and their caches can still blow through every line as they build. A correct unspent-bytes
+ledger isn't a small addition hiding behind that word. The cache base is shared across
+projects, wrkslots has no marker that could prove another registry's unspent bytes, counting
+whole reservations against free space would double-count what's already spent and refuse
+nearly everything on a busy host, and walking every cargo and buck-out tree under the
+registry lock would make the check pay for the caches it's trying to protect. A quota on the
+cache filesystem itself is the hard aggregate bound; these floors stop the next slot or root
+from starting work the filesystem plainly can't hold, and they name the lines at which an
+operator should pause or stop. If that isn't enough, don't set the section — the sign-off
+line exists so nobody enables it believing otherwise. Moving a project's caches to another
+filesystem stays an explicit `build_cache_root` change for new roots, never a default
+wrkslots picks.
+
 With `kache: "opt-in"` and a `kache_store` path in the configuration, slot builds also export
 `RUSTC_WRAPPER=kache` with `KACHE_RUSTC_PATH_NORMALIZE=0`, `KACHE_CC_PATH_NORMALIZE=0`,
 `KACHE_BUILD_SCRIPT_CACHE=0`, `KACHE_CACHE_DIR=<store>`, `KACHE_CONFIG=<store>/kache.toml` and

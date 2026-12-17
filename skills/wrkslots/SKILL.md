@@ -213,6 +213,17 @@ lowest threshold. Follow the refusal's `audit` and `clean-caches` commands first
 floor stop builds, preserve or publish work, and reclaim space immediately. The override never
 bypasses the emergency floor.
 
+That ladder judges the slot filesystem only. The linked per-slot build cache sits outside the
+slot quota and often on another filesystem, so `build_cache_admission` gives it its own lines:
+create refuses a new slot, and `run` refuses to create a missing cache root, when that slot
+type's whole reservation doesn't fit above the new-step floor, and there's no override for
+either. A slot whose root already exists is never gated, audit reports the pause and hard-stop
+lines as `build_cache_disk`, and wrkslots signals nothing. Don't read "reservation" as a
+ledger: the section requires `semantics: "marginal-only"` because each check judges one slot or
+root against free space now and reserves nothing in aggregate, so several slots admitted while
+space is plentiful can still fill the filesystem together. A hard aggregate bound needs a quota
+on the cache filesystem itself.
+
 ## Replace a checkpoint handoff with the final one (interim coordinator recipe)
 
 `write-handoff` publishes an immutable, generation-bound sidecar; there is no checkpoint/final

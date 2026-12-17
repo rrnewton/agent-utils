@@ -462,3 +462,240 @@ def test_status_reports_root(tmp_path: Path) -> None:
     result = command(project, "status", "--slot", "slot01", "--format", "json")
     assert result.returncode == 0, result.stdout + result.stderr
     assert str(root) in result.stdout
+
+
+def _admission_text(
+    *,
+    new_step: int = 197,
+    pause: int = 195,
+    hard_stop: int = 190,
+    agent: int = 128,
+    validate: int = 64,
+    version: str | None = "0.18.0",
+    semantics: str = "marginal-only",
+) -> str:
+    version_line = "" if version is None else f'min_wrkslots_version: "{version}"\n'
+    return (
+        version_line
+        + "build_cache_admission: {"
+        + f'semantics: "{semantics}", '
+        + f"new_step_floor_bytes: {new_step}, pause_floor_bytes: {pause}, "
+        + f"hard_stop_floor_bytes: {hard_stop}, "
+        + f"agent_reservation_bytes: {agent}, "
+        + f"validate_reservation_bytes: {validate}"
+        + "}\n"
+    )
+
+
+def _admission_project(tmp_path: Path, extra: str = "") -> tuple[Path, Path]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    project, _repository, _remote = make_project(tmp_path)
+    base = tmp_path / "targets" / "deep"
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + f'build_cache_root: "{base}"\n'
+        + (extra or _admission_text()),
+        encoding="utf-8",
+    )
+    return project, base
+
+
+def test_build_cache_admission_fits_each_slot_type_above_the_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, base = _admission_project(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    assert config.build_cache_admission == cli.BuildCacheAdmission(
+        "marginal-only", 197, 195, 190, 128, 64
+    )
+    free = {"bytes": 0}
+    seen: list[Path] = []
+
+    def measure(path: Path) -> int:
+        seen.append(path)
+        # The slot filesystem stays plentiful, so only the linked
+        # cache filesystem can refuse these creates.
+        return free["bytes"] if path == tmp_path else 10**12
+
+    monkeypatch.setattr(cli, "_free_bytes", measure)
+    for value, state in (
+        (189, "hard-stop"),
+        (190, "pause"),
+        (194, "pause"),
+        (195, "no-new-step"),
+        (196, "no-new-step"),
+        (197, "healthy"),
+    ):
+        free["bytes"] = value
+        status = cli._build_cache_disk_status(config)
+        assert status["state"] == state, value
+        assert status["path"] == str(base)
+        assert status["free_bytes"] == value
+    # The base doesn't exist yet, so its nearest existing ancestor
+    # names the filesystem create will make it on.
+    assert seen[-1] == tmp_path
+
+    for slot_type, needed in (("validate", 261), ("agent", 325)):
+        free["bytes"] = needed
+        cli._assert_create_disk_space(config, False, slot_type)
+        free["bytes"] = needed - 1
+        with pytest.raises(cli.Refusal) as caught:
+            # The provisioning override must not reach this check.
+            cli._assert_create_disk_space(config, True, slot_type)
+        message = str(caught.value)
+        assert f"refuses a new {slot_type} slot" in message
+        assert f"needs at least {needed} bytes free" in message
+        assert "Active slots, builds and caches are untouched" in message
+        assert "--override-disk-floor does not bypass" in message
+
+
+def test_build_cache_admission_unconfigured_and_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "plain").mkdir()
+    project, _repository, _remote = make_project(tmp_path / "plain")
+    plain = cli._load_config(str(project), "testhost")
+    assert cli._build_cache_disk_status(plain)["state"] == "unconfigured"
+    cli._assert_build_cache_admission(plain, "agent")
+
+    project, _base = _admission_project(tmp_path / "configured")
+    config = cli._load_config(str(project), "testhost")
+    # A configured root beats the environment, so drop it to reach the
+    # environment's off switch the way a derived root would.
+    derived = dataclasses.replace(config, build_cache_root=None)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    status = cli._build_cache_disk_status(derived)
+    assert status["state"] == "unavailable"
+    assert status["path"] is None and status["free_bytes"] is None
+    with pytest.raises(cli.Refusal, match="no linked build cache root"):
+        cli._assert_build_cache_admission(derived, "validate")
+
+
+def test_build_cache_admission_configuration_refusals(tmp_path: Path) -> None:
+    cases = (
+        (_admission_text(version=None), "requires min_wrkslots_version 0.18.0"),
+        (_admission_text(version="0.17.9"), "requires min_wrkslots_version 0.18.0"),
+        (_admission_text(pause=197), "hard-stop < pause < new-step"),
+        (_admission_text(hard_stop=195), "hard-stop < pause < new-step"),
+        (_admission_text(agent=0), "agent_reservation_bytes must be an integer >= 1"),
+        # The word "reservation" alone can't enable this: the operator
+        # has to sign off on marginal-only semantics by name, and no
+        # other semantics exists to ask for.
+        (
+            _admission_text(semantics="aggregate-ledger"),
+            'semantics must be "marginal-only"',
+        ),
+        (
+            _admission_text().replace('semantics: "marginal-only", ', ""),
+            "has invalid fields: missing semantics",
+        ),
+        (
+            "ignorable_keys: [build_cache_admission]\n" + _admission_text(),
+            "ignorable_keys must not list build_cache_admission",
+        ),
+        (
+            'min_wrkslots_version: "0.18.0"\n'
+            "build_cache_admission: {new_step_floor_bytes: 197}\n",
+            "has invalid fields: missing",
+        ),
+        (
+            _admission_text().replace("}\n", ", surprise: 1}\n"),
+            "has invalid fields: unknown surprise",
+        ),
+        (
+            'min_wrkslots_version: "0.18.0"\nbuild_cache_admission: soon\n',
+            "must be a JSON object",
+        ),
+    )
+    for index, (extra, message) in enumerate(cases):
+        project, _base = _admission_project(tmp_path / f"case{index}", extra)
+        with pytest.raises(cli.StateError, match=message):
+            cli._load_config(str(project), "testhost")
+
+    (tmp_path / "none").mkdir()
+    project, _repository, _remote = make_project(tmp_path / "none")
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + 'build_cache_root: "none"\n'
+        + _admission_text(),
+        encoding="utf-8",
+    )
+    with pytest.raises(cli.StateError, match='cannot combine with build_cache_root: "none"'):
+        cli._load_config(str(project), "testhost")
+
+
+def test_build_cache_admission_create_refusal_leaves_the_active_slot(
+    tmp_path: Path,
+) -> None:
+    project, _base = _project_with_cache(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    (root / "buck-out").mkdir(parents=True)
+    artifact = root / "buck-out" / "artifact"
+    artifact.write_bytes(b"active")
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + _admission_text(
+            new_step=10**15,
+            pause=10**15 - 1,
+            hard_stop=10**15 - 2,
+            agent=128,
+            validate=64,
+        ),
+        encoding="utf-8",
+    )
+    refused = create(project, slot="slot02", agent="agent-2", branch="suite/two")
+    assert refused.returncode != 0
+    assert "build cache admission refuses a new agent slot" in refused.stderr
+    assert "state hard-stop" in refused.stderr
+    assert not (project / "worktrees" / "slot02").exists()
+    assert artifact.read_bytes() == b"active"
+    status = command(project, "status", "--slot", "slot01", "--format", "json")
+    assert status.returncode == 0, status.stdout + status.stderr
+    audit = command(project, "audit", "--format", "json")
+    assert audit.returncode in (0, 1), audit.stdout + audit.stderr
+    cache_disk = json.loads(audit.stdout)["build_cache_disk"]
+    assert cache_disk["state"] == "hard-stop"
+    assert cache_disk["agent_reservation_bytes"] == 128
+    assert cache_disk["validate_reservation_bytes"] == 64
+
+
+def test_build_cache_admission_judges_a_missing_root_at_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Through the real view builder run uses: a slot create never
+    # judged (old, imported, or made before the section existed)
+    # can't start a brand-new cache below the floor, and the refusal
+    # leaves no root behind. Equality admits and creates it, and an
+    # existing root then stays ungated however full the filesystem
+    # gets, because cleanup and recovery have to keep working.
+    from wrkslots import imagecmd
+
+    project, _base = _project_with_cache(tmp_path)
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + _admission_text(),
+        encoding="utf-8",
+    )
+    config = cli._load_config(str(project), "testhost")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    assert not root.exists()
+    free = {"bytes": 324}
+    monkeypatch.setattr(cli, "_free_bytes", lambda _path: free["bytes"])
+    with pytest.raises(cli.Refusal) as caught:
+        imagecmd.slot_view(config, "slot01", "agent")
+    message = str(caught.value)
+    assert "refuses a new build cache root for agent slot 'slot01'" in message
+    assert "needs at least 325 bytes free" in message
+    assert "no override" in message
+    assert not root.exists()
+    free["bytes"] = 325
+    assert imagecmd.slot_view(config, "slot01", "agent").build_cache_root == root
+    assert (root / "cargo").is_dir()
+    free["bytes"] = 0
+    assert imagecmd.slot_view(config, "slot01", "agent").build_cache_root == root

@@ -22,9 +22,12 @@ type Result<T> = std::result::Result<T, String>;
 const SCHEMA: i64 = 2;
 /// The wrkslots version this build is, as `min_wrkslots_version` names it;
 /// always the Python edition's `wrkslots.__version__` (#1109).
-pub(crate) const WRKSLOTS_VERSION: &str = "0.17.1";
+pub(crate) const WRKSLOTS_VERSION: &str = "0.18.0";
 /// First version that understands `validate_root` (#2698).
 pub(crate) const VALIDATE_ROOT_MIN_VERSION: &str = "0.11.0";
+/// First version that enforces `build_cache_admission`; an older
+/// reader must refuse by version rather than skip the check.
+const BUILD_CACHE_ADMISSION_MIN_VERSION: &str = "0.18.0";
 /// Untracked per-host override beside the tracked configuration
 /// (#3081 wrkslots-host-override), as the Python edition names it.
 /// Only the host keys below may differ per host.
@@ -47,7 +50,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 42] = [
+const OPTIONAL: [&str; 43] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -79,6 +82,7 @@ const OPTIONAL: [&str; 42] = [
     "disk_advisory_bytes",
     "disk_provisioning_floor_bytes",
     "disk_emergency_bytes",
+    "build_cache_admission",
     "slot_representation",
     "retire_freeze",
     "proc_scan_bound_seconds",
@@ -166,6 +170,15 @@ fn forward_compatible(raw: &Map<String, Value>, path: &Path) -> Result<Map<Strin
             "configuration.ignorable_keys must not list reservation_image: \
              the key is a storage fence (#2814), and a reader that does not \
              know it must refuse the file naming the key, never ignore it"
+                .to_owned(),
+        );
+    }
+    if ignorable.contains("build_cache_admission") {
+        return Err(
+            "configuration.ignorable_keys must not list build_cache_admission: \
+             the key is a disk safety fence, and a reader that does not know \
+             it must refuse the file naming the key, never admit a slot or \
+             cache root without the check"
                 .to_owned(),
         );
     }
@@ -2272,6 +2285,112 @@ pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<St
     validate_cache_path(value, "build_cache_root", root)
 }
 
+/// The linked-cache floors and budgets, mirroring Python
+/// `_parse_build_cache_admission`. Every value is required together,
+/// the budgets included only with `semantics: "marginal-only"` as
+/// the operator's explicit sign-off, and the version floor isn't
+/// optional: an older reader ignoring the section would admit
+/// exactly the slots it exists to refuse.
+fn build_cache_admission_settings(raw: &Map<String, Value>, root: &Path) -> Result<Option<Value>> {
+    const KEYS: [&str; 6] = [
+        "semantics",
+        "new_step_floor_bytes",
+        "pause_floor_bytes",
+        "hard_stop_floor_bytes",
+        "agent_reservation_bytes",
+        "validate_reservation_bytes",
+    ];
+    let label = "configuration.build_cache_admission";
+    let Some(value) = raw.get("build_cache_admission") else {
+        return Ok(None);
+    };
+    let Some(section) = value.as_object() else {
+        return Err(format!("{label} must be a JSON object"));
+    };
+    let mut missing: Vec<&str> = KEYS
+        .into_iter()
+        .filter(|key| !section.contains_key(*key))
+        .collect();
+    missing.sort_unstable();
+    let mut unknown: Vec<&str> = section
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !KEYS.contains(key))
+        .collect();
+    unknown.sort_unstable();
+    if !missing.is_empty() || !unknown.is_empty() {
+        let mut details = Vec::new();
+        if !missing.is_empty() {
+            details.push(format!("missing {}", missing.join(", ")));
+        }
+        if !unknown.is_empty() {
+            details.push(format!("unknown {}", unknown.join(", ")));
+        }
+        return Err(format!(
+            "{label} has invalid fields: {}",
+            details.join("; ")
+        ));
+    }
+    let mut values = Map::new();
+    for key in KEYS.into_iter().filter(|key| *key != "semantics") {
+        values.insert(
+            key.to_owned(),
+            json!(as_int(&section[key], &format!("{label}.{key}"), 1)?),
+        );
+    }
+    let semantics = as_str(&section["semantics"], &format!("{label}.semantics"))?;
+    if semantics != "marginal-only" {
+        return Err("configuration.build_cache_admission.semantics must be \
+             \"marginal-only\": that value is the operator's explicit \
+             sign-off that each check judges one new slot or cache root \
+             against free space now and reserves nothing in aggregate, so \
+             several slots admitted while space is plentiful can still \
+             fill the filesystem together; no aggregate ledger is \
+             implemented, and a hard aggregate bound needs a quota on the \
+             cache filesystem itself"
+            .to_owned());
+    }
+    values.insert("semantics".to_owned(), json!(semantics));
+    let number = |key: &str| values[key].as_i64().unwrap_or_default();
+    if !(number("hard_stop_floor_bytes") < number("pause_floor_bytes")
+        && number("pause_floor_bytes") < number("new_step_floor_bytes"))
+    {
+        return Err(
+            "configuration.build_cache_admission floors must satisfy hard-stop < pause < new-step"
+                .to_owned(),
+        );
+    }
+    let required = match raw.get("min_wrkslots_version") {
+        Some(value) => Some(version_tuple(
+            as_str(value, "configuration.min_wrkslots_version")?,
+            "configuration.min_wrkslots_version",
+        )?),
+        None => None,
+    };
+    let ok = required.is_some_and(|tuple| {
+        tuple
+            >= version_tuple(
+                BUILD_CACHE_ADMISSION_MIN_VERSION,
+                "build cache admission version",
+            )
+            .unwrap_or((0, 0, 0))
+    });
+    if !ok {
+        return Err(format!(
+            "configuration.build_cache_admission requires min_wrkslots_version {BUILD_CACHE_ADMISSION_MIN_VERSION} or later, so every older reader sharing the registry refuses by version instead of admitting a slot without the check; set min_wrkslots_version and upgrade every reader before setting build_cache_admission"
+        ));
+    }
+    if let Some(value) = raw.get("build_cache_root").filter(|value| !value.is_null()) {
+        if validate_build_cache_root(value, root)? == "none" {
+            return Err(
+                "configuration.build_cache_admission cannot combine with build_cache_root: \"none\"; with no linked build cache there is no cache filesystem to judge, so remove one of them"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(Some(Value::Object(values)))
+}
+
 /// The shared kache store (#2946), parsed as `build_cache_root` is;
 /// `"none"` is no store. An active store is bound writable into every
 /// slot box, so refuse a store that would hand the box more than a
@@ -2983,6 +3102,7 @@ pub(crate) fn load_config_with_sha(
         }
         (json!(advisory), json!(provisioning), json!(emergency))
     };
+    let build_cache_admission = build_cache_admission_settings(raw, &root)?;
     let representation = match raw.get("slot_representation") {
         None => "worktree".to_owned(),
         Some(value) => {
@@ -3256,6 +3376,12 @@ pub(crate) fn load_config_with_sha(
             .as_object_mut()
             .expect("config payload object")
             .insert("build_cache_root".to_owned(), value);
+    }
+    if let Some(value) = build_cache_admission {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("build_cache_admission".to_owned(), value);
     }
     if let Some(value) = kache {
         payload

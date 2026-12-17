@@ -13,8 +13,8 @@ use serde_json::{Map, Value};
 
 use crate::active_state::load_cfg;
 use crate::config_docs::{
-    HEADER_TEMPLATE, IDENTITY_DOCS, IMAGE_DOCS, LIMIT_DOCS, OPTIONAL_KEYS, RESERVATION_IMAGE_DOCS,
-    SANDBOX_DOCS, TOP_DOCS, WORKTREES_IMAGE_DOCS,
+    BUILD_CACHE_ADMISSION_DOCS, HEADER_TEMPLATE, IDENTITY_DOCS, IMAGE_DOCS, LIMIT_DOCS,
+    OPTIONAL_KEYS, RESERVATION_IMAGE_DOCS, SANDBOX_DOCS, TOP_DOCS, WORKTREES_IMAGE_DOCS,
 };
 use crate::config_validate::load_config;
 use crate::ensure_states::{atomic_write_bytes, require_fixture};
@@ -48,6 +48,12 @@ fn comments() -> HashMap<Vec<String>, String> {
             text.to_string(),
         );
     }
+    for (key, text) in BUILD_CACHE_ADMISSION_DOCS {
+        out.insert(
+            vec!["build_cache_admission".to_string(), key.to_string()],
+            text.to_string(),
+        );
+    }
     for (key, text) in WORKTREES_IMAGE_DOCS {
         out.insert(
             vec!["worktrees_image".to_string(), key.to_string()],
@@ -72,6 +78,7 @@ fn order_for(path: &[String]) -> Option<&'static [(&'static str, &'static str)]>
         [image] if image == "worktrees_image" => Some(WORKTREES_IMAGE_DOCS),
         [image] if image == "reservation_image" => Some(RESERVATION_IMAGE_DOCS),
         [identity] if identity == "identity" => Some(IDENTITY_DOCS),
+        [section] if section == "build_cache_admission" => Some(BUILD_CACHE_ADMISSION_DOCS),
         _ => None,
     }
 }

@@ -20,13 +20,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::active_state::{
-    as_int, as_list, as_mapping, as_str, as_u64_int, checkout_from_obj, exact_keys, load_cfg,
-    parse_timestamp, slot_directory, Cfg,
+    as_int, as_list, as_mapping, as_str, as_u64_int, checkout_from_obj, exact_keys,
+    load_cfg_with_config, parse_timestamp, slot_directory, Cfg,
 };
 use crate::canonical::canonical_sha256;
-use crate::config_validate::{
-    ensure_no_symlink_components, load_config, refuse_symlink, validate_name,
-};
+use crate::config_validate::{ensure_no_symlink_components, refuse_symlink, validate_name};
 use crate::ensure_states::refuse_partial_state_allow_seals;
 use crate::finish_write::{
     assert_cache_policy_untracked, assert_record_paths, cache_globs_for, fnmatch_component,
@@ -7550,8 +7548,7 @@ pub(crate) fn parse_audit(
     if !census.wall_seconds.is_finite() || census.wall_seconds <= 0.0 {
         return Err("--cache-wall-seconds must be finite and positive".to_string());
     }
-    let (cfg, selected) = load_cfg(root, machine_override)?;
-    let config = load_config(root, machine_override)?;
+    let (cfg, selected, config) = load_cfg_with_config(root, machine_override)?;
     refuse_partial_state_allow_seals(&cfg.control)?;
     validate_global(root, &cfg)?;
     let machines = discover_machines(&cfg.control)?;
@@ -8689,6 +8686,7 @@ pub(crate) fn parse_audit(
     });
     let worktree_count = current_on_disk.len();
     let disk = disk_status(&cfg, &config);
+    let build_cache_disk = crate::active_state::build_cache_disk_status(&cfg, &config)?;
     let attention: Vec<String> = first_seen_names(
         rows.iter()
             .filter(|row| {
@@ -8844,6 +8842,7 @@ pub(crate) fn parse_audit(
         "summary": summary,
         "remote_refs_refreshed": false,
         "disk": disk,
+        "build_cache_disk": build_cache_disk,
         "slots": rows,
         "non_slot_entries": non_slot_entries
             .iter()
@@ -8974,6 +8973,23 @@ pub(crate) fn audit_cli(
             .unwrap_or_default(),
         free as f64 / 1_073_741_824.0,
     );
+    if let Some(cache) = payload.get("build_cache_disk") {
+        let state = cache
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if state != "unconfigured" {
+            let cache_free = cache
+                .get("free_bytes")
+                .and_then(Value::as_i64)
+                .map(|free| format!("{:.1} GiB", free as f64 / 1_073_741_824.0))
+                .unwrap_or_else(|| "-".to_string());
+            out.push_str(&format!(
+                "build-cache-disk={state} path={} free={cache_free}\n",
+                cache.get("path").and_then(Value::as_str).unwrap_or("-"),
+            ));
+        }
+    }
     if let Some(rows) = payload.get("slots").and_then(Value::as_array) {
         for row in rows {
             let field = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or_default();

@@ -1422,7 +1422,7 @@ pub(crate) enum Lifecycle {
         /// Start ref as NAME=REF
         #[arg(long, value_name = "NAME=REF")]
         start: Vec<String>,
-        /// Allow create below the provisioning floor, never below emergency
+        /// Allow create below the provisioning floor, never below emergency or past build cache admission
         #[arg(long)]
         override_disk_floor: bool,
         /// Transient systemd scope containing --owner-pid (both scope options together)
@@ -1490,7 +1490,7 @@ pub(crate) enum Lifecycle {
         /// Start ref as NAME=REF
         #[arg(long, value_name = "NAME=REF")]
         start: Vec<String>,
-        /// Allow create below the provisioning floor, never below emergency
+        /// Allow create below the provisioning floor, never below emergency or past build cache admission
         #[arg(long)]
         override_disk_floor: bool,
         /// Transient systemd scope containing --owner-pid (both scope options together)

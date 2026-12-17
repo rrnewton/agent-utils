@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -137,3 +138,102 @@ def test_rust_env_slot_root_is_not_double_nested(
         )
         assert result.returncode == 0, result.stdout + result.stderr
         assert expected in result.stdout, result.stdout
+
+
+def test_rust_build_cache_admission_matches_python(tmp_path: Path) -> None:
+    project, root = _project_with_cache(tmp_path)
+    (root / "buck-out").mkdir(parents=True)
+    artifact = root / "buck-out" / "artifact"
+    artifact.write_bytes(b"active")
+    huge = 10**15
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8")
+        + 'min_wrkslots_version: "0.18.0"\n'
+        + "build_cache_admission: {"
+        + 'semantics: "marginal-only", '
+        + f"new_step_floor_bytes: {huge}, pause_floor_bytes: {huge - 1}, "
+        + f"hard_stop_floor_bytes: {huge - 2}, agent_reservation_bytes: 128, "
+        + "validate_reservation_bytes: 64}\n",
+        encoding="utf-8",
+    )
+    validated = _rust(project, "validate-config")
+    assert validated.returncode == 0, validated.stdout + validated.stderr
+    assert json.loads(validated.stdout)["build_cache_admission"] == {
+        "semantics": "marginal-only",
+        "new_step_floor_bytes": huge,
+        "pause_floor_bytes": huge - 1,
+        "hard_stop_floor_bytes": huge - 2,
+        "agent_reservation_bytes": 128,
+        "validate_reservation_bytes": 64,
+    }
+    refused = _rust(
+        project,
+        "create",
+        "slot02",
+        "--slot-type",
+        "agent",
+        "--coordinator-authorized",
+        "--agent",
+        "agent-2",
+        "--task",
+        "task-slot02",
+        "--purpose",
+        "test slot02",
+        "--owner-pid",
+        str(os.getpid()),
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--repo",
+        "product=repo",
+        "--branch",
+        "product=suite/two",
+        "--override-disk-floor",
+        # Native create refuses a configured shard that isn't this
+        # host long before admission, and no fixture here pins one.
+        "--machine",
+        "testhost",
+    )
+    assert refused.returncode != 0
+    assert "build cache admission refuses a new agent slot" in refused.stderr
+    assert "state hard-stop" in refused.stderr
+    assert "--override-disk-floor does not bypass" in refused.stderr
+    assert not (project / "worktrees" / "slot02").exists()
+    assert artifact.read_bytes() == b"active"
+    audit = _rust(project, "audit", "--format", "json")
+    assert audit.returncode in (0, 1), audit.stdout + audit.stderr
+    cache_disk = json.loads(audit.stdout)["build_cache_disk"]
+    assert cache_disk["state"] == "hard-stop"
+    assert cache_disk["agent_reservation_bytes"] == 128
+    assert cache_disk["validate_reservation_bytes"] == 64
+
+    # The version floor and the floor order refuse by the same names.
+    text = config_path.read_text(encoding="utf-8")
+    config_path.write_text(
+        text.replace('min_wrkslots_version: "0.18.0"\n', ""), encoding="utf-8"
+    )
+    refused = _rust(project, "validate-config")
+    assert refused.returncode != 0
+    assert "requires min_wrkslots_version 0.18.0" in refused.stderr
+    config_path.write_text(
+        text.replace(f"pause_floor_bytes: {huge - 1}", f"pause_floor_bytes: {huge}"),
+        encoding="utf-8",
+    )
+    refused = _rust(project, "validate-config")
+    assert refused.returncode != 0
+    assert "hard-stop < pause < new-step" in refused.stderr
+    # So do a missing marginal-only sign-off and the ignorable fence.
+    for broken, message in (
+        (
+            text.replace('"marginal-only"', '"aggregate-ledger"'),
+            'semantics must be "marginal-only"',
+        ),
+        (
+            text + "ignorable_keys: [build_cache_admission]\n",
+            "ignorable_keys must not list build_cache_admission",
+        ),
+    ):
+        config_path.write_text(broken, encoding="utf-8")
+        refused = _rust(project, "validate-config")
+        assert refused.returncode != 0
+        assert message in refused.stderr, refused.stdout + refused.stderr

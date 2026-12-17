@@ -2607,6 +2607,16 @@ def slot_view(
     build_cache_root = cli._slot_build_cache_root(config, slot)
     kache_store = None
     if build_cache_root is not None:
+        # A missing root is new cache, whatever made the slot: an old
+        # or imported slot must not start one below the floor just
+        # because create never judged it. An existing root stays
+        # ungated, since cleanup and recovery have to keep working
+        # on a full filesystem. This runs first, because the kache
+        # mode marker below creates <root>/cargo itself.
+        if not os.path.lexists(build_cache_root):
+            cli._assert_build_cache_admission(
+                config, record.slot_type, missing_root_slot=slot
+            )
         cli._assert_kache_mode(config, slot)
         (build_cache_root / "cargo").mkdir(parents=True, exist_ok=True)
         kache_store = cli._active_kache_store(config)

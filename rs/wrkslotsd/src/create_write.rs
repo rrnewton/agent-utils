@@ -18,8 +18,8 @@ use std::process::Command;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::active_state::{load_cfg, slot_directory, Cfg};
-use crate::config_validate::{load_config, validate_name};
+use crate::active_state::{load_cfg_with_config, slot_directory, Cfg};
+use crate::config_validate::validate_name;
 use crate::ensure_states::{
     append_event, atomic_write_json, ensure_event_log, refuse_partial_state_allow_seals,
     require_fixture, utc_now,
@@ -999,7 +999,10 @@ fn create_slot_inner(
     if !coordinator_authorized {
         return Err("worktree creation requires a coordinator assignment. state: REFUSED -- no worktree or lifecycle record was changed. remedy: ask the coordinator to assign the slot; an assigned agent may rerun with --coordinator-authorized and its own --owner-pid".to_string());
     }
-    let config = load_config(root, machine_override)?;
+    // One read for the payload and the Cfg, so admission, the caps
+    // and the disk floors below judge the same file version whose
+    // SHA the mutation locks gate on.
+    let (cfg, selected, config) = load_cfg_with_config(root, machine_override)?;
     assert_harness_create_allowed(
         &config,
         slot,
@@ -1035,7 +1038,6 @@ fn create_slot_inner(
     if let Some(refusal) = crate::image_record::provision_decision(resolved) {
         return Err(refusal.to_string());
     }
-    let (cfg, selected) = load_cfg(root, machine_override)?;
     if machine_override.is_none() && std::env::var_os("WRKSLOTS_MACHINE").is_none() {
         let hostname = std::fs::read_to_string("/proc/sys/kernel/hostname")
             .map(|text| text.trim().to_string())
@@ -1227,6 +1229,9 @@ fn create_slot_inner(
             }
         }
     }
+    // The linked cache can live on another filesystem, outside the
+    // slot quota; the provisioning override doesn't reach it.
+    crate::active_state::assert_build_cache_admission(&cfg, &config, slot_type)?;
     let slot_path = slot_directory(&cfg, slot, slot_type)?;
     let precreated_validate_slot = precreated_validate_slot(&cfg, &slot_path, slot_type);
     if (slot_path.exists() || slot_path.is_symlink()) && !precreated_validate_slot {

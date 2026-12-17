@@ -5,6 +5,28 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.18.0] - 2026-12-17
+
+### Added
+
+- The optional `build_cache_admission` section gives the linked per-slot build
+  cache its own floors on its own filesystem. Create refuses a new slot when
+  that slot type's whole reservation doesn't fit above the new-step floor,
+  with no override, while audit reports the pause and hard-stop lines as
+  `build_cache_disk` for the operator. `run` meets the same check when it
+  would create a missing cache root, so an old or imported slot can't start
+  a brand-new cache below the floor, while a slot whose root already exists
+  is never gated and cleanup keeps working; recycle and import aren't
+  admitted themselves. Nothing is reserved in aggregate — several slots
+  admitted while space is plentiful can still fill the filesystem together —
+  so the section requires `semantics: "marginal-only"` as the operator's
+  explicit sign-off on that, and a hard aggregate bound still needs a
+  filesystem quota. Setting the section requires `min_wrkslots_version`
+  0.18.0 or later and it can't be listed in `ignorable_keys`, so an older
+  reader refuses instead of skipping the check. Both editions implement it,
+  with missing-root admission in the Python `run` that owns that command
+  (build-cache-admission).
+
 ## [0.17.1] - 2026-12-16
 
 ### Changed
