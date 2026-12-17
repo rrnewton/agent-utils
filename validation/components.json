@@ -433,6 +433,7 @@
         "scripts/validate.py",
         "scripts/validate_receipt.py",
         "scripts/validate_request.py",
+        "scripts/validate_sampler.py",
         "scripts/with-private-tmp",
         "scripts/workstream_check.py",
         "setup",
@@ -471,6 +472,7 @@
         "py/tests/test_rust_only.py",
         "py/tests/test_validate_receipt.py",
         "py/tests/test_validate_request.py",
+        "py/tests/test_validate_sampler.py",
         "py/tests/test_workstream_check.py"
       ]
     },
