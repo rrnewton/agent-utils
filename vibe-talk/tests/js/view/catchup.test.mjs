@@ -1557,7 +1557,7 @@ test("catchup: reopening draws the saved record and asks nothing", async () => {
     assert.match(timeline[1].children[0].textContent, /Follow-up question/, "the turn did not draw as a collapsible pair");
     assert.ok(timeline[1].children[0].textContent.includes("and the deploy?"), "the folded header does not carry the verbatim question");
     assert.match(timeline[1].children[1].textContent, /You\s*and the deploy\?/, "the question paragraph is not labelled You");
-    assert.equal(fx.els["discuss-current-covers"].textContent, "Summarising 2 unread messages · 10 read ones were context");
+    assert.equal(fx.els["discuss-current-covers"].textContent, "2 unread summarised · 10 read as context");
     // [Update] is the incremental delta (`#1388` landing 2): one update
     // call, no full re-summarize POST.
     click(fx.els["discuss-update"]);
@@ -1683,7 +1683,7 @@ test("catchup: timeline pairs follow-ups, earlier summaries open headings-first,
     panel.openWith(scope);
     await flush();
     await flush();
-    assert.equal(els["discuss-current-covers"].textContent, "Summarising 2 unread messages · 10 read ones were context");
+    assert.equal(els["discuss-current-covers"].textContent, "2 unread summarised · 10 read as context");
     const timeline = els["discuss-timeline"].children;
     // The earlier summary, then ONE collapsible Q/A pair; the toggle stands
     // on the Timeline header row (`#2134`), not in a bar of its own.

@@ -1679,8 +1679,10 @@ stay its owner's (#1524). The pane itself already ends above the
 
 #discuss-panel > #discuss-current-section {
   flex: 65 10000 0px;
-  /* Its floor keeps a few lines of the summary under its header, never the header alone. */
-  min-height: max(2.75rem, 15%);
+  /* Its floor keeps a few lines of the summary under its header, never the
+     header alone. `#3232`: the counts line may wrap, so the floor grew with
+     the header rather than letting the header eat the summary. */
+  min-height: max(9rem, 15%);
   overflow-y: auto;
   overscroll-behavior: contain;
   border-top: 1px solid var(--edge);

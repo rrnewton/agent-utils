@@ -587,7 +587,7 @@ def walk(page: Page, base: str, width: int, height: int, scheme: str = "dark") -
     check(heading == "Progress", f"the answer did not render its heading: {heading!r}")
     # `#3232`: one labelled counts line, and the briefing states no count.
     covers = page.locator("#discuss-current-covers").text_content() or ""
-    check(covers == "Summarising 2 unread messages · 10 read ones were context",
+    check(covers == "2 unread summarised · 10 read as context",
           f"the counts line: {covers!r}")
     check("Covers all" not in (page.locator("#discuss-answer").text_content() or ""),
           "the briefing still states its own count")

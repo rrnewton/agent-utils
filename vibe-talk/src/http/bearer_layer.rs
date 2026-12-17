@@ -62,7 +62,9 @@ fn needs_bearer(method: &Method, path: &str) -> bool {
         segments.next(),
     ];
     let own_credential = match segments {
-        [Some("v1"), Some("live"), Some("events" | "hints" | "short-refs"), None, _] => method == Method::POST,
+        [Some("v1"), Some("live"), Some("events" | "hints" | "short-refs"), None, _] => {
+            method == Method::POST
+        }
         // `#452 slack-live-ingest`: an adapter posts stream records and asks what to tail, both
         // under the ingest credential.
         [Some("v1"), Some("live"), Some("tail"), None, _] => {

@@ -520,13 +520,6 @@ pub async fn ingest_short_refs(
     request: Request,
 ) -> Result<Response, ApiError> {
     require_ingest(request.headers(), &state)?;
-    let Some(dir) = state.config.render.short_refs_received_dir.clone() else {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "short_refs_not_configured",
-            "this server has no [render] short_refs_received_dir, so it takes no short-reference snapshots",
-        ));
-    };
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -554,6 +547,15 @@ pub async fn ingest_short_refs(
     })?;
     let snapshot = crate::short_refs_snapshot::prove(&body)
         .map_err(|why| ApiError::bad_request(format!("the snapshot is refused: {why}")))?;
+    // Configuration after the parser, so an authorized caller's malformed
+    // body still gets the parser's answer rather than this deployment's.
+    let Some(dir) = state.config.render.short_refs_received_dir.clone() else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "short_refs_not_configured",
+            "this server has no [render] short_refs_received_dir, so it takes no short-reference snapshots",
+        ));
+    };
     if state.channel(&snapshot.channel).is_none() {
         return Err(OpError::UnknownChannel.into());
     }

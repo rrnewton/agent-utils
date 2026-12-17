@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.10.1 — 2026-12-16
+
+The counts line is shorter and the summary pane keeps a taller floor, so its first citation no longer sits behind the sticky header or below the pane. The short-refs route also joins both route inventories, and the saved coverage sentence comes off the drawn tree rather than the server's render (#3232, #3196).
+
 ## 0.10.0 — 2026-12-16
 
 POST /api/v1/live/short-refs takes one bridge's whole short-reference document for one channel under the ingest credential, checked before the body is read and bounded at 1 MiB. Validation covers the v1 document whole, the file lands atomically for the existing reader, an unchanged heartbeat rewrites nothing, and a channel a local file already covers is refused rather than merged (#3196 chat-short-refs-push).

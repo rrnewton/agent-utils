@@ -1715,9 +1715,9 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const read = answer.window?.read_count ?? 0;
     const noise = answer.window?.noise_hidden ?? 0;
     const parts: string[] = [];
-    if (unread > 0) parts.push(`Summarising ${unread} unread message${unread === 1 ? "" : "s"}`);
+    if (unread > 0) parts.push(`${unread} unread summarised`);
     else if ((answer.window?.count ?? 0) > 0) parts.push(`Summarising ${answer.window?.count} messages, none unread`);
-    if (read > 0 && unread > 0) parts.push(`${read} read one${read === 1 ? " was" : "s were"} context`);
+    if (read > 0 && unread > 0) parts.push(`${read} read as context`);
     if (noise > 0) parts.push(`${noise} noise hidden`);
     line.textContent = parts.join(" · ");
     line.hidden = parts.length === 0;
@@ -1773,10 +1773,16 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     drawCurrentCovers(answer);
     if (answer.text_html !== "") {
       setClassWord(box, "discuss-answer--plain", false);
-      // `#3232`: saved chunked summaries still carry the old coverage
-      // sentence; the covers line above says it properly now.
-      insertSanitizedHtml(box, answer.text_html.replace(
-        /^<p>Covers all \d+ messages of this thread\.<\/p>\s*/, ""));
+      insertSanitizedHtml(box, answer.text_html);
+      // `#3232`: a saved chunked summary still carries the old coverage
+      // sentence as its first paragraph; the covers line above says it
+      // properly now. Taken off the drawn tree, so the one html sink still
+      // only ever receives the server's render whole.
+      const first = box.children[0] as HTMLElement | undefined;
+      if (first !== undefined && first.tagName === "P"
+          && /^Covers all \d+ messages of this thread\.$/.test(first.textContent ?? "")) {
+        first.remove();
+      }
       keepCitationsInApp(box);
       // `#1387 discuss-collapsible-sections`: workstream sections fold, all
       // collapsed, with one Expand/Collapse-all bar at the top of the answer.

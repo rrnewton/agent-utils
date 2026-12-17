@@ -161,6 +161,8 @@ fn inventory() -> Vec<Route> {
             Ingest,
             OwnJson(r#"{"channel_id":"3333333333333333333"}"#),
         ),
+        // `#3196`: one bridge's whole short-reference document.
+        route("POST", "/api/v1/live/short-refs", Ingest, OwnJson(r#"{}"#)),
         // `#452 slack-live-ingest`: a provider's stream records, and what to tail.
         route(
             "POST",
