@@ -821,6 +821,10 @@ agent name, harness, working directory, destination label, and Herdr's returned 
 It then rebinds the durable delivery queue and commits the new pane/tab/workspace
 identity. Adopted and custom-pane sessions are refused because they do not have
 the native name-based recovery identity required after a cross-workspace move.
+This command only moves an agent into the workspace its own registry
+configures; a promotion into another team's workspace is
+`transfer-registration`'s job, whose journal covers the same native
+move and the registry flip together for an owned native agent.
 If the process is interrupted after Herdr moves the pane, status reports the
 pending destination and instructs the operator to rerun `agentctl move NAME`.
 That repeat recovers and commits the new identity. Stop refuses while such a
@@ -3778,11 +3782,15 @@ rerun retirement with the same pins to finish archiving; it never retires a
 new generation that has since occupied the name. Inspect archived queued work
 and decide deliberately what to send to the new registration.
 
-### Plan transferring a live agent to another registry (Rust edition)
+### Transfer a live agent to another registry (Rust edition)
 
-`transfer-registration` will move a live owned agent between registries
-without changing its token, queue, profile, or slot (#3144). Admission, the dry run, and the flip itself all run today, proved
-against fixture registries; rollback still refuses by name:
+`transfer-registration` moves a live owned agent between registries
+without changing its process, token, queue, profile, or slot, and it
+moves the pane too when the destination needs another Herdr workspace
+(#3144). Admission, the dry run, and the flip itself all run today
+against fixture registries and a fake Herdr, with the workspace-move
+tests written but unrun; no live registry has run any of it, and
+rollback still refuses by name:
 
 ```sh
 agentctl --registry ~/project/.agentctl transfer-registration worker \
@@ -3796,20 +3804,43 @@ Placement is explicit: exactly one of `--managed-by NAME` or
 `--clear-manager`. The dry run proves the live pane, refuses what adoption
 refuses in the destination — a duplicate pane, terminal, or session, an
 existing name or live alias, pending journals, unreadable neighbors, a
-workspace policy that doesn't match the pane's live label, a missing or
-different profile, an active landing hold — and prints the exact journal
-the flip would publish in both registries. Children left behind,
-direct-report cap warnings (the cap warns rather than refusing, because
-the lane already exists), and services still referencing the agent all
-appear in the report, with anything unchecked named as such. It writes
-nothing in either registry and takes no registry, lifecycle, queue, or
-pane lock. A real run stages outside the active namespace, publishes under the
-pane lock, and archives the source as proof only after destination
-proof and read-back. A standing journal quiesces drains, sends, and
-lifecycle verbs, and rerunning the same command finishes a crash at
-any step. Foreign, relay, tmux, headless, and cloud records refuse by
-name, as does `--rollback` until its slice lands. The
-Python edition refuses the command with exit 2.
+missing or different profile, an active landing hold — and prints the
+exact journal the flip would publish in both registries, workspace move
+included. Children left behind, direct-report cap warnings (the cap
+warns rather than refusing, because the lane already exists), and
+services still referencing the agent all appear in the report, with
+anything unchecked named as such. It writes nothing in either registry,
+moves no pane, and takes no registry, lifecycle, queue, or pane lock.
+
+When the destination's workspace policy doesn't match the pane's live
+label, one journal covers Herdr's native workspace move and the
+registry flip together, because there was never an order that worked
+before: `agentctl move` only moves an agent into the workspace its own
+registry configures. A real run stages outside the active namespace,
+moves the pane under the old pane's lock, rewrites the staged record
+and queue target to the presentation Herdr assigned, and archives the
+source as proof only after destination proof and read-back. Herdr
+reassigns the pane and tab, and possibly the terminal, so those fields
+change while the process, conversation, token, harness pin, native
+session, slot, and whole queue don't. Nothing is closed, signalled,
+stopped, resumed, or typed. A standing journal quiesces drains, sends,
+lifecycle verbs, and a standalone `agentctl move` in both editions, and
+rerunning the same command finishes a crash at any step or refuses
+naming the half that's owed when Herdr disagrees about the pane.
+
+Only an owned native Herdr agent with its harness anchor can move this
+way. A custom pane, which is how Muse usually launches, has no managed
+name to recover an assigned pane by after a crash, so the command
+refuses before any write and names the manual stop-and-resume sequence
+it won't fake, along with the token and queue history that sequence
+loses. A split tab, a destination workspace that doesn't exist, and a
+record with no anchor refuse by name too. Services stay out of the
+command: the report names the bridge units and discovery entries,
+watchers, timers, and restore sets still referencing the agent, and
+repointing a bridge remains an operator step. Foreign, relay, tmux,
+headless, and cloud records refuse by name, as does `--rollback` until
+its slice lands. The Python edition refuses the command with exit 2,
+while its load path still honours a standing journal.
 
 ### Adopt an existing Herdr agent
 

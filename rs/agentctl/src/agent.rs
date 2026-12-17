@@ -8321,7 +8321,7 @@ fn deliver_one_unchecked<A: AgentApi + ?Sized>(
     }
 }
 
-fn binding(target: &Target) -> AgentResult<Value> {
+pub(crate) fn binding(target: &Target) -> AgentResult<Value> {
     let expected_cwd = target
         .expected_cwd
         .as_deref()

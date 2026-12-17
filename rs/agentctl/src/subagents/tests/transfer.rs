@@ -135,7 +135,7 @@ fn transfer_dry_run_plans_the_whole_identity_and_writes_nothing() {
     assert_eq!(plan["counts"]["manager"], "lieutenant");
     assert_eq!(plan["counts"]["after"], 1);
     let journal = &plan["journal"];
-    assert_eq!(journal["schema"], "agentctl-transfer/v1");
+    assert_eq!(journal["schema"], "agentctl-transfer/v2");
     assert_eq!(journal["agent"], "worker");
     assert_eq!(journal["token"], record.token);
     assert_eq!(journal["managed_by"]["agent"], "lieutenant");
@@ -481,7 +481,7 @@ fn transfer_dry_run_covers_muse_and_claude_lanes() {
 }
 
 #[test]
-fn transfer_refuses_a_workspace_policy_the_pane_doesnt_match() {
+fn transfer_refuses_a_workspace_policy_naming_no_workspace() {
     let fixture = Fixture::new();
     fixture.start(None);
     let project = fixture.root.join("other-project");
@@ -517,6 +517,8 @@ fn transfer_refuses_a_workspace_policy_the_pane_doesnt_match() {
         .to_string();
     assert!(error.contains("workspace policy"), "{error}");
     assert!(error.contains("elsewhere"), "{error}");
+    assert!(error.contains("does not exist"), "{error}");
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1360,4 +1362,834 @@ fn transfer_destination_sends_without_retyping_processed_history() {
     let processed = destination(&fixture).join("agents/worker/queue/processed");
     assert!(processed.join("real-one.json").exists());
     assert!(processed.join("real-two.json").exists());
+}
+
+/// A destination project whose profiles name `label` as its workspace,
+/// in the shape the policy loader actually reads. The fake Herdr maps
+/// `project-agents` to `project-workspace` and reports the started
+/// worker under `subagents`, so that pair is the promotion's gap.
+fn workspace_destination(fixture: &Fixture, label: &str) -> PathBuf {
+    let project = fixture.root.join("other-project");
+    let registry = project.join(".agentctl");
+    if registry.exists() {
+        return registry;
+    }
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(&registry)
+        .unwrap();
+    agent_queue::registry::prepare(&registry).unwrap();
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&project)
+        .status()
+        .unwrap()
+        .success());
+    fs::write(project.join(".gitignore"), ".agentctl/\n").unwrap();
+    agent::atomic_json(
+        &registry.join("profiles.json"),
+        &json!({
+            "schema": "agentctl-profiles/v1",
+            "workspace": label,
+            "profiles": {},
+        }),
+    )
+    .unwrap();
+    registry
+}
+
+fn moving_options(fixture: &Fixture) -> TransferOptions {
+    TransferOptions {
+        to_registry: workspace_destination(fixture, "project-agents"),
+        managed_by: None,
+        clear_manager: true,
+        as_coordinator: false,
+        expected_token: None,
+        rollback: None,
+        dry_run: false,
+    }
+}
+
+fn assert_moved_and_transferred(fixture: &Fixture, registry: &Path, token: &str) {
+    let other = ManagedAgents::new(&fixture.client, registry).unwrap();
+    let record = other.load("worker").unwrap();
+    assert_eq!(record.token, token);
+    assert_eq!(record.pane_id.as_deref(), Some("project-pane"));
+    assert_eq!(record.tab_id.as_deref(), Some("project-tab"));
+    assert_eq!(record.workspace_id.as_deref(), Some("project-workspace"));
+    assert!(!fixture.root.join("registry/agents/worker").exists());
+    assert!(registry
+        .join("agents/worker/queue/processed/real-one.json")
+        .exists());
+    assert_eq!(fixture.client.moves.lock().unwrap().len(), 1);
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+    for root in [fixture.root.join("registry"), registry.to_path_buf()] {
+        assert!(
+            fs::read_dir(root.join(".transfers"))
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(true),
+            "a journal stands in {}",
+            root.display()
+        );
+    }
+}
+
+#[test]
+fn transfer_dry_run_plans_the_workspace_move_and_writes_nothing() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    let registry = workspace_destination(&fixture, "project-agents");
+    fs::write(
+        registry.join("restore.json"),
+        r#"{"schema":"agentctl-restore/v1","units":["watch.service"],"early_units":["bridge.service"]}"#,
+    )
+    .unwrap();
+    fs::set_permissions(
+        registry.join("restore.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let before_source = tree(&fixture.root.join("registry"));
+    let before_destination = tree(&registry);
+    let mut options = moving_options(&fixture);
+    options.dry_run = true;
+    options.as_coordinator = true;
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+
+    assert_eq!(plan["dry_run"], true, "{plan}");
+    assert_eq!(plan["workspace_move"]["source_label"], "subagents");
+    assert_eq!(plan["workspace_move"]["destination_label"], "project-agents");
+    assert_eq!(
+        plan["workspace_move"]["destination_workspace_id"],
+        "project-workspace"
+    );
+    assert_eq!(
+        plan["workspace_move"]["presentation_reassigned_by_herdr"],
+        true
+    );
+    assert_eq!(plan["journal"]["schema"], "agentctl-transfer/v2");
+    assert_eq!(plan["journal"]["workspace_move"]["source_pane_id"], "owned");
+    assert_eq!(
+        plan["journal"]["workspace_move"]["destination_workspace_id"],
+        "project-workspace"
+    );
+    // Services stay out of the command, and the report names them.
+    let references = plan["services"]["destination"]["references"].to_string();
+    assert!(references.contains("watch.service"), "{references}");
+    assert!(references.contains("bridge.service"), "{references}");
+    let unchecked = plan["services"]["destination"]["unchecked"].to_string();
+    assert!(unchecked.contains("systemd"), "{unchecked}");
+    assert_eq!(tree(&fixture.root.join("registry")), before_source);
+    assert_eq!(tree(&registry), before_destination);
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+    assert!(fixture.client.closed.lock().unwrap().is_empty());
+}
+
+#[test]
+fn transfer_moves_the_pane_and_promotes_under_one_journal() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    let registry = workspace_destination(&fixture, "project-agents");
+    // A slot, an inflight item, and carried progress, so the flip has
+    // the shape a promotion actually has.
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.slot = Some("lane-slot".to_owned());
+    record.slot_project = Some(fixture.root.display().to_string());
+    fixture.manager().save(&record).unwrap();
+    let queue = fixture.root.join("registry/agents/worker/queue");
+    agent::enqueue(&queue, "in flight", Some("flight-one")).unwrap();
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(queue.join("inflight"))
+        .unwrap();
+    fs::rename(
+        queue.join("inbox/flight-one.json"),
+        queue.join("inflight/flight-one.json"),
+    )
+    .unwrap();
+    let progress = fixture.root.join("registry/.progress");
+    DirBuilder::new().mode(0o700).create(&progress).unwrap();
+    agent::atomic_json(
+        &progress.join("worker.json"),
+        &json!({
+            "schema": "agentctl-progress/v1", "file": fixture.root.join("s.md"),
+            "hours": 1.0, "declared_at": 1.0,
+        }),
+    )
+    .unwrap();
+    let before = fixture.manager().load("worker").unwrap();
+    let before_document =
+        agent::read_private_json(&fixture.root.join("registry/agents/worker/agent.json"))
+            .unwrap();
+    let runs_before = fixture.client.runs.lock().unwrap().len();
+    let keys_before = fixture.client.keys_sent.lock().unwrap().len();
+    unsafe {
+        std::env::set_var("AGENT_TEAMS_STATE_DIR", fixture.root.join("teams-state"));
+        std::env::set_var("XDG_STATE_HOME", fixture.root.join("state"));
+    }
+    let mut options = moving_options(&fixture);
+    options.as_coordinator = true;
+    let result = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+
+    assert_eq!(result["transferred"], "worker", "{result}");
+    assert_eq!(result["moved_presentation"]["pane_id"], "project-pane");
+    assert_eq!(result["workspace_move"]["destination_label"], "project-agents");
+    assert_moved_and_transferred(&fixture, &registry, &before.token);
+    let other = ManagedAgents::new(&fixture.client, &registry).unwrap();
+    assert_eq!(
+        other.designated_coordinator().unwrap().as_deref(),
+        Some("worker")
+    );
+    let after = other.load("worker").unwrap();
+    // The process and the generation didn't change; the presentation did.
+    assert_eq!(after.harness_identity, before.harness_identity);
+    assert_eq!(after.terminal_id, before.terminal_id);
+    assert_eq!(after.session_value, before.session_value);
+    assert_eq!(after.slot.as_deref(), Some("lane-slot"));
+    assert_eq!(after.launch_spec, before.launch_spec);
+    assert_eq!(after.former_tokens(), before.former_tokens());
+    let mut expected = before_document;
+    let mut actual =
+        agent::read_private_json(&registry.join("agents/worker/agent.json")).unwrap();
+    for document in [&mut expected, &mut actual] {
+        for key in ["pane_id", "tab_id", "workspace_id", "managed_by"] {
+            document.as_object_mut().unwrap().remove(key);
+        }
+    }
+    assert_eq!(actual, expected, "only the presentation and edge may differ");
+    assert!(registry
+        .join("agents/worker/queue/inflight/flight-one.json")
+        .exists());
+    assert!(registry.join(".progress/worker.json").exists());
+    // No typing, no close, and no standalone move journal anywhere.
+    assert_eq!(fixture.client.runs.lock().unwrap().len(), runs_before);
+    assert_eq!(fixture.client.keys_sent.lock().unwrap().len(), keys_before);
+    assert!(!registry.join("agents/worker/move.json").exists());
+    let archive = fs::read_dir(fixture.root.join("registry/.transfer-proof"))
+        .unwrap()
+        .flatten()
+        .next()
+        .expect("source archive proof");
+    let moved = agent::read_private_json(&archive.path().join("workspace-move.json")).unwrap();
+    assert_eq!(moved["pane_id"], "project-pane");
+    assert_eq!(moved["plan"]["source_pane_id"], "owned");
+    assert!(!archive.path().join("queue").exists());
+}
+
+#[test]
+fn transfer_rebinds_a_pane_queue_and_never_retypes_processed_history() {
+    let fixture = Fixture::new();
+    // No reported session, so the real send binds the queue to the pane
+    // itself: the binding a workspace move has to rebind.
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    live_queue(&fixture);
+    let registry = workspace_destination(&fixture, "project-agents");
+    let before = agent::read_private_json(
+        &fixture.root.join("registry/agents/worker/queue/target.json"),
+    )
+    .unwrap();
+    assert_eq!(before["kind"], "pane", "{before}");
+    assert_eq!(before["pane_id"], "owned");
+    let token = fixture.manager().load("worker").unwrap().token;
+    fixture
+        .manager()
+        .transfer_registration("worker", &moving_options(&fixture))
+        .unwrap();
+    assert_moved_and_transferred(&fixture, &registry, &token);
+    let target =
+        agent::read_private_json(&registry.join("agents/worker/queue/target.json")).unwrap();
+    assert_eq!(target["pane_id"], "project-pane", "{target}");
+
+    let other = ManagedAgents::new(&fixture.client, &registry).unwrap();
+    let typed_before = fixture.client.keys_sent.lock().unwrap().len();
+    let duplicate = other.send_identified(
+        "worker",
+        "real prompt",
+        DrainOptions {
+            ready_timeout: Duration::ZERO,
+            max_attempts: 1,
+            ..DrainOptions::default()
+        },
+        Some("real-one"),
+        None,
+    );
+    assert!(
+        duplicate.is_err() || fixture.client.keys_sent.lock().unwrap().len() == typed_before,
+        "a processed duplicate typed nothing: {duplicate:?}"
+    );
+    other
+        .send_identified(
+            "worker",
+            "after the promotion",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                max_attempts: 1,
+                ..DrainOptions::default()
+            },
+            Some("real-two"),
+            None,
+        )
+        .unwrap();
+    assert!(registry
+        .join("agents/worker/queue/processed/real-two.json")
+        .exists());
+}
+
+#[test]
+fn transfer_crash_at_each_step_of_a_workspace_move_reruns_to_one_end_state() {
+    for step in [
+        "between-journals",
+        "after-journals",
+        "inside-copies",
+        "after-staging",
+        "before-workspace-move",
+        "after-workspace-move",
+        "after-move-transform",
+        "after-proof",
+        "after-carried",
+        "after-publish",
+        "after-designation",
+        "after-archive-proof",
+        "after-source-retired",
+        "during-cleanup",
+    ] {
+        let fixture = Fixture::new();
+        live_queue(&fixture);
+        let registry = workspace_destination(&fixture, "project-agents");
+        let progress = fixture.root.join("registry/.progress");
+        DirBuilder::new().mode(0o700).create(&progress).unwrap();
+        agent::atomic_json(
+            &progress.join("worker.json"),
+            &json!({
+                "schema": "agentctl-progress/v1", "file": fixture.root.join("s.md"),
+                "hours": 1.0, "declared_at": 1.0,
+            }),
+        )
+        .unwrap();
+        let queue = fixture.root.join("registry/agents/worker/queue");
+        agent::enqueue(&queue, "in flight", Some("flight-one")).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(queue.join("inflight"))
+            .unwrap();
+        fs::rename(
+            queue.join("inbox/flight-one.json"),
+            queue.join("inflight/flight-one.json"),
+        )
+        .unwrap();
+        let token = fixture.manager().load("worker").unwrap().token;
+        let keys_before = fixture.client.keys_sent.lock().unwrap().len();
+        let options = moving_options(&fixture);
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = Some(step));
+        let crashed = fixture.manager().transfer_registration("worker", &options);
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+        assert!(crashed.is_err(), "{step} must crash");
+        // Moved but not flipped is a real state here, and it's still
+        // drainable nowhere: both loads refuse, and a standalone move
+        // won't step over the journal either.
+        let other = ManagedAgents::new(&fixture.client, &registry).unwrap();
+        assert!(
+            fixture.manager().load("worker").is_err(),
+            "{step}: source quiesced"
+        );
+        if step != "between-journals" {
+            assert!(other.load("worker").is_err(), "{step}: destination quiesced");
+        }
+        // Cleanup clears the source journal first, so that one step
+        // asks the destination, whose journal still stands.
+        let move_error = if step == "during-cleanup" {
+            ManagedAgents::new(&fixture.client, &registry)
+                .unwrap()
+                .with_project_workspace(Some("project-agents"))
+                .move_to_project_workspace("worker")
+                .unwrap_err()
+                .to_string()
+        } else {
+            fixture
+                .manager()
+                .with_project_workspace(Some("project-agents"))
+                .move_to_project_workspace("worker")
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(
+            move_error.contains("transfer") && move_error.contains("owed together"),
+            "{step}: {move_error}"
+        );
+        fixture
+            .manager()
+            .transfer_registration("worker", &options)
+            .unwrap_or_else(|error| panic!("{step} rerun: {error}"));
+        assert_moved_and_transferred(&fixture, &registry, &token);
+        assert!(registry
+            .join("agents/worker/queue/inflight/flight-one.json")
+            .exists());
+        assert_eq!(
+            fixture.client.keys_sent.lock().unwrap().len(),
+            keys_before,
+            "{step}: the transfer typed nothing"
+        );
+    }
+}
+
+#[test]
+fn transfer_journal_stands_when_herdr_disagrees_about_the_pane() {
+    let crash_after = |step: &'static str| {
+        let fixture = Fixture::new();
+        live_queue(&fixture);
+        let registry = workspace_destination(&fixture, "project-agents");
+        let token = fixture.manager().load("worker").unwrap().token;
+        let options = moving_options(&fixture);
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = Some(step));
+        assert!(fixture
+            .manager()
+            .transfer_registration("worker", &options)
+            .is_err());
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+        (fixture, registry, token, options)
+    };
+    let journals_stand = |fixture: &Fixture, registry: &Path| {
+        for root in [fixture.root.join("registry"), registry.to_path_buf()] {
+            assert!(
+                fs::read_dir(root.join(".transfers"))
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| entry.path().extension().is_some_and(|kind| kind == "json")),
+                "no journal in {}",
+                root.display()
+            );
+        }
+    };
+
+    // Moved but not flipped, then a sibling joins the new tab.
+    let (fixture, registry, token, options) = crash_after("after-workspace-move");
+    assert!(!registry.join("agents/worker").exists());
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: "sibling".to_owned(),
+        tab_id: "project-tab".to_owned(),
+        workspace_id: "project-workspace".to_owned(),
+    });
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("stands"), "{error}");
+    assert!(error.contains("another pane"), "{error}");
+    journals_stand(&fixture, &registry);
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|pane| pane.pane_id != "sibling");
+    fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    assert_moved_and_transferred(&fixture, &registry, &token);
+
+    // The moved pane's harness is another process now.
+    let (fixture, registry, _token, options) = crash_after("after-workspace-move");
+    fixture
+        .client
+        .harness_pids
+        .lock()
+        .unwrap()
+        .insert("project-pane".to_owned(), 999);
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("pinned harness process"), "{error}");
+    journals_stand(&fixture, &registry);
+    assert!(!registry.join("agents/worker").exists());
+
+    // Both the recorded and the named pane are live.
+    let (fixture, registry, _token, options) = crash_after("after-workspace-move");
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: "owned".to_owned(),
+        tab_id: "tab".to_owned(),
+        workspace_id: "workspace".to_owned(),
+    });
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("both the recorded pane"), "{error}");
+    journals_stand(&fixture, &registry);
+
+    // Published, then Herdr puts the pane back where it started. This
+    // ordering never produces flipped but not moved, so a hand move
+    // refuses instead of being read as a phase.
+    let (fixture, registry, token, options) = crash_after("after-publish");
+    assert!(registry.join("agents/worker").exists());
+    let moved_panes = fixture.client.panes.lock().unwrap().clone();
+    let pid = fixture
+        .client
+        .harness_pids
+        .lock()
+        .unwrap()
+        .remove("project-pane")
+        .unwrap();
+    *fixture.client.panes.lock().unwrap() = vec![Pane {
+        pane_id: "owned".to_owned(),
+        tab_id: "tab".to_owned(),
+        workspace_id: "workspace".to_owned(),
+    }];
+    *fixture.client.named_pane.lock().unwrap() = "owned".to_owned();
+    fixture
+        .client
+        .harness_pids
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned(), pid);
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("published the destination record"), "{error}");
+    journals_stand(&fixture, &registry);
+    assert!(fixture.root.join("registry/agents/worker").exists());
+    *fixture.client.panes.lock().unwrap() = moved_panes;
+    *fixture.client.named_pane.lock().unwrap() = "project-pane".to_owned();
+    fixture
+        .client
+        .harness_pids
+        .lock()
+        .unwrap()
+        .insert("project-pane".to_owned(), pid);
+    fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    assert_moved_and_transferred(&fixture, &registry, &token);
+}
+
+#[test]
+fn transfer_records_a_new_terminal_only_under_the_anchor_proof() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    let registry = workspace_destination(&fixture, "project-agents");
+    let before = fixture.manager().load("worker").unwrap();
+    let options = moving_options(&fixture);
+    super::super::transfer::FAIL_TRANSFER_AT
+        .with(|at| *at.borrow_mut() = Some("after-workspace-move"));
+    assert!(fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .is_err());
+    super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+    // Herdr gave the moved pane a new terminal, which the fake's move
+    // doesn't do on its own and the real client warns about.
+    fixture
+        .client
+        .terminals
+        .lock()
+        .unwrap()
+        .insert("project-pane".to_owned(), "term-reassigned".to_owned());
+    fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    let after = ManagedAgents::new(&fixture.client, &registry)
+        .unwrap()
+        .load("worker")
+        .unwrap();
+    assert_eq!(after.terminal_id.as_deref(), Some("term-reassigned"));
+    assert_eq!(after.harness_identity, before.harness_identity);
+}
+
+#[test]
+fn transfer_policy_removed_mid_journal_finishes_and_changed_refuses() {
+    let write_policy = |registry: &Path, label: Option<&str>| {
+        let mut config = json!({"schema": "agentctl-profiles/v1", "profiles": {}});
+        if let Some(label) = label {
+            config["workspace"] = json!(label);
+        }
+        agent::atomic_json(&registry.join("profiles.json"), &config).unwrap();
+    };
+    for changed in [false, true] {
+        let fixture = Fixture::new();
+        live_queue(&fixture);
+        let registry = workspace_destination(&fixture, "project-agents");
+        let token = fixture.manager().load("worker").unwrap().token;
+        let options = moving_options(&fixture);
+        super::super::transfer::FAIL_TRANSFER_AT
+            .with(|at| *at.borrow_mut() = Some("after-workspace-move"));
+        assert!(fixture
+            .manager()
+            .transfer_registration("worker", &options)
+            .is_err());
+        super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+        if changed {
+            write_policy(&registry, Some("subagents"));
+            let error = fixture
+                .manager()
+                .transfer_registration("worker", &options)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("policy changed"), "{error}");
+            assert!(error.contains("stands"), "{error}");
+            write_policy(&registry, Some("project-agents"));
+        } else {
+            write_policy(&registry, None);
+        }
+        fixture
+            .manager()
+            .transfer_registration("worker", &options)
+            .unwrap();
+        assert_moved_and_transferred(&fixture, &registry, &token);
+    }
+}
+
+#[test]
+fn transfer_refuses_records_that_cant_move_natively_before_any_write() {
+    // Admission is the same code in both forms, and the dry run takes
+    // no locks, so whole-tree equality means what it says here.
+    let refusing = |fixture: &Fixture| {
+        let mut options = moving_options(fixture);
+        options.dry_run = true;
+        options
+    };
+    // A custom pane: how Muse usually launches, with no managed name
+    // to recover the assigned pane by.
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "muse".to_owned(),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let registry = workspace_destination(&fixture, "project-agents");
+    let before_source = tree(&fixture.root.join("registry"));
+    let before_destination = tree(&registry);
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &refusing(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("herdr-pane"), "{error}");
+    assert!(error.contains("can't move natively"), "{error}");
+    assert!(error.contains("agentctl stop worker"), "{error}");
+    assert!(error.contains("--resume SESSION"), "{error}");
+    assert!(error.contains("don't survive"), "{error}");
+    assert_eq!(tree(&fixture.root.join("registry")), before_source);
+    assert_eq!(tree(&registry), before_destination);
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+
+    // A split tab.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .push(Fake::pane("sibling"));
+    let registry = workspace_destination(&fixture, "project-agents");
+    let before_destination = tree(&registry);
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &refusing(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("contains another pane"), "{error}");
+    assert_eq!(tree(&registry), before_destination);
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+
+    // No harness anchor, which a nested row also has no way to carry.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut record = fixture.manager().load("worker").unwrap();
+    record.harness_identity = None;
+    record.anchor_rule = None;
+    fixture.manager().save(&record).unwrap();
+    workspace_destination(&fixture, "project-agents");
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &refusing(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("agentctl anchor worker"), "{error}");
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+
+    // The managed name points somewhere else.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    *fixture.client.named_pane.lock().unwrap() = "elsewhere".to_owned();
+    workspace_destination(&fixture, "project-agents");
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &refusing(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("doesn't point at the recorded pane"), "{error}");
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+
+    // A pending standalone move keeps its own command.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let record = fixture.manager().load("worker").unwrap();
+    fixture
+        .manager()
+        .write_move_intent(&record, "project-workspace")
+        .unwrap();
+    workspace_destination(&fixture, "project-agents");
+    let error = fixture
+        .manager()
+        .transfer_registration("worker", &refusing(&fixture))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("agentctl move worker"), "{error}");
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+}
+
+#[test]
+fn transfer_custom_pane_already_in_the_policy_workspace_still_flips() {
+    let fixture = Fixture::new();
+    fixture
+        .manager()
+        .start(
+            "worker",
+            &fixture.root,
+            StartOptions {
+                workspace_id: Some("workspace".to_owned()),
+                harness: "muse".to_owned(),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    // The fake reports the started pane under `subagents`.
+    let registry = workspace_destination(&fixture, "subagents");
+    let token = fixture.manager().load("worker").unwrap().token;
+    let mut options = moving_options(&fixture);
+    options.to_registry = registry.clone();
+    let result = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    assert_eq!(result["workspace_move"], Value::Null, "{result}");
+    assert_eq!(result["moved_presentation"], Value::Null);
+    let after = ManagedAgents::new(&fixture.client, &registry)
+        .unwrap()
+        .load("worker")
+        .unwrap();
+    assert_eq!(after.token, token);
+    assert_eq!(after.pane_id.as_deref(), Some("owned"));
+    assert!(fixture.client.moves.lock().unwrap().is_empty());
+}
+
+#[test]
+fn transfer_moved_pane_stays_reserved_while_the_journal_stands() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    let registry = workspace_destination(&fixture, "project-agents");
+    let options = moving_options(&fixture);
+    super::super::transfer::FAIL_TRANSFER_AT
+        .with(|at| *at.borrow_mut() = Some("after-workspace-move"));
+    assert!(fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .is_err());
+    super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+    // Adoption under another name can't take the pane Herdr assigned,
+    // even though no destination record names it yet.
+    let other = ManagedAgents::new(&fixture.client, &registry).unwrap();
+    assert_eq!(
+        other.claim_owner("project-pane", None, None).unwrap().as_deref(),
+        Some("worker")
+    );
+    assert_eq!(
+        other.claim_owner("owned", None, None).unwrap().as_deref(),
+        Some("worker")
+    );
+}
+
+#[test]
+fn transfer_journal_refuses_an_incoherent_workspace_move() {
+    let fixture = Fixture::new();
+    fixture.start(None);
+    workspace_destination(&fixture, "project-agents");
+    let mut options = moving_options(&fixture);
+    options.dry_run = true;
+    let plan = fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    let journal = || {
+        serde_json::from_value::<super::super::transfer::TransferJournal>(plan["journal"].clone())
+            .unwrap()
+    };
+    journal().validate().unwrap();
+    let mut bad = journal();
+    bad.workspace_move.as_mut().unwrap().source_pane_id = "someone-else".to_owned();
+    assert!(bad.validate().is_err(), "the move names another pane");
+    let mut bad = journal();
+    let plan = bad.workspace_move.as_mut().unwrap();
+    plan.destination_workspace_id = plan.source_workspace_id.clone();
+    assert!(bad.validate().is_err(), "the move goes nowhere");
+    let mut bad = journal();
+    bad.schema = "agentctl-transfer/v1".to_owned();
+    assert!(
+        bad.validate().is_err(),
+        "a v1 reader mustn't flip without moving"
+    );
+}
+
+#[test]
+fn transfer_replaces_partial_staging_a_crash_left_behind() {
+    let fixture = Fixture::new();
+    live_queue(&fixture);
+    let registry = workspace_destination(&fixture, "project-agents");
+    let token = fixture.manager().load("worker").unwrap().token;
+    let options = moving_options(&fixture);
+    super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = Some("after-staging"));
+    assert!(fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .is_err());
+    super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
+    // What a crash inside a copy leaves: a staged file holding some of
+    // the bytes, which the rerun must replace rather than trust or
+    // trip over.
+    let staged = fs::read_dir(registry.join(".transfers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("staging directory");
+    fs::write(
+        staged.join("staged/agent/queue/processed/real-one.json"),
+        b"{\"id\": \"real",
+    )
+    .unwrap();
+    fixture
+        .manager()
+        .transfer_registration("worker", &options)
+        .unwrap();
+    assert_moved_and_transferred(&fixture, &registry, &token);
 }

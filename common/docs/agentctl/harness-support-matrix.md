@@ -105,7 +105,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Transient-failure recovery | supported | supported | none | none | none |
 | Stalled-goal resume | none | supported | none | none | none |
 | Team-pinned services (#3109) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (agentctl and Slack) | partial (wrappers move) |
-| Transfer between registries (`transfer-registration`, #3144) | partial (flip, fixtures) | partial (flip, fixtures) | partial (flip, fixtures) | none (refuses by name) | none (refuses by name) |
+| Transfer between registries (`transfer-registration`, #3144) | partial (flip and workspace move, fixtures) | partial (flip and workspace move, fixtures) | partial (flip; workspace move refuses a custom pane) | none (refuses by name) | none (refuses by name) |
 
 The rows below give, for each capability, the one-line truth per harness,
 the issue that tracks it, and the code that implements it. A reader who
@@ -2092,21 +2092,42 @@ Admission, `--dry-run`, and the flip run in the Rust edition
 active namespace, publishing under the pane lock, the source
 archived as proof only after destination proof and read-back, and a
 standing journal quiescing drains, sends, and lifecycle verbs in
-both editions. No cell is fully supported yet, because the proof is
-fixture registries only and rollback refuses by name.
+both editions. When the destination workspace policy doesn't match
+the pane's live label, that same journal also covers Herdr's native
+workspace move, for an owned native Herdr agent only. No cell is
+fully supported yet, because the proof is fixture registries and a
+fake Herdr, the workspace-move tests are written but unrun, and
+rollback refuses by name.
 
-- **Claude Code, Codex, Muse**: partial — a live owned interactive
-  Herdr lane plans whole, token and former proof, queue, profile,
-  slot, and bindings included, and the fixture tests cover Muse and
-  Claude lanes beside the default Codex one. The pane proof is the
-  ordinary recipient check, so nothing here reads a harness screen.
+- **Claude Code, Codex**: partial — a live owned interactive Herdr
+  lane plans whole, token and former proof, queue, profile, slot, and
+  bindings included. These harnesses launch native (adapter `herdr`),
+  so a lane with its harness anchor also moves workspaces inside the
+  journal: Herdr reassigns the pane, tab, and possibly the terminal,
+  while the process, token, native session, and queue don't change.
+  A nested row carries no anchor, so it refuses a move by name and
+  names `agentctl anchor` first.
+- **Muse**: partial, and narrower — Muse usually launches as a
+  custom pane (`herdr-pane`), which Herdr reports under its harness
+  kind rather than the agent's name. There's no managed name to
+  recover an assigned pane by after a crash, so a Muse lane whose
+  destination needs another workspace refuses before any write and
+  names the manual stop-and-resume sequence and what it loses. A
+  custom pane already in the policy workspace still flips, and a
+  Muse lane a revive re-owned under the native adapter moves like
+  the other native lanes when it carries an anchor.
 - **Unknown TUI**: none — an unrecognised TUI is adopted foreign in
   practice, and foreign records refuse by name in this slice.
 - **Headless**: none, refused by name with the other modes. A stopped
   headless agent reports no probe error, so admission judges the
   record and the live pane itself rather than an absent error.
-- **Python edition**: none. It refuses `transfer-registration` with
-  exit 2, as it refuses the other Rust-only control commands.
+- **Python edition**: none for the command, and load-bearing for the
+  journal. It refuses `transfer-registration` with exit 2, as it
+  refuses the other Rust-only control commands, while its load path
+  refuses a name a standing transfer journal reserves. Its own
+  `agentctl move` therefore won't step over a Rust transfer that's
+  between the workspace move and the flip, and neither will a Python
+  send or drain.
 
 ## Where the owner would be surprised
 
@@ -2235,6 +2256,11 @@ differential lockstep for the interactive core, but it is not identical:
   journal naming the cwd at revive, and keeps the manual
   retire-stale-registration plus adopt recovery for interrupted
   revives.
+- Transfer between registries (#3144) is Rust-only, workspace move
+  included: this edition refuses `transfer-registration` with exit 2.
+  It does read the journal, though, so a standing transfer quiesces
+  its loads, sends, drains, and standalone `move` exactly as it
+  quiesces the Rust ones. See the transfer row.
 - Where the two editions disagree, this matrix records the Rust
   edition, and the disagreement itself is a cell to fix, not a detail
   to omit.

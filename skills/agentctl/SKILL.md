@@ -88,6 +88,7 @@ Use the installed command as the authority:
 - `agentctl prompts NAME` (reveal a collapsed question for inspection; never select or submit)
 - `agentctl answer NAME --option N` or `--text TEXT` (recognized forms only)
 - `agentctl move NAME`
+- `agentctl transfer-registration NAME --to-registry DIR (--managed-by NAME | --clear-manager) [--as-coordinator] --dry-run` (Rust only; fixtures and a fake Herdr so far, so don't run it against a live registry until its issue says so)
 - `agentctl tabs enable` (turn tab gardening on for the registry: dry run first, keeper by
   default, `--timer` fallback, verified before it reports success; `agentctl tabs check` proves
   the tab invariants read-only, and `status`/`list` carry the `tab_hygiene` state — when they warn
@@ -139,6 +140,21 @@ move command; stop refuses until recovery commits the new pane identity. A
 pending move remains recoverable even if the project `workspace` key was
 removed: the rerun uses the exact destination workspace ID stored in the
 durable intent and does not choose a new destination.
+
+`agentctl move` only reaches the workspace the agent's own registry
+configures, so promoting a lane into its own team is
+`transfer-registration`'s job (#3144, Rust only). One journal in both
+registries covers the registry flip and, when the destination policy
+needs another workspace, Herdr's native move of an owned native agent:
+the process, conversation, token, slot, and whole queue don't change,
+while Herdr reassigns the pane and tab. A custom pane — how Muse usually
+launches — can't move natively, so the command refuses by name and names
+the manual stop-and-resume sequence instead of faking it. Services stay
+out of the command; its report names the bridges, watchers, and restore
+sets an operator still has to settle. The code has only run against
+fixture registries and a fake Herdr, and its workspace-move tests are
+written but unrun, so don't point it at a live team yet. Check the harness
+support matrix for the per-harness truth.
 
 When a task needs its own machine, such as a checkout that must not be created
 locally, and `agentctl capabilities` lists `agentcloud`, start an agentcloud

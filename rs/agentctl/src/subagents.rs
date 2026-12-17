@@ -11186,10 +11186,18 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
     ) -> Result<Option<String>> {
         // A standing transfer reserves its pane and token, not just
         // its name (#3144): adoption under another name must not make
-        // a second drainable record for one pane.
+        // a second drainable record for one pane. A moving journal
+        // reserves the pane Herdr assigned too, which only the managed
+        // name can name in the window between the move and the flip.
         if let Some(journal) = transfer::transfer_journals(&self.registry)?
             .into_iter()
-            .find(|journal| journal.pane_id == pane_id && Some(journal.agent.as_str()) != exclude)
+            .find(|journal| {
+                Some(journal.agent.as_str()) != exclude
+                    && (journal.pane_id == pane_id
+                        || (journal.workspace_move.is_some()
+                            && self.client.agent_pane(&journal.agent).ok().as_deref()
+                                == Some(pane_id)))
+            })
         {
             return Ok(Some(journal.agent));
         }

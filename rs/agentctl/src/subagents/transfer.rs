@@ -1,20 +1,27 @@
 //! Transferring a live owned agent between registries (#3144
-//! agentctl-transfer-registration), first slice: the journal shape,
-//! admission, and `--dry-run`.
+//! agentctl-transfer-registration): admission, `--dry-run`, and a
+//! flip whose one journal also covers Herdr's native workspace move
+//! when the destination policy needs another workspace.
 //!
-//! This slice proves a plan and writes nothing. The flip itself —
-//! staging, publishing under the pane lock, archiving the source as
-//! proof, and rollback — isn't here yet, so a real run refuses by
-//! name instead of half-working. What the dry run prints is the exact
-//! immutable journal a later slice publishes in both registries, plus
-//! the report that slice would print before it changes anything.
+//! The journal is published in both registries before anything moves,
+//! and a rerun derives which halves are done from it, the hashed
+//! files, and what Herdr reports. Staging goes before the workspace
+//! move and publishing only after the moved pane is proved, so a
+//! crash leaves the agent quiesced everywhere rather than drainable
+//! in a workspace its record doesn't name. Rollback and the systemd
+//! census remain their own slices and refuse or report unchecked by
+//! name. Fixture registries and a fake Herdr are the only surface any
+//! of this has run against.
 
 use super::control::{ControlNode, CREATED_BY};
 use super::direct_reports::{assigned_edge, live_reports, raw_cycle, span_warning, with_subject};
 use super::*;
 
-/// Schema of one transfer journal.
-pub(super) const TRANSFER_SCHEMA: &str = "agentctl-transfer/v1";
+/// Schema of one transfer journal. V2 for every transfer, not only a
+/// moving one: a build that read a workspace-move plan as an unknown
+/// key could flip a registry without moving the pane, and no live
+/// registry ran v1.
+pub(super) const TRANSFER_SCHEMA: &str = "agentctl-transfer/v2";
 /// Directory below each registry holding transfer journals.
 pub(super) const TRANSFERS_DIRECTORY: &str = ".transfers";
 /// Queue lanes that move whole, from the queue crate that writes them.
@@ -85,6 +92,22 @@ pub(super) struct BindingRow {
     pub thread_id: String,
 }
 
+/// Herdr's native workspace move as a transfer journal plans it: the
+/// presentation admission proved, and the exact destination workspace
+/// the destination policy resolved to. The pane, tab, and possibly
+/// terminal Herdr assigns aren't here, because Herdr chooses them
+/// during the move; a rerun recovers them through the managed name,
+/// which is the identity a standalone move already trusts.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct WorkspaceMove {
+    pub source_pane_id: String,
+    pub source_tab_id: String,
+    pub source_workspace_id: String,
+    pub source_label: String,
+    pub destination_workspace_id: String,
+    pub destination_label: String,
+}
+
 /// The immutable plan one transfer publishes in both registries.
 ///
 /// The phase isn't a field: a rerun derives it from this journal and
@@ -110,9 +133,15 @@ pub(super) struct TransferJournal {
     /// Transfer this one rolls back, when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_of: Option<String>,
+    /// The workspace move this journal also covers, when the
+    /// destination policy doesn't match the pane's live label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_move: Option<WorkspaceMove>,
     pub record_sha256: String,
-    /// The staged record's bytes: the source record with only its
-    /// manager edge changed, so a rerun accepts its own staging.
+    /// The staged record's bytes before any workspace move: the source
+    /// record with only its manager edge changed. A moving transfer
+    /// derives its destination record from these bytes plus the proved
+    /// live presentation, since Herdr assigns the new IDs mid-flip.
     pub staged_record_sha256: String,
     /// The dry-run report, journal excluded, so a real run and a
     /// resume print what admission promised.
@@ -183,6 +212,22 @@ impl TransferJournal {
         }
         if self.as_coordinator && self.managed_by.is_some() {
             return Err(bad("a coordinator placement carries no manager edge"));
+        }
+        if let Some(plan) = &self.workspace_move {
+            if plan.source_pane_id != self.pane_id
+                || plan.source_tab_id.is_empty()
+                || plan.source_workspace_id.is_empty()
+                || plan.source_label.is_empty()
+                || plan.destination_workspace_id.is_empty()
+                || plan.destination_label.is_empty()
+                || plan.destination_workspace_id == plan.source_workspace_id
+                || plan.destination_label == plan.source_label
+            {
+                return Err(bad(
+                    "the workspace move doesn't name this journal's pane and a \
+                     different destination workspace",
+                ));
+            }
         }
         let record = self
             .manifest
@@ -1006,8 +1051,8 @@ pub(super) fn profile_check(
 
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Plan transferring one live owned agent to another registry
-    /// (#3144), first slice: admission and the journal, with the flip
-    /// refused by name until its own slice lands.
+    /// (#3144): admission and the journal, workspace move included
+    /// when the destination policy needs one.
     ///
     /// The dry run writes nothing in either registry and takes no
     /// registry, lifecycle, queue, or pane lock. An existing bridge
@@ -1211,6 +1256,139 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         )
     }
 
+    /// The workspace move admission plans, or `None` when the
+    /// destination has no policy or the pane already matches it.
+    ///
+    /// Only an owned native Herdr agent moves: its managed name follows
+    /// the pane, and that name plus the harness anchor is what a rerun
+    /// recovers the presentation Herdr assigned by. Every other record
+    /// refuses here, before any write, with its key named.
+    fn transfer_workspace_move(
+        &self,
+        record: &AgentRecord,
+        info: &AgentPaneInfo,
+        other: &ManagedAgents<'_, A>,
+    ) -> Result<Option<WorkspaceMove>> {
+        let Some(policy) = other.project_workspace()? else {
+            return Ok(None);
+        };
+        let label = self.client.workspace_label(&info.workspace_id)?;
+        if label == policy {
+            return Ok(None);
+        }
+        let agent_name = record.name.as_str();
+        let pane = record.pane_id.as_deref().expect("checked by the caller");
+        if record.adapter != "herdr" {
+            return Err(refused(format!(
+                "transfer refused: workspace policy {policy:?} in the destination \
+                 configuration doesn't match the pane's live label {label:?}, and \
+                 adapter {:?} can't move natively: a custom pane is reported to \
+                 Herdr under its harness kind, so no managed name could recover \
+                 the pane Herdr assigns after a crash. This command won't fake \
+                 the manual sequence — announce the promotion, wait for \
+                 {agent_name:?} to reach its own safe point, stop the source \
+                 record with `agentctl stop {agent_name}`, then resume the same \
+                 native session in the destination with `agentctl start \
+                 {agent_name} --resume SESSION` under its profile, accepting \
+                 that the token, queue history with its duplicate suppression, \
+                 slot, and identity proofs don't survive that dance. Fixing the \
+                 destination policy to {label:?} is the other honest option, \
+                 and this lane then transfers without moving",
+                record.adapter
+            )));
+        }
+        if record.harness_anchor().is_none() {
+            return Err(refused(format!(
+                "transfer refused: workspace policy {policy:?} needs a native \
+                 workspace move, and {agent_name:?} carries no pinned harness \
+                 process to prove the pane Herdr assigns is still this process; \
+                 run `agentctl anchor {agent_name}` first"
+            )));
+        }
+        let (Some(tab), Some(workspace)) = (record.tab_id.clone(), record.workspace_id.clone())
+        else {
+            return Err(refused(format!(
+                "transfer refused: {agent_name:?} records no tab or workspace, so \
+                 a native workspace move to {policy:?} has no source presentation \
+                 to journal"
+            )));
+        };
+        if workspace != info.workspace_id || info.tab_id.as_deref() != Some(tab.as_str()) {
+            return Err(refused(format!(
+                "transfer refused: pane {pane:?} sits in tab {:?} of workspace \
+                 {:?}, not the recorded tab {tab:?} of workspace {workspace:?}",
+                info.tab_id, info.workspace_id
+            )));
+        }
+        if self.client.agent_pane(agent_name)? != pane {
+            return Err(refused(format!(
+                "transfer refused: the managed Herdr name {agent_name:?} doesn't \
+                 point at the recorded pane {pane:?}, so a workspace move would \
+                 have no recovery identity"
+            )));
+        }
+        let panes = self.client.panes()?;
+        let presentations: Vec<&Pane> = panes
+            .iter()
+            .filter(|entry| entry.pane_id == pane)
+            .collect();
+        if presentations.len() != 1
+            || presentations[0].tab_id != tab
+            || presentations[0].workspace_id != workspace
+        {
+            return Err(refused(format!(
+                "transfer refused: expected one source presentation of pane \
+                 {pane:?} in tab {tab:?}, found {}",
+                presentations.len()
+            )));
+        }
+        if panes
+            .iter()
+            .filter(|entry| entry.workspace_id == workspace && entry.tab_id == tab)
+            .count()
+            != 1
+        {
+            return Err(refused(format!(
+                "transfer refused: tab {tab:?} of {agent_name:?} contains another \
+                 pane, and Herdr's native move takes one pane into a fresh tab; \
+                 give the lane its own tab first"
+            )));
+        }
+        // The destination must already exist under one label, exactly
+        // as a standalone move requires; formation owns creating it.
+        let destination = self
+            .client
+            .workspace_id_for_label(&policy)?
+            .ok_or_else(|| {
+                refused(format!(
+                    "transfer refused: workspace policy {policy:?} in the \
+                     destination configuration names a workspace that does not \
+                     exist, while the pane's live label is {label:?}; create that \
+                     workspace first"
+                ))
+            })?;
+        if self.client.workspace_label(&destination)? != policy {
+            return Err(refused(format!(
+                "transfer refused: destination workspace {destination:?} changed \
+                 its label during resolution, so it isn't {policy:?} any more"
+            )));
+        }
+        if destination == workspace {
+            return Err(refused(format!(
+                "transfer refused: workspace policy {policy:?} resolves to the \
+                 pane's own workspace {workspace:?} under another label {label:?}"
+            )));
+        }
+        Ok(Some(WorkspaceMove {
+            source_pane_id: pane.to_owned(),
+            source_tab_id: tab,
+            source_workspace_id: workspace,
+            source_label: label,
+            destination_workspace_id: destination,
+            destination_label: policy,
+        }))
+    }
+
     /// Destination admission, placement, and the journal itself.
     /// Split from the entry only so each half stays readable; the
     /// checks run in the order a refusal should name them.
@@ -1303,16 +1481,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                  agent's token or a former token",
             ));
         }
-        if let Some(policy) = other.project_workspace()? {
-            let label = self.client.workspace_label(&info.workspace_id)?;
-            if label != policy {
-                return Err(refused(format!(
-                    "transfer refused: workspace policy {policy:?} in the destination \
-                     configuration doesn't match the pane's live label {label:?}; no \
-                     tab movement is promised, so move the pane first or fix the policy"
-                )));
-            }
-        }
+        // A policy the pane doesn't match joins Herdr's native move
+        // to this journal, or refuses by name before any write.
+        let workspace_move = self.transfer_workspace_move(record, info, other)?;
         // Landing holds are name-keyed chains, not token proof.
         for (what, registry) in [
             ("source", Path::new(&source.path)),
@@ -1560,6 +1731,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             managed_by: edge,
             as_coordinator: options.as_coordinator,
             rollback_of: None,
+            workspace_move: workspace_move.clone(),
             record_sha256,
             staged_record_sha256,
             report: json!(null),
@@ -1646,9 +1818,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             },
             "queue_residue_left_behind": queue_residue,
             "previous_coordinator": previous_coordinator,
+            // The move the journal covers, when there is one. Herdr
+            // assigns the new pane and tab during the flip, so a dry
+            // run names the exact destination workspace and says the
+            // presentation will change rather than inventing IDs.
+            "workspace_move": workspace_move.as_ref().map(|plan| json!({
+                "source_pane_id": plan.source_pane_id,
+                "source_tab_id": plan.source_tab_id,
+                "source_workspace_id": plan.source_workspace_id,
+                "source_label": plan.source_label,
+                "destination_workspace_id": plan.destination_workspace_id,
+                "destination_label": plan.destination_label,
+                "presentation_reassigned_by_herdr": true,
+                "process_and_conversation_unchanged": true,
+            })),
             "not_implemented": [
                 "rollback as a reverse transfer",
                 "systemd unit census for watchers, bridges, and timers",
+                "bridge repointing and one bridge per channel",
             ],
         });
         journal.report = report.clone();
@@ -1712,6 +1899,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if carried != journal.carried {
             return Err(moved("the carried progress, aliases, or lineage"));
         }
+        // Files standing still isn't one moment when the pane moved
+        // under the plan, so a moving journal reproves its source
+        // presentation here too.
+        if journal.workspace_move.is_some()
+            && !matches!(self.transfer_move_state(journal, &current), Ok(None))
+        {
+            return Err(moved("the pane's live presentation"));
+        }
         Ok(())
     }
 }
@@ -1747,8 +1942,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if names.iter().any(|name| {
                 *name == journal.agent || journal.aliases.iter().any(|alias| alias.old == *name)
             }) {
+                let halves = match &journal.workspace_move {
+                    Some(plan) => format!(
+                        ", with the workspace move to {:?} and the registry flip \
+                         owed together under one journal",
+                        plan.destination_label
+                    ),
+                    None => String::new(),
+                };
                 return Err(fail(format!(
-                    "transfer of {:?} to {} is incomplete; rerun the same \
+                    "transfer of {:?} to {} is incomplete{halves}; rerun the same \
                      `agentctl transfer-registration {}` command to finish it",
                     journal.agent, journal.destination.path, journal.agent
                 )));
@@ -1787,6 +1990,14 @@ fn copy_manifested(source: &Path, destination: &Path, entry: &ManifestEntry) -> 
             )));
         }
         // Unproved staging from a crash: replaced below, never trusted.
+        // The removal is what makes that true, since the copy itself
+        // creates the file new.
+        fs::remove_file(destination).map_err(|error| {
+            fail(format!(
+                "cannot replace unproved staging {}: {error}",
+                destination.display()
+            ))
+        })?;
     }
     let bytes = fs::read(source).map_err(|error| {
         fail(format!(
@@ -1839,7 +2050,308 @@ fn verify_manifested(directory: &Path, entries: &[ManifestEntry], skip_record: b
     Ok(())
 }
 
+/// The presentation Herdr assigned a moved pane, proved live rather
+/// than remembered in a second journal.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MovedPresentation {
+    pane_id: String,
+    tab_id: String,
+    workspace_id: String,
+    terminal_id: Option<String>,
+}
+
+/// One JSON document's digest, in the exact bytes the atomic writer
+/// would leave.
+fn document_digest(document: &Value) -> Result<String> {
+    Ok(digest(
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(document).map_err(|error| fail(error.to_string()))?
+        )
+        .as_bytes(),
+    ))
+}
+
+/// The one destination record a journal allows: the source bytes with
+/// the settled manager edge, plus Herdr's proved presentation when the
+/// journal moved the pane. A moving record is always flat, because
+/// admission required the harness anchor only a flat record carries.
+fn destination_record(
+    mut document: Value,
+    journal: &TransferJournal,
+    moved: Option<&MovedPresentation>,
+) -> Result<Value> {
+    match &journal.managed_by {
+        Some(edge) => {
+            document["managed_by"] =
+                serde_json::to_value(edge).map_err(|error| fail(error.to_string()))?;
+        }
+        None => {
+            document
+                .as_object_mut()
+                .map(|object| object.remove("managed_by"));
+        }
+    }
+    if let Some(moved) = moved {
+        document["pane_id"] = json!(moved.pane_id);
+        document["tab_id"] = json!(moved.tab_id);
+        document["workspace_id"] = json!(moved.workspace_id);
+        document["terminal_id"] = json!(moved.terminal_id);
+    }
+    Ok(document)
+}
+
+/// The queue target binding for a moved pane, in the queue crate's own
+/// shape: a session binding doesn't mention the pane, and a pane
+/// binding names the new one, exactly as a standalone move rebinds it.
+fn moved_queue_target(record: &AgentRecord, moved: &MovedPresentation) -> Result<Value> {
+    let (session_agent, session_value) = record.routing_session();
+    agent::binding(&Target {
+        pane_id: Some(moved.pane_id.clone()),
+        session_agent,
+        session_value,
+        expected_agent: record.expected_agent(),
+        expected_workspace: None,
+        expected_cwd: Some(PathBuf::from(&record.cwd)),
+    })
+}
+
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
+    /// Which side of the workspace move Herdr is on: `None` while the
+    /// recorded pane still stands proved in its source tab, or the
+    /// presentation Herdr assigned. The managed name is the recovery
+    /// identity, as it is for a standalone move, and the harness anchor
+    /// must still be the pane's foreground program on either side.
+    /// Anything else is a disagreement the journal won't guess through.
+    fn transfer_move_state(
+        &self,
+        journal: &TransferJournal,
+        record: &AgentRecord,
+    ) -> Result<Option<MovedPresentation>> {
+        let plan = journal
+            .workspace_move
+            .as_ref()
+            .expect("a moving journal carries its plan");
+        let standing = |owed: &str, why: String| {
+            fail(format!(
+                "transfer journal {} for {:?} stands: {owed}; {why}. The agent is \
+                 drainable nowhere while the journal stands, and rerunning the \
+                 same `agentctl transfer-registration {}` command finishes it \
+                 once Herdr agrees again",
+                journal.transfer_id, journal.agent, journal.agent
+            ))
+        };
+        let owed = format!(
+            "the workspace move from {:?} to {:?} and the registry flip are \
+             still owed together",
+            plan.source_label, plan.destination_label
+        );
+        let Some(anchor) = record.harness_anchor() else {
+            return Err(standing(
+                &owed,
+                "the record carries no pinned harness process any more".to_owned(),
+            ));
+        };
+        let named = self.client.agent_pane(&journal.agent).map_err(|error| {
+            standing(
+                &owed,
+                format!("Herdr won't say where the managed name points: {error}"),
+            )
+        })?;
+        let panes = self.client.panes().map_err(|error| {
+            standing(&owed, format!("Herdr won't list its panes: {error}"))
+        })?;
+        let prove = |pane: &str, label: &str| -> Result<AgentPaneInfo> {
+            let (session_agent, session_value) = record.routing_session();
+            let info = agent::resolve_target(
+                self.client,
+                &Target {
+                    pane_id: Some(pane.to_owned()),
+                    session_agent,
+                    session_value,
+                    expected_agent: record.expected_agent(),
+                    expected_workspace: Some(label.to_owned()),
+                    expected_cwd: Some(PathBuf::from(&record.cwd)),
+                },
+            )
+            .map_err(|error| standing(&owed, format!("pane {pane:?} won't prove: {error}")))?;
+            if !self
+                .client
+                .verify_harness_identity(pane, anchor)
+                .unwrap_or(false)
+            {
+                return Err(standing(
+                    &owed,
+                    format!(
+                        "the pinned harness process isn't the foreground program \
+                         of pane {pane:?} any more"
+                    ),
+                ));
+            }
+            Ok(info)
+        };
+        if named == plan.source_pane_id {
+            let presentations: Vec<&Pane> = panes
+                .iter()
+                .filter(|entry| entry.pane_id == plan.source_pane_id)
+                .collect();
+            if presentations.len() != 1
+                || presentations[0].tab_id != plan.source_tab_id
+                || presentations[0].workspace_id != plan.source_workspace_id
+                || panes
+                    .iter()
+                    .filter(|entry| {
+                        entry.workspace_id == plan.source_workspace_id
+                            && entry.tab_id == plan.source_tab_id
+                    })
+                    .count()
+                    != 1
+            {
+                return Err(standing(
+                    &owed,
+                    format!(
+                        "Herdr puts the recorded pane {:?} in {} presentation(s), \
+                         not alone in tab {:?} of workspace {:?}",
+                        plan.source_pane_id,
+                        presentations.len(),
+                        plan.source_tab_id,
+                        plan.source_workspace_id
+                    ),
+                ));
+            }
+            prove(&plan.source_pane_id, &plan.source_label)?;
+            return Ok(None);
+        }
+        if panes
+            .iter()
+            .any(|entry| entry.pane_id == plan.source_pane_id)
+        {
+            return Err(standing(
+                &owed,
+                format!(
+                    "both the recorded pane {:?} and the named pane {named:?} are live",
+                    plan.source_pane_id
+                ),
+            ));
+        }
+        let presentations: Vec<&Pane> = panes
+            .iter()
+            .filter(|entry| entry.pane_id == named)
+            .collect();
+        if presentations.len() != 1 {
+            return Err(standing(
+                &owed,
+                format!(
+                    "the managed name points at {named:?}, which Herdr lists {} times",
+                    presentations.len()
+                ),
+            ));
+        }
+        let presentation = presentations[0];
+        if presentation.workspace_id != plan.destination_workspace_id {
+            return Err(standing(
+                &owed,
+                format!(
+                    "Herdr puts the named pane {named:?} in workspace {:?}, not \
+                     the journal's destination {:?}",
+                    presentation.workspace_id, plan.destination_workspace_id
+                ),
+            ));
+        }
+        if panes
+            .iter()
+            .filter(|entry| {
+                entry.workspace_id == presentation.workspace_id
+                    && entry.tab_id == presentation.tab_id
+            })
+            .count()
+            != 1
+        {
+            return Err(standing(
+                &owed,
+                format!(
+                    "tab {:?} holding the moved pane contains another pane",
+                    presentation.tab_id
+                ),
+            ));
+        }
+        let info = prove(&named, &plan.destination_label)?;
+        if record.terminal_id.is_some() && info.terminal_id.is_none() {
+            return Err(standing(
+                &owed,
+                format!("Herdr reports no terminal for the moved pane {named:?}"),
+            ));
+        }
+        Ok(Some(MovedPresentation {
+            pane_id: named,
+            tab_id: presentation.tab_id.clone(),
+            workspace_id: presentation.workspace_id.clone(),
+            // A terminal the record never pinned stays unpinned, as a
+            // standalone move leaves it; a pinned one follows Herdr
+            // only under the anchor proof above.
+            terminal_id: record.terminal_id.as_ref().and(info.terminal_id),
+        }))
+    }
+
+    /// Move the pane, or derive that Herdr already did. A Herdr error
+    /// or a returned presentation Herdr itself disagrees with leaves
+    /// the journal standing; the rerun recovers from live state, which
+    /// is how a standalone move treats the same window.
+    fn ensure_transfer_move(
+        &self,
+        journal: &TransferJournal,
+        record: &AgentRecord,
+    ) -> Result<MovedPresentation> {
+        if let Some(moved) = self.transfer_move_state(journal, record)? {
+            return Ok(moved);
+        }
+        let plan = journal
+            .workspace_move
+            .as_ref()
+            .expect("a moving journal carries its plan");
+        transfer_step("before-workspace-move")?;
+        let returned = self
+            .client
+            .move_pane_to_new_tab(
+                &plan.source_pane_id,
+                &plan.destination_workspace_id,
+                &journal.agent,
+            )
+            .map_err(|error| {
+                fail(format!(
+                    "transfer journal {} for {:?} stands: the workspace move to \
+                     {:?} is still owed, because Herdr refused the move: {error}; \
+                     rerun the same `agentctl transfer-registration {}` command",
+                    journal.transfer_id,
+                    journal.agent,
+                    plan.destination_label,
+                    journal.agent
+                ))
+            })?;
+        transfer_step("after-workspace-move")?;
+        let Some(moved) = self.transfer_move_state(journal, record)? else {
+            return Err(fail(format!(
+                "transfer journal {} for {:?} stands: Herdr reported a move to \
+                 {:?} and still puts the managed name on the recorded pane; \
+                 rerun the same command once Herdr agrees with itself",
+                journal.transfer_id, journal.agent, plan.destination_label
+            )));
+        };
+        if moved.pane_id != returned.pane_id
+            || moved.tab_id != returned.tab_id
+            || moved.workspace_id != returned.workspace_id
+        {
+            return Err(fail(format!(
+                "transfer journal {} for {:?} stands: the workspace move happened \
+                 and Herdr's returned presentation disagrees with the one it now \
+                 lists, so the registry flip is still owed; rerun the same \
+                 command to recover from live state",
+                journal.transfer_id, journal.agent
+            )));
+        }
+        Ok(moved)
+    }
+
     /// Execute or resume one journalled transfer. The phase derives
     /// from the journal and the hashed state standing, never from a
     /// counter, so a crash at any step reruns to the same end state.
@@ -1879,14 +2391,48 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let staged_carried = staging.join("carried");
         let source_agent = self.directory(agent_name)?;
         let active = other.directory(agent_name)?;
-        // 2. Stage outside the active namespace, from the source while
-        // it stands. The staged record differs only in its manager edge.
-        if fs::symlink_metadata(&active).is_err() {
-            for entry in journal
-                .manifest
-                .iter()
-                .filter(|entry| entry.path != "agent.json")
+        let archive = source.join(".transfer-proof").join(&journal.transfer_id);
+        // The generation as it stands on whichever side holds it, and
+        // the source record's document: the archive keeps that document
+        // once the source directory goes, which is what lets a late
+        // rerun derive the one destination record the journal allows.
+        let base_record = self
+            .read_record(agent_name)
+            .or_else(|_| other.read_record(agent_name))?;
+        if base_record.token != journal.token {
+            return Err(fail(
+                "transfer proof failed: the standing record is another generation",
+            ));
+        }
+        let base_document = [source_agent.join("agent.json"), archive.join("agent.json")]
+            .iter()
+            .find_map(|path| agent::read_private_json(path).ok());
+        // The document has to be the one the journal planned, judged by
+        // the staged bytes it would produce: a moving transfer derives
+        // its destination record from this document, so an unbound
+        // document would let a changed record prove itself.
+        if let Some(document) = &base_document {
+            if document_digest(&destination_record(document.clone(), journal, None)?)?
+                != journal.staged_record_sha256
             {
+                return Err(refused(
+                    "transfer refused: the source record changed since the journal \
+                     was planned",
+                ));
+            }
+        }
+        let moving = journal.workspace_move.is_some();
+        // 2. Stage outside the active namespace, from the source while
+        // it stands, before the pane moves: staging is the half that
+        // can fail for dull reasons, and it shouldn't fail with the
+        // pane already in another workspace. The staged record differs
+        // only in its manager edge so far. A moving queue's target
+        // isn't copied, because the move rebinds it in staging below;
+        // its source bytes still hash against the journal first.
+        if fs::symlink_metadata(&active).is_err() {
+            for entry in journal.manifest.iter().filter(|entry| {
+                entry.path != "agent.json" && !(moving && entry.path == "queue/target.json")
+            }) {
                 copy_manifested(
                     &source_agent.join(&entry.path),
                     &staged_agent.join(&entry.path),
@@ -1894,33 +2440,34 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )?;
                 transfer_step("inside-copies")?;
             }
-            // The record exactly once, with its edge: a rerun whose
-            // staged bytes already hash to the journal keeps them.
-            let record_path = staged_agent.join("agent.json");
-            if fs::read(&record_path)
-                .map_or(true, |bytes| digest(&bytes) != journal.staged_record_sha256)
-            {
-                let source_entry = journal
+            if moving {
+                if let Some(entry) = journal
                     .manifest
                     .iter()
-                    .find(|e| e.path == "agent.json")
-                    .expect("validated");
-                copy_manifested(&source_agent.join("agent.json"), &record_path, source_entry)?;
-            }
-            let record_path = staged_agent.join("agent.json");
-            let mut record = agent::read_private_json(&record_path)?;
-            match &journal.managed_by {
-                Some(edge) => {
-                    record["managed_by"] =
-                        serde_json::to_value(edge).map_err(|error| fail(error.to_string()))?;
-                }
-                None => {
-                    record
-                        .as_object_mut()
-                        .map(|object| object.remove("managed_by"));
+                    .find(|entry| entry.path == "queue/target.json")
+                {
+                    let bytes = fs::read(source_agent.join(&entry.path)).map_err(|error| {
+                        fail(format!("transfer refused: cannot read {}: {error}", entry.path))
+                    })?;
+                    if digest(&bytes) != entry.sha256 {
+                        return Err(refused(format!(
+                            "transfer refused: {} changed since the journal was planned",
+                            entry.path
+                        )));
+                    }
                 }
             }
-            agent::atomic_json(&record_path, &record)?;
+            let Some(document) = base_document.clone() else {
+                return Err(fail(
+                    "transfer proof failed: neither the source nor its archive \
+                     holds the journal's record",
+                ));
+            };
+            ensure_private(&staged_agent)?;
+            agent::atomic_json(
+                &staged_agent.join("agent.json"),
+                &destination_record(document, journal, None)?,
+            )?;
             for entry in &journal.carried {
                 copy_manifested(
                     &source.join(&entry.path),
@@ -1931,17 +2478,122 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         transfer_step("after-staging")?;
 
-        // 3. Prove the destination copy before it becomes the record:
+        // 3. The workspace move, under the old pane's lock and the
+        // source queue locks the caller holds, so no drain types while
+        // Herdr reassigns the presentation. The new pane's lock joins
+        // them as soon as Herdr has proved it. Publishing waits for
+        // this proof, so flipped but not moved isn't a state the
+        // ordering can produce; a published record whose pane is back
+        // in the source presentation is a hand move, and it refuses.
+        let mut moved = None;
+        let mut _moved_pane_lock = None;
+        if let Some(plan) = &journal.workspace_move {
+            let presentation = if fs::symlink_metadata(&active).is_ok() {
+                let Some(presentation) = self.transfer_move_state(journal, &base_record)?
+                else {
+                    return Err(fail(format!(
+                        "transfer journal {} for {agent_name:?} stands: the registry \
+                         flip published the destination record, and Herdr puts the \
+                         pane back in its source presentation in {:?}, which this \
+                         ordering never produces; move the pane back to {:?} by hand \
+                         or settle the disagreement, then rerun the same command",
+                        journal.transfer_id, plan.source_label, plan.destination_label
+                    )));
+                };
+                presentation
+            } else {
+                self.ensure_transfer_move(journal, &base_record)?
+            };
+            _moved_pane_lock = Some(self.pane_lock(&presentation.pane_id)?);
+            if let Some(owner) = other.claim_owner(
+                &presentation.pane_id,
+                presentation.terminal_id.as_deref(),
+                Some(agent_name),
+            )? {
+                return Err(fail(format!(
+                    "transfer journal {} for {agent_name:?} stands: the workspace \
+                     move happened, and destination record {owner:?} now claims \
+                     pane {:?} or its terminal, so the registry flip is still \
+                     owed; settle that record, then rerun the same command",
+                    journal.transfer_id, presentation.pane_id
+                )));
+            }
+            if fs::symlink_metadata(&active).is_err() {
+                let Some(document) = base_document.clone() else {
+                    return Err(fail(
+                        "transfer proof failed: neither the source nor its archive \
+                         holds the journal's record",
+                    ));
+                };
+                agent::atomic_json(
+                    &staged_agent.join("agent.json"),
+                    &destination_record(document, journal, Some(&presentation))?,
+                )?;
+                if journal
+                    .manifest
+                    .iter()
+                    .any(|entry| entry.path == "queue/target.json")
+                {
+                    ensure_private(&staged_agent.join("queue"))?;
+                    agent::atomic_json(
+                        &staged_agent.join("queue/target.json"),
+                        &moved_queue_target(&base_record, &presentation)?,
+                    )?;
+                }
+                transfer_step("after-move-transform")?;
+            }
+            moved = Some(presentation);
+        }
+
+        // 4. Prove the destination copy before it becomes the record:
         // every manifested byte, the record's token and edge, and the
-        // queue decoded again where it stands.
+        // queue decoded again where it stands. A moving transfer's
+        // expected record and queue target are derivations, not journal
+        // constants, because Herdr assigned those IDs above.
         let proof_root = if fs::symlink_metadata(&active).is_ok() {
             active.clone()
         } else {
             staged_agent.clone()
         };
-        verify_manifested(&proof_root, &journal.manifest, true)?;
-        if digest(&fs::read(proof_root.join("agent.json")).unwrap_or_default())
-            != journal.staged_record_sha256
+        let expected_record = match (&moved, base_document.clone()) {
+            (Some(presentation), Some(document)) => document_digest(&destination_record(
+                document,
+                journal,
+                Some(presentation),
+            )?)?,
+            (Some(_), None) => {
+                return Err(fail(
+                    "transfer proof failed: neither the source nor its archive \
+                     holds the journal's record",
+                ));
+            }
+            (None, _) => journal.staged_record_sha256.clone(),
+        };
+        let expected_target = match &moved {
+            Some(presentation) => {
+                Some(document_digest(&moved_queue_target(&base_record, presentation)?)?)
+            }
+            None => None,
+        };
+        let planned: Vec<_> = journal
+            .manifest
+            .iter()
+            .map(|entry| {
+                let sha256 = if entry.path == "agent.json" {
+                    expected_record.clone()
+                } else if entry.path == "queue/target.json" {
+                    expected_target.clone().unwrap_or_else(|| entry.sha256.clone())
+                } else {
+                    entry.sha256.clone()
+                };
+                ManifestEntry {
+                    sha256,
+                    ..entry.clone()
+                }
+            })
+            .collect();
+        verify_manifested(&proof_root, &planned, true)?;
+        if digest(&fs::read(proof_root.join("agent.json")).unwrap_or_default()) != expected_record
         {
             return Err(fail(
                 "transfer proof failed: the staged record isn't the planned bytes",
@@ -1949,21 +2601,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         {
             let (fresh, _) = agent_manifest(&proof_root)?;
-            let planned: Vec<_> = journal
-                .manifest
-                .iter()
-                .map(|entry| {
-                    if entry.path == "agent.json" {
-                        ManifestEntry {
-                            sha256: journal.staged_record_sha256.clone(),
-                            ..entry.clone()
-                        }
-                    } else {
-                        entry.clone()
-                    }
-                })
-                .collect();
-            // Bytes lengths of the record may differ with the edge.
+            // Byte lengths may differ with the edge and the new IDs.
             let shape = |entries: &[ManifestEntry]| {
                 entries
                     .iter()
@@ -1992,7 +2630,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let _ = other.checked(&staged_record)?;
         transfer_step("after-proof")?;
 
-        // 4. Carried state first, then the agent directory by rename.
+        // 5. Carried state first, then the agent directory by rename.
         // The journal quiesces the name throughout, so the order is
         // never visible as a drainable half.
         if fs::symlink_metadata(&active).is_err() {
@@ -2011,7 +2649,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         transfer_step("after-publish")?;
 
-        // 5. Read the destination back in place. Only this proof lets
+        // 6. Read the destination back in place. Only this proof lets
         // the source archive.
         let read_back = other.read_record(agent_name)?;
         if read_back.token != journal.token {
@@ -2019,7 +2657,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "transfer proof failed: the destination read-back is another generation",
             ));
         }
-        verify_manifested(&active, &journal.manifest, true)?;
+        verify_manifested(&active, &planned, true)?;
         verify_manifested(destination, &journal.carried, false)?;
         let mut designation = json!(null);
         if journal.as_coordinator {
@@ -2027,15 +2665,26 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         transfer_step("after-designation")?;
 
-        // 6. The source becomes proof, not a second copy: the journal,
+        // 7. The source becomes proof, not a second copy: the journal,
         // the record as it stood, and no queue items at all.
-        let archive = source.join(".transfer-proof").join(&journal.transfer_id);
         if fs::symlink_metadata(&source_agent).is_ok() {
             ensure_private(&archive)?;
             let proof = archive.join("transfer.json");
             if fs::symlink_metadata(&proof).is_err() {
                 let record = agent::read_private_json(&source_agent.join("agent.json"))?;
                 agent::atomic_json(&archive.join("agent.json"), &record)?;
+                if let (Some(plan), Some(presentation)) = (&journal.workspace_move, &moved) {
+                    agent::atomic_json(
+                        &archive.join("workspace-move.json"),
+                        &json!({
+                            "plan": plan,
+                            "pane_id": presentation.pane_id,
+                            "tab_id": presentation.tab_id,
+                            "workspace_id": presentation.workspace_id,
+                            "terminal_id": presentation.terminal_id,
+                        }),
+                    )?;
+                }
                 agent::atomic_json(&proof, &document)?;
             }
             transfer_step("after-archive-proof")?;
@@ -2051,8 +2700,22 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         transfer_step("after-source-retired")?;
+        // The label the journal commits under, proved one last time: a
+        // pane moved by hand during designation or archiving keeps the
+        // journal standing instead of becoming drainable elsewhere.
+        if let Some(presentation) = &moved {
+            if self.transfer_move_state(journal, &base_record)?.as_ref() != Some(presentation) {
+                return Err(fail(format!(
+                    "transfer journal {} for {agent_name:?} stands: the registry \
+                     flip is done and Herdr's presentation of the pane changed \
+                     under it, so clearing the journal is still owed; settle the \
+                     pane, then rerun the same command",
+                    journal.transfer_id
+                )));
+            }
+        }
 
-        // 7. The journals go last, source first: the destination stays
+        // 8. The journals go last, source first: the destination stays
         // quiesced until its own journal goes.
         for registry in [source, destination] {
             let directory = registry.join(TRANSFERS_DIRECTORY);
@@ -2075,6 +2738,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         result["transfer_id"] = json!(journal.transfer_id);
         result["archive"] = json!(archive);
         result["designation"] = designation;
+        result["moved_presentation"] = json!(moved.as_ref().map(|presentation| json!({
+            "pane_id": presentation.pane_id,
+            "tab_id": presentation.tab_id,
+            "workspace_id": presentation.workspace_id,
+            "terminal_id": presentation.terminal_id,
+        })));
         Ok(result)
     }
 }
@@ -2195,19 +2864,46 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 .read_record(agent_name)
                 .or_else(|_| other.read_record(agent_name))?;
             if record.token != journal.token
-                || record.pane_id.as_deref() != Some(journal.pane_id.as_str())
+                || (journal.workspace_move.is_none()
+                    && record.pane_id.as_deref() != Some(journal.pane_id.as_str()))
             {
                 return Err(refused(
                     "transfer refused: the live record isn't the journal's agent",
                 ));
             }
-            let _ = self.checked(&record)?;
-            if let Some(policy) = other.project_workspace()? {
-                let info = self.checked(&record)?;
-                if self.client.workspace_label(&info.workspace_id)? != policy {
-                    return Err(refused(
-                        "transfer refused: the destination workspace policy changed",
-                    ));
+            match &journal.workspace_move {
+                // Herdr may be on either side of the move, and the
+                // state derivation proves the pane, session, and harness
+                // pin where they stand. A policy removed mid-journal
+                // still finishes to the exact workspace the journal
+                // names, as a pending standalone move does; a policy
+                // that now names another label refuses, since the
+                // destination wouldn't drain where this would land.
+                Some(plan) => {
+                    let _ = self.transfer_move_state(&journal, &record)?;
+                    if let Some(policy) = other.project_workspace()? {
+                        if policy != plan.destination_label {
+                            return Err(refused(format!(
+                                "transfer journal {} for {agent_name:?} stands: the \
+                                 destination workspace policy changed from {:?} to \
+                                 {policy:?}, so the workspace move and the registry \
+                                 flip are still owed together; restore the policy \
+                                 or settle the promotion by hand, then rerun the \
+                                 same command",
+                                journal.transfer_id, plan.destination_label
+                            )));
+                        }
+                    }
+                }
+                None => {
+                    let info = self.checked(&record)?;
+                    if let Some(policy) = other.project_workspace()? {
+                        if self.client.workspace_label(&info.workspace_id)? != policy {
+                            return Err(refused(
+                                "transfer refused: the destination workspace policy changed",
+                            ));
+                        }
+                    }
                 }
             }
             let _ = profile_check(

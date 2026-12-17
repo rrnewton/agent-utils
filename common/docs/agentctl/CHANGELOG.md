@@ -5,6 +5,27 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.34.0] - 2026-12-17
+
+### Added
+
+- The transfer journal covers Herdr's native workspace move and the
+  registry flip together (#3144 agentctl-transfer-registration), so a
+  promotion into another team's workspace no longer needs the
+  stop-and-resume dance for an owned native agent. Staging goes
+  first, the pane moves under the old pane's lock, and publishing
+  waits for the presentation Herdr assigned to prove against the
+  pinned harness process, which means a crash on either side of the
+  move reruns to one end state and the agent is drainable nowhere in
+  between. The process, token, slot, and whole queue don't change;
+  the pane, tab, and possibly the terminal do, because that's what
+  Herdr does. A custom pane, a split tab, and a record with no anchor
+  refuse by name before any write, the journal schema becomes
+  `agentctl-transfer/v2`, and services stay out of the command while
+  the report names them. Rust only, with Python honouring a standing
+  journal. Fixtures and a fake Herdr only, and the workspace-move
+  tests are written but unrun.
+
 ## [0.33.2] - 2026-12-16
 
 ### Fixed

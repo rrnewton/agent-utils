@@ -609,11 +609,11 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
-        ("transfer-registration", "Plan transferring a live owned agent to another registry "
+        ("transfer-registration", "Transfer a live owned agent to another registry, moving an owned native pane when the destination needs another workspace, "
                      "without changing its token, queue, profile, or slot (Rust edition only; this "
                      "edition refuses): `agentctl transfer-registration NAME --to-registry DIR "
                      "(--managed-by NAME | --clear-manager) [--as-coordinator] "
-                     "[--expected-token TOKEN] --dry-run`. The flip stages, publishes under the pane lock, and archives the source as proof; rollback refuses by name.",
+                     "[--expected-token TOKEN] --dry-run`. One journal covers the workspace move and the flip; a custom pane refuses by name, services stay out of the command, and rollback refuses by name. This edition still honours a standing journal, so its move, sends, and drains won't step over a Rust transfer.",
          "agentctl transfer-registration worker --to-registry ~/other/.agentctl --clear-manager --dry-run"),
         ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
          "with whether it reached the pane, or set aside. This edition answers with `agentctl status "

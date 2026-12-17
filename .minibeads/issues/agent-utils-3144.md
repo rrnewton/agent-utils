@@ -58,11 +58,14 @@ a record this command can't carry whole doesn't move in part.
 
 **Identity doesn't change.** The destination record keeps the same
 token and former-token proof (`former_tokens`, name history, former
-names), adapter, pane, tab, terminal, harness pin, native session,
+names), adapter, harness pin, native session,
 slot and slot project, profile, launch spec, environment names,
 purpose, pinned and standing flags, `created_by`, goal, paused
 state, and record schema with its unknown keys. Only `managed_by`
-changes, plus the transfer entry the journal and lineage record.
+changes when the pane stays where it is. When the destination
+policy needs another workspace, Herdr reassigns the pane, tab, and
+workspace, and possibly the terminal, so those presentation fields
+follow its proved transition and nothing else does.
 Same-token bindings therefore keep resolving to the same generation
 when a bridge reads the destination registry, and the command
 doesn't rewrite binding rows to get there.
@@ -96,14 +99,18 @@ exists.
 **The destination refuses what adoption refuses.** A duplicate pane,
 terminal, or native session, an existing name, a live alias
 collision, pending rename, revive, move, or transfer journals on
-either side, unreadable neighbors, and a workspace policy that
-doesn't match the pane's live label all refuse before any write, with
-the conflicting key named. The profile the record names has to
+either side, and unreadable neighbors all refuse before any write,
+with the conflicting key named. The profile the record names has to
 resolve in the destination to the definition a later restart would
 apply; a missing or different profile refuses by name instead of
-surprising the first revive. No tab movement is promised: the pane
-stays in its workspace, and a policy mismatch is the operator's cue
-to move it first or fix the policy.
+surprising the first revive. A workspace policy that doesn't match
+the pane's live label isn't a refusal any more when the pane can
+move natively: the next section joins Herdr's own workspace move to
+this journal, because telling the operator to move the pane first
+named an order that doesn't exist. `agentctl move` only moves an
+agent into the workspace its own registry configures, so a lane
+whose whole point is a new team's workspace could neither move
+first nor transfer first.
 
 **One journal covers both registries.** The immutable plan carries
 one transfer id, both registry identities, the exact record digest,
@@ -136,6 +143,138 @@ queue manifest, and it holds no queue items a later revive could
 carry back. Commands that were waiting on the source name find that
 proof and refuse naming the destination, instead of recreating a
 record.
+
+## The workspace move lives inside the same journal
+
+The invariant: one journal, published in both registries, covers the
+registry flip and Herdr's native workspace move together, so a crash
+anywhere reruns to one end state and the agent is drainable nowhere
+until it does. When the journal goes, the destination record names a
+pane whose live workspace label is the destination policy. While it
+stands, a rerun derives which halves are done from the journal, the
+hashed files, and what Herdr reports, and it either finishes the
+rest or refuses naming the half that's owed and the state that
+disagrees. No pane close, signal, stop, or native-session resume
+appears anywhere in the path, and the command types nothing, so the
+queue history it carries whole is still what suppresses a retried
+prompt afterward.
+
+One correction to the shape this section started from, because the
+code proved it wrong: the pane doesn't keep its identity across a
+cross-workspace move, and neither do its tab and workspace. Herdr
+assigns a new public pane ID and the moved pane lands in a freshly
+labelled tab (`move_pane_to_new_tab` in `rs/agentctl/src/client.rs`,
+which validates the returned transition, and
+`move_preserves_the_managed_process_and_commits_the_new_herdr_identity`,
+where `owned` becomes `project-pane`). A new terminal ID is possible
+too. `repin_moved_terminal` exists for exactly that case, and it
+records the new terminal only while the pinned harness process is
+still the pane's foreground program.
+
+So the identity that doesn't change is the process and the
+generation, not the presentation. The token and its former-token
+proof, the kernel harness pin, the native session, the slot and its
+project, the profile, the launch spec, environment names, purpose,
+pinned and standing flags, `created_by`, goal, paused state, the
+aliases and lineage, and the whole queue are the source bytes. Four
+record fields are allowed to differ in the destination: the manager
+edge the placement settled, and the pane, tab, and workspace Herdr
+assigned, with the terminal following them only under the anchor
+proof above. A queue whose target binding names a pane is rebound
+to the new pane in staging, which is what `agentctl move` does to
+the source queue; a binding that names a session doesn't mention
+the pane at all. Because Herdr chooses those IDs during the move,
+the journal can't pin the destination record's bytes in advance. It
+pins the source record and manifest instead, and every run derives
+the one destination record those bytes plus the proved live
+presentation allow, then hashes what stands against that derivation.
+
+The ordering follows from two more pieces of evidence. A native
+agent's Herdr name follows its pane through the move, and that name
+is the recovery identity `agentctl move` already trusts when its
+registry write was interrupted: the old pane must be gone, exactly
+one presentation of the named pane must sit in the destination
+workspace, its tab must hold no other pane, and the session, harness
+kind, working directory, and workspace label must still resolve.
+Staging is the half that can fail for dull reasons like a full disk,
+so it goes first while the pane still matches its record. The
+command therefore runs admission and every refusal, publishes the
+journal in both registries, stages and hashes the copy outside the
+active namespace, moves the pane or derives that Herdr already
+moved it, rewrites the staged record and queue target to the proved
+presentation, and only then proves, publishes, reads back,
+designates, archives the source, and clears the journals last, in
+the flip's existing order. Flipped but not moved isn't a state this
+ordering can produce. A rerun that finds the destination record
+published while Herdr puts the named pane back in the source
+workspace is looking at a hand move, not a phase, so it refuses with
+the journal standing instead of guessing which side to believe.
+
+The journal carries the move as a plan and never as a counter: the
+source pane, tab, workspace, and label, and the destination
+workspace ID and label admission resolved from the destination
+policy. There's no `move.json` beside it, because a second journal
+would need its own reconciliation with the first. The schema becomes
+`agentctl-transfer/v2` for every transfer, since an older build
+that read a move plan as an unknown key could flip a registry
+without moving anything, and no live registry has run either
+version. A pending standalone move still refuses transfer admission
+by name, and a standing transfer journal refuses `agentctl move` in
+both editions, through the same load that refuses sends and drains.
+The claim check also reserves the moved pane while the journal
+stands, by asking Herdr where the managed name points, so adoption
+under another name can't take the pane in the crash window between
+the move and the flip.
+
+Locking doesn't change shape, and that's what keeps opposite
+promotions queueing. Both registries' binding, lifecycle, and
+identity locks are taken in canonical registry order before the
+source queue and pane locks, so the second of two opposite
+transfers waits on the first registry's binding lock rather than
+holding half of what the first one wants. The transfer holds the old
+pane's lock across the move and takes the new pane's lock as soon as
+Herdr has proved it, then keeps both until the journals go. Nothing here takes a binding, lifecycle, identity,
+or queue lock inside a pane lock, and designation stays the leaf lock
+the flip already used, so the order can't cycle with a drain or an
+adoption either.
+
+Only an owned native Herdr agent can move this way, and every other
+record refuses by name before any write. Native means adapter
+`herdr` with the harness anchor a flat record carries; a custom
+pane (`herdr-pane`, which is how Muse usually launches, and a
+nested row with no anchor) is reported to Herdr under its harness
+kind rather than the agent's name, so there's no name to recover
+the new pane by after a crash. Adopted, relay, tmux, headless, and
+cloud records don't reach this check at all, since the flip already
+refuses them. A tab holding another pane refuses too, as it does in
+`agentctl move`, along with a destination workspace that doesn't
+exist or isn't uniquely labelled, a managed name that doesn't point
+at the recorded pane, and a recorded tab or workspace that disagrees
+with the live presentation. Each refusal names its key. The
+custom-pane refusal also names the manual sequence the command
+won't fake — announce, wait for the lane's own safe point, stop the
+source record, and resume the same native session in the
+destination — and it says plainly that the token and queue history
+don't survive that dance. A custom pane whose label already matches
+the destination policy still transfers without moving, exactly as
+the flip allowed before.
+
+Two policy details are worth stating because a rerun will meet them.
+If the destination policy was removed while the journal stood, the
+rerun finishes to the exact workspace ID the journal names, which
+is the precedent a pending standalone move set. If the policy now
+names a different label, the rerun refuses with the journal
+standing, since finishing would land the agent in a workspace the
+destination itself won't drain.
+
+Where this journal hands off, and stops: the report names the bridge
+units and discovery entries, watchers, timers, and restore sets
+still referencing the agent, with the systemd census still unchecked
+by name, but the command repoints no bridge and claims no channel.
+Per-registry unit names, the workspace key in team formation, and
+the agent-teams join and refusal detail below stay their own slices.
+A promotion that needs those steps still needs an operator for them,
+and the report is the list that operator works from.
 
 **Rollback is a reverse transfer, not time travel.** Naming the
 transfer id moves the same token back under the same journal
@@ -181,6 +320,14 @@ rename scan takes it, because no lock file is made there.
 - [ ] Python behavior is stated in the harness support matrix in the
   same commit as the verb, with the guides and changelog matching
   the code.
+- [ ] A promotion whose destination policy needs another workspace
+  moves the pane and flips the registry under one journal, for an
+  owned native Herdr agent. A crash on either side of the workspace
+  move reruns to one end state with the process, token, and queue
+  unchanged and the live label matching the policy, while a journal
+  that stands with Herdr disagreeing about the pane refuses naming
+  the half that's owed. Records that can't move natively refuse by
+  name before any write.
 
 # Notes
 
@@ -211,6 +358,29 @@ the pane lock, source proof after read-back, journal quiesce in both
 editions, and a crash at each step rerunning to one end state.
 Rollback, restart and revive in the destination, and the systemd
 census remain, and no live registry has run it.
+
+The workspace move joined that journal in 0.34.0, for an owned native
+Herdr agent only, with the design above and the matrix, guides, skill,
+and CLI help matching it in the same commit. Its tests cover the seam
+specifically — a crash at each step on either side of the move, moved
+but not flipped, a published record whose pane went back by hand, a
+standing journal with Herdr disagreeing about the pane, a reassigned
+terminal, a pane-bound queue that mustn't retype processed history,
+and the refusals — but they are written and unrun, because the host
+had one heavy job already and this lane ran no cargo, build, or
+validate. The focused command owed is
+`RUST_TEST_THREADS=4 cargo test --release --no-fail-fast --manifest-path rs/Cargo.toml --target-dir rs/target/validation-tests -p agentctl --lib transfer`,
+with `cargo clippy --release --all-targets --manifest-path rs/Cargo.toml -p agentctl -- -D warnings`
+and `cargo fmt --all --manifest-path rs/Cargo.toml -- --check` beside
+it, and the version pins want
+`cargo test --release --manifest-path rs/Cargo.toml --target-dir rs/target/validation-tests -p agentctl --test build_provenance`.
+Nothing here has touched a live registry, a live pane, or a real
+team's state. Between this and a promotion nobody has to choreograph
+there still stand those runs, a gate, restart and revive in the
+destination, rollback, the systemd census, and the neighbouring
+slices below — above all a recovery identity for custom panes, since
+that's how Muse usually launches and the last promotions were Muse
+lanes.
 
 A live promotion of a lane into its own new team (2026-12-17) hit
 the gaps this issue exists for, in order, and each one belongs in
