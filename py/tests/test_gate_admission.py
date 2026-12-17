@@ -1867,6 +1867,79 @@ def test_only_this_checkouts_validate_gains_an_evidence_directory(
     assert entry["plan"] == {"schema": "plan"}
 
 
+def test_spool_recognition_and_bounds_survive_the_review_cases(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#3147 review: equals forms and duplicates, an oversized plan,
+    concurrent writers, evidence failure, and a refusal's entry."""
+    import argparse
+    import threading
+
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_LOG_ROOT", str(tmp_path / "logs"))
+    script = str(gate._repo_root() / "scripts" / "validate.py")
+    mine = tmp_path / "mine"
+    command = [PY, script, "--base=HEAD", f"--evidence-dir={mine}"]
+    assert gate._evidence_dir_for(command, "r1")[:2] == (command, mine)
+    assert gate._evidence_dir_for(command, "r1")[2]["effective_base"] == "HEAD"
+    doubled = [PY, script, "--base", "HEAD", "--base=origin/main"]
+    assert gate._evidence_dir_for(doubled, "r1")[2]["duplicate_options"] == ["--base"]
+
+    blocked = tmp_path / "file"
+    blocked.write_text("", encoding="utf-8")
+    monkeypatch.setenv("GATE_LOG_ROOT", str(blocked / "logs"))
+    unchanged, directory, facts = gate._evidence_dir_for([PY, script], "r1")
+    assert unchanged == [PY, script] and directory is None
+    assert str(facts["evidence_unavailable"]).startswith("cannot-create")
+
+    monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool"))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    (evidence / "plan.json").write_text("x" * 64, encoding="utf-8")
+    monkeypatch.setattr(gate, "SPOOL_PLAN_MAX_BYTES", 8)
+    args = argparse.Namespace(ledger=None, cls="shared")
+    gate._spool_run(args, [PY, script], {"run_id": "big", "kind": "gate"}, evidence)
+    entry = json.loads((tmp_path / "spool" / "big.json").read_text())
+    assert entry["plan"] is None and entry["plan_unavailable"] == "oversized:64"
+    monkeypatch.setattr(gate, "SPOOL_KEEP", 3)
+    (tmp_path / "spool" / "counters.json").write_text(
+        '{"dropped_bounds": "lots", "odd": {"x": -1}}', encoding="utf-8")
+    threads = [threading.Thread(target=gate._spool_run, args=(
+        args, [PY, "-c", "pass"], {"run_id": f"r{i}", "kind": "gate",
+                                   "verdict": "pass"}, None)) for i in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    entries = [p for p in (tmp_path / "spool").glob("*.json") if p.name != "counters.json"]
+    assert len(entries) == 3 and all(json.loads(p.read_text()) for p in entries)
+    counters = json.loads((tmp_path / "spool" / "counters.json").read_text())
+    assert counters["dropped_bounds"] >= 5
+
+
+def test_a_preflight_refusal_and_a_spool_failure_both_leave_a_trace(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = _env(tmp_path)
+    env["GATE_PREFLIGHT_COMMAND"] = FAILING_PREFLIGHT
+    done = subprocess.run([PY, str(GATE), "--", PY, "-c", "pass"], env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert done.returncode == 65
+    [entry_path] = [p for p in (tmp_path / "gate-spool").glob("*.json")
+                    if p.name != "counters.json"]
+    entry = json.loads(entry_path.read_text())
+    assert entry["kind"] == "preflight-refused" and entry["identity"]["tree_at_start"]
+
+    import argparse
+
+    gate = _gate_module()
+    monkeypatch.setenv("GATE_SPOOL_ROOT", str(tmp_path / "spool"))
+    monkeypatch.setattr(gate, "_spool_run",
+                        lambda *_a: (_ for _ in ()).throw(OSError("full")))
+    gate._record_ledger(argparse.Namespace(ledger=str(tmp_path / "l.jsonl"), cls="shared"),
+                        [PY, "-c", "pass"], 0.0, 1.0, 0, set(), set(), "OK")
+    counters = json.loads((tmp_path / "spool" / "counters.json").read_text())
+    assert counters == {"spool_failures:gate:pass": 1}
+
+
 def _hold(tmp_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = _env(tmp_path)
     env.pop("GATE_HOLD_NOW", None)
