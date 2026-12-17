@@ -1848,6 +1848,9 @@ def test_the_spool_keeps_what_the_ledger_cannot_rebuild(
     assert entry["schema"] == "agent-utils-gate-spool/v1"
     assert entry["argv"] == command and entry["ledger_row"] == row
     assert entry["run_id"] == row["run_id"] and entry["identity"]["head_sha"]
+    assert entry["granted_cpus"] > 0
+    # The receipt builds before retention, or says why it couldn't.
+    assert entry["receipt"] is not None or entry["receipt_unavailable"]
     assert entry["environment"]["modelled"] == {"VALIDATE_MAX_STEPS": "7"}
     assert entry["environment"]["invalid"] == []
     assert "VALIDATE_DAGRUN_FLAGS" in entry["environment"]["present"]

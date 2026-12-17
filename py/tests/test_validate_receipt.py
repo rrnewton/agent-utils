@@ -269,3 +269,20 @@ def test_verdict_only_and_preflight_pairs(tmp_path: Path) -> None:
         verdict="fail", exit_code=65, passed_steps=[], failed_steps=["x.check"],
     ), venue="shadow", **common)  # type: ignore[arg-type]
     assert vr.compare_receipts(refused, same)["outcome"] == "agree"
+
+
+def test_a_real_rerun_receipt_needs_no_evidence_directory(tmp_path: Path) -> None:
+    """Gate.py only gives validate.py evidence, so a dagrun rerun's journal
+    carries its steps and the comparator judges those."""
+    row = _row(kind="exclusive-rerun", verdict="fail", exit_code=1,
+               passed_steps=[], failed_steps=["a.step"])
+    local = vr.build_receipt(
+        row, journal_dir=_journal(tmp_path / "logs", {"a.step": False}),
+        rescues_run_id="gate-1", granted_cpus=48, known_red_date="2026-12-16")
+    shadow_row = _row(kind="exclusive-rerun", passed_steps=["a.step"], failed_steps=[])
+    shadow = vr.build_receipt(
+        shadow_row, venue="shadow", journal_dir=_journal(tmp_path / "logs2", {"a.step": True}),
+        rescues_run_id="gate-1", granted_cpus=48, known_red_date="2026-12-16")
+    answer = vr.compare_receipts(
+        local, shadow, cohort="c", allowlist_id="a", normalisation_id="n")
+    assert answer["pair_kind"] == "rerun" and answer["outcome"] == "loose_candidate"

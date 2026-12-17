@@ -349,9 +349,10 @@ def build_receipt(
                     reasons.append(f"records.json schema is {records.get('schema')!r}")
                 _verify_evidence_files(evidence_dir, records, reasons)
         cases = _timing_cases(evidence_dir, reasons)
-    elif payload is True:
+    elif payload is True and kind != "exclusive-rerun":
         reasons.append("the payload started but no evidence directory was supplied")
-    if payload is True and row.get("verdict") != "aborted" and records is None:
+    if (payload is True and kind != "exclusive-rerun"
+            and row.get("verdict") != "aborted" and records is None):
         reasons.append("a finished run needs records.json, not just its plan")
 
     journal: dict[str, object] | None = None
@@ -377,6 +378,7 @@ def build_receipt(
         "exit_code": row.get("exit_code"),
         "invalid_reason": row.get("invalid_reason"),
         "preflight": row.get("preflight"),
+        "preflight_steps": row.get("preflight_steps"),
         "local_preflight": row.get("local_preflight"),
         "aborted": row.get("aborted"),
         "started_utc": row.get("started_utc"),
@@ -444,6 +446,9 @@ def compare_receipts(
     *,
     ineligible_steps: Sequence[str] = (),
     plan_allowlist: Sequence[str] = (),
+    cohort: str | None = None,
+    allowlist_id: str | None = None,
+    normalisation_id: str | None = None,
 ) -> dict[str, object]:
     """Judge one local/shadow pair, declining before it disagrees.
 
@@ -467,6 +472,14 @@ def compare_receipts(
             return _answer("declined", "none",
                            [f"the {venue} receipt does not match its hash"])
     contexts = [_dict(local.get("context")), _dict(shadow.get("context"))]
+    # A local receipt built beside its spool entry predates any cohort, so
+    # the sampler's frozen ids fill what the run couldn't know. A value the
+    # receipt already carries is never overwritten.
+    for context in contexts:
+        for field, supplied in (("cohort", cohort), ("allowlist_id", allowlist_id),
+                                ("normalisation_id", normalisation_id)):
+            if context.get(field) is None and supplied is not None:
+                context[field] = supplied
     for field in ("cohort", "allowlist_id", "normalisation_id", "granted_cpus"):
         if contexts[0].get(field) is None or contexts[0].get(field) != contexts[1].get(field):
             return _answer("declined", "none",
@@ -511,6 +524,29 @@ def compare_receipts(
         return _answer("discordant", "preflight",
                        ["deterministic checks refused different named steps"])
 
+    if local.get("kind") == "exclusive-rerun" or shadow.get("kind") == "exclusive-rerun":
+        if local.get("kind") != shadow.get("kind"):
+            return _answer("declined", "none", ["a rerun pairs only with a rerun"])
+        if not local.get("rescues_run_id") or local.get("rescues_run_id") != shadow.get("rescues_run_id"):
+            return _answer("declined", "none",
+                           ["a rerun receipt must name the gate it rescues, on both sides"])
+        local_steps, shadow_steps = _dict(local.get("steps")), _dict(shadow.get("steps"))
+        if set(local_steps) != set(shadow_steps):
+            return _answer("deterministic_blocker", "rerun",
+                           ["the reruns selected different steps"], blockers=["selected steps"])
+        rerun_loose = sorted(tag for tag in local_steps
+                       if _dict(local_steps.get(tag)).get("outcome") in NONPASS
+                       and _dict(shadow_steps.get(tag)).get("outcome") == "passed")
+        rerun_discordant = sorted(tag for tag in local_steps if tag not in rerun_loose
+                            and _dict(local_steps.get(tag)).get("outcome")
+                            != _dict(shadow_steps.get(tag)).get("outcome"))
+        outcome = "loose_candidate" if rerun_loose else "discordant" if rerun_discordant else "agree"
+        return _answer(outcome, "rerun", [], loose_steps=rerun_loose,
+                       discordant_steps=rerun_discordant)
+    if local.get("preflight_steps") != shadow.get("preflight_steps"):
+        return _answer("deterministic_blocker", "none",
+                       ["the content preflight ran different steps"],
+                       blockers=["preflight steps"])
     plans = [_dict(local.get("plan")), _dict(shadow.get("plan"))]
     if not all(plans):
         return _answer("unknown", "none", ["a started run has no structured plan"])
@@ -598,6 +634,14 @@ def compare_receipts(
                 a, b = local_step.get(field), shadow_step.get(field)
                 if isinstance(a, int) and isinstance(b, int) and b < a:
                     blockers.append(f"{tag} {field} shrank {a} to {b}")
+                elif isinstance(a, int) and isinstance(b, int) and b > a:
+                    more.append(f"{tag} {field} grew {a} to {b}")
+            for field in ("skipped_tests", "diagnostic_test_failures"):
+                a, b = local_step.get(field), shadow_step.get(field)
+                if isinstance(a, int) and isinstance(b, int) and b > a:
+                    blockers.append(f"{tag} {field} grew {a} to {b}")
+                elif isinstance(a, int) and isinstance(b, int) and b < a:
+                    more.append(f"{tag} {field} shrank {a} to {b}")
         if local_outcome in NOT_EXECUTED or shadow_outcome in NOT_EXECUTED:
             continue
         if local_outcome in NONPASS and shadow_outcome == "passed":
