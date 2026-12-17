@@ -3713,3 +3713,29 @@ test("catchup: a preview timeout enters the capped backoff, a landed bound is no
     } finally { fx.restore(); }
   }
 });
+
+test("catchup: Send acknowledges at once while the model thinks (#3319)", async () => {
+  const fx = fixture();
+  let release;
+  fx.deps.catchupFollowup = (channelId, scope, text) => {
+    fx.calls.followups.push({ channelId, scope, text });
+    return new Promise((resolve) => { release = () => resolve({ you: { speaker: "you", text, text_html: "", at_ms: 1 }, agent: { speaker: "agent", text: "a", text_html: "", at_ms: 1 }, stamp: null }); });
+  };
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls(); view.open(); await flush();
+    click(fx.els["discuss-summarize"]); await flush();
+    const box = fx.els["discuss-followup"];
+    box.value = "and the deploy?";
+    click(fx.els["discuss-send"]);
+    // Synchronous, before any await: the owner saw nothing here.
+    assert.equal(fx.els["discuss-send"].disabled, true);
+    assert.match(fx.els["discuss-send"].textContent, /Sending/);
+    assert.equal(box.disabled, true);
+    click(fx.els["discuss-send"]);
+    assert.equal(fx.calls.followups.length, 1, "a second press double-sent");
+    release(); await flush();
+    assert.equal(fx.els["discuss-send"].disabled, false);
+    assert.equal(fx.els["discuss-send"].textContent, "Send");
+  } finally { fx.restore(); }
+});

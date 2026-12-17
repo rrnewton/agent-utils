@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.9 — 2026-12-17
+
+Discuss Send answers the press itself: it says Sending, the question stands in Latest, and a second press can't double-send while the model thinks. Follow-up entries pack from the top like normal text, with no blank before Latest (#3319).
+
 ## 0.11.8 — 2026-12-17
 
 The iPhone keyboard fix's async gate found four misses, now fixed at source: the new viewport suite is owned, the geometry census carries the visible height, the first-share sentence keeps one phone row at 16px, and the status pill stands down while the keyboard is up (#3302).

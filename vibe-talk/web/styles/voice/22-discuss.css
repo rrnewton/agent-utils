@@ -1705,7 +1705,11 @@ stay its owner's (#1524). The pane itself already ends above the
 #discuss-panel > #discuss-timeline-section {
   display: flex;
   flex-direction: column;
-  flex: 35 100 var(--discuss-timeline-head-height);
+  /* `#3319`: entries pack from the top like normal text. The section may
+     take its share while it has that much to show, and no more than its
+     content, so a few collapsed follow-ups leave no blank before Latest. */
+  flex: 0 100 auto;
+  max-height: 35%;
   min-height: var(--discuss-timeline-head-height);
   overflow: hidden;
   border-top: 1px solid var(--edge);

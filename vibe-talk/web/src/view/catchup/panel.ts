@@ -2366,10 +2366,26 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
     const asked = generation;
     const scope = lastScope;
     setPending(true);
-    sayStatus("Reading…");
+    // `#3319`: acknowledge on the press itself. The model call can take
+    // many seconds, and a status line far from the composer read as a
+    // button that did nothing; Send says Sending, disabled, at once.
+    const send = deps.byId("discuss-send") as HTMLButtonElement;
+    send.disabled = true;
+    send.textContent = "Sending…";
+    box.disabled = true;
+    sayStatus("Sending your question…");
+    const latest = maybe("discuss-latest");
+    if (latest !== null) {
+      const asked = document.createElement("p");
+      asked.className = "discuss-qa discuss-sending";
+      asked.textContent = text;
+      latest.appendChild(asked as never);
+      latest.hidden = false;
+    }
     void deps.catchupFollowup(scope.channelId, scope, text).then(
       () => {
         setPending(false);
+        send.disabled = false; send.textContent = "Send"; box.disabled = false;
         if (asked !== generation || !isOpen()) return;
         box.value = "";
         deps.onFollowupCleared?.(scope);
@@ -2378,6 +2394,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         setPending(false);
+        send.disabled = false; send.textContent = "Send"; box.disabled = false;
         if (asked !== generation || !isOpen()) return;
         sayError(error instanceof Error ? error.message : String(error));
         deps.byId("discuss-retry").hidden = true;
