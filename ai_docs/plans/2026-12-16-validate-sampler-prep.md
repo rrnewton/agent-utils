@@ -18,9 +18,12 @@ proves a command ran and failed without naming a step, which is the plan's
 stratum. A missing marker never pairs, a spawn that raised has
 `payload_started` false, and an older row has no marker at all. So the
 comparator should read unknown only when it can't prove the payload ran, and
-verdict-only when it can. That change belongs in the slice that builds the
-sampler, with the audit's wording updated beside it, because a cohort
-counted under two definitions of red isn't one cohort.
+verdict-only when it can. The comparator and the
+audit now carry that split together, because a cohort counted under two
+definitions of red isn't one cohort. A local unknown is an exclusion that
+doesn't consume its head, while a shadow unknown is a drop in the stratum
+that sampled it; excluding it would let a worker that can't spawn validate
+look perfect on the pairs that survive.
 
 ## State, and who owns it
 
@@ -115,8 +118,6 @@ survived a bad week stay a biased sample however many good weeks follow.
 
 ## Before anyone builds it
 
-- The empty-failure definition above needs one answer in code and in the
-  audit, not two.
 - The transfer ordering contract has to land first. Declared outputs on an
   exit-75 start aren't that gate, and a sampler built over collapsed reason
   classes would produce a drop table nobody can defend.

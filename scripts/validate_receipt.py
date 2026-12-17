@@ -14,9 +14,10 @@ verdict shouldn't get one by implication:
 * A row without identity measured nothing, and an older row without
   ``payload_started`` can't say whether its command ran. Absence isn't
   false, so the builder refuses both.
-* An empty ``failed_steps`` on a FAILED row is unknown. A preflight that
-  couldn't start, a spawn that raised, and a command that named no step
-  all look like that, and empty is never clean.
+* An empty ``failed_steps`` carries no meaning by itself. A gate whose
+  identity is present and whose payload proved it ran is a verdict-only
+  red; a spawn that raised, a nameless refusal, and a nameless rerun stay
+  unknown, and unknown never pairs.
 * A tree that moved is invalid evidence rather than a verdict on either
   tree, a missing or hash-mismatched record stops the build, and a pair
   whose cohort, allowlist, normalisation, width, or known-red list
@@ -433,6 +434,23 @@ def _answer(outcome: str, pair_kind: str, reasons: list[str],
     return answer
 
 
+def _nameless(receipt: Mapping[str, object]) -> str | None:
+    """The plan's narrow split: a verdict-only red, unknown, or neither."""
+    if receipt.get("verdict") != "fail":
+        return None
+    if receipt.get("failed_steps") != [] or receipt.get("incomplete_steps") != []:
+        return None if _strings(receipt.get("failed_steps")) or _strings(
+            receipt.get("incomplete_steps")) else "unknown"
+    identity = _dict(receipt.get("identity"))
+    exit_code = receipt.get("exit_code")
+    if (receipt.get("kind") == "gate" and isinstance(exit_code, int) and exit_code != 0
+            and receipt.get("payload_started") is True
+            and all(isinstance(identity.get(field), str) and identity.get(field)
+                    for field in ("run_id", "head_sha", "tree_at_start"))):
+        return "red"
+    return "unknown"
+
+
 def _cases(receipt: Mapping[str, object]) -> dict[tuple[str, str], str]:
     raw = receipt.get("cases")
     cases: dict[tuple[str, str], str] = {}
@@ -492,6 +510,11 @@ def compare_receipts(
             return _answer("declined", "none",
                            [f"{field} is missing or differs; dates are inputs"])
     identities = [_dict(local.get("identity")), _dict(shadow.get("identity"))]
+    for identity in identities:
+        if not all(isinstance(identity.get(f), str) and identity.get(f)
+                   for f in ("run_id", "head_sha", "tree_at_start")):
+            return _answer("declined", "none",
+                           ["identity is missing, and two receipts can agree on null"])
     for field in ("head_sha", "tree_at_start", "base_ref_sha", "merge_base_sha"):
         if identities[0].get(field) != identities[1].get(field):
             return _answer("declined", "none", [f"identity {field} differs"])
@@ -499,14 +522,15 @@ def compare_receipts(
         side = "local" if local.get("invalid_reason") else "shadow"
         return _answer("invalid", "none",
                        [f"the {side} tree moved, so the pair counts in no rate"])
-    for receipt, venue in ((local, "local"), (shadow, "shadow")):
-        if receipt.get("verdict") == "fail" and not _strings(
-                receipt.get("failed_steps")) and not _strings(
-                receipt.get("incomplete_steps")):
+    nameless = [_nameless(local), _nameless(shadow)]
+    for receipt, venue, state in ((local, "local", nameless[0]),
+                                  (shadow, "shadow", nameless[1])):
+        if state == "unknown":
             return _answer(
                 "unknown", "none",
-                [f"the {venue} row failed naming no step; empty failed_steps "
-                 "is unknown, never clean"])
+                [f"the {venue} row failed naming no step and nothing proved "
+                 "its payload ran; unknown never pairs"],
+                unknown_side=venue)
         if receipt.get("verdict") == "aborted":
             return _answer("unknown", "none",
                            [f"the {venue} run was aborted and has no verdict to loosen"])
@@ -569,7 +593,8 @@ def compare_receipts(
         return _answer("deterministic_blocker", "none",
                        ["the structured plans differ beyond the frozen allowlist"],
                        blockers=["structured plan"])
-    exact = all(_dict(plan.get("options")).get("keep_going") is True for plan in plans)
+    exact = (not any(nameless)
+             and all(_dict(plan.get("options")).get("keep_going") is True for plan in plans))
     pair_kind = "exact" if exact else "verdict_only"
     blockers: list[str] = []
     loose: list[str] = []
@@ -664,11 +689,13 @@ def compare_receipts(
                 and _dict(known[0].get(tag)).get("verdict") != "matched"):
             loose.append(tag)
 
+    reasons: list[str] = []
     local_green = local.get("exit_code") == 0
     shadow_green = shadow.get("exit_code") == 0
     if not exact and not local_green and shadow_green:
         loose.append("overall verdict")
-    reasons: list[str] = []
+    if nameless[0] == "red" and not shadow_green:
+        reasons.append("the shadow said no another way, with no step to wave through")
     if local.get("verdict") != shadow.get("verdict") or local.get(
             "exit_code") != shadow.get("exit_code"):
         reasons.append(
@@ -688,4 +715,5 @@ def compare_receipts(
         outcome = "agree"
     return _answer(outcome, pair_kind, reasons, blockers=sorted(set(blockers)),
                    loose_steps=loose, discordant_steps=discordant,
-                   measured_more=sorted(set(more)))
+                   measured_more=sorted(set(more)),
+                   stratum="failure-naming-no-step" if any(nameless) else None)

@@ -183,15 +183,32 @@ def test_the_builder_refuses_evidence_that_cannot_carry_a_verdict(tmp_path: Path
     assert receipt["credit_class"] == "none" and receipt["rescues_run_id"] == "gate-1"
 
 
-def test_an_empty_failed_steps_list_is_unknown_never_clean(tmp_path: Path) -> None:
-    """#3145: a FAILED row naming no step could be a spawn that raised or
-    a command that named nothing, so even a green shadow gets no verdict."""
-    local = _receipt(tmp_path, "local", "local", verdict="fail", exit_code=1,
-                     passed_steps=[])
+def test_the_red_split_needs_proof_the_command_ran(tmp_path: Path) -> None:
+    """#3153: identity plus a started payload is a verdict-only red in its
+    own stratum, whatever the flags say. Without that proof it's unknown,
+    and the answer names the side because the denominators differ."""
+    local = _receipt(tmp_path, "local", "local", verdict="fail", exit_code=1)
     shadow = _receipt(tmp_path, "shadow", "shadow")
     answer = vr.compare_receipts(local, shadow)
-    assert answer["outcome"] == "unknown"
-    assert "empty failed_steps" in str(answer["reasons"])
+    assert answer["outcome"] == "loose_candidate"
+    assert answer["pair_kind"] == "verdict_only"
+    assert answer["stratum"] == "failure-naming-no-step"
+    # The mirror isn't unknown either: stricter discordance needs a cause.
+    green = _receipt(tmp_path, "green", "local")
+    nameless = _receipt(tmp_path, "nameless", "shadow", verdict="fail", exit_code=1)
+    assert vr.compare_receipts(green, nameless)["outcome"] == "discordant_safe"
+    # Both sides said no, with no step to wave through.
+    assert vr.compare_receipts(local, nameless)["outcome"] == "discordant"
+
+    import copy as _copy
+    for change in ({"payload_started": False}, {"exit_code": 0},
+                   {"failed_steps": None}, {"kind": "exclusive-rerun"}):
+        broken = _copy.deepcopy(local)
+        broken.update(change)
+        broken["receipt_sha256"] = vr._canonical_hash(
+            {k: v for k, v in broken.items() if k != "receipt_sha256"})
+        answer = vr.compare_receipts(broken, shadow)
+        assert answer["outcome"] == "unknown" and answer["unknown_side"] == "local"
 
 
 def test_exact_pairs_name_loose_blocking_and_measured_more_work(tmp_path: Path) -> None:
