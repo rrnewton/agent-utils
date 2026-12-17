@@ -1437,7 +1437,7 @@ pub(super) fn newest_archive(archive: &Path, name: &str) -> Option<PathBuf> {
         let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !file_name.starts_with(&prefix) {
+        if !file_name.starts_with(&prefix) || file_name.contains("-transfer-") {
             continue;
         }
         let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else {
@@ -6453,6 +6453,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         planned: Option<&str>,
     ) -> Result<Value> {
         name(agent_name)?;
+        // Revive starts from the record, not load, so the journal
+        // gate stands here itself (#3144).
+        self.refuse_pending_transfer(&[agent_name])?;
         if startup_timeout.is_zero() || startup_timeout > Duration::from_secs(300) {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
         }

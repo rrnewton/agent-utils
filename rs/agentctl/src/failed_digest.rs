@@ -856,7 +856,7 @@ fn record_into<'a>(state: &mut Value, filings: impl IntoIterator<Item = (&'a str
 /// nobody who opens the replacement. Internal locked variants do the
 /// work under it, because a second description on one thread would wait
 /// on itself.
-fn digest_lock(root: &Path) -> Result<fs::File, String> {
+pub(crate) fn digest_lock(root: &Path) -> Result<fs::File, String> {
     let lock_path = root.join(DIGEST_LOCK);
     let lock = agent_queue::fsio::open_private_lock(&lock_path, "failed digest lock")
         .map_err(|error| error.to_string())?;

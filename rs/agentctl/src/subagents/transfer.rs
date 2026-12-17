@@ -111,6 +111,13 @@ pub(super) struct TransferJournal {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_of: Option<String>,
     pub record_sha256: String,
+    /// The staged record's bytes: the source record with only its
+    /// manager edge changed, so a rerun accepts its own staging.
+    pub staged_record_sha256: String,
+    /// The dry-run report, journal excluded, so a real run and a
+    /// resume print what admission promised.
+    #[serde(default)]
+    pub report: Value,
     /// Digest of the source state admission judged: every readable
     /// record, the designation, aliases, landing holds, settings, and
     /// standing journals. A flip that finds another digest re-runs
@@ -782,7 +789,7 @@ fn registry_identity(registry: &Path, what: &str) -> Result<RegistryIdentity> {
 /// Journals standing in one registry's transfer directory. An
 /// unreadable or invalid one refuses: a transfer this build can't
 /// judge might be exactly the one holding this agent.
-fn transfer_journals(registry: &Path) -> Result<Vec<TransferJournal>> {
+pub(super) fn transfer_journals(registry: &Path) -> Result<Vec<TransferJournal>> {
     let directory = registry.join(TRANSFERS_DIRECTORY);
     if fs::symlink_metadata(&directory).is_err() {
         return Ok(Vec::new());
@@ -1515,7 +1522,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .map(|entry| entry.sha256.clone())
             .ok_or_else(|| fail("transfer refused: the agent directory holds no agent.json"))?;
         let scan = self.scan_chat_bindings(agent_name, &Self::binding_tokens(record), &[])?;
-        let journal = TransferJournal {
+        // The staged record differs only in its manager edge, encoded
+        // exactly as the atomic writer encodes it.
+        let staged_record_sha256 = {
+            let mut document =
+                agent::read_private_json(&self.directory(agent_name)?.join("agent.json"))?;
+            match &edge {
+                Some(edge) => {
+                    document["managed_by"] =
+                        serde_json::to_value(edge).map_err(|error| fail(error.to_string()))?;
+                }
+                None => {
+                    document.as_object_mut().map(|object| object.remove("managed_by"));
+                }
+            }
+            digest(
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&document)
+                        .map_err(|error| fail(error.to_string()))?
+                )
+                .as_bytes(),
+            )
+        };
+        let mut journal = TransferJournal {
             schema: TRANSFER_SCHEMA.to_owned(),
             transfer_id: new_journal_id()?,
             created_at: unix_seconds(),
@@ -1529,6 +1559,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             as_coordinator: options.as_coordinator,
             rollback_of: None,
             record_sha256,
+            staged_record_sha256,
+            report: json!(null),
             source_state_sha256: registry_state_digest(self, source_snapshot)?,
             destination_state_sha256: registry_state_digest(other, destination_snapshot)?,
             previous_coordinator: previous_coordinator.clone(),
@@ -1570,8 +1602,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "transfer journal doesn't round-trip through its schema",
             ));
         }
-        self.closing_recheck(&journal, other)?;
-        Ok(json!({
+        let report = json!({
             "dry_run": true,
             "agent": agent_name,
             "token": record.token,
@@ -1613,14 +1644,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             },
             "queue_residue_left_behind": queue_residue,
             "previous_coordinator": previous_coordinator,
-            "journal": document,
             "not_implemented": [
-                "the flip: staging, publishing under the pane lock, and archiving the source as proof",
                 "rollback as a reverse transfer",
-                "pending-journal quiesce of drains, sends, and lifecycle verbs",
                 "systemd unit census for watchers, bridges, and timers",
             ],
-        }))
+        });
+        journal.report = report.clone();
+        journal.validate()?;
+        let document = serde_json::to_value(&journal)
+            .map_err(|error| fail(format!("transfer journal doesn't encode: {error}")))?;
+        let read_back: TransferJournal = serde_json::from_value(document.clone())
+            .map_err(|error| fail(format!("transfer journal doesn't decode: {error}")))?;
+        if read_back != journal {
+            return Err(fail("transfer journal doesn't round-trip through its schema"));
+        }
+        self.closing_recheck(&journal, other)?;
+        let mut plan = report;
+        plan["journal"] = document;
+        Ok(plan)
     }
 }
 
@@ -1732,10 +1773,16 @@ fn copy_manifested(source: &Path, destination: &Path, entry: &ManifestEntry) -> 
         if digest(&bytes) == entry.sha256 {
             return Ok(());
         }
-        return Err(fail(format!(
-            "transfer refused: {} already holds other bytes than the journal planned",
-            destination.display()
-        )));
+        if !destination
+            .components()
+            .any(|part| part.as_os_str() == TRANSFERS_DIRECTORY)
+        {
+            return Err(fail(format!(
+                "transfer refused: {} already holds other bytes than the journal planned",
+                destination.display()
+            )));
+        }
+        // Unproved staging from a crash: replaced below, never trusted.
     }
     let bytes = fs::read(source).map_err(|error| {
         fail(format!(
@@ -1816,6 +1863,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 Err(_) => agent::atomic_json(&path, &document)?,
             }
+            transfer_step("between-journals")?;
         }
         transfer_step("after-journals")?;
 
@@ -1830,12 +1878,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // 2. Stage outside the active namespace, from the source while
         // it stands. The staged record differs only in its manager edge.
         if fs::symlink_metadata(&active).is_err() {
-            for entry in &journal.manifest {
+            for entry in journal.manifest.iter().filter(|entry| entry.path != "agent.json") {
                 copy_manifested(
                     &source_agent.join(&entry.path),
                     &staged_agent.join(&entry.path),
                     entry,
                 )?;
+                transfer_step("inside-copies")?;
+            }
+            // The record exactly once, with its edge: a rerun whose
+            // staged bytes already hash to the journal keeps them.
+            let record_path = staged_agent.join("agent.json");
+            if fs::read(&record_path).map_or(true, |bytes| digest(&bytes) != journal.staged_record_sha256) {
+                let source_entry = journal.manifest.iter().find(|e| e.path == "agent.json").expect("validated");
+                copy_manifested(&source_agent.join("agent.json"), &record_path, source_entry)?;
             }
             let record_path = staged_agent.join("agent.json");
             let mut record = agent::read_private_json(&record_path)?;
@@ -1870,6 +1926,32 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             staged_agent.clone()
         };
         verify_manifested(&proof_root, &journal.manifest, true)?;
+        if digest(&fs::read(proof_root.join("agent.json")).unwrap_or_default())
+            != journal.staged_record_sha256
+        {
+            return Err(fail("transfer proof failed: the staged record isn't the planned bytes"));
+        }
+        {
+            let (fresh, _) = agent_manifest(&proof_root)?;
+            let planned: Vec<_> = journal
+                .manifest
+                .iter()
+                .map(|entry| {
+                    if entry.path == "agent.json" {
+                        ManifestEntry { sha256: journal.staged_record_sha256.clone(), ..entry.clone() }
+                    } else {
+                        entry.clone()
+                    }
+                })
+                .collect();
+            // Bytes lengths of the record may differ with the edge.
+            let shape = |entries: &[ManifestEntry]| {
+                entries.iter().map(|e| (e.path.clone(), e.sha256.clone())).collect::<Vec<_>>()
+            };
+            if shape(&fresh) != shape(&planned) {
+                return Err(fail("transfer proof failed: the staged directory isn't the planned manifest"));
+            }
+        }
         let staged_record: AgentRecord =
             serde_json::from_value(agent::read_private_json(&proof_root.join("agent.json"))?)
                 .map_err(|error| {
@@ -1882,7 +1964,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "transfer proof failed: the staged record is another agent",
             ));
         }
-        let _ = agent_manifest(&proof_root)?;
+        // Live identity again, from the staged record itself.
+        let _ = other.checked(&staged_record)?;
         transfer_step("after-proof")?;
 
         // 4. Carried state first, then the agent directory by rename.
@@ -1923,8 +2006,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // 6. The source becomes proof, not a second copy: the journal,
         // the record as it stood, and no queue items at all.
         let archive = source
-            .join("archive")
-            .join(format!("{agent_name}-transfer-{}", journal.transfer_id));
+            .join(".transfer-proof")
+            .join(&journal.transfer_id);
         if fs::symlink_metadata(&source_agent).is_ok() {
             ensure_private(&archive)?;
             let proof = archive.join("transfer.json");
@@ -1947,8 +2030,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         transfer_step("after-source-retired")?;
 
-        // 7. The journals go last, destination first.
-        for registry in [destination, source] {
+        // 7. The journals go last, source first: the destination stays
+        // quiesced until its own journal goes.
+        for registry in [source, destination] {
             let directory = registry.join(TRANSFERS_DIRECTORY);
             let staged = directory.join(&journal.transfer_id);
             if fs::symlink_metadata(&staged).is_ok() {
@@ -1961,18 +2045,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map_err(|error| fail(format!("cannot clear the transfer journal: {error}")))?;
                 agent::sync_directory(&directory)?;
             }
+            transfer_step("during-cleanup")?;
         }
-        Ok(json!({
-            "transferred": agent_name,
-            "token": journal.token,
-            "transfer_id": journal.transfer_id,
-            "source": journal.source.path,
-            "destination": journal.destination.path,
-            "archive": archive,
-            "as_coordinator": journal.as_coordinator,
-            "previous_coordinator": journal.previous_coordinator,
-            "designation": designation,
-        }))
+        let mut result = journal.report.clone();
+        result["dry_run"] = json!(false);
+        result["transferred"] = json!(agent_name);
+        result["transfer_id"] = json!(journal.transfer_id);
+        result["archive"] = json!(archive);
+        result["designation"] = designation;
+        Ok(result)
     }
 }
 
@@ -2025,6 +2106,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         for manager in &ordered {
             identity.push(manager.identity_lock()?);
         }
+        // Queue writers first: digest, then delivery and binding, in
+        // the order an acknowledgement already uses. Admission plans
+        // the manifest under them, never before them.
+        let queue = self.directory(agent_name)?.join("queue");
+        let digest_lock = if fs::symlink_metadata(&queue).is_ok() {
+            Some(
+                crate::failed_digest::digest_lock(&queue)
+                    .map_err(|error| fail(format!("cannot take the failed digest lock: {error}")))?,
+            )
+        } else {
+            None
+        };
+        let queue_locks = self.queue_locks(agent_name)?;
         let standing = transfer_journals(Path::new(&source.path))?
             .into_iter()
             .chain(transfer_journals(Path::new(&destination.path))?)
@@ -2053,13 +2147,64 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .map_err(|error| fail(format!("transfer journal doesn't decode: {error}")))?
             }
         };
-        let queue_locks = self.queue_locks(agent_name)?;
         let pane_lock = self.pane_lock(&journal.pane_id)?;
+        // Resume revalidates the world the plan judged, minus the
+        // transfer's own intermediate state: registry inodes, the
+        // expected token, live pane and session, profile and policy,
+        // neighbors, holds, and designation. State digests can't
+        // stand still across the flip's own writes, so the checks run
+        // again by name instead of by digest.
+        if journal.source.inode != source.inode || journal.destination.inode != destination.inode {
+            return Err(refused("transfer refused: a registry was replaced since the journal was planned"));
+        }
+        if options.expected_token.as_deref().is_some_and(|expected| !token_matches(expected, &journal.token)) {
+            return Err(refused("transfer refused: the journal names another generation"));
+        }
+        {
+            let record = self
+                .read_record(agent_name)
+                .or_else(|_| other.read_record(agent_name))?;
+            if record.token != journal.token || record.pane_id.as_deref() != Some(journal.pane_id.as_str()) {
+                return Err(refused("transfer refused: the live record isn't the journal's agent"));
+            }
+            let _ = self.checked(&record)?;
+            if let Some(policy) = other.project_workspace()? {
+                let info = self.checked(&record)?;
+                if self.client.workspace_label(&info.workspace_id)? != policy {
+                    return Err(refused("transfer refused: the destination workspace policy changed"));
+                }
+            }
+            let _ = profile_check(&record, Path::new(&source.path), Path::new(&destination.path))?;
+            for registry in [Path::new(&source.path), Path::new(&destination.path)] {
+                let queue = crate::landing_queue::load(&crate::landing_queue::path(registry))?;
+                if queue.holds.iter().any(|hold| hold.released_at.is_none() && (hold.name == agent_name || hold.after == agent_name)) {
+                    return Err(refused("transfer refused: an active landing hold appeared"));
+                }
+            }
+            let snapshot = other.direct_snapshot()?;
+            if !snapshot.unreadable.is_empty() {
+                return Err(refused("transfer refused: unreadable destination records appeared"));
+            }
+            if journal.as_coordinator
+                && snapshot.designated.as_deref() != journal.previous_coordinator.as_deref()
+                && snapshot.designated.as_deref() != Some(agent_name)
+            {
+                return Err(refused("transfer refused: the destination designation changed"));
+            }
+            for neighbor in snapshot.records.iter().filter(|held| held.name != agent_name) {
+                if neighbor.pane_id.as_deref() == Some(journal.pane_id.as_str())
+                    || neighbor.answers_to(&journal.token)
+                {
+                    return Err(refused("transfer refused: a destination neighbor now claims the pane or token"));
+                }
+            }
+        }
         TRANSFER_IN_PROGRESS.with(|at| *at.borrow_mut() = Some(journal.transfer_id.clone()));
         let result = self.execute_transfer(&journal, &other);
         TRANSFER_IN_PROGRESS.with(|at| *at.borrow_mut() = None);
         drop(pane_lock);
         drop(queue_locks);
+        drop(digest_lock);
         drop(identity);
         drop(lifecycle);
         drop(binding);

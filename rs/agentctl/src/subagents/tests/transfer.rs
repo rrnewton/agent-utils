@@ -1137,7 +1137,7 @@ fn assert_transferred(fixture: &Fixture, token: &str) {
     assert!(destination(fixture)
         .join("agents/worker/queue/processed/real-one.json")
         .exists());
-    let archive = fs::read_dir(fixture.root.join("registry/archive"))
+    let archive = fs::read_dir(fixture.root.join("registry/.transfer-proof"))
         .unwrap()
         .flatten()
         .find(|entry| {
@@ -1209,7 +1209,9 @@ fn transfer_flip_moves_the_whole_identity_and_archives_proof() {
 #[test]
 fn transfer_crash_at_each_step_reruns_to_one_end_state() {
     for step in [
+        "between-journals",
         "after-journals",
+        "inside-copies",
         "after-staging",
         "after-proof",
         "after-carried",
@@ -1217,24 +1219,40 @@ fn transfer_crash_at_each_step_reruns_to_one_end_state() {
         "after-designation",
         "after-archive-proof",
         "after-source-retired",
+        "during-cleanup",
     ] {
         let fixture = Fixture::new();
         live_queue(&fixture);
+        // The shape that matters: a changed manager edge, carried
+        // progress, and an inflight item, not an unmanaged worker.
+        put_destination(&fixture, "lieutenant");
+        let progress = fixture.root.join("registry/.progress");
+        DirBuilder::new().mode(0o700).recursive(true).create(&progress).unwrap();
+        agent::atomic_json(&progress.join("worker.json"), &json!({
+            "schema": "agentctl-progress/v1", "file": fixture.root.join("s.md"),
+            "hours": 1.0, "declared_at": 1.0,
+        })).unwrap();
+        let queue = fixture.root.join("registry/agents/worker/queue");
+        agent::enqueue(&queue, "in flight", Some("flight-one")).unwrap();
+        DirBuilder::new().mode(0o700).recursive(true).create(queue.join("inflight")).unwrap();
+        fs::rename(queue.join("inbox/flight-one.json"), queue.join("inflight/flight-one.json")).unwrap();
         let token = fixture.manager().load("worker").unwrap().token;
         super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = Some(step));
-        let crashed = fixture
-            .manager()
-            .transfer_registration("worker", &real_options(&fixture));
+        let mut options = real_options(&fixture);
+        options.clear_manager = false;
+        options.managed_by = Some("lieutenant".to_owned());
+        let crashed = fixture.manager().transfer_registration("worker", &options);
         super::super::transfer::FAIL_TRANSFER_AT.with(|at| *at.borrow_mut() = None);
         assert!(crashed.is_err(), "{step} must crash");
         // While the journal stands, neither side drains or sends.
         let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
-        for manager in [fixture.manager(), other] {
-            assert!(manager.load("worker").is_err(), "{step}: quiesced");
+        assert!(fixture.manager().load("worker").is_err(), "{step}: source quiesced");
+        if step != "between-journals" {
+            assert!(other.load("worker").is_err(), "{step}: destination quiesced");
         }
-        fixture
-            .manager()
-            .transfer_registration("worker", &real_options(&fixture))
+        // Quiesce through the real seams, not load alone.
+        assert!(fixture.manager().revive("worker", true, None, Duration::from_secs(1)).is_err());
+        fixture.manager().transfer_registration("worker", &options)
             .unwrap_or_else(|error| panic!("{step} rerun: {error}"));
         assert_transferred(&fixture, &token);
     }
@@ -1246,6 +1264,14 @@ fn transfer_coordinator_flip_designates_the_incoming_agent() {
     live_queue(&fixture);
     put_destination(&fixture, "old-coordinator");
     let token = fixture.manager().load("worker").unwrap().token;
+    unsafe {
+        std::env::set_var("AGENT_TEAMS_STATE_DIR", fixture.root.join("teams-state"));
+        std::env::set_var("XDG_STATE_HOME", fixture.root.join("state"));
+    }
+    ManagedAgents::new(&fixture.client, &destination(&fixture))
+        .unwrap()
+        .coordinator_set_in("old-coordinator", &fixture.root.join("teams-state"))
+        .unwrap();
     let mut options = real_options(&fixture);
     options.as_coordinator = true;
     // Designation writes team declarations and the host index; keep
@@ -1280,7 +1306,8 @@ fn transfer_destination_sends_without_retyping_processed_history() {
     let other = ManagedAgents::new(&fixture.client, &destination(&fixture)).unwrap();
     // The processed identifier still suppresses its duplicate, and a
     // fresh prompt goes through the destination queue.
-    let _ = other.send_identified(
+    let typed_before = fixture.client.keys_sent.lock().unwrap().len();
+    let duplicate = other.send_identified(
         "worker",
         "real prompt",
         DrainOptions {
@@ -1290,6 +1317,10 @@ fn transfer_destination_sends_without_retyping_processed_history() {
         },
         Some("real-one"),
         None,
+    );
+    assert!(
+        duplicate.is_err() || fixture.client.keys_sent.lock().unwrap().len() == typed_before,
+        "a processed duplicate typed nothing: {duplicate:?}"
     );
     other
         .send_identified(

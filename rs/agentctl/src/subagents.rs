@@ -1316,6 +1316,12 @@ pub(crate) fn pending_renames(registry: &Path) -> Result<Vec<PendingRename>> {
 /// name need not appear in the journal, so no narrower test proves
 /// a bind or an ending is unrelated. The rerun is exact and short.
 pub(crate) fn refuse_pending_rename_for_bindings(registry: &Path) -> Result<()> {
+    if let Some(journal) = transfer::transfer_journals(registry)?.first() {
+        return Err(fail(format!(
+            "transfer of {:?} is incomplete; finish it before changing chat bindings",
+            journal.agent
+        )));
+    }
     if let Some(journal) = pending_renames(registry)?.first() {
         return Err(fail(format!(
             "rename of '{}' to '{}' is incomplete; rerun `agentctl rename {} {}` \
@@ -11178,6 +11184,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         terminal_id: Option<&str>,
         exclude: Option<&str>,
     ) -> Result<Option<String>> {
+        // A standing transfer reserves its pane and token, not just
+        // its name (#3144): adoption under another name must not make
+        // a second drainable record for one pane.
+        if let Some(journal) = transfer::transfer_journals(&self.registry)?
+            .into_iter()
+            .find(|journal| {
+                journal.pane_id == pane_id && Some(journal.agent.as_str()) != exclude
+            })
+        {
+            return Ok(Some(journal.agent));
+        }
         let claims = registry_claims(&self.registry, exclude.unwrap_or("")).map_err(fail)?;
         Ok(claims
             .into_iter()
@@ -18315,6 +18332,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         }));
                     }
                 }
+                continue;
+            }
+            // A standing transfer quiesces queue housekeeping too
+            // (#3144): digest and expiry writes would move manifested
+            // items under the journal.
+            if self.refuse_pending_transfer(&[name]).is_err() {
                 continue;
             }
             // #903 queue-failed-digest: an agent with nothing pending but

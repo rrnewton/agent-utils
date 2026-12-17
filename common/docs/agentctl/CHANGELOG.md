@@ -5,6 +5,18 @@ features or behaviour changes, patch for fixes; breaking changes are named
 as such and bump minor below 1.0, major at or above 1.0. The bump rides in
 the change that earns it, with every version copy (manifests, runtime constants, lockfiles and pins).
 
+## [0.33.1] - 2026-12-16
+
+### Fixed
+
+- Transfer crash and quiesce states from a cold review (#3144 NO-GO):
+  staged record bytes in the journal, proof outside the revivable
+  archive, revive, chat bindings, watcher housekeeping, and pane
+  adoption honoring the journal, queue and digest locks before
+  admission, atomic copies, resume revalidation, whole staged
+  proof, and the full report on real and resumed runs. Light edits
+  only; compile and tests still owed.
+
 ## [0.33.0] - 2026-12-16
 
 ### Added
