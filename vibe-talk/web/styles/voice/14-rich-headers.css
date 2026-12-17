@@ -70,13 +70,18 @@
  * 0.87 of its list (the speaker insets), the time and Reply, ⋯ and Done take about 14rem of it,
  * and a header's characters average under half a rem at this size — so a class of N characters
  * needs a list of about (N / 2 + 15.6) / 0.87 rem. Every class at least that wide joins the line;
- * a row with more buttons than those (a thread's, the Pinned chip) that then does not fit wraps.
- * `long` is never promoted.
+ * a row with more buttons than those (a thread's, the Pinned chip, a long thread slug, which
+ * #1819 added after this estimate) may still not fit. `#3237`: a promoted heading therefore
+ * doesn't wrap inside itself, so the line either holds it whole or the whole heading takes the
+ * next line cleanly; it never spills by halves beside the controls. The slug yields first,
+ * truncating under a tighter cap wherever a heading shares the line, and the author already
+ * ellipsizes. `long` is never promoted.
  */
 @container rows (min-width: 27rem) {
   li.discord-message[data-rh-len="16"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -85,6 +90,7 @@
   li.discord-message[data-rh-len="24"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -93,6 +99,7 @@
   li.discord-message[data-rh-len="32"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -101,6 +108,7 @@
   li.discord-message[data-rh-len="40"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -109,6 +117,7 @@
   li.discord-message[data-rh-len="48"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -117,6 +126,7 @@
   li.discord-message[data-rh-len="56"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -125,6 +135,7 @@
   li.discord-message[data-rh-len="64"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -133,6 +144,7 @@
   li.discord-message[data-rh-len="72"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -141,6 +153,7 @@
   li.discord-message[data-rh-len="80"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -149,6 +162,7 @@
   li.discord-message[data-rh-len="88"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -157,6 +171,7 @@
   li.discord-message[data-rh-len="96"] > .meta > .rh-head {
     order: 0;
     flex-basis: auto;
+    flex-wrap: nowrap;
     font-size: 0.86rem;
   }
 }
@@ -235,7 +250,6 @@
   padding: 0;
   overflow: hidden;
   clip-path: inset(50%);
-  white-space: nowrap;
 }
 #transcript .fold:focus-visible,
 #side-log .fold:focus-visible,
@@ -276,3 +290,8 @@
   margin-right: 0.4rem;
 }
 
+
+/* `#3237`: the slug is optional colour beside a heading, so it gives way first. */
+.meta:has(> .rh-head) .thread-badge:has(> .thread-badge-slug) {
+  max-width: min(12rem, 100%);
+}

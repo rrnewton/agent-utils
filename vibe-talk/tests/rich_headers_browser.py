@@ -77,6 +77,8 @@ ROOT_INDEX, REPLY_INDEX = 6, 7
 COMBINED = (8, 9)
 # The row whose title is one long unbroken token, a commit hash: it must break inside its row.
 LONG_TOKEN_INDEX = 10
+# `#3237`: the exact colon clause and a timed heading with long slugs/authors.
+SPILL_INDEX, SLUG_INDEX = 12, 13
 
 
 def messages() -> list[Json]:
@@ -97,6 +99,12 @@ def messages() -> list[Json]:
         for field in ("content_html", "heading"):
             if field in row:
                 message[field] = row[field]
+        if index in (SPILL_INDEX, SLUG_INDEX):
+            message["author"] = "a-very-long-bridge-account-name"
+            message["thread"] = {"id": f"spaces/A/threads/spill-{index}",
+                                 "root_message_id": str(200 + index), "is_root": True,
+                                 "reply_count": 57, "reply_count_exact": True,
+                                 "display_name": "daemon-idle-notice-tiering"}
         if index in (ROOT_INDEX, REPLY_INDEX):
             message["thread"] = {"id": THREAD_ID, "root_message_id": str(200 + ROOT_INDEX),
                                  "is_root": index == ROOT_INDEX, "reply_count": 1, "reply_count_exact": True}
@@ -309,6 +317,13 @@ HEADERS_JS = """async (list) => {
         // In the header: on ONE line with the time and the buttons, not wrapped to a line of its own
         // with the buttons after it. As the first line: under every button, a line of its own.
         if (placed[id] === 'header' && !on(stamp)) problems.push(`${id}: the header wrapped away from the time`);
+        // `#3237`: beside the controls a heading is one line whole, never spilled by halves.
+        if (placed[id] === 'header') {
+            const tops = [...head.children].map((piece) => piece.getBoundingClientRect());
+            if (Math.max(...tops.map((p) => p.bottom)) - Math.min(...tops.map((p) => p.top)) > 28) {
+                problems.push(`${id}: the header spilled onto a second line beside the controls`);
+            }
+        }
         if (placed[id] === 'first line') {
             for (const control of row.querySelectorAll(':scope > .meta button')) {
                 if (control.getClientRects().length && control.getBoundingClientRect().bottom > h.top + 1) {
@@ -479,12 +494,26 @@ def walk(chromium: BrowserType, args: argparse.Namespace, url: str, label: str, 
         )
         check(second == str(MESSAGES[COMBINED[1]]["content"]),
               f"{label}: the combined row's second message reads {second!r}")
+        spill = page.evaluate(
+            f"""() => {{
+                const row = document.querySelector('#discord-log > li[data-id="{200 + SPILL_INDEX}"]');
+                return row ? {{head: row.querySelector('.rh-head')?.textContent || '',
+                              body: row.querySelector(':scope > .body')?.innerText || ''}} : null;
+            }}"""
+        )
+        check(spill is not None and "gap" not in spill["head"]
+              and "That's the gap, honestly: neither place teaches it reliably." in spill["body"],
+              f"{label}: the colon clause left the body: {spill}")
         shot(page, args, f"{label}-rich-headers-on")
         if args.screenshots:
             page.emulate_media(color_scheme="light")
             shot(page, args, f"{label}-rich-headers-on-light")
             page.emulate_media(color_scheme="dark")
             shot_row(page, args, f"{label}-rich-headers-long-token", str(MESSAGES[LONG_TOKEN_INDEX]["id"]))
+            shot_row(page, args, f"{label}-header-spill", str(MESSAGES[SPILL_INDEX]["id"]))
+            page.emulate_media(color_scheme="light")
+            shot_row(page, args, f"{label}-header-spill-light", str(MESSAGES[SPILL_INDEX]["id"]))
+            page.emulate_media(color_scheme="dark")
 
         # The ⋯ menu of the first headed row still opens over the row below and answers.
         page.click("#discord-log > li.discord-message[data-rh-len] .row-more-button")

@@ -353,7 +353,13 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
     const firstBody = body.children[0];
     if (heading && firstBody && deps.restatedMarked(firstBody)) {
       firstBody.setAttribute("data-rh", "");
-      li.setAttribute("data-rh-len", deps.headingLength(heading, [...timeLabel].length - [...timeSaid].length));
+      // `#3237`: the promotion estimate must count what else shares the line.
+      // It predates the slug badge (`#1819`), so a long slug spilled a heading
+      // the estimate swore would fit; labels are the same kind of neighbour.
+      const slug = (message as { thread?: { display_name?: unknown } | null }).thread?.display_name;
+      const neighbours = (typeof slug === "string" ? [...slug].length + 8 : 0)
+        + [...rowLabels, ...rowPlain].reduce((sum, name) => sum + [...name].length + 3, 0);
+      li.setAttribute("data-rh-len", deps.headingLength(heading, [...timeLabel].length - [...timeSaid].length + neighbours));
       meta.append(deps.headingPieces(heading));
     }
     li.append(meta, body);

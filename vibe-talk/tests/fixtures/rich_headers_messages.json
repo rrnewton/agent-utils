@@ -112,5 +112,23 @@
       "tag": "human",
       "title": "Thanks, ship it"
     }
+  },
+  {
+    "author": "build-bot",
+    "content": "[devbig449 agent-utils lead] That's the gap, honestly: neither place teaches it reliably.",
+    "heading": {
+      "cut": 29,
+      "tag": "devbig449 agent-utils lead"
+    }
+  },
+  {
+    "author": "build-bot",
+    "content": "[build-bot coordinator] Cache warm-up and cold starts, 3:40 PM ET: figures follow.",
+    "heading": {
+      "cut": 67,
+      "tag": "build-bot coordinator",
+      "time": "3:40 PM ET",
+      "title": "Cache warm-up and cold starts"
+    }
   }
 ]

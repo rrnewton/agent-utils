@@ -304,6 +304,17 @@ const BROWSER_MESSAGES: &[(&str, &str)] = &[
          2c94a99229cf0cb59720f5094fd658b6d3cbfb34432720925fe692db30e41e4d.\nNext merge is queued.",
     ),
     ("owner", "[human] Thanks, ship it."),
+    // `#3237`: the owner's exact spilled line, whose clause is no longer a
+    // title, and a timed heading the browser check gives a long slug.
+    (
+        "build-bot",
+        "[devbig449 agent-utils lead] That's the gap, honestly: neither place teaches it \
+         reliably.",
+    ),
+    (
+        "build-bot",
+        "[build-bot coordinator] Cache warm-up and cold starts, 3:40 PM ET: figures follow.",
+    ),
 ];
 
 fn fixture_path() -> PathBuf {

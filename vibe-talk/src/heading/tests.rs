@@ -273,12 +273,12 @@ fn not_a_clock_a_version_a_ratio_or_a_time_with_seconds() {
 #[test]
 fn a_sentence_runs_past_a_clock_an_abbreviation_and_a_decimal() {
     assert_eq!(
-        read("[build-bot] Latency is 1.5x, e.g. shard two: details"),
+        read("[build-bot] Latency is 1.5x, e.g. shard two (3:40 PM ET): details"),
         heading(
             "build-bot",
-            None,
+            Some("3:40 PM ET"),
             Some("Latency is 1.5x, e.g. shard two"),
-            "[build-bot] Latency is 1.5x, e.g. shard two: "
+            "[build-bot] Latency is 1.5x, e.g. shard two (3:40 PM ET): "
         )
     );
 }
@@ -606,4 +606,61 @@ fn a_tag_alone_cuts_only_the_tag_and_its_spaces() {
     let content = "[build-bot]   Yes. The run is green.";
     let found = extract(content, true, &any).expect("a heading");
     assert_eq!(&content[found.cut..], "Yes. The run is green.");
+}
+
+#[test]
+fn a_colon_clause_is_not_a_title_but_a_label_is() {
+    // `#3237`, the exact first line the owner saw spill: promoting the clause
+    // saved no line, because the whole sentence fitted one.
+    assert_eq!(
+        read(
+            "[devbig449 agent-utils lead] That's the gap, honestly: \
+             neither place teaches it reliably."
+        ),
+        heading(
+            "devbig449 agent-utils lead",
+            None,
+            None,
+            "[devbig449 agent-utils lead] "
+        )
+    );
+    for content in [
+        "[build-bot] The run went green again: shards synced.",
+        "[build-bot] Green, mostly: shards synced.",
+        "[build-bot] Cache warm-up and cold starts:\nFigures follow.",
+    ] {
+        assert_eq!(
+            read(content),
+            heading("build-bot", None, None, "[build-bot] "),
+            "{content:?}"
+        );
+    }
+    // Labels keep working, as do timed and trailing titles.
+    assert_eq!(
+        read("[build-bot] Follow-up: and one new flag."),
+        heading(
+            "build-bot",
+            None,
+            Some("Follow-up"),
+            "[build-bot] Follow-up: "
+        )
+    );
+    assert_eq!(
+        read("[build-bot] Nightly backup check: all synced."),
+        heading(
+            "build-bot",
+            None,
+            Some("Nightly backup check"),
+            "[build-bot] Nightly backup check: "
+        )
+    );
+    assert_eq!(
+        read("[build-bot] Cache warm-up and cold starts, 3:40 PM ET: figures follow."),
+        heading(
+            "build-bot",
+            Some("3:40 PM ET"),
+            Some("Cache warm-up and cold starts"),
+            "[build-bot] Cache warm-up and cold starts, 3:40 PM ET: "
+        )
+    );
 }

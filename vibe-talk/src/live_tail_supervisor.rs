@@ -822,8 +822,15 @@ mod tests {
         }
         assert!(seen.windows(2).all(|pair| pair[1] >= pair[0]), "{seen:?}");
         assert_eq!(pause, MAX_PAUSE);
-        assert_eq!(next_pause(pause), MAX_PAUSE, "the backoff grew past its bound");
-        assert!(SILENCE_LIMIT > MAX_PAUSE, "silence must outlast a restart pause");
+        assert_eq!(
+            next_pause(pause),
+            MAX_PAUSE,
+            "the backoff grew past its bound"
+        );
+        assert!(
+            SILENCE_LIMIT > MAX_PAUSE,
+            "silence must outlast a restart pause"
+        );
     }
 
     #[test]

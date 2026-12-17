@@ -18,6 +18,10 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
+## 0.11.1 — 2026-12-17
+
+A colon clause is no longer a title, so "That's the gap, honestly: neither place teaches it reliably." stays one sentence in the body instead of spilling the header; short labels and timed titles still promote. The promotion estimate counts the thread slug and labels that share the line, and a promoted heading never wraps inside itself (#3237).
+
 ## 0.11.0 — 2026-12-16
 
 Delivery evidence survives restarts, so a quiet gap after a deploy no longer reads as push being down. The banner uses the owner's words and opens a Settings doctor naming the tail, its cursor and restarts, sink deliveries and the degraded reason, while supervision restarts a dead or silent tail from its cursor with bounded backoff (#3236).

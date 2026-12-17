@@ -39,7 +39,11 @@
 //!    times and all: `Tally, 11:45Z (plan filed 02:57Z; three merges).`.
 //! 4. **The title** is what is left, with spacing and dangling punctuation tidied. It is dropped
 //!    when it is longer than [`MAX_TITLE_CHARS`], and when a `.` `?` `!` in mid-line ends it with no
-//!    time — `Yes. The run…` is a reply, not a title.
+//!    time — `Yes. The run…` is a reply, not a title. An untimed colon counts only where what
+//!    precedes it looks like a label: at most [`MAX_COLON_TITLE_WORDS`] words and no comma or
+//!    semicolon (`#3237`). `Follow-up: and one new flag.` keeps its title, while `That's the gap,
+//!    honestly: neither place teaches it reliably.` stays one sentence in the body, because
+//!    promoting its first clause saved no line and spilled the header once a long slug joined it.
 //!
 //! # Nothing is moved and nothing is lost
 //!
@@ -68,6 +72,9 @@ pub const MAX_PAREN_TAG_CHARS: usize = 24;
 
 /// The longest title, in characters. Past this it is a sentence, not a title.
 pub const MAX_TITLE_CHARS: usize = 80;
+
+/// The most words an untimed colon title may have (`#3237`). A label is short; a clause isn't.
+pub const MAX_COLON_TITLE_WORDS: usize = 3;
 
 /// How many paren tags [`HeadingTags`] keeps for one author in one channel.
 pub const MAX_TAGS_PER_AUTHOR: usize = 32;
@@ -235,6 +242,16 @@ pub fn extract(content: &str, bot: bool, confirmed: &dyn Fn(&str) -> bool) -> Op
                 && !window[found.after..].trim().is_empty()
                 && time.is_none()
                 && style != TagStyle::Trailing;
+            // `#3237`: a colon is the weakest title signal there is. Without a
+            // time beside it, only a label qualifies, so an ordinary clause
+            // isn't split from the sentence it introduces. The trailing form
+            // is a title by construction and keeps its exemption.
+            let colon_clause = found.terminator == Some(':')
+                && time.is_none()
+                && style != TagStyle::Trailing
+                && find_clock(&tidy).is_none()
+                && (tidy.split_whitespace().count() > MAX_COLON_TITLE_WORDS
+                    || tidy.contains([',', ';']));
             // A sentence that runs past what was read was cut there, mid-word perhaps.
             let unfinished = found.terminator.is_none() && window.len() < line.len();
             if find_clock(&without_parentheses(&tidy)).is_some()
@@ -244,7 +261,7 @@ pub fn extract(content: &str, bot: bool, confirmed: &dyn Fn(&str) -> bool) -> Op
                 // A time left in the sentence, or a sentence too long to be a title: the tag alone.
                 time = None;
             } else {
-                if !conversational && !tidy.is_empty() {
+                if !conversational && !colon_clause && !tidy.is_empty() {
                     title = Some(tidy);
                 }
                 if title.is_some() || time.is_some() {
